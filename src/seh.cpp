@@ -1121,6 +1121,8 @@ static void veh_unlink_locked(veh *head, veh *v)
     if (v->blink == head) __atomic_store_n(&head->flink, v->flink, __ATOMIC_RELEASE);
     else v->blink->flink = v->flink;
     v->flink->blink = v->blink;
+    if (head->flink == head && tt_peb)
+        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~(head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH), __ATOMIC_RELEASE);
 }
 static void veh_drop_ref(veh *head, veh *target, uint64_t id)
 {
@@ -1169,6 +1171,7 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
         if (v->blink == head) __atomic_store_n(&head->flink, v, __ATOMIC_RELEASE);
         else v->blink->flink = v;
     }
+    if (tt_peb) __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&veh_lock);
     return v;
 }

@@ -4269,3 +4269,15 @@ tests/wave_1220_p3_nobuiltin_c.c ^wave_1220_p3_nobuiltin_c\b
 src/p3_nobuiltin_c.cpp    ^(wave_1220_p3_nobuiltin_c|export_parity|builtin)\b
 src/loader_builtin.cpp    ^wave_1220_p3_nobuiltin_c\b
 src/builtin_programs.cpp  ^wave_1220_p3_nobuiltin_c\b
+
+# wave_1219_peb_crossproc_teb_flags: PEB.CrossProcessFlags / PEB.BitField / TEB.SameTebFlags
+tests/wave_1219_peb_crossproc_teb_flags.c ^wave_1219_peb_crossproc_teb_flags\b
+include/titania.h         ^wave_1219_peb_crossproc_teb_flags\b
+src/process.cpp           ^wave_1219_peb_crossproc_teb_flags\b
+src/loader.cpp            ^wave_1219_peb_crossproc_teb_flags\b
+src/ntdll_thread.cpp      ^wave_1219_peb_crossproc_teb_flags\b
+src/seh.cpp               ^wave_1219_peb_crossproc_teb_flags\b
+src/seh32.cpp             ^wave_1219_peb_crossproc_teb_flags\b
+src/spawn.cpp             ^wave_1219_peb_crossproc_teb_flags\b
+src/kernel32_more.cpp     ^wave_1219_peb_crossproc_teb_flags\b
+src/fiber.cpp             ^wave_1219_peb_crossproc_teb_flags\b

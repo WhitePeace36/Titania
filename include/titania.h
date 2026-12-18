@@ -445,6 +445,12 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 /* PEB/TEB are accessed by raw offset: apps and CRTs read fixed offsets. */
 #define PEB_SIZE 0x1000
 #define PEB_BeingDebugged     0x002
+#define PEB_BitField          0x003
+#define PEB_BF_DYNAMICALLY_RELOCATED 0x04u
+#define PEB_CPF_IN_JOB        0x1u
+#define PEB_CPF_INITIALIZING  0x2u
+#define PEB_CPF_USING_VEH     0x4u
+#define PEB_CPF_USING_VCH     0x8u
 #ifdef __x86_64__
 #define PEB_Mutant                         0x008
 #define PEB_ImageBaseAddress               0x010
@@ -452,6 +458,7 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_ProcessParameters              0x020
 #define PEB_ProcessHeap                    0x030
 #define PEB_FastPebLock                    0x038
+#define PEB_CrossProcessFlags              0x050
 #define PEB_KernelCallbackTable            0x058
 #define PEB_ApiSetMap                      0x068
 #define PEB_TlsBitmap                      0x078   /* RTL_BITMAP *: 64 bits in TlsBitmapBits */
@@ -494,6 +501,7 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_ProcessParameters              0x010
 #define PEB_ProcessHeap                    0x018
 #define PEB_FastPebLock                    0x01C
+#define PEB_CrossProcessFlags              0x028
 #define PEB_KernelCallbackTable            0x02C
 #define PEB_ApiSetMap                      0x038
 #define PEB_TlsBitmap                      0x040
@@ -557,6 +565,7 @@ static_assert(PEB_ProcessHeapsArray >= PEB_TppWorkerpList + 2 * sizeof(void *), 
 #define TEB_GuaranteedStackBytes 0x1748 /* SetThreadStackGuarantee */
 #define TEB_ReservedForOle    0x1758   /* SOleTlsData: ole32's per-thread block (apartment flags at +0x14) */
 #define TEB_TlsExpansionSlots 0x1780
+#define TEB_SameTebFlags      0x17EE
 #else   /* 32-bit TEB, reached through %fs */
 #define TEB_StackBase         0x004
 #define TEB_StackLimit        0x008
@@ -572,7 +581,15 @@ static_assert(PEB_ProcessHeapsArray >= PEB_TppWorkerpList + 2 * sizeof(void *), 
 #define TEB_GuaranteedStackBytes 0xF78
 #define TEB_ReservedForOle    0xF80    /* SOleTlsData (apartment flags at +0x0C) */
 #define TEB_TlsExpansionSlots 0xF94
+#define TEB_SameTebFlags      0x0FCA
 #endif
+#define TEB_STF_IN_DEBUG_PRINT     0x0002u
+#define TEB_STF_HAS_FIBER_DATA     0x0004u
+#define TEB_STF_SKIP_THREAD_ATTACH 0x0008u
+#define TEB_STF_RAN_PROCESS_INIT   0x0020u
+#define TEB_STF_INITIAL_THREAD     0x0400u
+#define TEB_STF_LOADER_WORKER      0x2000u
+#define TEB_STF_SKIP_LOADER_INIT   0x4000u
 #define TLS_MINIMUM_AVAILABLE 64
 #define TLS_EXPANSION_SLOTS   1024
 

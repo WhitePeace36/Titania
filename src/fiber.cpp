@@ -17,10 +17,8 @@
 
 #ifdef __x86_64__
 #define TEB_FiberData    0x020
-#define TEB_SameTebFlags 0x17EE   /* bit 2: HasFiberData (IsThreadAFiber) */
 #else
 #define TEB_FiberData    0x010
-#define TEB_SameTebFlags 0xFCA
 #endif
 
 struct tt_fiber_park {
@@ -307,7 +305,7 @@ extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
 #endif
 }
 
-static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberData); return f && (TEB_FIELD(BYTE, TEB_SameTebFlags) & 4) ? f : NULL; }
+static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberData); return f && (__atomic_load_n(&TEB_FIELD(uint16_t, TEB_SameTebFlags), __ATOMIC_ACQUIRE) & TEB_STF_HAS_FIBER_DATA) ? f : NULL; }
 
 static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
 {
@@ -329,7 +327,7 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     }
     live_fiber_add(f);
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
-    TEB_FIELD(BYTE, TEB_SameTebFlags) |= 4;
+    __atomic_fetch_or(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
     return f;
 }
 static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThreadToFiberEx(param, 0); }
@@ -337,7 +335,7 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
 {
     tt_fiber *f = current();
     if (!f || !live_fiber(f, false)) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
-    TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
+    __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     if (!f->alloc_size) {
         tt_actctx_fiber_demote();
@@ -485,7 +483,7 @@ extern "C" bool tt_fiber_switch_fn(uintptr_t fn) { return fn == (uintptr_t)tt_Sw
 /* for the fault handlers: the running fiber is one CreateFiber made, on its stack at lo (no pointer of the TEB is trusted) */
 extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo)
 {
-    if (!(t->teb[TEB_SameTebFlags] & 4)) return false;
+    if (!(__atomic_load_n((const uint16_t *)(t->teb + TEB_SameTebFlags), __ATOMIC_ACQUIRE) & TEB_STF_HAS_FIBER_DATA)) return false;
     tt_fiber *f = *(tt_fiber **)(t->teb + TEB_FiberData);
     size_t dealloc, size;
     return f && tt_peek_word((const size_t *)&f->dealloc, &dealloc) && dealloc == lo && tt_peek_word(&f->alloc_size, &size) && size;

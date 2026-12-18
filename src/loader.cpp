@@ -7129,6 +7129,8 @@ void tt_process_attach_module(tt_module *m)
 
 void tt_process_attach_all(void)
 {
+    if (tt_thread *cur = tt_current(); cur && cur->teb)
+        __atomic_fetch_or((uint16_t *)(cur->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_RAN_PROCESS_INIT, __ATOMIC_RELEASE);
     tt_actctx_thread_init();   /* the first thread */
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
@@ -7153,6 +7155,7 @@ void tt_process_attach_all(void)
     loader_mirror_leave();
     tl_snap_top = sf.prev;
     release_snapshot(snap, rel0);
+    if (tt_peb) __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
 }
@@ -7160,8 +7163,8 @@ void tt_process_attach_all(void)
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
-        const uint16_t *sf = (const uint16_t *)(t->teb + (TT_64 ? 0x17EE : 0x0FCA));
-        if (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & (0x0008u /* SkipThreadAttach */ | 0x4000u /* SkipLoaderInit */))
+        const uint16_t *sf = (const uint16_t *)(t->teb + TEB_SameTebFlags);
+        if (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT))
             return;
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
@@ -7290,6 +7293,7 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
+    if (m->relocated) __atomic_fetch_or((uint8_t *)(tt_peb + PEB_BitField), PEB_BF_DYNAMICALLY_RELOCATED, __ATOMIC_RELEASE);
     const auto &oh = nt_headers(m->base)->OptionalHeader;
     const ULONG subsystem[3] = { oh.Subsystem, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion };
     memcpy(tt_peb + PEB_OSMajorVersion + 0x10, subsystem, sizeof subsystem);   /* ImageSubsystem, its major and minor version */

@@ -165,9 +165,9 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     }
     DWORD tid = 0, err = 0;
     uint16_t teb_bits = 0;
-    if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= 0x0008u; /* SameTebFlags.SkipThreadAttach (bit 3) */
-    if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= 0x2000u; /* SameTebFlags.LoaderWorker (bit 13) */
-    if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= 0x4000u; /* SameTebFlags.SkipLoaderInit (bit 14) */
+    if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= TEB_STF_SKIP_THREAD_ATTACH;
+    if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= TEB_STF_LOADER_WORKER;
+    if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= TEB_STF_SKIP_LOADER_INIT;
     bool need_pre_resume = hide_dbg || teb_bits != 0;
     DWORD local_ct_flags = ct_flags | (need_pre_resume ? 4u /* CREATE_SUSPENDED */ : 0u);
     /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs.
@@ -184,7 +184,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
         if (r && r->u.thread.t) {
             if (hide_dbg) r->u.thread.t->dbg_hidden = true;
             if (teb_bits && r->u.thread.t->teb) {
-                uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + (TT_64 ? 0x17EE : 0x0FCA));
+                uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags);
                 __atomic_fetch_or(sf, teb_bits, __ATOMIC_RELEASE);
             }
             if (teb_out) *teb_out = r->u.thread.t->teb;

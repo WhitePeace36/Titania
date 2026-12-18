@@ -325,6 +325,7 @@ static void peb_init(void)
 {
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     *(HANDLE *)(tt_peb + PEB_Mutant) = (HANDLE)(LONG_PTR)-1;
+    *(uint32_t *)(tt_peb + PEB_CrossProcessFlags) = PEB_CPF_INITIALIZING;
     *(void **)(tt_peb + PEB_FastPebLock) = tt_fast_peb_lock_ptr();
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = TT_WIN_MAJOR;
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = TT_WIN_MINOR;
@@ -1170,14 +1171,14 @@ static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 static inline uint16_t thread_same_teb_flags(const tt_thread *t)
 {
     if (!t || !t->teb) return 0;
-    const uint16_t *sf = (const uint16_t *)(t->teb + (TT_64 ? 0x17EE : 0x0FCA));
+    const uint16_t *sf = (const uint16_t *)(t->teb + TEB_SameTebFlags);
     return __atomic_load_n(sf, __ATOMIC_ACQUIRE);
 }
 /* What a thread does before its start routine: TLS, pending priority and affinity, DLL_THREAD_ATTACH. */
 static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
-    bool skip_attach = (thread_same_teb_flags(t) & (0x0008u /* SkipThreadAttach */ | 0x4000u /* SkipLoaderInit */)) != 0;
+    bool skip_attach = (thread_same_teb_flags(t) & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)) != 0;
     if (!skip_attach) tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
@@ -1192,7 +1193,7 @@ static void thread_init_calls(void *p)
     tt_thread *t = (tt_thread *)p;
     uint16_t sf = thread_same_teb_flags(t);
 #ifdef __x86_64__
-    if (!(sf & 0x4000u /* SkipLoaderInit */)) {
+    if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
         extern void tt_instr_thread_start(ULONG_PTR regs[4]);
         CONTEXT *ic = t->init_ctx;
         const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
@@ -1861,6 +1862,7 @@ static void *win_main_thread(void *p)
 {
     (void)p;
     tt_thread *t = tt_thread_setup(NULL, NULL);
+    if (t->teb) __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_INITIAL_THREAD, __ATOMIC_RELEASE);
     t->handle_obj = tt_thread_object_new(t);
     if (!t->handle_obj) { tt_log("out of memory for the main thread's object\n"); abort(); }   /* (as its TEB) */
     t->resume_futex = 1;

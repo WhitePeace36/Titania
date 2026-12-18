@@ -448,8 +448,12 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     buf[n] = 0;
     dbgprint_raise dr = { buf, (ULONG)n };
     DWORD code;
+    tt_thread *cur = tt_current();
+    uint16_t *sf = (cur && cur->teb) ? (uint16_t *)(cur->teb + TEB_SameTebFlags) : nullptr;
     in_dbgprint = true;
+    if (sf) __atomic_fetch_or(sf, (uint16_t)TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
     bool handled = tt_seh_guard(dbgprint_raise_call, &dr, dbgprint_filter, nullptr, &code);
+    if (sf) __atomic_fetch_and(sf, (uint16_t)~TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
     in_dbgprint = false;
     if (!handled && tt_debug) tt_log("DbgPrint: %s", buf);
     return 0;
