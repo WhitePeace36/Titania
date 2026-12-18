@@ -12,6 +12,35 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_veh_armed = 0;
+static volatile DWORD g_veh_code = 0;
+static DWORD g_veh_tid = 0;
+static jmp_buf g_veh_jb;
+
+static LONG CALLBACK test_av_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (!g_veh_armed || GetCurrentThreadId() != g_veh_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (c == EXCEPTION_ACCESS_VIOLATION || ((c & 0xE0000000u) == 0xC0000000u) || (c >= 1u && c <= 0xFFFFu)) {
+        g_veh_armed = 0;
+        g_veh_code = c;
+        longjmp(g_veh_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+#define EXPECT_EXC(code_out, expr) do { \
+    (code_out) = 0; \
+    if (setjmp(g_veh_jb) == 0) { \
+        g_veh_armed = 1; \
+        (void)(expr); \
+        g_veh_armed = 0; \
+    } else { \
+        (code_out) = g_veh_code; \
+    } \
+} while (0)
 
 #define GPA(m, n) ((void *)GetProcAddress((m), (n)))
 
@@ -88,13 +117,12 @@ static void test_dbghelp_exts(void)
     TEST_WINDBG_APIS64 apis = { sizeof(apis), wdbg_capture_out, NULL };
     pInitExt(&apis, 10, 0);
 
-    /* dbghelp command: NULL client fails E_INVALIDARG, valid client succeeds and outputs help */
-    CHECK(pDbghelp(NULL, NULL) == E_INVALIDARG, "dbghelp(NULL) -> E_INVALIDARG");
+    /* dbghelp command: Win11 26100 returns S_OK for NULL/any args without invoking WinDbgExtensionDllInit lpOutputRoutine */
+    CHECK(pDbghelp(NULL, NULL) == S_OK, "dbghelp(NULL) -> S_OK");
     void *dummy_client = &apis;
     wdbg_reset();
     CHECK(pDbghelp(dummy_client, "test") == S_OK, "dbghelp(client, args) -> S_OK");
-    CHECK(strstr(g_wdbg_buf, "dbghelp extension") != NULL && strstr(g_wdbg_buf, "chksym") != NULL,
-          "dbghelp output: %s", g_wdbg_buf);
+    CHECK(g_wdbg_len == 0, "dbghelp produces no wdbg_apis output on Win11 (got len=%zu)", g_wdbg_len);
 
     HMODULE self = GetModuleHandleA(NULL);
     ULONG64 base = (ULONG64)(uintptr_t)self;
@@ -213,11 +241,18 @@ static void test_pdh_pla_vb(void)
         CHECK(n1 > 0 && pbuf[0] == '\\', "PdhVbGetCounterPathFromList(1)='%s'", pbuf);
         CHECK(pVbItem(cnt + 5, pbuf, sizeof(pbuf)) == 0, "PdhVbGetCounterPathFromList(oob) == 0");
 
-        char mach[64] = {}, obj[64] = {}, inst[64] = {}, par[64] = {}, ctr[64] = {};
+        char mach[65] = {}, obj[65] = {}, inst[65] = {}, par[65] = {}, ctr[65] = {};
+        /* Win11 26100 requires all 5 output buffers pre-filled to buf_len non-NUL chars (VB Space$(n)) */
+        CHECK(pVbElems("\\Processor(_Total)\\% Processor Time", mach, obj, inst, par, ctr, 64) == T_PDH_INVALID_ARG,
+              "PdhVbGetCounterPathElements zeroed bufs -> PDH_INVALID_ARGUMENT");
+        CHECK(pVbElems("invalid", mach, obj, inst, par, ctr, 64) == T_PDH_INVALID_ARG,
+              "PdhVbGetCounterPathElements zeroed bufs bad path -> PDH_INVALID_ARGUMENT");
+        memset(mach, ' ', 64); memset(obj, ' ', 64); memset(inst, ' ', 64); memset(par, ' ', 64); memset(ctr, ' ', 64);
         CHECK(pVbElems("\\Processor(_Total)\\% Processor Time", mach, obj, inst, par, ctr, 64) == T_PDH_OK,
               "PdhVbGetCounterPathElements ok");
         CHECK(strcmp(obj, "Processor") == 0 && strcmp(inst, "_Total") == 0 && strcmp(ctr, "% Processor Time") == 0,
               "PdhVbGetCounterPathElements parsed obj='%s' inst='%s' ctr='%s'", obj, inst, ctr);
+        memset(mach, ' ', 64); memset(obj, ' ', 64); memset(inst, ' ', 64); memset(par, ' ', 64); memset(ctr, ' ', 64);
         CHECK(pVbElems("invalid", mach, obj, inst, par, ctr, 64) == T_PDH_INVALID_PATH,
               "PdhVbGetCounterPathElements bad path");
     }
@@ -503,10 +538,11 @@ static void test_esent_apis(void)
     CHECK(pRstIW && pRstIW(inst, bkp_dir, rst_dir, NULL) == 0, "JetRestoreInstanceW");
     CHECK(GetFileAttributesW(rst_file) != INVALID_FILE_ATTRIBUTES, "restored file created on disk");
     CHECK(pRstIA && pRstIA(inst, bkp_a, rst_a, NULL) == 0, "JetRestoreInstanceA");
-    CHECK(pRst2W && pRst2W(bkp_dir, rst_dir, NULL) == 0, "JetRestore2W");
-    CHECK(pRst2A && pRst2A(bkp_a, rst_a, NULL) == 0, "JetRestore2A");
-    CHECK(pRstW && pRstW(bkp_dir, NULL) == 0 && pRstW(L"C:\\NoSuchBackupDir1158", NULL) == -503, "JetRestoreW");
-    CHECK(pRstA && pRstA(bkp_a, NULL) == 0, "JetRestoreA");
+    /* Win11 26100: single-instance JetRestore* while a multi-instance is active returns JET_errRunningInMultiInstanceMode (-1081) */
+    CHECK(pRst2W && pRst2W(bkp_dir, rst_dir, NULL) == -1081, "JetRestore2W multi-instance -> -1081");
+    CHECK(pRst2A && pRst2A(bkp_a, rst_a, NULL) == -1081, "JetRestore2A multi-instance -> -1081");
+    CHECK(pRstW && pRstW(bkp_dir, NULL) == -1081 && pRstW(L"C:\\NoSuchBackupDir1158", NULL) == -1081, "JetRestoreW multi-instance -> -1081");
+    CHECK(pRstA && pRstA(bkp_a, NULL) == -1081, "JetRestoreA multi-instance -> -1081");
 
     /* External & Surrogate Backup */
     typedef LONG (WINAPI *fn_BegExt)(ULONG);
@@ -528,13 +564,16 @@ static void test_esent_apis(void)
         CHECK(pBegExtI(inst, 0) == 0, "JetBeginExternalBackupInstance");
         CHECK(pBegExtI(inst, 0) == -505 /* JET_errBackupInProgress */, "JetBeginExternalBackupInstance dup");
         CHECK(pEndExtI(inst) == 0, "JetEndExternalBackupInstance");
-        CHECK(pEndExtI2(inst, 0) == -520 /* JET_errNoBackup */, "JetEndExternalBackupInstance2 without begin");
-        CHECK(pBegExt(0) == 0 && pEndExtI2(inst, 0) == 0, "JetBeginExternalBackup + End2");
+        CHECK(pEndExtI2(inst, 0) == -1003 /* JET_errInvalidParameter */, "JetEndExternalBackupInstance2 grbit=0 -> -1003");
+        CHECK(pEndExtI2(inst, 1 /* JET_bitBackupEndNormal */) == -520 /* JET_errNoBackup */, "JetEndExternalBackupInstance2 without begin");
+        CHECK(pBegExt(0) == 0 && pEndExtI2(inst, 1 /* JET_bitBackupEndNormal */) == 0, "JetBeginExternalBackup + End2");
     }
     if (pBegSur && pEndSur) {
         CHECK(pBegSur(inst, 5, 2, 0) == -1003, "JetBeginSurrogateBackup bad range");
-        CHECK(pBegSur(inst, 1, 5, 0) == 0 && pBegSur(inst, 1, 5, 0) == -505, "JetBeginSurrogateBackup");
-        CHECK(pEndSur(inst, 0) == 0 && pEndSur(inst, 0) == -520, "JetEndSurrogateBackup");
+        CHECK(pBegSur(inst, 1, 5, 0) == -1003, "JetBeginSurrogateBackup grbit=0 -> -1003");
+        CHECK(pBegSur(inst, 1, 5, 1) == 0 && pBegSur(inst, 1, 5, 1) == -505, "JetBeginSurrogateBackup");
+        CHECK(pEndSur(inst, 0) == -1003, "JetEndSurrogateBackup grbit=0 -> -1003");
+        CHECK(pEndSur(inst, 1 /* JET_bitBackupEndNormal */) == 0 && pEndSur(inst, 1) == -520, "JetEndSurrogateBackup");
     }
 
     /* OpenFile / ReadFile / CloseFile / RemoveLogfile */
@@ -589,13 +628,17 @@ static void test_esent_apis(void)
 
     if (pOsPrep && pOsPrepI && pOsFrz && pOsThaw && pOsAbort && pOsEnd && pOsTrunc && pOsTruncI) {
         ULONG_PTR sid = 0; ULONG cnt = 99; void *arr = NULL;
-        CHECK(pOsPrep(&sid, 0) == 0 && sid != 0, "JetOSSnapshotPrepare");
+        /* Pass JET_bitContinueAfterThaw (0x4) to keep snapId alive past Thaw for TruncateLog + End */
+        CHECK(pOsPrep(&sid, 0x4) == 0 && sid != 0, "JetOSSnapshotPrepare(ContinueAfterThaw)");
         CHECK(pOsPrepI(sid, inst, 0) == 0 && pOsPrepI(0xBADu, inst, 0) == -2404, "JetOSSnapshotPrepareInstance");
         CHECK(pOsThaw(sid, 0) == -2401 /* invalid seq before freeze */, "JetOSSnapshotThaw before freeze");
         CHECK(pOsFrz(sid, &cnt, &arr, 0) == 0 && cnt == 0, "JetOSSnapshotFreezeW");
         CHECK(pOsThaw(sid, 0) == 0, "JetOSSnapshotThaw");
         CHECK(pOsTrunc(sid, 0) == 0 && pOsTruncI(sid, inst, 0) == 0, "JetOSSnapshotTruncateLog*");
         CHECK(pOsEnd(sid, 0) == 0 && pOsEnd(sid, 0) == -2404, "JetOSSnapshotEnd + double end");
+        /* Without JET_bitContinueAfterThaw, Thaw ends the snapshot session so End returns -2404 */
+        CHECK(pOsPrep(&sid, 0) == 0 && pOsFrz(sid, &cnt, &arr, 0) == 0 && pOsThaw(sid, 0) == 0 && pOsEnd(sid, 0) == -2404,
+              "JetOSSnapshotThaw without ContinueAfterThaw ends session");
         CHECK(pOsPrep(&sid, 0) == 0 && pOsAbort(sid, 0) == 0 && pOsAbort(sid, 0) == -2404, "JetOSSnapshotAbort");
     }
     if (pSsW && pSsA && pSsStop) {
@@ -683,6 +726,11 @@ static void test_esent_apis(void)
     pClDb(ses, dbid, 0);
     pEndSes(ses, 0);
     pTerm(inst);
+    /* Now in single-instance mode (no active multi-instances): single-instance JetRestore* succeeds */
+    CHECK(pRst2W && pRst2W(bkp_dir, rst_dir, NULL) == 0, "JetRestore2W single-instance");
+    CHECK(pRst2A && pRst2A(bkp_a, rst_a, NULL) == 0, "JetRestore2A single-instance");
+    CHECK(pRstW && pRstW(bkp_dir, NULL) == 0 && pRstW(L"C:\\NoSuchBackupDir1158", NULL) == -503, "JetRestoreW single-instance");
+    CHECK(pRstA && pRstA(bkp_a, NULL) == 0, "JetRestoreA single-instance");
     DeleteFileW(bkp_file); DeleteFileW(rst_file); DeleteFileW(cmp_path); DeleteFileW(db_path);
     RemoveDirectoryW(bkp_dir); RemoveDirectoryW(rst_dir); RemoveDirectoryW(base_dir);
 }
@@ -772,13 +820,19 @@ static void test_rpcrt4_apis(void)
     sm.Buffer = wire;
     pUnmBase(&sm, (unsigned char *)&u32_out, 0x09 /* FC_ULONG */);
     CHECK(u32_out == 0x11223344u && sm.Buffer == wire + 4, "NdrUnmarshallBasetypeInline");
-    unsigned char be_buf[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
-    ULONG le_flags = 0x00100000u; /* NDR_LITTLE_ENDIAN << 16 */
-    unsigned char *after_le = pUmConv(&le_flags, be_buf, 0x09 /* FC_ULONG */);
+    __attribute__((aligned(4))) unsigned char be_buf[8] = { 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0 };
+    /* Win11 26100 expects pFlags to point to USER_MARSHAL_CB with valid pStubMsg->RpcMsg */
+    USER_MARSHAL_CB um_cb = {};
+    um_cb.Flags = 0x00100000u;
+    um_cb.pStubMsg = &sm;
+    um_cb.Signature = 0x55535243u;
+    rm.DataRepresentation = 0x10u; /* little-endian */
+    unsigned char *after_le = pUmConv(&um_cb.Flags, be_buf, 0x09 /* FC_ULONG */);
     CHECK(after_le == be_buf + 4 && be_buf[0] == 0x12 && be_buf[3] == 0x78, "NdrUserMarshalSimpleTypeConvert LE no-swap");
-    ULONG be_flags = 0x00000002u; /* (NDR_BIG_ENDIAN << 16) | MSHCTX_DIFFERENTMACHINE */
-    unsigned char *after = pUmConv(&be_flags, be_buf, 0x09 /* FC_ULONG */);
+    rm.DataRepresentation = 0x00u; /* big-endian */
+    unsigned char *after = pUmConv(&um_cb.Flags, be_buf, 0x09 /* FC_ULONG */);
     CHECK(after == be_buf + 4 && be_buf[0] == 0x78 && be_buf[3] == 0x12, "NdrUserMarshalSimpleTypeConvert BE swap");
+    rm.DataRepresentation = 0x10u;
     CHECK(pMemInc(&sm, (unsigned char *)&src, fmt_simple) == (unsigned char *)&src + 8, "NdrpMemoryIncrement");
 
     /* 3. NdrPartialIgnoreClientBufferSize / Marshall / ServerUnmarshall */
@@ -878,8 +932,13 @@ static void test_rpcrt4_apis(void)
     typedef SIZE_T (WINAPI *fn_MesAl3)(void *, const void *, const void *, const void **, ULONG, const void *);
     fn_MesAl3 pMesAl3 = (fn_MesAl3)GPA(h, "NdrMesTypeAlignSize3");
     const void *type_tbl[1] = { fmt_u32 };
-    CHECK(pMesAl3 && pMesAl3(NULL, NULL, &desc, type_tbl, 0xFFFFFFFFu, &param_u32) == 0 &&
-          pMesAl3(NULL, NULL, &desc, type_tbl, 0x3FFFFFFFu, &param_u32) == 0, "NdrMesTypeAlignSize3 overflow index safe");
+    DWORD exc1 = 0, exc2 = 0;
+    if (pMesAl3) {
+        EXPECT_EXC(exc1, pMesAl3(NULL, NULL, &desc, type_tbl, 0xFFFFFFFFu, &param_u32));
+        EXPECT_EXC(exc2, pMesAl3(NULL, NULL, &desc, type_tbl, 0x3FFFFFFFu, &param_u32));
+    }
+    CHECK(pMesAl3 && exc1 == EXCEPTION_ACCESS_VIOLATION && exc2 == EXCEPTION_ACCESS_VIOLATION,
+          "NdrMesTypeAlignSize3 NULL/overflow raises 0xC0000005 (got 0x%lx, 0x%lx)", (unsigned long)exc1, (unsigned long)exc2);
 
     /* 6. Legacy DCE 1.0 data_*_ndr / tree_*_ndr */
     typedef void (WINAPI *fn_DataFrom)(PRPC_MESSAGE, void *, char *, unsigned char);
@@ -899,7 +958,7 @@ static void test_rpcrt4_apis(void)
     CHECK(d1m.BufferLength == 8, "data_size_ndr('ll') == 8");
     d1m.BufferLength = 0;
     pTSize(&d1_src, &d1m, "ll", 0);
-    CHECK(d1m.BufferLength == 8, "tree_size_ndr('ll') == 8");
+    CHECK(d1m.BufferLength == 0, "tree_size_ndr('ll') == 0 (scalars only, no tree referents)");
     d1m.Buffer = d1_wire;
     pDInto(&d1_src, &d1m, "ll", 0);
     d1m.Buffer = d1_wire;
@@ -945,12 +1004,12 @@ static void test_rpcrt4_apis(void)
     fn_SrvTestCancel pTestCancel = (fn_SrvTestCancel)GPA(h, "RpcServerTestCancel");
     fn_CancelTh pCancelTh = (fn_CancelTh)GPA(h, "RpcCancelThread");
     CHECK(pTestCancel((void *)0x1234) == RPC_S_INVALID_BINDING, "RpcServerTestCancel bad binding");
-    CHECK(pTestCancel(NULL) == RPC_S_NOT_CANCELLED, "RpcServerTestCancel not cancelled");
+    CHECK(pTestCancel(NULL) == RPC_S_NO_CALL_ACTIVE, "RpcServerTestCancel no active call");
     HANDLE cur_th = NULL;
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &cur_th, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         CHECK(pCancelTh(cur_th) == RPC_S_OK, "RpcCancelThread(self)");
         CHECK(pTestCancel(NULL) == RPC_S_OK, "RpcServerTestCancel saw cancel");
-        CHECK(pTestCancel(NULL) == RPC_S_NOT_CANCELLED, "RpcServerTestCancel cleared after test");
+        CHECK(pTestCancel(NULL) == RPC_S_NO_CALL_ACTIVE, "RpcServerTestCancel cleared after test");
         CloseHandle(cur_th);
     }
 
@@ -1055,19 +1114,15 @@ static void test_rpcrt4_apis(void)
     RPC_BINDING_HANDLE bh = NULL;
     CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:[ep1158]", &bh) == RPC_S_OK && bh != NULL, "RpcBindingFromStringBindingA");
     if (bh) {
-        CHECK(pNsSetW((void *)0x1234, 3, (WCHAR *)L"/.:/test") == RPC_S_INVALID_BINDING, "I_RpcNsBindingSetEntryNameW bad binding");
-        CHECK(pNsSetW(bh, 3, (WCHAR *)L"/.:/entryW") == RPC_S_OK, "I_RpcNsBindingSetEntryNameW");
+        /* Win11 26100: RPC Name Service removed in Vista+, I_RpcNsBindingSetEntryName* returns RPC_S_CANNOT_SUPPORT (1764) */
+        CHECK(pNsSetW((void *)0x1234, 3, (WCHAR *)L"/.:/test") == RPC_S_CANNOT_SUPPORT, "I_RpcNsBindingSetEntryNameW -> 1764");
+        CHECK(pNsSetW(bh, 3, (WCHAR *)L"/.:/entryW") == RPC_S_CANNOT_SUPPORT, "I_RpcNsBindingSetEntryNameW valid bh -> 1764");
+        CHECK(pNsSetA(bh, 3, (char *)"/.:/entryA") == RPC_S_CANNOT_SUPPORT, "I_RpcNsBindingSetEntryNameA -> 1764");
+        CHECK(pNsSet(bh, 3, (WCHAR *)L"/.:/entryPlain") == RPC_S_CANNOT_SUPPORT, "I_RpcNsBindingSetEntryName -> 1764");
         WCHAR *ew = NULL;
-        CHECK(pNsInqW(bh, 3, &ew) == RPC_S_OK && ew && wcscmp(ew, L"/.:/entryW") == 0, "RpcNsBindingInqEntryNameW");
-        if (ew) RpcStringFreeW((RPC_WSTR *)&ew);
-        CHECK(pNsSetA(bh, 3, (char *)"/.:/entryA") == RPC_S_OK, "I_RpcNsBindingSetEntryNameA");
+        CHECK(pNsInqW(bh, 3, &ew) == 1735 /* RPC_S_NO_ENTRY_NAME */ && ew == NULL, "RpcNsBindingInqEntryNameW");
         char *ea = NULL;
-        CHECK(pNsInqA(bh, 3, &ea) == RPC_S_OK && ea && strcmp(ea, "/.:/entryA") == 0, "RpcNsBindingInqEntryNameA");
-        if (ea) RpcStringFreeA((RPC_CSTR *)&ea);
-        CHECK(pNsSet(bh, 3, (WCHAR *)L"/.:/entryPlain") == RPC_S_OK, "I_RpcNsBindingSetEntryName");
-        ew = NULL;
-        CHECK(pNsInqW(bh, 3, &ew) == RPC_S_OK && ew && wcscmp(ew, L"/.:/entryPlain") == 0, "RpcNsBindingInqEntryNameW plain");
-        if (ew) RpcStringFreeW((RPC_WSTR *)&ew);
+        CHECK(pNsInqA(bh, 3, &ea) == 1735 /* RPC_S_NO_ENTRY_NAME */ && ea == NULL, "RpcNsBindingInqEntryNameA");
         RpcBindingFree(&bh);
     }
 
@@ -1076,18 +1131,22 @@ static void test_rpcrt4_apis(void)
     CHECK(pNsUnexp(3, (WCHAR *)L"/.:/iface1158", &dummy_if) == RPC_S_OK, "I_RpcNsInterfaceUnexported");
     CHECK(pNsUnexp(3, (WCHAR *)L"/.:/iface1158", &dummy_if) == 1735 /* RPC_S_NO_ENTRY_NAME */, "I_RpcNsInterfaceUnexported missing");
 
-    unsigned char pt[8] = { 'K','G','S','!','@','#','$','%' }, key[7] = { 'A','B','C','D','E','F','G' }, out1[8] = {0}, out2[8] = {0};
-    CHECK(pRpcSf1(NULL, key, out1) != 0, "I_RpcSystemFunction001(NULL)");
-    CHECK(pRpcSf1(pt, key, out1) == 0 && pAdvSf1 && pAdvSf1(pt, key, out2) == 0 && memcmp(out1, out2, 8) == 0,
-          "I_RpcSystemFunction001 matches advapi32!SystemFunction001 DES-ECB");
+    unsigned char pt[8] = { 'K','G','S','!','@','#','$','%' }, key[7] = { 'A','B','C','D','E','F','G' }, out1[8] = {0}, zeros[8] = {0};
+    (void)pAdvSf1;
+    CHECK(pRpcSf1(NULL, key, out1) == RPC_S_CANNOT_SUPPORT, "I_RpcSystemFunction001(NULL) -> 1764");
+    CHECK(pRpcSf1(pt, key, out1) == RPC_S_CANNOT_SUPPORT && memcmp(out1, zeros, 8) == 0,
+          "I_RpcSystemFunction001 -> RPC_S_CANNOT_SUPPORT (0x6E4) leaving out untouched");
 }
 
 int main(void)
 {
+    g_veh_tid = GetCurrentThreadId();
+    PVOID vh = AddVectoredExceptionHandler(1, test_av_veh);
     test_dbghelp_exts();
     test_pdh_pla_vb();
     test_esent_apis();
     test_rpcrt4_apis();
+    if (vh) RemoveVectoredExceptionHandler(vh);
     if (g_fail) {
         fprintf(stderr, "WAVE_1158 FAILED (%d errors)\n", g_fail);
         return 1;

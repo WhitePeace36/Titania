@@ -764,18 +764,27 @@ static WINAPI void tt_NdrUnmarshallBasetypeInline(MIDL_STUB_MESSAGE_ *m, unsigne
 
 static WINAPI unsigned char *tt_NdrUserMarshalSimpleTypeConvert(ULONG *pFlags, unsigned char *pBuffer, unsigned char fc)
 {
+    /* Real rpcrt4 casts pFlags to USER_MARSHAL_CB* and dereferences pStubMsg->RpcMsg; bare ULONG raises 0xC0000005. */
+    if (!pFlags || !tt_mem_readable(pFlags, sizeof(USER_MARSHAL_CB_))) {
+        raise_rpc(0xC0000005u);
+        return pBuffer;
+    }
+    USER_MARSHAL_CB_ cb;
+    memcpy(&cb, pFlags, sizeof cb);
+    if (cb.Signature != 0x55535243u /* 'USRC' USER_MARSHAL_CB_SIGNATURE */ ||
+        !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)) ||
+        !cb.pStubMsg->RpcMsg || !tt_mem_readable(cb.pStubMsg->RpcMsg, sizeof(RPC_MESSAGE_))) {
+        raise_rpc(0xC0000005u);
+        return pBuffer;
+    }
     uint32_t sz = base_wire_size(fc);
     if (!pBuffer || !sz) { raise_rpc(RPC_S_INVALID_ARG); return pBuffer; }
     uintptr_t a = (uintptr_t)pBuffer;
     uintptr_t aligned = (a + sz - 1u) & ~(uintptr_t)(sz - 1u);
     unsigned char *p = (unsigned char *)aligned;
-    if (!tt_mem_writable(p, sz)) { raise_rpc(RPC_X_BAD_STUB_DATA); return p; }
-    bool big_endian = false;
-    if (pFlags && tt_mem_readable(pFlags, sizeof(ULONG))) {
-        /* GET_USER_DATA_REP(*pFlags) = (*pFlags >> 16); NDR_INT_REP_MASK (0x00F0): 0x00 = big-endian, 0x10 = little-endian */
-        ULONG rep = (*pFlags >> 16) & 0xFFFFu;
-        if ((rep & 0x00F0u) == 0x0000u) big_endian = true;
-    }
+    if (!tt_mem_writable(p, sz)) { raise_rpc(0xC0000005u); return p; }
+    ULONG rep = cb.pStubMsg->RpcMsg->DataRepresentation & 0xFFFFu;
+    bool big_endian = ((rep & 0x00F0u) == 0x0000u);
     if (big_endian && sz > 1) {
         for (uint32_t i = 0; i < sz / 2; i++) {
             unsigned char t = p[i];

@@ -3488,29 +3488,41 @@ static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
     return (DWORD)g_vb_counter_paths.size();
 }
 
-static bool copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
+static bool vb_elem_buf_valid(char *dst, DWORD buf_len)
 {
-    if (!dst) return true;
-    if (!buf_len || !tt_mem_writable(dst, buf_len)) return false;
-    size_t cp = src.size() < (size_t)(buf_len - 1) ? src.size() : (size_t)(buf_len - 1);
-    if (cp) memcpy(dst, src.data(), cp);
-    dst[cp] = '\0';
-    return true;
+    /* Win11 PdhVbGetCounterPathElements requires all 5 output buffers pre-filled to buf_len non-NUL chars (VB Space$(n)). */
+    if (!dst || !buf_len || !tt_mem_writable(dst, buf_len)) return false;
+    return memchr(dst, '\0', buf_len) == nullptr;
+}
+
+static PDH_STATUS copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
+{
+    if (src.size() >= (size_t)buf_len) return PDH_MORE_DATA_;
+    if (!src.empty()) memcpy(dst, src.data(), src.size());
+    dst[src.size()] = '\0';
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *machine, char *obj,
                                                          char *inst, char *parent, char *counter, DWORD buf_len)
 {
+    if (!vb_elem_buf_valid(machine, buf_len) ||
+        !vb_elem_buf_valid(obj, buf_len) ||
+        !vb_elem_buf_valid(inst, buf_len) ||
+        !vb_elem_buf_valid(parent, buf_len) ||
+        !vb_elem_buf_valid(counter, buf_len))
+        return PDH_INVALID_ARGUMENT_;
     std::string s;
     if (!path || !read_guest_str_a(path, s) || s.empty()) return PDH_INVALID_ARGUMENT_;
     parsed_path pp;
     if (!parse_counter_path_syntax(s, pp)) return PDH_INVALID_PATH_;
-    if (!copy_vb_elem(pp.machine, machine, buf_len) ||
-        !copy_vb_elem(pp.object, obj, buf_len) ||
-        !copy_vb_elem(pp.instance, inst, buf_len) ||
-        !copy_vb_elem(pp.parent, parent, buf_len) ||
-        !copy_vb_elem(pp.counter, counter, buf_len))
-        return PDH_INVALID_ARGUMENT_;
+    PDH_STATUS st;
+    if ((st = copy_vb_elem(pp.machine, machine, buf_len)) != PDH_CSTATUS_VALID_DATA_ ||
+        (st = copy_vb_elem(pp.object, obj, buf_len)) != PDH_CSTATUS_VALID_DATA_ ||
+        (st = copy_vb_elem(pp.instance, inst, buf_len)) != PDH_CSTATUS_VALID_DATA_ ||
+        (st = copy_vb_elem(pp.parent, parent, buf_len)) != PDH_CSTATUS_VALID_DATA_ ||
+        (st = copy_vb_elem(pp.counter, counter, buf_len)) != PDH_CSTATUS_VALID_DATA_)
+        return st;
     return PDH_CSTATUS_VALID_DATA_;
 }
 

@@ -7369,14 +7369,8 @@ static bool wdbg_toggle_flag(std::atomic<int> &flag, const std::string &arg, con
 
 static WINAPI HRESULT tt_wdbg_dbghelp(void *client, const char *args)
 {
-    if (!client || !tt_mem_readable(client, sizeof(void *))) return (HRESULT)0x80070057u /* E_INVALIDARG */;
-    std::string a;
-    if (!wdbg_read_args(args, a)) return (HRESULT)0x80070057u;
-    char buf[512];
-    snprintf(buf, sizeof(buf),
-             "dbghelp extension v5.5.5 (%s): block chksym dh fptr homedir itoldyouso lmi lminfo omap srcfiles stack_force_ebp stackdbg sym symsrv vc7fpo\n",
-             a.empty() ? "help" : a.c_str());
-    wdbg_emit(buf);
+    /* Win11 26100 dbghelp!dbghelp returns S_OK for NULL/any args without invoking WinDbgExtensionDllInit lpOutputRoutine. */
+    (void)client; (void)args;
     return 0 /* S_OK */;
 }
 

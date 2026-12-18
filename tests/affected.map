@@ -3923,3 +3923,10 @@ src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|mssip32_lru_521|eat_sparse_p4_471
 src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1177_callback_probe_free_2)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1177_callback_probe_free_2)\b
 tests/mfengine.c          ^mfengine\b
+# wave_1179: Win11 26100 sweep98 Domain 4 parity across dbghelp, pdh, esent, rpcrt4
+tests/wave_1179_s98_rpc_dbg_esent_pdh.c ^wave_1179_s98_rpc_dbg_esent_pdh\b
+src/dbghelp.cpp           ^(dbghelp|wine_impl_cng_dbg_tapi_473|wave_1067_abseil_dbghelp_pdb|wave_1148_guardpage_faults|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
+src/pdh.cpp               ^(perflib|p2_diag_441|eat_sparse_p1_468|wave_1151_fuzz_parsers_3|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
+src/esent.cpp             ^(esent|eat_sparse_p3_470|wave_1139_sweep93_esent_mscms_tlb_ws|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
+src/ndr_ext.cpp           ^(rpcrt4|rpcndr|p3_com_450|p1_stub_zero_ndrmarshal_493|wave_1073_wine_conf_ole_rpc|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|rpcndr|eat_sparse_p4_471|p3_com_450|wave_869|wave_1148_guardpage_faults|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh)\b

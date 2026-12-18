@@ -71,8 +71,10 @@ constexpr LONG JET_errNoBackupDirectory         = -503;
 constexpr LONG JET_errBackupInProgress          = -505;
 constexpr LONG JET_errNoBackup                  = -520;
 constexpr LONG JET_errInvalidGrbit              = -900;
+constexpr LONG JET_errRunningInMultiInstanceMode = -1081;
 constexpr LONG JET_errInvalidOperation          = -1906;
 constexpr LONG JET_errOSSnapshotInvalidSequence = -2401;
+constexpr LONG JET_errOSSnapshotNotAllowed      = -2403;
 constexpr LONG JET_errOSSnapshotInvalidSnapId   = -2404;
 
 struct JET_RECPOS_ {
@@ -309,6 +311,7 @@ struct DatabaseData {
 struct EseInstance {
     ULONG_PTR handle = 0;
     std::string name;
+    bool multi_instance = false;
     bool initialized = false;
     bool service_stopped = false;
     bool backup_active = false;
@@ -912,6 +915,7 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
     auto inst = std::make_unique<EseInstance>();
     inst->handle = g_next_inst++;
     inst->name = szInstanceName ? wstr_to_utf8(szInstanceName) : "default";
+    inst->multi_instance = true;
     inst->num_params = g_global_num_params;
     inst->str_params = g_global_str_params;
     ULONG_PTR h = inst->handle;
@@ -3811,21 +3815,27 @@ static WINAPI LONG tt_JetResetCounter(ULONG_PTR sesid, ULONG cid)
 static WINAPI LONG tt_JetGetResourceParam(ULONG_PTR instance, ULONG resoper, ULONG resid, ULONG_PTR *plParam)
 {
     if (!plParam || !tt_mem_writable(plParam, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    tt::ScopedLock lk(g_ese_lock);
-    auto key = std::make_pair(resoper, resid);
-    if (instance != 0) {
-        EseInstance *inst = find_instance(instance);
-        if (!inst) return JET_errInvalidInstance;
-        auto it = inst->res_params.find(key);
-        *plParam = (it != inst->res_params.end()) ? it->second : 0;
-    } else {
-        auto it = g_global_res_params.find(key);
-        *plParam = (it != g_global_res_params.end()) ? it->second : 0;
+    if (resoper == 0 || resid == 0) return JET_errInvalidParameter;
+    ULONG_PTR val = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        auto key = std::make_pair(resoper, resid);
+        if (instance != 0) {
+            EseInstance *inst = find_instance(instance);
+            if (!inst) return JET_errInvalidInstance;
+            auto it = inst->res_params.find(key);
+            val = (it != inst->res_params.end()) ? it->second : 0;
+        } else {
+            auto it = g_global_res_params.find(key);
+            val = (it != g_global_res_params.end()) ? it->second : 0;
+        }
     }
+    *plParam = val;
     return JET_errSuccess;
 }
 static WINAPI LONG tt_JetSetResourceParam(ULONG_PTR instance, ULONG resoper, ULONG resid, ULONG_PTR lParam)
 {
+    if (resoper == 0 || resid == 0) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     auto key = std::make_pair(resoper, resid);
     if (instance != 0) {
@@ -3916,6 +3926,7 @@ static void jet_call_status(void *pfn, ULONG_PTR sesid, ULONG snp, ULONG snt, JE
 static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
 {
     (void)grbit;
+    if (!allow_default && inst_h == 0) return JET_errInvalidParameter;
     if (pfnStatus && !tt_mem_readable((const void *)pfnStatus, 1))
         return JET_errInvalidParameter;
     std::string bpath_utf8;
@@ -3997,9 +4008,17 @@ static WINAPI LONG tt_JetBeginExternalBackup(ULONG grbit)
 {
     return tt_JetBeginExternalBackupInstance(0, grbit);
 }
+static bool valid_backup_end_grbit(ULONG grbit)
+{
+    /* Must specify exactly one of JET_bitBackupEndNormal (0x1) or JET_bitBackupEndAbort (0x2); optional JET_bitBackupTruncateDone (0x100). */
+    constexpr ULONG kEndMask = 0x0001u | 0x0002u;
+    if (grbit & ~(kEndMask | 0x0100u)) return false;
+    ULONG mode = grbit & kEndMask;
+    return mode == 0x0001u || mode == 0x0002u;
+}
 static WINAPI LONG tt_JetEndExternalBackupInstance2(ULONG_PTR inst_h, ULONG grbit)
 {
-    (void)grbit;
+    if (!valid_backup_end_grbit(grbit)) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = resolve_inst_or_default(inst_h, inst_h == 0);
     if (!inst) return inst_h ? JET_errInvalidInstance : JET_errNotInitialized;
@@ -4009,16 +4028,15 @@ static WINAPI LONG tt_JetEndExternalBackupInstance2(ULONG_PTR inst_h, ULONG grbi
 }
 static WINAPI LONG tt_JetEndExternalBackupInstance(ULONG_PTR inst_h)
 {
-    return tt_JetEndExternalBackupInstance2(inst_h, 0);
+    return tt_JetEndExternalBackupInstance2(inst_h, 0x0001u /* JET_bitBackupEndNormal */);
 }
 static WINAPI LONG tt_JetEndExternalBackup(void)
 {
-    return tt_JetEndExternalBackupInstance2(0, 0);
+    return tt_JetEndExternalBackupInstance2(0, 0x0001u /* JET_bitBackupEndNormal */);
 }
 static WINAPI LONG tt_JetBeginSurrogateBackup(ULONG_PTR inst_h, ULONG lgenFirst, ULONG lgenLast, ULONG grbit)
 {
-    (void)grbit;
-    if (lgenFirst > lgenLast) return JET_errInvalidParameter;
+    if (grbit == 0 || lgenFirst > lgenLast) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = find_instance(inst_h);
     if (!inst) return JET_errInvalidInstance;
@@ -4030,7 +4048,7 @@ static WINAPI LONG tt_JetBeginSurrogateBackup(ULONG_PTR inst_h, ULONG lgenFirst,
 }
 static WINAPI LONG tt_JetEndSurrogateBackup(ULONG_PTR inst_h, ULONG grbit)
 {
-    (void)grbit;
+    if (!valid_backup_end_grbit(grbit)) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = find_instance(inst_h);
     if (!inst) return JET_errInvalidInstance;
@@ -4112,6 +4130,10 @@ static LONG jet_open_file_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *s
     if (check_inst) {
         tt::ScopedLock lk(g_ese_lock);
         if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    } else {
+        tt::ScopedLock lk(g_ese_lock);
+        for (const auto &kv : g_instances)
+            if (kv.second->multi_instance) return JET_errRunningInMultiInstanceMode;
     }
     char *up = tt_win_to_unix(futf8.c_str());
     if (!up) return JET_errFileNotFound;
@@ -4216,6 +4238,10 @@ static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szS
     if (check_inst) {
         tt::ScopedLock lk(g_ese_lock);
         if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    } else {
+        tt::ScopedLock lk(g_ese_lock);
+        for (const auto &kv : g_instances)
+            if (kv.second->multi_instance) return JET_errRunningInMultiInstanceMode;
     }
     char *usrc = tt_win_to_unix(src_s.c_str());
     if (!usrc) return JET_errNoBackupDirectory;
@@ -4310,12 +4336,15 @@ static WINAPI LONG tt_JetExternalRestore2A(char *a1, char *a2, void *a3, LONG a4
 static WINAPI LONG tt_JetOSSnapshotPrepare(ULONG_PTR *psnapId, ULONG grbit)
 {
     if (!psnapId || !tt_mem_writable(psnapId, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    tt::ScopedLock lk(g_ese_lock);
-    ULONG_PTR id = g_next_snap_id++;
-    EseSnapshot snap;
-    snap.state = EseSnapshot::PREPARED;
-    snap.grbit = grbit;
-    g_snapshots[id] = std::move(snap);
+    ULONG_PTR id = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        id = g_next_snap_id++;
+        EseSnapshot snap;
+        snap.state = EseSnapshot::PREPARED;
+        snap.grbit = grbit;
+        g_snapshots[id] = std::move(snap);
+    }
     *psnapId = id;
     return JET_errSuccess;
 }
@@ -4326,7 +4355,13 @@ static WINAPI LONG tt_JetOSSnapshotPrepareInstance(ULONG_PTR snapId, ULONG_PTR i
     auto sit = g_snapshots.find(snapId);
     if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
     if (sit->second.state != EseSnapshot::PREPARED) return JET_errOSSnapshotInvalidSequence;
-    if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    auto cit = inst->num_params.find(17 /* JET_paramCircularLog */);
+    bool circular_log = (cit != inst->num_params.end() && cit->second != 0);
+    if (inst->backup_active || inst->surrogate_backup_active ||
+        (circular_log && !(sit->second.grbit & 0x00000002u /* JET_bitCopySnapshot */)))
+        return JET_errOSSnapshotNotAllowed;
     sit->second.instances.push_back(inst_h);
     return JET_errSuccess;
 }
@@ -4375,7 +4410,10 @@ static WINAPI LONG tt_JetOSSnapshotThaw(ULONG_PTR snapId, ULONG grbit)
     auto sit = g_snapshots.find(snapId);
     if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
     if (sit->second.state != EseSnapshot::FROZEN) return JET_errOSSnapshotInvalidSequence;
-    sit->second.state = EseSnapshot::THAWED;
+    if (sit->second.grbit & 0x00000004u /* JET_bitContinueAfterThaw */)
+        sit->second.state = EseSnapshot::THAWED;
+    else
+        g_snapshots.erase(sit);
     return JET_errSuccess;
 }
 static WINAPI LONG tt_JetOSSnapshotAbort(ULONG_PTR snapId, ULONG grbit)
@@ -4467,11 +4505,12 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     }
     char *usrc = tt_win_to_unix(src_s.c_str());
     char *udst = tt_win_to_unix(dst_s.c_str());
-    if (!usrc || !udst) { free(usrc); free(udst); return JET_errFileNotFound; }
+    if (!usrc || !udst) { free(usrc); free(udst); return JET_errDatabaseNotFound; }
     std::string src_u(usrc), dst_u(udst);
     free(usrc); free(udst);
     DatabaseData db;
     LONG err = load_database_from_disk(src_u, db);
+    if (err == JET_errFileNotFound) return JET_errDatabaseNotFound;
     if (err < 0) return err;
     db.unix_path = dst_u;
     err = save_database_to_disk(db);

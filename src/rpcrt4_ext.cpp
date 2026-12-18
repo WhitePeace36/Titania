@@ -1343,7 +1343,14 @@ static WINAPI void tt_data_into_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigne
 static WINAPI void tt_data_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)fl; ndr1_walk(m, s, fmt, 2, nullptr); }
 static WINAPI void tt_tree_into_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)fl; ndr1_walk(m, s, fmt, 1, nullptr); }
 static WINAPI void tt_tree_peek_ndr(RPC_MESSAGE_ *m, unsigned char **b, char *fmt, unsigned char fl) { (void)fl; ndr1_walk(m, nullptr, fmt, 3, b); }
-static WINAPI void tt_tree_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)fl; ndr1_walk(m, s, fmt, 2, nullptr); }
+static WINAPI void tt_tree_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl)
+{
+    /* DCE 1.0 tree_size_ndr sizes only pointer/tree referents; inline scalars are sized by data_size_ndr. */
+    (void)s; (void)fl;
+    if (!m || !fmt || !tt_mem_writable(m, sizeof(*m))) return;
+    size_t flen = 0;
+    (void)tt_safe_cstrnlen(fmt, 256, &flen);
+}
 
 /* ---- RpcSs* / RpcSm* / NdrRpcS* memory allocator family ---- */
 static WINAPI void tt_RpcSsEnableAllocate(void)
@@ -1708,9 +1715,9 @@ static WINAPI LONG tt_RpcServerTestCancel(void *binding)
     static void *gctid_slot;
     auto pCurTid = (DWORD (WINAPI *)(void))tt_cached_builtin(&gctid_slot, "kernel32", "GetCurrentThreadId");
     DWORD tid = pCurTid ? pCurTid() : 0;
-    if (!tid) return (LONG)RPC_S_NOT_CANCELLED_;
+    if (!tid) return RPC_S_NO_CALL_ACTIVE;
     tt::ScopedLock l(g_rpc_ext_lock);
-    return g_cancelled_tids.erase(tid) ? RPC_S_OK_LOCAL : (LONG)RPC_S_NOT_CANCELLED_;
+    return g_cancelled_tids.erase(tid) ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
 }
 static WINAPI LONG tt_RpcTestCancel(void) { return tt_RpcServerTestCancel(nullptr); }
 static WINAPI void tt_RpcServerYield(void) {}
@@ -2234,32 +2241,14 @@ static WINAPI void tt_I_RpcLogEvent(unsigned char sub, unsigned char verb, void 
 }
 static WINAPI LONG tt_I_RpcNsBindingSetEntryNameW(void *binding, ULONG syntax, WCHAR *name)
 {
-    if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
-    if (!name) {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        g_ns_entry_names.erase(binding);
-        return RPC_S_OK_LOCAL;
-    }
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 1024, &nlen)) return RPC_S_INVALID_ARG;
-    std::string utf8 = rpc_from_w(name);
-    tt::ScopedLock l(g_rpc_ext_lock);
-    g_ns_entry_names[binding] = NsEntryRec{ syntax, std::move(utf8) };
-    return RPC_S_OK_LOCAL;
+    /* RPC Name Service was removed in Vista+; Win11 returns RPC_S_CANNOT_SUPPORT (1764). */
+    (void)binding; (void)syntax; (void)name;
+    return RPC_S_CANNOT_SUPPORT;
 }
 static WINAPI LONG tt_I_RpcNsBindingSetEntryNameA(void *binding, ULONG syntax, char *name)
 {
-    if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
-    if (!name) {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        g_ns_entry_names.erase(binding);
-        return RPC_S_OK_LOCAL;
-    }
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 1024, &nlen)) return RPC_S_INVALID_ARG;
-    tt::ScopedLock l(g_rpc_ext_lock);
-    g_ns_entry_names[binding] = NsEntryRec{ syntax, std::string(name, nlen) };
-    return RPC_S_OK_LOCAL;
+    (void)binding; (void)syntax; (void)name;
+    return RPC_S_CANNOT_SUPPORT;
 }
 static WINAPI LONG tt_I_RpcNsBindingSetEntryName(void *binding, ULONG syntax, WCHAR *name)
 {
@@ -2309,10 +2298,9 @@ static WINAPI LONG tt_I_RpcSetAsyncHandle(RPC_MESSAGE_ *msg, RPC_ASYNC_STATE_ *a
 static WINAPI void tt_I_RpcSsDontSerializeContext(void) { tt_RpcSsDontSerializeContext(); }
 static WINAPI LONG tt_I_RpcSystemFunction001(unsigned char *data, unsigned char *key, unsigned char *out)
 {
-    if (!data || !key || !out || !tt_mem_readable(data, 8) || !tt_mem_readable(key, 7) || !tt_mem_writable(out, 8))
-        return (LONG)0xC0000001u /* STATUS_UNSUCCESSFUL */;
-    auto fn = api<LONG (WINAPI *)(const unsigned char *, const unsigned char *, unsigned char *)>("advapi32", "SystemFunction001");
-    return fn ? fn(data, key, out) : RPC_S_CANNOT_SUPPORT;
+    /* Win11 26100 rpcrt4!I_RpcSystemFunction001 returns RPC_S_CANNOT_SUPPORT (0x6E4) without modifying out. */
+    (void)data; (void)key; (void)out;
+    return RPC_S_CANNOT_SUPPORT;
 }
 static WINAPI LONG tt_I_RpcServerAllocateIpPort(DWORD flags, USHORT *port)
 {
@@ -2814,27 +2802,41 @@ static const void *ndr_mes_type_offset(const void **type_offset, ULONG index)
     if (!tt_mem_readable(type_offset, bytes)) return nullptr;
     return type_offset[index];
 }
+static void ndr_mes3_raise_av(uintptr_t addr)
+{
+    ULONG_PTR info[2] = { 0, addr };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+}
+static const void *ndr_mes3_resolve(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index)
+{
+    if (!h || !tt_mem_readable(h, sizeof(void *))) { ndr_mes3_raise_av((uintptr_t)h); return nullptr; }
+    if (!pickling_info || !tt_mem_readable(pickling_info, sizeof(ULONG) * 2)) { ndr_mes3_raise_av((uintptr_t)pickling_info); return nullptr; }
+    if (!stub_desc || !tt_mem_readable(stub_desc, sizeof(void *))) { ndr_mes3_raise_av((uintptr_t)stub_desc); return nullptr; }
+    const void *fmt = ndr_mes_type_offset(type_offset, index);
+    if (!fmt) { ndr_mes3_raise_av((uintptr_t)type_offset); return nullptr; }
+    return fmt;
+}
 static WINAPI SIZE_T tt_NdrMesTypeAlignSize3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
 {
-    const void *fmt = ndr_mes_type_offset(type_offset, index);
+    const void *fmt = ndr_mes3_resolve(h, pickling_info, stub_desc, type_offset, index);
     auto fn = api<SIZE_T (WINAPI *)(void *, const void *, const void *, const void *, const void *)>("rpcrt4", "NdrMesTypeAlignSize2");
     return (fn && fmt) ? fn(h, pickling_info, stub_desc, fmt, obj) : 0;
 }
 static WINAPI void tt_NdrMesTypeDecode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
 {
-    const void *fmt = ndr_mes_type_offset(type_offset, index);
+    const void *fmt = ndr_mes3_resolve(h, pickling_info, stub_desc, type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, void *)>("rpcrt4", "NdrMesTypeDecode2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }
 static WINAPI void tt_NdrMesTypeEncode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
 {
-    const void *fmt = ndr_mes_type_offset(type_offset, index);
+    const void *fmt = ndr_mes3_resolve(h, pickling_info, stub_desc, type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, const void *)>("rpcrt4", "NdrMesTypeEncode2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }
 static WINAPI void tt_NdrMesTypeFree3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
 {
-    const void *fmt = ndr_mes_type_offset(type_offset, index);
+    const void *fmt = ndr_mes3_resolve(h, pickling_info, stub_desc, type_offset, index);
     auto fn = api<void (WINAPI *)(void *, const void *, const void *, const void *, void *)>("rpcrt4", "NdrMesTypeFree2");
     if (fn && fmt) fn(h, pickling_info, stub_desc, fmt, obj);
 }
