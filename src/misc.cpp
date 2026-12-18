@@ -575,7 +575,7 @@ constexpr DWORD OLETLS_DISABLE_OLE1DDE = 0x40, OLETLS_APARTMENTTHREADED = 0x80, 
 OleTls *ole_tls(bool make)
 {
     OleTls *o = TEB_FIELD(OleTls *, TEB_ReservedForOle);
-    if (!o && make && (o = (OleTls *)calloc(1, sizeof *o))) {
+    if (!o && make && (o = (OleTls *)tt_heap_alloc(sizeof *o, true))) {
         o->apartment_id = (DWORD)syscall(SYS_gettid);
         TEB_FIELD(OleTls *, TEB_ReservedForOle) = o;
     }
@@ -589,7 +589,7 @@ void tt_ole_tls_cleanup(void *tls)
     void *cur = TEB_FIELD(void *, TEB_ReservedForOle);
     if (cur != tls) return;
     TEB_FIELD(void *, TEB_ReservedForOle) = nullptr;
-    free(cur);
+    tt_heap_free(cur);
 }
 static LONG enter_apartment(int want, DWORD m)
 {

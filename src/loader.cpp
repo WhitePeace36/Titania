@@ -85,8 +85,48 @@ tt_module *tt_loader::tls_modules[64];
 pthread_mutex_t tt_loader::tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tls_module_count;
 static PEB_LDR_DATA *ldr_data;
-static LIST_ENTRY ldr_hash_table[32];
+static LIST_ENTRY *ldr_hash_table;
 char *tt_dll_path;   /* TITANIA_DLL_PATH */
+
+/* PEB.LoaderLock points at an RTL_CRITICAL_SECTION. The real lock is tt_loader_lock; this mirror
+ * shows its owner while DllMain and TLS callbacks run, so "do I hold the loader lock?" checks
+ * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
+struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
+static_assert(sizeof(rtl_cs) == (TT_64 ? 40 : 24), "RTL_CRITICAL_SECTION");
+struct ldr_global_mem {
+    PEB_LDR_DATA ldr;
+    LIST_ENTRY hash_table[32];
+    rtl_cs loader_lock;
+};
+static_assert(sizeof(ldr_global_mem) <= 0x1000, "ldr_global_mem fits one page");
+static ldr_global_mem *g_ldr_globals;
+static ldr_global_mem g_ldr_globals_fallback;
+static ldr_global_mem *ldr_globals(void)
+{
+    ldr_global_mem *p = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != NULL, 1)) return p;
+    void *m = tt_vm_mmap_user(0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ldr_global_mem *cand = (m && m != MAP_FAILED) ? (ldr_global_mem *)m : &g_ldr_globals_fallback;
+    cand->loader_lock = { NULL, -1, 0, NULL, NULL, 0 };
+    ldr_global_mem *exp = NULL;
+    if (__atomic_compare_exchange_n(&g_ldr_globals, &exp, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return cand;
+    if (cand != &g_ldr_globals_fallback) munmap(cand, 0x1000);
+    return exp;
+}
+static inline rtl_cs &loader_lock_mirror(void) { return ldr_globals()->loader_lock; }
+
+WCHAR *tt_ldr_dup_win_path(const char *utf8)
+{
+    WCHAR *tmp = tt_u2w(utf8, -1);
+    if (!tmp) return NULL;
+    size_t bytes = (tt_wcslen(tmp) + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (!p) return tmp;
+    memcpy(p, tmp, bytes);
+    free(tmp);
+    return p;
+}
 
 /* ------------------------------------------------------------------ module list / PEB ldr */
 
@@ -113,7 +153,9 @@ static void list_unlink(LIST_ENTRY *e)
 static void ldr_init(void)
 {
     if (ldr_data) return;
-    ldr_data = ((PEB_LDR_DATA*)calloc(1, sizeof *ldr_data));
+    ldr_global_mem *g = ldr_globals();
+    ldr_data = &g->ldr;
+    ldr_hash_table = g->hash_table;
     ldr_data->Length = sizeof *ldr_data; ldr_data->Initialized = 1;
     LIST_ENTRY *l[3] = { &ldr_data->InLoadOrderModuleList, &ldr_data->InMemoryOrderModuleList, &ldr_data->InInitializationOrderModuleList };
     for (int i = 0; i < 3; i++) l[i]->Flink = l[i]->Blink = l[i];
@@ -152,7 +194,8 @@ static void module_link(tt_module *m)
     __atomic_store_n(pp, m, __ATOMIC_RELEASE);   /* readers walk without the loader lock */
     modtab_update(m, true);
     ldr_init();
-    LDR_DATA_TABLE_ENTRY *e = ((LDR_DATA_TABLE_ENTRY*)calloc(1, sizeof *e));
+    LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)tt_heap_alloc(sizeof *e, true);
+    if (!e) e = (LDR_DATA_TABLE_ENTRY *)calloc(1, sizeof *e);
     e->DllBase = m->base; e->EntryPoint = m->entry; e->SizeOfImage = (ULONG)m->size;
     make_ustr(&e->FullDllName, m->win_path);
     const WCHAR *bn = m->win_path;
@@ -174,7 +217,7 @@ static void module_link(tt_module *m)
     e->BaseNameHashValue = ldr_hash_base_name(e->BaseDllName);
     e->LoadReason = (m->builtin || m == tt_main_module || loading_exe_imports)
                     ? (ULONG)LoadReasonStaticDependency : (ULONG)LoadReasonDynamicLoad;
-    LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)calloc(1, sizeof *dag);
+    LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
         dag->Modules.Flink = dag->Modules.Blink = &dag->Modules;
         dag->State = LdrModulesReadyToRun;
@@ -1130,6 +1173,7 @@ enum : uint32_t {
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 168u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (168 bytes used) */
+    EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1876,13 +1920,13 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     for_each_ord_forwarder(lname, [&](WORD, const char *fwd) { strings += strlen(fwd) + 1; });
     munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
-    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u);
+    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + EMPTY_IMP_RESERVE;
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
 #ifdef __x86_64__
     /* Reserve 2 extra 32-byte slots at thunk_end: shared in-image dispatcher (-64) and DllMain stub (-32). */
     size_t n_slots = n_thunks + 2u;
     uint32_t ts = (uint32_t)((n_slots * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
-    uint32_t ps = (uint32_t)(((non_fwd + 2u) * sizeof(RUNTIME_FUNCTION) + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t ps = (uint32_t)(((non_fwd + 3u) * sizeof(RUNTIME_FUNCTION) + 0xFFFu) & ~(size_t)0xFFFu);
     size_t tbl_slots = n_procs ? (ts / LAZY_THUNK) : n_thunks;
     uint32_t tbs = tbl_slots ? (uint32_t)((tbl_slots * PTR + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
     uint32_t rs = 0;
@@ -1972,6 +2016,17 @@ static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t cal
     return false;
 }
 #endif
+static inline uint32_t rdata_empty_imp_rva(const builtin_layout &L)
+{
+    return (L.dir && !L.nt_body && !L.kb_imp_rva)
+         ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - EMPTY_IMP_RESERVE) : 0u;
+}
+static inline uint32_t rdata_export_end(const builtin_layout &L)
+{
+    if (L.kb_imp_rva) return L.kb_imp_rva;
+    if (uint32_t imp = rdata_empty_imp_rva(L)) return imp;
+    return TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end;
+}
 /* Fill .rdata export directory (at L.dir_rva), .text export thunks (at L.thunk_rva), x64 .pdata (at L.pdata_rva),
  * i386 .reloc (at L.reloc_rva), and .data function table (at L.table_rva). Any output buffer may be null (for
  * size measurement / disk checksum folding). Async-signal-safe (mmap only). */
@@ -1995,7 +2050,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     char label[104];   /* the relay's "kernel32.dll!Name" */
     if (!join_str(label, sizeof label, lname, lname_has_ext(lname) ? "" : ".dll")) label[0] = 0;
     const uint32_t at = L.dir_rva;
-    const uint32_t dir_limit = TT_64 ? (L.kb_imp_rva ? L.kb_imp_rva : (L.dir_end - NT_UNWIND_RESERVE)) : L.dir_end;
+    const uint32_t dir_limit = rdata_export_end(L);
     const size_t span = dir_limit - at;
 #ifdef __x86_64__
     const uint32_t body_rva = L.body ? L.body_rva : 0;
@@ -2462,6 +2517,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
             pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
         }
+        if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
             pdata_add(L.body_rva, L.body_rva + NT_BODY_JMP + 5u);
             pdata_add(L.body_rva + K32_BODY_BTIT_OFF, L.body_rva + K32_BODY_BTIT_OFF + 33u, L.unwind_rva + 20u);
@@ -2554,8 +2610,8 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #endif
                             );
     /* the table, then .pdata/.reloc, then the thunks: whoever reads an RVA finds its thunk in place, and the thunk its function.
-     * x86-64 .data is declared IMAGE_SCN_MEM_WRITE (0xC0000040) so keep d.table writable (PROT_READ | PROT_WRITE); i386 .data is 0x40000040. */
-    constexpr int table_prot = TT_64 ? (PROT_READ | PROT_WRITE) : PROT_READ;
+     * Both x86-64 and i386 .data sections are declared writable (IMAGE_SCN_MEM_WRITE), so keep d.table PROT_READ | PROT_WRITE. */
+    constexpr int table_prot = PROT_READ | PROT_WRITE;
     if (ok) { ok = lazy_place(d.table, table, L.table_span, table_prot); table = NULL; }
     if (ok && L.pdata_span != 0) { ok = lazy_place(d.base + L.pdata_rva, pdata, L.pdata_span, PROT_READ); pdata = NULL; }
     if (ok && L.reloc_span != 0) { ok = lazy_place(d.base + L.reloc_rva, reloc, L.reloc_span, PROT_READ); reloc = NULL; }
@@ -2652,28 +2708,41 @@ static std::vector<uint8_t> user32_button_strings()
  * RT_VERSION for every one: protectors read VS_VERSION_INFO of system DLLs mapped AS_IMAGE_RESOURCE, AION 2's NCGuard),
  * identical in memory and tt_builtin_image_file.
  * Types and names in ascending id order, as the resource directory needs. Never called in a signal handler. */
+extern const uint8_t *tt_builtin_taskschd_tlb(size_t *len);
 static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_rva)
 {
-    struct rsrc_item { uint16_t type_id, name_id; std::vector<uint8_t> data; };
+    struct rsrc_item { const char *type_name; uint16_t type_id, name_id; std::vector<uint8_t> data; };
     std::vector<rsrc_item> items;
+    /* Named resource types precede numeric ID types in PE .rsrc root directories. */
+    if (!strcmp(lname, "taskschd")) {
+        size_t tlb_len = 0;
+        const uint8_t *tlb = tt_builtin_taskschd_tlb(&tlb_len);
+        if (tlb && tlb_len) items.push_back({ "TYPELIB", 0, 1, std::vector<uint8_t>(tlb, tlb + tlb_len) });
+    }
     if (!strcmp(lname, "user32")) {
-        items.push_back({ 6 /* RT_STRING */, 1, user32_core_strings() });
-        items.push_back({ 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
+        items.push_back({ nullptr, 6 /* RT_STRING */, 1, user32_core_strings() });
+        items.push_back({ nullptr, 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
     }
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
-    if (!mt.empty()) items.push_back({ 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
+    if (!mt.empty()) items.push_back({ nullptr, 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
     std::string dll = std::string(lname) + (lname_has_ext(lname) ? "" : ".dll");
     std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
-    if (!ver.empty()) items.push_back({ 16 /* RT_VERSION */, 1, std::move(ver) });
+    if (!ver.empty()) items.push_back({ nullptr, 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
 
-    /* Group consecutive items by type_id (already sorted in ascending type_id and name_id order). */
-    struct type_grp { uint16_t type_id; uint32_t first, count; uint32_t dir_off; };
+    /* Group consecutive items by type (named types first, then ascending type_id / name_id). */
+    struct type_grp { const char *type_name; uint16_t type_id; uint32_t first, count; uint32_t dir_off, str_off; };
     std::vector<type_grp> groups;
+    uint32_t n_named = 0;
     for (uint32_t i = 0; i < items.size(); i++) {
-        if (groups.empty() || groups.back().type_id != items[i].type_id)
-            groups.push_back({ items[i].type_id, i, 1, 0 });
-        else groups.back().count++;
+        bool same = !groups.empty() &&
+                    (!groups.back().type_name == !items[i].type_name) &&
+                    (items[i].type_name ? !strcmp(groups.back().type_name, items[i].type_name)
+                                        : groups.back().type_id == items[i].type_id);
+        if (!same) {
+            groups.push_back({ items[i].type_name, items[i].type_id, i, 1, 0, 0 });
+            if (items[i].type_name) n_named++;
+        } else groups.back().count++;
     }
     const uint32_t nt = (uint32_t)groups.size();
     const uint32_t ni = (uint32_t)items.size();
@@ -2682,14 +2751,23 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
     std::vector<uint32_t> name_dir(ni), entry(ni), data_off(ni);
     for (uint32_t i = 0; i < ni; i++) { name_dir[i] = at; at += 24; }
     for (uint32_t i = 0; i < ni; i++) { entry[i] = at; at += 16; }
+    for (auto &g : groups) if (g.type_name) { g.str_off = at; at += 2u + 2u * (uint32_t)strlen(g.type_name); }
     for (uint32_t i = 0; i < ni; i++) { at = (at + 15u) & ~15u; data_off[i] = at; at += (uint32_t)items[i].data.size(); }
     std::vector<uint8_t> rs(at, 0);
     auto w16 = [&](uint32_t off, uint16_t v) { memcpy(&rs[off], &v, 2); };
     auto w32 = [&](uint32_t off, uint32_t v) { memcpy(&rs[off], &v, 4); };
-    w16(14, (uint16_t)nt);   /* root NumberOfIdEntries */
+    w16(12, (uint16_t)n_named);        /* root NumberOfNamedEntries */
+    w16(14, (uint16_t)(nt - n_named)); /* root NumberOfIdEntries */
     for (uint32_t gi = 0; gi < nt; gi++) {
         const auto &g = groups[gi];
-        w32(16u + 8u * gi, g.type_id);
+        if (g.type_name) {
+            w32(16u + 8u * gi, g.str_off | 0x80000000u);
+            size_t sl = strlen(g.type_name);
+            w16(g.str_off, (uint16_t)sl);
+            for (size_t c = 0; c < sl; c++) w16(g.str_off + 2u + 2u * (uint32_t)c, (uint8_t)g.type_name[c]);
+        } else {
+            w32(16u + 8u * gi, g.type_id);
+        }
         w32(16u + 8u * gi + 4u, g.dir_off | 0x80000000u);
         w16(g.dir_off + 14u, (uint16_t)g.count);
         for (uint32_t k = 0; k < g.count; k++) {
@@ -3166,12 +3244,6 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     /* both part of the file recognition, see image_nt_off */
     nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
-    if (!L.nt_body) {   /* (all but ntdll) */
-        /* an empty list of imports, in the zeros behind the headers: hooks and overlays walk every module's, and one that does not look whether
-         * there is any read the MZ header as one */
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = TT_BUILTIN_HEADERS_SIZE - 32u;
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
-    }
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {
         IMAGE_SECTION_HEADER &h = sec[nt->FileHeader.NumberOfSections++];
@@ -3200,7 +3272,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.SizeOfInitializedData = rdata_span + L.pdata_span + L.rsrc_span + (L.reloc_rva ? L.reloc_span : 0u);
     if (L.pdata_span) add(".pdata", L.pdata_rva, L.pdata_span, L.pdata_span, 0x40000040 /* initialized data, read */, true);
 #ifndef __x86_64__
-    nt->OptionalHeader.BaseOfData = L.data_rva;
+    nt->OptionalHeader.BaseOfData = L.dir_rva;
 #endif
     if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
     if (L.reloc_rva) add(".reloc", L.reloc_rva, L.reloc_span, L.reloc_span, 0x42000040 /* initialized data, discardable, read */, true);
@@ -3213,11 +3285,12 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         add(".data", L.data_rva, data_span, data_span, 0xC0000040 /* initialized data, read, write */, true);
         nt->OptionalHeader.SizeOfInitializedData += data_span;
 #else
-        add(".data", L.data_rva, data_span, 0, 0x40000040, false);
+        add(".data", L.data_rva, data_span, 0, 0xC0000080 /* uninitialized data, read, write */, false);
+        nt->OptionalHeader.SizeOfUninitializedData = data_span;
 #endif
     }
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = L.dir_rva;
-    nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (TT_64 ? (L.kb_imp_rva ? L.kb_imp_rva : (L.dir_end - NT_UNWIND_RESERVE)) : L.dir_end) - L.dir_rva;
+    nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = rdata_export_end(L) - L.dir_rva;
 #ifdef __x86_64__
     if (L.kb_imp_rva) {
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = L.kb_imp_rva + KB_IMP_DESC_OFF;
@@ -3226,6 +3299,11 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         nt->OptionalHeader.DataDirectory[DIR_IAT].Size = (KB_NT_SLOTS + 1u) * 8u;
     }
 #endif
+    if (uint32_t empty_imp = rdata_empty_imp_rva(L)) {
+        /* 20-byte zero terminator inside .rdata so ImageRvaToSection / ImageDirectoryEntryToDataEx resolve .rdata. */
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = empty_imp;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
+    }
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size = L.pdata_span;
@@ -3920,6 +3998,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     builtin_headers(m->base, L, (uintptr_t)m->base);
+    if (dir && !L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);
+    m->relocated = ((uintptr_t)m->base != m->original_base);
     /* image memory of the module, as every DLL on Windows: VirtualQuery says MEM_IMAGE with the module as
      * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own).
      * Tag builtin regions with flags=4 atomically on registration so UnmapViewOfFile/NtUnmapViewOfSection
@@ -3934,14 +4014,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         pe_sum_at(disk_sum, L.rsrc_rva, rsrc.data(), rsrc.size());
         mprotect(rs, L.rsrc_span, PROT_READ);
     }
-    if (dir) {   /* .text [0x1000, L.text_end) is executable; x86-64 .data [L.data_rva, end) is read/write */
+    if (dir) {   /* .text [0x1000, L.text_end) is executable; .data [L.data_rva, end) is read/write on both x64 and i386 */
         tt_memory_register_flags(m->base + LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
-#ifdef __x86_64__
         if (L.data_rva) {
             const uint32_t data_span = L.table_rva + L.table_span - L.data_rva;
             tt_memory_register_flags(m->base + L.data_rva, data_span, 0x04 /* PAGE_READWRITE */, 0x1000000, m->base, 4);
         }
-#endif
 #ifdef __x86_64__
         if (L.stubs) {
             /* ntdll's (win32u's) system call stubs at the start of .text before the thunks (syscall.cpp):
@@ -4059,7 +4137,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
-            mprotect(data_pg, 0x1000, PROT_READ);
+            /* .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000080 & PAGE_READWRITE */
             extern uintptr_t tt_ntdll_fault_pc32;   /* src/seh32.cpp */
             __atomic_store_n(&tt_ntdll_fault_pc32, (uintptr_t)(at + NT_BODY_RET_OFF + 3), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_ntdll_userbp_pc, (uintptr_t)(at + NT_BODY_USERBP_OFF), __ATOMIC_RELEASE);
@@ -4092,9 +4170,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_u32_kcb_table, kcb, __ATOMIC_RELEASE);
             if (tt_peb && !*(void **)(tt_peb + PEB_KernelCallbackTable))
                 *(void **)(tt_peb + PEB_KernelCallbackTable) = kcb;
-#ifndef __x86_64__
-            mprotect(data_pg, 0x1000, PROT_READ);
-#endif
         }
 #ifndef __x86_64__
         if (L.w32_data) {
@@ -4103,7 +4178,6 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *fn_w64 = tt_syscall_wow64_transition();
             mprotect(ptrs, 0x1000, PROT_READ | PROT_WRITE);
             memcpy(ptrs, &fn_w64, sizeof fn_w64);
-            mprotect(ptrs, 0x1000, PROT_READ);
         }
 #endif
 #ifdef __x86_64__
@@ -4181,7 +4255,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s%s" : "C:\\windows\\SysWOW64\\%s%s",
              tt_builtin_in_wbem(lname_noext) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
-    m->win_path = tt_u2w(sf ? sf : wp, -1);
+    m->win_path = tt_ldr_dup_win_path(sf ? sf : wp);
     free(sf);
     m->tls_index = -1;
     m->refcount = 1;
@@ -4885,7 +4959,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         if (m && stands_for) {
             /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux
              * library next to that name); its file, and with it its Linux half, is the runtime's */
-            if (char *wp = tt_unix_to_win(stands_for)) { free(m->win_path); m->win_path = tt_u2w(wp, -1); free(wp); }
+            if (char *wp = tt_unix_to_win(stands_for)) { tt_heap_free(m->win_path); m->win_path = tt_ldr_dup_win_path(wp); free(wp); }
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         free(stands_for);
@@ -4939,10 +5013,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
                 tt_memory_unregister(m->base);
                 tt_vm_unmap(m->base, m->size);
-                if (m->ldr) free(m->ldr->DdagNode);
-                free(m->ldr);
+                if (m->ldr) tt_heap_free(m->ldr->DdagNode);
+                tt_heap_free(m->ldr);
                 free(m->unix_path);
-                free(m->win_path);
+                tt_heap_free(m->win_path);
                 module_free(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
@@ -5662,13 +5736,13 @@ static bool is_exec_page(const void *v)
 /* the return addresses into program modules (and executable memory of no module: BO4's trampolines on the heap, with
  * its region) among the stack words w[0..nw), innermost first, at most 24, appended to line; x caches sections */
 static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::string &line,
-                          const void **top_addrs = nullptr, size_t max_top = 0, size_t *n_top = nullptr)
+                          const void **top_addrs = nullptr, size_t max_top = 0, size_t *n_top = nullptr, int max_found = 24)
 {
     char c[96];
     int found = 0;
     x.base = nullptr;
     if (n_top) *n_top = 0;
-    for (size_t i = 0; i < nw && found < 24; i++) {
+    for (size_t i = 0; i < nw && found < max_found; i++) {
         const void *v = w[i];
         bool mod = false, non_builtin = false;
         bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
@@ -5780,30 +5854,44 @@ static void dump_caller_code(const void *addr)
     tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x20");
     dump_code_hex(base, p, got);
 #ifdef __x86_64__
-    /* In a forward 0xCC-preceded function dump, dump up to 4 unique boolean-init callees (+0x800) and recurse 1 level. */
+    /* In a forward 0xCC-preceded function dump, dump up to 4 unique boolean-init callees (+0x800) and recurse to depth 3. */
     if (!fwd) return;
-    uintptr_t seen[24];
-    size_t n_seen = 0;
+    uintptr_t seen[64];
+    size_t n_seen = 0, total_dumped = 0;
+    static constexpr size_t MAX_BOOL_DUMPS = 32;
     seen[n_seen++] = a;
     uintptr_t callees1[4];
     exec_ranges x{};
-    size_t n1 = scan_bool_callees(base, p, got, x, seen, n_seen, 24, callees1, 4);
-    for (size_t ci = 0; ci < n1; ci++) {
+    size_t n1 = scan_bool_callees(base, p, got, x, seen, n_seen, 64, callees1, 4);
+    for (size_t ci = 0; ci < n1 && total_dumped < MAX_BOOL_DUMPS; ci++) {
         uintptr_t t = callees1[ci];
         size_t cgot = read_fwd_code(t, buf, 0x800);
         if (!cgot) continue;
+        total_dumped++;
         tt_code_name((const void *)t, name, sizeof name);
         tt_log("  caller bool-callee %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t);
         dump_code_hex(t, buf, cgot);
         uintptr_t callees2[4];
-        size_t n2 = scan_bool_callees(t, buf, cgot, x, seen, n_seen, 24, callees2, 4);
-        for (size_t cj = 0; cj < n2; cj++) {
+        size_t n2 = scan_bool_callees(t, buf, cgot, x, seen, n_seen, 64, callees2, 4);
+        for (size_t cj = 0; cj < n2 && total_dumped < MAX_BOOL_DUMPS; cj++) {
             uintptr_t t2 = callees2[cj];
             size_t cgot2 = read_fwd_code(t2, buf, 0x800);
             if (!cgot2) continue;
+            total_dumped++;
             tt_code_name((const void *)t2, name, sizeof name);
             tt_log("  caller bool-callee2 %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t2);
             dump_code_hex(t2, buf, cgot2);
+            uintptr_t callees3[4];
+            size_t n3 = scan_bool_callees(t2, buf, cgot2, x, seen, n_seen, 64, callees3, 4);
+            for (size_t ck = 0; ck < n3 && total_dumped < MAX_BOOL_DUMPS; ck++) {
+                uintptr_t t3 = callees3[ck];
+                size_t cgot3 = read_fwd_code(t3, buf, 0x800);
+                if (!cgot3) continue;
+                total_dumped++;
+                tt_code_name((const void *)t3, name, sizeof name);
+                tt_log("  caller bool-callee3 %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t3);
+                dump_code_hex(t3, buf, cgot3);
+            }
         }
     }
 #endif
@@ -5988,16 +6076,28 @@ void tt_diag_dump_flight_recorder(const char *reason)
         const volatile sig_atomic_t *s_writing;
         const uint32_t *s_seq;
     };
-    other_slot others[16];
+    other_slot others[DIAG_SLOT_MAX];
     uint32_t n_other = 0;
     auto find_or_add = [&](uint32_t otid) -> other_slot * {
         for (uint32_t j = 0; j < n_other; j++) if (others[j].tid == otid) return &others[j];
-        if (n_other >= 16u) return nullptr;
+        if (n_other >= DIAG_SLOT_MAX) return nullptr;
         other_slot *o = &others[n_other++];
         memset(o, 0, sizeof *o);
         o->tid = otid;
         return o;
     };
+    /* Collect direct-syscall slots first so threads with direct syscall activity are never evicted by fail noise. */
+    uint32_t ns_slots = tt_diag_syscall_slot_count();
+    for (uint32_t i = 0; i < ns_slots; i++) {
+        uint32_t otid = 0, os_start = 0, os_n = 0, os_total = 0;
+        const volatile sig_atomic_t *sw = nullptr;
+        const uint32_t *sq = nullptr;
+        const tt_diag_sc_rec *sc = tt_diag_syscall_slot_peek(i, &otid, &os_start, &os_n, &os_total, &sw, &sq);
+        if (!sc || otid == tid) continue;
+        other_slot *o = find_or_add(otid);
+        if (!o) continue;
+        o->sc = sc; o->s_start = os_start; o->s_n = os_n; o->s_total = os_total; o->s_writing = sw; o->s_seq = sq;
+    }
     uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
     if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
     for (uint32_t i = 0; i < nf_slots; i++) {
@@ -6011,17 +6111,6 @@ void tt_diag_dump_flight_recorder(const char *reason)
         if (!o) continue;
         uint32_t n = total < 32u ? total : 32u;
         o->fr = r; o->f_total = total; o->f_n = n; o->f_start = total - n;
-    }
-    uint32_t ns_slots = tt_diag_syscall_slot_count();
-    for (uint32_t i = 0; i < ns_slots; i++) {
-        uint32_t otid = 0, os_start = 0, os_n = 0, os_total = 0;
-        const volatile sig_atomic_t *sw = nullptr;
-        const uint32_t *sq = nullptr;
-        const tt_diag_sc_rec *sc = tt_diag_syscall_slot_peek(i, &otid, &os_start, &os_n, &os_total, &sw, &sq);
-        if (!sc || otid == tid) continue;
-        other_slot *o = find_or_add(otid);
-        if (!o) continue;
-        o->sc = sc; o->s_start = os_start; o->s_n = os_n; o->s_total = os_total; o->s_writing = sw; o->s_seq = sq;
     }
     if (!f_n && !s_n && !n_other) return;
 
@@ -6076,6 +6165,22 @@ void tt_diag_dump_flight_recorder(const char *reason)
     }
 }
 
+/* Format up to max_frames compact guest return addresses from the current TEB stack into out. */
+void tt_format_stack_callers(char *out, size_t cap, int max_frames)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+    if (!tt_thread_has_teb() || max_frames <= 0) return;
+    uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+    if (!lo || sp < lo || sp >= hi) return;
+    size_t words = (hi - sp) / sizeof(void *);
+    if (words > 2048) words = 2048;
+    exec_ranges x;
+    std::string line;
+    stack_callers((const void *const *)sp, words, x, line, nullptr, 0, nullptr, max_frames);
+    if (!line.empty()) snprintf(out, cap, "%s", line.c_str() + (line[0] == ' ' ? 1 : 0));
+}
 /* TITANIA_DEBUG (msgbox.cpp): this thread's caller chain from a scan of its TEB stack above this frame, as
  * tt_trace_exit's: complete where the .pdata walk of SIG_STACKDUMP ends early (AoE3:DE's "Initialization Failed") */
 void tt_log_stack_callers(const char *what)
@@ -6221,6 +6326,7 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }
     tt_diag_dump_flight_recorder(what);
+    if (code) { extern void tt_diag_dump_open_files(const char *reason); tt_diag_dump_open_files(what); }
 }
 
 /* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump
@@ -6847,7 +6953,7 @@ bool tt_loader::tls_register(tt_module *m)
 /* every registered module's block (slot 0 may be filled after later ones); tls_lock held */
 static void tls_alloc_for_thread_locked(tt_thread *t)
 {
-    void **blocks = t->tls_blocks ? t->tls_blocks : ((void**)calloc(64, sizeof(void *)));
+    void **blocks = t->tls_blocks ? t->tls_blocks : (void **)tt_heap_alloc(64 * sizeof(void *), true);
     if (!blocks) return;
     for (int i = 0; i < tls_module_count; i++) {
         if (blocks[i] || !tls_modules[i]) continue;
@@ -6869,7 +6975,7 @@ static void tls_alloc_for_thread_locked(tt_thread *t)
         size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
         uint64_t want = (uint64_t)data + zero_fill + 16;
         /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
-        uint8_t *b = want <= SIZE_MAX ? (uint8_t *)calloc(1, (size_t)want) : NULL;
+        uint8_t *b = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
         if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); continue; }
         if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
         blocks[i] = b;
@@ -7044,20 +7150,16 @@ static bool init_module(tt_module *m)
     return init_module_rec(m, visiting);
 }
 
-/* PEB.LoaderLock points at an RTL_CRITICAL_SECTION. The real lock is tt_loader_lock; this mirror
- * shows its owner while DllMain and TLS callbacks run, so "do I hold the loader lock?" checks
- * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
-struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
-static_assert(sizeof(rtl_cs) == (TT_64 ? 40 : 24), "RTL_CRITICAL_SECTION");
-static rtl_cs loader_lock_mirror = { NULL, -1, 0, NULL, NULL, 0 };
 void tt_loader::loader_mirror_enter(void)
 {
     HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));   /* ClientId.UniqueThread */
-    if (!loader_lock_mirror.RecursionCount++) { loader_lock_mirror.OwningThread = me; loader_lock_mirror.LockCount = -2; }
+    rtl_cs &cs = loader_lock_mirror();
+    if (!cs.RecursionCount++) { cs.OwningThread = me; cs.LockCount = -2; }
 }
 void tt_loader::loader_mirror_leave(void)
 {
-    if (!--loader_lock_mirror.RecursionCount) { loader_lock_mirror.OwningThread = NULL; loader_lock_mirror.LockCount = -1; }
+    rtl_cs &cs = loader_lock_mirror();
+    if (!--cs.RecursionCount) { cs.OwningThread = NULL; cs.LockCount = -1; }
 }
 /* After NtTerminateProcess(NULL, code) / ExitProcess terminates a thread that was holding LdrLockLoaderLock,
  * reset both the underlying recursive mutex and its PEB.LoaderLock mirror so the surviving thread never deadlocks. */
@@ -7068,9 +7170,10 @@ void tt_loader_reset_abandoned_lock(void)
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&tt_loader_lock, &a);
     pthread_mutexattr_destroy(&a);
-    loader_lock_mirror.LockCount = -1;
-    loader_lock_mirror.RecursionCount = 0;
-    loader_lock_mirror.OwningThread = NULL;
+    rtl_cs &cs = loader_lock_mirror();
+    cs.LockCount = -1;
+    cs.RecursionCount = 0;
+    cs.OwningThread = NULL;
 }
 /* Release tt_loader_lock (and unwind active attaching modules, snapshot refs, and PEB.LoaderLock mirror)
  * if the exiting thread still owns it (e.g. ExitThread siglongjmp'd out of DllMain/TLS callback). */
@@ -7096,9 +7199,10 @@ void tt_loader_unlock_for_thread_exit(void)
         pthread_mutex_unlock(&tt_loader_lock);
         return;
     }
-    loader_lock_mirror.RecursionCount = 0;
-    loader_lock_mirror.OwningThread = NULL;
-    loader_lock_mirror.LockCount = -1;
+    rtl_cs &cs = loader_lock_mirror();
+    cs.RecursionCount = 0;
+    cs.OwningThread = NULL;
+    cs.LockCount = -1;
     while ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me)
         tt_mutex_unlock_plain(&tt_loader_lock);
 }
@@ -7133,13 +7237,13 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
 {
     if (flags & ~1u) return (NTSTATUS)0xC00000EF;
     if (!cookie) return 0;
-    if (cookie != *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)) || loader_lock_mirror.OwningThread != (HANDLE)cookie)
+    if (cookie != *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)) || loader_lock_mirror().OwningThread != (HANDLE)cookie)
         return (NTSTATUS)0xC00000F0;   /* not this thread's (or not held) */
     loader_mirror_leave();
     tt_mutex_unlock_plain(&tt_loader_lock);
     return 0;
 }
-void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror; }
+void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror(); }
 
 void tt_process_attach_module(tt_module *m)
 {

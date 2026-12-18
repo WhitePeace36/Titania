@@ -784,9 +784,9 @@ static uint8_t *thread_block_alloc(void)
 static tt_thread *thread_alloc(void)
 {
     size_t sz = (sizeof(tt_thread) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
-    void *exp = calloc(TLS_EXPANSION_SLOTS, sizeof(void *));
+    void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
-    if (!blk) { free(exp); return NULL; }
+    if (!blk) { tt_heap_free(exp); return NULL; }
     tt_nosuspend_enter();
     pthread_mutex_lock(&thread_pool_lock);
     tt_thread *t = thread_pool;
@@ -800,7 +800,7 @@ static tt_thread *thread_alloc(void)
     } else if ((t = (tt_thread *)aligned_alloc(64, sz))) memset(t, 0, sz);
     else {   /* (the block goes back the way thread_free_memory hands it on) */
         tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
-        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); free(exp); return NULL;
+        syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); tt_heap_free(exp); return NULL;
     }
     t->serial = serial;
     t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE;
@@ -830,11 +830,12 @@ static void thread_free_memory(tt_thread *t)
     extern void tt_actctx_thread_cancel(uint64_t serial);
     tt_actctx_thread_cancel(t->serial);
     uint8_t *blk = t->teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
-    free(*(void **)(t->teb + TEB_TlsExpansionSlots));
-    free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
+    tt_heap_free(*(void **)(t->teb + TEB_TlsExpansionSlots));
+    *(void **)(t->teb + TEB_TlsExpansionSlots) = NULL;
+    tt_heap_free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
     __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
-    if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
+    if (t->tls_blocks) { for (int i = 0; i < 64; i++) tt_heap_free(t->tls_blocks[i]); tt_heap_free(t->tls_blocks); t->tls_blocks = NULL; }
     free(t->init_ctx); t->init_ctx = NULL;
     if (t->owned_stack) {
         syscall(SYS_munmap, t->owned_stack, t->owned_stack_size);
@@ -1905,7 +1906,8 @@ static void *win_main_thread(void *p)
     if (steam_launcher) {
         extern void tt_steam_bridge_setup_launcher(const char *unix_exe);
         tt_steam_bridge_setup_launcher(steam_target_argc > 0 ? steam_target_argv[0] : NULL);
-        if (WCHAR *new_path = tt_u2w("C:\\Program Files (x86)\\Steam\\steam.exe", -1)) {
+        extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
+        if (WCHAR *new_path = tt_ldr_dup_win_path("C:\\Program Files (x86)\\Steam\\steam.exe")) {
             WCHAR *old_path = m->win_path;
             if (m->ldr) {
                 size_t fl = tt_wcslen(new_path);
@@ -1923,7 +1925,7 @@ static void *win_main_thread(void *p)
             }
             m->win_path = new_path;
             snprintf(m->name, sizeof m->name, "steam.exe");
-            free(old_path);
+            tt_heap_free(old_path);
         }
         if (char *su = tt_win_to_unix("C:\\Program Files (x86)\\Steam\\steam.exe")) {
             struct stat sst;

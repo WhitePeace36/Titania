@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 #include <linux/futex.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -3977,11 +3978,29 @@ static WINAPI NTSTATUS tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
     return 0;
 }
 
-static CRITICAL_SECTION g_fast_peb_lock = { (void *)(LONG_PTR)-1, -1, 0, NULL, NULL, 4000 };
-extern "C" void *tt_fast_peb_lock_ptr(void) { return &g_fast_peb_lock; }
-extern "C" void tt_fast_peb_lock_acquire(void) { tt_EnterCriticalSection(&g_fast_peb_lock); }
-extern "C" void tt_fast_peb_lock_release(void) { tt_LeaveCriticalSection(&g_fast_peb_lock); }
-extern "C" BOOLEAN tt_fast_peb_lock_try(void) { return tt_TryEnterCriticalSection(&g_fast_peb_lock) ? TRUE : FALSE; }
+static CRITICAL_SECTION g_fast_peb_lock_fallback = { (void *)(LONG_PTR)-1, -1, 0, NULL, NULL, 4000 };
+static CRITICAL_SECTION *g_fast_peb_lock_ptr;
+static CRITICAL_SECTION *fast_peb_lock(void)
+{
+    CRITICAL_SECTION *p = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != NULL, 1)) return p;
+    void *m = tt_vm_mmap_user(0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CRITICAL_SECTION *cand = (m && m != MAP_FAILED) ? (CRITICAL_SECTION *)m : &g_fast_peb_lock_fallback;
+    if (cand != &g_fast_peb_lock_fallback) {
+        cand->DebugInfo = (void *)(LONG_PTR)-1;
+        cand->LockCount = -1;
+        cand->SpinCount = 4000;
+    }
+    CRITICAL_SECTION *exp = NULL;
+    if (__atomic_compare_exchange_n(&g_fast_peb_lock_ptr, &exp, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return cand;
+    if (cand != &g_fast_peb_lock_fallback) munmap(cand, 0x1000);
+    return exp;
+}
+extern "C" void *tt_fast_peb_lock_ptr(void) { return fast_peb_lock(); }
+extern "C" void tt_fast_peb_lock_acquire(void) { tt_EnterCriticalSection(fast_peb_lock()); }
+extern "C" void tt_fast_peb_lock_release(void) { tt_LeaveCriticalSection(fast_peb_lock()); }
+extern "C" BOOLEAN tt_fast_peb_lock_try(void) { return tt_TryEnterCriticalSection(fast_peb_lock()) ? TRUE : FALSE; }
 
 static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
 {

@@ -43,10 +43,10 @@ oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
 has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
 runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
 
-# Titania's stub DLL (src/builtin_programs.cpp): no marker (the DOS header's reserved words zero, no "Titania"), one
-# .rsrc section with the version resource, no code
+# Titania's builtin image/stub DLL (src/builtin_programs.cpp): no marker (the DOS header's reserved words zero, no
+# "Titania"), has .rsrc, and was not replaced by the installer's fake mscoree.dll
 stub() { [ "$(od -An -v -tx1 -j28 -N32 "$1" | tr -d ' \n')" = "$(printf '%064d' 0)" ] && ! grep -qa Titania "$1" &&
-    grep -qa '\.rsrc' "$1" && ! grep -qa '\.text' "$1"; }
+    grep -qa '\.rsrc' "$1" && ! grep -qa 'fake _CorExeMain' "$1"; }
 # the install: unpack (/x:<new directory> /q), check the unpacked package's signature, install it, remove the directory
 P=$T/p1
 inst "$P"; rc=$?

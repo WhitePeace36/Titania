@@ -840,6 +840,54 @@ static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD 
     }
     return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f);
 }
+/* TITANIA_DEBUG >= 1: per-thread lock-free ring of the last 32 successful CreateFileW paths, dumped on MessageBox
+ * and non-zero tt_trace_exit. Static 64-slot .bss table (0 RSS when !tt_debug) with 4-byte TLS slot index. */
+static constexpr uint32_t DIAG_OPEN_SLOTS = 64, DIAG_OPEN_RING = 32;
+struct diag_open_rec { uint32_t seq, access, disp; char path[192]; };
+struct diag_open_buf { uint32_t seq; diag_open_rec ent[DIAG_OPEN_RING]; };
+static diag_open_buf diag_open_slots[DIAG_OPEN_SLOTS];
+static uint32_t diag_open_next;
+static __thread int diag_open_slot = -1;
+static WINAPI __attribute__((noinline, cold)) void diag_note_open_file(const char *path, DWORD access, DWORD disp)
+{
+    if (!path || !*path) return;
+    int slot = diag_open_slot;
+    if (slot == -1) {
+        uint32_t idx = __atomic_load_n(&diag_open_next, __ATOMIC_RELAXED);
+        if (idx < DIAG_OPEN_SLOTS) idx = __atomic_fetch_add(&diag_open_next, 1u, __ATOMIC_RELAXED);
+        slot = idx < DIAG_OPEN_SLOTS ? (int)idx : -2;
+        diag_open_slot = slot;
+    }
+    if (slot < 0) return;
+    diag_open_buf &b = diag_open_slots[slot];
+    uint32_t seq = b.seq;
+    diag_open_rec &e = b.ent[seq & (DIAG_OPEN_RING - 1u)];
+    e.seq = seq;
+    e.access = access;
+    e.disp = disp;
+    size_t len = strlen(path);
+    if (len < sizeof e.path) {
+        memcpy(e.path, path, len + 1);
+    } else {
+        memcpy(e.path, "...", 3);
+        memcpy(e.path + 3, path + (len - (sizeof e.path - 4)), sizeof e.path - 3);
+    }
+    b.seq = seq + 1;
+}
+void tt_diag_dump_open_files(const char *reason)
+{
+    if (!tt_debug || diag_open_slot < 0) return;
+    const diag_open_buf &b = diag_open_slots[diag_open_slot];
+    uint32_t total = b.seq;
+    if (!total) return;
+    uint32_t n = total < DIAG_OPEN_RING ? total : DIAG_OPEN_RING;
+    uint32_t start = total - n;
+    tt_log("recent-CreateFileW (%s, tid=%u, count=%u):\n", reason ? reason : "?", (unsigned)syscall(SYS_gettid), (unsigned)n);
+    for (uint32_t i = 0; i < n; i++) {
+        const diag_open_rec &e = b.ent[(start + i) & (DIAG_OPEN_RING - 1u)];
+        tt_log("  open #%u: %s (acc=0x%x disp=%u)\n", (unsigned)e.seq, e.path, (unsigned)e.access, (unsigned)e.disp);
+    }
+}
 static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
 {
     (void)t;
@@ -847,10 +895,18 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
     if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     bool strict_trunc = !tt_code_is_titania(tt_ntb_caller(__builtin_return_address(0)));
     static void *s_ntcf;
-    if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
-        return create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
+    if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
+        HANDLE h = create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
+        if (__builtin_expect(tt_debug && h != INVALID_HANDLE_VALUE, 0)) {
+            char *p = tt_w2u(n, -1);
+            if (p) { diag_note_open_file(p, a, d); free(p); }
+        }
+        return h;
+    }
     char *p = tt_w2u(n, -1);
     HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc);
+    if (__builtin_expect(tt_debug && h != INVALID_HANDLE_VALUE && p, 0))
+        diag_note_open_file(p, a, d);
     free(p);
     return h;
 }

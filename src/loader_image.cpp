@@ -1,6 +1,8 @@
 /* loader_image.cpp: PE headers, mapping images, the image cache, relocations, section protections (split from loader.cpp) */
 #include "loader_internal.h"
 
+extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
+
 /* ------------------------------------------------------------------ PE mapping */
 
 static int section_prot(DWORD ch)
@@ -173,7 +175,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     extern void tt_share_image_add(const void *key, const char *path);
     tt_share_image_add(base, m->unix_path);
     char *wp = module_win_path(path, m->unix_path);
-    m->win_path = tt_u2w(wp, -1); free(wp);
+    m->win_path = tt_ldr_dup_win_path(wp); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = NULL; m->tls_index = -1; m->refcount = 1;
     *err = 0;
@@ -627,7 +629,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     m->unix_path = realpath(path, NULL);
     tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
     char *wp = module_win_path(path, m->unix_path);
-    m->win_path = tt_u2w(wp, -1); free(wp);
+    m->win_path = tt_ldr_dup_win_path(wp); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = oh->AddressOfEntryPoint ? base + oh->AddressOfEntryPoint : NULL;
     m->tls_index = -1;

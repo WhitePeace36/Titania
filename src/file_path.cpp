@@ -2130,6 +2130,24 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     return find_handle(o.release());
 }
 extern void tt_code_name(const void *pc, char *out, size_t n);
+extern void tt_format_stack_callers(char *out, size_t cap, int max_frames);
+static __attribute__((noinline, cold)) void log_fff_nomatch(const char *pat, const char *dir, const char *fpat, const void *caller)
+{
+    char c[96], chain[384];
+    tt_code_name(caller, c, sizeof c);
+    tt_format_stack_callers(chain, sizeof chain, 4);
+    tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s) from %s%s%s%s\n",
+           pat, dir ? dir : "(null)", fpat ? fpat : "(null)", c,
+           chain[0] ? " [" : "", chain, chain[0] ? "]" : "");
+}
+static __attribute__((noinline, cold)) void log_fff_match(const char *pat, const char *name, const void *caller)
+{
+    char c[96], chain[384];
+    tt_code_name(caller, c, sizeof c);
+    tt_format_stack_callers(chain, sizeof chain, 4);
+    tt_log("FindFirstFileW(%s) -> %s from %s%s%s%s\n",
+           pat, name, c, chain[0] ? " [" : "", chain, chain[0] ? "]" : "");
+}
 static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
 {
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
@@ -2143,24 +2161,19 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
     if (!find_next(o.get(), name, sizeof name, &st)) {
-        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+        if (__builtin_expect(tt_debug >= 1 || tt_trace_syscalls, 0)) {
             static uint32_t fff_e;
-            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000) {
-                char c[96];
-                tt_code_name(caller, c, sizeof c);
-                tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s) from %s\n", u8pat.c_str(), o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)", c);
-            }
+            uint32_t cap = (tt_debug >= 2 || tt_trace_syscalls) ? 2000u : 256u;
+            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < cap)
+                log_fff_nomatch(u8pat.c_str(), o->u.find.dirpath, o->u.find.pattern, caller);
         }
         tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
-    if (__builtin_expect(tt_debug >= 2, 0)) {
+    if (__builtin_expect(tt_debug >= 1, 0)) {
         static uint32_t fff_ok;
-        if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64) {
-            char c[96];
-            tt_code_name(caller, c, sizeof c);
-            tt_log("FindFirstFileW(%s) -> %s from %s\n", u8pat.c_str(), name, c);
-        }
+        if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64u)
+            log_fff_match(u8pat.c_str(), name, caller);
     }
     fill_find_w(fd, name, &st);
     return find_handle(o.release());

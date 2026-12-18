@@ -1008,10 +1008,22 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
     const size_t nt = TT_BUILTIN_NT_OFF, oh = nt + 24;   /* the DOS part of every image Titania makes (Topic 578) */
     tt_builtin_dos_header(b);
     memcpy(b + nt, "PE\0\0", 4);
-    w16(nt + 4, 0x014C); w16(nt + 20, 224); w16(nt + 22, 0x2102);
-    w16(oh + 0, 0x010B); w32(oh + 28, 0x10000000); w32(oh + 32, 0x1000);
-    w32(oh + 36, TT_BUILTIN_FILE_ALIGN); w16(oh + 40, 10); w32(oh + 56, 0x1000);
-    w32(oh + 60, TT_BUILTIN_HEADERS_SIZE); w32(oh + 92, 16);
+    w16(nt + 4, 0x014C); w32(nt + 8, TT_BUILTIN_TIMESTAMP);
+    w16(nt + 20, 224); w16(nt + 22, 0x2102);
+    w16(oh + 0, 0x010B); b[oh + 2] = 14; b[oh + 3] = 20;
+    w32(oh + 28, 0x10000000); w32(oh + 32, 0x1000);
+    w32(oh + 36, TT_BUILTIN_FILE_ALIGN); w16(oh + 40, 10); w16(oh + 44, 10); w16(oh + 48, 10);
+    w32(oh + 56, 0x1000); w32(oh + 60, TT_BUILTIN_HEADERS_SIZE);
+    w16(oh + 68, 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */); w16(oh + 70, 0x0140 /* DYNAMIC_BASE | NX_COMPAT */);
+    w32(oh + 92, 16);
+    uint32_t sum = 0;
+    for (size_t i = 0; i < out.size(); i += 2) {
+        uint16_t w = (uint16_t)b[i] | ((uint16_t)b[i + 1] << 8);
+        sum += w;
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    w32(oh + 64, (sum & 0xFFFFu) + (uint32_t)out.size());
 }
 static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
 {

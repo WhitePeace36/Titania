@@ -4390,3 +4390,17 @@ src/spawn.cpp             ^wave_1232_p2p3_safety_nt_out\b
 src/ntdll_obj.cpp         ^wave_1232_p2p3_safety_nt_out\b
 src/ntdll_thread.cpp      ^wave_1232_p2p3_safety_nt_out\b
 src/ntdll.cpp             ^wave_1232_p2p3_safety_nt_out\b
+
+# wave_1231_ldr_mem_pe_diag: PEB/TEB/LDR guest memory, builtin PE integrity, TITANIA_DEBUG upgrades
+tests/wave_1231_ldr_mem_pe_diag.c ^wave_1231_ldr_mem_pe_diag\b
+src/loader.cpp            ^wave_1231_ldr_mem_pe_diag\b
+src/loader_api.cpp        ^wave_1231_ldr_mem_pe_diag\b
+src/loader_image.cpp      ^wave_1231_ldr_mem_pe_diag\b
+src/builtin_programs.cpp  ^wave_1231_ldr_mem_pe_diag\b
+src/process.cpp           ^wave_1231_ldr_mem_pe_diag\b
+src/sync.cpp              ^wave_1231_ldr_mem_pe_diag\b
+src/misc.cpp              ^wave_1231_ldr_mem_pe_diag\b
+src/file.cpp              ^wave_1231_ldr_mem_pe_diag\b
+src/file_path.cpp         ^wave_1231_ldr_mem_pe_diag\b
+src/msgbox.cpp            ^wave_1231_ldr_mem_pe_diag\b
+src/ntdll_vm.cpp          ^wave_1231_ldr_mem_pe_diag\b

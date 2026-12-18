@@ -274,8 +274,30 @@ struct unload_event_ {
 };
 static_assert(sizeof(unload_event_) == (TT_64 ? 0x68 : 0x5C), "RTL_UNLOAD_EVENT_TRACE");
 static const ULONG UNLOAD_EVENTS = 64;
-static unload_event_ unload_events[UNLOAD_EVENTS];
-static unload_event_ *unload_events_ptr;   /* NULL until the first unload, as on Windows */
+struct unload_trace_mem {
+    ULONG element_size;
+    ULONG element_count;
+    unload_event_ *events_ptr;   /* NULL until the first unload, as on Windows */
+    unload_event_ events[UNLOAD_EVENTS];
+};
+static constexpr size_t UNLOAD_TRACE_MAP_SZ = (sizeof(unload_trace_mem) + 0xFFFu) & ~(size_t)0xFFFu;
+static unload_trace_mem *g_unload_trace;
+static unload_trace_mem *unload_trace_mem_get(void)
+{
+    unload_trace_mem *p = __atomic_load_n(&g_unload_trace, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p != NULL, 1)) return p;
+    void *m = tt_vm_mmap_user(UNLOAD_TRACE_MAP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!m || m == MAP_FAILED) return NULL;
+    unload_trace_mem *cand = (unload_trace_mem *)m;
+    cand->element_size = sizeof(unload_event_);
+    cand->element_count = UNLOAD_EVENTS;
+    cand->events_ptr = NULL;
+    unload_trace_mem *exp = NULL;
+    if (__atomic_compare_exchange_n(&g_unload_trace, &exp, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return cand;
+    munmap(cand, UNLOAD_TRACE_MAP_SZ);
+    return exp;
+}
 static ULONG unload_seq;
 struct pe_unload_info {
     bool ok;
@@ -318,7 +340,9 @@ static pe_unload_info read_pe_unload_info(const uint8_t *base, size_t view_size)
 }
 static void record_unload(const tt_module *m, const pe_unload_info &pe)   /* loader lock held */
 {
-    unload_event_ *e = &unload_events[unload_seq % UNLOAD_EVENTS];
+    unload_trace_mem *ut = unload_trace_mem_get();
+    if (!ut) return;
+    unload_event_ *e = &ut->events[unload_seq % UNLOAD_EVENTS];
     memset(e, 0, sizeof *e);
     e->BaseAddress = m->base;
     e->Sequence = unload_seq++;
@@ -332,15 +356,20 @@ static void record_unload(const tt_module *m, const pe_unload_info &pe)   /* loa
     const WCHAR *name = m->win_path;
     for (const WCHAR *p = name; p && *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
     for (int i = 0; name && name[i] && i < 31; i++) e->ImageName[i] = name[i];
-    __atomic_store_n(&unload_events_ptr, &unload_events[0], __ATOMIC_RELEASE);
+    __atomic_store_n(&ut->events_ptr, &ut->events[0], __ATOMIC_RELEASE);
 }
-static WINAPI void *tt_RtlGetUnloadEventTrace(void) { return unload_events; }
+static WINAPI void *tt_RtlGetUnloadEventTrace(void)
+{
+    unload_trace_mem *ut = unload_trace_mem_get();
+    return ut ? ut->events : NULL;
+}
 static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void **trace)
 {
-    static ULONG element_size = sizeof(unload_event_), element_count = UNLOAD_EVENTS;
-    if (size) *size = &element_size;
-    if (count) *count = &element_count;
-    if (trace) *trace = &unload_events_ptr;
+    unload_trace_mem *ut = unload_trace_mem_get();
+    if (!ut) return;
+    if (size) *size = &ut->element_size;
+    if (count) *count = &ut->element_count;
+    if (trace) *trace = &ut->events_ptr;
 }
 
 extern bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out);   /* kernel32_vm.cpp */
@@ -414,7 +443,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
             tls_modules[m->tls_index] = NULL;
             pthread_mutex_lock(&tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next)
-                if (t->tls_blocks) { free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
+                if (t->tls_blocks) { tt_heap_free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
             pthread_mutex_unlock(&tt_threads_lock);
         }
         pthread_mutex_unlock(&tls_lock);
@@ -430,10 +459,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
      * MEM_PRIVATE allocations. */
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
     tt_unmap_view_local(c.base, true);
-    if (c.ldr) free(c.ldr->DdagNode);
-    free(c.ldr);
+    if (c.ldr) tt_heap_free(c.ldr->DdagNode);
+    tt_heap_free(c.ldr);
     free(c.unix_path);
-    free(c.win_path);
+    tt_heap_free(c.win_path);
 }
 /* the last references are gone: one module, or a cycle of DLLs that import each other (Windows condenses it into one
  * DDAG node). As for a node: every member's DLL_PROCESS_DETACH, dependents first, before any of them is unmapped;

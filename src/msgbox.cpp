@@ -26,6 +26,7 @@
 using namespace tt_ui;
 void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message box */
 void tt_log_stack_callers(const char *what);   /* src/loader.cpp */
+void tt_diag_dump_open_files(const char *reason);   /* src/file.cpp */
 void tt_wine_dbg_flush(void);   /* unixlib.cpp: the thread's unfinished __wine_dbg_output line */
 
 /* the button texts by ID - 1 (IDOK .. IDCONTINUE): the dialog's, MB_GetString's and user32's string bundle 51 */
@@ -338,6 +339,7 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
             /* and from a scan of the stack: that walk stops at the first frame it cannot unwind (AoE3:DE's) */
             tt_log_stack_callers("MessageBox caller stack (return addresses into program modules, innermost first):");
             tt_diag_dump_flight_recorder("MessageBox");
+            tt_diag_dump_open_files("MessageBox");
         }
         if (getenv("TITANIA_RELAY")) tt_relay_dump(300);   /* the calls that led to the message */
     }

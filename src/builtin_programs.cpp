@@ -47,6 +47,13 @@ asm(".pushsection .rodata\n.balign 16\n"
     ".popsection");
 extern "C" const uint8_t tt_stdole2_w32[], tt_stdole2_w32_end[], tt_stdole2_w64[], tt_stdole2_w64_end[];
 extern "C" const uint8_t tt_taskschd_w32[], tt_taskschd_w32_end[], tt_taskschd_w64[], tt_taskschd_w64_end[];
+const uint8_t *tt_builtin_taskschd_tlb(size_t *len)
+{
+    const uint8_t *p = TT_64 ? tt_taskschd_w64 : tt_taskschd_w32;
+    const uint8_t *e = TT_64 ? tt_taskschd_w64_end : tt_taskschd_w32_end;
+    if (len) *len = (size_t)(e - p);
+    return p;
+}
 
 extern int tt_msiexec_main(void);   /* msi_product.cpp */
 extern int tt_netsh_main(void);     /* netsh.cpp */
@@ -235,7 +242,7 @@ const char *const image_dlls[] = {
     "msdrm", "rasdlg", "msctfmonitor",
     "slbcsp", "sccbase", "gpkcsp", "netcfgx", "pwrshplugin", "wuaueng",
     "dxtrans", "wlanui", "dsquery", "sas", "wpc",
-    "chakra", "npptools",
+    "chakra", "npptools", "mscoree", "taskschd",
     "adsldpc", "d3d8thk", "ieproxy", "inseng", "msdelta",
     "olethk32", "qmgrprxy", "schedsvc", "svrapi", "wevtsvc",
 };
@@ -554,17 +561,20 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     uint8_t *fh = pe + 4;
     *(uint16_t *)fh = pe64 ? 0x8664 : 0x14C;                       /* Machine */
     *(uint16_t *)(fh + 2) = 1;                                     /* NumberOfSections */
+    *(uint32_t *)(fh + 4) = TT_BUILTIN_TIMESTAMP;                  /* TimeDateStamp */
     *(uint16_t *)(fh + 16) = pe64 ? 0xF0 : 0xE0;                   /* SizeOfOptionalHeader */
     /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE / 32BIT_MACHINE (+ DLL) */
     *(uint16_t *)(fh + 18) = (uint16_t)((pe64 ? 0x22 : 0x102) | (dll ? 0x2000 : 0));
     uint8_t *oh = fh + 20;
     *(uint16_t *)oh = pe64 ? 0x20B : 0x10B;
+    *(uint32_t *)(oh + 8) = raw;                                   /* SizeOfInitializedData */
     if (pe64) *(uint64_t *)(oh + 24) = dll ? 0x180000000ull : 0x140000000ull;   /* ImageBase */
     else *(uint32_t *)(oh + 28) = dll ? 0x10000000 : 0x400000;
     *(uint32_t *)(oh + 32) = 0x1000;                               /* SectionAlignment */
     *(uint32_t *)(oh + 36) = 0x200;                                /* FileAlignment */
-    *(uint16_t *)(oh + 40) = 6;                                    /* OS version */
-    *(uint16_t *)(oh + 48) = 6;                                    /* subsystem version */
+    *(uint16_t *)(oh + 40) = 10;                                   /* OS version */
+    *(uint16_t *)(oh + 44) = 10;                                   /* Image version */
+    *(uint16_t *)(oh + 48) = 10;                                   /* subsystem version */
     *(uint32_t *)(oh + 56) = rsrc_rva + ((raw + 0xFFF) & ~0xFFFu); /* SizeOfImage */
     *(uint32_t *)(oh + 60) = HDR;                                  /* SizeOfHeaders */
     bool native_sys = is_kernel_stub_file(file);
@@ -583,17 +593,15 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint32_t *)(sh + 20) = HDR;                                  /* PointerToRawData */
     *(uint32_t *)(sh + 36) = 0x40000040;                           /* INITIALIZED_DATA | MEM_READ */
     memcpy(b + HDR, rs.data(), rs.size());
-    if (native_sys) {
-        /* Standard Windows PE CheckSum (CheckSumMappedFile: 16-bit one's complement sum + file length; CheckSum field is 0 here) */
-        uint32_t sum = 0;
-        for (size_t i = 0; i < v.size(); i += 2) {
-            uint16_t w = (uint16_t)b[i] | ((i + 1 < v.size()) ? ((uint16_t)b[i + 1] << 8) : 0);
-            sum += w;
-            sum = (sum & 0xFFFFu) + (sum >> 16);
-        }
+    /* Standard Windows PE CheckSum (CheckSumMappedFile: 16-bit one's complement sum + file length; CheckSum field is 0 here) */
+    uint32_t sum = 0;
+    for (size_t i = 0; i < v.size(); i += 2) {
+        uint16_t w = (uint16_t)b[i] | ((i + 1 < v.size()) ? ((uint16_t)b[i + 1] << 8) : 0);
+        sum += w;
         sum = (sum & 0xFFFFu) + (sum >> 16);
-        *(uint32_t *)(oh + 64) = (sum & 0xFFFFu) + (uint32_t)v.size();
     }
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    *(uint32_t *)(oh + 64) = (sum & 0xFFFFu) + (uint32_t)v.size();
     return v;
 }
 /* the stub file name of a builtin: "msiexec.exe", "mscoree.dll" */
@@ -617,16 +625,28 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     std::vector<uint32_t> entries;
     uint32_t tree;
     std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf);
+    auto u16 = [b](size_t o) { uint16_t v; memcpy(&v, b + o, 2); return v; };
     const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
     if (!dll && want[oh + 68] == 3 && b[oh + 68] == 2) want[oh + 68] = 2;   /* a console program's GUI stub of before */
-    std::vector<size_t> vary = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes that follow the resources' */
-    if (is_kernel_stub_file(file)) vary.push_back(oh + 64);                     /* CheckSum depends on resource version bytes */
+    uint32_t raw = u32(sh + 16);
+    bool old_hdr = (u32(lf + 8) == 0 && u32(oh + 8) == 0 && u16(oh + 40) == 6 && u16(oh + 44) == 0 && u16(oh + 48) == 6);
+    if (old_hdr) {
+        /* A stub written before OSVersion 10.0 / TimeDateStamp / SizeOfInitializedData / CheckSum were populated. */
+        memset(want.data() + lf + 8, 0, 4);
+        memset(want.data() + oh + 8, 0, 4);
+        uint16_t v6 = 6, v0 = 0;
+        memcpy(want.data() + oh + 40, &v6, 2);
+        memcpy(want.data() + oh + 44, &v0, 2);
+        memcpy(want.data() + oh + 48, &v6, 2);
+    } else if (u32(oh + 8) != raw) {
+        return false;
+    }
+    std::vector<size_t> vary = { oh + 8, oh + 56, oh + 64, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes & CheckSum that follow the resources' */
     for (size_t i = 0; i < entries.size(); i++) {
         if (i) vary.push_back(HDR + entries[i]);              /* OffsetToData: after data of another size */
         vary.push_back(HDR + entries[i] + 4);                 /* Size */
     }
     std::sort(vary.begin(), vary.end());
-    uint32_t raw = u32(sh + 16);
     if (n != HDR + raw || n < HDR + tree) return false;
     for (size_t i = 0, k = 0; i < HDR + tree; i++) {   /* the headers and the resource tree */
         if (k < vary.size() && i == vary[k]) { i += 3; k++; continue; }
@@ -814,7 +834,19 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         /* the start of this image, NT headers included: up to them a DLL link wrote (one another program is
          * writing right now) has the same bytes */
         bool cut = got >= TT_BUILTIN_NT_OFF + 8 && got < want.size() && !memcmp(have.data(), want.data(), got);
-        if (!empty && !cut && !image_nt_off(have.data(), got)) return true;
+        bool old_stub = false;
+        if (!empty && !cut && !image_nt_off(have.data(), got)) {
+            const char *base = strrchr(path, '/');
+            base = base ? base + 1 : path;
+            for (const char *d : stub_dlls) {
+                size_t dn = strlen(d);
+                if (!strncasecmp(base, d, dn) && !strcasecmp(base + dn, ".dll")) {
+                    old_stub = stub_of(have.data(), got, stub_file(d, true).c_str(), true);
+                    break;
+                }
+            }
+        }
+        if (!empty && !cut && !image_nt_off(have.data(), got) && !old_stub) return true;
         ours = true;
     }
     char tmp[4200];
@@ -891,11 +923,16 @@ void tt_builtin_programs_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s.exe", sys32, pr.name);
         all &= write_stub(p, false, pr.name, false);
     }
+    /* mscoree/taskschd for this architecture are installed as full builtin PE images by tt_builtin_images_install;
+     * write the cross-arch stub only for the other directory (upgraded to a full image when that arch runs). */
     for (const char *d : stub_dlls) {
-        snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
-        all &= write_stub(p, true, d, true);
-        snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
-        all &= write_stub(p, false, d, true);
+        if (TT_64) {
+            snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
+            all &= write_stub(p, false, d, true);
+        } else {
+            snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
+            all &= write_stub(p, true, d, true);
+        }
     }
     for (const char *d : resource_dlls) {
         snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
@@ -1113,7 +1150,7 @@ bool tt_builtin_stub_file(const char *unix_path)
         size_t n = strlen(d);
         if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
     }
-    if (named) return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
+    if (named && file_is_stub(unix_path, stub_file(named, true).c_str(), true)) return true;
     for (const KernelStub &ks : kernel_stubs)
         if (!strcasecmp(base, ks.file)) return file_is_stub(unix_path, ks.file, is_dll_file(ks.file));
     for (const char *ds : driver_stubs)
