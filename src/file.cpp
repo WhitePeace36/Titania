@@ -840,31 +840,37 @@ static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD 
     }
     return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f);
 }
-/* TITANIA_DEBUG >= 1: per-thread lock-free ring of the last 32 successful CreateFileW paths, dumped on MessageBox
- * and non-zero tt_trace_exit. Static 64-slot .bss table (0 RSS when !tt_debug) with 4-byte TLS slot index. */
-static constexpr uint32_t DIAG_OPEN_SLOTS = 64, DIAG_OPEN_RING = 32;
-struct diag_open_rec { uint32_t seq, access, disp; char path[192]; };
-struct diag_open_buf { uint32_t seq; diag_open_rec ent[DIAG_OPEN_RING]; };
+/* TITANIA_DEBUG >= 1: per-thread lock-free ring of the last 128 CreateFileW / NtCreateFile / NtOpenFile /
+ * FindFirstFileW / MapViewOfFile / NtMapViewOfSection operations (success & failure), dumped (current thread +
+ * up to 8 active threads) on MessageBox and non-zero/forged-RA tt_trace_exit. Static 128-slot .bss table (0 RSS when !tt_debug). */
+static constexpr uint32_t DIAG_OPEN_SLOTS = 128, DIAG_OPEN_RING = 128;
+struct diag_open_rec { uint32_t seq, access, disp, status; char kind[12]; char path[192]; };
+struct diag_open_buf { uint32_t tid; volatile sig_atomic_t writing; uint32_t seq; diag_open_rec ent[DIAG_OPEN_RING]; };
 static diag_open_buf diag_open_slots[DIAG_OPEN_SLOTS];
 static uint32_t diag_open_next;
 static __thread int diag_open_slot = -1;
-static WINAPI __attribute__((noinline, cold)) void diag_note_open_file(const char *path, DWORD access, DWORD disp)
+WINAPI __attribute__((noinline, cold)) void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status)
 {
-    if (!path || !*path) return;
+    if (!tt_debug || !path || !*path) return;
     int slot = diag_open_slot;
     if (slot == -1) {
         uint32_t idx = __atomic_load_n(&diag_open_next, __ATOMIC_RELAXED);
         if (idx < DIAG_OPEN_SLOTS) idx = __atomic_fetch_add(&diag_open_next, 1u, __ATOMIC_RELAXED);
         slot = idx < DIAG_OPEN_SLOTS ? (int)idx : -2;
+        if (slot >= 0) __atomic_store_n(&diag_open_slots[slot].tid, (uint32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
         diag_open_slot = slot;
     }
     if (slot < 0) return;
     diag_open_buf &b = diag_open_slots[slot];
     uint32_t seq = b.seq;
     diag_open_rec &e = b.ent[seq & (DIAG_OPEN_RING - 1u)];
+    __atomic_store_n(&b.writing, 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     e.seq = seq;
     e.access = access;
     e.disp = disp;
+    e.status = status;
+    snprintf(e.kind, sizeof e.kind, "%s", kind && *kind ? kind : "open");
     size_t len = strlen(path);
     if (len < sizeof e.path) {
         memcpy(e.path, path, len + 1);
@@ -872,20 +878,82 @@ static WINAPI __attribute__((noinline, cold)) void diag_note_open_file(const cha
         memcpy(e.path, "...", 3);
         memcpy(e.path + 3, path + (len - (sizeof e.path - 4)), sizeof e.path - 3);
     }
-    b.seq = seq + 1;
+    __atomic_store_n(&b.seq, seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&b.writing, 0, __ATOMIC_RELEASE);
+}
+WINAPI __attribute__((noinline, cold)) void tt_diag_note_open_file(const char *path, DWORD access, DWORD disp)
+{
+    tt_diag_note_activity("open", path, access, disp, 0);
+}
+static void diag_log_open_rec(const char *indent, const diag_open_rec &e)
+{
+    if (!strcmp(e.kind, "open"))
+        tt_log("%sopen #%u: %s (acc=0x%x disp=%u)\n", indent, (unsigned)e.seq, e.path, (unsigned)e.access, (unsigned)e.disp);
+    else if (!strcmp(e.kind, "map"))
+        tt_log("%smap #%u: %s\n", indent, (unsigned)e.seq, e.path);
+    else if (!strcmp(e.kind, "find") || !strcmp(e.kind, "find-err"))
+        tt_log("%s%s #%u: %s (err=%u)\n", indent, e.kind, (unsigned)e.seq, e.path, (unsigned)e.status);
+    else
+        tt_log("%s%s #%u: %s (acc=0x%x disp=%u st=0x%x)\n", indent, e.kind, (unsigned)e.seq, e.path,
+               (unsigned)e.access, (unsigned)e.disp, (unsigned)e.status);
 }
 void tt_diag_dump_open_files(const char *reason)
 {
-    if (!tt_debug || diag_open_slot < 0) return;
-    const diag_open_buf &b = diag_open_slots[diag_open_slot];
-    uint32_t total = b.seq;
-    if (!total) return;
-    uint32_t n = total < DIAG_OPEN_RING ? total : DIAG_OPEN_RING;
-    uint32_t start = total - n;
-    tt_log("recent-CreateFileW (%s, tid=%u, count=%u):\n", reason ? reason : "?", (unsigned)syscall(SYS_gettid), (unsigned)n);
-    for (uint32_t i = 0; i < n; i++) {
-        const diag_open_rec &e = b.ent[(start + i) & (DIAG_OPEN_RING - 1u)];
-        tt_log("  open #%u: %s (acc=0x%x disp=%u)\n", (unsigned)e.seq, e.path, (unsigned)e.access, (unsigned)e.disp);
+    if (!tt_debug) return;
+    uint32_t cur_tid = (uint32_t)syscall(SYS_gettid);
+    uint32_t cur_total = 0;
+    if (diag_open_slot >= 0) cur_total = diag_open_slots[diag_open_slot].seq;
+    /* Collect up to 8 most-active other threads with non-empty open/map rings. */
+    struct other_open { uint32_t idx, tid, total; };
+    other_open others[8] = {};
+    uint32_t n_other = 0;
+    uint32_t n_slots = __atomic_load_n(&diag_open_next, __ATOMIC_ACQUIRE);
+    if (n_slots > DIAG_OPEN_SLOTS) n_slots = DIAG_OPEN_SLOTS;
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if ((int)i == diag_open_slot) continue;
+        const diag_open_buf &ob = diag_open_slots[i];
+        uint32_t otid = __atomic_load_n(&ob.tid, __ATOMIC_ACQUIRE);
+        if (!otid || otid == cur_tid || __atomic_load_n(&ob.writing, __ATOMIC_ACQUIRE)) continue;
+        uint32_t total = __atomic_load_n(&ob.seq, __ATOMIC_ACQUIRE);
+        if (!total) continue;
+        if (n_other < 8) {
+            others[n_other++] = { i, otid, total };
+        } else {
+            uint32_t min_j = 0;
+            for (uint32_t j = 1; j < 8; j++) if (others[j].total < others[min_j].total) min_j = j;
+            if (total > others[min_j].total) others[min_j] = { i, otid, total };
+        }
+    }
+    if (!cur_total && !n_other) return;
+    if (cur_total) {
+        const diag_open_buf &b = diag_open_slots[diag_open_slot];
+        uint32_t n = cur_total < DIAG_OPEN_RING ? cur_total : DIAG_OPEN_RING;
+        uint32_t start = cur_total - n;
+        tt_log("recent-CreateFileW (%s, tid=%u, count=%u):\n", reason ? reason : "?", (unsigned)cur_tid, (unsigned)n);
+        for (uint32_t i = 0; i < n; i++)
+            diag_log_open_rec("  ", b.ent[(start + i) & (DIAG_OPEN_RING - 1u)]);
+    } else {
+        tt_log("recent-CreateFileW (%s, tid=%u, count=0, other_threads=%u):\n",
+               reason ? reason : "?", (unsigned)cur_tid, (unsigned)n_other);
+    }
+    uint32_t other_cap = cur_total ? 32u : DIAG_OPEN_RING;
+    for (uint32_t k = 0; k < n_other; k++) {
+        const diag_open_buf &ob = diag_open_slots[others[k].idx];
+        uint32_t total = others[k].total;
+        uint32_t n = total < other_cap ? total : other_cap;
+        uint32_t start = total - n;
+        tt_log("  recent-CreateFileW (other tid=%u, count=%u):\n", (unsigned)others[k].tid, (unsigned)n);
+        for (uint32_t i = 0; i < n; i++) {
+            diag_open_rec copy;
+            memcpy(&copy, &ob.ent[(start + i) & (DIAG_OPEN_RING - 1u)], sizeof copy);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ob.writing, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&ob.seq, __ATOMIC_ACQUIRE) != total)
+                break;
+            copy.kind[sizeof(copy.kind) - 1] = '\0';
+            copy.path[sizeof(copy.path) - 1] = '\0';
+            diag_log_open_rec("    ", copy);
+        }
     }
 }
 static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
@@ -897,16 +965,24 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
         HANDLE h = create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
-        if (__builtin_expect(tt_debug && h != INVALID_HANDLE_VALUE, 0)) {
+        if (__builtin_expect(tt_debug, 0)) {
+            DWORD saved = tt_get_last_error();
             char *p = tt_w2u(n, -1);
-            if (p) { diag_note_open_file(p, a, d); free(p); }
+            if (p) {
+                tt_diag_note_activity(h != INVALID_HANDLE_VALUE ? "open" : "open-err", p, a, d, h != INVALID_HANDLE_VALUE ? 0u : (uint32_t)saved);
+                free(p);
+            }
+            tt_set_last_error(saved);
         }
         return h;
     }
     char *p = tt_w2u(n, -1);
     HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc);
-    if (__builtin_expect(tt_debug && h != INVALID_HANDLE_VALUE && p, 0))
-        diag_note_open_file(p, a, d);
+    if (__builtin_expect(tt_debug && p, 0)) {
+        DWORD saved = tt_get_last_error();
+        tt_diag_note_activity(h != INVALID_HANDLE_VALUE ? "open" : "open-err", p, a, d, h != INVALID_HANDLE_VALUE ? 0u : (uint32_t)saved);
+        tt_set_last_error(saved);
+    }
     free(p);
     return h;
 }
@@ -1808,6 +1884,26 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     nt_sync_done(st, eobj.get());
     return st;
 }
+static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(int fd, ULONG len, ULONG_PTR info, NTSTATUS st, const void *ra)
+{
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned cnt;
+    if (!tt_trace_budget(&cnt, "NtReadFile")) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96], fname[256];
+    tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    if (fd >= 0) {
+        char linkp[64];
+        snprintf(linkp, sizeof linkp, "/proc/self/fd/%d", fd);
+        ssize_t r = readlink(linkp, fname, sizeof fname - 1);
+        if (r > 0) fname[r] = '\0';
+        else snprintf(fname, sizeof fname, "(fd=%d)", fd);
+    } else {
+        snprintf(fname, sizeof fname, "(no-fd)");
+    }
+    tt_log("NtReadFile(len=%#lx, info=%#zx, st=0x%08x, file=%s) from %s\n",
+           (unsigned long)len, (size_t)info, (unsigned)st, fname, c);
+}
 static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
                                      ULONG len, LONGLONG *off, ULONG *key)
 {
@@ -1830,10 +1926,20 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
         if (::tt_mailslot_any() && ::tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) return mst;
     }
     if (has_off && off_val < 0 && off_val != -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
+    int rfd = (fobj->type == TT_OBJ_FILE) ? fobj->u.file.fd : -1;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, false, &zs)) return zs;
-    if (nt_asynchronous(fobj)) return nt_file_async(h, fobj.get(), eobj.get(), apc, apc_ctx, io, buf, len, has_off, off_val, key_val, false);
+    if (nt_asynchronous(fobj)) {
+        NTSTATUS ast = nt_file_async(h, fobj.get(), eobj.get(), apc, apc_ctx, io, buf, len, has_off, off_val, key_val, false);
+        if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || (ast != 0 && ast != (NTSTATUS)0x103)), 0)) {
+            ULONG_PTR ainfo = 0;
+            if (ast != (NTSTATUS)0x103 && tt_probe_read_range(&io->Information, sizeof ainfo, &pst))
+                memcpy(&ainfo, &io->Information, sizeof ainfo);
+            trace_large_nt_read(rfd, len, ainfo, ast, __builtin_return_address(0));
+        }
+        return ast;
+    }
     if (eobj) tt_event_reset(eobj.get());
     OVERLAPPED *pov = nt_offset(has_off, off_val, &ov);
     tt::SyncIoBlock sb(io);
@@ -1844,6 +1950,8 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
     nt_sync_done(st, eobj.get());
+    if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || st != 0), 0))
+        trace_large_nt_read(rfd, len, (ULONG_PTR)done, st, __builtin_return_address(0));
     return st;
 }
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))

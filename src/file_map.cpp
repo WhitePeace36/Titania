@@ -511,9 +511,30 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
     return h;
 }
+static __attribute__((noinline, cold)) void trace_map_view(void *p, SIZE_T n, uint64_t off, DWORD wp, int fd, bool image, const void *ra)
+{
+    extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    char linkp[64], fname[256], c[96];
+    snprintf(linkp, sizeof linkp, "/proc/self/fd/%d", fd);
+    ssize_t r = readlink(linkp, fname, sizeof fname - 1);
+    if (r > 0) fname[r] = '\0';
+    else snprintf(fname, sizeof fname, "(fd=%d)", fd);
+    if (ra) tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    else snprintf(c, sizeof c, "(internal)");
+    char desc[384];
+    snprintf(desc, sizeof desc, "%s @%p +%#zx prot=%#x from %s", fname, p, (size_t)n, (unsigned)wp, c);
+    tt_diag_note_activity("map", desc, wp, image ? 1u : 0u, 0);
+    if (tt_debug <= 1) return;
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned mv_n;
+    if (!tt_trace_budget(&mv_n, "MapViewOfFile")) return;
+    TT_TRACE("MapViewOfFile%s -> %p (%#zx, off=%#llx, prot=%#x, file=%s) from %s\n",
+             image ? "[SEC_IMAGE]" : "", p, (size_t)n, (unsigned long long)off, (unsigned)wp, fname, c);
+}
 /* TEB-free view mapping core (used by MapViewOfFileEx, NtMapViewOfSection, and hbroker TT_VM_MAP_VIEW). */
-void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
-                      DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out)
+void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
+                           DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out, const void *caller)
 {
     auto fail = [&](DWORD e) -> void * { if (err_out) *err_out = e; return NULL; };
     if (err_out) *err_out = 0;
@@ -576,6 +597,7 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
             extern void tt_memory_mark_no_change(void *alloc_base);
             tt_memory_mark_no_change(v);
         }
+        if (__builtin_expect(tt_debug >= 1, 0)) trace_map_view(v, n, off, wp, fd, true, caller);
         return v;
     }
     extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
@@ -609,10 +631,15 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
         extern void tt_memory_mark_no_change(void *alloc_base);
         tt_memory_mark_no_change(p);
     }
-    if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
+    if (__builtin_expect(tt_debug >= 1, 0)) trace_map_view(p, n, off, wp, fd, false, caller);
     return p;
 }
-static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
+void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
+                      DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out)
+{
+    return tt_map_view_raw_from(fd, sec_size, sec_prot, rsec, sec_obj, access, off, n, addr, hi_limit, err_out, nullptr);
+}
+static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -638,11 +665,18 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     }
     uint64_t sec_size = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     DWORD err = 0;
-    void *p = tt_map_view_raw(o->u.mapping.fd, sec_size, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, off, n, addr, 0, &err);
+    void *p = tt_map_view_raw_from(o->u.mapping.fd, sec_size, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, off, n, addr, 0, &err, ra);
     if (!p) tt_set_last_error(err);
     return p;
 }
-static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n) { return tt_MapViewOfFileEx(h, access, hi, lo, n, NULL); }
+static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
+{
+    return map_view_of_file_ex(h, access, hi, lo, n, addr, __builtin_return_address(0));
+}
+static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n)
+{
+    return map_view_of_file_ex(h, access, hi, lo, n, NULL, __builtin_return_address(0));
+}
 /* Unmap any mapped view (SEC_IMAGE, MEM_MAPPED, or loaded native PE MEM_IMAGE — never builtin synthetic
  * DLLs or MEM_PRIVATE) containing p (or starting at p when exact_base is true). */
 bool tt_unmap_view_local(const void *p, bool exact_base)

@@ -858,8 +858,12 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
             if (pstr.size() > 260) { pstr.resize(257); pstr += "..."; }
         }
     }
-    if (st < 0 && tt_debug)
-        tt_diag_note_fail_slow(is_open ? "open" : "file", pstr.c_str(), (uint32_t)st, caller);
+    if (tt_debug) {
+        if (st < 0)
+            tt_diag_note_fail_slow(is_open ? "open" : "file", pstr.c_str(), (uint32_t)st, caller);
+        extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
+        tt_diag_note_activity(st >= 0 ? "ntopen" : "ntopen-err", pstr.c_str(), access, disp, (uint32_t)st);
+    }
     if (!live) { tt_set_last_error(saved_err); return; }
     thread_local uint32_t count;
     constexpr uint32_t LIMIT = 2000;
@@ -881,14 +885,14 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
-    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2 || (tt_debug && st < 0), 0))
+    if (__builtin_expect(tt_trace_syscalls || tt_debug, 0))
         trace_file_open(false, oa, access, disp, opts, st, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
     NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
-    if (__builtin_expect(tt_trace_syscalls || tt_debug >= 2 || (tt_debug && st < 0), 0))
+    if (__builtin_expect(tt_trace_syscalls || tt_debug, 0))
         trace_file_open(true, oa, access, 1, opts, st, __builtin_return_address(0));
     return st;
 }
@@ -5710,7 +5714,7 @@ static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *si
 {
     return nt_free_virtual_memory_impl(p, base, size, type, true);
 }
-static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, void **tr_base, SIZE_T *tr_size)
+static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old, void **tr_base, SIZE_T *tr_size, const void *ra = nullptr)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(base, sizeof *base, &pst) ||
@@ -5744,7 +5748,8 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
         out_old = (ULONG)o;
     } else {
         DWORD o = 0;
-        NTSTATUS st = tt_virtual_protect_nt((void *)aligned_base, aligned_size, prot, &o);
+        extern NTSTATUS tt_virtual_protect_nt_from(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *caller);
+        NTSTATUS st = tt_virtual_protect_nt_from((void *)aligned_base, aligned_size, prot, &o, ra);
         if (st) {
             if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ ||
                 st == (NTSTATUS)0xC000002D /* STATUS_NOT_COMMITTED */) {
@@ -5877,7 +5882,7 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
 {
     void *tr_base = nullptr;
     SIZE_T tr_size = 0;
-    NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old, &tr_base, &tr_size);
+    NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old, &tr_base, &tr_size, __builtin_return_address(0));
     if (__builtin_expect(tt_debug && st < 0, 0))
         trace_protect_vm_fail(p, tr_base, tr_size, prot, st, __builtin_return_address(0));
     if (__builtin_expect(tt_debug >= 2 && tr_base != nullptr, 0))
@@ -6353,14 +6358,17 @@ static __attribute__((noinline, cold)) void trace_open_key(HANDLE root, const st
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    thread_local uint32_t count;
-    if (count++ >= 2000) return;
     DWORD saved_err = tt_get_last_error();
+    std::string s = utf8(sub);
+    if (s.size() > 260) { s.resize(257); s += "..."; }
+    if (st < 0 && tt_debug)
+        tt_diag_note_fail_slow("reg-ntopen", s.c_str(), (uint32_t)st, caller);
+    if (tt_debug < 2) { tt_set_last_error(saved_err); return; }
+    thread_local uint32_t count;
+    if (count++ >= 2000) { tt_set_last_error(saved_err); return; }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
-    std::string s = utf8(sub);
-    if (s.size() > 260) { s.resize(257); s += "..."; }
     tt_log("NtOpenKey(root=%p, path=%s, access=0x%x) -> 0x%x from %s\n", root, s.c_str(), (unsigned)access, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
@@ -6388,7 +6396,7 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
             extern bool tt_privilege_enabled(DWORD luid);
             if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
                 tt_handle_close(h);
-                if (__builtin_expect(tt_debug >= 2 && caller_ra, 0)) trace_open_key(root, sub, access, ST_ACCESS_DENIED, caller_ra);
+                if (__builtin_expect(tt_debug && caller_ra, 0)) trace_open_key(root, sub, access, ST_ACCESS_DENIED, caller_ra);
                 return ST_ACCESS_DENIED;
             }
         }
@@ -6396,7 +6404,7 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         memcpy(out, &h, sizeof h);
     }
     NTSTATUS_ res = reg_status(e);
-    if (__builtin_expect(tt_debug >= 2 && caller_ra, 0)) trace_open_key(root, sub, access, res, caller_ra);
+    if (__builtin_expect((tt_debug >= 2 || (tt_debug && res < 0)) && caller_ra, 0)) trace_open_key(root, sub, access, res, caller_ra);
     return res;
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
@@ -6519,8 +6527,6 @@ static __attribute__((noinline, cold)) void trace_query_value(HANDLE k, const UN
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    thread_local uint32_t count;
-    if (count++ >= 2000) return;
     DWORD saved_err = tt_get_last_error();
     extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -6535,13 +6541,20 @@ static __attribute__((noinline, cold)) void trace_query_value(HANDLE k, const UN
     std::string ks = utf8(kp), vs = utf8(vn);
     if (ks.size() > 260) { ks.resize(257); ks += "..."; }
     if (vs.size() > 260) { vs.resize(257); vs += "..."; }
+    if (st < 0 && tt_debug) {
+        std::string detail = ks + "\\" + vs;
+        tt_diag_note_fail_slow("reg-ntval", detail.c_str(), (uint32_t)st, caller);
+    }
+    if (tt_debug < 2) { tt_set_last_error(saved_err); return; }
+    thread_local uint32_t count;
+    if (count++ >= 2000) { tt_set_last_error(saved_err); return; }
     tt_log("NtQueryValueKey(%p %s%s, name=%s, class=%d) -> 0x%x from %s\n", k, roots[(unsigned)hive < 5 ? hive : 3], ks.c_str(), vs.c_str(), cls, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
 static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS_ st = nt_query_value_key_impl(k, name, cls, buf, len, ret, true);
-    if (__builtin_expect(tt_debug >= 2, 0)) trace_query_value(k, name, cls, st, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug >= 2 || (tt_debug && st < 0), 0)) trace_query_value(k, name, cls, st, __builtin_return_address(0));
     return st;
 }
 /* NtQueryLicenseValue: a value of the license policy, which Windows keeps as one blob in

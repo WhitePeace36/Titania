@@ -1476,7 +1476,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
  * pass so concurrent VEH threads never serialize and the common 1-handler case takes one rdlock + zero
  * unlock-path locks (lock-free CAS in veh_drop_ref). Unlinks only when refs drops to 0 under wrlock
  * (matching Win11 RtlpRemoveVectoredHandler); removed guards against double-remove stealing a live ref. */
-static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
     struct entry { veh *v; uint64_t id; };
@@ -1522,6 +1522,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     typedef LONG (WINAPI *veh_tramp_t)(veh_fn, EXCEPTION_POINTERS *, uintptr_t);
     veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     LONG r = 0;
+    void *last_fn = nullptr;
     for (size_t i = 0; i < k && !r; i++) {
         veh *cur = NULL;
         veh_fn fn = NULL;
@@ -1545,10 +1546,14 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
         uintptr_t ucall_slot[3];
         tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
-        if (fn && ((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
+        if (fn) {
+            last_fn = (void *)fn;
+            if (((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
+        }
         tt_unix_call_unpause(ucall_slot);
         veh_calls.leave(vsp, pushed, head, cur, snap[i].id);
     }
+    if (handled_fn_out) *handled_fn_out = last_fn;
     if (snap != stack_snap) free(snap);
     return r;
 }
@@ -2196,6 +2201,23 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
 /* Runs on the faulting thread's stack, as Windows' KiUserExceptionDispatcher does: the vectored handlers get as little of
  * it below the fault as there (Go keeps 4 KB under each goroutine's stack guard for that and throws "exception dispatched
  * below goroutine stack bottom" past it; bug: the walk's contexts made this frame 7 KB). The walk is dispatch_frames. */
+static __attribute__((noinline, cold)) void trace_veh_disp(DWORD code, DWORD64 orig_rip, const CONTEXT *ctx, const void *handler, LONG veh_r)
+{
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned veh_disp_n;
+    if (!tt_trace_budget(&veh_disp_n, "VEH disposition")) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    char fn0[96], fn1[96], hnm[96];
+    tt_code_name((const void *)orig_rip, fn0, sizeof fn0);
+    tt_code_name((const void *)ctx->Rip, fn1, sizeof fn1);
+    tt_code_name(handler, hnm, sizeof hnm);
+    tt_log("VEH 0x%08x at 0x%llx (%s) handler=%s -> disp=%ld (%s) Rip=0x%llx (%s) rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx\n",
+           (unsigned)code, (unsigned long long)orig_rip, fn0, hnm, (long)veh_r,
+           veh_r == -1 ? "CONTINUE_EXECUTION" : "CONTINUE_SEARCH",
+           (unsigned long long)ctx->Rip, fn1,
+           (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
+           (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx);
+}
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
     tt_exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0),
@@ -2223,7 +2245,13 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         bt_guard.pop();
         tt_RtlRestoreContext(orig, NULL);
     }
-    if (call_veh(&veh_list, rec, orig) == -1) {
+    void *veh_hit = nullptr;
+    LONG veh_r = call_veh(&veh_list, rec, orig, &veh_hit);
+    if (__builtin_expect(tt_debug >= 2 && veh_hit &&
+            (rec->ExceptionCode == 0xC0000096u || rec->ExceptionCode == 0x80000003u ||
+             rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
+        trace_veh_disp(rec->ExceptionCode, orig_rip, orig, veh_hit, veh_r);
+    if (veh_r == -1) {
         call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         bt_guard.pop();

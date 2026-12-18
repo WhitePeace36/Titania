@@ -4644,6 +4644,21 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 
 /* ------------------------------------------------------------------ exports */
 
+static WINAPI __attribute__((noinline, cold)) void diag_reg_fail_w(const char *kind, const char16_t *s, LONG err, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    char buf[96];
+    size_t p = 0;
+    if (s) {
+        for (; s[p] && p + 1 < sizeof buf; p++) {
+            char16_t ch = s[p];
+            buf[p] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        }
+    }
+    buf[p] = '\0';
+    tt_diag_note_fail_slow(kind, p ? buf : "(default)", (uint32_t)err, caller);
+}
 static LONG reflection_key(HANDLE k);
 static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out)
 {
@@ -4655,7 +4670,9 @@ static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam,
         return ERROR_INVALID_PARAMETER;
     }
     LONG r = open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
-    return r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
+    LONG res = r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
+    if (__builtin_expect(tt_debug && res != ERROR_SUCCESS, 0)) diag_reg_fail_w("reg-open", ssub.s, res, __builtin_return_address(0));
+    return res;
 }
 static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out)
 {
@@ -4669,7 +4686,9 @@ static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, 
     }
     u16 s = from_a(sub);
     LONG r = open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
-    return r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
+    LONG res = r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
+    if (__builtin_expect(tt_debug && res != ERROR_SUCCESS, 0)) diag_reg_fail_w("reg-open", sub ? s.c_str() : nullptr, res, __builtin_return_address(0));
+    return res;
 }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
@@ -4776,8 +4795,25 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
 }
 static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERROR_SUCCESS; }
 
-static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { if (res) return ERROR_INVALID_PARAMETER; Str sn(n); TT_REG_CALL_ARGS(sn.ok); return query_value(k, sn.s, t, d, l, false); }
-static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { if (res) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(n)); u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l)
+{
+    if (res) return ERROR_INVALID_PARAMETER;
+    Str sn(n); TT_REG_CALL_ARGS(sn.ok);
+    LONG r = query_value(k, sn.s, t, d, l, false);
+    if (__builtin_expect(tt_debug && r != ERROR_SUCCESS && r != ERROR_MORE_DATA, 0))
+        diag_reg_fail_w("reg-val", sn.s, r, __builtin_return_address(0));
+    return r;
+}
+static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l)
+{
+    if (res) return ERROR_INVALID_PARAMETER;
+    TT_REG_CALL_ARGS(str_ok(n));
+    u16 s = from_a(n);
+    LONG r = query_value(k, n ? s.c_str() : nullptr, t, d, l, true);
+    if (__builtin_expect(tt_debug && r != ERROR_SUCCESS && r != ERROR_MORE_DATA, 0))
+        diag_reg_fail_w("reg-val", n ? s.c_str() : nullptr, r, __builtin_return_address(0));
+    return r;
+}
 static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l, bool ansi)
 {
     DWORD n = l ? (DWORD)*l : 0;

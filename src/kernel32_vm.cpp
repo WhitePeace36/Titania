@@ -3200,11 +3200,11 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     uintptr_t start = (sp >= lo && sp < hi) ? sp : (hi - lo > MAX_SCAN ? hi - MAX_SCAN : lo);
     uintptr_t end = (sp >= lo && sp < hi && hi - start > MAX_SCAN) ? start + MAX_SCAN : hi;
     const void *buf[1024 / sizeof(void *)], *prev = nullptr;
-    const void *frame_pcs[8] = {};
-    char frames[768];
+    const void *frame_pcs[10] = {};
+    char frames[1024];
     size_t pos = 0;
     int found = 0;
-    for (uintptr_t cur = start; cur < end && found < 8; ) {
+    for (uintptr_t cur = start; cur < end && found < 10; ) {
         size_t chunk = std::min<size_t>(sizeof buf, end - cur);
         size_t to_page = 0x1000 - (cur & 0xFFF);
         if (chunk > to_page) chunk = to_page;
@@ -3212,10 +3212,12 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
         if (got <= 0) break;
         size_t nw = (size_t)got / sizeof(void *);
-        for (size_t i = 0; i < nw && found < 8; i++) {
+        for (size_t i = 0; i < nw && found < 10; i++) {
             const void *v = buf[i];
             if ((uintptr_t)v < 0x10000 || v == prev) continue;
-            if (!tt::with_module_by_addr(v, [](tt_module *m) { return m && !m->builtin; })) continue;
+            if (!tt::with_module_by_addr(v, [&](tt_module *m) {
+                    return m && !m->builtin && (size_t)((const uint8_t *)v - m->base) >= 0x1000u;
+                })) continue;
             MEMORY_BASIC_INFORMATION mbi = {};
             DWORD err = 0;
             if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0)) continue;
@@ -3236,6 +3238,9 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     int npcs = 0;
     auto add_pc = [&](const void *p) {
         if ((uintptr_t)p < 0x10000 || npcs >= 4) return;
+        if (tt::with_module_by_addr(p, [&](tt_module *m) {
+                return m && (size_t)((const uint8_t *)p - m->base) < 0x1000u;
+            })) return;
         for (int j = 0; j < npcs; j++) if (pcs[j] == p) return;
         pcs[npcs++] = p;
     };
@@ -3272,6 +3277,39 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         for (size_t k = 0; k < cnt && lp + 20 < sizeof line; k++)
             lp += (size_t)snprintf(line + lp, sizeof line - lp, " %p", (void *)sw[k]);
         tt_log("  vp sp[%p]:%s\n", (void *)start, line);
+    }
+    if (tt_debug >= 2 && !(old_prot & 0xF0u) && (prot & 0xF0u) && !(prot & 0x100u)) {
+        static uint32_t vp_buf_n;
+        if (__atomic_fetch_add(&vp_buf_n, 1u, __ATOMIC_RELAXED) < 16u) {
+            uint8_t hbuf[0x200];
+            uintptr_t ba = (uintptr_t)addr;
+            size_t want = sizeof hbuf;
+            size_t first = 0x1000u - (size_t)(ba & 0xFFFu);
+            if (first > want) first = want;
+            size_t second = want - first;
+            struct iovec bl0 = { hbuf, first }, br0 = { (void *)ba, first };
+            ssize_t g0 = process_vm_readv(getpid(), &bl0, 1, &br0, 1, 0);
+            size_t got = g0 > 0 ? (size_t)g0 : 0;
+            if (got == first && second) {
+                struct iovec bl1 = { hbuf + first, second }, br1 = { (void *)(ba + first), second };
+                ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
+                if (g1 > 0) got += (size_t)g1;
+            }
+            if (got) {
+                static const char hx[] = "0123456789abcdef";
+                tt_log("  vp buf %p [+0..+0x%zx]:\n", addr, got);
+                for (size_t off = 0; off < got; off += 32) {
+                    size_t n = got - off < 32 ? got - off : 32;
+                    char row[65];
+                    for (size_t k = 0; k < n; k++) {
+                        row[k * 2] = hx[hbuf[off + k] >> 4];
+                        row[k * 2 + 1] = hx[hbuf[off + k] & 0xF];
+                    }
+                    row[n * 2] = '\0';
+                    tt_log("    0x%lx: %s\n", (unsigned long)(ba + off), row);
+                }
+            }
+        }
     }
 }
 static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr)
@@ -3465,6 +3503,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     return tt_virtual_protect_nt_impl(addr, size, prot, old, false);
+}
+NTSTATUS tt_virtual_protect_nt_from(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *caller)
+{
+    return tt_virtual_protect_nt_impl(addr, size, prot, old, false, caller);
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)
 {

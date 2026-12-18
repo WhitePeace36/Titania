@@ -34,6 +34,9 @@
 #include <vector>
 #include <new>
 
+extern void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
+                                  DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out, const void *caller);
+
 struct tt_awe_map_op {
     void *va;
     size_t size;
@@ -641,7 +644,7 @@ void forget_image_view_meta(const void *base)
     }
 }
 
-NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot, uintptr_t hi_limit = 0, SIZE_T commit = 0)
+NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot, uintptr_t hi_limit = 0, SIZE_T commit = 0, const void *caller = nullptr)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
     if (is_pseudo_handle(sec, true)) return ST_OBJECT_TYPE_MISMATCH;
@@ -722,7 +725,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         if (!(rsec = tt_memory_file_view_section(o->u.mapping.fd, vis, std::min<uint64_t>(total, (uint64_t)st.st_size),
                                                  (o->u.mapping.prot & SEC_COMMIT) != 0))) return ST_NO_MEMORY;
     }
-    void *p = tt_map_view_raw(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
+    void *p = ::tt_map_view_raw_from(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err, caller);
     if (file_rsv) tt_memory_section_put(rsec);   /* the view holds its own reference */
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     SIZE_T mapped_sz = page_up(n);
@@ -1123,7 +1126,7 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     uintptr_t hi = 0;
     NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER :
                   !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
-                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit);
+                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit, __builtin_return_address(0));
     /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
      * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {

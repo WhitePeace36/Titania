@@ -254,12 +254,53 @@ static void test_pe_layout_and_checksum(void)
                       (unsigned long)hsum, (unsigned long)csum, (unsigned long)nt->OptionalHeader.CheckSum);
             }
 #ifdef _WIN64
-            /* Verify disk == memory parity across .text, .rdata, .pdata, .rsrc */
+            /* Verify disk == memory parity across .text, .rdata, .pdata, .rsrc (skipping snapped read-only .rdata IAT
+             * declared by IMAGE_DIRECTORY_ENTRY_IAT, whose slots are validated individually as live ntdll VAs). */
+            IMAGE_DATA_DIRECTORY iat = fnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+            IMAGE_DATA_DIRECTORY miat = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT];
+            CHECK(iat.VirtualAddress == miat.VirtualAddress && iat.Size == miat.Size,
+                  "%s DIR_IAT disk (%#lx/%#lx) != mem (%#lx/%#lx)", dlls[i],
+                  (unsigned long)iat.VirtualAddress, (unsigned long)iat.Size,
+                  (unsigned long)miat.VirtualAddress, (unsigned long)miat.Size);
+            HMODULE nt_mod = GetModuleHandleA("ntdll.dll");
+            ULONG_PTR nt_lo = (ULONG_PTR)nt_mod;
+            ULONG_PTR nt_hi = nt_lo + ((const IMAGE_NT_HEADERS *)((const BYTE *)nt_mod + ((const IMAGE_DOS_HEADER *)nt_mod)->e_lfanew))->OptionalHeader.SizeOfImage;
             const IMAGE_SECTION_HEADER *fsec = IMAGE_FIRST_SECTION(fnt);
             for (WORD s = 0; s < fnt->FileHeader.NumberOfSections; s++) {
-                if (!fsec[s].SizeOfRawData || (fsec[s].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
-                CHECK(memcmp(f + fsec[s].PointerToRawData, b + fsec[s].VirtualAddress, fsec[s].SizeOfRawData) == 0,
-                      "%s section %.8s disk != memory", dlls[i], (const char *)fsec[s].Name);
+                DWORD raw = fsec[s].SizeOfRawData;
+                if (!raw || (fsec[s].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+                DWORD sec_lo = fsec[s].VirtualAddress, sec_hi = sec_lo + raw;
+                if (iat.VirtualAddress && iat.Size && iat.VirtualAddress >= sec_lo && iat.VirtualAddress + iat.Size <= sec_hi) {
+                    DWORD pre = iat.VirtualAddress - sec_lo;
+                    DWORD post_off = iat.VirtualAddress + iat.Size - sec_lo;
+                    CHECK((!pre || memcmp(f + fsec[s].PointerToRawData, b + sec_lo, pre) == 0) &&
+                          (post_off >= raw || memcmp(f + fsec[s].PointerToRawData + post_off, b + sec_lo + post_off, raw - post_off) == 0),
+                          "%s section %.8s disk != memory outside DIR_IAT", dlls[i], (const char *)fsec[s].Name);
+                    CHECK(iat.Size >= 16 && (iat.Size % 8) == 0, "%s DIR_IAT bad size %#lx", dlls[i], (unsigned long)iat.Size);
+                    IMAGE_DATA_DIRECTORY imp = fnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+                    CHECK(imp.VirtualAddress >= sec_lo && imp.VirtualAddress + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= sec_hi,
+                          "%s DIR_IMPORT outside section %.8s", dlls[i], (const char *)fsec[s].Name);
+                    if (imp.VirtualAddress >= sec_lo && imp.VirtualAddress + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= sec_hi) {
+                        const IMAGE_IMPORT_DESCRIPTOR *desc = (const IMAGE_IMPORT_DESCRIPTOR *)(b + imp.VirtualAddress);
+                        CHECK(desc->FirstThunk == iat.VirtualAddress, "%s DIR_IMPORT FirstThunk=%#lx != DIR_IAT=%#lx",
+                              dlls[i], (unsigned long)desc->FirstThunk, (unsigned long)iat.VirtualAddress);
+                    }
+                    DWORD nslots = iat.Size / 8;
+                    for (DWORD k = 0; k < nslots; k++) {
+                        ULONG_PTR mv = 0, fv = 0;
+                        memcpy(&mv, b + iat.VirtualAddress + k * 8, 8);
+                        memcpy(&fv, f + fsec[s].PointerToRawData + pre + k * 8, 8);
+                        if (k + 1 == nslots)
+                            CHECK(mv == 0 && fv == 0, "%s IAT terminator[%lu] non-zero", dlls[i], (unsigned long)k);
+                        else
+                            CHECK(mv >= nt_lo && mv < nt_hi && fv >= sec_lo && fv < sec_hi,
+                                  "%s IAT[%lu] bad mem=%#llx disk=%#llx", dlls[i], (unsigned long)k,
+                                  (unsigned long long)mv, (unsigned long long)fv);
+                    }
+                } else {
+                    CHECK(memcmp(f + fsec[s].PointerToRawData, b + sec_lo, raw) == 0,
+                          "%s section %.8s disk != memory", dlls[i], (const char *)fsec[s].Name);
+                }
             }
 #endif
             VirtualFree(f, 0, MEM_RELEASE);

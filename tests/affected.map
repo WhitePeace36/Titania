@@ -4486,3 +4486,17 @@ src/rtl.cpp               ^wave_1237_conf_core_reg\b
 src/sync.cpp              ^wave_1237_conf_core_reg\b
 src/threadpool.cpp        ^wave_1237_conf_core_reg\b
 src/urlmon.cpp            ^wave_1237_conf_core_reg\b
+# wave_1240: kernelbase.dll .rdata IAT parity + general TITANIA_DEBUG=2 diagnostics
+tests/wave_1240_kb_rdata_diag_v2.c ^wave_1240_kb_rdata_diag_v2\b
+tests/ntdll_wave1_530.c   ^ntdll_wave1_530\b
+src/loader.cpp            ^(wave_1240_kb_rdata_diag_v2|ntdll_wave1_530|wave_1221_mt_flight_callee2|wave_1231_ldr_mem_pe_diag)\b
+src/syscall.cpp           ^(wave_1240_kb_rdata_diag_v2|syscall|wave_1221_mt_flight_callee2)\b
+src/file_path.cpp         ^(wave_1240_kb_rdata_diag_v2|wave_1221_mt_flight_callee2|wave_1231_ldr_mem_pe_diag|files)\b
+src/file.cpp              ^(wave_1240_kb_rdata_diag_v2|wave_1231_ldr_mem_pe_diag|wave_1235_ldr_lifecycle_hooks|files)\b
+src/ntdll.cpp             ^(wave_1240_kb_rdata_diag_v2|ntdll_wave1_530|files)\b
+src/file_map.cpp          ^(wave_1240_kb_rdata_diag_v2|files)\b
+src/seh.cpp               ^(wave_1240_kb_rdata_diag_v2|seh)\b
+src/seh32.cpp             ^(wave_1240_kb_rdata_diag_v2|seh)\b
+src/kernel32_vm.cpp       ^(wave_1240_kb_rdata_diag_v2|wave_1233_hotpath_perf_debug)\b
+src/ntdll_vm.cpp          ^(wave_1240_kb_rdata_diag_v2|vm|files)\b
+src/registry.cpp          ^(wave_1240_kb_rdata_diag_v2|registry)\b

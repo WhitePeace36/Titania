@@ -171,7 +171,7 @@ static ULONG remove_veh(veh *head, void *h)
     pthread_rwlock_unlock(&veh_lock);
     return 0;
 }
-static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
     struct entry { veh *v; uint64_t id; };
@@ -206,6 +206,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
     if (!first_v) return 0;
     EXCEPTION_POINTERS ep = { rec, ctx };
     LONG r = 0;
+    void *last_fn = nullptr;
     for (size_t i = 0; i < k && !r; i++) {
         veh *cur = NULL;
         veh_fn fn = NULL;
@@ -227,9 +228,13 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
         }
         uintptr_t vsp = (uintptr_t)&cur;
         bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
-        if (fn && fn(&ep) == -1) r = -1;
+        if (fn) {
+            last_fn = (void *)fn;
+            if (fn(&ep) == -1) r = -1;
+        }
         veh_calls.leave(vsp, pushed, head, cur, snap[i].id);
     }
+    if (handled_fn_out) *handled_fn_out = last_fn;
     if (snap != stack_snap) free(snap);
     return r;
 }
@@ -639,6 +644,22 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, cons
     return r;
 }
 
+static __attribute__((noinline, cold)) void trace_veh_disp32(DWORD code, DWORD orig_eip, const CONTEXT *ctx, const void *handler, LONG veh_r)
+{
+    extern bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned veh_disp_n;
+    if (!tt_trace_budget(&veh_disp_n, "VEH disposition")) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    char fn0[96], fn1[96], hnm[96];
+    tt_code_name((const void *)(uintptr_t)orig_eip, fn0, sizeof fn0);
+    tt_code_name((const void *)(uintptr_t)ctx->Eip, fn1, sizeof fn1);
+    tt_code_name(handler, hnm, sizeof hnm);
+    tt_log("VEH 0x%08x at 0x%x (%s) handler=%s -> disp=%ld (%s) Eip=0x%x (%s) eax=0x%x ecx=0x%x edx=0x%x ebx=0x%x\n",
+           (unsigned)code, (unsigned)orig_eip, fn0, hnm, (long)veh_r,
+           veh_r == -1 ? "CONTINUE_EXECUTION" : "CONTINUE_SEARCH",
+           (unsigned)ctx->Eip, fn1,
+           (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx);
+}
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
     tt_exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0),
@@ -671,7 +692,14 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
     if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
-    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    DWORD orig_eip = ctx->Eip;
+    void *veh_hit = nullptr;
+    LONG veh_r = call_veh(&veh_list, rec, ctx, &veh_hit);
+    if (__builtin_expect(tt_debug >= 2 && veh_hit &&
+            (rec->ExceptionCode == 0xC0000096u || rec->ExceptionCode == 0x80000003u ||
+             rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
+        trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
+    if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */

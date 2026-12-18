@@ -5922,16 +5922,20 @@ static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::
 {
     char c[96];
     int found = 0;
+    const void *prev_v = nullptr;
     x.base = nullptr;
     if (n_top) *n_top = 0;
     for (size_t i = 0; i < nw && found < max_found; i++) {
         const void *v = w[i];
-        bool mod = false, non_builtin = false;
+        if (v == prev_v) continue;
+        bool mod = false, non_builtin = false, in_hdr = false;
         bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
             mod = (m != nullptr);
-            non_builtin = m && !m->builtin;
+            in_hdr = m && (size_t)((const uint8_t *)v - m->base) < 0x1000u;
+            non_builtin = m && !m->builtin && !in_hdr;
             return non_builtin && in_exec_section(m, v, x);
         });
+        if (in_hdr) continue;
         if (!pe && non_builtin && is_exec_page(v)) pe = true;
         if (pe) tt_code_name(v, c, sizeof c);
         else {
@@ -5942,6 +5946,7 @@ static void stack_callers(const void *const *w, size_t nw, exec_ranges &x, std::
             if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xF0 /* PAGE_EXECUTE* */)) continue;
             snprintf(c, sizeof c, "%p[region %p+%#zx prot %#x]", v, mbi.BaseAddress, (size_t)mbi.RegionSize, (unsigned)mbi.Protect);
         }
+        prev_v = v;
         if (top_addrs && n_top && *n_top < max_top && v) {
             bool dup = false;
             for (size_t j = 0; j < *n_top; j++) if (top_addrs[j] == v) { dup = true; break; }
@@ -6005,17 +6010,104 @@ static size_t scan_bool_callees(uintptr_t base, const uint8_t *p, size_t got, ex
     }
     return n_out;
 }
+static void log_indirect_bool_calls(uintptr_t base, const uint8_t *p, size_t got)
+{
+    static const char *const r64[16] = {
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"
+    };
+    int logged = 0;
+    for (size_t i = 2; i + 3 <= got && logged < 4; i++) {
+        if (p[i] != 0x84 || p[i + 1] != 0xC0) continue;
+        bool jcc = (p[i + 2] == 0x74 || p[i + 2] == 0x75) ||
+                   (i + 4 <= got && p[i + 2] == 0x0F && (p[i + 3] == 0x84 || p[i + 3] == 0x85));
+        if (!jcc) continue;
+        auto match_at = [&](size_t ff_off, uint8_t mod_want, bool is_rip, int32_t &disp_out, uint8_t &reg_out) -> bool {
+            if (ff_off >= i || p[ff_off] != 0xFF) return false;
+            uint8_t m = p[ff_off + 1];
+            if ((m & 0x38u) != 0x10u || (m >> 6) != mod_want) return false;
+            uint8_t rm = m & 7u;
+            if (is_rip) { if (rm != 5u) return false; }
+            else if (rm == 4u || (mod_want == 0 && rm == 5u)) return false;
+            bool rex_b = ff_off >= 1 && (p[ff_off - 1] == 0x41u || p[ff_off - 1] == 0x49u);
+            reg_out = (uint8_t)(rm | (rex_b ? 8u : 0u));
+            if (mod_want == 2u || is_rip) memcpy(&disp_out, p + ff_off + 2, 4);
+            else if (mod_want == 1u) disp_out = (int8_t)p[ff_off + 2];
+            else disp_out = 0;
+            return true;
+        };
+        int32_t disp = 0;
+        uint8_t reg = 0;
+        size_t site_off = 0;
+        bool hit = false, is_rip = false;
+        if (i >= 6 && match_at(i - 6, 2u, false, disp, reg)) { site_off = i - 6; hit = true; }
+        else if (i >= 6 && match_at(i - 6, 0u, true, disp, reg)) { site_off = i - 6; hit = true; is_rip = true; }
+        else if (i >= 3 && match_at(i - 3, 1u, false, disp, reg)) { site_off = i - 3; hit = true; }
+        else if (i >= 2 && match_at(i - 2, 0u, false, disp, reg)) { site_off = i - 2; hit = true; }
+        if (!hit) continue;
+        if (site_off >= 1 && (p[site_off - 1] == 0x41u || p[site_off - 1] == 0x49u)) site_off--;
+        uintptr_t site = base + site_off;
+        char nm[96];
+        tt_code_name((const void *)site, nm, sizeof nm);
+        int64_t adisp = disp < 0 ? -(int64_t)disp : (int64_t)disp;
+        if (is_rip) {
+            uintptr_t slot_addr = base + i + (uintptr_t)(intptr_t)disp;
+            uintptr_t target_ptr = 0;
+            if (self_read((const void *)slot_addr, &target_ptr, sizeof target_ptr) && target_ptr >= 0x10000u) {
+                char tnm[96];
+                tt_code_name((const void *)target_ptr, tnm, sizeof tnm);
+                tt_log("  caller indirect-bool-call %s [@0x%lx]: call [rip%s0x%lx] (slot 0x%lx -> 0x%lx %s)\n",
+                       nm, (unsigned long)site, disp < 0 ? "-" : "+", (unsigned long)adisp,
+                       (unsigned long)slot_addr, (unsigned long)target_ptr, tnm);
+            } else {
+                tt_log("  caller indirect-bool-call %s [@0x%lx]: call [rip%s0x%lx] (slot 0x%lx)\n",
+                       nm, (unsigned long)site, disp < 0 ? "-" : "+", (unsigned long)adisp,
+                       (unsigned long)slot_addr);
+            }
+        } else if (disp == 0)
+            tt_log("  caller indirect-bool-call %s [@0x%lx]: call [%s]\n", nm, (unsigned long)site, r64[reg]);
+        else
+            tt_log("  caller indirect-bool-call %s [@0x%lx]: call [%s%s0x%lx]\n",
+                   nm, (unsigned long)site, r64[reg], disp < 0 ? "-" : "+", (unsigned long)adisp);
+        logged++;
+        i += 2;
+    }
+}
+static void dump_bool_callees(uintptr_t parent_base, const uint8_t *parent_p, size_t parent_got,
+                              int depth, exec_ranges &x, uintptr_t *seen, size_t &n_seen, size_t seen_cap,
+                              size_t &total_dumped, size_t max_dumps, uint8_t *scratch)
+{
+    static const char *const tags[5] = { "", "bool-callee", "bool-callee2", "bool-callee3", "bool-callee4" };
+    uintptr_t callees[4];
+    size_t n = scan_bool_callees(parent_base, parent_p, parent_got, x, seen, n_seen, seen_cap, callees, 4);
+    char name[96];
+    for (size_t i = 0; i < n && total_dumped < max_dumps; i++) {
+        uintptr_t t = callees[i];
+        size_t cgot = read_fwd_code(t, scratch, 0x800);
+        if (!cgot) continue;
+        total_dumped++;
+        tt_code_name((const void *)t, name, sizeof name);
+        tt_log("  caller %s %s [@0x%lx +0..+0x800]:\n", tags[depth], name, (unsigned long)t);
+        dump_code_hex(t, scratch, cgot);
+        log_indirect_bool_calls(t, scratch, cgot);
+        if (depth < 4 && total_dumped < max_dumps)
+            dump_bool_callees(t, scratch, cgot, depth + 1, x, seen, n_seen, seen_cap, total_dumped, max_dumps, scratch);
+    }
+}
 #endif
 /* Fault-safe hex dump of live bytes around a caller PC (reveals code decrypted in RAM by Arxan etc. without
  * faulting or consuming PAGE_GUARD: each 4 KiB page chunk is read via process_vm_readv).
  * When addr is preceded by 0xCC (INT3 function padding), treat it as a spilled function entry and dump forward. */
 static void dump_caller_code(const void *addr)
 {
+    if (tt::with_module_by_addr(addr, [&](tt_module *m) {
+            return m && (size_t)((const uint8_t *)addr - m->base) < 0x1000u;
+        })) return;
     uintptr_t a = (uintptr_t)addr;
     uint8_t prev = 0;
     bool fwd = a >= 1 && self_read((const void *)(a - 1), &prev, 1) && prev == 0xCC;
     uintptr_t start = fwd ? a : (a > 0x180 ? a - 0x180 : 0);
-    uintptr_t span_hi = fwd ? 0x600 : 0x20;
+    uintptr_t span_hi = fwd ? 0x600 : 0x40;
     uintptr_t end = UINTPTR_MAX - a >= span_hi ? a + span_hi : UINTPTR_MAX;
     size_t want = (size_t)(end - start);
     uint8_t buf[0x800];
@@ -6033,58 +6125,42 @@ static void dump_caller_code(const void *addr)
     else return;
     char name[96];
     tt_code_name(addr, name, sizeof name);
-    tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x20");
+    tt_log("  caller code %s [@0x%lx %s]:\n", name, (unsigned long)a, fwd ? "+0..+0x600" : "-0x180..+0x40");
     dump_code_hex(base, p, got);
 #ifdef __x86_64__
-    /* In a forward 0xCC-preceded function dump, dump up to 4 unique boolean-init callees (+0x800) and recurse to depth 3. */
+    log_indirect_bool_calls(base, p, got);
+    /* In a forward 0xCC-preceded function dump, dump up to 4 unique boolean-init callees (+0x800) and recurse to depth 4. */
     if (!fwd) return;
-    uintptr_t seen[64];
+    uintptr_t seen[128];
     size_t n_seen = 0, total_dumped = 0;
-    static constexpr size_t MAX_BOOL_DUMPS = 32;
+    static constexpr size_t MAX_BOOL_DUMPS = 64;
     seen[n_seen++] = a;
-    uintptr_t callees1[4];
     exec_ranges x{};
-    size_t n1 = scan_bool_callees(base, p, got, x, seen, n_seen, 64, callees1, 4);
-    for (size_t ci = 0; ci < n1 && total_dumped < MAX_BOOL_DUMPS; ci++) {
-        uintptr_t t = callees1[ci];
-        size_t cgot = read_fwd_code(t, buf, 0x800);
-        if (!cgot) continue;
-        total_dumped++;
-        tt_code_name((const void *)t, name, sizeof name);
-        tt_log("  caller bool-callee %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t);
-        dump_code_hex(t, buf, cgot);
-        uintptr_t callees2[4];
-        size_t n2 = scan_bool_callees(t, buf, cgot, x, seen, n_seen, 64, callees2, 4);
-        for (size_t cj = 0; cj < n2 && total_dumped < MAX_BOOL_DUMPS; cj++) {
-            uintptr_t t2 = callees2[cj];
-            size_t cgot2 = read_fwd_code(t2, buf, 0x800);
-            if (!cgot2) continue;
-            total_dumped++;
-            tt_code_name((const void *)t2, name, sizeof name);
-            tt_log("  caller bool-callee2 %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t2);
-            dump_code_hex(t2, buf, cgot2);
-            uintptr_t callees3[4];
-            size_t n3 = scan_bool_callees(t2, buf, cgot2, x, seen, n_seen, 64, callees3, 4);
-            for (size_t ck = 0; ck < n3 && total_dumped < MAX_BOOL_DUMPS; ck++) {
-                uintptr_t t3 = callees3[ck];
-                size_t cgot3 = read_fwd_code(t3, buf, 0x800);
-                if (!cgot3) continue;
-                total_dumped++;
-                tt_code_name((const void *)t3, name, sizeof name);
-                tt_log("  caller bool-callee3 %s [@0x%lx +0..+0x800]:\n", name, (unsigned long)t3);
-                dump_code_hex(t3, buf, cgot3);
-            }
-        }
-    }
+    dump_bool_callees(base, p, got, 1, x, seen, n_seen, 128, total_dumped, MAX_BOOL_DUMPS, buf);
 #endif
 }
+static void dump_stack_window(const char *label, uintptr_t sp)
+{
+    if (sp < 0x10000u) return;
+    uint8_t sbuf[128];
+    size_t want = sizeof sbuf;
+    size_t first = 0x1000u - (size_t)(sp & 0xFFFu);
+    if (first > want) first = want;
+    size_t second = want - first;
+    bool ok0 = self_read((const void *)sp, sbuf, first);
+    if (!ok0) return;
+    bool ok1 = second && self_read((const void *)(sp + first), sbuf + first, second);
+    size_t got = first + (ok1 ? second : 0);
+    tt_log("  stack-hex %s [@0x%lx +0..+0x%zx]:\n", label, (unsigned long)sp, got);
+    dump_code_hex(sp, sbuf, got);
+}
 /* TITANIA_DEBUG=1 multi-thread flight recorder: 32 recent high-signal failures + 64 recent direct syscalls per thread.
- * Static lock-free slot table (64 slots + per-thread overflow), zero heap allocation, async-signal-safe & tear-free dump. */
+ * Static lock-free slot table (128 slots + per-thread overflow), zero heap allocation, async-signal-safe & tear-free dump. */
 extern uint32_t tt_diag_syscall_slot_count(void);
 extern const tt_diag_sc_rec *tt_diag_syscall_slot_peek(uint32_t idx, uint32_t *tid_out,
     uint32_t *start, uint32_t *count, uint32_t *snap_total,
     const volatile sig_atomic_t **writing_ptr, const uint32_t **seq_ptr);
-static constexpr uint32_t DIAG_SLOT_MAX = 64;
+static constexpr uint32_t DIAG_SLOT_MAX = 128;
 struct diag_fail_rec {
     uint32_t seq;
     uint32_t status;
@@ -6282,17 +6358,32 @@ void tt_diag_dump_flight_recorder(const char *reason)
     }
     uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
     if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
-    for (uint32_t i = 0; i < nf_slots; i++) {
-        if ((int)i == diag_fail_slot) continue;
-        const diag_fail_ring *r = &diag_fail_slots[i];
-        uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
-        if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
-        uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
-        if (!total) continue;
-        other_slot *o = find_or_add(otid);
-        if (!o) continue;
+    /* Pass 2: threads with non-cls=17 failures first; Pass 3: cls=17-only noise threads last. */
+    auto slot_only_cls17 = [](const diag_fail_ring *r, uint32_t total) -> bool {
         uint32_t n = total < 32u ? total : 32u;
-        o->fr = r; o->f_total = total; o->f_n = n; o->f_start = total - n;
+        uint32_t st = total - n;
+        for (uint32_t j = 0; j < n; j++) {
+            const char *m = r->ent[(st + j) & 31u].msg;
+            bool is17 = !strncmp(m, "thdinfo:cls=17", 14) || !strncmp(m, "procinfo:cls=17", 15);
+            if (!is17) return false;
+        }
+        return n > 0;
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < nf_slots; i++) {
+            if ((int)i == diag_fail_slot) continue;
+            const diag_fail_ring *r = &diag_fail_slots[i];
+            uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
+            if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
+            uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+            if (!total) continue;
+            bool noise = slot_only_cls17(r, total);
+            if ((pass == 0 && noise) || (pass == 1 && !noise)) continue;
+            other_slot *o = find_or_add(otid);
+            if (!o) continue;
+            uint32_t n = total < 32u ? total : 32u;
+            o->fr = r; o->f_total = total; o->f_n = n; o->f_start = total - n;
+        }
     }
     if (!f_n && !s_n && !n_other) return;
 
@@ -6373,10 +6464,11 @@ void tt_log_stack_callers(const char *what)
     if (!lo || sp < lo || sp >= hi) return;   /* not on the TEB's stack (a signal or system call stack) */
     exec_ranges x;
     std::string line = what;
-    const void *top_addrs[3];
+    const void *top_addrs[4];
     size_t n_top = 0;
-    stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line, top_addrs, 3, &n_top);
+    stack_callers((const void *const *)sp, (hi - sp) / sizeof(void *), x, line, top_addrs, 4, &n_top);
     tt_log("%s\n", line.c_str());
+    dump_stack_window("rsp", sp);
     for (size_t i = 0; i < n_top; i++) dump_caller_code(top_addrs[i]);
 }
 /* TITANIA_DEBUG=1: who ends the process (ExitProcess, TerminateProcess or NtTerminateProcess on itself, RtlExitUserProcess):
@@ -6425,14 +6517,15 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     bool off_teb_stack = (w == trace_exit_off_teb);
     bool forged_ra = !caller || (!tt_code_is_titania(caller) && !tt::with_module_by_addr(caller, [](tt_module *m) { return m != nullptr; }));
     bool dump_diag = (code != 0) || off_teb_stack || forged_ra;
-    const void *top_addrs[2];
+    const void *top_addrs[4];
     size_t n_top = 0;
-    const void *teb_top_addrs[2];
+    const void *teb_top_addrs[4];
     size_t n_teb_top = 0;
+    uintptr_t teb_saved_sp = 0;
     if (nw) {
         std::string line = "  stack (return addresses into program modules, innermost first):";   /* (and executable heap memory: [region]) */
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
-        stack_callers(w, nw, x, line, dump_diag ? top_addrs : nullptr, dump_diag ? 2 : 0, dump_diag ? &n_top : nullptr);
+        stack_callers(w, nw, x, line, dump_diag ? top_addrs : nullptr, dump_diag ? 4 : 0, dump_diag ? &n_top : nullptr);
         tt_log("%s\n", line.c_str());
         if (off_teb_stack) {
             /* Also scan up to 128 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 128 KiB) */
@@ -6445,6 +6538,7 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                     uintptr_t a = (uintptr_t)w[i];
                     if (a >= lo && a < hi && !(a & (sizeof(void *) - 1)) && (!saved_sp || a < saved_sp)) saved_sp = a;
                 }
+                teb_saved_sp = saved_sp;
                 auto scan_range = [&](uintptr_t start, uintptr_t end, std::string &out_line, uintptr_t &out_hi) -> int {
                     int n = 0;
                     uintptr_t cur = start;
@@ -6456,16 +6550,25 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                         ssize_t tgot = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
                         if (tgot <= 0) break;
                         size_t tnw = (size_t)tgot / sizeof(void *);
+                        const void *prev_v = nullptr;
                         for (size_t i = 0; i < tnw && n < 24; i++) {
                             const void *v = trace_exit_teb_copy[i];
-                            bool non_builtin = false;
+                            if (v == prev_v) continue;
+                            bool non_builtin = false, in_hdr = false;
                             bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
-                                non_builtin = m && !m->builtin;
+                                in_hdr = m && (size_t)((const uint8_t *)v - m->base) < 0x1000u;
+                                non_builtin = m && !m->builtin && !in_hdr;
                                 return non_builtin && in_exec_section(m, v, x);
                             });
+                            if (in_hdr) continue;
                             if (!pe && non_builtin && is_exec_page(v)) pe = true;
                             if (!pe) continue;
-                            if (n_teb_top < 2 && (n_teb_top == 0 || teb_top_addrs[0] != v)) teb_top_addrs[n_teb_top++] = v;
+                            prev_v = v;
+                            if (n_teb_top < 4) {
+                                bool tdup = false;
+                                for (size_t j = 0; j < n_teb_top; j++) if (teb_top_addrs[j] == v) { tdup = true; break; }
+                                if (!tdup) teb_top_addrs[n_teb_top++] = v;
+                            }
                             tt_code_name(v, c, sizeof c);
                             out_line += ' '; out_line += c;
                             n++;
@@ -6506,6 +6609,8 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         }
     }
     if (dump_diag) {
+        if (nw) dump_stack_window(off_teb_stack ? "off-teb-sp" : "rsp", sp);
+        if (off_teb_stack && teb_saved_sp) dump_stack_window("saved-teb-sp", teb_saved_sp);
         if (n_top == 0 && caller && !tt_code_is_titania(caller)) {
             bool builtin = tt::with_module_by_addr(caller, [](tt_module *m) { return m && m->builtin; });
             if (!builtin) top_addrs[n_top++] = caller;
