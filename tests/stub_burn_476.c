@@ -534,9 +534,12 @@ static void test_apphelp_gdi_kernel_misc_stubs(void)
         InitializeProcThreadAttributeList(NULL, 1, 0, &sz);
         LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, sz);
         CHECK(InitializeProcThreadAttributeList(al, 1, 0, &sz), "InitializeProcThreadAttributeList");
+        HANDLE h = GetCurrentProcess();
+        CHECK(UpdateProcThreadAttribute(al, 0, 0x20002, &h, sizeof h, NULL, NULL), "UpdateProcThreadAttribute fills slot 1/1");
+        CHECK(!UpdateProcThreadAttribute(al, 0, 0x20000, &h, sizeof h, NULL, NULL), "UpdateProcThreadAttribute rejects when full");
         DeleteProcThreadAttributeList(al);
-        DWORD dummy = 1;
-        CHECK(!UpdateProcThreadAttribute(al, 0, 0x20002, &dummy, sizeof dummy, NULL, NULL), "DeleteProcThreadAttributeList clears count");
+        CHECK(UpdateProcThreadAttribute(al, 0, 0x20002, &h, sizeof h, NULL, NULL), "DeleteProcThreadAttributeList clears count and mask");
+        DeleteProcThreadAttributeList(al);
         HeapFree(GetProcessHeap(), 0, al);
         CHECK(!FreeResource(NULL) && InitAtomTable(37), "FreeResource & InitAtomTable");
         SIZE_T (WINAPI *pGC)(DWORD) = (void *)GetProcAddress(k32, "GlobalCompact");
