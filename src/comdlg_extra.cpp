@@ -864,7 +864,7 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
     DWORD rsize = SizeofResource_(hmod, hres);
     HANDLE hglob = LoadResource_(hmod, hres);
     const BYTE *src = hglob ? (const BYTE *)LockResource_(hglob) : nullptr;
-    if (!src || rsize < 40) return nullptr;
+    if (!src || rsize < 40 || !tt_mem_readable(src, rsize)) return nullptr;
 
     struct Bih_ {
         DWORD biSize;
@@ -880,6 +880,8 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
         return nullptr;
     DWORD height = (DWORD)(bih.biHeight < 0 ? -(int64_t)bih.biHeight : (int64_t)bih.biHeight);
     if (bih.biWidth > 16384 || height > 16384) return nullptr;
+    if (bih.biCompression != 0 && !(bih.biCompression == 3 /* BI_BITFIELDS */ && bih.biBitCount == 32))
+        return nullptr;
 
     DWORD ncolors = 0;
     if (bih.biBitCount <= 8) {
@@ -889,8 +891,10 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
     } else if (bih.biBitCount != 24 && bih.biBitCount != 32) {
         return nullptr;
     }
-    size_t hdr_bytes = (size_t)bih.biSize + (size_t)ncolors * 4u;
-    if (hdr_bytes > rsize) return nullptr;
+    size_t mask_bytes = (bih.biCompression == 3 && bih.biSize == 40) ? 12u : 0u;
+    size_t extra_hdr = (size_t)ncolors * 4u + mask_bytes;
+    if (extra_hdr > (size_t)rsize - (size_t)bih.biSize) return nullptr;
+    size_t hdr_bytes = (size_t)bih.biSize + extra_hdr;
 
     std::vector<BYTE> hdr(src, src + hdr_bytes);
     BYTE rep_r = (BYTE)(rgbReplace & 0xFFu);
@@ -913,7 +917,7 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
     size_t row_bits = (size_t)(DWORD)bih.biWidth * (size_t)bih.biBitCount;
     size_t stride = ((row_bits + 31u) / 32u) * 4u;
     size_t img_bytes = stride * (size_t)height;
-    if (hdr_bytes + img_bytes > rsize) return nullptr;
+    if (img_bytes > (size_t)rsize - hdr_bytes) return nullptr;
 
     void *bits = nullptr;
     HANDLE hbmp = CreateDIBSection_(nullptr, hdr.data(), 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
