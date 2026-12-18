@@ -18,6 +18,7 @@
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <pthread.h>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -2689,8 +2690,10 @@ bool read_guest_cstr(const char *p, size_t max_len, std::string &out)
 bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out)
 {
     if (!p) return false;
+    if (max_len > 65536) max_len = 65536;
     size_t n = 0;
     if (!tt_safe_wcsnlen(p, max_len, &n)) return false;
+    if (n > max_len) n = max_len;
     std::vector<WCHAR> tmp(n + 1);
     if (n) memcpy(tmp.data(), p, n * sizeof(WCHAR));
     tmp[n] = 0;
@@ -4817,10 +4820,30 @@ static WINAPI EXT_API_VERSION_ *tt_ExtensionApiVersion(void)
     return &ver;
 }
 
+struct WINDBG_EXTENSION_APIS64_HDR_ {
+    ULONG nSize;
+    void (CDECL *lpOutputRoutine)(const char *, ...);
+    ULONG64 (WINAPI *lpGetExpressionRoutine)(const char *);
+};
+static WINDBG_EXTENSION_APIS64_HDR_ windbg_ext_hdr = {};
+static std::atomic<int> g_wdbg_stack_force_ebp{ 0 };
+static std::atomic<int> g_wdbg_stackdbg{ 0 };
+static std::atomic<int> g_wdbg_vc7fpo{ 0 };
+static std::atomic<int> g_wdbg_block_flags{ 0 };
+
 static WINAPI void tt_WinDbgExtensionDllInit(void *ext_apis, WORD major, WORD minor)
 {
+    WINDBG_EXTENSION_APIS64_HDR_ hdr = {};
+    if (ext_apis && tt_mem_readable(ext_apis, sizeof(ULONG))) {
+        ULONG sz = 0;
+        memcpy(&sz, ext_apis, sizeof(ULONG));
+        size_t copy = sz < sizeof(hdr) ? sz : sizeof(hdr);
+        if (copy >= sizeof(ULONG) && tt_mem_readable(ext_apis, copy))
+            memcpy(&hdr, ext_apis, copy);
+    }
     tt::ScopedLock l(sym_lock);
     windbg_ext_apis = ext_apis;
+    windbg_ext_hdr = hdr;
     windbg_ext_major = major;
     windbg_ext_minor = minor;
 }
@@ -7236,9 +7259,377 @@ static WINAPI const WCHAR *tt_SymSrvStoreSupplementW(HANDLE process, const WCHAR
 }
 
 /* WinDbg debugger extension command entry points exported by dbghelp.dll */
-static WINAPI HRESULT tt_wdbg_dbghelp(void *client, const char *args) { (void)client; (void)args; return 0; }
-static WINAPI void tt_wdbg_ext_cmd(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
-{ (void)proc; (void)thread; (void)pc; (void)cpu; (void)args; }
+static void wdbg_emit(const char *text)
+{
+    if (!text) return;
+    void (CDECL *out_fn)(const char *, ...) = nullptr;
+    {
+        tt::ScopedLock l(sym_lock);
+        out_fn = windbg_ext_hdr.lpOutputRoutine;
+    }
+    if (out_fn) out_fn("%s", text);
+}
+
+static bool wdbg_read_args(const char *args, std::string &out)
+{
+    out.clear();
+    if (!args) return true;
+    if (!read_guest_cstr(args, 2048, out)) return false;
+    size_t s = 0;
+    while (s < out.size() && (out[s] == ' ' || out[s] == '\t' || out[s] == '\r' || out[s] == '\n')) s++;
+    size_t e = out.size();
+    while (e > s && (out[e - 1] == ' ' || out[e - 1] == '\t' || out[e - 1] == '\r' || out[e - 1] == '\n')) e--;
+    out = out.substr(s, e - s);
+    return true;
+}
+
+static bool wdbg_parse_addr(const std::string &tok, ULONG64 &val)
+{
+    if (tok.empty()) return false;
+    const char *p = tok.c_str();
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    if (!*p) return false;
+    char *end = nullptr;
+    unsigned long long v = strtoull(p, &end, 16);
+    if (!end || (*end != '\0' && *end != ' ' && *end != '\t')) return false;
+    val = (ULONG64)v;
+    return true;
+}
+
+static ULONG64 wdbg_eval_addr(const std::string &arg, ULONG64 fallback_pc)
+{
+    ULONG64 v = 0;
+    if (wdbg_parse_addr(arg, v)) return v;
+    if (!arg.empty()) {
+        ULONG64 (WINAPI *eval_fn)(const char *) = nullptr;
+        {
+            tt::ScopedLock l(sym_lock);
+            eval_fn = windbg_ext_hdr.lpGetExpressionRoutine;
+        }
+        if (eval_fn) {
+            v = eval_fn(arg.c_str());
+            if (v) return v;
+        }
+    }
+    return fallback_pc;
+}
+
+static bool wdbg_snapshot_mod(HANDLE proc, const std::string &arg, ULONG64 pc,
+                              std::string &name, std::string &img, std::string &pdb,
+                              DWORD64 &base, DWORD &size, DWORD &ts, DWORD &csum,
+                              DWORD &sym_type, BOOL &pdb_unmatched, size_t &sym_cnt)
+{
+    ULONG64 addr = wdbg_eval_addr(arg, pc);
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(proc);
+    if (!p) return false;
+    module_info *m = nullptr;
+    if (!arg.empty()) {
+        for (auto &cand : p->mods) {
+            if (!strcasecmp(cand.name.c_str(), arg.c_str()) ||
+                (!cand.alias.empty() && !strcasecmp(cand.alias.c_str(), arg.c_str()))) {
+                m = &cand;
+                break;
+            }
+        }
+    }
+    if (!m && addr) m = module_at(p, addr);
+    if (!m && !p->mods.empty() && arg.empty()) m = &p->mods[0];
+    if (!m) return false;
+    name = m->name;
+    img = !m->loaded_image.empty() ? m->loaded_image : m->image;
+    pdb = !m->loaded_pdb.empty() ? m->loaded_pdb : m->pdb_path;
+    base = m->base;
+    size = m->size;
+    ts = m->timestamp;
+    csum = m->checksum;
+    sym_type = m->sym_type;
+    pdb_unmatched = m->pdb_unmatched;
+    sym_cnt = m->syms.size();
+    return true;
+}
+
+static bool wdbg_toggle_flag(std::atomic<int> &flag, const std::string &arg, const char *label)
+{
+    if (arg == "1" || !strcasecmp(arg.c_str(), "on") || !strcasecmp(arg.c_str(), "true"))
+        flag.store(1, std::memory_order_relaxed);
+    else if (arg == "0" || !strcasecmp(arg.c_str(), "off") || !strcasecmp(arg.c_str(), "false"))
+        flag.store(0, std::memory_order_relaxed);
+    else if (arg == "toggle")
+        flag.store(flag.load(std::memory_order_relaxed) ? 0 : 1, std::memory_order_relaxed);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: %s\n", label, flag.load(std::memory_order_relaxed) ? "on" : "off");
+    wdbg_emit(msg);
+    return flag.load(std::memory_order_relaxed) != 0;
+}
+
+static WINAPI HRESULT tt_wdbg_dbghelp(void *client, const char *args)
+{
+    if (!client || !tt_mem_readable(client, sizeof(void *))) return (HRESULT)0x80070057u /* E_INVALIDARG */;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return (HRESULT)0x80070057u;
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "dbghelp extension v5.5.5 (%s): block chksym dh fptr homedir itoldyouso lmi lminfo omap srcfiles stack_force_ebp stackdbg sym symsrv vc7fpo\n",
+             a.empty() ? "help" : a.c_str());
+    wdbg_emit(buf);
+    return 0 /* S_OK */;
+}
+
+static WINAPI void tt_wdbg_homedir(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    if (!a.empty()) tt_SymSetHomeDirectory(proc, a.c_str());
+    char hd[1024] = {};
+    tt_SymGetHomeDirectory(0, hd, sizeof(hd));
+    char msg[1100];
+    snprintf(msg, sizeof(msg), "homedir: %s\n", hd[0] ? hd : "(unset)");
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_sym(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)proc; (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    DWORD opt = tt_SymGetOptions();
+    if (!strcasecmp(a.c_str(), "noisy")) opt = tt_SymSetOptions(opt | 0x80000000u /* SYMOPT_DEBUG */);
+    else if (!strcasecmp(a.c_str(), "quiet")) opt = tt_SymSetOptions(opt & ~0x80000000u);
+    else if (!strcasecmp(a.c_str(), "deferred")) opt = tt_SymSetOptions(opt | 0x00000004u);
+    else if (!strcasecmp(a.c_str(), "undname")) opt = tt_SymSetOptions(opt | 0x00000002u);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "SYMOPT=0x%08x (noisy=%d)\n", (unsigned)opt, (opt & 0x80000000u) ? 1 : 0);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_symsrv(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    char sp[1024] = {};
+    if (!a.empty()) {
+        BOOL is_store = tt_SymSrvIsStore(proc, a.c_str());
+        char msg[1100];
+        snprintf(msg, sizeof(msg), "symsrv: %s store=%d\n", a.c_str(), is_store ? 1 : 0);
+        wdbg_emit(msg);
+        return;
+    }
+    tt_SymGetSearchPath(proc, sp, sizeof(sp));
+    char msg[1100];
+    snprintf(msg, sizeof(msg), "symsrv path: %s\n", sp[0] ? sp : "(none)");
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_lmi(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    std::string name, img, pdb;
+    DWORD64 base = 0; DWORD size = 0, ts = 0, csum = 0, sym_type = 0; BOOL unmatched = FALSE; size_t syms = 0;
+    if (!wdbg_snapshot_mod(proc, a, pc, name, img, pdb, base, size, ts, csum, sym_type, unmatched, syms)) {
+        wdbg_emit("lmi: module not found\n");
+        return;
+    }
+    char msg[512];
+    snprintf(msg, sizeof(msg), "Loaded Module Info: %s base=0x%llx size=0x%x ts=0x%x csum=0x%x symtype=%u syms=%zu\n",
+             name.c_str(), (unsigned long long)base, (unsigned)size, (unsigned)ts, (unsigned)csum, (unsigned)sym_type, syms);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_lminfo(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    std::vector<std::string> lines;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(proc);
+        if (p) {
+            for (const auto &m : p->mods) {
+                if (!a.empty() && strcasecmp(m.name.c_str(), a.c_str())) continue;
+                char row[256];
+                snprintf(row, sizeof(row), "%016llx %016llx %s (syms=%zu)\n",
+                         (unsigned long long)m.base, (unsigned long long)(m.base + m.size), m.name.c_str(), m.syms.size());
+                lines.emplace_back(row);
+            }
+        }
+    }
+    if (lines.empty()) { wdbg_emit("lminfo: no matching modules\n"); return; }
+    for (const auto &row : lines) wdbg_emit(row.c_str());
+}
+
+static WINAPI void tt_wdbg_dh(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    DWORD64 base = wdbg_eval_addr(a, pc);
+    if (!base) {
+        std::string n, i, p; DWORD sz = 0, ts = 0, cs = 0, st = 0; BOOL um = FALSE; size_t sc = 0;
+        wdbg_snapshot_mod(proc, a, pc, n, i, p, base, sz, ts, cs, st, um, sc);
+    }
+    const IMAGE_NT_HEADERS *nt = base ? nt_of((const void *)(uintptr_t)base) : nullptr;
+    if (!nt) { wdbg_emit("dh: invalid PE header\n"); return; }
+    char msg[256];
+    snprintf(msg, sizeof(msg), "PE Header @0x%llx: machine=0x%x sections=%u ts=0x%x sizeOfImage=0x%x\n",
+             (unsigned long long)base, (unsigned)nt->FileHeader.Machine, (unsigned)nt->FileHeader.NumberOfSections,
+             (unsigned)nt->FileHeader.TimeDateStamp, (unsigned)nt->OptionalHeader.SizeOfImage);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_chksym(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    std::string name, img, pdb;
+    DWORD64 base = 0; DWORD size = 0, ts = 0, csum = 0, sym_type = 0; BOOL unmatched = FALSE; size_t syms = 0;
+    if (!wdbg_snapshot_mod(proc, a, pc, name, img, pdb, base, size, ts, csum, sym_type, unmatched, syms)) {
+        wdbg_emit("chksym: module not found\n");
+        return;
+    }
+    char msg[320];
+    snprintf(msg, sizeof(msg), "chksym: %s ts=0x%x size=0x%x pdb=%s %s\n",
+             name.c_str(), (unsigned)ts, (unsigned)size, pdb.empty() ? "(none)" : pdb.c_str(),
+             unmatched ? "MISMATCH" : "MATCH");
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_itoldyouso(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    std::string name, img, pdb;
+    DWORD64 base = 0; DWORD size = 0, ts = 0, csum = 0, sym_type = 0; BOOL unmatched = FALSE; size_t syms = 0;
+    if (!wdbg_snapshot_mod(proc, a, pc, name, img, pdb, base, size, ts, csum, sym_type, unmatched, syms)) {
+        wdbg_emit("itoldyouso: module not found\n");
+        return;
+    }
+    char msg[320];
+    snprintf(msg, sizeof(msg), "itoldyouso: %s base=0x%llx ts=0x%x %s\n",
+             name.c_str(), (unsigned long long)base, (unsigned)ts,
+             unmatched ? "PDB does not match image" : "image and symbol metadata consistent");
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_srcfiles(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    std::vector<std::string> files;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(proc);
+        if (p) {
+            for (const auto &m : p->mods) {
+                for (const auto &se : m.srcsrv) {
+                    if (a.empty() || strcasestr(se.file.c_str(), a.c_str()))
+                        files.push_back(se.file);
+                }
+            }
+        }
+    }
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "srcfiles: %zu file(s)\n", files.size());
+    wdbg_emit(hdr);
+    for (const auto &f : files) {
+        std::string line = "  " + f + "\n";
+        wdbg_emit(line.c_str());
+    }
+}
+
+static WINAPI void tt_wdbg_omap(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    DWORD64 addr = wdbg_eval_addr(a, pc);
+    DWORD64 blk = 0;
+    BOOL ok = addr ? tt_SymGetOmapBlockBase(proc, addr, &blk) : FALSE;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "omap: addr=0x%llx block=0x%llx ok=%d\n",
+             (unsigned long long)addr, (unsigned long long)blk, ok ? 1 : 0);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_block(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    if (a == "on" || a == "off" || a == "1" || a == "0") {
+        wdbg_toggle_flag(g_wdbg_block_flags, a, "block");
+        return;
+    }
+    DWORD64 addr = wdbg_eval_addr(a, pc);
+    struct { SYMBOL_INFO_T<char> si; char pad[256]; } buf{};
+    buf.si.SizeOfStruct = sizeof(buf.si);
+    buf.si.MaxNameLen = 256;
+    DWORD64 disp = 0;
+    BOOL ok = addr ? tt_SymFromAddr(proc, addr, &disp, &buf.si) : FALSE;
+    char msg[384];
+    if (ok)
+        snprintf(msg, sizeof(msg), "block: %s+0x%llx addr=0x%llx size=0x%x\n",
+                 buf.si.Name, (unsigned long long)disp, (unsigned long long)buf.si.Address, (unsigned)buf.si.Size);
+    else
+        snprintf(msg, sizeof(msg), "block: no symbol at 0x%llx\n", (unsigned long long)addr);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_fptr(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    DWORD64 addr = wdbg_eval_addr(a, pc);
+    void *fte = addr ? tt_SymFunctionTableAccess64(proc, addr) : nullptr;
+    ULONG uw_sz = 0;
+    BOOL has_uw = addr ? tt_SymGetUnwindInfo(proc, addr, &uw_sz, nullptr) : FALSE;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "fptr: addr=0x%llx fte=%p unwind_bytes=%u\n",
+             (unsigned long long)addr, fte, has_uw ? (unsigned)uw_sz : 0u);
+    wdbg_emit(msg);
+}
+
+static WINAPI void tt_wdbg_stack_force_ebp(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)proc; (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    wdbg_toggle_flag(g_wdbg_stack_force_ebp, a, "stack_force_ebp");
+}
+
+static WINAPI void tt_wdbg_stackdbg(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)proc; (void)thread; (void)pc; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    wdbg_toggle_flag(g_wdbg_stackdbg, a, "stackdbg");
+}
+
+static WINAPI void tt_wdbg_vc7fpo(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
+{
+    (void)thread; (void)cpu;
+    std::string a;
+    if (!wdbg_read_args(args, a)) return;
+    if (a == "on" || a == "off" || a == "1" || a == "0" || a == "toggle") {
+        wdbg_toggle_flag(g_wdbg_vc7fpo, a, "vc7fpo");
+        return;
+    }
+    DWORD64 addr = wdbg_eval_addr(a, pc);
+    void *fte = addr ? tt_SymFunctionTableAccess64(proc, addr) : nullptr;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "vc7fpo: enabled=%d addr=0x%llx fte=%p\n",
+             g_wdbg_vc7fpo.load(std::memory_order_relaxed), (unsigned long long)addr, fte);
+    wdbg_emit(msg);
+}
 
 /* ================================================================== Win26100 DBGHELP Extensions (40) */
 
@@ -7538,17 +7929,17 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(RangeMapCreate), TT_X(RangeMapFree), TT_X(RangeMapAddPeImageSections),
     TT_X(RangeMapRead), TT_X(RangeMapRemove), TT_X(RangeMapWrite),
     { "dbghelp", (void *)tt_wdbg_dbghelp },
-    { "block", (void *)tt_wdbg_ext_cmd }, { "chksym", (void *)tt_wdbg_ext_cmd },
-    { "dh", (void *)tt_wdbg_ext_cmd }, { "fptr", (void *)tt_wdbg_ext_cmd },
-    { "homedir", (void *)tt_wdbg_ext_cmd }, { "itoldyouso", (void *)tt_wdbg_ext_cmd },
-    { "lmi", (void *)tt_wdbg_ext_cmd }, { "lminfo", (void *)tt_wdbg_ext_cmd },
-    { "omap", (void *)tt_wdbg_ext_cmd }, { "srcfiles", (void *)tt_wdbg_ext_cmd },
-    { "stack_force_ebp", (void *)tt_wdbg_ext_cmd }, { "stackdbg", (void *)tt_wdbg_ext_cmd },
-    { "sym", (void *)tt_wdbg_ext_cmd }, { "symsrv", (void *)tt_wdbg_ext_cmd },
-    { "vc7fpo", (void *)tt_wdbg_ext_cmd },
-    { "_EFN_DumpImage", (void *)tt_wdbg_ext_cmd }, { "inlinedbg", (void *)tt_wdbg_ext_cmd },
-    { "lmsourcesinfo", (void *)tt_wdbg_ext_cmd }, { "optdbgdump", (void *)tt_wdbg_ext_cmd },
-    { "optdbgdumpaddr", (void *)tt_wdbg_ext_cmd },
+    { "block", (void *)tt_wdbg_block }, { "chksym", (void *)tt_wdbg_chksym },
+    { "dh", (void *)tt_wdbg_dh }, { "fptr", (void *)tt_wdbg_fptr },
+    { "homedir", (void *)tt_wdbg_homedir }, { "itoldyouso", (void *)tt_wdbg_itoldyouso },
+    { "lmi", (void *)tt_wdbg_lmi }, { "lminfo", (void *)tt_wdbg_lminfo },
+    { "omap", (void *)tt_wdbg_omap }, { "srcfiles", (void *)tt_wdbg_srcfiles },
+    { "stack_force_ebp", (void *)tt_wdbg_stack_force_ebp }, { "stackdbg", (void *)tt_wdbg_stackdbg },
+    { "sym", (void *)tt_wdbg_sym }, { "symsrv", (void *)tt_wdbg_symsrv },
+    { "vc7fpo", (void *)tt_wdbg_vc7fpo },
+    { "_EFN_DumpImage", (void *)tt_wdbg_dh }, { "inlinedbg", (void *)tt_wdbg_block },
+    { "lmsourcesinfo", (void *)tt_wdbg_srcfiles }, { "optdbgdump", (void *)tt_wdbg_lmi },
+    { "optdbgdumpaddr", (void *)tt_wdbg_block },
 #ifndef __x86_64__
     TT_X(SymGetLineFromAddr), TT_X(SymGetLineFromAddrW), TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
     { "SymGetLineFromAddrEx", (void *)tt_SymGetLineFromAddr },

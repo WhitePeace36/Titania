@@ -9,9 +9,12 @@
 #include "titania.h"
 #include <algorithm>
 #include <atomic>
+#include <dirent.h>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
 #include <errno.h>
@@ -63,8 +66,14 @@ constexpr LONG JET_errIndexNotFound       = -1404;
 constexpr LONG JET_errIndexDuplicate      = -1403;
 constexpr LONG JET_errRecordNotFound      = -1601;
 constexpr LONG JET_errKeyNotMade          = -1608;
-constexpr LONG JET_errLSNotSet            = -3002;
+constexpr LONG JET_errLSNotSet                  = -3002;
+constexpr LONG JET_errNoBackupDirectory         = -503;
+constexpr LONG JET_errBackupInProgress          = -505;
+constexpr LONG JET_errNoBackup                  = -520;
+constexpr LONG JET_errInvalidGrbit              = -900;
+constexpr LONG JET_errInvalidOperation          = -1906;
 constexpr LONG JET_errOSSnapshotInvalidSequence = -2401;
+constexpr LONG JET_errOSSnapshotInvalidSnapId   = -2404;
 
 struct JET_RECPOS_ {
     ULONG cbStruct;
@@ -301,8 +310,19 @@ struct EseInstance {
     ULONG_PTR handle = 0;
     std::string name;
     bool initialized = false;
+    bool service_stopped = false;
+    bool backup_active = false;
+    ULONG backup_grbit = 0;
+    bool surrogate_backup_active = false;
+    ULONG surrogate_lgen_first = 0;
+    ULONG surrogate_lgen_last = 0;
+    bool snapshot_active = false;
+    std::string snapshot_name;
+    ULONG log_gen_truncated = 0;
     std::map<ULONG, ULONG_PTR> num_params;
     std::map<ULONG, std::string> str_params;
+    std::map<std::pair<ULONG, ULONG>, ULONG_PTR> res_params;
+    std::set<std::string> reseed_dbs;
     std::map<std::string, std::shared_ptr<DatabaseData>> databases; /* path_key -> db */
 };
 
@@ -3643,7 +3663,113 @@ static WINAPI LONG tt_JetGetObjectInfoA(ULONG_PTR sesid, ULONG dbid, ULONG objty
 
 /* ---- Misc / Stats / Resource / Callback / Maintenance / Backup / Snapshot / DebugExtension APIs ---- */
 
-static WINAPI LONG tt_JetFreeBuffer(char *pbBuf) { (void)pbBuf; return JET_errSuccess; }
+struct EseFileHandle {
+    int fd = -1;
+    ULONG_PTR inst = 0;
+    std::string unix_path;
+};
+struct EseSnapshot {
+    enum State { PREPARED = 1, FROZEN = 2, THAWED = 3 };
+    State state = PREPARED;
+    ULONG grbit = 0;
+    std::vector<ULONG_PTR> instances;
+    bool log_truncated = false;
+};
+struct JET_SNPROG_ {
+    ULONG cbStruct;
+    ULONG cunitDone;
+    ULONG cunitTotal;
+};
+struct JET_PAGEINFO_ {
+    ULONG pgno;
+    ULONG fPageIsInitialized;
+    ULONG fCorrectableError;
+    ULONG checksumActual;
+    ULONG checksumExpected;
+    ULONG dbtime;
+    ULONG structure;
+    ULONG flags;
+};
+
+static std::unordered_set<void *> g_ese_buffers;
+static std::map<ULONG_PTR, EseFileHandle> g_ese_files;
+static ULONG_PTR g_next_file_h = 0x45534001u;
+static std::map<ULONG_PTR, EseSnapshot> g_snapshots;
+static ULONG_PTR g_next_snap_id = 0x534E4150u;
+static std::map<std::pair<ULONG, ULONG>, ULONG_PTR> g_global_res_params;
+static std::atomic<ULONG> g_crash_dump_grbit{ 0 };
+static std::map<ULONG, ULONG_PTR> g_trace_tags;
+static std::atomic<ULONG> g_dbgext_notify{ 0 };
+static std::atomic<uint64_t> g_dbgext_arg{ 0 };
+
+static EseInstance *resolve_inst_or_default(ULONG_PTR inst_h, bool allow_default)
+{
+    if (inst_h != 0) return find_instance(inst_h);
+    if (!allow_default) return nullptr;
+    if (EseInstance *d = find_instance(0)) return d;
+    for (auto &kv : g_instances)
+        if (kv.second->initialized) return kv.second.get();
+    return g_instances.empty() ? nullptr : g_instances.begin()->second.get();
+}
+
+static bool read_guest_wstr_ese(const WCHAR *ws, std::string &out)
+{
+    if (!ws) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(ws, 32768, &len)) return false;
+    out = wstr_to_utf8(ws);
+    return true;
+}
+
+static bool copy_host_file_atomic(const std::string &src_path, const std::string &dst_path, LONG &out_err)
+{
+    int fd = open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        out_err = (errno == ENOENT) ? JET_errFileNotFound : jet_err_from_errno(errno);
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int e = errno;
+        close(fd);
+        out_err = S_ISDIR(st.st_mode) ? JET_errInvalidParameter : jet_err_from_errno(e);
+        return false;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)kMaxDbFileBytes) {
+        close(fd);
+        out_err = JET_errOutOfMemory;
+        return false;
+    }
+    std::vector<BYTE> data((size_t)st.st_size);
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = read(fd, data.data() + off, data.size() - off);
+        if (n > 0) off += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else { close(fd); out_err = JET_errDiskIO; return false; }
+    }
+    close(fd);
+    out_err = write_file_atomic(dst_path, data);
+    return out_err == JET_errSuccess;
+}
+
+static std::string host_basename(const std::string &p)
+{
+    size_t pos = p.find_last_of("/\\");
+    return pos == std::string::npos ? p : p.substr(pos + 1);
+}
+
+static WINAPI LONG tt_JetFreeBuffer(char *pbBuf)
+{
+    if (!pbBuf) return JET_errSuccess;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        owned = g_ese_buffers.erase(pbBuf) > 0;
+    }
+    if (owned) tt_heap_free(pbBuf);
+    return JET_errSuccess;
+}
 static WINAPI LONG tt_JetIdle(ULONG_PTR sesid, ULONG grbit)
 {
     (void)grbit;
@@ -3684,17 +3810,40 @@ static WINAPI LONG tt_JetResetCounter(ULONG_PTR sesid, ULONG cid)
 }
 static WINAPI LONG tt_JetGetResourceParam(ULONG_PTR instance, ULONG resoper, ULONG resid, ULONG_PTR *plParam)
 {
-    (void)instance; (void)resoper; (void)resid;
     if (!plParam || !tt_mem_writable(plParam, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    *plParam = 0;
+    tt::ScopedLock lk(g_ese_lock);
+    auto key = std::make_pair(resoper, resid);
+    if (instance != 0) {
+        EseInstance *inst = find_instance(instance);
+        if (!inst) return JET_errInvalidInstance;
+        auto it = inst->res_params.find(key);
+        *plParam = (it != inst->res_params.end()) ? it->second : 0;
+    } else {
+        auto it = g_global_res_params.find(key);
+        *plParam = (it != g_global_res_params.end()) ? it->second : 0;
+    }
     return JET_errSuccess;
 }
 static WINAPI LONG tt_JetSetResourceParam(ULONG_PTR instance, ULONG resoper, ULONG resid, ULONG_PTR lParam)
 {
-    (void)instance; (void)resoper; (void)resid; (void)lParam;
+    tt::ScopedLock lk(g_ese_lock);
+    auto key = std::make_pair(resoper, resid);
+    if (instance != 0) {
+        EseInstance *inst = find_instance(instance);
+        if (!inst) return JET_errInvalidInstance;
+        inst->res_params[key] = lParam;
+    } else {
+        g_global_res_params[key] = lParam;
+    }
     return JET_errSuccess;
 }
-static WINAPI LONG tt_JetConfigureProcessForCrashDump(ULONG grbit) { (void)grbit; return JET_errSuccess; }
+static WINAPI LONG tt_JetConfigureProcessForCrashDump(ULONG grbit)
+{
+    /* Valid JET_bitConfigDump* flags occupy bits 0..7 (0x000000FF) */
+    if (grbit & ~0x000000FFu) return JET_errInvalidGrbit;
+    g_crash_dump_grbit.store(grbit, std::memory_order_relaxed);
+    return JET_errSuccess;
+}
 static WINAPI LONG tt_JetRegisterCallback(ULONG_PTR sesid, ULONG_PTR tableid, ULONG cbtyp, void *pCallback, void *pvContext, ULONG_PTR *phCallbackId)
 {
     (void)cbtyp; (void)pCallback; (void)pvContext;
@@ -3714,26 +3863,173 @@ static WINAPI LONG tt_JetUnregisterCallback(ULONG_PTR sesid, ULONG_PTR tableid, 
     auto cit = g_cursors.find(tableid);
     return (cit != g_cursors.end() && cit->second->sesid == sesid) ? JET_errSuccess : JET_errInvalidTableId;
 }
-static WINAPI LONG tt_JetTracing(ULONG op, ULONG tag, ULONG_PTR val) { (void)op; (void)tag; (void)val; return JET_errSuccess; }
-static WINAPI LONG tt_JetStopService(void) { return JET_errSuccess; }
-static WINAPI LONG tt_JetStopServiceInstance(ULONG_PTR instance) { (void)instance; return JET_errSuccess; }
-static WINAPI LONG tt_JetStopBackup(void) { return JET_errSuccess; }
-static WINAPI LONG tt_JetStopBackupInstance(ULONG_PTR instance) { (void)instance; return JET_errSuccess; }
-static WINAPI LONG tt_JetTruncateLog(void) { return JET_errSuccess; }
-static WINAPI LONG tt_JetTruncateLogInstance(ULONG_PTR instance) { (void)instance; return JET_errSuccess; }
+static WINAPI LONG tt_JetTracing(ULONG op, ULONG tag, ULONG_PTR val)
+{
+    /* JET_traceop: 0=SetEmitCallback, 1=SetTag, 2=SetGlobal, 3=GetTag */
+    if (op > 4u) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    g_trace_tags[(op << 16) | (tag & 0xFFFFu)] = val;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetStopServiceInstance(ULONG_PTR instance)
+{
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = resolve_inst_or_default(instance, instance == 0);
+    if (!inst) return instance ? JET_errInvalidInstance : JET_errNotInitialized;
+    for (auto &kv : inst->databases)
+        if (kv.second->dirty) save_database_to_disk(*kv.second);
+    inst->service_stopped = true;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetStopService(void) { return tt_JetStopServiceInstance(0); }
+static WINAPI LONG tt_JetStopBackupInstance(ULONG_PTR instance)
+{
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = resolve_inst_or_default(instance, instance == 0);
+    if (!inst) return instance ? JET_errInvalidInstance : JET_errNotInitialized;
+    inst->backup_active = false;
+    inst->surrogate_backup_active = false;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetStopBackup(void) { return tt_JetStopBackupInstance(0); }
+static WINAPI LONG tt_JetTruncateLogInstance(ULONG_PTR instance)
+{
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = resolve_inst_or_default(instance, instance == 0);
+    if (!inst) return instance ? JET_errInvalidInstance : JET_errNotInitialized;
+    if (!inst->initialized) return JET_errNotInitialized;
+    for (auto &kv : inst->databases)
+        if (kv.second->dirty) save_database_to_disk(*kv.second);
+    inst->log_gen_truncated++;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetTruncateLog(void) { return tt_JetTruncateLogInstance(0); }
 
 /* Backup, Restore, External Backup/File, Log, Snapshot, Defrag, Compact, Upgrade, Maintenance */
-static WINAPI LONG tt_JetBackupW(const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus) { (void)szBackupPath; (void)grbit; (void)pfnStatus; return JET_errSuccess; }
-static WINAPI LONG tt_JetBackupA(const char *szBackupPath, ULONG grbit, void *pfnStatus) { (void)szBackupPath; (void)grbit; (void)pfnStatus; return JET_errSuccess; }
-static WINAPI LONG tt_JetBackupInstanceW(ULONG_PTR inst, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus) { (void)inst; (void)szBackupPath; (void)grbit; (void)pfnStatus; return JET_errSuccess; }
-static WINAPI LONG tt_JetBackupInstanceA(ULONG_PTR inst, const char *szBackupPath, ULONG grbit, void *pfnStatus) { (void)inst; (void)szBackupPath; (void)grbit; (void)pfnStatus; return JET_errSuccess; }
-static WINAPI LONG tt_JetBeginExternalBackup(ULONG grbit) { (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetBeginExternalBackupInstance(ULONG_PTR inst, ULONG grbit) { (void)inst; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetEndExternalBackup(void) { return JET_errSuccess; }
-static WINAPI LONG tt_JetEndExternalBackupInstance(ULONG_PTR inst) { (void)inst; return JET_errSuccess; }
-static WINAPI LONG tt_JetEndExternalBackupInstance2(ULONG_PTR inst, ULONG grbit) { (void)inst; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetBeginSurrogateBackup(ULONG_PTR inst, ULONG lgenFirst, ULONG lgenLast, ULONG grbit) { (void)inst; (void)lgenFirst; (void)lgenLast; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetEndSurrogateBackup(ULONG_PTR inst, ULONG grbit) { (void)inst; (void)grbit; return JET_errSuccess; }
+static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
+{
+    (void)grbit;
+    std::string bpath_utf8;
+    if (!szBackupPath || !read_guest_wstr_ese(szBackupPath, bpath_utf8) || bpath_utf8.empty())
+        return JET_errInvalidParameter;
+    char *up = tt_win_to_unix(bpath_utf8.c_str());
+    if (!up) return JET_errNoBackupDirectory;
+    std::string backup_dir(up);
+    free(up);
+
+    std::vector<std::pair<std::string, std::string>> to_copy;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = resolve_inst_or_default(inst_h, allow_default);
+        if (!inst) return allow_default ? JET_errNotInitialized : JET_errInvalidInstance;
+        if (inst->backup_active) return JET_errBackupInProgress;
+        for (auto &kv : inst->databases) {
+            if (kv.second->dirty) {
+                LONG se = save_database_to_disk(*kv.second);
+                if (se < 0) return se;
+            }
+            if (!kv.second->unix_path.empty())
+                to_copy.emplace_back(kv.second->unix_path, host_basename(kv.second->unix_path));
+        }
+    }
+    struct stat st{};
+    if (stat(backup_dir.c_str(), &st) != 0) {
+        if (mkdir(backup_dir.c_str(), 0777) != 0 && errno != EEXIST)
+            return JET_errNoBackupDirectory;
+    } else if (!S_ISDIR(st.st_mode)) {
+        return JET_errNoBackupDirectory;
+    }
+    for (const auto &p : to_copy) {
+        LONG ce = JET_errSuccess;
+        if (!copy_host_file_atomic(p.first, backup_dir + "/" + p.second, ce))
+            return ce;
+    }
+    if (pfnStatus) {
+        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+        JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
+        ((pfn_status_t)pfnStatus)(0, 0 /* JET_snpBackup */, 0 /* JET_sntBegin */, &prog);
+        ((pfn_status_t)pfnStatus)(0, 0 /* JET_snpBackup */, 2 /* JET_sntComplete */, &prog);
+    }
+    return JET_errSuccess;
+}
+
+static WINAPI LONG tt_JetBackupW(const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
+{
+    return jet_backup_impl(0, true, szBackupPath, grbit, pfnStatus);
+}
+static WINAPI LONG tt_JetBackupA(const char *szBackupPath, ULONG grbit, void *pfnStatus)
+{
+    A2WOpt p(szBackupPath);
+    if (p.invalid || !p.get()) return JET_errInvalidParameter;
+    return jet_backup_impl(0, true, p.get(), grbit, pfnStatus);
+}
+static WINAPI LONG tt_JetBackupInstanceW(ULONG_PTR inst, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
+{
+    return jet_backup_impl(inst, false, szBackupPath, grbit, pfnStatus);
+}
+static WINAPI LONG tt_JetBackupInstanceA(ULONG_PTR inst, const char *szBackupPath, ULONG grbit, void *pfnStatus)
+{
+    A2WOpt p(szBackupPath);
+    if (p.invalid || !p.get()) return JET_errInvalidParameter;
+    return jet_backup_impl(inst, false, p.get(), grbit, pfnStatus);
+}
+static WINAPI LONG tt_JetBeginExternalBackupInstance(ULONG_PTR inst_h, ULONG grbit)
+{
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = resolve_inst_or_default(inst_h, inst_h == 0);
+    if (!inst) return inst_h ? JET_errInvalidInstance : JET_errNotInitialized;
+    if (inst->backup_active) return JET_errBackupInProgress;
+    for (auto &kv : inst->databases)
+        if (kv.second->dirty) save_database_to_disk(*kv.second);
+    inst->backup_active = true;
+    inst->backup_grbit = grbit;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetBeginExternalBackup(ULONG grbit)
+{
+    return tt_JetBeginExternalBackupInstance(0, grbit);
+}
+static WINAPI LONG tt_JetEndExternalBackupInstance2(ULONG_PTR inst_h, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = resolve_inst_or_default(inst_h, inst_h == 0);
+    if (!inst) return inst_h ? JET_errInvalidInstance : JET_errNotInitialized;
+    if (!inst->backup_active) return JET_errNoBackup;
+    inst->backup_active = false;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetEndExternalBackupInstance(ULONG_PTR inst_h)
+{
+    return tt_JetEndExternalBackupInstance2(inst_h, 0);
+}
+static WINAPI LONG tt_JetEndExternalBackup(void)
+{
+    return tt_JetEndExternalBackupInstance2(0, 0);
+}
+static WINAPI LONG tt_JetBeginSurrogateBackup(ULONG_PTR inst_h, ULONG lgenFirst, ULONG lgenLast, ULONG grbit)
+{
+    (void)grbit;
+    if (lgenFirst > lgenLast) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (inst->surrogate_backup_active) return JET_errBackupInProgress;
+    inst->surrogate_backup_active = true;
+    inst->surrogate_lgen_first = lgenFirst;
+    inst->surrogate_lgen_last = lgenLast;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetEndSurrogateBackup(ULONG_PTR inst_h, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (!inst->surrogate_backup_active) return JET_errNoBackup;
+    inst->surrogate_backup_active = false;
+    return JET_errSuccess;
+}
 
 static WINAPI LONG tt_JetGetAttachInfoW(void *pv, ULONG cbMax, ULONG *pcbActual)
 {
@@ -3774,70 +4070,271 @@ static WINAPI LONG tt_JetGetLogFileInfoA(const char *szLog, void *pvResult, ULON
     if (l.invalid) return JET_errInvalidParameter;
     return tt_JetGetLogFileInfoW(l.get(), pvResult, cbMax, infoLevel);
 }
-static WINAPI LONG tt_JetRemoveLogfileW(const WCHAR *szDb, const WCHAR *szLog, ULONG grbit) { (void)szDb; (void)szLog; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetRemoveLogfileA(const char *szDb, const char *szLog, ULONG grbit) { (void)szDb; (void)szLog; (void)grbit; return JET_errSuccess; }
+static WINAPI LONG tt_JetRemoveLogfileW(const WCHAR *szDb, const WCHAR *szLog, ULONG grbit)
+{
+    (void)grbit;
+    std::string db_s, log_s;
+    if (!szDb || !szLog || !read_guest_wstr_ese(szDb, db_s) || !read_guest_wstr_ese(szLog, log_s) ||
+        db_s.empty() || log_s.empty()) return JET_errInvalidParameter;
+    char *up = tt_win_to_unix(log_s.c_str());
+    if (!up) return JET_errFileNotFound;
+    std::string ulog(up);
+    free(up);
+    if (unlink(ulog.c_str()) != 0)
+        return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetRemoveLogfileA(const char *szDb, const char *szLog, ULONG grbit)
+{
+    A2WOpt d(szDb), l(szLog);
+    if (d.invalid || l.invalid || !d.get() || !l.get()) return JET_errInvalidParameter;
+    return tt_JetRemoveLogfileW(d.get(), l.get(), grbit);
+}
+
+static LONG jet_open_file_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
+{
+    if (!phf || !tt_mem_writable(phf, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
+    if (pulLow && !tt_mem_writable(pulLow, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (pulHigh && !tt_mem_writable(pulHigh, sizeof(ULONG))) return JET_errInvalidParameter;
+    *phf = 0;
+    if (pulLow) *pulLow = 0;
+    if (pulHigh) *pulHigh = 0;
+    std::string futf8;
+    if (!szFile || !read_guest_wstr_ese(szFile, futf8) || futf8.empty()) return JET_errInvalidParameter;
+    if (check_inst) {
+        tt::ScopedLock lk(g_ese_lock);
+        if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    }
+    char *up = tt_win_to_unix(futf8.c_str());
+    if (!up) return JET_errFileNotFound;
+    std::string upath(up);
+    free(up);
+    int fd = open(upath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { close(fd); return JET_errDiskIO; }
+    uint64_t fsz = (uint64_t)st.st_size;
+    ULONG_PTR h = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        h = g_next_file_h++;
+        g_ese_files[h] = EseFileHandle{ fd, inst_h, std::move(upath) };
+    }
+    *phf = h;
+    if (pulLow) *pulLow = (ULONG)(fsz & 0xFFFFFFFFull);
+    if (pulHigh) *pulHigh = (ULONG)(fsz >> 32);
+    return JET_errSuccess;
+}
 
 static WINAPI LONG tt_JetOpenFileW(const WCHAR *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
 {
-    (void)szFile;
-    if (phf && tt_mem_writable(phf, sizeof(ULONG_PTR))) *phf = 0;
-    if (pulLow && tt_mem_writable(pulLow, sizeof(ULONG))) *pulLow = 0;
-    if (pulHigh && tt_mem_writable(pulHigh, sizeof(ULONG))) *pulHigh = 0;
-    return JET_errFileNotFound;
+    return jet_open_file_impl(0, false, szFile, phf, pulLow, pulHigh);
 }
 static WINAPI LONG tt_JetOpenFileA(const char *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
 {
     A2WOpt f(szFile);
-    if (f.invalid) return JET_errInvalidParameter;
-    return tt_JetOpenFileW(f.get(), phf, pulLow, pulHigh);
+    if (f.invalid || !f.get()) return JET_errInvalidParameter;
+    return jet_open_file_impl(0, false, f.get(), phf, pulLow, pulHigh);
 }
-static WINAPI LONG tt_JetOpenFileInstanceW(ULONG_PTR inst, const WCHAR *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh) { (void)inst; return tt_JetOpenFileW(szFile, phf, pulLow, pulHigh); }
-static WINAPI LONG tt_JetOpenFileInstanceA(ULONG_PTR inst, const char *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh) { (void)inst; return tt_JetOpenFileA(szFile, phf, pulLow, pulHigh); }
+static WINAPI LONG tt_JetOpenFileInstanceW(ULONG_PTR inst, const WCHAR *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
+{
+    return jet_open_file_impl(inst, true, szFile, phf, pulLow, pulHigh);
+}
+static WINAPI LONG tt_JetOpenFileInstanceA(ULONG_PTR inst, const char *szFile, ULONG_PTR *phf, ULONG *pulLow, ULONG *pulHigh)
+{
+    A2WOpt f(szFile);
+    if (f.invalid || !f.get()) return JET_errInvalidParameter;
+    return jet_open_file_impl(inst, true, f.get(), phf, pulLow, pulHigh);
+}
 static WINAPI LONG tt_JetOpenFileSectionInstanceW(ULONG_PTR inst, const WCHAR *szFile, ULONG_PTR *phf, LONG iSec, LONG cSec, ULONG *pulLow, ULONG *pulHigh, LONG lRes, ULONG grbit)
 {
-    (void)inst; (void)iSec; (void)cSec; (void)lRes; (void)grbit;
-    return tt_JetOpenFileW(szFile, phf, pulLow, pulHigh);
+    (void)iSec; (void)cSec; (void)lRes; (void)grbit;
+    return jet_open_file_impl(inst, true, szFile, phf, pulLow, pulHigh);
 }
 static WINAPI LONG tt_JetOpenFileSectionInstanceA(ULONG_PTR inst, const char *szFile, ULONG_PTR *phf, LONG iSec, LONG cSec, ULONG *pulLow, ULONG *pulHigh, LONG lRes, ULONG grbit)
 {
     A2WOpt f(szFile);
-    if (f.invalid) return JET_errInvalidParameter;
+    if (f.invalid || !f.get()) return JET_errInvalidParameter;
     return tt_JetOpenFileSectionInstanceW(inst, f.get(), phf, iSec, cSec, pulLow, pulHigh, lRes, grbit);
+}
+static WINAPI LONG tt_JetReadFileInstance(ULONG_PTR inst, ULONG_PTR hf, void *pv, ULONG cb, ULONG *pcbActual)
+{
+    if (pcbActual && !tt_mem_writable(pcbActual, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (pcbActual) *pcbActual = 0;
+    if (cb && (!pv || !tt_mem_writable(pv, cb))) return JET_errInvalidParameter;
+    int fd = -1;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        if (inst && !find_instance(inst)) return JET_errInvalidInstance;
+        auto it = g_ese_files.find(hf);
+        if (it == g_ese_files.end() || (inst && it->second.inst && it->second.inst != inst))
+            return JET_errInvalidParameter;
+        fd = it->second.fd;
+    }
+    if (cb == 0) return JET_errSuccess;
+    ssize_t n;
+    do { n = read(fd, pv, cb); } while (n < 0 && errno == EINTR);
+    if (n < 0) return jet_err_from_errno(errno);
+    if (pcbActual) *pcbActual = (ULONG)n;
+    return JET_errSuccess;
 }
 static WINAPI LONG tt_JetReadFile(ULONG_PTR hf, void *pv, ULONG cb, ULONG *pcbActual)
 {
-    (void)hf; (void)pv; (void)cb;
-    if (pcbActual && tt_mem_writable(pcbActual, sizeof(ULONG))) *pcbActual = 0;
-    return JET_errInvalidParameter;
+    return tt_JetReadFileInstance(0, hf, pv, cb, pcbActual);
 }
-static WINAPI LONG tt_JetReadFileInstance(ULONG_PTR inst, ULONG_PTR hf, void *pv, ULONG cb, ULONG *pcbActual) { (void)inst; return tt_JetReadFile(hf, pv, cb, pcbActual); }
-static WINAPI LONG tt_JetCloseFile(ULONG_PTR hf) { (void)hf; return JET_errSuccess; }
-static WINAPI LONG tt_JetCloseFileInstance(ULONG_PTR inst, ULONG_PTR hf) { (void)inst; (void)hf; return JET_errSuccess; }
+static WINAPI LONG tt_JetCloseFileInstance(ULONG_PTR inst, ULONG_PTR hf)
+{
+    int fd = -1;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        if (inst && !find_instance(inst)) return JET_errInvalidInstance;
+        auto it = g_ese_files.find(hf);
+        if (it == g_ese_files.end() || (inst && it->second.inst && it->second.inst != inst))
+            return JET_errInvalidParameter;
+        fd = it->second.fd;
+        g_ese_files.erase(it);
+    }
+    if (fd >= 0) close(fd);
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetCloseFile(ULONG_PTR hf) { return tt_JetCloseFileInstance(0, hf); }
 
-static WINAPI LONG tt_JetRestoreW(const WCHAR *sz, void *pfn) { (void)sz; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetRestoreA(const char *sz, void *pfn) { (void)sz; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetRestore2W(const WCHAR *sz, const WCHAR *szDest, void *pfn) { (void)sz; (void)szDest; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetRestore2A(const char *sz, const char *szDest, void *pfn) { (void)sz; (void)szDest; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetRestoreInstanceW(ULONG_PTR inst, const WCHAR *sz, const WCHAR *szDest, void *pfn) { (void)inst; (void)sz; (void)szDest; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetRestoreInstanceA(ULONG_PTR inst, const char *sz, const char *szDest, void *pfn) { (void)inst; (void)sz; (void)szDest; (void)pfn; return JET_errSuccess; }
-static WINAPI LONG tt_JetExternalRestoreW(WCHAR *a1, WCHAR *a2, void *a3, LONG a4, WCHAR *a5, LONG a6, LONG a7, void *a8) { (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; return JET_errSuccess; }
-static WINAPI LONG tt_JetExternalRestoreA(char *a1, char *a2, void *a3, LONG a4, char *a5, LONG a6, LONG a7, void *a8) { (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; return JET_errSuccess; }
-static WINAPI LONG tt_JetExternalRestore2W(WCHAR *a1, WCHAR *a2, void *a3, LONG a4, WCHAR *a5, LONG a6, LONG a7, WCHAR *a8, ULONG a9, void *a10) { (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10; return JET_errSuccess; }
-static WINAPI LONG tt_JetExternalRestore2A(char *a1, char *a2, void *a3, LONG a4, char *a5, LONG a6, LONG a7, char *a8, ULONG a9, void *a10) { (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10; return JET_errSuccess; }
+static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szSrc, const WCHAR *szDest, void *pfn)
+{
+    std::string src_s, dst_s;
+    if (!szSrc || !read_guest_wstr_ese(szSrc, src_s) || src_s.empty()) return JET_errInvalidParameter;
+    if (szDest && !read_guest_wstr_ese(szDest, dst_s)) return JET_errInvalidParameter;
+    if (check_inst) {
+        tt::ScopedLock lk(g_ese_lock);
+        if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    }
+    char *usrc = tt_win_to_unix(src_s.c_str());
+    if (!usrc) return JET_errNoBackupDirectory;
+    std::string src_dir(usrc);
+    free(usrc);
+    struct stat st{};
+    if (stat(src_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return JET_errNoBackupDirectory;
+    if (szDest && !dst_s.empty()) {
+        char *udst = tt_win_to_unix(dst_s.c_str());
+        if (!udst) return JET_errInvalidParameter;
+        std::string dst_dir(udst);
+        free(udst);
+        struct stat dst_st{};
+        if (stat(dst_dir.c_str(), &dst_st) != 0)
+            mkdir(dst_dir.c_str(), 0777);
+        if (dst_dir != src_dir) {
+            DIR *d = opendir(src_dir.c_str());
+            if (!d) return JET_errDiskIO;
+            struct dirent *ent = nullptr;
+            while ((ent = readdir(d)) != nullptr) {
+                if (ent->d_name[0] == '.') continue;
+                std::string sp = src_dir + "/" + ent->d_name;
+                struct stat est{};
+                if (stat(sp.c_str(), &est) == 0 && S_ISREG(est.st_mode)) {
+                    LONG ce = JET_errSuccess;
+                    if (!copy_host_file_atomic(sp, dst_dir + "/" + ent->d_name, ce)) {
+                        closedir(d);
+                        return ce;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
+    if (pfn) {
+        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+        JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
+        ((pfn_status_t)pfn)(0, 1 /* JET_snpRestore */, 2 /* JET_sntComplete */, &prog);
+    }
+    return JET_errSuccess;
+}
+
+static WINAPI LONG tt_JetRestoreW(const WCHAR *sz, void *pfn) { return jet_restore_impl(0, false, sz, nullptr, pfn); }
+static WINAPI LONG tt_JetRestoreA(const char *sz, void *pfn)
+{
+    A2WOpt s(sz);
+    if (s.invalid || !s.get()) return JET_errInvalidParameter;
+    return jet_restore_impl(0, false, s.get(), nullptr, pfn);
+}
+static WINAPI LONG tt_JetRestore2W(const WCHAR *sz, const WCHAR *szDest, void *pfn) { return jet_restore_impl(0, false, sz, szDest, pfn); }
+static WINAPI LONG tt_JetRestore2A(const char *sz, const char *szDest, void *pfn)
+{
+    A2WOpt s(sz), d(szDest);
+    if (s.invalid || d.invalid || !s.get()) return JET_errInvalidParameter;
+    return jet_restore_impl(0, false, s.get(), d.get(), pfn);
+}
+static WINAPI LONG tt_JetRestoreInstanceW(ULONG_PTR inst, const WCHAR *sz, const WCHAR *szDest, void *pfn)
+{
+    return jet_restore_impl(inst, true, sz, szDest, pfn);
+}
+static WINAPI LONG tt_JetRestoreInstanceA(ULONG_PTR inst, const char *sz, const char *szDest, void *pfn)
+{
+    A2WOpt s(sz), d(szDest);
+    if (s.invalid || d.invalid || !s.get()) return JET_errInvalidParameter;
+    return jet_restore_impl(inst, true, s.get(), d.get(), pfn);
+}
+static WINAPI LONG tt_JetExternalRestoreW(WCHAR *a1, WCHAR *a2, void *a3, LONG a4, WCHAR *a5, LONG a6, LONG a7, void *a8)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    return jet_restore_impl(0, false, a1, nullptr, a8);
+}
+static WINAPI LONG tt_JetExternalRestoreA(char *a1, char *a2, void *a3, LONG a4, char *a5, LONG a6, LONG a7, void *a8)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    A2WOpt s(a1);
+    if (s.invalid || !s.get()) return JET_errInvalidParameter;
+    return jet_restore_impl(0, false, s.get(), nullptr, a8);
+}
+static WINAPI LONG tt_JetExternalRestore2W(WCHAR *a1, WCHAR *a2, void *a3, LONG a4, WCHAR *a5, LONG a6, LONG a7, WCHAR *a8, ULONG a9, void *a10)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    return jet_restore_impl(0, false, a1, nullptr, a10);
+}
+static WINAPI LONG tt_JetExternalRestore2A(char *a1, char *a2, void *a3, LONG a4, char *a5, LONG a6, LONG a7, char *a8, ULONG a9, void *a10)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    A2WOpt s(a1);
+    if (s.invalid || !s.get()) return JET_errInvalidParameter;
+    return jet_restore_impl(0, false, s.get(), nullptr, a10);
+}
 
 static WINAPI LONG tt_JetOSSnapshotPrepare(ULONG_PTR *psnapId, ULONG grbit)
 {
-    (void)grbit;
     if (!psnapId || !tt_mem_writable(psnapId, sizeof(ULONG_PTR))) return JET_errInvalidParameter;
-    *psnapId = 0x534E4150u;
+    tt::ScopedLock lk(g_ese_lock);
+    ULONG_PTR id = g_next_snap_id++;
+    EseSnapshot snap;
+    snap.state = EseSnapshot::PREPARED;
+    snap.grbit = grbit;
+    g_snapshots[id] = std::move(snap);
+    *psnapId = id;
     return JET_errSuccess;
 }
-static WINAPI LONG tt_JetOSSnapshotPrepareInstance(ULONG_PTR snapId, ULONG_PTR inst, ULONG grbit) { (void)snapId; (void)inst; (void)grbit; return JET_errSuccess; }
+static WINAPI LONG tt_JetOSSnapshotPrepareInstance(ULONG_PTR snapId, ULONG_PTR inst_h, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::PREPARED) return JET_errOSSnapshotInvalidSequence;
+    if (!find_instance(inst_h)) return JET_errInvalidInstance;
+    sit->second.instances.push_back(inst_h);
+    return JET_errSuccess;
+}
 static WINAPI LONG tt_JetOSSnapshotFreezeW(ULONG_PTR snapId, ULONG *pcInstanceInfo, void **paInstanceInfo, ULONG grbit)
 {
-    (void)snapId; (void)grbit;
+    (void)grbit;
     if (pcInstanceInfo && !tt_mem_writable(pcInstanceInfo, sizeof(ULONG))) return JET_errInvalidParameter;
     if (paInstanceInfo && !tt_mem_writable(paInstanceInfo, sizeof(void *))) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::PREPARED) return JET_errOSSnapshotInvalidSequence;
+    for (auto &kv : g_instances)
+        for (auto &dbkv : kv.second->databases)
+            if (dbkv.second->dirty) save_database_to_disk(*dbkv.second);
+    sit->second.state = EseSnapshot::FROZEN;
     if (pcInstanceInfo) *pcInstanceInfo = 0;
     if (paInstanceInfo) *paInstanceInfo = nullptr;
     return JET_errSuccess;
@@ -3848,52 +4345,384 @@ static WINAPI LONG tt_JetOSSnapshotFreezeA(ULONG_PTR snapId, ULONG *pcInstanceIn
 }
 static WINAPI LONG tt_JetOSSnapshotGetFreezeInfoW(ULONG_PTR snapId, ULONG *pcInstanceInfo, void **paInstanceInfo, ULONG grbit)
 {
-    return tt_JetOSSnapshotFreezeW(snapId, pcInstanceInfo, paInstanceInfo, grbit);
+    (void)grbit;
+    if (pcInstanceInfo && !tt_mem_writable(pcInstanceInfo, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (paInstanceInfo && !tt_mem_writable(paInstanceInfo, sizeof(void *))) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::FROZEN) return JET_errOSSnapshotInvalidSequence;
+    if (pcInstanceInfo) *pcInstanceInfo = 0;
+    if (paInstanceInfo) *paInstanceInfo = nullptr;
+    return JET_errSuccess;
 }
 static WINAPI LONG tt_JetOSSnapshotGetFreezeInfoA(ULONG_PTR snapId, ULONG *pcInstanceInfo, void **paInstanceInfo, ULONG grbit)
 {
-    return tt_JetOSSnapshotFreezeW(snapId, pcInstanceInfo, paInstanceInfo, grbit);
+    return tt_JetOSSnapshotGetFreezeInfoW(snapId, pcInstanceInfo, paInstanceInfo, grbit);
 }
-static WINAPI LONG tt_JetOSSnapshotThaw(ULONG_PTR snapId, ULONG grbit) { (void)snapId; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetOSSnapshotAbort(ULONG_PTR snapId, ULONG grbit) { (void)snapId; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetOSSnapshotEnd(ULONG_PTR snapId, ULONG grbit) { (void)snapId; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetOSSnapshotTruncateLog(ULONG_PTR snapId, ULONG grbit) { (void)snapId; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetOSSnapshotTruncateLogInstance(ULONG_PTR snapId, ULONG_PTR inst, ULONG grbit) { (void)snapId; (void)inst; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetSnapshotStartW(ULONG_PTR inst, const WCHAR *szSnap, ULONG grbit) { (void)inst; (void)szSnap; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetSnapshotStartA(ULONG_PTR inst, const char *szSnap, ULONG grbit) { (void)inst; (void)szSnap; (void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetSnapshotStop(ULONG_PTR inst, ULONG grbit) { (void)inst; (void)grbit; return JET_errSuccess; }
-
-static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCHAR *szDst, void *pfn, void *pConv, ULONG grbit) { (void)sesid;(void)szSrc;(void)szDst;(void)pfn;(void)pConv;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetCompactA(ULONG_PTR sesid, const char *szSrc, const char *szDst, void *pfn, void *pConv, ULONG grbit) { (void)sesid;(void)szSrc;(void)szDst;(void)pfn;(void)pConv;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragmentW(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragmentA(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragment2W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, void *pfn, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)pfn;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragment2A(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, void *pfn, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)pfn;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)csecMax;(void)pfn;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDefragment3A(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit) { (void)sesid;(void)dbid;(void)szTable;(void)pcPasses;(void)pcSec;(void)csecMax;(void)pfn;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetConvertDDLW(ULONG_PTR sesid, ULONG dbid, ULONG op, void *pvParam, ULONG cbParam) { (void)sesid;(void)dbid;(void)op;(void)pvParam;(void)cbParam; return JET_errSuccess; }
-static WINAPI LONG tt_JetConvertDDLA(ULONG_PTR sesid, ULONG dbid, ULONG op, void *pvParam, ULONG cbParam) { (void)sesid;(void)dbid;(void)op;(void)pvParam;(void)cbParam; return JET_errSuccess; }
-static WINAPI LONG tt_JetUpgradeDatabaseW(ULONG_PTR sesid, const WCHAR *szFile, const WCHAR *szSLV, ULONG grbit) { (void)sesid;(void)szFile;(void)szSLV;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetUpgradeDatabaseA(ULONG_PTR sesid, const char *szFile, const char *szSLV, ULONG grbit) { (void)sesid;(void)szFile;(void)szSLV;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetDBUtilitiesW(void *pdbutil) { (void)pdbutil; return JET_errSuccess; }
-static WINAPI LONG tt_JetDBUtilitiesA(void *pdbutil) { (void)pdbutil; return JET_errSuccess; }
-static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecMax, ULONG csecSleep, void *pfn, ULONG grbit) { (void)sesid;(void)dbid;(void)pcsecMax;(void)csecSleep;(void)pfn;(void)grbit; return JET_errSuccess; }
-static WINAPI LONG tt_JetGetDatabasePages(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG *pcbActual, ULONG grbit)
+static WINAPI LONG tt_JetOSSnapshotThaw(ULONG_PTR snapId, ULONG grbit)
 {
-    (void)sesid; (void)dbid; (void)pgnoStart; (void)cpg; (void)pv; (void)cb; (void)grbit;
-    if (pcbActual && tt_mem_writable(pcbActual, sizeof(ULONG))) *pcbActual = 0;
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::FROZEN) return JET_errOSSnapshotInvalidSequence;
+    sit->second.state = EseSnapshot::THAWED;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetOSSnapshotAbort(ULONG_PTR snapId, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    g_snapshots.erase(sit);
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetOSSnapshotEnd(ULONG_PTR snapId, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    g_snapshots.erase(sit);
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetOSSnapshotTruncateLog(ULONG_PTR snapId, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::THAWED && sit->second.state != EseSnapshot::FROZEN)
+        return JET_errOSSnapshotInvalidSequence;
+    sit->second.log_truncated = true;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetOSSnapshotTruncateLogInstance(ULONG_PTR snapId, ULONG_PTR inst_h, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    auto sit = g_snapshots.find(snapId);
+    if (sit == g_snapshots.end()) return JET_errOSSnapshotInvalidSnapId;
+    if (sit->second.state != EseSnapshot::THAWED && sit->second.state != EseSnapshot::FROZEN)
+        return JET_errOSSnapshotInvalidSequence;
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    inst->log_gen_truncated++;
+    sit->second.log_truncated = true;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetSnapshotStartW(ULONG_PTR inst_h, const WCHAR *szSnap, ULONG grbit)
+{
+    (void)grbit;
+    std::string sname;
+    if (!szSnap || !read_guest_wstr_ese(szSnap, sname) || sname.empty()) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (inst->snapshot_active) return JET_errOSSnapshotInvalidSequence;
+    for (auto &kv : inst->databases)
+        if (kv.second->dirty) save_database_to_disk(*kv.second);
+    inst->snapshot_active = true;
+    inst->snapshot_name = std::move(sname);
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetSnapshotStartA(ULONG_PTR inst_h, const char *szSnap, ULONG grbit)
+{
+    A2WOpt s(szSnap);
+    if (s.invalid || !s.get()) return JET_errInvalidParameter;
+    return tt_JetSnapshotStartW(inst_h, s.get(), grbit);
+}
+static WINAPI LONG tt_JetSnapshotStop(ULONG_PTR inst_h, ULONG grbit)
+{
+    (void)grbit;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (!inst->snapshot_active) return JET_errOSSnapshotInvalidSequence;
+    inst->snapshot_active = false;
+    inst->snapshot_name.clear();
+    return JET_errSuccess;
+}
+
+static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCHAR *szDst, void *pfn, void *pConv, ULONG grbit)
+{
+    (void)pConv; (void)grbit;
+    std::string src_s, dst_s;
+    if (!szSrc || !szDst || !read_guest_wstr_ese(szSrc, src_s) || !read_guest_wstr_ese(szDst, dst_s) ||
+        src_s.empty() || dst_s.empty()) return JET_errInvalidParameter;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        if (!find_session(sesid)) return JET_errInvalidSesid;
+    }
+    char *usrc = tt_win_to_unix(src_s.c_str());
+    char *udst = tt_win_to_unix(dst_s.c_str());
+    if (!usrc || !udst) { free(usrc); free(udst); return JET_errFileNotFound; }
+    std::string src_u(usrc), dst_u(udst);
+    free(usrc); free(udst);
+    DatabaseData db;
+    LONG err = load_database_from_disk(src_u, db);
+    if (err < 0) return err;
+    db.unix_path = dst_u;
+    err = save_database_to_disk(db);
+    if (err < 0) return err;
+    if (pfn) {
+        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+        JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
+        ((pfn_status_t)pfn)(sesid, 2 /* JET_snpCompact */, 2 /* JET_sntComplete */, &prog);
+    }
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetCompactA(ULONG_PTR sesid, const char *szSrc, const char *szDst, void *pfn, void *pConv, ULONG grbit)
+{
+    A2WOpt s(szSrc), d(szDst);
+    if (s.invalid || d.invalid || !s.get() || !d.get()) return JET_errInvalidParameter;
+    return tt_JetCompactW(sesid, s.get(), d.get(), pfn, pConv, grbit);
+}
+static WINAPI LONG tt_JetDefragment3W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit)
+{
+    (void)csecMax; (void)grbit;
+    std::string tbl_s;
+    if (szTable && !read_guest_wstr_ese(szTable, tbl_s)) return JET_errInvalidParameter;
+    if (pcPasses && !tt_mem_writable(pcPasses, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (pcSec && !tt_mem_writable(pcSec, sizeof(ULONG))) return JET_errInvalidParameter;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = nullptr;
+        EseSession *s = find_session(sesid, &inst);
+        if (!s || !inst) return JET_errInvalidSesid;
+        auto oit = s->open_dbs.find(dbid);
+        if (oit == s->open_dbs.end()) return JET_errInvalidDatabaseId;
+        auto dit = inst->databases.find(oit->second);
+        if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
+        if (!tbl_s.empty() && !dit->second->tables.count(to_lower_ascii(tbl_s)))
+            return JET_errObjectNotFound;
+        if (dit->second->dirty) save_database_to_disk(*dit->second);
+    }
+    if (pcPasses) *pcPasses = 1;
+    if (pcSec) *pcSec = 0;
+    if (pfn) {
+        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+        JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
+        ((pfn_status_t)pfn)(sesid, 4 /* JET_snpDefragment */, 2 /* JET_sntComplete */, &prog);
+    }
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetDefragment3A(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG csecMax, void *pfn, ULONG grbit)
+{
+    A2WOpt t(szTable);
+    if (t.invalid) return JET_errInvalidParameter;
+    return tt_JetDefragment3W(sesid, dbid, t.get(), pcPasses, pcSec, csecMax, pfn, grbit);
+}
+static WINAPI LONG tt_JetDefragment2W(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, void *pfn, ULONG grbit)
+{
+    return tt_JetDefragment3W(sesid, dbid, szTable, pcPasses, pcSec, 0, pfn, grbit);
+}
+static WINAPI LONG tt_JetDefragment2A(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, void *pfn, ULONG grbit)
+{
+    return tt_JetDefragment3A(sesid, dbid, szTable, pcPasses, pcSec, 0, pfn, grbit);
+}
+static WINAPI LONG tt_JetDefragmentW(ULONG_PTR sesid, ULONG dbid, const WCHAR *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG grbit)
+{
+    return tt_JetDefragment3W(sesid, dbid, szTable, pcPasses, pcSec, 0, nullptr, grbit);
+}
+static WINAPI LONG tt_JetDefragmentA(ULONG_PTR sesid, ULONG dbid, const char *szTable, ULONG *pcPasses, ULONG *pcSec, ULONG grbit)
+{
+    return tt_JetDefragment3A(sesid, dbid, szTable, pcPasses, pcSec, 0, nullptr, grbit);
+}
+static WINAPI LONG tt_JetConvertDDLW(ULONG_PTR sesid, ULONG dbid, ULONG op, void *pvParam, ULONG cbParam)
+{
+    if (cbParam && (!pvParam || !tt_mem_readable(pvParam, cbParam))) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = nullptr;
+    EseSession *s = find_session(sesid, &inst);
+    if (!s || !inst) return JET_errInvalidSesid;
+    if (!s->open_dbs.count(dbid)) return JET_errInvalidDatabaseId;
+    if (op == 0) return JET_errInvalidParameter;
     return JET_errFeatureNotAvailable;
 }
-static WINAPI LONG tt_JetPatchDatabasePagesW(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG grbit) { (void)sesid;(void)dbid;(void)pgnoStart;(void)cpg;(void)pv;(void)cb;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetPatchDatabasePagesA(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG grbit) { (void)sesid;(void)dbid;(void)pgnoStart;(void)cpg;(void)pv;(void)cb;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetGetPageInfo(const void *pvPages, ULONG cbPages, void *rgPageInfo, ULONG cbPageInfo, ULONG grbit, ULONG infoLevel) { (void)pvPages;(void)cbPages;(void)rgPageInfo;(void)cbPageInfo;(void)grbit;(void)infoLevel; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetGetPageInfo2(const void *pvPages, ULONG cbPages, void *rgPageInfo, ULONG cbPageInfo, ULONG grbit, ULONG infoLevel) { (void)pvPages;(void)cbPages;(void)rgPageInfo;(void)cbPageInfo;(void)grbit;(void)infoLevel; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetBeginDatabaseIncrementalReseedW(ULONG_PTR inst, const WCHAR *szDb, ULONG grbit) { (void)inst;(void)szDb;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetBeginDatabaseIncrementalReseedA(ULONG_PTR inst, const char *szDb, ULONG grbit) { (void)inst;(void)szDb;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetEndDatabaseIncrementalReseedW(ULONG_PTR inst, const WCHAR *szDb, LONG genMin, LONG genDiv, LONG genMax, ULONG grbit) { (void)inst;(void)szDb;(void)genMin;(void)genDiv;(void)genMax;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetEndDatabaseIncrementalReseedA(ULONG_PTR inst, const char *szDb, LONG genMin, LONG genDiv, LONG genMax, ULONG grbit) { (void)inst;(void)szDb;(void)genMin;(void)genDiv;(void)genMax;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetEnableFaultInjection(ULONG id, ULONG tag, ULONG prob, ULONG grbit) { (void)id;(void)tag;(void)prob;(void)grbit; return JET_errFeatureNotAvailable; }
-static WINAPI LONG tt_JetTest(ULONG op, void *arg) { (void)op; (void)arg; return JET_errFeatureNotAvailable; }
+static WINAPI LONG tt_JetConvertDDLA(ULONG_PTR sesid, ULONG dbid, ULONG op, void *pvParam, ULONG cbParam)
+{
+    return tt_JetConvertDDLW(sesid, dbid, op, pvParam, cbParam);
+}
+static WINAPI LONG tt_JetUpgradeDatabaseW(ULONG_PTR sesid, const WCHAR *szFile, const WCHAR *szSLV, ULONG grbit)
+{
+    (void)grbit;
+    std::string f_s, slv_s;
+    if (!szFile || !read_guest_wstr_ese(szFile, f_s) || f_s.empty()) return JET_errInvalidParameter;
+    if (szSLV && !read_guest_wstr_ese(szSLV, slv_s)) return JET_errInvalidParameter;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        if (!find_session(sesid)) return JET_errInvalidSesid;
+    }
+    char *uf = tt_win_to_unix(f_s.c_str());
+    if (!uf) return JET_errFileNotFound;
+    std::string upath(uf);
+    free(uf);
+    DatabaseData db;
+    LONG err = load_database_from_disk(upath, db);
+    if (err < 0) return err;
+    db.unix_path = upath;
+    return save_database_to_disk(db);
+}
+static WINAPI LONG tt_JetUpgradeDatabaseA(ULONG_PTR sesid, const char *szFile, const char *szSLV, ULONG grbit)
+{
+    A2WOpt f(szFile), s(szSLV);
+    if (f.invalid || s.invalid || !f.get()) return JET_errInvalidParameter;
+    return tt_JetUpgradeDatabaseW(sesid, f.get(), s.get(), grbit);
+}
+static WINAPI LONG tt_JetDBUtilitiesW(void *pdbutil)
+{
+    if (!pdbutil || !tt_mem_readable(pdbutil, sizeof(ULONG) * 2)) return JET_errInvalidParameter;
+    ULONG hdr[2] = {};
+    memcpy(hdr, pdbutil, sizeof(hdr));
+    if (hdr[0] < sizeof(ULONG) * 2 || hdr[1] == 0) return JET_errInvalidParameter;
+    return JET_errFeatureNotAvailable;
+}
+static WINAPI LONG tt_JetDBUtilitiesA(void *pdbutil) { return tt_JetDBUtilitiesW(pdbutil); }
+static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecMax, ULONG csecSleep, void *pfn, ULONG grbit)
+{
+    (void)csecSleep; (void)grbit;
+    if (pcsecMax && !tt_mem_writable(pcsecMax, sizeof(ULONG))) return JET_errInvalidParameter;
+    ULONG rows_checked = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = nullptr;
+        EseSession *s = find_session(sesid, &inst);
+        if (!s || !inst) return JET_errInvalidSesid;
+        auto oit = s->open_dbs.find(dbid);
+        if (oit == s->open_dbs.end()) return JET_errInvalidDatabaseId;
+        auto dit = inst->databases.find(oit->second);
+        if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
+        for (const auto &tkv : dit->second->tables)
+            rows_checked += (ULONG)tkv.second.rows.size();
+    }
+    if (pcsecMax) *pcsecMax = 0;
+    if (pfn) {
+        typedef LONG (WINAPI *pfn_status_t)(ULONG_PTR, ULONG, ULONG, void *);
+        JET_SNPROG_ prog = { sizeof(JET_SNPROG_), rows_checked, rows_checked };
+        ((pfn_status_t)pfn)(sesid, 8 /* JET_snpScrub */, 2 /* JET_sntComplete */, &prog);
+    }
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetGetDatabasePages(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG *pcbActual, ULONG grbit)
+{
+    (void)pgnoStart; (void)grbit;
+    if (pcbActual && !tt_mem_writable(pcbActual, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (pcbActual) *pcbActual = 0;
+    if (!cpg || !pv || !cb || !tt_mem_writable(pv, cb)) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = nullptr;
+    EseSession *s = find_session(sesid, &inst);
+    if (!s || !inst) return JET_errInvalidSesid;
+    if (!s->open_dbs.count(dbid)) return JET_errInvalidDatabaseId;
+    return JET_errFeatureNotAvailable;
+}
+static WINAPI LONG tt_JetPatchDatabasePagesW(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG grbit)
+{
+    (void)pgnoStart; (void)grbit;
+    if (!cpg || !pv || !cb || !tt_mem_readable(pv, cb)) return JET_errInvalidParameter;
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = nullptr;
+    EseSession *s = find_session(sesid, &inst);
+    if (!s || !inst) return JET_errInvalidSesid;
+    if (!s->open_dbs.count(dbid)) return JET_errInvalidDatabaseId;
+    return JET_errFeatureNotAvailable;
+}
+static WINAPI LONG tt_JetPatchDatabasePagesA(ULONG_PTR sesid, ULONG dbid, ULONG pgnoStart, ULONG cpg, void *pv, ULONG cb, ULONG grbit)
+{
+    return tt_JetPatchDatabasePagesW(sesid, dbid, pgnoStart, cpg, pv, cb, grbit);
+}
+static WINAPI LONG tt_JetGetPageInfo2(const void *pvPages, ULONG cbPages, void *rgPageInfo, ULONG cbPageInfo, ULONG grbit, ULONG infoLevel)
+{
+    (void)grbit;
+    if (!pvPages || !rgPageInfo || cbPages < 4096u || (cbPages & 4095u) != 0) return JET_errInvalidParameter;
+    if (infoLevel > 1u) return JET_errInvalidParameter;
+    if (cbPageInfo < sizeof(JET_PAGEINFO_)) return JET_errInvalidBufferSize;
+    if (!tt_mem_readable(pvPages, cbPages) || !tt_mem_writable(rgPageInfo, cbPageInfo))
+        return JET_errInvalidParameter;
+    ULONG n_pages = cbPages / 4096u;
+    ULONG n_info = cbPageInfo / (ULONG)sizeof(JET_PAGEINFO_);
+    ULONG n = n_pages < n_info ? n_pages : n_info;
+    memset(rgPageInfo, 0, cbPageInfo);
+    const BYTE *p = (const BYTE *)pvPages;
+    JET_PAGEINFO_ *out = (JET_PAGEINFO_ *)rgPageInfo;
+    for (ULONG i = 0; i < n; i++) {
+        const BYTE *pg = p + (size_t)i * 4096u;
+        bool nonzero = false;
+        ULONG xor_csum = 0;
+        for (size_t j = 0; j < 4096u; j += 4) {
+            ULONG w = 0;
+            memcpy(&w, pg + j, 4);
+            if (w) nonzero = true;
+            if (j >= 4) xor_csum ^= w;
+        }
+        ULONG stored_csum = 0;
+        memcpy(&stored_csum, pg, 4);
+        out[i].pgno = i + 1;
+        out[i].fPageIsInitialized = nonzero ? 1u : 0u;
+        out[i].checksumActual = stored_csum;
+        out[i].checksumExpected = xor_csum;
+    }
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetGetPageInfo(const void *pvPages, ULONG cbPages, void *rgPageInfo, ULONG cbPageInfo, ULONG grbit, ULONG infoLevel)
+{
+    return tt_JetGetPageInfo2(pvPages, cbPages, rgPageInfo, cbPageInfo, grbit, infoLevel);
+}
+static WINAPI LONG tt_JetBeginDatabaseIncrementalReseedW(ULONG_PTR inst_h, const WCHAR *szDb, ULONG grbit)
+{
+    (void)grbit;
+    std::string db_s;
+    if (!szDb || !read_guest_wstr_ese(szDb, db_s) || db_s.empty()) return JET_errInvalidParameter;
+    std::string key = to_lower_ascii(db_s);
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (inst->reseed_dbs.count(key)) return JET_errInvalidOperation;
+    inst->reseed_dbs.insert(std::move(key));
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetBeginDatabaseIncrementalReseedA(ULONG_PTR inst_h, const char *szDb, ULONG grbit)
+{
+    A2WOpt d(szDb);
+    if (d.invalid || !d.get()) return JET_errInvalidParameter;
+    return tt_JetBeginDatabaseIncrementalReseedW(inst_h, d.get(), grbit);
+}
+static WINAPI LONG tt_JetEndDatabaseIncrementalReseedW(ULONG_PTR inst_h, const WCHAR *szDb, LONG genMin, LONG genDiv, LONG genMax, ULONG grbit)
+{
+    (void)genDiv; (void)grbit;
+    std::string db_s;
+    if (!szDb || !read_guest_wstr_ese(szDb, db_s) || db_s.empty() || genMin > genMax) return JET_errInvalidParameter;
+    std::string key = to_lower_ascii(db_s);
+    tt::ScopedLock lk(g_ese_lock);
+    EseInstance *inst = find_instance(inst_h);
+    if (!inst) return JET_errInvalidInstance;
+    if (!inst->reseed_dbs.erase(key)) return JET_errInvalidOperation;
+    return JET_errSuccess;
+}
+static WINAPI LONG tt_JetEndDatabaseIncrementalReseedA(ULONG_PTR inst_h, const char *szDb, LONG genMin, LONG genDiv, LONG genMax, ULONG grbit)
+{
+    A2WOpt d(szDb);
+    if (d.invalid || !d.get()) return JET_errInvalidParameter;
+    return tt_JetEndDatabaseIncrementalReseedW(inst_h, d.get(), genMin, genDiv, genMax, grbit);
+}
+static WINAPI LONG tt_JetEnableFaultInjection(ULONG id, ULONG tag, ULONG prob, ULONG grbit)
+{
+    (void)tag;
+    if (prob > 1000000u) return JET_errInvalidParameter;
+    if (grbit & ~0xFFFFu) return JET_errInvalidGrbit;
+    if (id == 0) return JET_errInvalidParameter;
+    /* Retail Windows 11 esent.dll returns JET_errFeatureNotAvailable for fault injection */
+    return JET_errFeatureNotAvailable;
+}
+static WINAPI LONG tt_JetTest(ULONG op, void *arg)
+{
+    if (arg && !tt_mem_readable(arg, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (op == 0) return JET_errInvalidParameter;
+    return JET_errFeatureNotAvailable;
+}
 
 /* Debugger extension exports (exact dbgeng.h ABI: DebugExtensionNotify takes ULONG + uint64_t = @12 on i386!) */
 static WINAPI LONG tt_esent_DebugExtensionInitialize(ULONG *version, ULONG *flags)
@@ -3906,7 +4735,8 @@ static WINAPI LONG tt_esent_DebugExtensionInitialize(ULONG *version, ULONG *flag
 }
 static WINAPI void tt_esent_DebugExtensionNotify(ULONG notify, uint64_t argument)
 {
-    (void)notify; (void)argument;
+    g_dbgext_notify.store(notify, std::memory_order_relaxed);
+    g_dbgext_arg.store(argument, std::memory_order_relaxed);
 }
 static WINAPI void tt_esent_DebugExtensionUninitialize(void) {}
 

@@ -2783,9 +2783,14 @@ static WINAPI double tt_PdhVbGetDoubleCounterValue(void *hc, PDH_STATUS *counter
 
 /* ---- Additional PDH v2 / Log / Browse / Translate / VB / PLA APIs ---- */
 
-constexpr PDH_STATUS PDH_DIALOG_CANCELLED_       = (PDH_STATUS)0x800007D9;
-constexpr PDH_STATUS PDH_NOT_IMPLEMENTED_        = (PDH_STATUS)0xC0000BD3;
-constexpr PDH_STATUS PDH_PLA_ERROR_NOSTART_      = (PDH_STATUS)0xC0000BE9;
+constexpr PDH_STATUS PDH_DIALOG_CANCELLED_            = (PDH_STATUS)0x800007D9;
+constexpr PDH_STATUS PDH_NOT_IMPLEMENTED_             = (PDH_STATUS)0xC0000BD3;
+constexpr PDH_STATUS PDH_PLA_COLLECTION_ALREADY_RUNNING_ = (PDH_STATUS)0xC0000BE9;
+constexpr PDH_STATUS PDH_PLA_COLLECTION_NOT_FOUND_    = (PDH_STATUS)0xC0000BEB;
+constexpr PDH_STATUS PDH_PLA_ERROR_NOSTART_           = (PDH_STATUS)0xC0000BED;
+constexpr PDH_STATUS PDH_PLA_ERROR_ALREADY_EXISTS_    = (PDH_STATUS)0xC0000BEE;
+constexpr PDH_STATUS PDH_PLA_VALIDATION_ERROR_        = (PDH_STATUS)0xC0000BF2;
+constexpr PDH_STATUS PDH_PLA_ERROR_NAME_TOO_LONG_     = (PDH_STATUS)0xC0000BF4;
 
 struct PdhLogObj {
     std::string filename;
@@ -3459,26 +3464,71 @@ static WINAPI PDH_STATUS tt_PdhVbGetLogFileSize(void *h_log, LONGLONG *ll_size)
     return tt_PdhGetLogFileSize(h_log, ll_size);
 }
 
+static std::vector<std::string> g_vb_counter_paths;
+
 static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
 {
-    (void)detail; (void)flags;
-    return 0;
+    (void)flags;
+    static const char *const kDefaultPaths[] = {
+        "\\Processor(_Total)\\% Processor Time",
+        "\\Processor(_Total)\\% Idle Time",
+        "\\Memory\\Available Bytes",
+        "\\Memory\\Committed Bytes",
+        "\\System\\Processes",
+        "\\System\\Threads",
+        "\\System\\System Up Time",
+        "\\Process(_Total)\\Working Set",
+    };
+    std::vector<std::string> list;
+    size_t limit = (detail > 0 && detail < 200u) ? 4u : (sizeof(kDefaultPaths) / sizeof(kDefaultPaths[0]));
+    list.reserve(limit);
+    for (size_t i = 0; i < limit; i++) list.emplace_back(kDefaultPaths[i]);
+    tt::ScopedLock l(pdh_lock);
+    g_vb_counter_paths = std::move(list);
+    return (DWORD)g_vb_counter_paths.size();
+}
+
+static bool copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
+{
+    if (!dst) return true;
+    if (!buf_len || !tt_mem_writable(dst, buf_len)) return false;
+    size_t cp = src.size() < (size_t)(buf_len - 1) ? src.size() : (size_t)(buf_len - 1);
+    if (cp) memcpy(dst, src.data(), cp);
+    dst[cp] = '\0';
+    return true;
 }
 
 static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *machine, char *obj,
                                                          char *inst, char *parent, char *counter, DWORD buf_len)
 {
-    (void)machine; (void)obj; (void)inst; (void)parent; (void)counter; (void)buf_len;
-    bool hp = false; std::string s;
-    if (!path || !read_opt_guest_str_a(path, hp, s)) return PDH_INVALID_ARGUMENT_;
-    return PDH_NOT_IMPLEMENTED_;
+    std::string s;
+    if (!path || !read_guest_str_a(path, s) || s.empty()) return PDH_INVALID_ARGUMENT_;
+    parsed_path pp;
+    if (!parse_counter_path_syntax(s, pp)) return PDH_INVALID_PATH_;
+    if (!copy_vb_elem(pp.machine, machine, buf_len) ||
+        !copy_vb_elem(pp.object, obj, buf_len) ||
+        !copy_vb_elem(pp.instance, inst, buf_len) ||
+        !copy_vb_elem(pp.parent, parent, buf_len) ||
+        !copy_vb_elem(pp.counter, counter, buf_len))
+        return PDH_INVALID_ARGUMENT_;
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI DWORD tt_PdhVbGetCounterPathFromList(DWORD idx, char *buf, DWORD buf_len)
 {
-    (void)idx;
-    if (buf && buf_len && tt_mem_writable(buf, buf_len)) buf[0] = '\0';
-    return 0;
+    if (!buf || !buf_len || !tt_mem_writable(buf, buf_len)) return 0;
+    buf[0] = '\0';
+    std::string path;
+    {
+        tt::ScopedLock l(pdh_lock);
+        /* Windows VB counter path list is 1-based (1..count) */
+        if (idx == 0 || idx > g_vb_counter_paths.size()) return 0;
+        path = g_vb_counter_paths[(size_t)(idx - 1)];
+    }
+    size_t cp = path.size() < (size_t)(buf_len - 1) ? path.size() : (size_t)(buf_len - 1);
+    if (cp) memcpy(buf, path.data(), cp);
+    buf[cp] = '\0';
+    return (DWORD)cp;
 }
 
 static WINAPI PDH_STATUS tt_PdhVbGetOneCounterPath(char *buf, DWORD buf_len, DWORD detail, DWORD flags)
@@ -3489,6 +3539,286 @@ static WINAPI PDH_STATUS tt_PdhVbGetOneCounterPath(char *buf, DWORD buf_len, DWO
 }
 
 /* ---- Log Service & PLA (Performance Logs and Alerts) APIs ---- */
+
+struct PDH_PLA_TIME_INFO_ {
+    WORD wType;
+    WORD wDataType;
+    DWORD dwValue;
+    uint64_t llDateTime;
+};
+static_assert(sizeof(PDH_PLA_TIME_INFO_) == 16, "PDH_PLA_TIME_INFO");
+
+struct PlaCollection {
+    std::string name;
+    DWORD mask = 0;
+    DWORD type = 0;
+    DWORD format = 0;
+    DWORD mode = 0;
+    bool running = false;
+    std::string log_filename;
+    std::string run_as_user;
+    std::vector<std::pair<DWORD, std::string>> items;
+    DWORD sched_action = 0;
+    PDH_PLA_TIME_INFO_ schedule = {};
+    std::vector<uint8_t> info_blob;
+};
+
+static std::unordered_map<std::string, PlaCollection> g_pla_collections;
+
+static std::string pla_key(const std::string &s)
+{
+    std::string k = s;
+    for (char &c : k) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return k;
+}
+
+static PDH_STATUS pla_validate_name_and_machine(const std::string &name, const std::string &machine)
+{
+    if (name.empty()) return PDH_INVALID_ARGUMENT_;
+    if (name.size() > 255) return PDH_PLA_ERROR_NAME_TOO_LONG_;
+    if (!is_local_machine(machine)) return PDH_CSTATUS_NO_MACHINE_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_create_impl(const std::string &name, const std::string &machine, const void *info)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    DWORD hdr[4] = {};
+    bool has_info = false;
+    if (info) {
+        if (!tt_mem_readable(info, sizeof(hdr))) return PDH_INVALID_ARGUMENT_;
+        memcpy(hdr, info, sizeof(hdr));
+        has_info = true;
+    }
+    std::string key = pla_key(name);
+    tt::ScopedLock l(pdh_lock);
+    if (g_pla_collections.count(key)) return PDH_PLA_ERROR_ALREADY_EXISTS_;
+    if (g_pla_collections.size() >= 1024) return PDH_INVALID_ARGUMENT_;
+    PlaCollection col;
+    col.name = name;
+    col.log_filename = "C:\\PerfLogs\\" + name + ".blg";
+    if (has_info) {
+        col.mask = hdr[0];
+        col.type = hdr[1];
+        col.format = hdr[2];
+        col.mode = hdr[3];
+        col.info_blob.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
+    } else {
+        col.info_blob.resize(sizeof(hdr), 0);
+    }
+    g_pla_collections.emplace(std::move(key), std::move(col));
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_delete_impl(const std::string &name, const std::string &machine)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    if (it->second.running) return PDH_PLA_COLLECTION_ALREADY_RUNNING_;
+    g_pla_collections.erase(it);
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_add_item_impl(const std::string &name, const std::string &machine, DWORD type, const std::string &item)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (item.empty()) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    if (it->second.items.size() >= 4096) return PDH_INVALID_ARGUMENT_;
+    it->second.items.emplace_back(type, item);
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_remove_all_impl(const std::string &name, const std::string &machine)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.items.clear();
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_get_info_impl(const std::string &name, const std::string &machine, DWORD *sz, void *info)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    std::vector<uint8_t> blob;
+    {
+        tt::ScopedLock l(pdh_lock);
+        auto it = g_pla_collections.find(pla_key(name));
+        if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+        DWORD hdr[4] = { it->second.mask, it->second.type, it->second.format, it->second.running ? 1u : it->second.mode };
+        blob.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
+    }
+    DWORD need = (DWORD)blob.size();
+    if (!info || *sz < need) {
+        *sz = need;
+        return PDH_MORE_DATA_;
+    }
+    if (!tt_mem_writable(info, need)) return PDH_INVALID_ARGUMENT_;
+    memcpy(info, blob.data(), need);
+    *sz = need;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_set_info_impl(const std::string &name, const std::string &machine, const void *info)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (!info || !tt_mem_readable(info, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
+    DWORD hdr[4] = {};
+    memcpy(hdr, info, sizeof(hdr));
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.mask = hdr[0];
+    it->second.type = hdr[1];
+    it->second.format = hdr[2];
+    it->second.mode = hdr[3];
+    it->second.info_blob.assign((const uint8_t *)hdr, (const uint8_t *)hdr + sizeof(hdr));
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_get_log_filename_impl(const std::string &name, const std::string &machine,
+                                            const void *info, DWORD flags, std::string &out)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (info && !tt_mem_readable(info, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        auto it = g_pla_collections.find(pla_key(name));
+        if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+        out = it->second.log_filename;
+    }
+    if (flags & 1u) out += ".000001";
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_schedule_impl(const std::string &name, const std::string &machine, DWORD action, const void *tinfo)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    PDH_PLA_TIME_INFO_ ti = {};
+    if (tinfo) {
+        if (!tt_mem_readable(tinfo, sizeof(ti))) return PDH_INVALID_ARGUMENT_;
+        memcpy(&ti, tinfo, sizeof(ti));
+    }
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.sched_action = action;
+    it->second.schedule = ti;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_get_schedule_impl(const std::string &name, const std::string &machine, DWORD *action, void *tinfo)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (!action && !tinfo) return PDH_INVALID_ARGUMENT_;
+    if (action && !tt_mem_writable(action, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    if (tinfo && !tt_mem_writable(tinfo, sizeof(PDH_PLA_TIME_INFO_))) return PDH_INVALID_ARGUMENT_;
+    DWORD act = 0;
+    PDH_PLA_TIME_INFO_ ti = {};
+    {
+        tt::ScopedLock l(pdh_lock);
+        auto it = g_pla_collections.find(pla_key(name));
+        if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+        act = it->second.sched_action;
+        ti = it->second.schedule;
+    }
+    if (action) *action = act;
+    if (tinfo) memcpy(tinfo, &ti, sizeof(ti));
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_set_item_list_impl(const std::string &name, const std::string &machine, const void *list, bool wide)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (!list || !tt_mem_readable(list, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    DWORD cnt = 0;
+    memcpy(&cnt, list, sizeof(DWORD));
+    if (cnt > 4096u) return PDH_INVALID_ARGUMENT_;
+    /* Accept either a count-prefixed array of string pointers or an empty list (cnt == 0) */
+    std::vector<std::pair<DWORD, std::string>> new_items;
+    if (cnt > 0) {
+        size_t ptrs_bytes = 0;
+        const uint8_t *base = (const uint8_t *)list + sizeof(void *);
+        if (!__builtin_mul_overflow((size_t)cnt, sizeof(void *), &ptrs_bytes) &&
+            tt_mem_readable(base, ptrs_bytes)) {
+            for (DWORD i = 0; i < cnt; i++) {
+                const void *p = nullptr;
+                memcpy(&p, base + (size_t)i * sizeof(void *), sizeof(void *));
+                if (!p) continue;
+                std::string s;
+                bool ok = wide ? read_guest_str_w((const WCHAR *)p, s) : read_guest_str_a((const char *)p, s);
+                if (ok && !s.empty()) new_items.emplace_back(0u, std::move(s));
+            }
+        }
+    }
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.items = std::move(new_items);
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_set_runas_impl(const std::string &name, const std::string &machine, const std::string &user)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.run_as_user = user;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_start_impl(const std::string &name, const std::string &machine)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    if (it->second.running) return PDH_PLA_COLLECTION_ALREADY_RUNNING_;
+    it->second.running = true;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_stop_impl(const std::string &name, const std::string &machine)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    tt::ScopedLock l(pdh_lock);
+    auto it = g_pla_collections.find(pla_key(name));
+    if (it == g_pla_collections.end()) return PDH_PLA_COLLECTION_NOT_FOUND_;
+    it->second.running = false;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static PDH_STATUS pla_validate_info_impl(const std::string &name, const std::string &machine, const void *info)
+{
+    PDH_STATUS st = pla_validate_name_and_machine(name, machine);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    if (!info || !tt_mem_readable(info, sizeof(DWORD) * 2)) return PDH_INVALID_ARGUMENT_;
+    DWORD hdr[2] = {};
+    memcpy(hdr, info, sizeof(hdr));
+    if (hdr[1] > 4u) return PDH_PLA_VALIDATION_ERROR_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
 
 static WINAPI PDH_STATUS tt_PdhLogServiceCommandA(const char *machine, const char *query, DWORD cmd, DWORD *status)
 {
@@ -3515,67 +3845,277 @@ static WINAPI PDH_STATUS tt_PdhLogServiceControlW(const WCHAR *machine, const WC
     return PDH_NOT_IMPLEMENTED_;
 }
 
-static WINAPI PDH_STATUS tt_PdhPlaCreateA(const char *name, const char *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaCreateW(const WCHAR *name, const WCHAR *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaDeleteA(const char *name, const char *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaDeleteW(const WCHAR *name, const WCHAR *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaAddItemA(const char *name, const char *machine, DWORD type, void *item) { (void)name; (void)machine; (void)type; (void)item; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaAddItemW(const WCHAR *name, const WCHAR *machine, DWORD type, void *item) { (void)name; (void)machine; (void)type; (void)item; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaRemoveAllItemsA(const char *name, const char *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaRemoveAllItemsW(const WCHAR *name, const WCHAR *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
+static WINAPI PDH_STATUS tt_PdhPlaCreateA(const char *name, const char *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_create_impl(n, m, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaCreateW(const WCHAR *name, const WCHAR *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_create_impl(n, m, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaDeleteA(const char *name, const char *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_delete_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaDeleteW(const WCHAR *name, const WCHAR *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_delete_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaAddItemA(const char *name, const char *machine, DWORD type, void *item)
+{
+    bool hm = false; std::string n, m, it;
+    if (!name || !item || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m) ||
+        !read_guest_str_a((const char *)item, it)) return PDH_INVALID_ARGUMENT_;
+    return pla_add_item_impl(n, m, type, it);
+}
+static WINAPI PDH_STATUS tt_PdhPlaAddItemW(const WCHAR *name, const WCHAR *machine, DWORD type, void *item)
+{
+    bool hm = false; std::string n, m, it;
+    if (!name || !item || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m) ||
+        !read_guest_str_w((const WCHAR *)item, it)) return PDH_INVALID_ARGUMENT_;
+    return pla_add_item_impl(n, m, type, it);
+}
+static WINAPI PDH_STATUS tt_PdhPlaRemoveAllItemsA(const char *name, const char *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_remove_all_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaRemoveAllItemsW(const WCHAR *name, const WCHAR *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_remove_all_impl(n, m);
+}
 static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsA(const char *machine, DWORD *pcch, char *buf)
 {
     bool hm = false; std::string m;
     if (!read_opt_guest_str_a(machine, hm, m) || !pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
-    std::vector<std::string> empty;
-    return copy_multistr_out_a(empty, buf, pcch);
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    std::vector<std::string> names;
+    {
+        tt::ScopedLock l(pdh_lock);
+        names.reserve(g_pla_collections.size());
+        for (const auto &kv : g_pla_collections) names.push_back(kv.second.name);
+    }
+    std::sort(names.begin(), names.end());
+    return copy_multistr_out_a(names, buf, pcch);
 }
 static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsW(const WCHAR *machine, DWORD *pcch, WCHAR *buf)
 {
     bool hm = false; std::string m;
     if (!read_opt_guest_str_w(machine, hm, m) || !pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
-    std::vector<std::string> empty;
-    return copy_multistr_out_w(empty, buf, pcch);
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
+    std::vector<std::string> names;
+    {
+        tt::ScopedLock l(pdh_lock);
+        names.reserve(g_pla_collections.size());
+        for (const auto &kv : g_pla_collections) names.push_back(kv.second.name);
+    }
+    std::sort(names.begin(), names.end());
+    return copy_multistr_out_w(names, buf, pcch);
 }
-static WINAPI PDH_STATUS tt_PdhPlaGetInfoA(const char *name, const char *machine, DWORD *sz, void *info) { (void)name; (void)machine; (void)sz; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaGetInfoW(const WCHAR *name, const WCHAR *machine, DWORD *sz, void *info) { (void)name; (void)machine; (void)sz; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetInfoA(const char *name, const char *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetInfoW(const WCHAR *name, const WCHAR *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
+static WINAPI PDH_STATUS tt_PdhPlaGetInfoA(const char *name, const char *machine, DWORD *sz, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_get_info_impl(n, m, sz, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaGetInfoW(const WCHAR *name, const WCHAR *machine, DWORD *sz, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_get_info_impl(n, m, sz, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetInfoA(const char *name, const char *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_info_impl(n, m, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetInfoW(const WCHAR *name, const WCHAR *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_info_impl(n, m, info);
+}
 static WINAPI PDH_STATUS tt_PdhPlaGetLogFileNameA(const char *name, const char *machine, void *info, DWORD flags, DWORD *pcch, char *buf)
-{ (void)name; (void)machine; (void)info; (void)flags; (void)pcch; (void)buf; return PDH_NOT_IMPLEMENTED_; }
+{
+    bool hm = false; std::string n, m, fname;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    PDH_STATUS st = pla_get_log_filename_impl(n, m, info, flags, fname);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    return copy_string_out_a(fname, buf, pcch);
+}
 static WINAPI PDH_STATUS tt_PdhPlaGetLogFileNameW(const WCHAR *name, const WCHAR *machine, void *info, DWORD flags, DWORD *pcch, WCHAR *buf)
-{ (void)name; (void)machine; (void)info; (void)flags; (void)pcch; (void)buf; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaGetScheduleA(const char *name, const char *machine, DWORD *action, void *tinfo) { (void)name; (void)machine; (void)action; (void)tinfo; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaGetScheduleW(const WCHAR *name, const WCHAR *machine, DWORD *action, void *tinfo) { (void)name; (void)machine; (void)action; (void)tinfo; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaScheduleA(const char *name, const char *machine, DWORD action, void *tinfo) { (void)name; (void)machine; (void)action; (void)tinfo; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaScheduleW(const WCHAR *name, const WCHAR *machine, DWORD action, void *tinfo) { (void)name; (void)machine; (void)action; (void)tinfo; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetItemListA(const char *name, const char *machine, void *list) { (void)name; (void)machine; (void)list; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetItemListW(const WCHAR *name, const WCHAR *machine, void *list) { (void)name; (void)machine; (void)list; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetRunAsA(const char *name, const char *machine, const char *user, const char *pwd) { (void)name; (void)machine; (void)user; (void)pwd; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaSetRunAsW(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd) { (void)name; (void)machine; (void)user; (void)pwd; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaStartA(const char *name, const char *machine) { (void)name; (void)machine; return PDH_PLA_ERROR_NOSTART_; }
-static WINAPI PDH_STATUS tt_PdhPlaStartW(const WCHAR *name, const WCHAR *machine) { (void)name; (void)machine; return PDH_PLA_ERROR_NOSTART_; }
-static WINAPI PDH_STATUS tt_PdhPlaStopA(const char *name, const char *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaStopW(const WCHAR *name, const WCHAR *machine) { (void)name; (void)machine; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaValidateInfoA(const char *name, const char *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhPlaValidateInfoW(const WCHAR *name, const WCHAR *machine, void *info) { (void)name; (void)machine; (void)info; return PDH_NOT_IMPLEMENTED_; }
+{
+    bool hm = false; std::string n, m, fname;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    PDH_STATUS st = pla_get_log_filename_impl(n, m, info, flags, fname);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    return copy_string_out_w(fname, buf, pcch);
+}
+static WINAPI PDH_STATUS tt_PdhPlaGetScheduleA(const char *name, const char *machine, DWORD *action, void *tinfo)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_get_schedule_impl(n, m, action, tinfo);
+}
+static WINAPI PDH_STATUS tt_PdhPlaGetScheduleW(const WCHAR *name, const WCHAR *machine, DWORD *action, void *tinfo)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_get_schedule_impl(n, m, action, tinfo);
+}
+static WINAPI PDH_STATUS tt_PdhPlaScheduleA(const char *name, const char *machine, DWORD action, void *tinfo)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_schedule_impl(n, m, action, tinfo);
+}
+static WINAPI PDH_STATUS tt_PdhPlaScheduleW(const WCHAR *name, const WCHAR *machine, DWORD action, void *tinfo)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_schedule_impl(n, m, action, tinfo);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetItemListA(const char *name, const char *machine, void *list)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_item_list_impl(n, m, list, false);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetItemListW(const WCHAR *name, const WCHAR *machine, void *list)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_item_list_impl(n, m, list, true);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetRunAsA(const char *name, const char *machine, const char *user, const char *pwd)
+{
+    bool hm = false, hu = false, hp = false; std::string n, m, u, p;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m) ||
+        !read_opt_guest_str_a(user, hu, u) || !read_opt_guest_str_a(pwd, hp, p)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_runas_impl(n, m, u);
+}
+static WINAPI PDH_STATUS tt_PdhPlaSetRunAsW(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd)
+{
+    bool hm = false, hu = false, hp = false; std::string n, m, u, p;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m) ||
+        !read_opt_guest_str_w(user, hu, u) || !read_opt_guest_str_w(pwd, hp, p)) return PDH_INVALID_ARGUMENT_;
+    return pla_set_runas_impl(n, m, u);
+}
+static WINAPI PDH_STATUS tt_PdhPlaStartA(const char *name, const char *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_start_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaStartW(const WCHAR *name, const WCHAR *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_start_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaStopA(const char *name, const char *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_stop_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaStopW(const WCHAR *name, const WCHAR *machine)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_stop_impl(n, m);
+}
+static WINAPI PDH_STATUS tt_PdhPlaValidateInfoA(const char *name, const char *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_a(name, n) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_validate_info_impl(n, m, info);
+}
+static WINAPI PDH_STATUS tt_PdhPlaValidateInfoW(const WCHAR *name, const WCHAR *machine, void *info)
+{
+    bool hm = false; std::string n, m;
+    if (!name || !read_guest_str_w(name, n) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    return pla_validate_info_impl(n, m, info);
+}
 
-static WINAPI BOOL tt_PdhiPla2003SP1Installed(const WCHAR *machine) { (void)machine; return TRUE; }
-static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksA(const char *machine, char *buf) { (void)machine; (void)buf; return PDH_CSTATUS_VALID_DATA_; }
-static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *buf) { (void)machine; (void)buf; return PDH_CSTATUS_VALID_DATA_; }
+static WINAPI BOOL tt_PdhiPla2003SP1Installed(const WCHAR *machine)
+{
+    bool hm = false; std::string m;
+    if (!read_opt_guest_str_w(machine, hm, m)) return FALSE;
+    return is_local_machine(m) ? TRUE : FALSE;
+}
+static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksA(const char *machine, char *buf)
+{
+    bool hm = false; std::string m;
+    if (!read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (!buf) return PDH_INVALID_ARGUMENT_;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(buf, 4096, &len) || !tt_mem_writable(buf, len + 1)) return PDH_INVALID_ARGUMENT_;
+    size_t s = 0;
+    while (s < len && (buf[s] == ' ' || buf[s] == '\t')) s++;
+    size_t e = len;
+    while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t')) e--;
+    size_t n = e - s;
+    if (s > 0 && n > 0) memmove(buf, buf + s, n);
+    buf[n] = '\0';
+    return PDH_CSTATUS_VALID_DATA_;
+}
+static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *buf)
+{
+    bool hm = false; std::string m;
+    if (!read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (!buf) return PDH_INVALID_ARGUMENT_;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(buf, 4096, &len) || !tt_mem_writable(buf, (len + 1) * sizeof(WCHAR))) return PDH_INVALID_ARGUMENT_;
+    size_t s = 0;
+    while (s < len && (buf[s] == u' ' || buf[s] == u'\t')) s++;
+    size_t e = len;
+    while (e > s && (buf[e - 1] == u' ' || buf[e - 1] == u'\t')) e--;
+    size_t n = e - s;
+    if (s > 0 && n > 0) memmove(buf, buf + s, n * sizeof(WCHAR));
+    buf[n] = 0;
+    return PDH_CSTATUS_VALID_DATA_;
+}
 static WINAPI PDH_STATUS tt_PdhiPlaGetVersion(const WCHAR *machine, DWORD *ver)
 {
-    (void)machine;
-    if (!ver || !tt_mem_writable(ver, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    bool hm = false; std::string m;
+    if (!read_opt_guest_str_w(machine, hm, m) || !ver || !tt_mem_writable(ver, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     *ver = PDH_VERSION_;
     return PDH_CSTATUS_VALID_DATA_;
 }
-static WINAPI PDH_STATUS tt_PdhiPlaRunAs(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd) { (void)name; (void)machine; (void)user; (void)pwd; return PDH_NOT_IMPLEMENTED_; }
-static WINAPI PDH_STATUS tt_PdhiPlaSetRunAs(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd) { (void)name; (void)machine; (void)user; (void)pwd; return PDH_NOT_IMPLEMENTED_; }
+static WINAPI PDH_STATUS tt_PdhiPlaRunAs(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd)
+{
+    return tt_PdhPlaSetRunAsW(name, machine, user, pwd);
+}
+static WINAPI PDH_STATUS tt_PdhiPlaSetRunAs(const WCHAR *name, const WCHAR *machine, const WCHAR *user, const WCHAR *pwd)
+{
+    return tt_PdhPlaSetRunAsW(name, machine, user, pwd);
+}
 static WINAPI DWORD tt_PlaTimeInfoToMilliSeconds(const void *tinfo)
 {
-    if (!tinfo || !tt_mem_readable(tinfo, 16)) return 0;
-    return 0;
+    if (!tinfo || !tt_mem_readable(tinfo, sizeof(PDH_PLA_TIME_INFO_))) return 0;
+    PDH_PLA_TIME_INFO_ ti = {};
+    memcpy(&ti, tinfo, sizeof(ti));
+    /* PLA_TT_DTYPE_UNITS (2): dwValue in seconds/minutes/hours/days by wType (1=sec,2=min,3=hr,4=day) */
+    uint64_t mult = 1000ull;
+    if (ti.wType == 2) mult = 60000ull;
+    else if (ti.wType == 3) mult = 3600000ull;
+    else if (ti.wType == 4) mult = 86400000ull;
+    uint64_t ms = (uint64_t)ti.dwValue * mult;
+    return ms > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)ms;
 }
 
 /* The value `name` of a performance key; texts in ASCII (registry.cpp widens them). *type is REG_BINARY or REG_MULTI_SZ. */

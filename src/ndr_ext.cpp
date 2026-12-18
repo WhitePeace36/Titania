@@ -726,6 +726,113 @@ static WINAPI void tt_NdrComplexStructBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned
 static WINAPI ULONG tt_NdrComplexStructMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
 static WINAPI void tt_NdrComplexStructFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
+static WINAPI unsigned char *tt_NdrHardStructMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
+static WINAPI unsigned char *tt_NdrHardStructUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
+static WINAPI void tt_NdrHardStructBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
+static WINAPI ULONG tt_NdrHardStructMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
+static WINAPI void tt_NdrHardStructFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
+
+static bool ndr_fmt_is_ptr(const uint8_t *f) { return f && (*f >= FC_RP && *f <= FC_FP); }
+static bool ndr_fmt_is_iface(const uint8_t *f) { return f && *f == FC_IP; }
+
+static WINAPI unsigned char *tt_NdrTypeMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (!m || !f || !tt_mem_readable(f, 1)) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
+    return eng_marshal(m, mem, f, ndr_fmt_is_ptr(f), ndr_fmt_is_iface(f));
+}
+static WINAPI unsigned char *tt_NdrTypeUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma)
+{
+    if (!m || !pp || !f || !tt_mem_readable(f, 1)) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
+    return eng_unmarshal(m, pp, f, ma, ndr_fmt_is_ptr(f), ndr_fmt_is_iface(f));
+}
+static WINAPI void tt_NdrTypeSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (!m || !f || !tt_mem_readable(f, 1)) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    eng_buffersize(m, mem, f, ndr_fmt_is_ptr(f), ndr_fmt_is_iface(f));
+}
+static WINAPI void tt_NdrTypeFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (!m || !f || !tt_mem_readable(f, 1)) return;
+    eng_free(m, mem, f, ndr_fmt_is_ptr(f), ndr_fmt_is_iface(f));
+}
+
+static WINAPI void tt_NdrUnmarshallBasetypeInline(MIDL_STUB_MESSAGE_ *m, unsigned char *obj, unsigned char fc)
+{
+    if (!m || !obj || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    tt_NdrSimpleTypeUnmarshall(m, obj, fc);
+}
+
+static WINAPI unsigned char *tt_NdrUserMarshalSimpleTypeConvert(ULONG *pFlags, unsigned char *pBuffer, unsigned char fc)
+{
+    uint32_t sz = base_wire_size(fc);
+    if (!pBuffer || !sz) { raise_rpc(RPC_S_INVALID_ARG); return pBuffer; }
+    uintptr_t a = (uintptr_t)pBuffer;
+    uintptr_t aligned = (a + sz - 1u) & ~(uintptr_t)(sz - 1u);
+    unsigned char *p = (unsigned char *)aligned;
+    if (!tt_mem_writable(p, sz)) { raise_rpc(RPC_X_BAD_STUB_DATA); return p; }
+    bool big_endian = false;
+    if (pFlags && tt_mem_readable(pFlags, sizeof(ULONG))) {
+        /* Upper 16 bits carry NDR DataRepresentation: 0x00 = big-endian, 0x10 = little-endian */
+        ULONG rep = (*pFlags >> 16) & 0xFFu;
+        if (rep == 0x00u && (*pFlags & 0xFFFF0000u) != 0) big_endian = true;
+    }
+    if (big_endian && sz > 1) {
+        for (uint32_t i = 0; i < sz / 2; i++) {
+            unsigned char t = p[i];
+            p[i] = p[sz - 1 - i];
+            p[sz - 1 - i] = t;
+        }
+    }
+    return p + sz;
+}
+
+static WINAPI unsigned char *tt_NdrpMemoryIncrement(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (!m || !f || !tt_mem_readable(f, 1)) return mem;
+    Eng e(m, M_MARSHAL);
+    uint32_t sz = e.memsize(f);
+    if (e.err) return mem;
+    return mem + sz;
+}
+
+static WINAPI void tt_NdrPartialIgnoreClientBufferSize(MIDL_STUB_MESSAGE_ *m, void *obj)
+{
+    (void)obj;
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    uint64_t len = ((uint64_t)m->BufferLength + 3ull) & ~3ull;
+    len += 4ull;
+    if (len > UINT32_MAX) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    m->BufferLength = (ULONG)len;
+}
+
+static WINAPI void tt_NdrPartialIgnoreClientMarshall(MIDL_STUB_MESSAGE_ *m, void *obj)
+{
+    if (!m || !tt_mem_writable(m, sizeof(*m)) || !m->Buffer) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    uintptr_t cur = ((uintptr_t)m->Buffer + 3u) & ~(uintptr_t)3u;
+    uint8_t *dst = (uint8_t *)cur;
+    if ((m->BufferEnd && dst + 4 > m->BufferEnd) || !tt_mem_writable(dst, 4)) {
+        raise_rpc(RPC_X_BAD_STUB_DATA);
+        return;
+    }
+    ULONG present = obj ? 1u : 0u;
+    memcpy(dst, &present, 4);
+    m->Buffer = dst + 4;
+}
+
+static WINAPI void tt_NdrPartialIgnoreServerUnmarshall(MIDL_STUB_MESSAGE_ *m, void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    *pp = nullptr;
+    if (!m || !tt_mem_writable(m, sizeof(*m)) || !m->Buffer) return;
+    uintptr_t cur = ((uintptr_t)m->Buffer + 3u) & ~(uintptr_t)3u;
+    uint8_t *src = (uint8_t *)cur;
+    if ((m->BufferEnd && src + 4 > m->BufferEnd) || !tt_mem_readable(src, 4)) return;
+    ULONG present = 0;
+    memcpy(&present, src, 4);
+    m->Buffer = src + 4;
+    if (present) *pp = (void *)(uintptr_t)present;
+}
+
 /* ================================================================== Arrays */
 
 static WINAPI unsigned char *tt_NdrFixedArrayMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
@@ -1460,6 +1567,104 @@ static WINAPI void tt_NdrMesTypeFree2(void *handle, const void *pickling_info, c
     eng_free(&sm, (unsigned char *)obj, fmt, false, false);
 }
 
+static uint8_t mes_simple_fc(short sz)
+{
+    if (sz == 1) return FC_BYTE;
+    if (sz == 2) return FC_SHORT;
+    if (sz == 4) return FC_LONG;
+    if (sz == 8) return FC_HYPER;
+    return 0;
+}
+
+static WINAPI SIZE_T tt_NdrMesSimpleTypeAlignSize(void *handle)
+{
+    MesHandle *h = mes_of(handle);
+    if (!h) { raise_rpc(RPC_S_INVALID_ARG); return 0; }
+    return h->header_done ? 16u : 24u;
+}
+
+static WINAPI void tt_NdrMesSimpleTypeEncode(void *handle, const MIDL_STUB_DESC_ *desc, const void *obj, short sz)
+{
+    MesHandle *h = mes_of(handle);
+    uint8_t fc = mes_simple_fc(sz);
+    if (!h || !desc || !obj || !fc || h->opcode == MES_DECODE_ || !tt_mem_readable(obj, (size_t)sz)) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    uint8_t fmt[2] = { fc, FC_END };
+    DWORD err = mes_encode_one(h, desc, fmt, obj);
+    if (err) raise_rpc(err);
+}
+
+static WINAPI void tt_NdrMesSimpleTypeDecode(void *handle, void *obj, short sz)
+{
+    MesHandle *h = mes_of(handle);
+    uint8_t fc = mes_simple_fc(sz);
+    if (!h || !obj || !fc || h->opcode != MES_DECODE_ || !tt_mem_writable(obj, (size_t)sz)) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    MIDL_STUB_DESC_ dummy_desc{};
+    uint8_t fmt[2] = { fc, FC_END };
+    DWORD err = mes_decode_one(h, &dummy_desc, fmt, obj);
+    if (err) raise_rpc(err);
+}
+
+static WINAPI SIZE_T tt_NdrMesTypeAlignSize2(void *handle, const void *pickling_info, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
+{
+    (void)pickling_info;
+    MesHandle *h = mes_of(handle);
+    if (!h || !desc || !fmt || !obj) { raise_rpc(RPC_S_INVALID_ARG); return 0; }
+    MIDL_STUB_MESSAGE_ sm;
+    RPC_MESSAGE_ rm;
+    init_mes_stub_msg(sm, rm, desc, true);
+    DWORD err = eng_buffersize_err(&sm, (unsigned char *)obj, fmt, false, false);
+    if (err) { raise_rpc(err); return 0; }
+    uint64_t payload64 = ((uint64_t)sm.BufferLength + 7ull) & ~7ull;
+    uint64_t hdr64 = h->header_done ? 8ull : 16ull;
+    return (SIZE_T)(hdr64 + payload64);
+}
+
+static WINAPI SIZE_T tt_NdrMesTypeAlignSize(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
+{
+    return tt_NdrMesTypeAlignSize2(handle, nullptr, desc, fmt, obj);
+}
+
+static WINAPI void tt_NdrMesTypeEncode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, const void *obj)
+{
+    tt_NdrMesTypeEncode2(handle, nullptr, desc, fmt, obj);
+}
+
+static WINAPI void tt_NdrMesTypeDecode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, void *obj)
+{
+    tt_NdrMesTypeDecode2(handle, nullptr, desc, fmt, obj);
+}
+
+static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame);
+#if TT_64
+static WINAPI LONG_PTR tt_NdrMesProcEncodeDecode2(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, ...)
+{
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    uint8_t *frame = (uint8_t *)ap;
+    DWORD err = mes_proc_encode_decode(handle, desc, fmt, frame);
+    __builtin_ms_va_end(ap);
+    if (err) raise_rpc(err);
+    return 0;
+}
+#else
+static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode2(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, ...)
+{
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    uint8_t *frame = (uint8_t *)ap;
+    DWORD err = mes_proc_encode_decode(handle, desc, fmt, frame);
+    __builtin_va_end(ap);
+    if (err) raise_rpc(err);
+    return 0;
+}
+#endif
+
 /* Procedure-level pickling: parses MIDL /Oicf proc header + params when fmt starts with a proc handle byte,
  * or falls back to single type format string when raw type format byte is supplied. */
 static DWORD mes_proc_encode_decode(void *handle, const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, uint8_t *frame)
@@ -1855,6 +2060,64 @@ static WINAPI void tt_rpc_ndr_sbuf_Initialize(RPC_MESSAGE_ *msg, MIDL_STUB_MESSA
     sm->pRpcChannelBuffer = chan;
     if (chan) chan->GetDestCtx(&sm->dwDestContext, &sm->pvDestContext);
 }
+static WINAPI void tt_NdrServerInitializeMarshall(RPC_MESSAGE_ *msg, MIDL_STUB_MESSAGE_ *sm)
+{
+    if (!msg || !sm || !tt_mem_readable(msg, sizeof(*msg)) || !tt_mem_writable(sm, sizeof(*sm))) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    sm->RpcMsg = msg;
+    sm->Buffer = sm->BufferStart = (uint8_t *)msg->Buffer;
+    sm->BufferEnd = sm->Buffer ? sm->Buffer + msg->BufferLength : nullptr;
+    sm->BufferLength = 0;
+    sm->IsClient = 0;
+    sm->IgnoreEmbeddedPointers = 0;
+}
+static WINAPI void tt_rpc_ndr_sbuf_InitializeMarshall(RPC_MESSAGE_ *msg, MIDL_STUB_MESSAGE_ *sm, IRpcChannelBuffer_ *chan)
+{
+    if (!msg || !sm || !tt_mem_readable(msg, sizeof(*msg)) || !tt_mem_writable(sm, sizeof(*sm))) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    sm->RpcMsg = msg;
+    sm->BufferLength = 0;
+    sm->IgnoreEmbeddedPointers = 0;
+    sm->pRpcChannelBuffer = chan;
+    if (chan) chan->GetDestCtx(&sm->dwDestContext, &sm->pvDestContext);
+}
+static WINAPI void tt_rpc_ndr_sbuf_GetBuffer(void *sbuf, IRpcChannelBuffer_ *chan, MIDL_STUB_MESSAGE_ *sm);
+static WINAPI void tt_NdrServerMarshall(void *pThis, IRpcChannelBuffer_ *chan, MIDL_STUB_MESSAGE_ *sm, const uint8_t *fmt)
+{
+    if (!sm || !fmt || !tt_mem_writable(sm, sizeof(*sm)) || !tt_mem_readable(fmt, 1)) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    if (sm->StackTop && base_wire_size(*fmt)) {
+        sm->BufferLength = 0;
+        eng_buffersize(sm, sm->StackTop, fmt, false, false);
+        if (pThis && chan) tt_rpc_ndr_sbuf_GetBuffer(pThis, chan, sm);
+        else if (sm->RpcMsg && !sm->Buffer) tt_NdrGetBuffer(sm, sm->BufferLength, sm->RpcMsg->Handle);
+        if (sm->Buffer) eng_marshal(sm, sm->StackTop, fmt, false, false);
+    } else if (pThis && chan && sm->RpcMsg) {
+        tt_rpc_ndr_sbuf_GetBuffer(pThis, chan, sm);
+    }
+}
+static WINAPI void tt_NdrServerUnmarshall(IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, MIDL_STUB_MESSAGE_ *sm,
+                                          const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, void *param_list)
+{
+    if (!msg || !sm || !desc || !fmt || !tt_mem_readable(msg, sizeof(*msg)) ||
+        !tt_mem_writable(sm, sizeof(*sm)) || !tt_mem_readable(fmt, 1)) {
+        raise_rpc(RPC_S_INVALID_ARG);
+        return;
+    }
+    if (chan) tt_rpc_ndr_sbuf_Initialize(msg, sm, desc, chan);
+    else tt_NdrServerInitializeNew(msg, sm, desc);
+    sm->StackTop = (uint8_t *)param_list;
+    if (param_list && sm->Buffer && base_wire_size(*fmt)) {
+        unsigned char *dst = (unsigned char *)param_list;
+        eng_unmarshal(sm, &dst, fmt, 0, false, false);
+    }
+}
 static WINAPI void tt_rpc_ndr_sbuf_GetBuffer(void *sbuf, IRpcChannelBuffer_ *chan, MIDL_STUB_MESSAGE_ *sm)
 {
     if (!sbuf || !chan || !sm || !sm->RpcMsg || !tt_mem_readable(sbuf, sizeof(CStdStubBuffer_))) {
@@ -1898,6 +2161,47 @@ static WINAPI LONG tt_rpc_ndr_sbuf_AsyncCall(void *sbuf, IRpcChannelBuffer_ *cha
 {
     return tt_rpc_ndr_sbuf_Call(sbuf, chan, msg, phase);
 }
+static WINAPI LONG tt_rpc_ndr_dcom_async_sbuf_Call(void *pThis, IRpcChannelBuffer_ *chan, RPC_MESSAGE_ *msg, DWORD *phase)
+{
+    if (!pThis || !chan || !msg || !tt_mem_readable(msg, sizeof(*msg))) return (LONG)E_INVALIDARG;
+    if (phase && !tt_mem_writable(phase, sizeof(DWORD))) return (LONG)E_INVALIDARG;
+    return tt_rpc_ndr_sbuf_AsyncCall(pThis, chan, msg, phase);
+}
+#if TT_64
+static WINAPI LONG_PTR tt_NdrDcomAsyncClientCall(const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, ...)
+{
+    if (!desc || !fmt || !tt_mem_readable(desc, sizeof(*desc)) || !tt_mem_readable(fmt, 2))
+        return (LONG_PTR)(HRESULT)E_INVALIDARG;
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    uint8_t *frame = (uint8_t *)ap;
+    void *this_ptr = frame ? *(void **)frame : nullptr;
+    if (!this_ptr) {
+        __builtin_ms_va_end(ap);
+        return (LONG_PTR)(HRESULT)E_INVALIDARG;
+    }
+    uint64_t r = tt_ndr_client_entry(desc, desc->pFormatTypes, fmt, frame, true);
+    __builtin_ms_va_end(ap);
+    return (LONG_PTR)r;
+}
+#else
+static __attribute__((cdecl)) LONG_PTR tt_NdrDcomAsyncClientCall(const MIDL_STUB_DESC_ *desc, const uint8_t *fmt, ...)
+{
+    if (!desc || !fmt || !tt_mem_readable(desc, sizeof(*desc)) || !tt_mem_readable(fmt, 2))
+        return (LONG_PTR)(HRESULT)E_INVALIDARG;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    uint8_t *frame = (uint8_t *)ap;
+    void *this_ptr = frame ? *(void **)frame : nullptr;
+    if (!this_ptr) {
+        __builtin_va_end(ap);
+        return (LONG_PTR)(HRESULT)E_INVALIDARG;
+    }
+    uint64_t r = tt_ndr_client_entry(desc, desc->pFormatTypes, fmt, frame, false);
+    __builtin_va_end(ap);
+    return (LONG_PTR)r;
+}
+#endif
 static WINAPI void tt_NdrAsyncServerCall(RPC_MESSAGE_ *msg)
 {
     tt_NdrServerCall(msg);
@@ -2036,6 +2340,10 @@ TT_EXPORTS("rpcrt4", rpcrt4_ndr_ext,
     TT_X(NdrConformantStructMarshall), TT_X(NdrConformantStructUnmarshall), TT_X(NdrConformantStructBufferSize), TT_X(NdrConformantStructMemorySize), TT_X(NdrConformantStructFree),
     TT_X(NdrConformantVaryingStructMarshall), TT_X(NdrConformantVaryingStructUnmarshall), TT_X(NdrConformantVaryingStructBufferSize), TT_X(NdrConformantVaryingStructMemorySize), TT_X(NdrConformantVaryingStructFree),
     TT_X(NdrComplexStructMarshall), TT_X(NdrComplexStructUnmarshall), TT_X(NdrComplexStructBufferSize), TT_X(NdrComplexStructMemorySize), TT_X(NdrComplexStructFree),
+    TT_X(NdrHardStructMarshall), TT_X(NdrHardStructUnmarshall), TT_X(NdrHardStructBufferSize), TT_X(NdrHardStructMemorySize), TT_X(NdrHardStructFree),
+    TT_X(NdrTypeMarshall), TT_X(NdrTypeUnmarshall), TT_X(NdrTypeSize), TT_X(NdrTypeFree),
+    TT_X(NdrUnmarshallBasetypeInline), TT_X(NdrUserMarshalSimpleTypeConvert), TT_X(NdrpMemoryIncrement),
+    TT_X(NdrPartialIgnoreClientBufferSize), TT_X(NdrPartialIgnoreClientMarshall), TT_X(NdrPartialIgnoreServerUnmarshall),
     TT_X(NdrFixedArrayMarshall), TT_X(NdrFixedArrayUnmarshall), TT_X(NdrFixedArrayBufferSize), TT_X(NdrFixedArrayMemorySize), TT_X(NdrFixedArrayFree),
     TT_X(NdrConformantArrayMarshall), TT_X(NdrConformantArrayUnmarshall), TT_X(NdrConformantArrayBufferSize), TT_X(NdrConformantArrayMemorySize), TT_X(NdrConformantArrayFree),
     TT_X(NdrConformantVaryingArrayMarshall), TT_X(NdrConformantVaryingArrayUnmarshall), TT_X(NdrConformantVaryingArrayBufferSize), TT_X(NdrConformantVaryingArrayMemorySize), TT_X(NdrConformantVaryingArrayFree),
@@ -2061,6 +2369,8 @@ TT_EXPORTS("rpcrt4", rpcrt4_ndr_ext,
     TT_X(MesEncodeFixedBufferHandleCreate), TT_X(MesEncodeDynBufferHandleCreate), TT_X(MesDecodeBufferHandleCreate),
     TT_X(MesBufferHandleReset), TT_X(MesHandleFree),
     TT_X(NdrMesTypeEncode2), TT_X(NdrMesTypeDecode2), TT_X(NdrMesTypeFree2), TT_X(NdrMesProcEncodeDecode),
+    TT_X(NdrMesProcEncodeDecode2), TT_X(NdrMesSimpleTypeAlignSize), TT_X(NdrMesSimpleTypeEncode), TT_X(NdrMesSimpleTypeDecode),
+    TT_X(NdrMesTypeAlignSize), TT_X(NdrMesTypeAlignSize2), TT_X(NdrMesTypeEncode), TT_X(NdrMesTypeDecode),
     TT_X(NdrAllocate), TT_X(NdrClearOutParameters), TT_X(NdrConvert), TT_X(NdrConvert2),
     TT_X(NdrCorrelationInitialize), TT_X(NdrCorrelationPass), TT_X(NdrCorrelationFree),
     TT_X(NdrGetUserMarshalInfo), TT_X(NdrMapCommAndFaultStatus),
@@ -2071,6 +2381,11 @@ TT_EXPORTS("rpcrt4", rpcrt4_ndr_ext,
     { "NdrStubGetBuffer", (void *)tt_rpc_ndr_sbuf_GetBuffer },
     { "NdrStubCall", (void *)tt_rpc_ndr_sbuf_Call },
     { "NdrAsyncStubCall", (void *)tt_rpc_ndr_sbuf_AsyncCall },
+    TT_X(NdrServerInitializeMarshall),
+    { "NdrStubInitializeMarshall", (void *)tt_rpc_ndr_sbuf_InitializeMarshall },
+    TT_X(NdrServerMarshall), TT_X(NdrServerUnmarshall),
+    TT_X(NdrDcomAsyncClientCall),
+    { "NdrDcomAsyncStubCall", (void *)tt_rpc_ndr_dcom_async_sbuf_Call },
     TT_X(NdrServerCall), TT_X(NdrAsyncServerCall), TT_X(NdrAsyncClientCall),
     TT_X(NdrpClientCall2),
 #if TT_64

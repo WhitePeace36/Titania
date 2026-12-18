@@ -3626,6 +3626,13 @@ src/loader_builtin.cpp    ^(kernelext|apiset_parity_447|sibling_sweep_455|wave_8
 src/usrmarshal.cpp        ^(marshal|p1_stub_zero_ndrmarshal_493|sibling_com_ipa_457|oleaut32|wave_1155_wineism_tier1_final)\b
 src/statusbar.cpp         ^(comctl32|wave_1114_win11_wineisms_w2_reparse|wave_1155_wineism_tier1_final)\b
 src/user32_display.cpp    ^(dpi|wave_916|wave_1155_wineism_tier1_final)\b
+# wave_1158: P1/P2 stub burn-down across rpcrt4, dbghelp, esent, pdh
+tests/wave_1158_p1_p2_rpc_dbg_esent_pdh.c ^wave_1158_p1_p2_rpc_dbg_esent_pdh\b
+src/dbghelp.cpp           ^(dbghelp|wine_impl_cng_dbg_tapi_473|wave_1067_abseil_dbghelp_pdb|wave_1148_guardpage_faults|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/pdh.cpp               ^(perflib|p2_diag_441|eat_sparse_p1_468|wave_1151_fuzz_parsers_3|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/esent.cpp             ^(esent|eat_sparse_p3_470|wave_1139_sweep93_esent_mscms_tlb_ws|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/ndr_ext.cpp           ^(rpcrt4|rpcndr|p3_com_450|p1_stub_zero_ndrmarshal_493|wave_1073_wine_conf_ole_rpc|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|rpcndr|eat_sparse_p4_471|p3_com_450|wave_869|wave_1148_guardpage_faults|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
 src/ntdll_propset.cpp     ^(ntdll|ntdll_conf_583|wave_1149_tsan_gp_followups)\b
 src/ntdll_rtl_range.cpp   ^(ntdll|ntdll_conf_583|wave_1149_tsan_gp_followups)\b
 src/ntdll_sec_syscalls.cpp ^(ntdll|ntdll_conf_583|wave_1149_tsan_gp_followups)\b
