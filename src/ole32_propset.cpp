@@ -708,6 +708,15 @@ public:
     }
 };
 
+struct OwnedPV {
+    PV v{};
+    OwnedPV() = default;
+    explicit OwnedPV(const PV &val) : v(val) {}
+    ~OwnedPV() { pv_clear(&v); }
+    OwnedPV(const OwnedPV &) = delete;
+    OwnedPV &operator=(const OwnedPV &) = delete;
+};
+
 class PropStg final : public tt::Com<PropStg, IPropertyStorage_> {
 public:
     IStream *stm;
@@ -717,7 +726,7 @@ public:
     UINT cp = CP_UNICODE;
     bool have_locale = false, dirty = false, found = false;   /* found: load() saw our section */
     ULONG locale = 0;
-    std::map<ULONG, PV> props;
+    std::map<ULONG, std::shared_ptr<OwnedPV>> props;
     std::map<ULONG, ustr> names;
     std::vector<Section> others;     /* the stream's other sections, kept */
     size_t index = 0;                /* where ours goes among them */
@@ -740,12 +749,18 @@ public:
     /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):
      * Windows then fails every call with STG_E_REVERTED */
     bool reverted() { STATSTG st = {}; return stm->Stat(&st, STATFLAG_NONAME) == cfb::STG_E_REVERTED; }
-    void clear() { for (auto &p : props) pv_clear(&p.second); props.clear(); names.clear(); others.clear(); }
+    void clear(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
+    {
+        if (defer) {
+            for (auto &p : props) defer->push_back(std::move(p.second));
+        }
+        props.clear(); names.clear(); others.clear();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStorage }); }
 
-    HRESULT load()
+    HRESULT load(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
-        clear();
+        clear(defer);
         std::vector<uint8_t> d;
         STATSTG st = {};
         HRESULT hr = stm->Stat(&st, STATFLAG_NONAME);
@@ -767,14 +782,14 @@ public:
             index = others.size();
             return S_OK;
         }
-        hr = parse_section(secs[mine].raw);
+        hr = parse_section(secs[mine].raw, defer);
         found = true;
         secs.erase(secs.begin() + (ptrdiff_t)mine);
         others = std::move(secs);
         index = mine;
         return hr;
     }
-    HRESULT parse_section(const std::vector<uint8_t> &s)
+    HRESULT parse_section(const std::vector<uint8_t> &s, std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
         In r(s.data(), s.size());
         r.u32();
@@ -800,8 +815,8 @@ public:
             PV val;
             if (!get_value(v, val, cp, 0)) return cfb::STG_E_INVALIDHEADER;
             auto it = props.find(x.first);
-            if (it != props.end()) pv_clear(&it->second);
-            props[x.first] = val;
+            if (it != props.end() && defer) defer->push_back(std::move(it->second));
+            props[x.first] = std::make_shared<OwnedPV>(val);
         }
         return S_OK;
     }
@@ -844,7 +859,7 @@ public:
             vals.push_back({ PID_DICTIONARY, d.b });
         }
         { Out c; c.u16(VT_I2); c.u16(0); c.u16((uint16_t)cp); c.u16(0); vals.push_back({ PID_CODEPAGE, c.b }); }
-        for (auto &p : props) { Out v; put_value(v, p.second, cp); vals.push_back({ p.first, v.b }); }
+        for (auto &p : props) { Out v; put_value(v, p.second->v, cp); vals.push_back({ p.first, v.b }); }
         if (have_locale) { Out c; c.u16(VT_UI4); c.u16(0); c.u32(locale); vals.push_back({ PID_LOCALE, c.b }); }
         if (flags & PROPSETFLAG_CASE_SENSITIVE) { Out c; c.u16(VT_UI4); c.u16(0); c.u32(1); vals.push_back({ PID_BEHAVIOR, c.b }); }
         o.u32(0); o.u32((uint32_t)vals.size());
@@ -941,8 +956,13 @@ public:
             if ((specs[i].kind == PRSPEC_PROPID && specs[i].propid == PID_DICTIONARY) ||
                 (specs[i].kind == PRSPEC_LPWSTR && specs[i].has_name && specs[i].name.empty()))
                 return cfb::STG_E_INVALIDPARAMETER;
-        std::vector<PV> staged_out(n);
-        bool any = false;
+        struct ReadPlan {
+            enum { NONE, CODEPAGE, LOCALE, PROP } kind = NONE;
+            short cp = 0;
+            ULONG locale = 0;
+            std::shared_ptr<OwnedPV> prop;
+        };
+        std::vector<ReadPlan> plan(n);
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock);
@@ -952,18 +972,30 @@ public:
                 if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name || !find_name_u(specs[i].name, &id)) continue; }
                 else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
                 else { hr = E_INVALIDARG; break; }
-                if (id == PID_CODEPAGE) { staged_out[i].vt = VT_I2; staged_out[i].iVal = (short)cp; any = true; continue; }
-                if (id == PID_LOCALE && have_locale) { staged_out[i].vt = VT_UI4; staged_out[i].ulVal = locale; any = true; continue; }
+                if (id == PID_CODEPAGE) { plan[i].kind = ReadPlan::CODEPAGE; plan[i].cp = (short)cp; continue; }
+                if (id == PID_LOCALE && have_locale) { plan[i].kind = ReadPlan::LOCALE; plan[i].locale = locale; continue; }
                 auto it = props.find(id);
                 if (it == props.end()) continue;
-                hr = pv_copy(&staged_out[i], &it->second);
-                if (hr < 0) break;
-                any = true;
+                plan[i].kind = ReadPlan::PROP;
+                plan[i].prop = it->second;
             }
         }
-        if (hr < 0) {
-            for (ULONG i = 0; i < n; i++) pv_clear(&staged_out[i]);
-            return hr;
+        if (hr < 0) return hr;
+        std::vector<PV> staged_out(n);
+        bool any = false;
+        for (ULONG i = 0; i < n; i++) {
+            if (plan[i].kind == ReadPlan::CODEPAGE) {
+                staged_out[i].vt = VT_I2; staged_out[i].iVal = plan[i].cp; any = true;
+            } else if (plan[i].kind == ReadPlan::LOCALE) {
+                staged_out[i].vt = VT_UI4; staged_out[i].ulVal = plan[i].locale; any = true;
+            } else if (plan[i].kind == ReadPlan::PROP) {
+                hr = pv_copy(&staged_out[i], &plan[i].prop->v);
+                if (hr < 0) {
+                    for (ULONG k = 0; k < i; k++) pv_clear(&staged_out[k]);
+                    return hr;
+                }
+                any = true;
+            }
         }
         for (ULONG i = 0; i < n; i++) out[i] = staged_out[i];
         return any ? S_OK : S_FALSE;
@@ -978,25 +1010,24 @@ public:
         std::vector<StagedSpec> specs;
         HRESULT shr = stage_specs(n, spec, specs);
         if (shr < 0) return shr;
-        std::vector<PV> staged_in(n);
-        std::vector<bool> staged_owned(n, false);
-        auto cleanup_staged = [&]() {
-            for (ULONG i = 0; i < n; i++) if (staged_owned[i]) { pv_clear(&staged_in[i]); staged_owned[i] = false; }
-        };
+        std::vector<std::shared_ptr<OwnedPV>> staged_objs(n);
+        std::vector<PV> raw_vts(n);
         for (ULONG i = 0; i < n; i++) {
             PV v{};
             memcpy(&v, &in[i], sizeof v);
             PV ref{};
             if (byref_value(v, &ref)) v = ref;
             if (!vt_ok(v.vt)) {
-                staged_in[i].vt = v.vt;   /* validated under lock after reverted/writable checks */
+                raw_vts[i].vt = v.vt;   /* validated under lock after reverted/writable checks */
                 continue;
             }
-            if (!pv_probe_readable(v)) { cleanup_staged(); return E_POINTER; }
-            HRESULT hr = pv_copy(&staged_in[i], &v);
-            if (hr < 0) { cleanup_staged(); return hr; }
-            staged_owned[i] = true;
+            if (!pv_probe_readable(v)) return E_POINTER;
+            PV c{};
+            HRESULT hr = pv_copy(&c, &v);
+            if (hr < 0) return hr;
+            staged_objs[i] = std::make_shared<OwnedPV>(c);
         }
+        std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
@@ -1021,7 +1052,7 @@ public:
                             }
                         } else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
                         else { res = E_INVALIDARG; break; }
-                        const PV &v = staged_in[i];
+                        const PV &v = staged_objs[i] ? staged_objs[i]->v : raw_vts[i];
                         if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
                             { res = cfb::STG_E_INVALIDPARAMETER; break; }
                         if (id == PID_CODEPAGE) {
@@ -1038,14 +1069,14 @@ public:
                         grows = true;
                         if (!pass) continue;
                         auto it = props.find(id);
-                        if (it != props.end()) pv_clear(&it->second);
-                        props[id] = staged_in[i];
-                        staged_owned[i] = false;
+                        if (it != props.end()) to_clear.push_back(std::move(it->second));
+                        props[id] = std::move(staged_objs[i]);
                     }
                 if (res >= 0) res = changed();
             }
         }
-        cleanup_staged();
+        to_clear.clear();
+        staged_objs.clear();
         return res;
     }
     HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) override
@@ -1055,20 +1086,28 @@ public:
         std::vector<StagedSpec> specs;
         HRESULT shr = stage_specs(n, spec, specs);
         if (shr < 0) return shr;
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        if (!writable()) return cfb::STG_E_ACCESSDENIED;
-        for (ULONG i = 0; i < n; i++) {
-            ULONG id;
-            if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name) return E_INVALIDARG; if (!find_name_u(specs[i].name, &id)) continue; }
-            else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
-            else return E_INVALIDARG;
-            if (id == PID_DICTIONARY) return cfb::STG_E_INVALIDPARAMETER;
-            if (id == PID_CODEPAGE) continue;   /* Win11 26100: S_OK, the code page stays */
-            auto it = props.find(id);
-            if (it != props.end()) { pv_clear(&it->second); props.erase(it); }
+        std::vector<std::shared_ptr<OwnedPV>> to_clear;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) { res = cfb::STG_E_REVERTED; }
+            else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
+            else {
+                for (ULONG i = 0; i < n; i++) {
+                    ULONG id;
+                    if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name) { res = E_INVALIDARG; break; } if (!find_name_u(specs[i].name, &id)) continue; }
+                    else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
+                    else { res = E_INVALIDARG; break; }
+                    if (id == PID_DICTIONARY) { res = cfb::STG_E_INVALIDPARAMETER; break; }
+                    if (id == PID_CODEPAGE) continue;   /* Win11 26100: S_OK, the code page stays */
+                    auto it = props.find(id);
+                    if (it != props.end()) { to_clear.push_back(std::move(it->second)); props.erase(it); }
+                }
+                if (res >= 0) res = changed();
+            }
         }
-        return changed();
+        to_clear.clear();
+        return res;
     }
     HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **out) override
     {
@@ -1080,18 +1119,20 @@ public:
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &ob) || !tt_mem_writable(out, ob))
             return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
-        std::vector<WCHAR *> res(n, nullptr);
-        bool any = false;
+        std::vector<std::pair<bool, ustr>> snap(n);
         {
             tt::ScopedLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 auto it = names.find(klist[i]);
-                res[i] = it == names.end() ? nullptr : co_wstr(it->second);
-                any = any || res[i];
+                if (it != names.end()) { snap[i].first = true; snap[i].second = it->second; }
             }
         }
-        for (ULONG i = 0; i < n; i++) out[i] = res[i];
+        bool any = false;
+        for (ULONG i = 0; i < n; i++) {
+            out[i] = snap[i].first ? co_wstr(snap[i].second) : nullptr;
+            any = any || (out[i] != nullptr);
+        }
         return any ? S_OK : S_FALSE;
     }
     HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *nm) override
@@ -1157,10 +1198,15 @@ public:
     }
     HRESULT WINAPI Revert() override
     {
-        tt::ScopedLock l(lock);
-        if (reverted()) return cfb::STG_E_REVERTED;
-        dirty = false;
-        HRESULT hr = load();
+        std::vector<std::shared_ptr<OwnedPV>> to_clear;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (reverted()) return cfb::STG_E_REVERTED;
+            dirty = false;
+            hr = load(&to_clear);
+        }
+        to_clear.clear();
         return hr == cfb::STG_E_FILENOTFOUND ? S_OK : hr;
     }
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
@@ -1177,7 +1223,7 @@ public:
             e->items = std::make_shared<std::vector<PropEnum::Item>>();
             for (auto &p : props) {
                 auto it = names.find(p.first);
-                e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second.vt });
+                e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
             }
         }
         *out = e;

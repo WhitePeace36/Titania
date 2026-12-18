@@ -1440,7 +1440,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     }
 }
 static pthread_mutex_t coll_graph_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool coll_contains(store *root, store *target)
+static bool coll_contains(store *root, store *target, std::vector<store *> &pinned)
 {
     if (!root || !target) return false;
     if (root == target) return true;
@@ -1463,6 +1463,7 @@ static bool coll_contains(store *root, store *target)
         }
         bool found = false;
         for (store *ch : children) {
+            pinned.push_back(ch);   /* keep alive across DFS; released after coll_graph_lock unlocks */
             if (ch == target) found = true;
             if (!found) {
                 bool seen = false;
@@ -1472,7 +1473,6 @@ static bool coll_contains(store *root, store *target)
                     else { visited.push_back(ch); stack.push_back(ch); }
                 }
             }
-            store_release(ch);
         }
         if (found) return true;
     }
@@ -1485,9 +1485,15 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     if (!sib) return TRUE;
     store_ref s = as_store(sib);
     if (!s) return fail(E_INVALIDARG_);
-    tt::ScopedLock gl(coll_graph_lock);
-    if (coll_contains(s.get(), c.get())) return fail(E_INVALIDARG_);
-    coll_add(c.get(), s.get(), flags, prio);
+    std::vector<store *> pinned;
+    bool cyclic = false;
+    {
+        tt::ScopedLock gl(coll_graph_lock);
+        cyclic = coll_contains(s.get(), c.get(), pinned);
+        if (!cyclic) coll_add(c.get(), s.get(), flags, prio);
+    }
+    for (store *p : pinned) store_release(p);
+    if (cyclic) return fail(E_INVALIDARG_);
     return TRUE;
 }
 static WINAPI void tt_CertRemoveStoreFromCollection(void *coll, void *sib)
