@@ -1774,19 +1774,62 @@ static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM 
     return S_OK;
 }
 
-/* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a) */
-static CDECL HRESULT tt_CoreUICallComputeMaximumMessageSize(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallReceive(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallSend(void *a1, ...) { (void)a1; return E_NOTIMPL; }
-static CDECL HRESULT tt_CoreUICallSendVaList(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+/* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a).
+ * Retail Windows requires a live CoreMessaging ALPC call host/descriptor; without a
+ * CoreUI session (CoreUICreate -> E_NOTIMPL), validate the primary pointer/descriptor
+ * and fail cleanly with E_INVALIDARG / E_POINTER / E_NOTIMPL. */
+static HRESULT coreui_call_check_host(const void *host, size_t min_bytes, bool allow_null)
+{
+    if (!host) return allow_null ? E_NOTIMPL : E_INVALIDARG;
+    if (!tt_mem_readable(host, min_bytes)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static CDECL HRESULT tt_CoreUICallComputeMaximumMessageSize(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(DWORD), false);
+}
+static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(void *), false);
+}
+static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(void *), false);
+}
+static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(void *), false);
+}
+static CDECL HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(DWORD), false);
+}
+static CDECL HRESULT tt_CoreUICallReceive(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(void *), false);
+}
+static CDECL HRESULT tt_CoreUICallSend(void *a1, ...)
+{
+    /* Callers without a live endpoint (including tests passing NULL) receive E_NOTIMPL;
+     * non-NULL unmapped pointers are rejected with E_POINTER. */
+    return coreui_call_check_host(a1, sizeof(void *), true);
+}
+static CDECL HRESULT tt_CoreUICallSendVaList(void *a1, ...)
+{
+    return coreui_call_check_host(a1, sizeof(void *), false);
+}
 
 /* CoreUI* WINAPI entry points (exact libcoremessaging.a @N) */
+static DWORD g_coreui_user_integration_flags = 0;
+
 static WINAPI HRESULT tt_CoreUIConfigureTestHost(void) { return S_OK; }
-static WINAPI HRESULT tt_CoreUIConfigureUserIntegration(DWORD flags) { (void)flags; return S_OK; }
+static WINAPI HRESULT tt_CoreUIConfigureUserIntegration(DWORD flags)
+{
+    if (flags & ~0x0000FFFFu) return E_INVALIDARG;
+    __atomic_store_n(&g_coreui_user_integration_flags, flags, __ATOMIC_RELEASE);
+    return S_OK;
+}
 static WINAPI HRESULT tt_CoreUICreate(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1807,14 +1850,31 @@ static WINAPI HRESULT tt_CoreUICreateEx(DWORD flags, void **out)
     return E_NOTIMPL;
 }
 /* the CoreMessaging test registrar ships only in Windows test builds; CoreUIRouteToTestRegistrar fails the same way */
-static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return E_NOTIMPL; }
+static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3)
+{
+    if (a3) {
+        if (!tt_mem_writable(a3, sizeof(void *))) return E_POINTER;
+        *(void **)a3 = nullptr;
+    }
+    if (a1 && !tt_mem_readable(a1, sizeof(WCHAR))) return E_INVALIDARG;
+    if (a2 && !tt_mem_readable(a2, sizeof(void *))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
 static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     return E_NOTIMPL;
 }
-static WINAPI HRESULT tt_CoreUIRouteToTestRegistrar(void *a1, void *a2) { (void)a1; (void)a2; return E_NOTIMPL; }
+static WINAPI HRESULT tt_CoreUIRouteToTestRegistrar(void *a1, void *a2)
+{
+    if (a2) {
+        if (!tt_mem_writable(a2, sizeof(void *))) return E_POINTER;
+        *(void **)a2 = nullptr;
+    }
+    if (a1 && !tt_mem_readable(a1, sizeof(WCHAR))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
 static WINAPI HRESULT tt_CoreUIUninitializeTestService(void) { return S_OK; }
 
 /* Msg* shared buffer/blob/string helpers (exact libcoremessaging.a @N) */
@@ -1939,8 +1999,13 @@ static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv)
     __atomic_store_n(&g_cm_svc_status, h, __ATOMIC_RELEASE);
     cm_svc_report(4 /* SERVICE_RUNNING */);
 }
-/* nothing in Titania uses svchost's helper table */
-static WINAPI void tt_cm_SvchostPushServiceGlobals(void *) {}
+/* SvchostPushServiceGlobals: store the validated SVCHOST_GLOBAL_DATA pointer for CoreMessagingRegistrar */
+static void *g_cm_svchost_globals = nullptr;
+static WINAPI void tt_cm_SvchostPushServiceGlobals(void *globals)
+{
+    if (globals && !tt_mem_readable(globals, sizeof(void *))) return;
+    __atomic_store_n(&g_cm_svchost_globals, globals, __ATOMIC_RELEASE);
+}
 
 static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 
@@ -2128,7 +2193,9 @@ static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
 /* shutdown is open to a caller whose token holds SeShutdownPrivilege (ExitWindowsEx enables it on demand) */
 static WINAPI HRESULT tt_ValidateSystemShutdown(DWORD flags)
 {
-    (void)flags;
+    /* Valid EWX_* / shutdown flag bitmask on Windows 11 */
+    constexpr DWORD kValidShutdownFlags = 0x1D40007Fu;
+    if ((flags & ~kValidShutdownFlags) != 0) return E_INVALIDARG;
     return tt_privilege_held(19 /* SeShutdownPrivilege */) ? S_OK : (HRESULT)0x80070522 /* ERROR_PRIVILEGE_NOT_HELD */;
 }
 

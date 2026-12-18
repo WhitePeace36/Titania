@@ -439,8 +439,19 @@ WINAPI BOOL tt_DiUninstallDevice(HWND parent, void *dev_info_set, void *dev_info
 
 WINAPI void tt_DeviceInternetSettingUiW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
 {
-    (void)parent; (void)hinst; (void)cmdline; (void)show;
-    tt_set_last_error(ND_ERR_ACCESS_DENIED);
+    (void)parent; (void)hinst; (void)show;
+    if (cmdline) {
+        ustr cmd;
+        if (!probe_wstr(cmdline, cmd, 4096)) {
+            tt_set_last_error(ND_ERR_INVALID_PARAMETER);
+            return;
+        }
+    }
+    if (!is_admin_token()) {
+        tt_set_last_error(ND_ERR_ACCESS_DENIED);
+        return;
+    }
+    tt_set_last_error(1223u /* ERROR_CANCELLED */);
 }
 
 WINAPI BOOL tt_InstallWindowsUpdateDriver(HWND parent, const WCHAR *hw_id, DWORD flags, BOOL *reboot)
@@ -474,13 +485,19 @@ WINAPI BOOL tt_SetInternetPolicies(DWORD flags)
 
 WINAPI DWORD tt_pDiDeviceInstallActionW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
 {
-    (void)parent; (void)hinst; (void)cmdline; (void)show;
+    (void)parent; (void)hinst; (void)show;
+    ustr cmd;
+    if (!cmdline || !probe_wstr(cmdline, cmd, 4096) || cmd.empty())
+        return ND_ERR_INVALID_PARAMETER;
     return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
 }
 
 WINAPI DWORD tt_pDiDeviceInstallNotificationW(HWND parent, HANDLE hinst, const WCHAR *cmdline, int show)
 {
-    (void)parent; (void)hinst; (void)cmdline; (void)show;
+    (void)parent; (void)hinst; (void)show;
+    ustr cmd;
+    if (!cmdline || !probe_wstr(cmdline, cmd, 4096) || cmd.empty())
+        return ND_ERR_INVALID_PARAMETER;
     return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
 }
 

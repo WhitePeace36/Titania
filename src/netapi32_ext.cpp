@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <map>
@@ -24,6 +25,8 @@
 #include <vector>
 
 using namespace tt_netapi;
+
+extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 
 namespace {
 
@@ -3206,24 +3209,76 @@ static WINAPI DWORD tt_NetpSmbCheck(LPBYTE buf, DWORD size, UCHAR cmd, UCHAR wct
     return NERR_Success_;
 }
 
+static void netp_output_debug(const char *s)
+{
+    if (!s || !*s) return;
+    using ods_t = void (WINAPI *)(LPCSTR);
+    auto fn = (ods_t)tt_builtin_lookup("kernel32", "OutputDebugStringA");
+    if (fn) fn(s);
+}
+
 static WINAPI void tt_NetpAssertFailed(LPCSTR expr, LPCSTR file, DWORD line, LPCSTR msg)
 {
-    (void)expr; (void)file; (void)line; (void)msg;
+    std::string e_str, f_str, m_str;
+    if (expr && !read_guest_astr(expr, e_str, 512)) e_str = "<invalid>";
+    if (file && !read_guest_astr(file, f_str, 512)) f_str = "<invalid>";
+    if (msg  && !read_guest_astr(msg,  m_str, 512)) m_str = "<invalid>";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "NetpAssertFailed: %s (%s:%lu) %s\n",
+             e_str.c_str(), f_str.c_str(), (unsigned long)line, m_str.c_str());
+    netp_output_debug(buf);
 }
 
 static WINAPI void tt_NetpDbgDisplayServerInfo(DWORD level, LPVOID info)
 {
-    (void)level; (void)info;
+    if (!info) return;
+    /* All SERVER_INFO_100..503 start with { DWORD sv*_platform_id; LPWSTR sv*_name; } */
+    struct SERVER_INFO_100_HDR_ { DWORD platform_id; LPWSTR name; };
+    if (level != 100u && level != 101u && level != 102u && level != 402u &&
+        level != 403u && level != 502u && level != 503u)
+        return;
+    if (!tt_mem_readable(info, sizeof(SERVER_INFO_100_HDR_))) return;
+    SERVER_INFO_100_HDR_ hdr{};
+    memcpy(&hdr, info, sizeof(hdr));
+    std::u16string wname;
+    std::string aname = (hdr.name && read_guest_wstr(hdr.name, wname, 256)) ? u16_to_u8(wname) : "<null>";
+    char buf[384];
+    snprintf(buf, sizeof(buf), "SERVER_INFO_%lu: platform=%lu name=%s\n",
+             (unsigned long)level, (unsigned long)hdr.platform_id, aname.c_str());
+    netp_output_debug(buf);
 }
 
 static CDECL void tt_NetpDbgPrint(LPCSTR fmt, ...)
 {
-    (void)fmt;
+    std::string f_str;
+    if (!fmt || !read_guest_astr(fmt, f_str, 1024) || f_str.empty()) return;
+    char buf[512] = {};
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = tt_dbg_vsnprintf(buf, sizeof(buf), f_str.c_str(), (const void *)ap);
+    tt_va_end(ap);
+    if (r == -3) return;
+    buf[sizeof(buf) - 1] = '\0';
+    netp_output_debug(buf);
 }
 
 static WINAPI void tt_NetpHexDump(LPBYTE start, DWORD length)
 {
-    (void)start; (void)length;
+    if (!start || length == 0) return;
+    DWORD clamped = length > 4096u ? 4096u : length;
+    if (!tt_mem_readable(start, clamped)) return;
+    char line[128];
+    for (DWORD off = 0; off < clamped; off += 16u) {
+        int pos = snprintf(line, sizeof(line), "%04lx:", (unsigned long)off);
+        DWORD n = (clamped - off < 16u) ? (clamped - off) : 16u;
+        for (DWORD i = 0; i < n && pos > 0 && (size_t)pos < sizeof(line) - 4; i++)
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %02x", (unsigned)start[off + i]);
+        if (pos > 0 && (size_t)pos < sizeof(line) - 2) {
+            line[pos++] = '\n';
+            line[pos] = '\0';
+        }
+        netp_output_debug(line);
+    }
 }
 
 /* ============================================================================
@@ -3231,30 +3286,94 @@ static WINAPI void tt_NetpHexDump(LPBYTE start, DWORD length)
  *    (exact verified i386 stdcall @N and cdecl ABIs, clean probing & status returns)
  * ============================================================================ */
 
+constexpr LONG ST_INVALID_PARAM_     = (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+constexpr LONG ST_ACCESS_VIOLATION_  = (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+constexpr LONG ST_NO_LOGON_SERVERS_  = (LONG)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
+constexpr LONG ST_NOT_SUPPORTED_     = (LONG)0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+
 /* Internal I_Net* database/sync/auth/logon/DFS helpers */
 static WINAPI LONG tt_I_NetAccountDeltas(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6,
     DWORD p7, DWORD p8, DWORD p9, LPVOID p10, LPVOID p11, LPVOID p12)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9;(void)p10;(void)p11;(void)p12; return (LONG)0xC00000BBu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9;(void)p10;(void)p11;(void)p12; return ST_NOT_SUPPORTED_; }
 static WINAPI LONG tt_I_NetAccountSync(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6,
     DWORD p7, DWORD p8, DWORD p9, LPVOID p10, LPVOID p11, LPVOID p12)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9;(void)p10;(void)p11;(void)p12; return (LONG)0xC00000BBu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9;(void)p10;(void)p11;(void)p12; return ST_NOT_SUPPORTED_; }
 static WINAPI LONG tt_I_NetDatabaseDeltas(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6, DWORD p7, LPVOID p8)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8; return (LONG)0xC00000BBu; }
-static WINAPI LONG tt_I_NetDatabaseRedo(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, LPVOID p5, DWORD p6, LPVOID p7)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7; return (LONG)0xC00000BBu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8; return ST_NOT_SUPPORTED_; }
+static WINAPI LONG tt_I_NetDatabaseRedo(LPCWSTR primary_name, LPCWSTR computer_name, LPVOID authenticator,
+    LPVOID return_authenticator, LPVOID change_log_entry, DWORD change_log_entry_size, LPVOID return_buffer)
+{
+    if (return_buffer) {
+        if (!tt_mem_writable(return_buffer, sizeof(LPVOID))) return ST_ACCESS_VIOLATION_;
+        *(LPVOID *)return_buffer = nullptr;
+    } else {
+        return ST_INVALID_PARAM_;
+    }
+    if (return_authenticator) {
+        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
+        memset(return_authenticator, 0, 12);
+    } else {
+        return ST_INVALID_PARAM_;
+    }
+    std::u16string tmp;
+    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
+    if (!computer_name) return ST_INVALID_PARAM_;
+    if (!read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (!authenticator || !tt_mem_readable(authenticator, 12)) return authenticator ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    if (change_log_entry_size && (!change_log_entry || !tt_mem_readable(change_log_entry, change_log_entry_size)))
+        return change_log_entry ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return ST_NOT_SUPPORTED_;
+}
 static WINAPI LONG tt_I_NetDatabaseSync(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6, DWORD p7, LPVOID p8)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8; return (LONG)0xC00000BBu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8; return ST_NOT_SUPPORTED_; }
 static WINAPI LONG tt_I_NetDatabaseSync2(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, DWORD p6, DWORD p7, DWORD p8, LPVOID p9)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return (LONG)0xC00000BBu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return ST_NOT_SUPPORTED_; }
 
-static WINAPI DWORD tt_I_NetDfsCreateExitPoint(LPCWSTR p1, LPVOID p2, LPCWSTR p3, DWORD p4, DWORD p5, LPVOID p6)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_I_NetDfsCreateLocalPartition(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPCWSTR p4, LPCWSTR p5, LPVOID p6, DWORD p7)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_I_NetDfsDeleteExitPoint(LPCWSTR p1, LPVOID p2, LPCWSTR p3, DWORD p4)
-{ (void)p1;(void)p2;(void)p3;(void)p4; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_I_NetDfsDeleteLocalPartition(LPCWSTR p1, LPVOID p2, LPCWSTR p3)
-{ (void)p1;(void)p2;(void)p3; return ERROR_NOT_SUPPORTED; }
+static DWORD dfs_validate_common(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix)
+{
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    if (!uid_guid || !tt_mem_readable(uid_guid, 16)) return uid_guid ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    if (!prefix) return ERROR_INVALID_PARAMETER;
+    std::u16string pfx;
+    if (!read_guest_wstr(prefix, pfx, 1024)) return ERROR_NOACCESS;
+    if (pfx.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_I_NetDfsCreateExitPoint(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix,
+    DWORD type, DWORD short_prefix_len, LPVOID short_prefix)
+{
+    (void)type;
+    if (short_prefix && short_prefix_len) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)short_prefix_len, sizeof(WCHAR), &bytes) ||
+            !tt_mem_writable(short_prefix, bytes))
+            return ERROR_NOACCESS;
+    }
+    return dfs_validate_common(server, uid_guid, prefix);
+}
+static WINAPI DWORD tt_I_NetDfsCreateLocalPartition(LPCWSTR server, LPCWSTR share_name, LPVOID entry_uid,
+    LPCWSTR entry_prefix, LPCWSTR short_name, LPVOID relation_info, DWORD force)
+{
+    (void)force;
+    std::u16string tmp;
+    if (!share_name) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr(share_name, tmp, 256)) return ERROR_NOACCESS;
+    if (tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (short_name && !read_guest_wstr(short_name, tmp, 256)) return ERROR_NOACCESS;
+    if (relation_info && !tt_mem_readable(relation_info, sizeof(DWORD))) return ERROR_NOACCESS;
+    return dfs_validate_common(server, entry_uid, entry_prefix);
+}
+static WINAPI DWORD tt_I_NetDfsDeleteExitPoint(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix, DWORD type)
+{
+    (void)type;
+    return dfs_validate_common(server, uid_guid, prefix);
+}
+static WINAPI DWORD tt_I_NetDfsDeleteLocalPartition(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix)
+{
+    return dfs_validate_common(server, uid_guid, prefix);
+}
 static WINAPI DWORD tt_I_NetDfsFixLocalVolume(LPCWSTR p1, LPCWSTR p2, DWORD p3, DWORD p4, LPCWSTR p5, LPVOID p6, LPCWSTR p7, LPVOID p8, DWORD p9)
 { (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_I_NetDfsIsThisADomainName(LPCWSTR name)
@@ -3264,12 +3383,19 @@ static WINAPI DWORD tt_I_NetDfsIsThisADomainName(LPCWSTR name)
     if (!read_guest_wstr(name, s, 256)) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
 }
-static WINAPI DWORD tt_I_NetDfsModifyPrefix(LPCWSTR p1, LPVOID p2, LPCWSTR p3)
-{ (void)p1;(void)p2;(void)p3; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_I_NetDfsSetLocalVolumeState(LPCWSTR p1, LPVOID p2, LPCWSTR p3, DWORD p4)
-{ (void)p1;(void)p2;(void)p3;(void)p4; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_I_NetDfsSetServerInfo(LPCWSTR p1, LPVOID p2, LPCWSTR p3)
-{ (void)p1;(void)p2;(void)p3; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_I_NetDfsModifyPrefix(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix)
+{
+    return dfs_validate_common(server, uid_guid, prefix);
+}
+static WINAPI DWORD tt_I_NetDfsSetLocalVolumeState(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix, DWORD state)
+{
+    if (state == 0) return ERROR_INVALID_PARAMETER;
+    return dfs_validate_common(server, uid_guid, prefix);
+}
+static WINAPI DWORD tt_I_NetDfsSetServerInfo(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix)
+{
+    return dfs_validate_common(server, uid_guid, prefix);
+}
 
 static WINAPI DWORD tt_I_NetGetDCList(LPCWSTR server, LPCWSTR domain, LPDWORD dc_count, LPVOID *dc_list)
 {
@@ -3284,22 +3410,101 @@ static WINAPI DWORD tt_I_NetGetDCList(LPCWSTR server, LPCWSTR domain, LPDWORD dc
     return ERR_NO_SUCH_DOMAIN_;
 }
 
-static WINAPI LONG tt_I_NetLogonSamLogoff(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, LPVOID p6)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6; return (LONG)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */ }
+static WINAPI LONG tt_I_NetLogonSamLogoff(LPCWSTR logon_server, LPCWSTR computer_name, LPVOID authenticator,
+    LPVOID return_authenticator, DWORD logon_level, LPVOID logon_info)
+{
+    if (return_authenticator) {
+        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
+        memset(return_authenticator, 0, 12);
+    }
+    std::u16string tmp;
+    if (logon_server && !read_guest_wstr(logon_server, tmp, 256)) return ST_ACCESS_VIOLATION_;
+    if (!computer_name) return ST_INVALID_PARAM_;
+    if (!read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (authenticator && !tt_mem_readable(authenticator, 12)) return ST_ACCESS_VIOLATION_;
+    if (logon_level != 1u && logon_level != 2u && logon_level != 3u && logon_level != 5u && logon_level != 6u)
+        return ST_INVALID_PARAM_;
+    if (!logon_info || !tt_mem_readable(logon_info, sizeof(LPVOID)))
+        return logon_info ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return ST_NO_LOGON_SERVERS_;
+}
 static WINAPI LONG tt_I_NetLogonSamLogon(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4, DWORD p5, LPVOID p6, DWORD p7, LPVOID p8, LPVOID p9)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return (LONG)0xC000005Eu; }
-static WINAPI DWORD tt_I_NetLogonUasLogoff(LPCWSTR p1, LPCWSTR p2, LPVOID p3)
-{ (void)p1;(void)p2;(void)p3; return ERR_NO_LOGON_SERVERS_; }
-static WINAPI DWORD tt_I_NetLogonUasLogon(LPCWSTR p1, LPCWSTR p2, LPVOID p3)
-{ (void)p1;(void)p2;(void)p3; return ERR_NO_LOGON_SERVERS_; }
-static WINAPI LONG tt_I_NetServerAuthenticate(LPCWSTR p1, LPCWSTR p2, DWORD p3, LPCWSTR p4, LPVOID p5, LPVOID p6)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6; return (LONG)0xC000005Eu; }
-static WINAPI LONG tt_I_NetServerAuthenticate2(LPCWSTR p1, LPCWSTR p2, DWORD p3, LPCWSTR p4, LPVOID p5, LPVOID p6, LPDWORD p7)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7; return (LONG)0xC000005Eu; }
-static WINAPI LONG tt_I_NetServerPasswordSet(LPCWSTR p1, LPCWSTR p2, DWORD p3, LPCWSTR p4, LPVOID p5, LPVOID p6, LPVOID p7)
-{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7; return (LONG)0xC000005Eu; }
-static WINAPI LONG tt_I_NetServerReqChallenge(LPCWSTR p1, LPCWSTR p2, LPVOID p3, LPVOID p4)
-{ (void)p1;(void)p2;(void)p3;(void)p4; return (LONG)0xC000005Eu; }
+{ (void)p1;(void)p2;(void)p3;(void)p4;(void)p5;(void)p6;(void)p7;(void)p8;(void)p9; return ST_NO_LOGON_SERVERS_; }
+static WINAPI DWORD tt_I_NetLogonUasLogoff(LPCWSTR server_name, LPCWSTR user_name, LPVOID workstation_name)
+{
+    std::u16string tmp;
+    if (server_name && !read_guest_wstr(server_name, tmp, 256)) return ERROR_NOACCESS;
+    if (!user_name || !workstation_name) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr(user_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr((LPCWSTR)workstation_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_LOGON_SERVERS_;
+}
+static WINAPI DWORD tt_I_NetLogonUasLogon(LPCWSTR server_name, LPCWSTR user_name, LPVOID workstation_name)
+{
+    std::u16string tmp;
+    if (server_name && !read_guest_wstr(server_name, tmp, 256)) return ERROR_NOACCESS;
+    if (!user_name || !workstation_name) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr(user_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr((LPCWSTR)workstation_name, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NO_LOGON_SERVERS_;
+}
+static WINAPI LONG tt_I_NetServerAuthenticate(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
+    LPCWSTR computer_name, LPVOID client_cred, LPVOID server_cred)
+{
+    if (server_cred) {
+        if (!tt_mem_writable(server_cred, 8)) return ST_ACCESS_VIOLATION_;
+        memset(server_cred, 0, 8);
+    } else {
+        return ST_INVALID_PARAM_;
+    }
+    std::u16string tmp;
+    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
+    if (!account_name || !read_guest_wstr(account_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (account_type > 8u) return ST_INVALID_PARAM_;
+    if (!client_cred || !tt_mem_readable(client_cred, 8)) return client_cred ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return ST_NO_LOGON_SERVERS_;
+}
+static WINAPI LONG tt_I_NetServerAuthenticate2(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
+    LPCWSTR computer_name, LPVOID client_cred, LPVOID server_cred, LPDWORD negotiate_flags)
+{
+    if (!negotiate_flags || !tt_mem_writable(negotiate_flags, sizeof(DWORD)))
+        return negotiate_flags ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return tt_I_NetServerAuthenticate(primary_name, account_name, account_type, computer_name, client_cred, server_cred);
+}
+static WINAPI LONG tt_I_NetServerPasswordSet(LPCWSTR primary_name, LPCWSTR account_name, DWORD account_type,
+    LPCWSTR computer_name, LPVOID authenticator, LPVOID return_authenticator, LPVOID uas_new_pwd)
+{
+    if (return_authenticator) {
+        if (!tt_mem_writable(return_authenticator, 12)) return ST_ACCESS_VIOLATION_;
+        memset(return_authenticator, 0, 12);
+    } else {
+        return ST_INVALID_PARAM_;
+    }
+    std::u16string tmp;
+    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
+    if (!account_name || !read_guest_wstr(account_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (account_type > 8u) return ST_INVALID_PARAM_;
+    if (!authenticator || !tt_mem_readable(authenticator, 12)) return authenticator ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    if (!uas_new_pwd || !tt_mem_readable(uas_new_pwd, 16)) return uas_new_pwd ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return ST_NO_LOGON_SERVERS_;
+}
+static WINAPI LONG tt_I_NetServerReqChallenge(LPCWSTR primary_name, LPCWSTR computer_name,
+    LPVOID client_challenge, LPVOID server_challenge)
+{
+    if (server_challenge) {
+        if (!tt_mem_writable(server_challenge, 8)) return ST_ACCESS_VIOLATION_;
+        memset(server_challenge, 0, 8);
+    } else {
+        return ST_INVALID_PARAM_;
+    }
+    std::u16string tmp;
+    if (primary_name && !read_guest_wstr(primary_name, tmp, 256)) return ST_ACCESS_VIOLATION_;
+    if (!computer_name || !read_guest_wstr(computer_name, tmp, 256) || tmp.empty()) return ST_INVALID_PARAM_;
+    if (!client_challenge || !tt_mem_readable(client_challenge, 8)) return client_challenge ? ST_ACCESS_VIOLATION_ : ST_INVALID_PARAM_;
+    return ST_NO_LOGON_SERVERS_;
+}
 
 /* NlBinding* cache helpers */
 static WINAPI DWORD tt_NlBindingAddServerToCache(LPCWSTR server, DWORD flags)
@@ -3341,34 +3546,89 @@ static WINAPI DWORD tt_NetReplImportDirLock(LPCWSTR s, LPCWSTR d)
 static WINAPI DWORD tt_NetReplImportDirUnlock(LPCWSTR s, LPCWSTR d, DWORD f)
 { DWORD e = 0; if (!is_local_server(s, &e)) return e; (void)d;(void)f; return NERR_ServiceNotInstalled_; }
 
-/* Legacy Remoteboot Service (NetRpl*, 29 exports — exact verified @N arities) */
+/* Legacy Remoteboot Service (NetRpl*, 29 exports — exact verified @N arities).
+ * The NT4 Remoteboot (RPL) service is removed on Win11; validate handles and required strings
+ * before reporting ERROR_INVALID_HANDLE / ERROR_INVALID_PARAMETER / NERR_ServiceNotInstalled. */
+static DWORD rpl_validate_req(LPVOID h, LPCWSTR s1, LPCWSTR s2 = nullptr, LPCWSTR s3 = nullptr, LPCWSTR s4 = nullptr)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    std::u16string tmp;
+    if (s1 && !read_guest_wstr(s1, tmp, 256)) return ERROR_NOACCESS;
+    if (s2 && !read_guest_wstr(s2, tmp, 256)) return ERROR_NOACCESS;
+    if (s3 && !read_guest_wstr(s3, tmp, 256)) return ERROR_NOACCESS;
+    if (s4 && !read_guest_wstr(s4, tmp, 256)) return ERROR_NOACCESS;
+    return NERR_ServiceNotInstalled_;
+}
+
 static WINAPI DWORD tt_NetRplOpen(LPCWSTR s, LPVOID *h)
 { if (h && tt_mem_writable(h, sizeof(LPVOID))) *h = nullptr; DWORD e = 0; if (!is_local_server(s, &e)) return e; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplClose(LPVOID h) { (void)h; return NERR_Success_; }
+static WINAPI DWORD tt_NetRplClose(LPVOID h)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    /* No NetRplOpen handle can be active without the RPL service */
+    return ERROR_INVALID_HANDLE;
+}
 static WINAPI DWORD tt_NetRplGetInfo(LPVOID h, DWORD l, LPBYTE *b) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; (void)h;(void)l; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplSetInfo(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplSetSecurity(LPVOID h, LPCWSTR n, DWORD rid, DWORD f) { (void)h;(void)n;(void)rid;(void)f; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplSetSecurity(LPVOID h, LPCWSTR n, DWORD rid, DWORD f)
+{
+    (void)rid; (void)f;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplAdapterAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplAdapterDel(LPVOID h, LPCWSTR n) { (void)h;(void)n; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplAdapterDel(LPVOID h, LPCWSTR n)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplAdapterEnum(LPVOID h, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplBootAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplBootDel(LPVOID h, LPCWSTR n, LPCWSTR v) { (void)h;(void)n;(void)v; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplBootDel(LPVOID h, LPCWSTR n, LPCWSTR v)
+{
+    if (!n || !v) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n, v);
+}
 static WINAPI DWORD tt_NetRplBootEnum(LPVOID h, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplConfigAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplConfigDel(LPVOID h, LPCWSTR n) { (void)h;(void)n; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplConfigDel(LPVOID h, LPCWSTR n)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplConfigEnum(LPVOID h, LPCWSTR a, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)a;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplProfileAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplProfileClone(LPVOID h, LPCWSTR src, LPCWSTR dst, LPCWSTR cmt) { (void)h;(void)src;(void)dst;(void)cmt; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplProfileDel(LPVOID h, LPCWSTR n) { (void)h;(void)n; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplProfileClone(LPVOID h, LPCWSTR src, LPCWSTR dst, LPCWSTR cmt)
+{
+    if (!src || !dst) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, src, dst, cmt);
+}
+static WINAPI DWORD tt_NetRplProfileDel(LPVOID h, LPCWSTR n)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplProfileEnum(LPVOID h, LPCWSTR a, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)a;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplProfileGetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE *b) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; (void)h;(void)n;(void)l; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplProfileSetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)n;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplVendorAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplVendorDel(LPVOID h, LPCWSTR n) { (void)h;(void)n; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplVendorDel(LPVOID h, LPCWSTR n)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplVendorEnum(LPVOID h, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplWkstaAdd(LPVOID h, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplWkstaClone(LPVOID h, LPCWSTR src, LPCWSTR dst, LPCWSTR cmt, LPCWSTR a, DWORD f) { (void)h;(void)src;(void)dst;(void)cmt;(void)a;(void)f; return NERR_ServiceNotInstalled_; }
-static WINAPI DWORD tt_NetRplWkstaDel(LPVOID h, LPCWSTR n) { (void)h;(void)n; return NERR_ServiceNotInstalled_; }
+static WINAPI DWORD tt_NetRplWkstaClone(LPVOID h, LPCWSTR src, LPCWSTR dst, LPCWSTR cmt, LPCWSTR a, DWORD f)
+{
+    (void)f;
+    if (!src || !dst) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, src, dst, cmt, a);
+}
+static WINAPI DWORD tt_NetRplWkstaDel(LPVOID h, LPCWSTR n)
+{
+    if (!n) return ERROR_INVALID_PARAMETER;
+    return rpl_validate_req(h, n);
+}
 static WINAPI DWORD tt_NetRplWkstaEnum(LPVOID h, LPCWSTR p, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)h;(void)p;(void)l;(void)pm; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplWkstaGetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE *b) { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; (void)h;(void)n;(void)l; return NERR_ServiceNotInstalled_; }
 static WINAPI DWORD tt_NetRplWkstaSetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE b, LPDWORD pe) { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)h;(void)n;(void)l;(void)b; return NERR_ServiceNotInstalled_; }
@@ -3377,7 +3637,15 @@ static WINAPI DWORD tt_NetRplWkstaSetInfo(LPVOID h, LPCWSTR n, DWORD l, LPBYTE b
 static WINAPI DWORD tt_RxNetAccessAdd(LPCWSTR s, DWORD l, LPBYTE b, LPDWORD pe)
 { if (pe && tt_mem_writable(pe, 4)) *pe = 0; (void)s;(void)l;(void)b; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RxNetAccessDel(LPCWSTR s, LPCWSTR r)
-{ (void)s;(void)r; return ERROR_NOT_SUPPORTED; }
+{
+    DWORD err = 0;
+    if (!is_local_server(s, &err)) return err;
+    if (!r) return ERROR_INVALID_PARAMETER;
+    std::u16string res;
+    if (!read_guest_wstr(r, res, 1024)) return ERROR_NOACCESS;
+    if (res.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
 static WINAPI DWORD tt_RxNetAccessEnum(LPCWSTR s, LPCWSTR bp, DWORD rec, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, LPDWORD rh)
 { if (b && tt_mem_writable(b, sizeof(LPBYTE))) *b = nullptr; if (er && tt_mem_writable(er, 4)) *er = 0; if (te && tt_mem_writable(te, 4)) *te = 0; if (rh && tt_mem_writable(rh, 4)) *rh = 0; (void)s;(void)bp;(void)rec;(void)l;(void)pm; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RxNetAccessGetInfo(LPCWSTR s, LPCWSTR r, DWORD l, LPBYTE *b)
@@ -3389,7 +3657,18 @@ static WINAPI DWORD tt_RxNetAccessSetInfo(LPCWSTR s, LPCWSTR r, DWORD l, LPBYTE 
 static WINAPI DWORD tt_RxNetServerEnum(LPCWSTR s, LPCWSTR t, DWORD l, LPBYTE *b, DWORD pm, LPDWORD er, LPDWORD te, DWORD st, LPCWSTR d, LPCWSTR fn)
 { (void)t; return server_enum_ex(s, l, b, pm, er, te, st, d, fn); }
 static WINAPI DWORD tt_RxNetUserPasswordSet(LPCWSTR s, LPCWSTR u, LPCWSTR op, LPCWSTR np)
-{ (void)s;(void)u;(void)op;(void)np; return ERROR_NOT_SUPPORTED; }
+{
+    DWORD err = 0;
+    if (!is_local_server(s, &err)) return err;
+    std::u16string tmp;
+    if (!u || !np) return ERROR_INVALID_PARAMETER;
+    if (!read_guest_wstr(u, tmp, 256) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (op && !read_guest_wstr(op, tmp, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(np, tmp, 256)) return ERROR_NOACCESS;
+    using chg_t = DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
+    auto fn = (chg_t)tt_builtin_lookup("netapi32", "NetUserChangePassword");
+    return fn ? fn(s, u, op, np) : ERROR_NOT_SUPPORTED;
+}
 static CDECL DWORD tt_RxRemoteApi(DWORD api_num, LPCWSTR unc_server, LPCSTR parm_desc,
     LPCSTR data_desc16, LPCSTR data_desc32, LPCSTR data_desc_smb,
     LPCSTR aux_desc16, LPCSTR aux_desc32, LPCSTR aux_desc_smb, DWORD flags, ...)

@@ -1465,7 +1465,17 @@ static WINAPI BOOL tt_CryptUIGetViewSignaturesPagesW(const void *pInfo, void **p
 
 static WINAPI BOOL tt_CryptUIFreeViewSignaturesPagesA(void *pPages, DWORD cPages)
 {
-    (void)pPages; (void)cPages;
+    if (cPages == 0) {
+        if (pPages && !tt_mem_readable(pPages, 1)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (!pPages || !tt_mem_readable(pPages, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1476,8 +1486,19 @@ static WINAPI BOOL tt_CryptUIFreeViewSignaturesPagesW(void *pPages, DWORD cPages
 
 static WINAPI void tt_CryptUIStartCertMgr(HWND hwnd, HANDLE hinst, char *cmdline, int show)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
-    tt_set_last_error(1223u /* ERROR_CANCELLED */);
+    (void)hinst; (void)show;
+    CRYPTUI_CERT_MGR_STRUCT_ cm{};
+    cm.dwSize = sizeof(cm);
+    cm.hwndParent = hwnd;
+    if (cmdline) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(cmdline, 1, 1024, &len) || len >= 1024) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return;
+        }
+        if (len > 0 && len < 256) cm.pszInitUsageOID = cmdline;
+    }
+    tt_CryptUIDlgCertMgr(&cm);
 }
 
 static WINAPI BOOL tt_CryptUIWizBuildCTL(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
@@ -1657,7 +1678,10 @@ static WINAPI LONG tt_RetrievePKCS7FromCA(const WCHAR *pwszCALocation, const WCH
 
 static WINAPI void tt_WizardFree(void *pv)
 {
-    (void)pv;
+    if (!pv) return;
+    using local_free_t = void *(WINAPI *)(void *);
+    if (auto fn = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree"))
+        fn(pv);
 }
 
 TT_EXPORTS("cryptui", cryptui,

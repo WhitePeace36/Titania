@@ -3701,3 +3701,10 @@ src/wininet.cpp           ^(wininet|wave_1156_netio_lock_contention_1)\b
 src/http.cpp              ^(winhttp|wininet|winhttpws|wave_1156_netio_lock_contention_1)\b
 src/httpapi.cpp           ^(httpapi|wave_1156_netio_lock_contention_1)\b
 src/file.cpp              ^(files|console|wave_1156_netio_lock_contention_1)\b
+# wave_1159: P2 stub burndown across coremessaging, twinapi.appcore, netapi32, bluetoothapis, cryptui, newdev
+tests/wave_1159_p2_netapi_twin_cm_bt.c ^wave_1159_p2_netapi_twin_cm_bt\b
+src/coremessaging.cpp     ^(eat_sparse_p3_470|p2_1_launcher_ui_classes_484|wave_1159_p2_netapi_twin_cm_bt)\b
+src/netapi32_ext.cpp      ^(netapi32|netapi_final_sparse_eat_479|wave_1159_p2_netapi_twin_cm_bt)\b
+src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_861|wave_873|wave_1159_p2_netapi_twin_cm_bt)\b
+src/cryptui.cpp           ^(eat_sparse_p1_468|p2_sec_439|wave_1159_p2_netapi_twin_cm_bt)\b
+src/newdev.cpp            ^(eat_sparse_p1_468|p2_inst_440|wave_1159_p2_netapi_twin_cm_bt)\b
