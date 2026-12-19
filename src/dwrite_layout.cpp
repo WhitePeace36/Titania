@@ -549,22 +549,18 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     UINT32 len() const { return (UINT32)text.size(); }
     size_t span_at(UINT32 pos) const
     {
-        size_t i = spans.size() - 1;
-        while (i > 0 && spans[i].start > pos) i--;
-        return i;
+        auto it = std::upper_bound(spans.begin(), spans.end(), pos,
+            [](UINT32 p, const Span &s) { return p < s.start; });
+        return it == spans.begin() ? 0 : (size_t)(it - spans.begin()) - 1;
     }
-    void split(UINT32 pos)
+    size_t split(UINT32 pos)
     {
-        if (pos == UINT32_MAX) return;
+        if (pos == UINT32_MAX) return spans.size();
         size_t i = span_at(pos);
-        if (spans[i].start == pos) return;
+        if (spans[i].start == pos) return i;
         Span s = spans[i]; s.start = pos;
-        spans.insert(spans.begin() + (long)i + 1, s);
-    }
-    void merge()
-    {
-        for (size_t i = 1; i < spans.size();)
-            if (spans[i].p.same_font(spans[i - 1].p)) spans.erase(spans.begin() + (long)i); else i++;
+        spans.insert(spans.begin() + (ptrdiff_t)i + 1, std::move(s));
+        return i + 1;
     }
     /* the spans cover [0, ~0u): formatting set past the end of the text is kept (the getters return it),
      * the rest of that is the format's */
@@ -574,9 +570,20 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
         if (!r.length) return S_OK;
         UINT32 end = r.startPosition + r.length;
-        split(r.startPosition); split(end);
-        for (Span &s : spans) if (s.start >= r.startPosition && s.start < end) apply(s.p);
-        merge();
+        size_t i0 = split(r.startPosition);
+        size_t i1 = split(end);
+        for (size_t i = i0; i < i1; i++) apply(spans[i].p);
+        /* coalesce adjacent identical spans across the modified range and its boundaries */
+        size_t lo = i0 > 0 ? i0 : 1;
+        size_t hi = std::min(i1 + 1, spans.size());
+        size_t w = lo;
+        for (size_t i = lo; i < hi; i++) {
+            if (!spans[i].p.same_font(spans[w - 1].p)) {
+                if (w != i) spans[w] = std::move(spans[i]);
+                w++;
+            }
+        }
+        if (w < hi) spans.erase(spans.begin() + (ptrdiff_t)w, spans.begin() + (ptrdiff_t)hi);
         if (r.startPosition < len()) dirty = true;
         return S_OK;
     }

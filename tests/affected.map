@@ -4752,3 +4752,10 @@ src/winrt_classes_ext.cpp ^wave_1268_quad_data_parsers\b
 src/p2_web_script_classes.cpp ^wave_1268_quad_data_parsers\b
 src/httpapi.cpp           ^wave_1268_quad_data_parsers\b
 src/prntvpt.cpp           ^wave_1268_quad_data_parsers\b
+# wave_1269_quad_ui_controls: O(N) UI/text-layout sibling fixes (EDIT, RichEdit, TreeView, DWrite, ListView)
+tests/wave_1269_quad_ui_controls.c ^wave_1269_quad_ui_controls\b
+src/stdctrls.cpp          ^wave_1269_quad_ui_controls\b
+src/richedit.cpp          ^wave_1269_quad_ui_controls\b
+src/treeview.cpp          ^wave_1269_quad_ui_controls\b
+src/dwrite_layout.cpp     ^wave_1269_quad_ui_controls\b
+src/listview.cpp          ^wave_1269_quad_ui_controls\b

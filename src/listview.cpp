@@ -472,7 +472,7 @@ struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1, c
 struct listview : tt::ctl_base {
     HWND hwnd, header = nullptr;
     DWORD ex = 0;
-    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, scroll_dirty = false, ending_edit = false, v6 = false;
+    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, scroll_dirty = false, ending_edit = false, v6 = false, any_placed = false;
     bool hdr_quiet = false;            /* LVM_SETCOLUMN's own header change: its HDN_ITEMCHANGING/ED stay inside */
     std::vector<lv_item> items;
     int od_count = 0;                  /* LVS_OWNERDATA: the item count */
@@ -952,21 +952,35 @@ void update_scroll(listview *v)
         if (view(v) == LV_SMALLICON) {
             int cw = list_col_width(v), rh = row_height(v), per = cells_per_row(v, cw);
             n = count(v);   /* LVN_GETDISPINFO may have shrunk the list */
-            for (int i = 0; i < n; i++) {
-                int rx, by;
-                if (!od && v->items[(size_t)i].placed) { rx = v->items[(size_t)i].pos.x + cw; by = v->items[(size_t)i].pos.y + rh; }
-                else { rx = (i % per) * cw + cw; by = (i / per) * rh + rh; }
-                if (rx > maxx) maxx = rx;
-                if (by > maxy) maxy = by;
+            if (n > 0) {
+                if (od || !v->any_placed) {
+                    maxx = std::min(n, per) * cw;
+                    maxy = ((n - 1) / per + 1) * rh;
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int rx, by;
+                        if (v->items[(size_t)i].placed) { rx = v->items[(size_t)i].pos.x + cw; by = v->items[(size_t)i].pos.y + rh; }
+                        else { rx = (i % per) * cw + cw; by = (i / per) * rh + rh; }
+                        if (rx > maxx) maxx = rx;
+                        if (by > maxy) maxy = by;
+                    }
+                }
             }
         } else {
             SIZE sp = icon_spacing(v); int per = cells_per_row(v, sp.cx);
-            for (int i = 0; i < n; i++) {
-                int rx, by;
-                if (!od && v->items[(size_t)i].placed) { rx = v->items[(size_t)i].pos.x + sp.cx; by = v->items[(size_t)i].pos.y + sp.cy; }
-                else { rx = (i % per) * sp.cx + sp.cx; by = (i / per) * sp.cy + sp.cy; }
-                if (rx > maxx) maxx = rx;
-                if (by > maxy) maxy = by;
+            if (n > 0) {
+                if (od || !v->any_placed) {
+                    maxx = std::min(n, per) * sp.cx;
+                    maxy = ((n - 1) / per + 1) * sp.cy;
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int rx, by;
+                        if (v->items[(size_t)i].placed) { rx = v->items[(size_t)i].pos.x + sp.cx; by = v->items[(size_t)i].pos.y + sp.cy; }
+                        else { rx = (i % per) * sp.cx + sp.cx; by = (i / per) * sp.cy + sp.cy; }
+                        if (rx > maxx) maxx = rx;
+                        if (by > maxy) maxy = by;
+                    }
+                }
             }
         }
         vs.nMax = maxy ? maxy - 1 : 0; vs.nPage = (UINT)(c.bottom > 0 ? c.bottom : 1); vs.nPos = v->yoff;
@@ -1188,7 +1202,8 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     lv_notify(v, &nm.hdr, LVN_INSERTITEM);
     if (v->dead) return at;
     hd_winevent(v->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
-    update_scroll(v);
+    if (v->any_placed && !grouped(v) && (view(v) == LV_ICON || view(v) == LV_SMALLICON)) v->scroll_dirty = true;
+    else update_scroll(v);
     redraw(v);
     return at;
 }
@@ -1229,7 +1244,7 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
         }
     }
     v->items.clear(); v->od_state.clear(); v->od_count = 0;
-    v->cached_list_cx = -1; v->gl_dirty = true;
+    v->cached_list_cx = -1; v->gl_dirty = true; v->any_placed = false;
     v->focus = v->mark = v->hot = -1; v->top = 0; v->xoff = v->yoff = 0;
     if (!v->dead) {
         update_scroll(v);
@@ -2339,6 +2354,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (m == 0x1031 && (!lp || !tt_mem_readable((void *)lp, sizeof(POINT)))) return FALSE;
         POINT p = m == 0x1031 ? *(POINT *)lp : POINT{ (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         v->items[wp].pos = { p.x + v->xoff, p.y + v->yoff }; v->items[wp].placed = true;
+        v->any_placed = true;
         update_scroll(v); redraw(v);
         return TRUE;
     }
@@ -2371,7 +2387,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x1015: if (owner_data(v)) v->cached_list_cx = -1; redraw(v); return TRUE;                 /* LVM_REDRAWITEMS */
-    case 0x1016: if (!owner_data(v)) for (lv_item &it : v->items) it.placed = false; update_scroll(v); redraw(v); return TRUE;   /* LVM_ARRANGE */
+    case 0x1016: if (!owner_data(v)) { for (lv_item &it : v->items) it.placed = false; v->any_placed = false; } update_scroll(v); redraw(v); return TRUE;   /* LVM_ARRANGE */
     case 0x1018: return (LRESULT)v->edit;                                                      /* LVM_GETEDITCONTROL */
     case 0x1017: case 0x1076: return (LRESULT)edit_label(v, (int)wp);                           /* LVM_EDITLABELA/W: -1 cancels */
     case 0x10B3: end_edit(v, false); return TRUE;                                              /* LVM_CANCELEDITLABEL */

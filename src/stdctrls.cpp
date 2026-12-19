@@ -19,6 +19,7 @@
 #include "nls.h"
 #include "user.h"
 #include "controls_ref.h"
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <wctype.h>
@@ -879,6 +880,8 @@ struct edit : ctl_base {
     RECT fmt_rect = {};
     bool has_fmt_rect = false;
     void *wordbreak = nullptr;          /* EM_SETWORDBREAKPROC: the program's EDITWORDBREAKPROC (A or W as the window) */
+    std::vector<int> lines;
+    bool lines_dirty = true;
 };
 
 
@@ -960,6 +963,7 @@ void edit_sync_from_hloc(HWND h, edit *e)
     tt_set_last_error(saved);
     if (cur != e->text) {
         e->text = std::move(cur);
+        e->lines_dirty = true;
         FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
         DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
     }
@@ -974,14 +978,23 @@ void sync_title(HWND h, edit *e)
     DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
 }
 /* line starts of a multi-line text: only "\r\n" separates lines, a lone '\n' or '\r' is text (Win11 26100) */
-std::vector<int> line_starts(const std::u16string &t)
+const std::vector<int> &ensure_lines(edit *e)
 {
-    std::vector<int> v{ 0 };
-    for (size_t i = 0; i + 1 < t.size(); i++)
-        if (t[i] == u'\r' && t[i + 1] == u'\n') { v.push_back((int)i + 2); i++; }
-    return v;
+    if (e->lines_dirty) {
+        e->lines.clear();
+        e->lines.push_back(0);
+        const auto &t = e->text;
+        for (size_t i = 0; i + 1 < t.size(); i++)
+            if (t[i] == u'\r' && t[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+        e->lines_dirty = false;
+    }
+    return e->lines;
 }
-int line_of(const std::vector<int> &ls, int pos) { int l = 0; while (l + 1 < (int)ls.size() && ls[l + 1] <= pos) l++; return l; }
+int line_of(const std::vector<int> &ls, int pos)
+{
+    auto it = std::upper_bound(ls.begin(), ls.end(), pos);
+    return it == ls.begin() ? 0 : (int)(it - ls.begin()) - 1;
+}
 /* where line l's text ends: before its "\r\n" */
 int line_end(const std::u16string &t, const std::vector<int> &ls, int l) { return l + 1 < (int)ls.size() ? ls[l + 1] - 2 : (int)t.size(); }
 std::u16string shown(const edit *e, HWND h, int from, int to)
@@ -1004,13 +1017,18 @@ int x_of(gdi &g, const edit *e, HWND h, int line_start, int pos) { std::u16strin
 int char_at(gdi &g, const edit *e, HWND h, int ls, int le, int x)
 {
     std::u16string s = shown(e, h, ls, le);
-    int prev = 0;
-    for (int i = 1; i <= (int)s.size(); i++) {
-        int w = g.width(s.c_str(), i);
-        if (x < (prev + w) / 2) return ls + i - 1;
-        prev = w;
+    int n = (int)s.size();
+    if (n <= 0 || x < 0) return ls;
+    int wlo = 0, whi = g.width(s.c_str(), n);
+    if (x >= whi) return le;
+    int lo = 0, hi = n;
+    while (lo + 1 < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int w = g.width(s.c_str(), mid);
+        if (w <= x) { lo = mid; wlo = w; }
+        else { hi = mid; whi = w; }
     }
-    return le;
+    return x < (wlo + whi) / 2 ? ls + lo : ls + hi;
 }
 int text_origin(HWND h, edit *e, gdi &g)
 {
@@ -1034,7 +1052,7 @@ int visible_lines(HWND h, edit *e)
 void vscroll_update(HWND h, edit *e)
 {
     if (!multiline(h)) return;
-    int lines = (int)line_starts(e->text).size(), vis = visible_lines(h, e), hi = lines - vis > 0 ? lines - vis : 0;
+    int lines = (int)ensure_lines(e).size(), vis = visible_lines(h, e), hi = lines - vis > 0 ? lines - vis : 0;
     if (e->top_line > hi) e->top_line = hi;
     if (e->top_line < 0) e->top_line = 0;
     if (style_of(h) & 0x00200000 /* WS_VSCROLL */) {
@@ -1057,7 +1075,7 @@ int scroll_lines(HWND h, edit *e, int delta)
 void scroll_to_caret(HWND h, edit *e)
 {
     if (multiline(h)) {
-        int l = line_of(line_starts(e->text), e->caret), vis = visible_lines(h, e);
+        int l = line_of(ensure_lines(e), e->caret), vis = visible_lines(h, e);
         if (l < e->top_line) e->top_line = l;
         else if (l >= e->top_line + vis) e->top_line = l - vis + 1;
         vscroll_update(h, e);
@@ -1077,7 +1095,7 @@ void caret_update(HWND h, edit *e)
     measure m(h, e);
     int lh = m.g.line_height(), x, y = 0;
     if (multiline(h)) {
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         int l = line_of(ls, e->caret);
         x = 1 + e->lmargin + x_of(m.g, e, h, ls[l], e->caret);
         y = (l - e->top_line) * lh;
@@ -1107,7 +1125,16 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
     if (keep + ins.size() > e->limit) { ins.resize(keep >= e->limit ? 0 : e->limit - keep); truncated = true; }
     if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
     if (undoable) { e->undo_text = e->text; e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true; }
+    size_t old_sz = e->text.size();
+    bool pure_append = (lo == hi && (size_t)lo == old_sz && !e->lines_dirty);
     e->text.replace(lo, hi - lo, ins);
+    if (pure_append) {
+        size_t start = old_sz > 0 && e->text[old_sz - 1] == u'\r' ? old_sz - 1 : old_sz;
+        for (size_t i = start; i + 1 < e->text.size(); i++)
+            if (e->text[i] == u'\r' && e->text[i + 1] == u'\n') { e->lines.push_back((int)i + 2); i++; }
+    } else {
+        e->lines_dirty = true;
+    }
     e->anchor = e->caret = lo + (int)ins.size();
     changed(h, e, notify_change);
     if (e->dead) return true;
@@ -1134,7 +1161,7 @@ int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p
 int edit_word_move(HWND, edit *e, int c, bool left)
 {
     if (!e->wordbreak) return left ? word_left(e->text, c) : word_right(e->text, c);
-    auto ls = line_starts(e->text);
+    const auto &ls = ensure_lines(e);
     int ln = line_of(ls, c), st = ls[ln], len = line_end(e->text, ls, ln) - st;
     if (left && c <= st) return ln > 0 ? line_end(e->text, ls, ln - 1) : 0;
     if (!left && c >= st + len) return ln + 1 < (int)ls.size() ? ls[ln + 1] : (int)e->text.size();
@@ -1218,7 +1245,7 @@ void edit_paint(HWND h, edit *e)
         run(x, y, b, le, false);
     };
     if (multiline(h)) {
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         for (int l = e->top_line, y = 0; l < (int)ls.size() && y < c.bottom; l++, y += lh)
             draw_line(c.left + 1 + e->lmargin, y, ls[l], line_end(e->text, ls, l));
     } else draw_line(text_origin(h, e, g), (c.bottom - c.top - lh) / 2 > 0 ? (c.bottom - c.top - lh) / 2 : 0, 0, (int)e->text.size());
@@ -1245,7 +1272,7 @@ void edit_key(HWND h, edit *e, WPARAM vk)
 {
     bool shift = key_down(0x10), ctrl = key_down(0x11), ml = multiline(h);
     int n = (int)e->text.size(), c = e->caret;
-    auto ls = line_starts(e->text);
+    const auto &ls = ensure_lines(e);
     switch (vk) {
     case 0x25: c = ctrl ? edit_word_move(h, e, c, true) : (!shift && sel_lo(e) != sel_hi(e)) ? sel_lo(e) : c > 0 ? c - 1 : 0;   /* VK_LEFT */
         if (c > 0 && c < (int)e->text.size() && e->text[c - 1] == u'\r' && e->text[c] == u'\n') c--;
@@ -1350,6 +1377,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_GETFONT_: return (LRESULT)e->font;
     case WM_SETTEXT_: {
         e->text = from_lparam(h, lp);
+        e->lines_dirty = true;
         e->anchor = e->caret = 0;
         e->scroll_x = 0; e->top_line = 0;
         e->can_undo = false;
@@ -1400,7 +1428,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
         if (multiline(h)) {
-            auto ls = line_starts(e->text);
+            const auto &ls = ensure_lines(e);
             int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
             if (l >= (int)ls.size()) l = (int)ls.size() - 1;
             pos = char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin);
@@ -1427,6 +1455,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
         if (!e->can_undo) return !multiline(h);   /* a single-line edit answers TRUE all the same (Win11 26100) */
         std::swap(e->text, e->undo_text); std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
+        e->lines_dirty = true;
         changed(h, e, true);
         return TRUE;
     case 0x00B0: {                                                                           /* EM_GETSEL */
@@ -1455,7 +1484,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0115: {                                                                           /* WM_VSCROLL */
         if (!multiline(h)) return 0;
-        int vis = visible_lines(h, e), lines = (int)line_starts(e->text).size();
+        int vis = visible_lines(h, e), lines = (int)ensure_lines(e).size();
         switch (LOWORD_(wp)) {
         case 0: scroll_lines(h, e, -1); break;                       /* SB_LINEUP */
         case 1: scroll_lines(h, e, 1); break;                        /* SB_LINEDOWN */
@@ -1476,16 +1505,16 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0005: vscroll_update(h, e); return 0;                                             /* WM_SIZE */
     case 0x00B8: return e->modified;                                                         /* EM_GETMODIFY */
     case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
-    case 0x00BA: return multiline(h) ? (LRESULT)line_starts(e->text).size() : 1;             /* EM_GETLINECOUNT */
+    case 0x00BA: return multiline(h) ? (LRESULT)ensure_lines(e).size() : 1;             /* EM_GETLINECOUNT */
     case 0x00BB: {                                                                           /* EM_LINEINDEX */
         if (!multiline(h)) return 0;   /* any line of a single-line edit starts at 0 (Win11 26100) */
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         int l = (int)wp == -1 ? line_of(ls, e->caret) : (int)wp;
         return l >= 0 && l < (int)ls.size() ? ls[l] : -1;
     }
     case 0x00C1: {                                                                           /* EM_LINELENGTH */
         if (!multiline(h)) return (LRESULT)e->text.size();
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         if ((int)wp == -1) {                                                                 /* unselected chars on the selected lines */
             int la = line_of(ls, sel_lo(e)), lb = line_of(ls, sel_hi(e));
             return (sel_lo(e) - ls[la]) + (line_end(e->text, ls, lb) - sel_hi(e));
@@ -1524,7 +1553,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp) return 0;
         int ls0 = 0, le = (int)e->text.size();
         if (multiline(h)) {
-            auto ls = line_starts(e->text);
+            const auto &ls = ensure_lines(e);
             if ((int)wp < 0 || (int)wp >= (int)ls.size()) return 0;
             ls0 = ls[wp]; le = line_end(e->text, ls, (int)wp);
         }
@@ -1639,7 +1668,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int y0 = e->has_fmt_rect ? e->fmt_rect.top : ((style_of(h) & 0x00800000u /* WS_BORDER */) ? 1 : 0);
         if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), y0);
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         int l = line_of(ls, pos);
         int x0 = e->has_fmt_rect ? e->fmt_rect.left : 1;
         return MAKELONG_(x0 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
@@ -1648,13 +1677,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp);
         if (!multiline(h)) return MAKELONG_(char_at(mm.g, e, h, 0, (int)e->text.size(), x - text_origin(h, e, mm.g)), 0);
-        auto ls = line_starts(e->text);
+        const auto &ls = ensure_lines(e);
         int l = e->top_line + (y < 0 ? 0 : y / mm.g.line_height());
         if (l >= (int)ls.size()) l = (int)ls.size() - 1;
         return MAKELONG_(char_at(mm.g, e, h, ls[l], line_end(e->text, ls, l), x - 1 - e->lmargin), l);
     }
     case 0x00C3: return 0;                                                                   /* EM_LINESCROLL */
-    case 0x00C9: return multiline(h) ? line_of(line_starts(e->text), (int)wp == -1 ? e->caret : (int)wp) : 0;   /* EM_LINEFROMCHAR */
+    case 0x00C9: return multiline(h) ? line_of(ensure_lines(e), (int)wp == -1 ? e->caret : (int)wp) : 0;   /* EM_LINEFROMCHAR */
     }
     return def(h, m, wp, lp);
 }
