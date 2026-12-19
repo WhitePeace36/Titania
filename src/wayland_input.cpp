@@ -1136,16 +1136,25 @@ static void ti_apply_state(void)
 {
     if (!wl.text_input) return;
     bool on = ti.want && ti.entered == ti.want;
+    if (on == ti.enabled) return;
     if (on) {
         zwp_text_input_v3_enable(wl.text_input);
         zwp_text_input_v3_set_content_type(wl.text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
         zwp_text_input_v3_set_cursor_rectangle(wl.text_input, ti.cx, ti.cy, ti.cw, ti.ch);
         zwp_text_input_v3_commit(wl.text_input);
-    } else if (ti.enabled) {
+    } else {
         zwp_text_input_v3_disable(wl.text_input);
         zwp_text_input_v3_commit(wl.text_input);
     }
     ti.enabled = on;
+    if (__builtin_expect(tt_debug >= 1, 0)) {
+        static uint32_t log_count = 0;
+        if (log_count < 32) {
+            log_count++;
+            struct tt_wl_window *w = ti.want ? ti.want : ti.entered;
+            tt_log("wl: text-input-v3 %s hwnd=%p\n", on ? "enabled" : "disabled", (w && w->win) ? (void *)w->win->hwnd : NULL);
+        }
+    }
 }
 static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = surface_window(s); ti_apply_state(); tt_wl_unlock(); flush(); }
 static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = NULL; ti_apply_state(); tt_wl_unlock(); flush(); }
@@ -1175,19 +1184,39 @@ void tt_wl::ensure_text_input(void)
 void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
 {
     if (!tt_wl_text_input_available()) return;
+    struct tt_wl_window *next = on ? ww : NULL;
+    bool changed = false;
     tt_wl_lock();
-    ti.want = on ? ww : NULL;
-    ti_apply_state();
+    if (ti.want != next) {
+        ti.want = next;
+        ti_apply_state();
+        changed = true;
+    }
     tt_wl_unlock();
-    flush();
+    if (changed) flush();
 }
 void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h)
 {
     if (!tt_wl_text_input_available()) return;
+    bool send = false;
     tt_wl_lock();
+    bool changed = (ti.cx != x || ti.cy != y || ti.cw != w || ti.ch != h);
     ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
-    if (ti.enabled && ti.want == ww) { zwp_text_input_v3_set_cursor_rectangle(wl.text_input, x, y, w, h); zwp_text_input_v3_commit(wl.text_input); }
+    if (changed && ti.enabled && ti.want == ww) {
+        zwp_text_input_v3_set_cursor_rectangle(wl.text_input, x, y, w, h);
+        zwp_text_input_v3_commit(wl.text_input);
+        send = true;
+    }
     tt_wl_unlock();
-    flush();
+    if (send) flush();
+}
+/* test hook (TITANIA_TEST_HOOKS=1): 0 disabled/not wanted, 1 wanted for ww, 2 enabled on compositor, -1 unavailable */
+int tt_wl_test_text_input(struct tt_wl_window *ww)
+{
+    if (!tt_wl_text_input_available()) return -1;
+    tt_wl_lock();
+    int r = (ti.want && (!ww || ti.want == ww)) ? (ti.enabled ? 2 : 1) : 0;
+    tt_wl_unlock();
+    return r;
 }
 

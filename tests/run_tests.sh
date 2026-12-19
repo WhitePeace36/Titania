@@ -2622,6 +2622,7 @@ run "wave_1254_arc_ov_diag (Wave 1254: ARC Raiders TITANIA_DEBUG>=1 overlapped-I
     if [ "$ok" = 1 ]; then echo "WAVE_1254_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1254_0_$$.log w1254_1_$$.log 2>/dev/null; fi
     rm -f w1254_0_$$.log w1254_1_$$.log
 '
+run "wave_1255_farever_text_input (Wave 1255: gate Wayland text-input-v3 off plain game windows, enable on EDIT/RichEdit/caret/explicit Imm opt-in)" "WAVE_1255_FAREVER_TEXT_INPUT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wave_1255_farever_text_input.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

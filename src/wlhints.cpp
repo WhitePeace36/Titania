@@ -213,6 +213,9 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
  * image sets alive in the process, 0x30: the pointer enters h (as the backend reports it; also
  * without a Wayland surface), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
+extern int tt_imm_test_text_input_wanted(HWND h);
+extern int tt_wl_test_text_input(struct tt_wl_window *ww);
+
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
     if (what == 0x20) return hooks_on() ? tt_wl_test_icon(nullptr, 2) : -1;
@@ -223,6 +226,8 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
     if (what == 0x4C) return hooks_on() ? tt_wl_test_layer(w ? w->wl : nullptr, 6) : -1;
     if (what == 0x4F) return hooks_on() ? tt_wl_test_keyboard(nullptr, false) : -1;
+    if (what == 0x50) return hooks_on() ? tt_imm_test_text_input_wanted(h) : -1;
+    if (what == 0x51) return hooks_on() ? tt_wl_test_text_input(w ? w->wl : nullptr) : -1;
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
     switch (what) {

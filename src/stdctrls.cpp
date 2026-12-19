@@ -1667,6 +1667,8 @@ UINT blink_ms = 530;
 
 } // namespace
 
+extern void tt_imm_caret_changed(void);
+
 /* the calling thread's caret for GetGUIThreadInfo */
 bool tt_caret_info(HWND *h, RECT *r, bool *visible)
 {
@@ -1682,6 +1684,7 @@ static WINAPI BOOL tt_CreateCaret(HWND h, HANDLE bmp, int w, int hgt)
     caret = caret_();
     caret.hwnd = h; caret.bitmap = bmp; caret.hidden = 1;     /* created hidden, as on Windows */
     caret.w = w ? w : 1; caret.h = hgt ? hgt : 16;
+    tt_imm_caret_changed();
     return TRUE;
 }
 static WINAPI BOOL tt_DestroyCaret(void)
@@ -1690,12 +1693,14 @@ static WINAPI BOOL tt_DestroyCaret(void)
     int x = caret.x, y = caret.y;
     caret = caret_();
     caret.x = x; caret.y = y;   /* GetCaretPos still reads the last position (Win11 26100) */
+    tt_imm_caret_changed();
     return TRUE;
 }
 static WINAPI BOOL tt_SetCaretPos(int x, int y)
 {
     if (!caret.hwnd) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     caret.x = x; caret.y = y;
+    tt_imm_caret_changed();
     return TRUE;
 }
 static WINAPI BOOL tt_GetCaretPos(POINT *pt)
@@ -1715,6 +1720,7 @@ static WINAPI BOOL tt_ShowCaret(HWND h)
 {
     if (!caret.hwnd || (h && h != caret.hwnd) || !caret.hidden) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     caret.hidden--;
+    tt_imm_caret_changed();
     return TRUE;
 }
 static WINAPI UINT tt_GetCaretBlinkTime(void) { return blink_ms; }

@@ -4650,3 +4650,9 @@ tests/wave_1254_arc_ov_diag.c ^wave_1254_arc_ov_diag\b
 src/file.cpp              ^wave_1254_arc_ov_diag\b
 src/iocp.cpp              ^wave_1254_arc_ov_diag\b
 src/nt_io.cpp             ^wave_1254_arc_ov_diag\b
+# wave_1255_farever_text_input: gate Wayland text-input-v3 off plain game windows
+tests/wave_1255_farever_text_input.c ^wave_1255_farever_text_input\b
+src/imm.cpp               ^wave_1255_farever_text_input\b
+src/wayland_input.cpp     ^wave_1255_farever_text_input\b
+src/stdctrls.cpp          ^wave_1255_farever_text_input\b
+src/wlhints.cpp           ^wave_1255_farever_text_input\b

@@ -29,6 +29,7 @@
 #include <new>
 
 extern HWND tt_user_focus_window(void);
+extern bool tt_caret_info(HWND *h, RECT *r, bool *visible);
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 namespace {
@@ -85,6 +86,7 @@ struct imc {
     DWORD tid = 0;
     uint32_t lock_count = 0;
     bool open = true, composing = false;
+    bool ti_opt_in = false;   /* explicit ImmSetOpenStatus(TRUE)/Composition/Candidate/StatusWindow opt-in for Wayland text-input-v3 */
     bool has_status_pos = false;
     bool used = false;   /* an Imm* call took it (Windows locked it): ImmDestroyContext then clears the last error */
     std::u16string comp, result;
@@ -141,6 +143,7 @@ std::unordered_map<DWORD, HWND> ime_windows;   /* ImmGetDefaultIMEWnd per thread
 std::unordered_map<DWORD, void *> active_ime_layouts; /* ImmActivateLayout per thread */
 DWORD g_ctf_toolbar_state = 0;
 DWORD g_next_installed_hkl = 0xE0100409u;
+HWND ti_wanted_top = nullptr;   /* toplevel HWND currently requesting Wayland text-input-v3 (under imm_lock) */
 
 void delete_imc(imc *del);
 void ensure_imc_imccs_locked(imc *p);
@@ -249,6 +252,53 @@ void report_cursor(HWND h)
     tt_wl_text_input_cursor(top->wl, p.x - sr.left, p.y - sr.top, 1, height);
 }
 
+/* builtin text-input controls (EDIT, RichEdit*, Msftedit) accept text without an explicit Imm* opt-in */
+bool is_text_input_class(tt_window *w)
+{
+    if (!w || !w->cls) return false;
+    const WCHAR *n = w->cls->name;
+    auto lo = [](WCHAR c) -> WCHAR { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; };
+    auto eq = [&](const char *s) {
+        size_t i = 0;
+        for (; s[i] && n[i]; i++) if (lo(n[i]) != (WCHAR)(unsigned char)s[i]) return false;
+        return !s[i] && !n[i];
+    };
+    auto pfx = [&](const char *s) {
+        for (size_t i = 0; s[i]; i++) if (lo(n[i]) != (WCHAR)(unsigned char)s[i]) return false;
+        return true;
+    };
+    return eq("edit") || pfx("richedit") || eq("msftedit");
+}
+bool has_active_caret(HWND h)
+{
+    if (!h) return false;
+    HWND ch = nullptr;
+    RECT cr = {};
+    bool vis = false;
+    return tt_caret_info(&ch, &cr, &vis) && ch == h;
+}
+/* gate Wayland zwp_text_input_v3 so plain game windows do not trigger compositor hold-for-accents/IME popups */
+void sync_text_input(HWND h)
+{
+    DWORD saved_err = tt_get_last_error();
+    tt_window *w = h ? tt_window_get(h) : nullptr;
+    HWND top_hwnd = w ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
+    tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
+    bool enable = false;
+    if (w && top && !thread_disabled(current_tid())) {
+        imc_ref c = window_ctx(h);
+        if (c) {
+            bool open = false, opt_in = false;
+            { tt::ScopedLock l(imm_lock); open = c->open; opt_in = c->ti_opt_in; }
+            if (open && (opt_in || is_text_input_class(w) || has_active_caret(h)))
+                enable = true;
+        }
+    }
+    { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; }
+    tt_wl_text_input_enable(top ? top->wl : nullptr, enable);
+    tt_set_last_error(saved_err);
+}
+
 /* messages for a composition change, on the window's thread */
 void composition_changed(HWND h, imc *c, bool had_result)
 {
@@ -346,14 +396,34 @@ void tt_imm_window_destroyed(void) { if (tt_com_imm_entered() && !tt_imm_thread_
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
+    if (old_focus && old_focus != new_focus) {
+        tt::ScopedLock l(imm_lock);
+        default_imc.ti_opt_in = false;
+    }
     if (old_focus && tt_window_get(old_focus) && window_ctx(old_focus)) send_notify(old_focus, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
     imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
-    bool open = false;
-    if (c) { tt::ScopedLock l(imm_lock); open = c->open; }
-    tt_window *top = new_focus ? tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(new_focus, 2)) : nullptr;
     if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
-    if (top) tt_wl_text_input_enable(top->wl, c && open && !thread_disabled(current_tid()));
     if (c) { send_notify(new_focus, WM_IME_SETCONTEXT, TRUE, (LPARAM)ISC_SHOWUIALL); report_cursor(new_focus); }
+    if (!new_focus || new_focus == focus_window()) sync_text_input(new_focus);
+}
+/* user32's CreateCaret/DestroyCaret/SetCaretPos/ShowCaret: sync text-input activation & cursor rect */
+void tt_imm_caret_changed(void)
+{
+    HWND f = focus_window();
+    if (!f) return;
+    tt_window *fw = tt_window_get(f);
+    if (!fw || fw->thread != tt_ensure_thread()) return;
+    DWORD saved_err = tt_get_last_error();
+    report_cursor(f);
+    sync_text_input(f);
+    tt_set_last_error(saved_err);
+}
+/* test hook (TITANIA_TEST_HOOKS=1): 1 if IMM currently requests text-input-v3 for h's toplevel (or any if !h) */
+int tt_imm_test_text_input_wanted(HWND h)
+{
+    HWND top = h ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
+    tt::ScopedLock l(imm_lock);
+    return ti_wanted_top && (!top || ti_wanted_top == top) ? 1 : 0;
 }
 
 static WINAPI void *tt_ImmGetContext(HWND h)
@@ -470,9 +540,15 @@ static bool valid_own_tid(DWORD tid)
 static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
 {
     if (!valid_own_tid(tid)) return FALSE;
-    tt::ScopedLock l(imm_lock);
-    if (tid == (DWORD)-1) disabled_process = true;
-    else disabled_threads.push_back(tid ? tid : current_tid());
+    {
+        tt::ScopedLock l(imm_lock);
+        if (tid == (DWORD)-1) disabled_process = true;
+        else disabled_threads.push_back(tid ? tid : current_tid());
+    }
+    if (HWND f = focus_window()) {
+        tt_window *fw = tt_window_get(f);
+        if (fw && fw->thread == tt_ensure_thread()) sync_text_input(f);
+    }
     return TRUE;
 }
 /* ImmDisableTextFrameService: records Text Services Framework (Cicero) disable state per-thread
@@ -517,24 +593,28 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
-    bool was_composing = false;
+    bool want = open != 0;
+    bool open_changed = false, opt_changed = false, was_composing = false;
     {
         tt::ScopedLock l(imm_lock);
-        if (c->open == (open != 0)) return TRUE;
-        c->open = open != 0;
+        open_changed = (c->open != want);
+        opt_changed = (c->ti_opt_in != want);
+        c->open = want;
+        c->ti_opt_in = want;
         if (!c->open && c->composing) { c->comp.clear(); was_composing = true; }
+    }
+    if (!open_changed) {
+        if (opt_changed) {
+            if (HWND h = owner_of(c.get())) sync_text_input(h);
+        }
+        return TRUE;
     }
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     HWND h = owner_of(c.get());
     if (h) {
         if (was_composing) composition_changed(h, c.get(), false);
         send(h, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0);
-        tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));
-        if (top) {
-            bool cur_open;
-            { tt::ScopedLock l(imm_lock); cur_open = c->open; }
-            tt_wl_text_input_enable(top->wl, cur_open);
-        }
+        sync_text_input(h);
     } else if (was_composing) {
         tt::ScopedLock l(imm_lock);
         if (c->comp.empty()) c->composing = false;
@@ -757,11 +837,8 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     composition_changed(h, c.get(), had_result);
     if (h) {   /* the input method starts over too */
         tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));
-        if (top) {
-            bool cur_open;
-            { tt::ScopedLock l(imm_lock); cur_open = c->open; }
-            tt_wl_text_input_enable(top->wl, false); tt_wl_text_input_enable(top->wl, cur_open);
-        }
+        if (top) tt_wl_text_input_enable(top->wl, false);
+        sync_text_input(h);
     }
     return TRUE;
 }
@@ -771,9 +848,9 @@ static WINAPI BOOL tt_ImmSetCompositionWindow(void *himc, const COMPOSITIONFORM_
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
     if (!cf) { tt_set_last_error(87); return FALSE; }
     const COMPOSITIONFORM_ in = *cf;
-    { tt::ScopedLock l(imm_lock); c->cf = in; }
+    { tt::ScopedLock l(imm_lock); c->cf = in; c->ti_opt_in = true; }
     HWND h = owner_of(c.get());
-    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCOMPOSITIONWINDOW, 0); report_cursor(h); }
+    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCOMPOSITIONWINDOW, 0); report_cursor(h); sync_text_input(h); }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf) { imc_ref c = ctx_of(himc); if (!c || !cf) return FALSE; COMPOSITIONFORM_ out; { tt::ScopedLock l(imm_lock); out = c->cf; } *cf = out; return TRUE; }
@@ -784,9 +861,9 @@ static WINAPI BOOL tt_ImmSetCandidateWindow(void *himc, const CANDIDATEFORM_ *ca
     if (in.dwIndex > 3) return FALSE;
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    { tt::ScopedLock l(imm_lock); c->cand[in.dwIndex] = in; }
+    { tt::ScopedLock l(imm_lock); c->cand[in.dwIndex] = in; c->ti_opt_in = true; }
     HWND h = owner_of(c.get());
-    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCANDIDATEPOS, (LPARAM)(1u << in.dwIndex)); report_cursor(h); }
+    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCANDIDATEPOS, (LPARAM)(1u << in.dwIndex)); report_cursor(h); sync_text_input(h); }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFORM_ *cand)
@@ -1724,9 +1801,10 @@ static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
         tt::ScopedLock l(imm_lock);
         c->status_pos = *lpptPos;
         c->has_status_pos = true;
+        c->ti_opt_in = true;
     }
     HWND h = owner_of(c.get());
-    if (h) send(h, WM_IME_NOTIFY, 0x000C /* IMN_SETSTATUSWINDOWPOS */, 0);
+    if (h) { send(h, WM_IME_NOTIFY, 0x000C /* IMN_SETSTATUSWINDOWPOS */, 0); sync_text_input(h); }
     return TRUE;
 }
 
