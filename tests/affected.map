@@ -4744,3 +4744,11 @@ src/kernel32_vm.cpp       ^wave_1265_vp_jmp_chain_diag\b
 # wave_1266_wmi_storage_dg: WMI DeviceGuard, Storage MSFT_Partition/MSFT_PhysicalDisk, Win32_PageFileUsage, honest Win32_Tpm
 tests/wave_1266_wmi_storage_dg.c ^wave_1266_wmi_storage_dg\b
 src/wmi.cpp               ^wave_1266_wmi_storage_dg\b
+# wave_1268_quad_data_parsers: 6 O(N^2) data/parser sibling fixes (esent, msxml, winrt json, script/dict, httpapi, prntvpt)
+tests/wave_1268_quad_data_parsers.c ^wave_1268_quad_data_parsers\b
+src/esent.cpp             ^wave_1268_quad_data_parsers\b
+src/msxml.cpp             ^wave_1268_quad_data_parsers\b
+src/winrt_classes_ext.cpp ^wave_1268_quad_data_parsers\b
+src/p2_web_script_classes.cpp ^wave_1268_quad_data_parsers\b
+src/httpapi.cpp           ^wave_1268_quad_data_parsers\b
+src/prntvpt.cpp           ^wave_1268_quad_data_parsers\b

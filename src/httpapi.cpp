@@ -970,9 +970,23 @@ struct HttpConn {
     bool closing = false;
     bool peer_eof = false;
 
-    /* Receive pipeline */
+    /* Receive pipeline (O(1) cursor rx_pos avoids O(N^2) front-erase) */
     std::string rx_buf;
+    size_t rx_pos = 0;
     size_t hdr_scan = 0;               /* rx_buf searched up to here for the header block's end */
+
+    size_t rx_avail() const { return rx_buf.size() - rx_pos; }
+    const char *rx_data() const { return rx_buf.data() + rx_pos; }
+    void rx_consume(size_t n) {
+        rx_pos += n;
+        if (rx_pos >= rx_buf.size()) {
+            rx_buf.clear();
+            rx_pos = 0;
+        } else if (rx_pos * 2 >= rx_buf.size()) {
+            rx_buf.erase(0, rx_pos);
+            rx_pos = 0;
+        }
+    }
 
     /* Current request state */
     ReqState req_state = ReqState::ReadingHeaders;
@@ -1656,10 +1670,10 @@ void decode_body_step_locked(HttpConn *conn)
         conn->body_eof = true;
     } else if (conn->body_mode == BodyMode::ContentLength) {
         size_t cap = conn->decoded_body.size() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_body.size() : 0;
-        size_t take = std::min<size_t>(conn->rx_buf.size(), (size_t)std::min<uint64_t>(conn->body_remaining, cap));
+        size_t take = std::min<size_t>(conn->rx_avail(), (size_t)std::min<uint64_t>(conn->body_remaining, cap));
         if (take > 0) {
-            conn->decoded_body.append(conn->rx_buf.data(), take);
-            conn->rx_buf.erase(0, take);
+            conn->decoded_body.append(conn->rx_data(), take);
+            conn->rx_consume(take);
             conn->body_remaining -= take;
             conn->req_bytes_received += take;
         }
@@ -1667,29 +1681,31 @@ void decode_body_step_locked(HttpConn *conn)
     } else if (conn->body_mode == BodyMode::Chunked) {
         for (;;) {
             if (conn->chunk_state == ChunkState::SizeLine) {
-                size_t crlf = conn->rx_buf.find("\r\n");
-                if (crlf == std::string::npos) {
-                    if (conn->rx_buf.size() > 1024) conn->body_error = true;
+                size_t crlf_abs = conn->rx_buf.find("\r\n", conn->rx_pos);
+                if (crlf_abs == std::string::npos) {
+                    if (conn->rx_avail() > 1024) conn->body_error = true;
                     break;
                 }
+                size_t crlf = crlf_abs - conn->rx_pos;
                 if (crlf == 0 || crlf > 1024) { conn->body_error = true; break; }
+                const char *p = conn->rx_data();
                 /* Forbid bare '\r', '\n', NUL, or control chars in chunk size/extension line (H7) */
                 bool bad_ch = false;
                 for (size_t i = 0; i < crlf; i++) {
-                    unsigned char c = (unsigned char)conn->rx_buf[i];
+                    unsigned char c = (unsigned char)p[i];
                     if ((c < 0x20 && c != '\t') || c >= 0x7F) { bad_ch = true; break; }
                 }
                 if (bad_ch) { conn->body_error = true; break; }
-                /* Parse hex size before optional ';' extension */
+                /* Parse hex size before optional ';' extension (bounded to current line) */
                 size_t end_hex = crlf;
-                size_t semi = conn->rx_buf.find(';');
-                if (semi != std::string::npos && semi < end_hex) end_hex = semi;
-                while (end_hex > 0 && (conn->rx_buf[end_hex - 1] == ' ' || conn->rx_buf[end_hex - 1] == '\t')) end_hex--;
+                const char *semi = (const char *)memchr(p, ';', crlf);
+                if (semi) end_hex = (size_t)(semi - p);
+                while (end_hex > 0 && (p[end_hex - 1] == ' ' || p[end_hex - 1] == '\t')) end_hex--;
                 if (end_hex == 0) { conn->body_error = true; break; }
                 uint64_t sz = 0;
                 bool ok = true;
                 for (size_t i = 0; i < end_hex; i++) {
-                    char c = conn->rx_buf[i];
+                    char c = p[i];
                     unsigned v = 0;
                     if (c >= '0' && c <= '9') v = (unsigned)(c - '0');
                     else if (c >= 'a' && c <= 'f') v = (unsigned)(c - 'a' + 10);
@@ -1699,7 +1715,7 @@ void decode_body_step_locked(HttpConn *conn)
                     sz = (sz << 4) | v;
                 }
                 if (!ok) { conn->body_error = true; break; }
-                conn->rx_buf.erase(0, crlf + 2);
+                conn->rx_consume(crlf + 2);
                 conn->req_bytes_received += crlf + 2;
                 if (sz == 0) {
                     conn->chunk_state = ChunkState::Trailers;
@@ -1710,60 +1726,63 @@ void decode_body_step_locked(HttpConn *conn)
             } else if (conn->chunk_state == ChunkState::Data) {
                 size_t cap = conn->decoded_body.size() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_body.size() : 0;
                 if (cap == 0) break;
-                size_t take = std::min<size_t>(conn->rx_buf.size(), (size_t)std::min<uint64_t>(conn->chunk_remaining, cap));
+                size_t take = std::min<size_t>(conn->rx_avail(), (size_t)std::min<uint64_t>(conn->chunk_remaining, cap));
                 if (take == 0) break;
-                conn->decoded_body.append(conn->rx_buf.data(), take);
-                conn->rx_buf.erase(0, take);
+                conn->decoded_body.append(conn->rx_data(), take);
+                conn->rx_consume(take);
                 conn->chunk_remaining -= take;
                 conn->req_bytes_received += take;
                 if (conn->chunk_remaining == 0) conn->chunk_state = ChunkState::DataCR;
             } else if (conn->chunk_state == ChunkState::DataCR) {
-                if (conn->rx_buf.empty()) break;
-                if (conn->rx_buf[0] != '\r') { conn->body_error = true; break; }
-                conn->rx_buf.erase(0, 1);
+                if (conn->rx_avail() == 0) break;
+                if (conn->rx_data()[0] != '\r') { conn->body_error = true; break; }
+                conn->rx_consume(1);
                 conn->req_bytes_received += 1;
                 conn->chunk_state = ChunkState::DataLF;
             } else if (conn->chunk_state == ChunkState::DataLF) {
-                if (conn->rx_buf.empty()) break;
-                if (conn->rx_buf[0] != '\n') { conn->body_error = true; break; }
-                conn->rx_buf.erase(0, 1);
+                if (conn->rx_avail() == 0) break;
+                if (conn->rx_data()[0] != '\n') { conn->body_error = true; break; }
+                conn->rx_consume(1);
                 conn->req_bytes_received += 1;
                 conn->chunk_state = ChunkState::SizeLine;
             } else if (conn->chunk_state == ChunkState::Trailers) {
-                if (conn->rx_buf.size() >= 2 && conn->rx_buf[0] == '\r' && conn->rx_buf[1] == '\n') {
-                    conn->rx_buf.erase(0, 2);
+                if (conn->rx_avail() >= 2 && conn->rx_data()[0] == '\r' && conn->rx_data()[1] == '\n') {
+                    conn->rx_consume(2);
                     conn->req_bytes_received += 2;
                     conn->chunk_state = ChunkState::Done;
                     conn->body_eof = true;
                     break;
                 }
-                size_t crlf = conn->rx_buf.find("\r\n");
-                if (crlf == std::string::npos) {
-                    if (conn->trailer_bytes + conn->rx_buf.size() > MAX_HEADER_BYTES) conn->body_error = true;
+                size_t crlf_abs = conn->rx_buf.find("\r\n", conn->rx_pos);
+                if (crlf_abs == std::string::npos) {
+                    if (conn->trailer_bytes + conn->rx_avail() > MAX_HEADER_BYTES) conn->body_error = true;
                     break;
                 }
+                size_t crlf = crlf_abs - conn->rx_pos;
                 if (conn->trailer_count >= MAX_HEADER_COUNT ||
                     conn->trailer_bytes + crlf + 2 > MAX_HEADER_BYTES) {
                     conn->body_error = true;
                     break;
                 }
                 /* Validate trailer header syntax: <token> ':' value without bare CR/controls (H7) */
-                size_t colon = conn->rx_buf.find(':');
-                if (colon == std::string::npos || colon == 0 || colon >= crlf) {
+                const char *p = conn->rx_data();
+                const char *colon_p = (const char *)memchr(p, ':', crlf);
+                if (!colon_p || colon_p == p) {
                     conn->body_error = true;
                     break;
                 }
+                size_t colon = (size_t)(colon_p - p);
                 bool valid_tr = true;
                 for (size_t i = 0; i < colon; i++)
-                    if (!is_token_char((unsigned char)conn->rx_buf[i])) { valid_tr = false; break; }
+                    if (!is_token_char((unsigned char)p[i])) { valid_tr = false; break; }
                 for (size_t i = colon + 1; valid_tr && i < crlf; i++) {
-                    unsigned char c = (unsigned char)conn->rx_buf[i];
+                    unsigned char c = (unsigned char)p[i];
                     if ((c < 0x20 && c != '\t') || c == 0x7F) { valid_tr = false; break; }
                 }
                 if (!valid_tr) { conn->body_error = true; break; }
                 conn->trailer_count++;
                 conn->trailer_bytes += crlf + 2;
-                conn->rx_buf.erase(0, crlf + 2);
+                conn->rx_consume(crlf + 2);
                 conn->req_bytes_received += crlf + 2;
             } else {
                 conn->body_eof = true;
@@ -1776,7 +1795,7 @@ void decode_body_step_locked(HttpConn *conn)
 void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 {
     for (;;) {
-        size_t prev_rx = conn->rx_buf.size();
+        size_t prev_rx = conn->rx_avail();
         size_t prev_dec = conn->decoded_body.size();
         bool prev_eof = conn->body_eof;
 
@@ -1815,7 +1834,7 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             break;
         }
 
-        if (conn->rx_buf.size() != prev_rx || conn->decoded_body.size() != prev_dec || conn->body_eof != prev_eof)
+        if (conn->rx_avail() != prev_rx || conn->decoded_body.size() != prev_dec || conn->body_eof != prev_eof)
             continue;
 
         /* Only declare premature EOF when no progress can be made AND decoded_body is not backpressured (H2) */
@@ -1902,6 +1921,11 @@ void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, std::vector<AsyncDone
  *         -1 = 400 Bad Request, -2 = 505 HTTP Version Not Supported, -3 = 501 Not Implemented. */
 int try_parse_headers_locked(HttpConn *conn)
 {
+    if (conn->rx_pos > 0) {
+        if (conn->rx_pos >= conn->rx_buf.size()) conn->rx_buf.clear();
+        else conn->rx_buf.erase(0, conn->rx_pos);
+        conn->rx_pos = 0;
+    }
     const std::string &buf = conn->rx_buf;
     if (buf.empty()) return 0;
 
@@ -2138,7 +2162,7 @@ int try_parse_headers_locked(HttpConn *conn)
         iequals_lit(conn->req_known_headers[HdrExpect].data(), conn->req_known_headers[HdrExpect].size(), "100-continue"))
         conn->expect_100_continue = true;
 
-    conn->rx_buf.erase(0, pos);
+    conn->rx_consume(pos);
     conn->req_bytes_received = pos;
     return 1;
 }
@@ -2331,7 +2355,7 @@ void *io_thread_main(void *)
         for (const auto &kv : g_conns) {
             HttpConn *c = kv.second;
             if (!c->closing && c->req_state != ReqState::ReadingHeaders &&
-                !c->body_eof && !c->body_error && !c->rx_buf.empty() &&
+                !c->body_eof && !c->body_error && c->rx_avail() > 0 &&
                 c->decoded_body.size() < MAX_READ_BUF) {
                 feed_body_from_rx_locked(c, done);
             }
@@ -2364,12 +2388,12 @@ void *io_thread_main(void *)
             bool want_in = false;
             if (!c->peer_eof && !c->closing) {
                 if (c->req_state == ReqState::ReadingHeaders) {
-                    want_in = c->rx_buf.size() < MAX_HEADER_BYTES + 16;
+                    want_in = c->rx_avail() < MAX_HEADER_BYTES + 16;
                 } else if (!c->body_eof && !c->body_error) {
-                    want_in = (c->decoded_body.size() < MAX_READ_BUF) && (c->rx_buf.size() < MAX_READ_BUF);
+                    want_in = (c->decoded_body.size() < MAX_READ_BUF) && (c->rx_avail() < MAX_READ_BUF);
                 } else {
                     /* Keep watching for peer close on idle/active connection without over-buffering */
-                    want_in = (c->rx_buf.size() < MAX_READ_BUF);
+                    want_in = (c->rx_avail() < MAX_READ_BUF);
                 }
             }
             if (want_in) ev |= POLLIN;
@@ -2442,7 +2466,7 @@ void *io_thread_main(void *)
                             c->rx_buf.append(tmp, (size_t)r);
                             process_conn_rx_locked(c, done);
                             if (!find_conn_by_id_fd_locked(cid, cfd)) break;
-                            if (c->rx_buf.size() >= MAX_READ_BUF || c->decoded_body.size() >= MAX_READ_BUF) break;
+                            if (c->rx_avail() >= MAX_READ_BUF || c->decoded_body.size() >= MAX_READ_BUF) break;
                         } else if (r == 0) {
                             c->peer_eof = true;
                             if (c->req_state == ReqState::ReadingHeaders) {

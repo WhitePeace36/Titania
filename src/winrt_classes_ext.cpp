@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -5111,6 +5112,7 @@ class JsonObjectImpl final : public IJsonObject_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     uint32_t readers_ = 0;
     std::vector<std::pair<std::u16string, IJsonValue_ *>> entries_;
+    std::unordered_map<std::u16string, size_t> index_;
     std::vector<IJsonValue_ *> retired_;
     struct ValueTearOff final : IJsonValue_ {
         JsonObjectImpl *outer;
@@ -5159,9 +5161,8 @@ class JsonObjectImpl final : public IJsonObject_ {
         IJsonValue_ *found = nullptr;
         {
             tt::ScopedLock l(mu_);
-            for (auto &e : entries_) {
-                if (e.first == k) { found = e.second; break; }
-            }
+            auto it = index_.find(k);
+            if (it != index_.end()) found = entries_[it->second].second;
             if (found) readers_++;
         }
         if (!found) return WEB_E_JSON_VALUE_NOT_FOUND_;
@@ -5254,24 +5255,21 @@ public:
         bool full = false;
         {
             tt::ScopedLock l(mu_);
-            bool replaced = false;
-            for (auto &e : entries_) {
-                if (e.first == k) {
-                    IJsonValue_ *old = e.second;
-                    e.second = v;
-                    if (old) {
-                        if (readers_ > 0) retired_.push_back(old);
-                        else to_rel = old;
-                    }
-                    replaced = true;
-                    break;
+            auto it = index_.find(k);
+            if (it != index_.end()) {
+                IJsonValue_ *old = entries_[it->second].second;
+                entries_[it->second].second = v;
+                if (old) {
+                    if (readers_ > 0) retired_.push_back(old);
+                    else to_rel = old;
                 }
-            }
-            if (!replaced) {
+            } else {
                 if (entries_.size() >= kMaxCollectionItems) {
                     full = true;
                 } else {
-                    entries_.push_back({ std::move(k), v });
+                    size_t idx = entries_.size();
+                    entries_.push_back({ k, v });
+                    index_.emplace(std::move(k), idx);
                 }
             }
         }
@@ -5290,18 +5288,18 @@ public:
         bool full = false;
         {
             tt::ScopedLock l(mu_);
-            bool replaced = false;
-            for (auto &kv : entries_) {
-                if (kv.first == k) {
-                    to_rel = kv.second;
-                    kv.second = v;
-                    replaced = true;
-                    break;
+            auto it = index_.find(k);
+            if (it != index_.end()) {
+                to_rel = entries_[it->second].second;
+                entries_[it->second].second = v;
+            } else {
+                if (entries_.size() >= kMaxCollectionItems) {
+                    full = true;
+                } else {
+                    size_t idx = entries_.size();
+                    entries_.push_back({ k, v });
+                    index_.emplace(std::move(k), idx);
                 }
-            }
-            if (!replaced) {
-                if (entries_.size() >= kMaxCollectionItems) full = true;
-                else entries_.push_back({ std::move(k), v });
             }
         }
         if (full) { v->Release(); return E_OUTOFMEMORY; }

@@ -374,8 +374,9 @@ size_t find_close_tag(const std::string &xml, size_t start, const char *local_na
         size_t tstart = pos + 2;
         size_t tend = gt;
         while (tend > tstart && (xml[tend - 1] == ' ' || xml[tend - 1] == '\t' || xml[tend - 1] == '\r' || xml[tend - 1] == '\n')) tend--;
-        size_t colon = xml.rfind(':', tend);
-        if (colon != std::string::npos && colon >= tstart) tstart = colon + 1;
+        for (size_t k = tend; k > tstart; k--) {
+            if (xml[k - 1] == ':') { tstart = k; break; }
+        }
         if (tend - tstart == nlen && xml.compare(tstart, nlen, local_name) == 0) return pos;
     }
     return xml.size();
@@ -391,8 +392,10 @@ bool has_print_ticket_root(const std::string &xml)
         if (gt == std::string::npos) return false;
         size_t sp = i;
         while (sp < gt && xml[sp] != ' ' && xml[sp] != '\t' && xml[sp] != '\r' && xml[sp] != '\n' && xml[sp] != '/') sp++;
-        size_t colon = xml.rfind(':', sp);
-        size_t tstart = (colon != std::string::npos && colon >= i) ? colon + 1 : i;
+        size_t tstart = i;
+        for (size_t k = sp; k > i; k--) {
+            if (xml[k - 1] == ':') { tstart = k; break; }
+        }
         if (sp - tstart == 11 && xml.compare(tstart, 11, "PrintTicket") == 0) return true;
     }
     return false;

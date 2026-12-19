@@ -38,6 +38,9 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include <list>
+#include <unordered_map>
+#include <unordered_set>
 #include <memory>
 #include <new>
 #include <cmath>
@@ -1092,18 +1095,6 @@ static HRESULT normalize_dict_key(const VARIANT *k, DictKeyNorm *out)
     }
 }
 
-static bool dict_keys_equal(const DictKeyNorm &a, const DictKeyNorm &b, LONG compare_mode)
-{
-    if (a.kind != b.kind) return false;
-    switch (a.kind) {
-    case DictKeyNorm::K_EMPTY: return true;
-    case DictKeyNorm::K_NUM:   return a.num == b.num;
-    case DictKeyNorm::K_PTR:   return a.ptr == b.ptr;
-    case DictKeyNorm::K_STR:   return (compare_mode == 1) ? ascii_ieq(a.str, b.str) : (a.str == b.str);
-    }
-    return false;
-}
-
 static uint32_t dict_key_hash(const DictKeyNorm &k, LONG compare_mode)
 {
     uint32_t h = 2166136261u;
@@ -1128,25 +1119,79 @@ class DictionaryObj final : public IDictionary_ {
         VarBox key;
         VarBox val;
     };
+    struct DictIndexKey {
+        DictKeyNorm::Kind kind = DictKeyNorm::K_EMPTY;
+        uint64_t bits = 0;
+        std::u16string str;
+        bool operator==(const DictIndexKey &o) const
+        {
+            return kind == o.kind && bits == o.bits && str == o.str;
+        }
+    };
+    struct DictIndexKeyHash {
+        size_t operator()(const DictIndexKey &k) const noexcept
+        {
+            size_t h = (size_t)k.kind * 11400714819323198485ULL;
+            if (k.kind == DictKeyNorm::K_STR) {
+                h ^= std::hash<std::u16string>{}(k.str) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            } else {
+                h ^= std::hash<uint64_t>{}(k.bits) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+    static bool make_index_key(const DictKeyNorm &kn, LONG compare_mode, DictIndexKey *out)
+    {
+        out->kind = kn.kind;
+        out->bits = 0;
+        out->str.clear();
+        switch (kn.kind) {
+        case DictKeyNorm::K_EMPTY:
+            return true;
+        case DictKeyNorm::K_NUM: {
+            if (std::isnan(kn.num)) return false; /* NaN never equals any key */
+            double v = (kn.num == 0.0) ? 0.0 : kn.num; /* canonicalize -0.0 -> +0.0 */
+            memcpy(&out->bits, &v, sizeof v);
+            return true;
+        }
+        case DictKeyNorm::K_PTR:
+            out->bits = (uint64_t)kn.ptr;
+            return true;
+        case DictKeyNorm::K_STR:
+            out->str = (compare_mode == 1) ? tt_u16_ascii_lower(kn.str) : kn.str;
+            return true;
+        }
+        return false;
+    }
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     LONG compare_mode_ = 0; /* BinaryCompare */
-    std::vector<Entry> entries_;
+    std::list<Entry> entries_;
+    std::unordered_map<DictIndexKey, std::list<Entry>::iterator, DictIndexKeyHash> index_;
     ProvideClassInfoTearOff pci_{ static_cast<IDictionary_ *>(this), &CLSID_Dictionary_, "Dictionary" };
 
     ~DictionaryObj()
     {
-        std::vector<Entry> trash;
+        std::list<Entry> trash;
+        index_.clear();
         trash.swap(entries_);
         pthread_mutex_destroy(&mu_);
     }
 
-    int find_locked(const DictKeyNorm &kn) const
+    std::list<Entry>::iterator find_locked(const DictKeyNorm &kn)
     {
-        for (size_t i = 0; i < entries_.size(); i++) {
-            if (dict_keys_equal(entries_[i].norm, kn, compare_mode_)) return (int)i;
-        }
-        return -1;
+        DictIndexKey ik;
+        if (!make_index_key(kn, compare_mode_, &ik)) return entries_.end();
+        auto it = index_.find(ik);
+        return (it != index_.end()) ? it->second : entries_.end();
+    }
+    void push_entry_locked(DictKeyNorm &&kn, VarBox &&kb, VarBox &&vb)
+    {
+        DictIndexKey ik;
+        bool indexable = make_index_key(kn, compare_mode_, &ik);
+        entries_.push_back({ std::move(kn), std::move(kb), std::move(vb) });
+        if (indexable) index_.emplace(std::move(ik), std::prev(entries_.end()));
     }
 
     static HRESULT copy_deref(VARIANT *dst, const VARIANT *src)
@@ -1334,12 +1379,12 @@ public:
 
         VarBox old_v;
         pthread_mutex_lock(&mu_);
-        int idx = find_locked(kn);
-        if (idx >= 0) {
-            old_v.swap(entries_[(size_t)idx].val);
-            entries_[(size_t)idx].val = std::move(vb);
+        auto it = find_locked(kn);
+        if (it != entries_.end()) {
+            old_v.swap(it->val);
+            it->val = std::move(vb);
         } else {
-            entries_.push_back({ std::move(kn), std::move(kb), std::move(vb) });
+            push_entry_locked(std::move(kn), std::move(kb), std::move(vb));
         }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -1362,11 +1407,11 @@ public:
 
         VarBox found_vb;
         pthread_mutex_lock(&mu_);
-        int idx = find_locked(kn);
-        if (idx >= 0) {
-            found_vb = entries_[(size_t)idx].val;
+        auto it = find_locked(kn);
+        if (it != entries_.end()) {
+            found_vb = it->val;
         } else {
-            entries_.push_back({ std::move(kn), std::move(kb), std::move(empty_vb) });
+            push_entry_locked(std::move(kn), std::move(kb), std::move(empty_vb));
         }
         pthread_mutex_unlock(&mu_);
 
@@ -1388,10 +1433,10 @@ public:
 
         bool dup = false;
         pthread_mutex_lock(&mu_);
-        if (find_locked(kn) >= 0) {
+        if (find_locked(kn) != entries_.end()) {
             dup = true;
         } else {
-            entries_.push_back({ std::move(kn), std::move(kb), std::move(vb) });
+            push_entry_locked(std::move(kn), std::move(kb), std::move(vb));
         }
         pthread_mutex_unlock(&mu_);
         return dup ? CTL_E_KEY_ALREADY_EXISTS_ : S_OK;
@@ -1412,7 +1457,7 @@ public:
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
         pthread_mutex_lock(&mu_);
-        *pExists = (find_locked(kn) >= 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        *pExists = (find_locked(kn) != entries_.end()) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -1447,17 +1492,21 @@ public:
         VarBox old_kb;
         HRESULT res = S_OK;
         pthread_mutex_lock(&mu_);
-        int idx = find_locked(kn_old);
-        if (idx < 0) {
+        auto it = find_locked(kn_old);
+        if (it == entries_.end()) {
             res = CTL_E_ELEMENT_NOT_FOUND_;
         } else {
-            int dup = find_locked(kn_new);
-            if (dup >= 0 && dup != idx) {
+            auto dup = find_locked(kn_new);
+            if (dup != entries_.end() && dup != it) {
                 res = CTL_E_KEY_ALREADY_EXISTS_;
             } else {
-                old_kb.swap(entries_[(size_t)idx].key);
-                entries_[(size_t)idx].norm = std::move(kn_new);
-                entries_[(size_t)idx].key = std::move(new_kb);
+                DictIndexKey ok;
+                if (make_index_key(it->norm, compare_mode_, &ok)) index_.erase(ok);
+                old_kb.swap(it->key);
+                it->norm = std::move(kn_new);
+                it->key = std::move(new_kb);
+                DictIndexKey nk;
+                if (make_index_key(it->norm, compare_mode_, &nk)) index_.emplace(std::move(nk), it);
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -1487,11 +1536,13 @@ public:
         VarBox old_k, old_v;
         bool removed = false;
         pthread_mutex_lock(&mu_);
-        int idx = find_locked(kn);
-        if (idx >= 0) {
-            old_k.swap(entries_[(size_t)idx].key);
-            old_v.swap(entries_[(size_t)idx].val);
-            entries_.erase(entries_.begin() + idx);
+        auto it = find_locked(kn);
+        if (it != entries_.end()) {
+            DictIndexKey ok;
+            if (make_index_key(it->norm, compare_mode_, &ok)) index_.erase(ok);
+            old_k.swap(it->key);
+            old_v.swap(it->val);
+            entries_.erase(it);
             removed = true;
         }
         pthread_mutex_unlock(&mu_);
@@ -1499,8 +1550,9 @@ public:
     }
     HRESULT WINAPI RemoveAll() override
     {
-        std::vector<Entry> trash;
+        std::list<Entry> trash;
         pthread_mutex_lock(&mu_);
+        index_.clear();
         trash.swap(entries_);
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -6643,6 +6695,8 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<ScriptRuntimeState> state_;
     std::vector<Prop> props_;
+    std::unordered_map<std::u16string, size_t> name_index_; /* exact key (JS) or ASCII-lower (VBS) -> props_ index */
+    DISPID base_id_ = 1;
     DISPID next_id_ = 1;
     ComBox<ScriptDispatchObj> proto_;
     std::u16string kind_;
@@ -6679,21 +6733,39 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         pthread_mutex_destroy(&mu_);
     }
 
+    std::u16string index_key(const std::u16string &nm) const
+    {
+        return is_vbs() ? script_ascii_lower(nm) : nm;
+    }
+
     int find_prop_locked(const std::u16string &nm, bool ci) const
     {
+        if (is_vbs() || !ci) {
+            auto it = name_index_.find(is_vbs() ? script_ascii_lower(nm) : nm);
+            if (it != name_index_.end() && !props_[it->second].deleted) return (int)it->second;
+            return -1;
+        }
+        /* Rare case-insensitive lookup on a case-sensitive JScript object: preserve first-match order */
         for (size_t i = 0; i < props_.size(); i++) {
             if (props_[i].deleted) continue;
-            if (ci ? script_ieq(props_[i].name, nm) : (props_[i].name == nm)) return (int)i;
+            if (script_ieq(props_[i].name, nm)) return (int)i;
         }
         return -1;
     }
 
     int find_id_locked(DISPID id) const
     {
-        for (size_t i = 0; i < props_.size(); i++) {
-            if (!props_[i].deleted && props_[i].id == id) return (int)i;
-        }
+        if (id < base_id_) return -1;
+        size_t idx = (size_t)(id - base_id_);
+        if (idx < props_.size() && !props_[idx].deleted && props_[idx].id == id) return (int)idx;
         return -1;
+    }
+
+    void delete_prop_at_locked(size_t idx, VarBox &old)
+    {
+        props_[idx].deleted = true;
+        old.swap(props_[idx].val);
+        name_index_.erase(index_key(props_[idx].name));
     }
 
     bool is_closed() const
@@ -6932,10 +7004,7 @@ public:
         VarBox old;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, is_vbs());
-        if (idx >= 0) {
-            props_[(size_t)idx].deleted = true;
-            old.swap(props_[(size_t)idx].val);
-        }
+        if (idx >= 0) delete_prop_at_locked((size_t)idx, old);
         pthread_mutex_unlock(&mu_);
         return true;
     }
@@ -6958,6 +7027,8 @@ public:
         VarBox pv, ec;
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
+        name_index_.clear();
+        base_id_ = next_id_;
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
@@ -6976,6 +7047,8 @@ public:
         VarBox pv, ec;
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
+        name_index_.clear();
+        base_id_ = next_id_;
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
@@ -7040,6 +7113,7 @@ public:
             pr.enumerable = enumerable;
             pr.params = std::move(params);
             props_.push_back(std::move(pr));
+            name_index_[index_key(nm)] = props_.size() - 1;
         }
         pthread_mutex_unlock(&mu_);
     }
@@ -7117,20 +7191,17 @@ public:
         *ppTInfo = nullptr;
         if (iTInfo != 0) return DISP_E_BADINDEX_;
         std::vector<ScriptTypeMember> vars, funcs;
-        std::vector<std::u16string> seen_lower;
+        std::unordered_set<std::u16string> seen_lower;
         bool vbs = is_vbs();
         pthread_mutex_lock(&mu_);
         for (const auto &pr : props_) {
             if (pr.deleted || !pr.is_declared) continue;
             if (!vbs) {
                 std::u16string lo = script_ascii_lower(pr.name);
-                for (const auto &s : seen_lower) {
-                    if (s == lo) {
-                        pthread_mutex_unlock(&mu_);
-                        return TYPE_E_AMBIGUOUSNAME_;
-                    }
+                if (!seen_lower.insert(std::move(lo)).second) {
+                    pthread_mutex_unlock(&mu_);
+                    return TYPE_E_AMBIGUOUSNAME_;
                 }
-                seen_lower.push_back(std::move(lo));
             }
             ScriptTypeMember m;
             m.memid = pr.id;
@@ -7500,10 +7571,7 @@ public:
         VarBox old;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
-        if (idx >= 0) {
-            old.swap(props_[(size_t)idx].val);
-            props_[(size_t)idx].deleted = true;
-        }
+        if (idx >= 0) delete_prop_at_locked((size_t)idx, old);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7512,10 +7580,7 @@ public:
         VarBox old;
         pthread_mutex_lock(&mu_);
         int idx = find_id_locked(id);
-        if (idx >= 0) {
-            old.swap(props_[(size_t)idx].val);
-            props_[(size_t)idx].deleted = true;
-        }
+        if (idx >= 0) delete_prop_at_locked((size_t)idx, old);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7548,11 +7613,17 @@ public:
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
         pthread_mutex_lock(&mu_);
-        bool take_next = (id == -1 /* DISPID_STARTENUM */);
-        for (const auto &pr : props_) {
-            if (pr.deleted) continue;
-            if (take_next) { *pid = pr.id; pthread_mutex_unlock(&mu_); return S_OK; }
-            if (pr.id == id) take_next = true;
+        size_t start = 0;
+        if (id != -1 /* DISPID_STARTENUM */) {
+            int cur = find_id_locked(id);
+            if (cur < 0) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+            start = (size_t)cur + 1;
+        }
+        for (size_t i = start; i < props_.size(); i++) {
+            if (props_[i].deleted) continue;
+            *pid = props_[i].id;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
         }
         pthread_mutex_unlock(&mu_);
         return S_FALSE;

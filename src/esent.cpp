@@ -280,10 +280,17 @@ struct IndexCol {
     bool desc = false;
 };
 
+struct IndexOrderCache {
+    uint64_t gen = 0;
+    std::vector<size_t> order;
+    std::vector<size_t> pos; /* row_index -> position in order, or SIZE_MAX if omitted */
+};
+
 struct IndexDef {
     std::string name;
     ULONG grbit = 0;
     std::vector<IndexCol> cols;
+    mutable IndexOrderCache cache;
 };
 
 struct TableData {
@@ -293,10 +300,12 @@ struct TableData {
     ULONG next_var_colid = 128;
     ULONG next_tagged_colid = 256;
     ULONG next_rowid = 1;
+    uint64_t gen = 1;
     std::vector<ColumnDef> columns;
     std::vector<RowData> rows;
     std::map<std::string, IndexDef> indexes; /* lower_name -> IndexDef */
     std::string primary_index;               /* lower_name of primary index */
+    mutable IndexOrderCache default_cache;
 };
 
 struct DatabaseData {
@@ -817,6 +826,18 @@ std::vector<size_t> build_index_order(const TableData &t, const IndexDef *idx)
         return ra.id < rb.id;
     });
     return order;
+}
+
+const IndexOrderCache &get_index_order(const TableData &t, const IndexDef *idx)
+{
+    IndexOrderCache &c = idx ? idx->cache : t.default_cache;
+    if (c.gen == t.gen) return c;
+    c.order = build_index_order(t, idx);
+    c.pos.assign(t.rows.size(), SIZE_MAX);
+    for (size_t i = 0; i < c.order.size(); i++)
+        c.pos[c.order[i]] = i;
+    c.gen = t.gen;
+    return c;
 }
 
 int compare_row_to_key(const TableData &t, const IndexDef *idx, const RowData &row, const std::vector<BYTE> &key_buf)
@@ -1360,6 +1381,7 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
     }
     ULONG cid = c.columnid;
     t->columns.push_back(std::move(c));
+    t->gen++;
     if (db) {
         db->dirty = true;
         if (ses->tx_stack.empty()) save_database_to_disk(*db);
@@ -1396,7 +1418,7 @@ static WINAPI LONG tt_JetOpenTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *sz
     cur->db_key = oit->second;
     cur->table_key = tkey;
     cur->read_only = (grbit & JET_bitTableReadOnly_) != 0;
-    auto order = build_index_order(tit->second, active_index(tit->second, cur.get()));
+    const auto &order = get_index_order(tit->second, active_index(tit->second, cur.get())).order;
     cur->row_index = order.empty() ? -1 : (int64_t)order[0];
     ULONG_PTR h = cur->handle;
     g_cursors[h] = std::move(cur);
@@ -1485,6 +1507,7 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
                     tkv.second.next_var_colid = std::max(tkv.second.next_var_colid, oit->second.next_var_colid);
                     tkv.second.next_tagged_colid = std::max(tkv.second.next_tagged_colid, oit->second.next_tagged_colid);
                 }
+                tkv.second.gen++;
             }
             dit->second->tables = std::move(kv.second);
             dit->second->dirty = true;
@@ -1686,12 +1709,14 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
         cur->update_buf.id = t->next_rowid++;
         bm = make_bookmark(*t, cur->update_buf);
         t->rows.push_back(std::move(cur->update_buf));
+        t->gen++;
     } else {
         if (LONG ce = cursor_row_err(cur, t)) return ce;
         ULONG rowid = t->rows[(size_t)cur->row_index].id;
         cur->update_buf.id = rowid;
         bm = make_bookmark(*t, cur->update_buf);
         t->rows[(size_t)cur->row_index] = std::move(cur->update_buf);
+        t->gen++;
     }
     cur->update_prepared = false;
     cur->update_buf = {};
@@ -1723,13 +1748,12 @@ static WINAPI LONG tt_JetDelete(ULONG_PTR sesid, ULONG_PTR tableid)
     if (!t) return JET_errInvalidTableId;
     if (LONG ce = cursor_row_err(cur, t)) return ce;
     int64_t del_idx = cur->row_index;
-    auto order = build_index_order(*t, active_index(*t, cur));
-    int64_t del_pos = 0;
-    for (size_t i = 0; i < order.size(); i++) {
-        if ((int64_t)order[i] == del_idx) { del_pos = (int64_t)i; break; }
-    }
+    const auto &ic = get_index_order(*t, active_index(*t, cur));
+    size_t dp = ((size_t)del_idx < ic.pos.size()) ? ic.pos[(size_t)del_idx] : SIZE_MAX;
+    int64_t del_pos = (dp != SIZE_MAX) ? (int64_t)dp : 0;
     ULONG del_id = t->rows[(size_t)del_idx].id;
     t->rows.erase(t->rows.begin() + del_idx);
+    t->gen++;
     cur->deleted = true;
     cur->deleted_pos = del_pos;
     cur->after_last = false;
@@ -1776,7 +1800,8 @@ static WINAPI LONG tt_JetMove(ULONG_PTR sesid, ULONG_PTR tableid, LONG cRow, ULO
     if (!t) return JET_errInvalidTableId;
     if (cRow == 0) return cursor_row_err(cur, t);
     const IndexDef *idx = active_index(*t, cur);
-    auto order = build_index_order(*t, idx);
+    const auto &ic = get_index_order(*t, idx);
+    const auto &order = ic.order;
     if (order.empty()) {
         cur->row_index = -1;
         cur->deleted = false;
@@ -1808,10 +1833,17 @@ static WINAPI LONG tt_JetMove(ULONG_PTR sesid, ULONG_PTR tableid, LONG cRow, ULO
     } else if (cur->seek_miss) {
         if (cRow > 0) {
             int64_t first_gt = n;
-            for (int64_t i = 0; i < n; i++) {
-                if (compare_row_to_key(*t, idx, t->rows[order[(size_t)i]], cur->seek_miss_key) > 0) {
-                    first_gt = i;
-                    break;
+            if (idx && !idx->cols.empty()) {
+                auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                    return compare_row_to_key(*t, idx, t->rows[ridx], cur->seek_miss_key) <= 0;
+                });
+                first_gt = (int64_t)(it - order.begin());
+            } else {
+                for (int64_t i = 0; i < n; i++) {
+                    if (compare_row_to_key(*t, idx, t->rows[order[(size_t)i]], cur->seek_miss_key) > 0) {
+                        first_gt = i;
+                        break;
+                    }
                 }
             }
             target_pos = first_gt + (int64_t)cRow - 1;
@@ -1824,10 +1856,8 @@ static WINAPI LONG tt_JetMove(ULONG_PTR sesid, ULONG_PTR tableid, LONG cRow, ULO
         else
             target_pos = (cRow < 0) ? (n + (int64_t)cRow) : n;
     } else {
-        int64_t cur_pos = -1;
-        for (int64_t i = 0; i < n; i++) {
-            if ((int64_t)order[(size_t)i] == cur->row_index) { cur_pos = i; break; }
-        }
+        size_t cp = ((size_t)cur->row_index < ic.pos.size()) ? ic.pos[(size_t)cur->row_index] : SIZE_MAX;
+        int64_t cur_pos = (cp != SIZE_MAX) ? (int64_t)cp : -1;
         target_pos = (cur_pos < 0) ? (cRow > 0 ? n : -1) : (cur_pos + (int64_t)cRow);
     }
     cur->deleted = false;
@@ -2608,6 +2638,7 @@ static WINAPI LONG tt_JetDeleteColumn2W(ULONG_PTR sesid, ULONG_PTR tableid, cons
             ULONG cid = it->columnid;
             t->columns.erase(it);
             for (auto &row : t->rows) row.values.erase(cid);
+            t->gen++;
             if (db) db->dirty = true;
             return JET_errSuccess;
         }
@@ -2759,6 +2790,7 @@ static WINAPI LONG tt_JetCreateIndexW(ULONG_PTR sesid, ULONG_PTR tableid, const 
     def.cols = std::move(icols);
     t->indexes[key] = std::move(def);
     if (grbit & JET_bitIndexPrimary_) t->primary_index = key;
+    t->gen++;
     if (db) db->dirty = true;
     return JET_errSuccess;
 }
@@ -2815,6 +2847,7 @@ static WINAPI LONG tt_JetDeleteIndexW(ULONG_PTR sesid, ULONG_PTR tableid, const 
     if (!t) return JET_errInvalidTableId;
     if (!t->indexes.erase(key)) return JET_errIndexNotFound;
     if (t->primary_index == key) t->primary_index.clear();
+    t->gen++;
     if (db) db->dirty = true;
     return JET_errSuccess;
 }
@@ -2868,7 +2901,7 @@ static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, c
     cur->after_last = false;
     cur->seek_miss = false;
     cur->range_active = false;
-    auto order = build_index_order(*t, active_index(*t, cur));
+    const auto &order = get_index_order(*t, active_index(*t, cur)).order;
     cur->row_index = order.empty() ? -1 : (int64_t)order[0];
     return JET_errSuccess;
 }
@@ -3141,6 +3174,7 @@ static WINAPI LONG tt_JetEscrowUpdate(ULONG_PTR sesid, ULONG_PTR tableid, ULONG 
     LONG next = cur_val + delta;
     BYTE b[4]; memcpy(b, &next, 4);
     row.values[columnid].assign(b, b + 4);
+    t->gen++;
     if (db) db->dirty = true;
     return JET_errSuccess;
 }
@@ -3196,13 +3230,56 @@ static WINAPI LONG tt_JetSeek(ULONG_PTR sesid, ULONG_PTR tableid, ULONG grbit)
     TableData *t = resolve_cursor_table(cur, inst);
     if (!t) return JET_errInvalidTableId;
     const IndexDef *idx = active_index(*t, cur);
-    auto order = build_index_order(*t, idx);
+    const auto &order = get_index_order(*t, idx).order;
     ULONG mode = grbit & 0x1Fu;
     if (mode == 0) mode = JET_bitSeekEQ_;
 
     int64_t found_pos = -1;
     LONG rc = JET_errSuccess;
-    if (mode == JET_bitSeekEQ_) {
+    if (idx && !idx->cols.empty()) {
+        auto cmp_at = [&](size_t pos) {
+            return compare_row_to_key(*t, idx, t->rows[order[pos]], cur->key_buf);
+        };
+        if (mode == JET_bitSeekEQ_) {
+            auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                return compare_row_to_key(*t, idx, t->rows[ridx], cur->key_buf) < 0;
+            });
+            size_t pos = (size_t)(it - order.begin());
+            if (pos < order.size() && cmp_at(pos) == 0) found_pos = (int64_t)pos;
+        } else if (mode == JET_bitSeekGE_) {
+            auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                return compare_row_to_key(*t, idx, t->rows[ridx], cur->key_buf) < 0;
+            });
+            size_t pos = (size_t)(it - order.begin());
+            if (pos < order.size()) {
+                found_pos = (int64_t)pos;
+                if (cmp_at(pos) != 0) rc = JET_wrnSeekNotEqual;
+            }
+        } else if (mode == JET_bitSeekGT_) {
+            auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                return compare_row_to_key(*t, idx, t->rows[ridx], cur->key_buf) <= 0;
+            });
+            size_t pos = (size_t)(it - order.begin());
+            if (pos < order.size()) found_pos = (int64_t)pos;
+        } else if (mode == JET_bitSeekLE_) {
+            auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                return compare_row_to_key(*t, idx, t->rows[ridx], cur->key_buf) <= 0;
+            });
+            size_t pos = (size_t)(it - order.begin());
+            if (pos > 0) {
+                found_pos = (int64_t)(pos - 1);
+                if (cmp_at(pos - 1) != 0) rc = JET_wrnSeekNotEqual;
+            }
+        } else if (mode == JET_bitSeekLT_) {
+            auto it = std::lower_bound(order.begin(), order.end(), 0, [&](size_t ridx, int) {
+                return compare_row_to_key(*t, idx, t->rows[ridx], cur->key_buf) < 0;
+            });
+            size_t pos = (size_t)(it - order.begin());
+            if (pos > 0) found_pos = (int64_t)(pos - 1);
+        } else {
+            return JET_errInvalidParameter;
+        }
+    } else if (mode == JET_bitSeekEQ_) {
         for (size_t i = 0; i < order.size(); i++) {
             if (compare_row_to_key(*t, idx, t->rows[order[i]], cur->key_buf) == 0) {
                 found_pos = (int64_t)i;
@@ -3461,11 +3538,9 @@ static WINAPI LONG tt_JetIndexRecordCount(ULONG_PTR sesid, ULONG_PTR tableid, UL
     TableData *t = resolve_cursor_table(cur, inst);
     if (!t) return JET_errInvalidTableId;
     if (LONG ce = cursor_row_err(cur, t)) return ce;
-    auto order = build_index_order(*t, active_index(*t, cur));
-    size_t start = order.size();
-    for (size_t i = 0; i < order.size(); i++) {
-        if ((int64_t)order[i] == cur->row_index) { start = i; break; }
-    }
+    const auto &ic = get_index_order(*t, active_index(*t, cur));
+    const auto &order = ic.order;
+    size_t start = ((size_t)cur->row_index < ic.pos.size()) ? ic.pos[(size_t)cur->row_index] : SIZE_MAX;
     if (start >= order.size()) return JET_errNoCurrentRecord;
     ULONG cnt = 0;
     for (size_t i = start; i < order.size(); i++) {
