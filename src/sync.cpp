@@ -2228,7 +2228,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 
 /* ------------------------------------------------------------------ sleep */
 
-static WINAPI __attribute__((noinline, cold)) void ms_sched_yield(void) { sched_yield(); }
+static WINAPI __attribute__((noinline)) void ms_sched_yield(void) { sched_yield(); }
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
     if (!alertable && ms == 0) {

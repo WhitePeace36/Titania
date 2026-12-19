@@ -492,7 +492,7 @@ void open_device(const std::string &path)
     xi.pads.push_back(p);
     notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
     pthread_mutex_unlock(&xi.lock);
-    tt_log("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
+    TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
 }
 
 int ff_write(int fd, int code, int value)
@@ -514,7 +514,7 @@ void free_pad(Pad *p)
 /* Returns p if the caller must free_pad(p) after releasing xi.lock, else nullptr. */
 Pad *close_device(Pad *p)   /* xi.lock held */
 {
-    tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
+    TT_TRACE("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
     if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }

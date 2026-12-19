@@ -12,6 +12,7 @@
 #include <link.h>
 uint8_t *tt_peb;
 int tt_debug;
+uint8_t tt_milestones_on;
 bool tt_list_imports;
 char *tt_prefix;
 char *tt_cmdline_a;
@@ -84,12 +85,10 @@ int tt_process::tt_log_fd_cached(void)
     return fd >= 0 ? fd : -1;
 }
 
-void tt_milestone(int kind, const char *what)
+void tt_milestone_slow(int kind, const char *what)
 {
-    static int enabled = -1;
     static int seen[TT_MS_COUNT];
-    if (enabled < 0) { const char *e = getenv("TITANIA_MILESTONES"); enabled = e && *e && strcmp(e, "0"); }
-    if (!enabled || kind < 0 || kind >= TT_MS_COUNT || __atomic_exchange_n(&seen[kind], 1, __ATOMIC_RELAXED)) return;
+    if (kind < 0 || kind >= TT_MS_COUNT || __atomic_exchange_n(&seen[kind], 1, __ATOMIC_RELAXED)) return;
     tt_log("milestone: %s\n", what);
 }
 
@@ -2263,6 +2262,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
 int main(int argc, char **argv)
 {
     argc = wine_cli_drop_loader(argc, argv);
+    if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
     /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the
      * array another thread's getenv walks); the user's environment wins:
      * - the resolver gives up on a silent server after 1 s, as Windows does, instead of glibc's 5 s per try

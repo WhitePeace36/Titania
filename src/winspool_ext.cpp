@@ -4263,17 +4263,19 @@ static WINAPI BOOL lspl_SplDriverEvent(LPWSTR name, int ev, DWORD flags, LPARAM 
 static WINAPI HMODULE lspl_SplLoadLibraryTheCopyFileModule(LPCWSTR dll) { return spl_load_driver(dll); }
 static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCWSTR s2)
 {
-    tt_wstr w1 = read_str_arg(s1, true);
-    tt_wstr w2 = read_str_arg(s2, true);
-    std::string a1 = tt_ws_to_acp(w1);
-    std::string a2 = tt_ws_to_acp(w2);
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.logged_events++;
     }
-    TT_TRACE("localspl: PrintProcLogEvent type=%u id=0x%x s1='%s' s2='%s'\n",
-             (unsigned)type, (unsigned)id, a1.c_str(), a2.c_str());
+    if (__builtin_expect(tt_debug, 0)) {
+        tt_wstr w1 = read_str_arg(s1, true);
+        tt_wstr w2 = read_str_arg(s2, true);
+        std::string a1 = tt_ws_to_acp(w1);
+        std::string a2 = tt_ws_to_acp(w2);
+        TT_TRACE("localspl: PrintProcLogEvent type=%u id=0x%x s1='%s' s2='%s'\n",
+                 (unsigned)type, (unsigned)id, a1.c_str(), a2.c_str());
+    }
 }
 
 /* ================================================================== printui extensions (+20 -> 21/21) */
@@ -4379,9 +4381,11 @@ static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR tit
         tt_set_last_error(ERR_INVALID_PARAM_);
         return 0;
     }
-    std::string at = title ? tt_ws_to_acp(tt_wstr(title, tlen)) : std::string();
-    std::string am = msg ? tt_ws_to_acp(tt_wstr(msg, mlen)) : std::string();
-    TT_TRACE("printui: ShowErrorMessageHR hr=0x%08x title='%s' msg='%s'\n", (unsigned)hr, at.c_str(), am.c_str());
+    if (__builtin_expect(tt_debug, 0)) {
+        std::string at = title ? tt_ws_to_acp(tt_wstr(title, tlen)) : std::string();
+        std::string am = msg ? tt_ws_to_acp(tt_wstr(msg, mlen)) : std::string();
+        TT_TRACE("printui: ShowErrorMessageHR hr=0x%08x title='%s' msg='%s'\n", (unsigned)hr, at.c_str(), am.c_str());
+    }
     return (INT)ws_default_msgbox_result(type);
 }
 static WINAPI INT pui_ShowErrorMessageSC(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, DWORD sc, UINT type)

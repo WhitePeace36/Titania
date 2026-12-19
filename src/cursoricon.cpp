@@ -182,7 +182,7 @@ inline uint32_t mask_extract8(uint32_t px, uint32_t m)
     uint32_t v = (px & m) >> sh, maxv = m >> sh;
     return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
 }
-static __attribute__((noinline)) void log_cursor_create(const char *fn, HICON h, bool is_icon, int w, int hh, int hx, int hy, const char *detail)
+static __attribute__((noinline, cold)) void log_cursor_create(const char *fn, HICON h, bool is_icon, int w, int hh, int hx, int hy, const char *detail)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;

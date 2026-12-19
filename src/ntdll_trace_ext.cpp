@@ -205,11 +205,13 @@ static WINAPI void tt_RtlAssert2(void *failed_assertion, void *file_name, ULONG 
         fn(failed_assertion, file_name, line_number, message);
         return;
     }
-    char a_buf[128], f_buf[128], m_buf[128];
-    safe_copy_cstr(failed_assertion, a_buf, sizeof(a_buf), "(null)");
-    safe_copy_cstr(file_name, f_buf, sizeof(f_buf), "(null)");
-    safe_copy_cstr(message, m_buf, sizeof(m_buf), "");
-    TT_TRACE("RtlAssert2: %s at %s:%lu (%s) flags=%#lx\n", a_buf, f_buf, (unsigned long)line_number, m_buf, (unsigned long)flags);
+    if (__builtin_expect(tt_debug, 0)) {
+        char a_buf[128], f_buf[128], m_buf[128];
+        safe_copy_cstr(failed_assertion, a_buf, sizeof(a_buf), "(null)");
+        safe_copy_cstr(file_name, f_buf, sizeof(f_buf), "(null)");
+        safe_copy_cstr(message, m_buf, sizeof(m_buf), "");
+        TT_TRACE("RtlAssert2: %s at %s:%lu (%s) flags=%#lx\n", a_buf, f_buf, (unsigned long)line_number, m_buf, (unsigned long)flags);
+    }
 }
 
 static WINAPI void tt_RtlApplicationVerifierStop(
@@ -219,16 +221,18 @@ static WINAPI void tt_RtlApplicationVerifierStop(
     ULONG_PTR p3, const char *d3,
     ULONG_PTR p4, const char *d4)
 {
-    char msg[128], s1[64], s2[64], s3[64], s4[64];
-    safe_copy_cstr(message, msg, sizeof(msg), "(null)");
-    safe_copy_cstr(d1, s1, sizeof(s1), "");
-    safe_copy_cstr(d2, s2, sizeof(s2), "");
-    safe_copy_cstr(d3, s3, sizeof(s3), "");
-    safe_copy_cstr(d4, s4, sizeof(s4), "");
-    TT_TRACE("VERIFIER STOP %#lx: %s | %s=%#lx %s=%#lx %s=%#lx %s=%#lx\n",
-             (unsigned long)code, msg,
-             s1, (unsigned long)p1, s2, (unsigned long)p2,
-             s3, (unsigned long)p3, s4, (unsigned long)p4);
+    if (__builtin_expect(tt_debug, 0)) {
+        char msg[128], s1[64], s2[64], s3[64], s4[64];
+        safe_copy_cstr(message, msg, sizeof(msg), "(null)");
+        safe_copy_cstr(d1, s1, sizeof(s1), "");
+        safe_copy_cstr(d2, s2, sizeof(s2), "");
+        safe_copy_cstr(d3, s3, sizeof(s3), "");
+        safe_copy_cstr(d4, s4, sizeof(s4), "");
+        TT_TRACE("VERIFIER STOP %#lx: %s | %s=%#lx %s=%#lx %s=%#lx %s=%#lx\n",
+                 (unsigned long)code, msg,
+                 s1, (unsigned long)p1, s2, (unsigned long)p2,
+                 s3, (unsigned long)p3, s4, (unsigned long)p4);
+    }
     if (tt_peb && *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged)) {
         ULONG_PTR args[5] = { code, p1, p2, p3, p4 };
         tt_RaiseException(0xC0000421u /* STATUS_VERIFIER_STOP */, 0, 5, args);
@@ -238,7 +242,7 @@ static WINAPI void tt_RtlApplicationVerifierStop(
 static WINAPI BOOLEAN tt_RtlDebugPrintTimes(void)
 {
     struct rusage ru = {};
-    if (getrusage(RUSAGE_SELF, &ru) == 0 && tt_debug) {
+    if (__builtin_expect(tt_debug, 0) && getrusage(RUSAGE_SELF, &ru) == 0) {
         TT_TRACE("RtlDebugPrintTimes: user=%ld.%06lds sys=%ld.%06lds\n",
                  (long)ru.ru_utime.tv_sec, (long)ru.ru_utime.tv_usec,
                  (long)ru.ru_stime.tv_sec, (long)ru.ru_stime.tv_usec);

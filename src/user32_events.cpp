@@ -1268,7 +1268,7 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
  * altgr_ctrl, the layout group, Num Lock. */
 enum { ALTGR_CTRL_SCAN = 0x21D };   /* Windows' scan code in KBDLLHOOKSTRUCT for the left Ctrl that AltGr presses */
 struct key_event { uint32_t evdev, utf32; HANDLE hkl; uint16_t scan; uint8_t vk; bool ext, down, repeat; };
-static __attribute__((noinline)) void log_key_deliver(const key_event &k, bool was, bool sys, HWND target)
+static __attribute__((noinline, cold)) void log_key_deliver(const key_event &k, bool was, bool sys, HWND target)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;

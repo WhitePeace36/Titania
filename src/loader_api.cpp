@@ -1391,8 +1391,8 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
     size_t n = 0;
     if ((dll && !tt_safe_cstrnlen(dll, 4096, &n)) || (((uintptr_t)proc >> 16) && !tt_safe_cstrnlen(proc, 4096, &n)))
         return nullptr;
-    if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
-    else tt_log("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
+    if ((uintptr_t)proc >> 16) TT_TRACE("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
+    else TT_TRACE("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
 #ifndef __x86_64__
     /* i386: the program calls this as the real stdcall import; a stub that pops its argument bytes (ret N, as
      * resolve_imports' stubs) keeps ESP balanced, delay_failed_proc would pop none */

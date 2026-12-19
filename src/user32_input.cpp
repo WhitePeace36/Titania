@@ -31,7 +31,7 @@ static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 }
 bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
 static bool cursor_hidden(void) { return show_cursor_count < 0 || current_cursor == NULL || cursor_blank; }
-static __attribute__((noinline)) void log_pointer_mode(const char *what, bool prev_lock, bool lock, bool confine, bool hidden, bool clip, bool pinned, bool warp, bool dinput, HWND act)
+static __attribute__((noinline, cold)) void log_pointer_mode(const char *what, bool prev_lock, bool lock, bool confine, bool hidden, bool clip, bool pinned, bool warp, bool dinput, HWND act)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
@@ -41,7 +41,7 @@ static __attribute__((noinline)) void log_pointer_mode(const char *what, bool pr
            what, (int)prev_lock, (int)lock, (int)confine, (int)hidden, (int)clip, (int)pinned, (int)warp, (int)dinput, act,
            k == 64 ? " (no more logged)" : "");
 }
-static __attribute__((noinline)) void log_clip_cursor(const RECT *r, bool ok)
+static __attribute__((noinline, cold)) void log_clip_cursor(const RECT *r, bool ok)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
@@ -255,13 +255,13 @@ static bool kbd_log_take(unsigned *ctr, bool *last)
     *last = (k == 32);
     return true;
 }
-static __attribute__((noinline)) void log_map_vk(UINT c, UINT t, HANDLE hkl, UINT r)
+static __attribute__((noinline, cold)) void log_map_vk(UINT c, UINT t, HANDLE hkl, UINT r)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
     tt_log("user32: MapVirtualKey(code=0x%X type=%u hkl=%p) -> 0x%X%s\n", c, t, hkl, r, last ? " (no more logged)" : "");
 }
-static __attribute__((noinline)) void log_key_name_text(LONG lp, HANDLE hkl, const WCHAR *out, int copy)
+static __attribute__((noinline, cold)) void log_key_name_text(LONG lp, HANDLE hkl, const WCHAR *out, int copy)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
@@ -272,7 +272,7 @@ static __attribute__((noinline)) void log_key_name_text(LONG lp, HANDLE hkl, con
            (unsigned long)(uint32_t)lp, (unsigned)((lp >> 16) & 0xFF), (int)((lp >> 24) & 1), (int)((lp >> 25) & 1),
            hkl, copy, u8, last ? " (no more logged)" : "");
 }
-static __attribute__((noinline)) void log_get_kbd_layout(const char *fn, DWORD arg, HANDLE hkl, int count)
+static __attribute__((noinline, cold)) void log_get_kbd_layout(const char *fn, DWORD arg, HANDLE hkl, int count)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
@@ -281,7 +281,7 @@ static __attribute__((noinline)) void log_get_kbd_layout(const char *fn, DWORD a
     else
         tt_log("user32: %s(tid=%u) -> %p%s\n", fn, (unsigned)arg, hkl, last ? " (no more logged)" : "");
 }
-static __attribute__((noinline)) void log_to_unicode(UINT vk, UINT scan, UINT flags, HANDLE hkl, WCHAR ch0, int ret)
+static __attribute__((noinline, cold)) void log_to_unicode(UINT vk, UINT scan, UINT flags, HANDLE hkl, WCHAR ch0, int ret)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
@@ -823,7 +823,7 @@ static uint64_t cursor_applied_epoch;
  * the active cursor is another object, not the current cursor */
 static uint64_t current_cursor_gen, current_cursor_gen_epoch;
 HCURSOR tt_current_cursor(uint64_t *gen) { *gen = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED); return current_cursor; }
-static __attribute__((noinline)) void log_cursor_change(HCURSOR c, int show, bool custom, bool blank, int idc, int w, int h, int hx, int hy)
+static __attribute__((noinline, cold)) void log_cursor_change(HCURSOR c, int show, bool custom, bool blank, int idc, int w, int h, int hx, int hy)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;

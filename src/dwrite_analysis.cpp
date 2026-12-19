@@ -282,7 +282,8 @@ unsigned script_tags(const ScriptInfo *s, UINT32 *tags /* [5] */)
 unsigned language_tags(const WCHAR *locale, UINT32 *tags /* [4] */)
 {
 #ifdef TT_HAVE_HARFBUZZ
-    const tt_hb_api *hb = locale && locale[0] && !getenv("TITANIA_DWRITE_NO_HARFBUZZ") ? tt_harfbuzz() : nullptr;
+    static const bool no_hb = getenv("TITANIA_DWRITE_NO_HARFBUZZ") != nullptr;
+    const tt_hb_api *hb = locale && locale[0] && !no_hb ? tt_harfbuzz() : nullptr;
     if (!hb) return 0;
     char tag[86];
     size_t i = 0;

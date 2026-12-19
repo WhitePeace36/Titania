@@ -548,7 +548,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->up_pos = 0;
     bool ok = tt_http_start(r);
     pthread_mutex_unlock(&r->start_mu);
-    if (!ok) { tt_log("WinINet: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return false; }
+    if (!ok) { TT_TRACE("WinINet: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return false; }
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }

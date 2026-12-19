@@ -600,7 +600,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, void *callee, void *sqos, void *gqos)
 { (void)caller; (void)callee; (void)sqos; (void)gqos; return tt_connect(h, a, len); }
 /* TITANIA_DEBUG=3: what goes over stream sockets, printable */
-static void trace_data(const char *what, SOCKET h, const char *b, long n)
+static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET h, const char *b, long n)
 {
     if (tt_debug < 3 || n <= 0) return;
     char out[310]; int o = 0;
@@ -614,14 +614,14 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
-    if (tt_debug >= 2) {
+    if (__builtin_expect(tt_debug >= 2, 0)) {
         static unsigned send_n;
         int e = errno;
         if (::tt_trace_budget(&send_n, "winsock send"))
             TT_TRACE("send(%p fd %d, %d) -> %zd%s%s\n", (void *)h, r.fd, len, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
         errno = e;
     }
-    trace_data("send", h, b, (long)k);
+    if (__builtin_expect(tt_debug >= 3, 0)) trace_data("send", h, b, (long)k);
     return k < 0 ? fail() : wsa_ok((int)k);
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
@@ -636,7 +636,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
-        if (tt_debug > 1 && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
+        if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
             static unsigned recv_n;
             int e = errno;
             if (::tt_trace_budget(&recv_n, "winsock recv"))
@@ -645,7 +645,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         }
         if (k < 0) { if (got) break; return fail(); }
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
-        trace_data("recv", h, b + got, (long)k);
+        if (__builtin_expect(tt_debug >= 3, 0)) trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
     }
@@ -1883,7 +1883,7 @@ static bool from_ok(const tt_sock *s, void *from, int *fromlen)
 }
 
 static unsigned wsa_send_trace_n;
-static __attribute__((noinline)) void trace_wsa_send(SOCKET h, int fd, DWORD n, size_t total, WSAOV *ov, int rc,
+static __attribute__((noinline, cold)) void trace_wsa_send(SOCKET h, int fd, DWORD n, size_t total, WSAOV *ov, int rc,
                                                      bool sent_known, DWORD sent_val, int wsa, const uint8_t *head, size_t head_n)
 {
     int e = errno;
@@ -1915,8 +1915,8 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
     size_t dbg_total = 0;
     uint8_t dbg_head[8] = {};
     size_t dbg_head_n = 0;
-    bool dbg_send = tt_debug >= 2 && __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) <= 200;
-    if (dbg_send && bufs && n && n <= 1024) {
+    bool dbg_send = __builtin_expect(tt_debug >= 2, 0) && __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) <= 200;
+    if (__builtin_expect(dbg_send, 0) && bufs && n && n <= 1024) {
         size_t bufs_sz = (size_t)n * sizeof(WSABUF);
         if (user_readable(bufs, bufs_sz)) {
             bool head_ok = (r.s->type == SOCK_STREAM);
@@ -1980,7 +1980,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     msghdr m = {}; m.msg_iov = v.p; m.msg_iovlen = n;
     if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
     ssize_t k = do_recvmsg(r, &m, hf, true, ov != nullptr);
-    if (tt_debug > 1 && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
+    if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
         static unsigned wsa_recv_n;
         int e = errno;
         if (::tt_trace_budget(&wsa_recv_n, "WSARecv"))

@@ -2816,7 +2816,7 @@ static WINAPI SECURITY_STATUS tt_SetContextAttributesA(SecHandle *h, ULONG attr,
 {
     return tt_SetContextAttributesW(h, attr, buf, n);
 }
-static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
+static __attribute__((noinline, cold)) void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 {
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned msg_n;
@@ -2833,7 +2833,7 @@ static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBuff
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
     SECURITY_STATUS st = encrypt(h, qop, d, seq);
-    trace_bufs("EncryptMessage", d, st);
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("EncryptMessage", d, st);
     return st;
 }
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
@@ -2848,9 +2848,9 @@ static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, 
     }
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
-    if (tt_debug > 1) trace_bufs("DecryptMessage in", d, 0);
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage in", d, 0);
     SECURITY_STATUS st = decrypt(h, d, seq, qop);
-    trace_bufs("DecryptMessage", d, st);
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage", d, st);
     return st;
 }
 static WINAPI SECURITY_STATUS tt_SealMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq) { return tt_EncryptMessage(h, qop, d, seq); }

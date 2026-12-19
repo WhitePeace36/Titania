@@ -6053,7 +6053,7 @@ ULONG tt_vm_region_type(const void *addr, DWORD type);   /* kernel32_ext.cpp */
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
 static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret, const void *ra, bool probe_guest = true)
 {
-    if (tt_debug && ra) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("NtQueryVirtualMemory", base, ra); }
+    if (__builtin_expect(tt_debug && ra, 0)) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("NtQueryVirtualMemory", base, ra); }
     if (probe_guest && ret) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;

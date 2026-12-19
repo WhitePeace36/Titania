@@ -5548,7 +5548,7 @@ static void relay_start_timer(void)
 }
 static bool relay_enabled(void)
 {
-    if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
+    if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = (!r || !*r || !strcmp(r, "0")) ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
     return relay_on > 0;
 }
 /* Custom-ABI / context-sensitive exports (-norelay in Wine): relay trampolines clobber

@@ -1448,9 +1448,9 @@ char *tt_pns_prefix(tt_object *o);
  * (size_t)-1 for NUL-terminated; oa: an OBJECT_ATTRIBUTES. TT_TRACE_NI on a traced export that others call: an
  * inlined copy would log Titania's call under the program's caller. */
 void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HANDLE h, DWORD code, bool nt, bool create,
-                  const void *caller);
-void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, bool create, const void *caller);
-void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE *out, NTSTATUS st, bool create, const void *caller);
+                  const void *caller) __attribute__((cold));
+void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, bool create, const void *caller) __attribute__((cold));
+void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE *out, NTSTATUS st, bool create, const void *caller) __attribute__((cold));
 const void *tt_sud_unwrap_caller(const void *ra);   /* syscall.cpp: raw SUD syscall caller -> guest resume PC */
 #define TT_TRACE_NI __attribute__((noinline))
 /* named sections (shobj.cpp "named sections"), pagefile- and file-backed. file_fd >= 0 (with create): a section of
@@ -2175,7 +2175,7 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
 
 /* ---- misc ---- */
 size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, else nothing; async-signal-safe */
-void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2), cold));
 /* the /dev/shm name of a session table whose entries name owner pids ("/titania-<uid>-<what>", plus the pid
  * namespace when it is not the first one's: xwindow.cpp); false when the namespace is unknown (no /proc of
  * it): no shared table then. *cookie: the namespace's instance (tt_ns_cookie, hbroker.cpp), which the table
@@ -2187,10 +2187,26 @@ void tt_wnf_foreground(bool set);   /* a window of ours became the foreground on
 /* TITANIA_MILESTONES=1: logs "milestone: <what>" the first time each kind of progress happens (a
  * window mapped, a frame presented by GDI/GL), for gen/corpus.sh; free otherwise */
 enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_FRAME_REMOTE, TT_MS_FRAME_REMOTE_SYNC, TT_MS_COUNT };
-void tt_milestone(int kind, const char *what);
-#define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
+extern uint8_t tt_milestones_on;
+void tt_milestone_slow(int kind, const char *what) __attribute__((cold));
+static inline void tt_milestone(int kind, const char *what) { if (__builtin_expect(tt_milestones_on, 0)) tt_milestone_slow(kind, what); }
+#if defined(__x86_64__) && defined(__cplusplus)
+/* Cold ms_abi bridge so WINAPI (ms_abi) callers of TT_TRACE/TT_FIXME never spill XMM6-15 on the fast path. */
+template <typename... Args>
+inline __attribute__((ms_abi, noinline, cold)) void tt_log_ms(const char *fmt, Args... args) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-security"
+    tt_log(fmt, args...);
+#pragma GCC diagnostic pop
+}
+#define TT_TRACE(...) do { if (__builtin_expect(tt_debug, 0)) { if (0) tt_log(__VA_ARGS__); tt_log_ms(__VA_ARGS__); } } while (0)
 /* once per site; a plain load first, so a FIXME hit every frame on many threads writes nothing (was once_++ per call) */
-#define TT_FIXME(...) do { static int once_; if (!__atomic_load_n(&once_, __ATOMIC_RELAXED) && !__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) tt_log("fixme: " __VA_ARGS__); } while (0)
+#define TT_FIXME(...) do { static int once_; if (__builtin_expect(!__atomic_load_n(&once_, __ATOMIC_RELAXED), 0) && !__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) { if (0) tt_log("fixme: " __VA_ARGS__); tt_log_ms("fixme: " __VA_ARGS__); } } while (0)
+#else
+#define TT_TRACE(...) do { if (__builtin_expect(tt_debug, 0)) tt_log(__VA_ARGS__); } while (0)
+/* once per site; a plain load first, so a FIXME hit every frame on many threads writes nothing (was once_++ per call) */
+#define TT_FIXME(...) do { static int once_; if (__builtin_expect(!__atomic_load_n(&once_, __ATOMIC_RELAXED), 0) && !__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) tt_log("fixme: " __VA_ARGS__); } while (0)
+#endif
 /* CLOCK_MONOTONIC in 100 ns: stops while the host is suspended. The clock of relative waits and of the unbiased
  * interrupt time; also what the compositor (wp_presentation), the Vulkan drivers and the vblank grid count in. */
 uint64_t tt_monotonic_100ns(void);

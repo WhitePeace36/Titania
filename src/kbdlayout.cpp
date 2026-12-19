@@ -241,11 +241,11 @@ static void parse_symbols(const char *text, uint16_t *langs, uint16_t *klids, in
     }
 }
 
-static __attribute__((noinline)) void log_keymap_hdr(const char *hdr, xkb_layout_index_t ng)
+static __attribute__((noinline, cold)) void log_keymap_hdr(const char *hdr, xkb_layout_index_t ng)
 {
     tt_log("kbdlayout: install_keymap symbols=\"%s\" ng=%u\n", hdr[0] ? hdr : "<none>", (unsigned)ng);
 }
-static __attribute__((noinline)) void log_layout(const Layout *l)
+static __attribute__((noinline, cold)) void log_layout(const Layout *l)
 {
     auto ch = [](uint8_t vk) -> char { return (vk >= 0x20 && vk < 0x7F) ? (char)vk : '.'; };
     tt_log("kbdlayout: grp=%u lang=0x%04X klid=%08X hkl=%p fam=%d altgr=%d "

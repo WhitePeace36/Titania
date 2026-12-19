@@ -1167,7 +1167,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->up_pos = 0;
     bool ok = tt_http_start(r);
     pthread_mutex_unlock(&r->start_mu);
-    if (!ok) { tt_log("WinHTTP: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_WINHTTP(4)); return false; }
+    if (!ok) { TT_TRACE("WinHTTP: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_WINHTTP(4)); return false; }
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }

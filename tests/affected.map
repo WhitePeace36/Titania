@@ -4765,3 +4765,25 @@ src/listview.cpp          ^wave_1269_quad_ui_controls\b
 tests/wave_1272_diskdev_vol_open.c ^wave_1272_diskdev_vol_open\b
 src/diskdev.cpp           ^wave_1272_diskdev_vol_open\b
 src/steam.cpp             ^wave_1272_diskdev_vol_open\b
+# wave_1271_zero_cost_logging: zero-cost debug-off logging, TITANIA_RELAY=0, TITANIA_MILESTONES=1
+tests/wave_1271_zero_cost_logging.c ^wave_1271_zero_cost_logging\b
+include/titania.h         ^wave_1271_zero_cost_logging\b
+src/process.cpp           ^wave_1271_zero_cost_logging\b
+src/sync.cpp              ^wave_1271_zero_cost_logging\b
+src/ntdll_trace_ext.cpp   ^wave_1271_zero_cost_logging\b
+src/ntdll_rtl_ext.cpp     ^wave_1271_zero_cost_logging\b
+src/advapi32_sec_audit_ext.cpp ^wave_1271_zero_cost_logging\b
+src/winspool_ext.cpp      ^wave_1271_zero_cost_logging\b
+src/dwrite_analysis.cpp   ^wave_1271_zero_cost_logging\b
+src/ws2_32_sock.cpp       ^wave_1271_zero_cost_logging\b
+src/schannel.cpp          ^wave_1271_zero_cost_logging\b
+src/user32_input.cpp      ^wave_1271_zero_cost_logging\b
+src/user32_events.cpp     ^wave_1271_zero_cost_logging\b
+src/cursoricon.cpp        ^wave_1271_zero_cost_logging\b
+src/kbdlayout.cpp         ^wave_1271_zero_cost_logging\b
+src/ntdll.cpp             ^wave_1271_zero_cost_logging\b
+src/winhttp.cpp           ^wave_1271_zero_cost_logging\b
+src/wininet.cpp           ^wave_1271_zero_cost_logging\b
+src/xinput.cpp            ^wave_1271_zero_cost_logging\b
+src/loader_api.cpp        ^wave_1271_zero_cost_logging\b
+src/loader.cpp            ^wave_1271_zero_cost_logging\b

@@ -1297,6 +1297,17 @@ wayland_tests() {  # compositor-label
         sh -c "out=\$(TITANIA_STRICT=1 TITANIA_COMMIT_PACING=both ../titania wave_970.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_970 OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_970 DONE"
     run "wave_1234_vk_resize_suboptimal on Wayland (AoE IV fullscreen resize: local Vulkan swapchain VK_SUBOPTIMAL_KHR on resize, VK_SUCCESS after recreate & when minimized/0x0)" "WAVE_1234 DONE" \
         sh -c "out=\$(TITANIA_STRICT=1 ../titania wave_1234_vk_resize_suboptimal.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_1234 OK\|WAVE_1234 SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_1234 DONE"
+    run "wave_1271_zero_cost_logging on Wayland (TITANIA_MILESTONES=1 emits window/GDI milestones; TITANIA_MILESTONES=0/unset emits none)" "WAVE_1271_WL OK" sh -c '
+        ok=1
+        o_on=$(env -u TITANIA_DEBUG TITANIA_MILESTONES=1 ../titania wave_1271_zero_cost_logging.exe milestone 2>&1 | tr -d "\r")
+        printf "%s\n" "$o_on" | grep -q "^WAVE_1271_MILESTONE OK$" || ok=0
+        printf "%s\n" "$o_on" | grep -q "milestone: window" || ok=0
+        printf "%s\n" "$o_on" | grep -q "milestone: frame (GDI)" || ok=0
+        o_off=$(env -u TITANIA_DEBUG TITANIA_MILESTONES=0 ../titania wave_1271_zero_cost_logging.exe milestone 2>&1 | tr -d "\r")
+        printf "%s\n" "$o_off" | grep -q "^WAVE_1271_MILESTONE OK$" || ok=0
+        if printf "%s\n" "$o_off" | grep -q "milestone:"; then ok=0; fi
+        if [ "$ok" = 1 ]; then echo "WAVE_1271_WL OK"; else printf "ON:\n%s\nOFF:\n%s\n" "$o_on" "$o_off"; fi
+    '
     # bug 282: the second surface's frames are on screen while the first swapchain lives (green), and the
     # first one's again once it presents (blue: the latest presenter is raised)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
@@ -2757,6 +2768,32 @@ run "wave_1272_diskdev_vol_open (Wave 1272: volume RW open, storage/volume IOCTL
         TITANIA_PREFIX="$d/pfx" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" SteamAppId=1808500 \
         TITANIA_UI_LANGUAGE=en-US ../titania wave_1272_diskdev_vol_open.exe --check-lang french || exit 1
     printf "%s\n" "$out"
+'
+run "wave_1271_zero_cost_logging (Wave 1271: zero stderr with TITANIA_DEBUG unset across Sleep(0)/DwmEnableMMCSS/WSASend/WSARecv/RtlDebugPrintTimes/RtlAssert2/CveEventWrite/DelayLoadFailureHook, trace preserved with TITANIA_DEBUG=1, TITANIA_RELAY=0/empty disables relay)" "WAVE_1271 OK" sh -c '
+    rm -f w1271_err_$$.log w1271_dbg_$$.log w1271_r0_$$.log w1271_re_$$.log w1271_r1_$$.log
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_RELAY -u TITANIA_MILESTONES -u TITANIA_LOG WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1271_zero_cost_logging.exe 2>w1271_err_$$.log | tr -d "\r")
+    printf "%s\n" "$o0" | grep -q "^WAVE_1271_BODY OK$" || ok=0
+    [ ! -s w1271_err_$$.log ] || ok=0
+    o1=$(env -u TITANIA_RELAY -u TITANIA_MILESTONES -u TITANIA_LOG TITANIA_DEBUG=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1271_zero_cost_logging.exe 2>w1271_dbg_$$.log | tr -d "\r")
+    printf "%s\n" "$o1" | grep -q "^WAVE_1271_BODY OK$" || ok=0
+    grep -q "DwmEnableMMCSS" w1271_dbg_$$.log || ok=0
+    grep -q "RtlDebugPrintTimes:" w1271_dbg_$$.log || ok=0
+    grep -q "RtlAssert: w1271_expr" w1271_dbg_$$.log || ok=0
+    grep -q "VERIFIER STOP 0x1271" w1271_dbg_$$.log || ok=0
+    grep -q "CveEventWrite: CVE-2026-1271" w1271_dbg_$$.log || ok=0
+    grep -q "delay load failed: nonexistent_w1271.dll!MissingProc" w1271_dbg_$$.log || ok=0
+    env TITANIA_LOG=w1271_r0_$$.log TITANIA_RELAY=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania wave_1271_zero_cost_logging.exe fastfail >/dev/null 2>&1
+    grep -q "__fastfail(0x00000007)" w1271_r0_$$.log || ok=0
+    if grep -q "relay, this thread" w1271_r0_$$.log; then ok=0; fi
+    env TITANIA_LOG=w1271_re_$$.log TITANIA_RELAY= WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania wave_1271_zero_cost_logging.exe fastfail >/dev/null 2>&1
+    grep -q "__fastfail(0x00000007)" w1271_re_$$.log || ok=0
+    if grep -q "relay, this thread" w1271_re_$$.log; then ok=0; fi
+    env TITANIA_LOG=w1271_r1_$$.log TITANIA_RELAY=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania wave_1271_zero_cost_logging.exe fastfail >/dev/null 2>&1
+    grep -q "__fastfail(0x00000007)" w1271_r1_$$.log || ok=0
+    grep -q "relay, this thread" w1271_r1_$$.log || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1271 OK"; else echo "o0=$o0 o1=$o1"; head -n 40 w1271_err_$$.log w1271_dbg_$$.log w1271_r0_$$.log w1271_re_$$.log w1271_r1_$$.log; fi
+    rm -f w1271_err_$$.log w1271_dbg_$$.log w1271_r0_$$.log w1271_re_$$.log w1271_r1_$$.log
 '
 par_flush
 par_flush_serial

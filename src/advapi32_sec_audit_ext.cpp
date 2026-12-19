@@ -2419,12 +2419,14 @@ static WINAPI LONG tt_CveEventWrite(const WCHAR *cve_id, const WCHAR *details)
     if (!safe_read_wstr(cve_id, 1024, id) || id.empty()) return (LONG)ERR_INVALID_PARAMETER_;
     std::u16string det;
     if (details && !safe_read_wstr(details, 4096, det)) return (LONG)ERR_INVALID_PARAMETER_;
-    std::string id_a = tt_u16_to_acp(id);
-    if (!det.empty()) {
-        std::string det_a = tt_u16_to_acp(det);
-        TT_TRACE("CveEventWrite: %s (%s)", id_a.c_str(), det_a.c_str());
-    } else {
-        TT_TRACE("CveEventWrite: %s", id_a.c_str());
+    if (__builtin_expect(tt_debug, 0)) {
+        std::string id_a = tt_u16_to_acp(id);
+        if (!det.empty()) {
+            std::string det_a = tt_u16_to_acp(det);
+            TT_TRACE("CveEventWrite: %s (%s)", id_a.c_str(), det_a.c_str());
+        } else {
+            TT_TRACE("CveEventWrite: %s", id_a.c_str());
+        }
     }
     return (LONG)ERR_SUCCESS_;
 }

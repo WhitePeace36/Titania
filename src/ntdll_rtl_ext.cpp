@@ -2303,6 +2303,7 @@ static WINAPI ULONG tt_RtlGetNtGlobalFlags(void)
 
 static WINAPI void tt_RtlAssert(void *failed_assertion, void *file_name, ULONG line_number, const char *message)
 {
+    if (!__builtin_expect(tt_debug, 0)) return;
     auto safe_copy = [](const void *src, char *dst, size_t cap, const char *fallback) {
         if (!src) { snprintf(dst, cap, "%s", fallback); return; }
         size_t n = 0;
