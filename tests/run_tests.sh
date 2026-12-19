@@ -2658,8 +2658,7 @@ run "wave_1262_vp_recent_sleep_diag (Wave 1262: TITANIA_DEBUG>=1 trace_vp_exec r
     o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1262_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1262_vp_recent_sleep_diag.exe 2>/dev/null | tr -d "\015")
     echo "$o1" | grep -q "^WAVE_1262 OK$" || ok=0
     grep -qE "  vp recent-sleep\[0\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=1$" w1262_1_$$.log || ok=0
-    grep -qE "  vp recent-sleep\[1\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=2$" w1262_1_$$.log || ok=0
-    grep -qE "  vp recent-sleep\[2\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=3$" w1262_1_$$.log || ok=0
+    grep -qE "  vp recent-sleep\[1\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=3 x2$" w1262_1_$$.log || ok=0
     sc0=$(grep -E "  vp sleep-code\[0\] wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ \[-0x80\.\.\+0x40\]: [0-9a-f]{384}$" w1262_1_$$.log | head -n 1)
     sc1=$(grep -E "  vp sleep-code\[1\] wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ \[-0x80\.\.\+0x40\]: [0-9a-f]{384}$" w1262_1_$$.log | head -n 1)
     [ -n "$sc0" ] && [ -n "$sc1" ] || ok=0
@@ -2725,9 +2724,18 @@ run "wave_1265_vp_jmp_chain_diag (Wave 1265/1267: TITANIA_DEBUG>=1 trace_vp_exec
         grep -qE "  vp sleep-chain\[0\] br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 16 B\): 5048b9[0-9a-f]+48890c24c3$" w1265_1_$$.log || ok=0
         grep -qE "  vp sleep-chain\[0\] br\[1\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 8 B\): 9090904883c428c3$" w1265_1_$$.log || ok=0
         grep -qE "  vp sleep-chain\[0\] br\[2\] d=2 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 6 B\): 904883c428c3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp enumwin-chain hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 19 B\): 488b05[0-9a-f]+4885c07410 -> jcc taken=0x[0-9a-f]+ \(0x[0-9a-f]+\) fall=0x[0-9a-f]+ \(0x[0-9a-f]+\) rip\[0x[0-9a-f]+\]=0x[0-9a-f]+->\[0x7,0xcafebabe\] rip\[0x[0-9a-f]+\]=0x[0-9a-f]+$" w1265_1_$$.log || ok=0
+        if grep -qiE "dead1234|beef5678" w1265_1_$$.log; then ok=0; fi
+        grep -qE "  vp enumwin-chain hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): 4883c428c3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp enumwin-chain br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 6 B\): 904883c428c3$" w1265_1_$$.log || ok=0
     else
         grep -qE "  vp sleep-chain\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): 9090c20400$" w1265_1_$$.log || ok=0
+        grep -qE "  vp enumwin-chain hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): 83c8017410 -> jcc taken=0x[0-9a-f]+ \(0x[0-9a-f]+\) fall=0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
+        grep -qE "  vp enumwin-chain hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 1 B\): c3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp enumwin-chain br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 2 B\): 90c3$" w1265_1_$$.log || ok=0
     fi
+    grep -qE "  vp recent-sleep\[0\]: 0x[0-9a-f]+ ms=2$" w1265_1_$$.log || ok=0
+    grep -qE "  vp recent-sleep\[1\]: 0x[0-9a-f]+ ms=1 x12$" w1265_1_$$.log || ok=0
     if grep -q "  vp sleep-chain\[0\] hop\[4\]" w1265_1_$$.log; then ok=0; fi
     if [ "$ok" = 1 ]; then echo "WAVE_1265_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1265_0_$$.log w1265_1_$$.log 2>/dev/null; fi
     rm -f w1265_0_$$.log w1265_1_$$.log

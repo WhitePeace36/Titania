@@ -51,10 +51,11 @@ typedef void (WINAPI *dyn_sleep_t)(DWORD);
 static DWORD WINAPI worker_wrap_and_noaccess(LPVOID arg)
 {
     (void)arg;
-    /* Wrap the 8-entry ring: 10 sleeps with ms = 0..9 -> ring retains ms = 2..9?
-     * Keep ms small (0/1) so test stays fast (<20ms): 9 calls of Sleep(0) + 1 Sleep(1). */
-    for (DWORD i = 0; i < 9; i++)
+    /* Wrap the 8-entry ring: alternate two distinct sites (10 non-coalesced entries) + 1 thunk. */
+    for (DWORD i = 0; i < 5; i++) {
         sleep_site_a(0);
+        sleep_site_b(0, FALSE);
+    }
     sleep_site_b(1, FALSE);
 
     /* Dynamic executable thunk that calls Sleep(0), then becomes PAGE_NOACCESS before VP */

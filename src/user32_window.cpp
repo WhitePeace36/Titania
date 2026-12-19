@@ -1728,8 +1728,11 @@ typedef BOOL (WINAPI *wndenum_fn)(HWND, LPARAM);
 /* the callbacks run without win_lock on a snapshot; windows destroyed meanwhile are skipped */
 /* the callbacks run without win_lock on a snapshot; windows destroyed meanwhile are skipped. Other
  * processes' top-level windows follow this process's own (Windows lists all of the desktop's). */
+extern WINAPI __attribute__((noinline, cold)) void tt_diag_record_enumwin_caller(const void *ra);
 static WINAPI BOOL tt_EnumWindows(wndenum_fn fn, LPARAM lp)
 {
+    if (__builtin_expect(tt_debug >= 1, 0))
+        tt_diag_record_enumwin_caller(__builtin_return_address(0));
     std::vector<HWND> list;
     pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
     size_t local = list.size();

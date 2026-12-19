@@ -2245,11 +2245,13 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL
 struct tt_sleep_trace_rec {
     const void *pc;
     uint32_t ms;
+    uint32_t repeat;
 };
 static constexpr size_t TT_SLEEP_RING_CAP = 8;
 struct tt_sleep_ring {
     tt_sleep_trace_rec ent[TT_SLEEP_RING_CAP];
     uint64_t count;
+    const void *last_enumwin_pc;
 };
 static pthread_key_t g_sleep_ring_key;
 static pthread_once_t g_sleep_ring_once = PTHREAD_ONCE_INIT;
@@ -2261,23 +2263,54 @@ static void sleep_ring_key_init(void)
         __atomic_store_n(&g_sleep_ring_ready, 1, __ATOMIC_RELEASE);
 }
 
+static __attribute__((cold)) tt_sleep_ring *sleep_ring_get_or_alloc(void)
+{
+    pthread_once(&g_sleep_ring_once, sleep_ring_key_init);
+    if (!__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return nullptr;
+    tt_sleep_ring *r = (tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
+    if (!r) {
+        r = (tt_sleep_ring *)calloc(1, sizeof *r);
+        if (!r) return nullptr;
+        if (pthread_setspecific(g_sleep_ring_key, r) != 0) { free(r); return nullptr; }
+    }
+    return r;
+}
+
 static WINAPI __attribute__((noinline, cold)) void trace_sleep_caller(const void *ra, DWORD ms)
 {
     const void *pc = tt_sud_unwrap_caller(ra);
     if (!pc || tt_code_is_titania(pc)) return;
-    pthread_once(&g_sleep_ring_once, sleep_ring_key_init);
-    if (!__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return;
-    tt_sleep_ring *r = (tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
-    if (!r) {
-        r = (tt_sleep_ring *)calloc(1, sizeof *r);
-        if (!r) return;
-        if (pthread_setspecific(g_sleep_ring_key, r) != 0) { free(r); return; }
+    tt_sleep_ring *r = sleep_ring_get_or_alloc();
+    if (!r) return;
+    if (r->count > 0) {
+        tt_sleep_trace_rec &last = r->ent[(r->count - 1) & (TT_SLEEP_RING_CAP - 1)];
+        if (last.pc == pc) {
+            if (last.repeat != UINT32_MAX) last.repeat++;
+            last.ms = (uint32_t)ms;
+            return;
+        }
     }
-    r->ent[r->count & (TT_SLEEP_RING_CAP - 1)] = { pc, (uint32_t)ms };
+    r->ent[r->count & (TT_SLEEP_RING_CAP - 1)] = { pc, (uint32_t)ms, 1u };
     r->count++;
 }
 
-size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, size_t cap)
+WINAPI __attribute__((noinline, cold)) void tt_diag_record_enumwin_caller(const void *ra)
+{
+    const void *pc = tt_sud_unwrap_caller(ra);
+    if (!pc || tt_code_is_titania(pc)) return;
+    tt_sleep_ring *r = sleep_ring_get_or_alloc();
+    if (!r) return;
+    r->last_enumwin_pc = pc;
+}
+
+const void *tt_diag_last_enumwin_caller(void)
+{
+    if (!__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return nullptr;
+    const tt_sleep_ring *r = (const tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
+    return r ? r->last_enumwin_pc : nullptr;
+}
+
+size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, uint32_t *repeats, size_t cap)
 {
     if (!pcs || !ms || !cap || !__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return 0;
     const tt_sleep_ring *r = (const tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
@@ -2290,6 +2323,7 @@ size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, size_t cap)
         const tt_sleep_trace_rec &e = r->ent[(start + i) & (TT_SLEEP_RING_CAP - 1)];
         pcs[i] = e.pc;
         ms[i] = e.ms;
+        if (repeats) repeats[i] = e.repeat;
     }
     return n;
 }

@@ -3567,14 +3567,19 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         static uint32_t vp_sleep_diag_n;
         if (__atomic_load_n(&vp_sleep_diag_n, __ATOMIC_RELAXED) < 16u &&
             __atomic_fetch_add(&vp_sleep_diag_n, 1u, __ATOMIC_RELAXED) < 16u) {
-            extern size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, size_t cap);
+            extern size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, uint32_t *repeats, size_t cap);
+            extern const void *tt_diag_last_enumwin_caller(void);
             const void *sleep_pcs[8];
             uint32_t sleep_ms[8];
-            size_t nsleep = tt_recent_sleeps_copy(sleep_pcs, sleep_ms, 8);
+            uint32_t sleep_rep[8];
+            size_t nsleep = tt_recent_sleeps_copy(sleep_pcs, sleep_ms, sleep_rep, 8);
             for (size_t i = 0; i < nsleep; i++) {
                 char snm[96];
                 tt_code_name(sleep_pcs[i], snm, sizeof snm);
-                tt_log("  vp recent-sleep[%zu]: %s ms=%u\n", i, snm, (unsigned)sleep_ms[i]);
+                if (sleep_rep[i] > 1)
+                    tt_log("  vp recent-sleep[%zu]: %s ms=%u x%u\n", i, snm, (unsigned)sleep_ms[i], (unsigned)sleep_rep[i]);
+                else
+                    tt_log("  vp recent-sleep[%zu]: %s ms=%u\n", i, snm, (unsigned)sleep_ms[i]);
             }
             auto is_guest_code = [](const void *p) -> bool {
                 if ((uintptr_t)p < 0x10000 || tt_code_is_titania(p)) return false;
@@ -3621,7 +3626,9 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     tt_log("  vp sleep-code[%d] %s [-0x%zx..+0x%zx]: %s\n", j, snm, pre, post, hex);
                 }
             }
-            if (ndist > 0) {
+            const void *enumwin_pc = tt_diag_last_enumwin_caller();
+            bool have_enumwin = enumwin_pc && is_guest_code(enumwin_pc);
+            if (ndist > 0 || have_enumwin) {
 #ifdef __x86_64__
                 auto safe_read_u64 = [](uintptr_t a, uint64_t *out) -> bool {
                     if (a < 0x10000u || a > UINTPTR_MAX - sizeof(uint64_t)) return false;
@@ -3642,14 +3649,11 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     return true;
                 };
 #endif
-                int total_hops = 0;
-                const int MAX_TOTAL_HOPS = 112;
                 const int MAX_DEPTH = 6;
-                for (int s = 0; s < ndist && total_hops < MAX_TOTAL_HOPS; s++) {
+                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget) {
                     uintptr_t visited[128];
                     int nvis = 0;
-                    int s_limit = total_hops + (s == 0 ? 96 : 16);
-                    if (s_limit > MAX_TOTAL_HOPS) s_limit = MAX_TOTAL_HOPS;
+                    int used_hops = 0;
                     struct wl_item { uintptr_t pc; int depth; };
                     wl_item wl[32];
                     int wl_head = 0, wl_tail = 0;
@@ -3670,14 +3674,14 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                         uintptr_t movabs_tgts[2] = {};
                         int nmovabs = 0;
 #endif
-                        for (int hop = 0; hop < max_hops && total_hops < s_limit && cur; hop++) {
+                        for (int hop = 0; hop < max_hops && used_hops < budget && cur; hop++) {
                             if (is_visited(cur) || nvis >= 128 || !is_guest_code((const void *)cur)) break;
                             unsigned char blk[48];
                             uintptr_t bbase = 0;
                             size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
                             if (!got || bbase != cur) break;
                             visited[nvis++] = cur;
-                            total_hops++;
+                            used_hops++;
                             size_t pos = 0;
                             uint8_t stop_kind = VP_DEC_NORM;
                             uintptr_t next = 0, jcc_taken = 0;
@@ -3711,11 +3715,21 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                         sym[0] = '\0';
                                         if (rval >= 0x10000u)
                                             tt_code_name((const void *)(uintptr_t)rval, sym, sizeof sym);
-                                        int w = (sym[0] && strchr(sym, '+'))
-                                            ? snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
-                                                       " rip[0x%lx]=0x%lx(%s)", (unsigned long)raddr, (unsigned long)rval, sym)
-                                            : snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
-                                                       " rip[0x%lx]=0x%lx", (unsigned long)raddr, (unsigned long)rval);
+                                        int w;
+                                        if (sym[0] && strchr(sym, '+')) {
+                                            w = snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                         " rip[0x%lx]=0x%lx(%s)", (unsigned long)raddr, (unsigned long)rval, sym);
+                                        } else {
+                                            uint64_t hdr = 0;
+                                            if (rval >= 0x10000u && safe_read_u64((uintptr_t)rval, &hdr))
+                                                w = snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                             " rip[0x%lx]=0x%lx->[0x%x,0x%x]",
+                                                             (unsigned long)raddr, (unsigned long)rval,
+                                                             (unsigned)(uint32_t)hdr, (unsigned)(uint32_t)(hdr >> 32));
+                                            else
+                                                w = snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                             " rip[0x%lx]=0x%lx", (unsigned long)raddr, (unsigned long)rval);
+                                        }
                                         if (w > 0) {
                                             size_t rem = sizeof rip_ann - rpos;
                                             rpos += ((size_t)w < rem) ? (size_t)w : (rem - 1);
@@ -3746,8 +3760,8 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                             if (stop_kind == VP_DEC_NORM && pos == got)
                                 next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
                             char pfx[64], cnm[96], hex[sizeof blk * 2 + 1];
-                            if (br < 0) snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] hop[%d]", s, hop);
-                            else snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] br[%d] d=%d hop[%d]", s, br, depth, hop);
+                            if (br < 0) snprintf(pfx, sizeof pfx, "%s hop[%d]", tag, hop);
+                            else snprintf(pfx, sizeof pfx, "%s br[%d] d=%d hop[%d]", tag, br, depth, hop);
                             tt_code_name((const void *)cur, cnm, sizeof cnm);
                             for (size_t k = 0; k < pos; k++) {
                                 hex[k * 2] = hx[blk[k] >> 4];
@@ -3782,16 +3796,23 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                         (void)last_stop;
 #endif
                     };
-                    walk_chain((uintptr_t)distinct[s], s == 0 ? 32 : 16, -1, 0);
+                    walk_chain(root_pc, root_hops, -1, 0);
                     int br = 0;
-                    while (wl_head < wl_tail && total_hops < s_limit) {
+                    while (wl_head < wl_tail && used_hops < budget) {
                         wl_item it = wl[wl_head++];
                         if (is_visited(it.pc)) continue;
-                        int before = total_hops;
+                        int before = used_hops;
                         walk_chain(it.pc, 16, br, it.depth);
-                        if (total_hops > before) br++;
+                        if (used_hops > before) br++;
                     }
+                };
+                for (int s = 0; s < ndist; s++) {
+                    char tag[32];
+                    snprintf(tag, sizeof tag, "vp sleep-chain[%d]", s);
+                    run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 16, s == 0 ? 96 : 16);
                 }
+                if (have_enumwin)
+                    run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 32, 48);
             }
             uintptr_t gsp = sp;
             uintptr_t saved_bp = 0;

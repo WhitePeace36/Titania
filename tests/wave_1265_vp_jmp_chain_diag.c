@@ -24,9 +24,17 @@
 #include <string.h>
 
 typedef void (WINAPI *dyn_sleep_t)(DWORD);
+typedef void (WINAPI *dyn_void_t)(void);
 #ifdef _WIN64
 typedef uint64_t (WINAPI *dyn_sleep_u64_t)(DWORD);
 #endif
+
+static BOOL WINAPI dummy_enum_cb(HWND hwnd, LPARAM lp)
+{
+    (void)hwnd;
+    (void)lp;
+    return FALSE;
+}
 
 static void write_epilog(uint8_t *dst)
 {
@@ -270,6 +278,113 @@ static DWORD WINAPI worker_ret_bfs_and_rip_sym(LPVOID arg)
 }
 #endif
 
+static DWORD WINAPI worker_coalesce_enumwin_and_heap_hdr(LPVOID arg)
+{
+    uintptr_t sleep_addr = (uintptr_t)arg;
+    HMODULE u32 = LoadLibraryA("user32.dll");
+    uintptr_t enumwin_addr = u32 ? (uintptr_t)(void *)GetProcAddress(u32, "EnumWindows") : 0;
+    if (!enumwin_addr) return 1;
+
+    uint8_t *code_pg = (uint8_t *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t *target = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint32_t *heap_hdr = (uint32_t *)HeapAlloc(GetProcessHeap(), 0, 16);
+    if (!code_pg || !target || !heap_hdr) return 2;
+    heap_hdr[0] = 0x00000007u;
+    heap_hdr[1] = 0xCAFEBABEu;
+    heap_hdr[2] = 0x12345678u;
+    heap_hdr[3] = 0x9ABCDEF0u;
+
+    /* Two distinct Sleep stubs: early_stub (called once, ms=2) and rep_stub (called 12x, ms=1) */
+    uint8_t *early_stub = code_pg + 0x080;
+    size_t cl = write_call_sleep(early_stub, sleep_addr);
+    write_epilog(early_stub + cl);
+
+    uint8_t *rep_stub = code_pg + 0x100;
+    cl = write_call_sleep(rep_stub, sleep_addr);
+    write_epilog(rep_stub + cl);
+
+    /* EnumWindows trampoline: calls EnumWindows(dummy_enum_cb, 0), followed by a branchable chain */
+    uint8_t *ew_thunk = code_pg + 0x200;
+    uintptr_t cb_addr = (uintptr_t)(void *)dummy_enum_cb;
+#ifdef _WIN64
+    uint8_t *guard_pg = code_pg + 0x1000;
+    uint64_t guard_data = 0xDEAD1234BEEF5678ULL;
+    memcpy(guard_pg, &guard_data, sizeof guard_data);
+
+    uint8_t *ptr_heap = code_pg + 0x800;
+    uint8_t *ptr_guard = code_pg + 0x808;
+    uint64_t heap_u64 = (uint64_t)(uintptr_t)heap_hdr;
+    uint64_t guard_u64 = (uint64_t)(uintptr_t)guard_pg;
+    memcpy(ptr_heap, &heap_u64, sizeof heap_u64);
+    memcpy(ptr_guard, &guard_u64, sizeof guard_u64);
+
+    uint8_t *p = ew_thunk;
+    /* sub rsp, 0x28; movabs rcx, cb_addr; xor edx, edx; movabs rax, enumwin_addr; call rax */
+    p[0] = 0x48; p[1] = 0x83; p[2] = 0xEC; p[3] = 0x28; p += 4;
+    p[0] = 0x48; p[1] = 0xB9; memcpy(p + 2, &cb_addr, 8); p += 10;
+    p[0] = 0x31; p[1] = 0xD2; p += 2;
+    p[0] = 0x48; p[1] = 0xB8; memcpy(p + 2, &enumwin_addr, 8); p += 10;
+    p[0] = 0xFF; p[1] = 0xD0; p += 2;
+
+    /* hop0 (19 B): mov rax, [rip+ptr_heap]; mov rdx, [rip+ptr_guard]; test rax, rax; jz +0x10 */
+    p[0] = 0x48; p[1] = 0x8B; p[2] = 0x05;
+    int32_t d_heap = (int32_t)((intptr_t)ptr_heap - (intptr_t)(p + 7));
+    memcpy(p + 3, &d_heap, 4);
+    p += 7;
+    p[0] = 0x48; p[1] = 0x8B; p[2] = 0x15;
+    int32_t d_guard = (int32_t)((intptr_t)ptr_guard - (intptr_t)(p + 7));
+    memcpy(p + 3, &d_guard, 4);
+    p += 7;
+    p[0] = 0x48; p[1] = 0x85; p[2] = 0xC0;          /* test rax, rax */
+    p[3] = 0x74; p[4] = 0x10;                       /* jz +0x10 */
+    p += 5;
+    /* hop1 (fall, 5 B): add rsp, 0x28; ret */
+    write_epilog(p);
+    /* taken (at p + 0x10, 6 B): nop; add rsp, 0x28; ret */
+    p[0x10] = 0x90;
+    write_epilog(p + 0x11);
+#else
+    uint8_t *p = ew_thunk;
+    /* push 0; push cb_addr; mov eax, enumwin_addr; call eax */
+    p[0] = 0x6A; p[1] = 0x00; p += 2;
+    p[0] = 0x68; memcpy(p + 1, &cb_addr, 4); p += 5;
+    p[0] = 0xB8; memcpy(p + 1, &enumwin_addr, 4); p += 5;
+    p[0] = 0xFF; p[1] = 0xD0; p += 2;
+    /* hop0 (5 B): or eax, 1; jz +0x10 */
+    p[0] = 0x83; p[1] = 0xC8; p[2] = 0x01;
+    p[3] = 0x74; p[4] = 0x10;
+    p += 5;
+    /* hop1 (fall, 1 B): ret */
+    p[0] = 0xC3;
+    /* taken (at p + 0x10, 2 B): nop; ret */
+    p[0x10] = 0x90;
+    p[0x11] = 0xC3;
+#endif
+
+    DWORD oldp = 0;
+    if (!VirtualProtect(code_pg, 0x1000, PAGE_EXECUTE_READ, &oldp)) return 3;
+#ifdef _WIN64
+    if (!VirtualProtect(guard_pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp)) return 4;
+#endif
+
+    ((dyn_sleep_t)(void *)early_stub)(2);
+    for (int i = 0; i < 12; i++)
+        ((dyn_sleep_t)(void *)rep_stub)(1);
+    ((dyn_void_t)(void *)ew_thunk)();
+
+    memset(target, 0x90, 0x100);
+    BOOL ok = VirtualProtect(target, 0x1000, PAGE_EXECUTE_READWRITE, &oldp);
+#ifdef _WIN64
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    if (!VirtualQuery(guard_pg, &mbi, sizeof mbi) || !(mbi.Protect & PAGE_GUARD)) ok = FALSE;
+#endif
+    HeapFree(GetProcessHeap(), 0, heap_hdr);
+    VirtualFree(target, 0, MEM_RELEASE);
+    VirtualFree(code_pg, 0, MEM_RELEASE);
+    return ok ? 0 : 5;
+}
+
 int main(void)
 {
     uintptr_t sleep_addr = (uintptr_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
@@ -361,6 +476,18 @@ int main(void)
     CloseHandle(th3);
     if (ec != 0) { printf("FAIL: worker 3 ec=%lu\n", (unsigned long)ec); return 1; }
 #endif
+
+    HANDLE th4 = CreateThread(NULL, 0, worker_coalesce_enumwin_and_heap_hdr, (LPVOID)sleep_addr, 0, NULL);
+    if (!th4) { printf("FAIL: CreateThread 4\n"); return 1; }
+    if (WaitForSingleObject(th4, 10000) != WAIT_OBJECT_0) {
+        printf("FAIL: worker 4 timeout\n");
+        CloseHandle(th4);
+        return 1;
+    }
+    ec = 99;
+    GetExitCodeThread(th4, &ec);
+    CloseHandle(th4);
+    if (ec != 0) { printf("FAIL: worker 4 ec=%lu\n", (unsigned long)ec); return 1; }
 
 #ifdef _WIN64
     printf("WAVE_1265 OK x64\n");
