@@ -2743,8 +2743,11 @@ static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d
     if (!u || !safe_a8(u, su) || (n && !safe_a8(n, sn))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return get_cookie(false, su, n ? &sn : nullptr, d, len, f);
 }
-static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len) { return tt_InternetGetCookieExW(u, n, d, len, 0, nullptr); }
-static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *n, char *d, DWORD *len) { return tt_InternetGetCookieExA(u, n, d, len, 0, nullptr); }
+/* InternetGetCookieEx filters by lpszCookieName; InternetGetCookie ignores it (Win11 26100). */
+static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len)
+{ (void)n; return tt_InternetGetCookieExW(u, nullptr, d, len, 0, nullptr); }
+static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *n, char *d, DWORD *len)
+{ (void)n; return tt_InternetGetCookieExA(u, nullptr, d, len, 0, nullptr); }
 
 /* ---- small things ---- */
 template <class C> static BOOL get_last_resp_impl(DWORD *err, C *buf, DWORD *len)

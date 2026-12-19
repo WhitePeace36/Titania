@@ -28,6 +28,7 @@ SPECIAL = {
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
     "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfaceFormats2KHR",
+    "vkGetPhysicalDevicePresentRectanglesKHR",
     "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR",
     "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateDebugUtilsMessengerEXT", "vkDestroyDebugUtilsMessengerEXT",
     # swapchains on this process's windows (vulkan.cpp, bugs 266, 282) and WSI diagnostics

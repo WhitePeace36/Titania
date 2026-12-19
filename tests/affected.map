@@ -4841,3 +4841,10 @@ src/util/tpm.h            ^(wmi|wave_1266_wmi_storage_dg|p3_kernel_sat_445|realg
 src/ntdll_sysinfo.cpp     ^wave_1282_reg_tpm_consistency\b
 src/wmi.cpp               ^wave_1282_reg_tpm_consistency\b
 src/p3_kernel_sat.cpp     ^wave_1282_reg_tpm_consistency\b
+# wave_1283_wininet_vk_conformance: Win11 26100 wininet FormatMessage/InternetGetCookie + vulkan-1 WSI fixes
+tests/wave_1283_wininet_vk_conformance.c ^wave_1283_wininet_vk_conformance\b
+src/formatmsg.cpp         ^wave_1283_wininet_vk_conformance\b
+src/wininet.cpp           ^wave_1283_wininet_vk_conformance\b
+src/vulkan.cpp            ^wave_1283_wininet_vk_conformance\b
+gen/gen_vulkan.py         ^wave_1283_wininet_vk_conformance\b
+gen/gen_vulkan32.py       ^wave_1283_wininet_vk_conformance\b

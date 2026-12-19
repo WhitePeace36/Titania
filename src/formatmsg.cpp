@@ -28,6 +28,114 @@ namespace {
 struct tt_message { DWORD id; const char *text; };
 #include "messages.inc"
 
+/* WinINet / WinHTTP module message table (12000-range IDs; served only for FROM_HMODULE
+ * on wininet.dll / winhttp.dll, never FROM_SYSTEM). Must stay sorted ascending by id. */
+static const tt_message inet_messages[] = {
+    { 12001, "No more Internet handles can be allocated.\r\n" },
+    { 12002, "The operation timed out.\r\n" },
+    { 12003, "The server returned extended information.\r\n" },
+    { 12004, "An internal error occurred in the Internet extensions.\r\n" },
+    { 12005, "The URL is invalid.\r\n" },
+    { 12006, "The URL does not use a recognized protocol.\r\n" },
+    { 12007, "The server name or address could not be resolved.\r\n" },
+    { 12008, "The requested protocol could not be located.\r\n" },
+    { 12009, "The option is invalid.\r\n" },
+    { 12010, "The length is incorrect for the option type.\r\n" },
+    { 12011, "The option value cannot be set.\r\n" },
+    { 12012, "Internet support has been shut down.\r\n" },
+    { 12013, "The user name was not allowed.\r\n" },
+    { 12014, "The password was not allowed.\r\n" },
+    { 12015, "The login request was denied.\r\n" },
+    { 12016, "The requested operation is invalid.\r\n" },
+    { 12017, "The operation was canceled.\r\n" },
+    { 12018, "The supplied handle is the wrong type for the requested operation.\r\n" },
+    { 12019, "The handle is in the wrong state for the requested operation.\r\n" },
+    { 12020, "The request cannot be made on a proxy.\r\n" },
+    { 12021, "The registry value could not be found.\r\n" },
+    { 12022, "The registry parameter was incorrect.\r\n" },
+    { 12023, "Direct Internet access is not available.\r\n" },
+    { 12024, "No context value was supplied.\r\n" },
+    { 12025, "No status callback was supplied.\r\n" },
+    { 12026, "There are outstanding requests.\r\n" },
+    { 12027, "The information format is incorrect.\r\n" },
+    { 12028, "The requested item could not be found.\r\n" },
+    { 12029, "A connection with the server could not be established.\r\n" },
+    { 12030, "The connection with the server was terminated abnormally.\r\n" },
+    { 12031, "The connection with the server was reset.\r\n" },
+    { 12032, "The request must be resent.\r\n" },
+    { 12033, "The proxy request is invalid.\r\n" },
+    { 12034, "User interaction is required to complete the operation.\r\n" },
+    { 12036, "The handle already exists.\r\n" },
+    { 12037, "The date in the certificate is invalid or has expired.\r\n" },
+    { 12038, "The host name in the certificate is invalid or does not match.\r\n" },
+    { 12039, "A redirect request will change a non-secure to a secure connection.\r\n" },
+    { 12040, "A redirect request will change a secure to a non-secure connection.\r\n" },
+    { 12041, "Mixed secure and non-secure content.\r\n" },
+    { 12042, "The form is being submitted over a non-secure connection.\r\n" },
+    { 12043, "The data is being submitted over a non-secure connection.\r\n" },
+    { 12044, "A certificate is required to complete client authentication.\r\n" },
+    { 12045, "The certificate authority is invalid or incorrect.\r\n" },
+    { 12046, "Client authorization is not set up on this computer.\r\n" },
+    { 12047, "The asynchronous thread could not be started.\r\n" },
+    { 12048, "A redirect request changed the scheme.\r\n" },
+    { 12049, "Another thread has a dialog box in progress.\r\n" },
+    { 12050, "The dialog box should be retried.\r\n" },
+    { 12052, "The data being submitted to an SSL connection is being redirected to a non-SSL connection.\r\n" },
+    { 12053, "The request requires a CD-ROM to be inserted.\r\n" },
+    { 12054, "The requested resource requires Fortezza authentication.\r\n" },
+    { 12055, "The SSL certificate contains errors.\r\n" },
+    { 12056, "The SSL certificate was not checked for revocation.\r\n" },
+    { 12057, "It was not possible to connect to the revocation server or a definitive response could not be obtained.\r\n" },
+    { 12060, "HSTS redirect is required.\r\n" },
+    { 12062, "The SSL certificate uses a weak signature.\r\n" },
+    { 12100, "This method cannot be called before Open.\r\n" },
+    { 12101, "This method cannot be called before Send.\r\n" },
+    { 12102, "This method cannot be called after Send.\r\n" },
+    { 12103, "This method cannot be called after Open.\r\n" },
+    { 12110, "There is already an FTP request in progress on this session.\r\n" },
+    { 12111, "The FTP session was terminated.\r\n" },
+    { 12112, "Passive mode is not available on the server.\r\n" },
+    { 12150, "The requested header was not found.\r\n" },
+    { 12151, "The server did not return any headers.\r\n" },
+    { 12152, "The server returned an invalid or unrecognized response.\r\n" },
+    { 12153, "The supplied HTTP header is invalid.\r\n" },
+    { 12154, "The request for an HTTP header is invalid.\r\n" },
+    { 12155, "The HTTP header already exists.\r\n" },
+    { 12156, "The HTTP redirect request failed.\r\n" },
+    { 12157, "An error occurred in the secure channel support.\r\n" },
+    { 12158, "Unable to write the file to the cache.\r\n" },
+    { 12159, "The TCP/IP protocol is not installed.\r\n" },
+    { 12160, "The HTTP request was not redirected.\r\n" },
+    { 12161, "The HTTP cookie requires confirmation.\r\n" },
+    { 12162, "The HTTP cookie was declined by the server.\r\n" },
+    { 12163, "The Internet connection has been lost.\r\n" },
+    { 12164, "The server is unreachable.\r\n" },
+    { 12165, "The proxy server is unreachable.\r\n" },
+    { 12166, "An error occurred in the proxy auto-configuration script.\r\n" },
+    { 12167, "The proxy auto-configuration script could not be downloaded.\r\n" },
+    { 12168, "The HTTP redirect request must be confirmed by the user.\r\n" },
+    { 12169, "The SSL certificate is invalid.\r\n" },
+    { 12170, "The SSL certificate has been revoked.\r\n" },
+    { 12171, "The function failed the security check.\r\n" },
+    { 12172, "WinHTTP is not initialized.\r\n" },
+    { 12173, "The MSN SSPI package is required.\r\n" },
+    { 12174, "The login request was denied.\r\n" },
+    { 12175, "Content decoding failed.\r\n" },
+    { 12176, "The proxy auto-configuration script type is not supported.\r\n" },
+    { 12177, "An error occurred executing the proxy auto-configuration script.\r\n" },
+    { 12178, "The WinHTTP Web Proxy Auto-Discovery Service encountered an error.\r\n" },
+    { 12179, "The certificate is not valid for the requested usage.\r\n" },
+    { 12180, "The Proxy Auto-configuration URL was not found.\r\n" },
+    { 12181, "The number of response headers exceeded the limit.\r\n" },
+    { 12182, "The size of the response headers exceeded the limit.\r\n" },
+    { 12183, "The size of the chunked encoding header exceeded the limit.\r\n" },
+    { 12184, "The response drain size exceeded the limit.\r\n" },
+    { 12185, "The client certificate has no associated private key.\r\n" },
+    { 12186, "The application does not have access to the client certificate private key.\r\n" },
+    { 12187, "A client certificate is required by the proxy.\r\n" },
+    { 12188, "A security error occurred with the proxy server.\r\n" },
+};
+
 constexpr DWORD F_ALLOCATE = 0x100, F_IGNORE = 0x200, F_STRING = 0x400, F_HMODULE = 0x800, F_SYSTEM = 0x1000,
                 F_ARRAY = 0x2000, F_WIDTH = 0xFF;
 constexpr DWORD E_MR_MID_NOT_FOUND = 317, E_RES_TYPE = 1813, E_RES_LANG = 1815, E_NO_WORK = 235,
@@ -144,9 +252,12 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
             /* Non-NULL unregistered handle may be a manually-mapped PE: let FindResourceExW probe it. */
         } else if (loc.builtin) {
             bool nt = !strcmp(loc.name, "ntdll.dll"), sys = !strcmp(loc.name, "kernel32.dll") || !strcmp(loc.name, "kernelbase.dll");
-            if (!nt && !sys) return E_RES_TYPE;
+            bool inet = !strcmp(loc.name, "wininet.dll") || !strcmp(loc.name, "winhttp.dll");
+            if (!nt && !sys && !inet) return E_RES_TYPE;
             if (!english_ok(lang)) return E_RES_LANG;
-            *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
+            *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id)
+                   : inet ? table_find(inet_messages, sizeof inet_messages / sizeof *inet_messages, id)
+                          : system_message(id);
             *ascii_table = true;
             return *ascii ? 0 : E_MR_MID_NOT_FOUND;
         } else if (((uintptr_t)h & 3) == 0) {
@@ -604,7 +715,8 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
             if (type != 11 /* RT_MESSAGETABLE */) return ST_RES_TYPE;
             bool nt = !strcmp(loc.name, "ntdll.dll");
             bool sys = !strcmp(loc.name, "kernel32.dll") || !strcmp(loc.name, "kernelbase.dll");
-            if (!nt && !sys) return ST_RES_TYPE;
+            bool inet = !strcmp(loc.name, "wininet.dll") || !strcmp(loc.name, "winhttp.dll");
+            if (!nt && !sys && !inet) return ST_RES_TYPE;
             if (!english_ok(lang)) return ST_RES_LANG;
             /* Prefer the real in-image .rsrc RT_MESSAGETABLE so returned pointers lie within [hmod, hmod + SizeOfImage) */
             auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
@@ -622,7 +734,9 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
                     return 0;
                 }
             }
-            const char *txt = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, msg_id) : system_message(msg_id);
+            const char *txt = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, msg_id)
+                            : inet ? table_find(inet_messages, sizeof inet_messages / sizeof *inet_messages, msg_id)
+                                   : system_message(msg_id);
             if (!txt) return ST_MSG_NOT_FOUND;
             const MESSAGE_RESOURCE_ENTRY_ *ent = builtin_message_entry(txt);
             if (!ent) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */

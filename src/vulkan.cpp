@@ -698,6 +698,9 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
     /* Windows ICDs never return maxImageCount == 0 (Mesa Wayland WSI's "unlimited"); apps and FSR3
      * comparing against maxImageCount without a > 0 guard fail every frame and recreate (Wine win32u) */
     if (!c->maxImageCount) c->maxImageCount = c->minImageCount > 16 ? c->minImageCount : 16;
+    /* Win32 WSI advertises only VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR (Wayland adds PRE_MULTIPLIED) */
+    if (c->supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+        c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (c->currentExtent.width != 0xFFFFFFFFu) return;
     HWND hwnd = NULL;
     pthread_mutex_lock(&vk_lock);
@@ -758,37 +761,81 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2
     }
     return r;
 }
-/* Windows drivers report B8G8R8A8_UNORM + SRGB_NONLINEAR first; Wayland drivers often lead with an
- * _SRGB format, so move B8G8R8A8_UNORM to index 0 to match Windows (Wine win32u parity). */
-static bool is_win_default_surface_format(const VkSurfaceFormatKHR &f)
+/* Windows drivers report B8G8R8A8_UNORM + SRGB_NONLINEAR at [0] and B8G8R8A8_SRGB + SRGB_NONLINEAR
+ * at [1]; Wayland/headless drivers often order R8G8B8A8 or _SRGB first (Wine win32u / Win11 parity). */
+static bool is_win_surface_format(const VkSurfaceFormatKHR &f, VkFormat fmt)
 {
-    return f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    return f.format == fmt && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 }
 static void sort_surface_formats(VkSurfaceFormatKHR *fmts, uint32_t count)
 {
-    if (!count || is_win_default_surface_format(fmts[0])) return;
-    for (uint32_t i = 1; i < count; i++) {
-        if (is_win_default_surface_format(fmts[i])) {
-            VkSurfaceFormatKHR f = fmts[i];
-            memmove(fmts + 1, fmts, i * sizeof *fmts);
-            fmts[0] = f;
-            return;
+    static const VkFormat pref[2] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+    uint32_t dst = 0;
+    for (uint32_t p = 0; p < 2 && dst < count; p++) {
+        for (uint32_t i = dst; i < count; i++) {
+            if (is_win_surface_format(fmts[i], pref[p])) {
+                if (i != dst) {
+                    VkSurfaceFormatKHR f = fmts[i];
+                    memmove(fmts + dst + 1, fmts + dst, (i - dst) * sizeof *fmts);
+                    fmts[dst] = f;
+                }
+                dst++;
+                break;
+            }
         }
     }
 }
 static void sort_surface_formats2(VkSurfaceFormat2KHR *fmts, uint32_t count)
 {
-    if (!count || is_win_default_surface_format(fmts[0].surfaceFormat)) return;
     /* extension structs are filled per entry: preserve host order if any are chained */
     for (uint32_t i = 0; i < count; i++) if (fmts[i].pNext) return;
-    for (uint32_t i = 1; i < count; i++) {
-        if (is_win_default_surface_format(fmts[i].surfaceFormat)) {
-            VkSurfaceFormat2KHR f = fmts[i];
-            memmove(fmts + 1, fmts, i * sizeof *fmts);
-            fmts[0] = f;
-            return;
+    static const VkFormat pref[2] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+    uint32_t dst = 0;
+    for (uint32_t p = 0; p < 2 && dst < count; p++) {
+        for (uint32_t i = dst; i < count; i++) {
+            if (is_win_surface_format(fmts[i].surfaceFormat, pref[p])) {
+                if (i != dst) {
+                    VkSurfaceFormat2KHR f = fmts[i];
+                    memmove(fmts + dst + 1, fmts + dst, (i - dst) * sizeof *fmts);
+                    fmts[dst] = f;
+                }
+                dst++;
+                break;
+            }
         }
     }
+}
+/* Mesa Wayland/headless WSI returns {0,0,0xFFFFFFFF,0xFFFFFFFF} for present rectangles;
+ * Windows WSI returns the surface HWND's client rect (or 0x0 if NULL/destroyed). */
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkRect2D *rects)
+{
+    PFN_vkGetPhysicalDevicePresentRectanglesKHR real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDevicePresentRectanglesKHR, __ATOMIC_ACQUIRE);
+    if (!real_fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult r = real_fn(pd, s, n, rects);
+    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && n && rects) {
+        HWND hwnd = surface_hwnd(s);
+        uint32_t cw = 0, ch = 0;
+        tt_window *w = tt_window_get(hwnd);
+        tt_xwin_info xi;
+        if (w) {
+            int rw = w->client.right - w->client.left, rh = w->client.bottom - w->client.top;
+            if (rw > 0) cw = (uint32_t)rw;
+            if (rh > 0) ch = (uint32_t)rh;
+        } else if (hwnd && tt_xwin_query(hwnd, &xi)) {
+            int rw = xi.client.right - xi.client.left, rh = xi.client.bottom - xi.client.top;
+            if (rw > 0) cw = (uint32_t)rw;
+            if (rh > 0) ch = (uint32_t)rh;
+        }
+        for (uint32_t i = 0; i < *n; i++) {
+            if (rects[i].extent.width == 0xFFFFFFFFu || rects[i].extent.height == 0xFFFFFFFFu) {
+                rects[i].offset.x = 0;
+                rects[i].offset.y = 0;
+                rects[i].extent.width = cw;
+                rects[i].extent.height = ch;
+            }
+        }
+    }
+    return r;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *fmts)
 {
