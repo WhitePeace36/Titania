@@ -3187,11 +3187,24 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
 }
 /* Minimal x86/x64 instruction length & branch decoder for TITANIA_DEBUG trace_vp_exec jump chains.
  * shortcut: covers common ALU/MOV/LEA/CMP/TEST/PUSH/POP/NOP/SSE/JMP/JCC/CALL/RET opcodes; stops cleanly on VEX/x87/exotic ops. */
-enum : uint8_t { VP_DEC_NORM = 0, VP_DEC_JMP = 1, VP_DEC_JCC = 2, VP_DEC_TERM = 3, VP_DEC_MORE = 4, VP_DEC_UNK = 5 };
-static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, size_t avail, size_t *len_out, int64_t *rel_out)
+enum : uint8_t { VP_DEC_NORM = 0, VP_DEC_JMP = 1, VP_DEC_JCC = 2, VP_DEC_TERM = 3, VP_DEC_MORE = 4, VP_DEC_UNK = 5, VP_DEC_IND_JMP = 6 };
+struct vp_dec_info {
+    int64_t rel;
+#ifdef __x86_64__
+    int32_t rip_disp;
+    uint64_t movabs_imm;
+    bool has_rip;
+    bool has_movabs;
+#endif
+};
+static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, size_t avail, size_t *len_out, vp_dec_info *info)
 {
+    *info = {};
     size_t i = 0;
     bool op16 = false, addr_ovr = false, rex_w = false;
+#ifdef __x86_64__
+    bool is_movabs = false;
+#endif
     while (i < avail && i < 15u) {
         uint8_t b = p[i];
         if (b == 0x66u) { op16 = true; i++; }
@@ -3233,6 +3246,12 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
             size_t disp = (mod == 1u) ? 1u : ((mod == 2u || (mod == 0u && base == 5u)) ? 4u : 0u);
             if (i + disp > 15u) return VP_DEC_UNK;
             if (disp > avail - i) return VP_DEC_MORE;
+#ifdef __x86_64__
+            if (mod == 0u && rm == 5u && !addr_ovr) {
+                info->has_rip = true;
+                info->rip_disp = (int32_t)tt_rd32_le(p + i);
+            }
+#endif
             i += disp;
         }
         return VP_DEC_NORM;
@@ -3302,7 +3321,7 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
         else if (op == 0xF6u) { if (modrm_reg <= 1u) imm = 1u; }
         else if (op == 0xF7u) { if (modrm_reg <= 1u) imm = imm_z; }
         else if (op == 0xFEu) { if (modrm_reg > 1u) return VP_DEC_UNK; }
-        else { if (modrm_reg == 7u) return VP_DEC_UNK; if (modrm_reg == 4u || modrm_reg == 5u) kind = VP_DEC_TERM; }
+        else { if (modrm_reg == 7u) return VP_DEC_UNK; if (modrm_reg == 4u) kind = VP_DEC_IND_JMP; else if (modrm_reg == 5u) kind = VP_DEC_TERM; }
     } else if (op >= 0xA0u && op <= 0xA3u) {
 #ifdef __x86_64__
         imm = addr_ovr ? 4u : 8u;
@@ -3311,6 +3330,9 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
 #endif
     } else if (op >= 0xB8u && op <= 0xBFu) {
         imm = rex_w ? 8u : (op16 ? 2u : 4u);
+#ifdef __x86_64__
+        if (rex_w) is_movabs = true;
+#endif
     } else if (op == 0xC2u || op == 0xCAu) {
         kind = VP_DEC_TERM; imm = 2u;
     } else if (op == 0xC3u || op == 0xCBu || op == 0xCCu) {
@@ -3334,11 +3356,17 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
     if (rel_sz) {
         if (i + rel_sz > 15u) return VP_DEC_UNK;
         if (rel_sz > avail - i) return VP_DEC_MORE;
-        *rel_out = (rel_sz == 1u) ? (int64_t)(int8_t)p[i] : (int64_t)(int32_t)tt_rd32_le(p + i);
+        info->rel = (rel_sz == 1u) ? (int64_t)(int8_t)p[i] : (int64_t)(int32_t)tt_rd32_le(p + i);
         i += rel_sz;
     } else if (imm) {
         if (i + imm > 15u) return VP_DEC_UNK;
         if (imm > avail - i) return VP_DEC_MORE;
+#ifdef __x86_64__
+        if (is_movabs) {
+            info->has_movabs = true;
+            info->movabs_imm = tt_rd64_le(p + i);
+        }
+#endif
         i += imm;
     }
     *len_out = i;
@@ -3592,66 +3620,154 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 }
             }
             if (ndist > 0) {
-                uintptr_t visited[32];
-                int nvis = 0;
-                uintptr_t cur = (uintptr_t)distinct[0];
-                for (int hop = 0; hop < 32 && cur; hop++) {
-                    bool seen = false;
-                    for (int v = 0; v < nvis; v++) if (visited[v] == cur) { seen = true; break; }
-                    if (seen || !is_guest_code((const void *)cur)) break;
-                    visited[nvis++] = cur;
-                    unsigned char blk[48];
-                    uintptr_t bbase = 0;
-                    size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
-                    if (!got || bbase != cur) break;
-                    size_t pos = 0;
-                    uint8_t stop_kind = VP_DEC_NORM;
-                    uintptr_t next = 0, jcc_taken = 0;
-                    while (pos < got) {
-                        size_t ilen = 0;
-                        int64_t rel = 0;
-                        uint8_t k = vp_decode_insn(blk + pos, got - pos, &ilen, &rel);
-                        if (k == VP_DEC_NORM) { pos += ilen; continue; }
-                        if (k == VP_DEC_JMP || k == VP_DEC_JCC) {
-                            pos += ilen;
-                            uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
-                            uintptr_t target = fall + (uintptr_t)(intptr_t)rel;
-                            stop_kind = k;
-                            if (k == VP_DEC_JMP) next = target;
-                            else { jcc_taken = target; next = fall; }
-                            break;
+#ifdef __x86_64__
+                auto safe_read_u64 = [](uintptr_t a, uint64_t *out) -> bool {
+                    if (a < 0x10000u || a > UINTPTR_MAX - sizeof(uint64_t)) return false;
+                    auto pg_ok = [](uintptr_t pg) -> bool {
+                        MEMORY_BASIC_INFORMATION mbi = {};
+                        DWORD err = 0;
+                        if (!tt_virtual_query((const void *)pg, &mbi, sizeof mbi, &err)) return false;
+                        return mbi.State == MEM_COMMIT && !(mbi.Protect & 0x100u) && (mbi.Protect & 0xEEu);
+                    };
+                    if (!pg_ok(a)) return false;
+                    if (((a + sizeof(uint64_t) - 1u) ^ a) & ~(uintptr_t)0xFFFu) {
+                        if (!pg_ok(a + sizeof(uint64_t) - 1u)) return false;
+                    }
+                    uint64_t v = 0;
+                    struct iovec lv = { &v, sizeof v }, rv = { (void *)a, sizeof v };
+                    if (process_vm_readv(getpid(), &lv, 1, &rv, 1, 0) != (ssize_t)sizeof v) return false;
+                    *out = v;
+                    return true;
+                };
+#endif
+                int total_hops = 0;
+                const int MAX_TOTAL_HOPS = 64;
+                for (int s = 0; s < ndist && total_hops < MAX_TOTAL_HOPS; s++) {
+                    uintptr_t visited[64];
+                    int nvis = 0;
+                    int s_limit = (s == 0 && ndist > 1) ? 48 : MAX_TOTAL_HOPS;
+                    auto walk_chain = [&](uintptr_t start_pc, int max_hops, int arm,
+                                          uintptr_t *movabs_out, int *nmovabs_out) -> uint8_t {
+#ifndef __x86_64__
+                        (void)movabs_out;
+                        (void)nmovabs_out;
+#endif
+                        uintptr_t cur = start_pc;
+                        uint8_t last_stop = VP_DEC_NORM;
+                        for (int hop = 0; hop < max_hops && total_hops < s_limit && cur; hop++) {
+                            bool seen = false;
+                            for (int v = 0; v < nvis; v++) if (visited[v] == cur) { seen = true; break; }
+                            if (seen || nvis >= 64 || !is_guest_code((const void *)cur)) break;
+                            unsigned char blk[48];
+                            uintptr_t bbase = 0;
+                            size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
+                            if (!got || bbase != cur) break;
+                            visited[nvis++] = cur;
+                            total_hops++;
+                            size_t pos = 0;
+                            uint8_t stop_kind = VP_DEC_NORM;
+                            uintptr_t next = 0, jcc_taken = 0;
+                            char rip_ann[128];
+                            rip_ann[0] = '\0';
+#ifdef __x86_64__
+                            size_t rpos = 0;
+                            int nrip = 0;
+#endif
+                            while (pos < got) {
+                                size_t ilen = 0;
+                                vp_dec_info d = {};
+                                uint8_t k = vp_decode_insn(blk + pos, got - pos, &ilen, &d);
+                                if (k == VP_DEC_MORE && pos > 0) {
+                                    next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+                                    break;
+                                }
+                                if (k == VP_DEC_MORE || k == VP_DEC_UNK) {
+                                    pos = got;
+                                    stop_kind = VP_DEC_UNK;
+                                    break;
+                                }
+                                pos += ilen;
+                                uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+#ifdef __x86_64__
+                                if (d.has_rip && nrip < 2 && fall) {
+                                    uintptr_t raddr = fall + (uintptr_t)(intptr_t)d.rip_disp;
+                                    uint64_t rval = 0;
+                                    if (safe_read_u64(raddr, &rval)) {
+                                        int w = snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                         " rip[0x%lx]=0x%lx", (unsigned long)raddr, (unsigned long)rval);
+                                        if (w > 0 && rpos + (size_t)w < sizeof rip_ann) rpos += (size_t)w;
+                                        nrip++;
+                                    }
+                                }
+                                if (d.has_movabs && movabs_out && nmovabs_out) {
+                                    uintptr_t mv = (uintptr_t)d.movabs_imm;
+                                    if (is_guest_code((const void *)mv)) {
+                                        int nm = *nmovabs_out;
+                                        if (nm == 0) { movabs_out[0] = mv; *nmovabs_out = 1; }
+                                        else if (nm == 1) { if (movabs_out[0] != mv) { movabs_out[1] = mv; *nmovabs_out = 2; } }
+                                        else if (movabs_out[1] != mv) { movabs_out[0] = movabs_out[1]; movabs_out[1] = mv; }
+                                    }
+                                }
+#endif
+                                if (k == VP_DEC_NORM) continue;
+                                if (k == VP_DEC_JMP || k == VP_DEC_JCC) {
+                                    uintptr_t target = fall ? fall + (uintptr_t)(intptr_t)d.rel : 0;
+                                    stop_kind = k;
+                                    if (k == VP_DEC_JMP) next = target;
+                                    else { jcc_taken = target; next = fall; }
+                                    break;
+                                }
+                                stop_kind = k;
+                                break;
+                            }
+                            if (stop_kind == VP_DEC_NORM && pos == got)
+                                next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+                            char pfx[48], cnm[96], hex[sizeof blk * 2 + 1];
+                            if (arm < 0) snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] hop[%d]", s, hop);
+                            else snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] arm[%d] hop[%d]", s, arm, hop);
+                            tt_code_name((const void *)cur, cnm, sizeof cnm);
+                            for (size_t k = 0; k < pos; k++) {
+                                hex[k * 2] = hx[blk[k] >> 4];
+                                hex[k * 2 + 1] = hx[blk[k] & 0xF];
+                            }
+                            hex[pos * 2] = '\0';
+                            if (stop_kind == VP_DEC_JMP) {
+                                char tnm[96];
+                                tt_code_name((const void *)next, tnm, sizeof tnm);
+                                tt_log("  %s %s (0x%lx, %zu B): %s -> jmp %s (0x%lx)%s\n",
+                                       pfx, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)next, rip_ann);
+                            } else if (stop_kind == VP_DEC_JCC) {
+                                char tnm[96], fnm[96];
+                                tt_code_name((const void *)jcc_taken, tnm, sizeof tnm);
+                                tt_code_name((const void *)next, fnm, sizeof fnm);
+                                tt_log("  %s %s (0x%lx, %zu B): %s -> jcc taken=%s (0x%lx) fall=%s (0x%lx)%s\n",
+                                       pfx, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)jcc_taken, fnm, (unsigned long)next, rip_ann);
+                            } else {
+                                tt_log("  %s %s (0x%lx, %zu B): %s%s\n",
+                                       pfx, cnm, (unsigned long)cur, pos, hex, rip_ann);
+                            }
+                            last_stop = stop_kind;
+                            cur = next;
                         }
-                        if (k == VP_DEC_TERM) { pos += ilen; stop_kind = k; break; }
-                        if (k == VP_DEC_MORE && pos > 0) { next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0; break; }
-                        pos = got;
-                        stop_kind = VP_DEC_UNK;
-                        break;
+                        return last_stop;
+                    };
+                    uintptr_t movabs_tgts[2] = {};
+                    int nmovabs = 0;
+                    uint8_t end_kind = walk_chain((uintptr_t)distinct[s], s == 0 ? 32 : 16, -1, movabs_tgts, &nmovabs);
+#ifdef __x86_64__
+                    if (end_kind == VP_DEC_IND_JMP && nmovabs > 0) {
+                        for (int a = 0; a < nmovabs && total_hops < s_limit; a++) {
+                            int rem = s_limit - total_hops;
+                            int amax = rem / (nmovabs - a);
+                            if (amax > 16) amax = 16;
+                            if (amax > 0) walk_chain(movabs_tgts[a], amax, a, nullptr, nullptr);
+                        }
                     }
-                    if (stop_kind == VP_DEC_NORM && pos == got)
-                        next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
-                    char cnm[96], hex[sizeof blk * 2 + 1];
-                    tt_code_name((const void *)cur, cnm, sizeof cnm);
-                    for (size_t k = 0; k < pos; k++) {
-                        hex[k * 2] = hx[blk[k] >> 4];
-                        hex[k * 2 + 1] = hx[blk[k] & 0xF];
-                    }
-                    hex[pos * 2] = '\0';
-                    if (stop_kind == VP_DEC_JMP) {
-                        char tnm[96];
-                        tt_code_name((const void *)next, tnm, sizeof tnm);
-                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s -> jmp %s (0x%lx)\n",
-                               hop, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)next);
-                    } else if (stop_kind == VP_DEC_JCC) {
-                        char tnm[96], fnm[96];
-                        tt_code_name((const void *)jcc_taken, tnm, sizeof tnm);
-                        tt_code_name((const void *)next, fnm, sizeof fnm);
-                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s -> jcc taken=%s (0x%lx) fall=%s (0x%lx)\n",
-                               hop, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)jcc_taken, fnm, (unsigned long)next);
-                    } else {
-                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s\n",
-                               hop, cnm, (unsigned long)cur, pos, hex);
-                    }
-                    cur = next;
+#else
+                    (void)end_kind;
+                    (void)movabs_tgts;
+                    (void)nmovabs;
+#endif
                 }
             }
             uintptr_t gsp = sp;

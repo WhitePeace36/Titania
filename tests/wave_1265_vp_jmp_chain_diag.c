@@ -1,14 +1,22 @@
-/* Wave 1265: TITANIA_DEBUG>=1 trace_vp_exec basic-block jump-chain diagnostic
- * regression test (x64 + i386):
+/* Wave 1265 + Wave 1267: TITANIA_DEBUG>=1 trace_vp_exec basic-block jump-chain,
+ * x64 RIP-relative annotation (PAGE_GUARD-safe), movabs + indirect jmp branch arms,
+ * and distinct[1] second-most-recent Sleep chain regression test (x64 + i386):
  *  1. Dynamic RX trampoline calls Sleep(0) then follows:
  *       hop0: nop; jmp rel32 hop1
  *       hop1: nop; mov eax, 0x90c3ebe9 (embedded e9/eb/c3 in imm32); mov eax, [rsp/esp]; jmp rel8 hop2
  *       hop2: or eax, 1; jz +0x10 (logs both taken and fall)
  *       hop3: epilog + ret (terminates cleanly)
  *     followed by VirtualProtect(..., PAGE_EXECUTE_READWRITE) under TITANIA_DEBUG=1.
- *  2. Worker thread: trampoline with jz -> epilog and fallthrough jmp rel32 back to hop0
+ *  2. Worker thread 1: trampoline with jz -> epilog and fallthrough jmp rel32 back to hop0
  *     verifies visited[] loop detection terminates immediately.
- *  3. Under TITANIA_DEBUG=0, exits cleanly with zero log output.
+ *  3. Worker thread 2: two distinct Sleep(0) sites before VirtualProtect(RWX):
+ *     - site1 (distinct[1]): nop; jmp rel8 +4 -> epilog+ret (both x64 and i386)
+ *     - site2 (distinct[0]): on x64, mov rax, [rip+disp32] (0x1122334455667788) +
+ *       lea rcx, [rip+disp32] (PAGE_GUARD page, must not be read or lifted) +
+ *       movabs rbp, armA; movabs rdx, armB; test rax, rax; cmove rbp, rdx;
+ *       mov [rsp-8], rbp; jmp qword ptr [rsp-8] -> verifies RIP-rel value, PAGE_GUARD
+ *       preservation, and BOTH arm[0] and arm[1] chains!
+ *  4. Under TITANIA_DEBUG=0, exits cleanly with zero log output.
  */
 #include <windows.h>
 #include <stdint.h>
@@ -16,6 +24,9 @@
 #include <string.h>
 
 typedef void (WINAPI *dyn_sleep_t)(DWORD);
+#ifdef _WIN64
+typedef uint64_t (WINAPI *dyn_sleep_u64_t)(DWORD);
+#endif
 
 static void write_epilog(uint8_t *dst)
 {
@@ -78,6 +89,112 @@ static DWORD WINAPI worker_loop_chain(LPVOID arg)
     VirtualFree(target, 0, MEM_RELEASE);
     VirtualFree(code_pg, 0, MEM_RELEASE);
     return ok ? 0 : 3;
+}
+
+static DWORD WINAPI worker_rip_branch_and_distinct(LPVOID arg)
+{
+    uintptr_t sleep_addr = (uintptr_t)arg;
+    uint8_t *code_pg = (uint8_t *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t *target = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!code_pg || !target) return 1;
+
+    /* site1 (becomes distinct[1]): Sleep(0) -> nop; jmp rel8 +4 -> epilog+ret */
+    uint8_t *site1 = code_pg + 0x100;
+    size_t call_len1 = write_call_sleep(site1, sleep_addr);
+    uint8_t *s1_hop0 = site1 + call_len1;
+    static const uint8_t s1_body[7] = { 0x90, 0xEB, 0x04, 0xCC, 0xCC, 0xCC, 0xCC };
+    memcpy(s1_hop0, s1_body, sizeof s1_body);
+    write_epilog(s1_hop0 + sizeof s1_body);
+
+    /* site2 (becomes distinct[0]) */
+    uint8_t *site2 = code_pg + 0x200;
+#ifdef _WIN64
+    uint64_t sentinel = 0x1122334455667788ULL;
+    uint64_t guard_sentinel = 0xDEAD0000BEEF0001ULL;
+    uint8_t *val_slot = code_pg + 0x800;
+    uint8_t *guard_pg = code_pg + 0x1000;
+    memcpy(val_slot, &sentinel, sizeof sentinel);
+    memcpy(guard_pg, &guard_sentinel, sizeof guard_sentinel);
+
+    uint8_t *armA = code_pg + 0x300;
+    static const uint8_t armA_code[13] = {
+        0x90, 0xEB, 0x04, 0xCC, 0xCC, 0xCC, 0xCC,   /* nop; jmp rel8 +4; int3*4 */
+        0x48, 0x83, 0xC4, 0x20, 0x5D, 0xC3          /* add rsp, 0x20; pop rbp; ret */
+    };
+    memcpy(armA, armA_code, sizeof armA_code);
+
+    uint8_t *armB = code_pg + 0x340;
+    static const uint8_t armB_code[8] = {
+        0x90, 0x90,                                 /* nop; nop */
+        0x48, 0x83, 0xC4, 0x20, 0x5D, 0xC3          /* add rsp, 0x20; pop rbp; ret */
+    };
+    memcpy(armB, armB_code, sizeof armB_code);
+
+    uint8_t *p = site2;
+    /* push rbp; sub rsp, 0x20; movabs rax, Sleep; call rax */
+    p[0] = 0x55;
+    p[1] = 0x48; p[2] = 0x83; p[3] = 0xEC; p[4] = 0x20;
+    p[5] = 0x48; p[6] = 0xB8;
+    memcpy(p + 7, &sleep_addr, 8);
+    p[15] = 0xFF; p[16] = 0xD0;
+    p += 17;
+
+    /* mov rax, [rip + disp32] -> val_slot (0x1122334455667788) */
+    p[0] = 0x48; p[1] = 0x8B; p[2] = 0x05;
+    int32_t d_val = (int32_t)((intptr_t)val_slot - (intptr_t)(p + 7));
+    memcpy(p + 3, &d_val, 4);
+    p += 7;
+
+    /* lea rcx, [rip + disp32] -> guard_pg (PAGE_GUARD: must not be read or lifted) */
+    p[0] = 0x48; p[1] = 0x8D; p[2] = 0x0D;
+    int32_t d_grd = (int32_t)((intptr_t)guard_pg - (intptr_t)(p + 7));
+    memcpy(p + 3, &d_grd, 4);
+    p += 7;
+
+    /* movabs rbp, armA; movabs rdx, armB */
+    uintptr_t a_addr = (uintptr_t)armA, b_addr = (uintptr_t)armB;
+    p[0] = 0x48; p[1] = 0xBD; memcpy(p + 2, &a_addr, 8); p += 10;
+    p[0] = 0x48; p[1] = 0xBA; memcpy(p + 2, &b_addr, 8); p += 10;
+
+    /* test rax, rax; cmove rbp, rdx; mov [rsp-8], rbp; jmp qword ptr [rsp-8] */
+    static const uint8_t tail[16] = {
+        0x48, 0x85, 0xC0,                           /* test rax, rax */
+        0x48, 0x0F, 0x44, 0xEA,                     /* cmove rbp, rdx */
+        0x48, 0x89, 0x6C, 0x24, 0xF8,               /* mov [rsp-8], rbp */
+        0xFF, 0x64, 0x24, 0xF8                      /* jmp qword ptr [rsp-8] */
+    };
+    memcpy(p, tail, sizeof tail);
+#else
+    size_t call_len2 = write_call_sleep(site2, sleep_addr);
+    site2[call_len2] = 0x90;
+    site2[call_len2 + 1] = 0x90;
+    write_epilog(site2 + call_len2 + 2);
+#endif
+
+    DWORD oldp = 0;
+    if (!VirtualProtect(code_pg, 0x1000, PAGE_EXECUTE_READ, &oldp)) return 2;
+#ifdef _WIN64
+    if (!VirtualProtect(guard_pg, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp)) return 3;
+#endif
+
+    ((dyn_sleep_t)(void *)site1)(0);
+#ifdef _WIN64
+    uint64_t got_val = ((dyn_sleep_u64_t)(void *)site2)(0);
+    if (got_val != sentinel) return 4;
+#else
+    ((dyn_sleep_t)(void *)site2)(0);
+#endif
+
+    memset(target, 0x90, 0x100);
+    BOOL ok = VirtualProtect(target, 0x1000, PAGE_EXECUTE_READWRITE, &oldp);
+#ifdef _WIN64
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    if (!VirtualQuery(guard_pg, &mbi, sizeof mbi) || !(mbi.Protect & PAGE_GUARD)) ok = FALSE;
+#endif
+    VirtualFree(target, 0, MEM_RELEASE);
+    VirtualFree(code_pg, 0, MEM_RELEASE);
+    return ok ? 0 : 5;
 }
 
 int main(void)
@@ -146,6 +263,22 @@ int main(void)
     CloseHandle(th);
     if (ec != 0) { printf("FAIL: worker ec=%lu\n", (unsigned long)ec); return 1; }
 
-    printf("WAVE_1265 OK\n");
+    HANDLE th2 = CreateThread(NULL, 0, worker_rip_branch_and_distinct, (LPVOID)sleep_addr, 0, NULL);
+    if (!th2) { printf("FAIL: CreateThread 2\n"); return 1; }
+    if (WaitForSingleObject(th2, 10000) != WAIT_OBJECT_0) {
+        printf("FAIL: worker 2 timeout\n");
+        CloseHandle(th2);
+        return 1;
+    }
+    ec = 99;
+    GetExitCodeThread(th2, &ec);
+    CloseHandle(th2);
+    if (ec != 0) { printf("FAIL: worker 2 ec=%lu\n", (unsigned long)ec); return 1; }
+
+#ifdef _WIN64
+    printf("WAVE_1265 OK x64\n");
+#else
+    printf("WAVE_1265 OK i386\n");
+#endif
     return 0;
 }
