@@ -597,9 +597,18 @@ static void test_ext_dot_pipe_vol_and_illformed_utf16(const WCHAR *base)
     CHECK(GetFileAttributesW(L"\\\\.\\C:") == INVALID_FILE_ATTRIBUTES, "GetFileAttributesW(\\\\.\\C:) unexpectedly succeeded");
     SetLastError(0);
     HANDLE hvol = CreateFileW(L"\\\\.\\C:", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-    CHECK(hvol == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED,
-          "CreateFileW(\\\\.\\C:, RW) h=%p err=%lu (want 5)", (void *)hvol, GetLastError());
-    if (hvol != INVALID_HANDLE_VALUE) CloseHandle(hvol);
+    CHECK(hvol != INVALID_HANDLE_VALUE && GetFileType(hvol) == FILE_TYPE_DISK,
+          "CreateFileW(\\\\.\\C:, RW) h=%p err=%lu", (void *)hvol, GetLastError());
+    if (hvol != INVALID_HANDLE_VALUE) {
+        BYTE rb[512]; DWORD nr = 0;
+        SetLastError(0);
+        CHECK(!ReadFile(hvol, rb, sizeof rb, &nr, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+              "ReadFile(\\\\.\\C:) err=%lu (want 5)", GetLastError());
+        SetLastError(0);
+        CHECK(!WriteFile(hvol, rb, sizeof rb, &nr, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+              "WriteFile(\\\\.\\C:) err=%lu (want 5)", GetLastError());
+        CloseHandle(hvol);
+    }
 
     /* Ill-formed UTF-16 unpaired low surrogates round-trip in directory listing */
     WCHAR badname[] = { 0x2e, 0xdc6d, 0xdc73, 0xdc79, 0xdc73, L'0', L'0', L'0', L'1', 0 };

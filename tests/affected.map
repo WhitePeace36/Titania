@@ -4761,3 +4761,7 @@ src/richedit.cpp          ^wave_1269_quad_ui_controls\b
 src/treeview.cpp          ^wave_1269_quad_ui_controls\b
 src/dwrite_layout.cpp     ^wave_1269_quad_ui_controls\b
 src/listview.cpp          ^wave_1269_quad_ui_controls\b
+# wave_1272_diskdev_vol_open: volume device GENERIC_READ|WRITE open, volume/storage IOCTLs, Steam Language key
+tests/wave_1272_diskdev_vol_open.c ^wave_1272_diskdev_vol_open\b
+src/diskdev.cpp           ^wave_1272_diskdev_vol_open\b
+src/steam.cpp             ^wave_1272_diskdev_vol_open\b

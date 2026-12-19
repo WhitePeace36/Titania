@@ -871,7 +871,17 @@ static void disk(void)
     DWORD drives = GetLogicalDrives(); int missing = 0;
     for (int d = 3; d < 25; d++) if (!(drives >> d & 1)) { missing = d; break; }
     if (missing) { char m[8]; snprintf(m, sizeof m, "\\\\.\\%c:", 'A' + missing); SetLastError(0xdead); CHECK(CreateFileA(m, 0, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND); }
-    SetLastError(0xdead); CHECK(CreateFileA("\\\\.\\C:", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    /* Volume handles allow GENERIC_READ/WRITE for IOCTLs while raw block ReadFile/WriteFile remain denied */
+    {
+        HANDLE vr = CreateFileA("\\\\.\\C:", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(vr != INVALID_HANDLE_VALUE && GetFileType(vr) == FILE_TYPE_DISK);
+        if (vr != INVALID_HANDLE_VALUE) {
+            BYTE rb[512]; DWORD nr = 0;
+            SetLastError(0xdead); CHECK(!ReadFile(vr, rb, sizeof rb, &nr, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0xdead); CHECK(!WriteFile(vr, rb, sizeof rb, &nr, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(vr);
+        }
+    }
     HANDLE v = CreateFileA("\\\\.\\C:", 0, 3, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(v != INVALID_HANDLE_VALUE);
     if (v != INVALID_HANDLE_VALUE) {
@@ -962,8 +972,16 @@ static void disk(void)
         DWORD err1 = GetLastError();
         BOOL r2 = DeviceIoControl(g, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, NULL, 0, &e2, sizeof e2, &g2, NULL);
         CHECK(r1 == r2 && (r1 ? g1 == g2 && !memcmp(&e1, &e2, sizeof e1) : GetLastError() == err1));
-        /* a data access open: ERROR_ACCESS_DENIED, as for \\.\C:; "\\.\Volume{G}" is the same device */
-        SetLastError(0xdead); CHECK(CreateFileW(vn, GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        /* Volume GUID open with GENERIC_READ succeeds for IOCTLs while raw ReadFile/WriteFile stay denied; "\\.\Volume{G}" is the same device */
+        {
+            HANDLE gr = CreateFileW(vn, GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(gr != INVALID_HANDLE_VALUE && GetFileType(gr) == FILE_TYPE_DISK);
+            if (gr != INVALID_HANDLE_VALUE) {
+                BYTE rb[512]; DWORD nr = 0;
+                SetLastError(0xdead); CHECK(!ReadFile(gr, rb, sizeof rb, &nr, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(gr);
+            }
+        }
         vn[2] = '.';
         HANDLE g3 = CreateFileW(vn, FILE_READ_ATTRIBUTES, 3, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(g3 != INVALID_HANDLE_VALUE && GetFileType(g3) == FILE_TYPE_DISK); CloseHandle(g3);

@@ -2315,12 +2315,13 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
             case ERROR_INSUFFICIENT_BUFFER: st = (NTSTATUS_)0xC0000023; break;
             case ERROR_NOT_SUPPORTED: st = (NTSTATUS_)0xC00000BB; break;
             case ERROR_INVALID_PARAMETER: st = (NTSTATUS_)0xC000000D; break;
+            case ERROR_MORE_DATA: st = (NTSTATUS_)0x80000005; break;        /* STATUS_BUFFER_OVERFLOW */
             default: st = ST_INVALID_DEVICE_REQUEST; break;
             }
         }
         tt_set_last_error(saved);
         if (io) { io->Status = st; io->Information = n; }
-        if (ev && !st) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+        if (ev && (!st || st == (NTSTATUS_)0x80000005)) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
         return st;
     }
     if (o->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */

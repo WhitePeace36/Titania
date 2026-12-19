@@ -29,6 +29,7 @@
  * Reused by the Steam package (topic 93): call tt_steam_bridge_setup with the program's unix path.
  */
 #include "titania.h"
+#include "nls.h"
 #include "proclist.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -118,6 +119,43 @@ void set_sz(HANDLE k, const char *name, const char *v)
 {
     tt::U16 w(v);
     set_if(k, name, 1 /* REG_SZ */, (const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
+}
+void set_sz_if_missing(HANDLE k, const char *name, const char *v)
+{
+    tt_reg_system reg_sys_;
+    tt::U16 n(name);
+    DWORD ct = 0, cs = 0;
+    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, NULL, &cs) && ct == 1 /* REG_SZ */ && cs > 2) return;
+    tt::U16 w(v);
+    api<set_t>("RegSetValueExW")(k, n, 0, 1 /* REG_SZ */, (const BYTE *)(const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
+}
+/* Map UI BCP-47 locale (tt_nls_ui) to Proton/Steam's lowercase Language registry string. */
+const char *steam_language(void)
+{
+    const WCHAR *wn = tt_nls_name(tt_nls_ui());
+    char tag[32] = {};
+    if (wn && *wn) tt_utf16_to_utf8(wn, -1, tag, sizeof tag);
+    if (!tag[0]) return "english";
+    if (!strncasecmp(tag, "zh", 2) && (!tag[2] || tag[2] == '-')) {
+        if (strcasestr(tag, "-tw") || strcasestr(tag, "-hk") || strcasestr(tag, "-mo") || strcasestr(tag, "-hant")) return "tchinese";
+        return "schinese";
+    }
+    if (!strncasecmp(tag, "pt-br", 5) && (!tag[5] || tag[5] == '-')) return "brazilian";
+    if (!strncasecmp(tag, "es-419", 6) && (!tag[6] || tag[6] == '-')) return "latam";
+    static const struct { const char *iso; const char *steam; } map[] = {
+        { "en", "english" },   { "de", "german" },    { "fr", "french" },     { "it", "italian" },
+        { "es", "spanish" },   { "pt", "portuguese" },{ "ru", "russian" },    { "ja", "japanese" },
+        { "ko", "koreana" },   { "pl", "polish" },    { "nl", "dutch" },      { "sv", "swedish" },
+        { "da", "danish" },    { "fi", "finnish" },   { "nb", "norwegian" },  { "nn", "norwegian" },
+        { "no", "norwegian" }, { "tr", "turkish" },   { "cs", "czech" },      { "hu", "hungarian" },
+        { "ro", "romanian" },  { "uk", "ukrainian" }, { "th", "thai" },       { "vi", "vietnamese" },
+        { "el", "greek" },     { "bg", "bulgarian" }, { "ar", "arabic" },     { "id", "indonesian" },
+    };
+    for (const auto &m : map) {
+        size_t n = strlen(m.iso);
+        if (!strncasecmp(tag, m.iso, n) && (!tag[n] || tag[n] == '-')) return m.steam;
+    }
+    return "english";
 }
 HANDLE create_key(HANDLE root, const char *path, DWORD extra_sam = 0)
 {
@@ -249,6 +287,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
     if (HANDLE k = win_steam ? NULL : create_key(HKCU_, "Software\\Valve\\Steam")) {
         set_sz(k, "SteamPath", wdir);
         set_sz(k, "SteamExe", TT_STEAM_EXE);
+        set_sz_if_missing(k, "Language", steam_language());
         api<close_t>("RegCloseKey")(k);
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {

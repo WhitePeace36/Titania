@@ -4,15 +4,16 @@
  * use (docs/arch/identity.md: the commonest user-mode disk identity is IOCTL_STORAGE_QUERY_PROPERTY on PhysicalDrive0).
  * The disks are src/fingerprint.cpp's physical_disks(), the order and serials WMI's Win32_DiskDrive reports.
  *
- * Access: as for a standard user on Windows, an open that asks for data access (read, write, append, GENERIC_*)
- * fails with ERROR_ACCESS_DENIED; attribute-only access (0, FILE_READ_ATTRIBUTES, SYNCHRONIZE) opens. So no raw
- * sector ever moves, and an IOCTL whose code needs read or write access (IOCTL_DISK_GET_LENGTH_INFO, SMART_*,
- * the pass-through ones) fails with ERROR_ACCESS_DENIED, as on such a handle on Windows.
+ * Access: raw disks (PhysicalDriveN) reject data access (read, write, append, GENERIC_*) with ERROR_ACCESS_DENIED;
+ * attribute-only access (0, FILE_READ_ATTRIBUTES, SYNCHRONIZE) opens. Volume devices (\\.\C:, \\?\Volume{G}) allow
+ * GENERIC_READ/GENERIC_WRITE opens (matching Proton / elevated Windows) so volume/storage IOCTLs and FSCTLs work,
+ * while raw ReadFile/WriteFile and file mappings remain denied (file.cpp, file_map.cpp) so no raw sector ever moves.
  *
- * IOCTLs (any access): IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty, StorageAdapterProperty,
- * StorageDeviceIdProperty; standard and exists queries), IOCTL_STORAGE_GET_DEVICE_NUMBER,
- * IOCTL_DISK_GET_DRIVE_GEOMETRY(_EX) and, on a volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS. A volume handle
- * passes the disk IOCTLs to its disk, as Windows' volume stack does. Others: ERROR_INVALID_FUNCTION.
+ * IOCTLs: IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceProperty, StorageAdapterProperty, StorageDeviceIdProperty;
+ * standard and exists queries), IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_DISK_GET_DRIVE_GEOMETRY(_EX),
+ * IOCTL_DISK_GET_LENGTH_INFO (requires FILE_READ_ACCESS), and on a volume IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+ * FSCTL_GET_NTFS_VOLUME_DATA and IOCTL_MOUNTDEV_QUERY_DEVICE_NAME. A volume handle passes the disk IOCTLs to its
+ * disk, as Windows' volume stack does. Others (including FSCTL_QUERY_USN_JOURNAL): ERROR_INVALID_FUNCTION.
  * Never: partition table ids (GEOMETRY_EX's partition information is a raw disk's, DRIVE_LAYOUT): Linux shows them only
  * through udev, which sandboxes hide, so they could not be stable (docs/arch/identity.md).
  */
@@ -24,12 +25,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <string>
 #include <vector>
 
 namespace {
 constexpr DWORD E_INVALID_FUNCTION = 1, E_FILE_NOT_FOUND = 2, E_ACCESS_DENIED = 5, E_BAD_LENGTH = 24, E_NOT_SUPPORTED = 50, E_DEV_NOT_EXIST = 55,
-    E_INSUFFICIENT_BUFFER = 122;
+    E_INVALID_PARAMETER = 87, E_INSUFFICIENT_BUFFER = 122, E_MORE_DATA = 234;
 
 /* "PhysicalDrive<N>" (N decimal, no sign or leading junk) -> N; -1 otherwise */
 int drive_number(const char *s)
@@ -171,9 +173,10 @@ HANDLE tt_disk_open(const char *path, DWORD access)
         if (!l || !drive_present(l)) { tt_set_last_error(E_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
         which = (uint16_t)l;
     } else return NULL;
-    /* data access needs an administrator on Windows: a standard user gets ERROR_ACCESS_DENIED (no raw access to
-     * the host's disks, ever) */
-    if (access & (0x80000000u | 0x40000000u | 0x10000000u /* GENERIC_READ/WRITE/ALL */ | 0x1 | 0x2 | 0x4 /* FILE_READ/WRITE/APPEND_DATA */)) {
+    /* Raw physical disks reject data access (no raw block I/O to host disks); volume handles allow
+     * GENERIC_READ/WRITE opens for IOCTL/FSCTL queries while file.cpp/file_map.cpp still reject raw I/O. */
+    if (which >= 0x100 &&
+        (access & (0x80000000u | 0x40000000u | 0x10000000u /* GENERIC_READ/WRITE/ALL */ | 0x1 | 0x2 | 0x4 /* FILE_READ/WRITE/APPEND_DATA */))) {
         tt_set_last_error(E_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
@@ -182,7 +185,7 @@ HANDLE tt_disk_open(const char *path, DWORD access)
     o->u.file.fd = -1;
     o->u.file.path = NULL;   /* no host path: the path fallbacks (times, stat, a RootDirectory join) must not act on "/C:" (review 136 L1) */
     o->u.file.disk = which;
-    o->u.file.access = access & 0x1F0180u;   /* attributes, synchronize, standard rights */
+    o->u.file.access = which < 0x100 ? tt_file_access(access) : (access & 0x1F0180u);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
@@ -207,8 +210,10 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     int dn = -1;
     unsigned long long vstart = 0, vlen = 0; unsigned part = 0;
     const tt_fp::disk *d = nullptr;
+    std::string vpath;
     if (volume) {
-        dn = tt_fp::volume_extent(drive_path((char)which), &vstart, &vlen, &part);
+        vpath = drive_path((char)which);
+        dn = tt_fp::volume_extent(vpath, &vstart, &vlen, &part);
         for (auto &dk : disks) if (dn >= 0 && dk.number == dn) d = &dk;
     } else {
         for (auto &dk : disks) if (dk.arrival == (unsigned)(which - 0x100)) d = &dk;
@@ -259,11 +264,72 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
             if (n >= 56) { put32(ob, 32, 24 /* SizeOfPartitionInfo */); put32(ob, 36, 2 /* PARTITION_STYLE_RAW */); }
             if (n >= 112) { put32(ob, 56, 56 /* SizeOfDetectInfo */); put32(ob, 60, 0 /* DetectNone */); }
         }
+    } else if (code == 0x7405C) {   /* IOCTL_DISK_GET_LENGTH_INFO (requires FILE_READ_ACCESS, checked above) */
+        uint64_t len = volume ? vlen : (d ? d->size : 0);
+        if (volume && !len && !vpath.empty()) {
+            struct statvfs sv;
+            if (!statvfs(vpath.c_str(), &sv))
+                len = (uint64_t)sv.f_blocks * (uint64_t)(sv.f_frsize ? sv.f_frsize : sv.f_bsize);
+        }
+        if (!len && d) len = d->size;
+        if (!len) err = E_INVALID_FUNCTION;
+        else if (!out || outl < 8) err = E_INSUFFICIENT_BUFFER;   /* sizeof(GET_LENGTH_INFORMATION) */
+        else { put64(ob, 0, len); n = 8; }
     } else if (code == 0x560000) {   /* IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS */
         if (!volume || !d) err = E_INVALID_FUNCTION;
         else if (!out || outl < 32) err = E_INSUFFICIENT_BUFFER;   /* sizeof(VOLUME_DISK_EXTENTS) */
         else { memset(ob, 0, 32); put32(ob, 0, 1); put32(ob, 8, (uint32_t)dn); put64(ob, 16, vstart); put64(ob, 24, vlen); n = 32; }
+    } else if (code == 0x90064) {   /* FSCTL_GET_NTFS_VOLUME_DATA */
+        struct stat st;
+        struct statvfs sv;
+        if (!volume || vpath.empty() || stat(vpath.c_str(), &st) || statvfs(vpath.c_str(), &sv)) err = E_INVALID_FUNCTION;
+        else if (!out || outl < 96) err = E_INSUFFICIENT_BUFFER;   /* sizeof(NTFS_VOLUME_DATA_BUFFER) */
+        else {
+            uint32_t bps = (d && d->sector) ? d->sector : 512u;
+            uint32_t bpc = bps > 4096u ? bps : 4096u;
+            uint64_t fr = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+            uint64_t total_b = (uint64_t)sv.f_blocks * fr;
+            uint64_t free_b = (uint64_t)sv.f_bfree * fr;
+            uint64_t total_c = total_b / bpc;
+            uint64_t free_c = free_b / bpc;
+            memset(ob, 0, 96);
+            put64(ob, 0, (uint64_t)tt_fp::volume_serial(st.st_dev, -1, vpath.c_str()));
+            put64(ob, 8, total_b / bps);
+            put64(ob, 16, total_c);
+            put64(ob, 24, free_c);
+            put32(ob, 40, bps);
+            put32(ob, 44, bpc);
+            put32(ob, 48, 1024);
+            put64(ob, 56, 65536);
+            put64(ob, 64, total_c > 4 ? 4 : 0);
+            put64(ob, 72, total_c / 2);
+            put64(ob, 80, total_c > 4 ? 4 : 0);
+            put64(ob, 88, total_c / 8);
+            n = 96;
+        }
+    } else if (code == 0x4D0008) {   /* IOCTL_MOUNTDEV_QUERY_DEVICE_NAME */
+        if (!volume) err = E_INVALID_FUNCTION;
+        else if (!out || outl < 4) err = E_INVALID_PARAMETER;   /* < sizeof(MOUNTDEV_NAME) */
+        else {
+            std::string nt = tt_fp::nt_volume((char)which);
+            uint16_t nbytes = (uint16_t)(nt.size() * 2);
+            memcpy(ob, &nbytes, 2);
+            if (outl < (DWORD)(2 + nbytes)) { ob[2] = ob[3] = 0; n = 4; err = E_MORE_DATA; }
+            else {
+                for (size_t i = 0; i < nt.size(); i++) {
+                    uint16_t ch = (uint8_t)nt[i];
+                    memcpy(ob + 2 + i * 2, &ch, 2);
+                }
+                n = (DWORD)(2 + nbytes);
+            }
+        }
     } else err = E_INVALID_FUNCTION;
+    if (err == E_MORE_DATA) {
+        if (ret) *ret = n;
+        if (ov) tt_overlapped_complete(o, ov, 0x80000005u /* STATUS_BUFFER_OVERFLOW */, n, true);
+        tt_set_last_error(err);
+        return FALSE;
+    }
     if (err) { tt_set_last_error(err); return FALSE; }
     if (ret) *ret = n;
     if (ov) tt_overlapped_complete(o, ov, 0, n, true);
