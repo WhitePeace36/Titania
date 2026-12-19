@@ -1799,17 +1799,26 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
     return cor_exe_main();
 }
 
-#ifdef __x86_64__
-/* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM (e.g. Steam Stop).
- * Installed only after tt_seh_init() registers SIG_STACKDUMP so SIGTERM can never trigger default SIG_STACKDUMP.
- * The signal handler uses SA_ONSTACK and only flips an atomic flag + futex wake (100% async-signal-safe);
- * SA_RESETHAND ensures a second SIGTERM terminates immediately with default disposition. */
+/* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM or SIGINT (e.g. Steam Stop).
+ * Installed only after tt_seh_init() registers SIG_STACKDUMP so SIGTERM/SIGINT can never trigger default SIG_STACKDUMP.
+ * Signal handlers only atomically record the signal and futex-wake the watcher (100% async-signal-safe);
+ * a second SIGTERM/SIGINT immediately terminates with default disposition. */
+static uint32_t debug_sig_ready;
+static uint32_t debug_sig_num;
+extern "C" bool tt_debug_signal_dump(int sig)
+{
+    if (tt_debug < 1 || !__atomic_load_n(&debug_sig_ready, __ATOMIC_ACQUIRE)) return false;
+    int e = errno;
+    uint32_t expected = 0;
+    uint32_t want = (uint32_t)(sig > 0 ? sig : SIGTERM);
+    bool first = __atomic_compare_exchange_n(&debug_sig_num, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (first) tt_futex_wake(&debug_sig_num, 1);
+    errno = e;
+    return first;
+}
 static void sigterm_debug_init(void)
 {
     if (tt_debug < 1) return;
-    static uint32_t sigterm_seen;
-    struct sigaction prev_term = {};
-    if (sigaction(SIGTERM, NULL, &prev_term) || prev_term.sa_handler != SIG_DFL) return;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -1818,41 +1827,46 @@ static void sigterm_debug_init(void)
     pthread_attr_setstacksize(&attr, stk_sz);
     pthread_t sth;
     int rc = pthread_create(&sth, &attr, [](void *) -> void * {
-        while (!__atomic_load_n(&sigterm_seen, __ATOMIC_ACQUIRE))
-            tt_futex_wait(&sigterm_seen, 0, NULL);
+        while (!__atomic_load_n(&debug_sig_num, __ATOMIC_ACQUIRE))
+            tt_futex_wait(&debug_sig_num, 0, NULL);
+        int sig = (int)__atomic_load_n(&debug_sig_num, __ATOMIC_ACQUIRE);
         extern void tt_dump_thread_stacks(void);
         extern void tt_relay_dump_all(int n);
-        tt_log("SIGTERM: thread stacks\n");
+        tt_log("%s: thread stacks\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
         tt_dump_thread_stacks();
-        if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
+        tt_relay_dump_all(60);
+        fflush(stderr);
         struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
         nanosleep(&ts, NULL);
+        fflush(stderr);
         struct sigaction dfl = {};
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
-        sigaction(SIGTERM, &dfl, NULL);
-        sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
-        sigprocmask(SIG_UNBLOCK, &unb, NULL);
-        raise(SIGTERM);
-        _exit(128 + SIGTERM);
+        sigaction(sig, &dfl, NULL);
+        sigset_t unb; sigemptyset(&unb); sigaddset(&unb, sig);
+        pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
+        raise(sig);
+        _exit(128 + sig);
     }, NULL);
     pthread_attr_destroy(&attr);
     if (!rc) {
-        struct sigaction sa = {};
-        sa.sa_handler = [](int) {
-            int e = errno;
-            if (!__atomic_exchange_n(&sigterm_seen, 1, __ATOMIC_ACQ_REL))
-                tt_futex_wake(&sigterm_seen, 1);
-            errno = e;
-        };
-        sa.sa_flags = SA_RESTART | SA_RESETHAND | SA_ONSTACK;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGTERM, &sa, NULL);
+        __atomic_store_n(&debug_sig_ready, 1, __ATOMIC_RELEASE);
+        struct sigaction prev_term = {};
+        if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
+            struct sigaction sa = {};
+            sa.sa_handler = [](int) {
+                if (!tt_debug_signal_dump(SIGTERM)) {
+                    sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
+                    pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
+                    raise(SIGTERM);
+                }
+            };
+            sa.sa_flags = SA_RESTART | SA_RESETHAND | SA_ONSTACK;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGTERM, &sa, NULL);
+        }
     }
 }
-#else
-static void sigterm_debug_init(void) {}
-#endif
 
 static pid_t main_early_tid;
 static uint32_t main_registered;

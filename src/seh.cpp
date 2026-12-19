@@ -1526,6 +1526,36 @@ static __attribute__((noinline, cold)) void trace_veh_pre(const EXCEPTION_RECORD
     tt_log("VEH-pre code=0x%x pc=%p fn=%p (%s) at=%s bytes[%zu]=%s\n",
            (unsigned)code, (const void *)pc, fn, hnm, pcnm, got, hex);
 }
+static __attribute__((noinline, cold)) void trace_veh_cont(const EXCEPTION_RECORD *rec, uintptr_t orig_pc, const CONTEXT *ctx)
+{
+    DWORD code = rec ? rec->ExceptionCode : 0;
+    if (code == 0xC0000096u || code == 0xC000001Du) {
+        static uint32_t rare_n;
+        if (__atomic_load_n(&rare_n, __ATOMIC_RELAXED) >= 64u ||
+            __atomic_fetch_add(&rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    } else {
+        if (code == 0x80000003u || code == 0x406D1388u || code == 0x40010006u || code == 0x4001000Au) return;
+        static uint32_t gen_n;
+        if (__atomic_load_n(&gen_n, __ATOMIC_RELAXED) >= 32u ||
+            __atomic_fetch_add(&gen_n, 1u, __ATOMIC_RELAXED) >= 32u) return;
+    }
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    uintptr_t rip = ctx ? (uintptr_t)ctx->Rip : 0;
+    char nm[96];
+    tt_code_name((const void *)rip, nm, sizeof nm);
+    uint8_t cbuf[64];
+    size_t got = tt_seh_safe_read_partial(rip, cbuf, sizeof cbuf);
+    static const char hx[] = "0123456789abcdef";
+    char hex[64 * 2 + 1];
+    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[cbuf[k] >> 4]; hex[k * 2 + 1] = hx[cbuf[k] & 0xF]; }
+    hex[got * 2] = '\0';
+    tt_log("VEH-cont code=0x%x orig_pc=%p -> rip=%p (%s) rsp=%p rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx code[%zu]=%s\n",
+           (unsigned)code, (const void *)orig_pc, (const void *)rip, nm,
+           (const void *)(uintptr_t)(ctx ? ctx->Rsp : 0),
+           (unsigned long long)(ctx ? ctx->Rax : 0), (unsigned long long)(ctx ? ctx->Rcx : 0),
+           (unsigned long long)(ctx ? ctx->Rdx : 0), (unsigned long long)(ctx ? ctx->Rbx : 0),
+           got, hex);
+}
 static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out = nullptr)
 {
     if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
@@ -1596,13 +1626,20 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
         uintptr_t ucall_slot[3];
         tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
+        uintptr_t orig_pc = 0;
+        bool dbg_veh = false;
         if (fn) {
             last_fn = (void *)fn;
-            if (__builtin_expect(tt_debug >= 1 && head == &veh_list, 0))
+            dbg_veh = __builtin_expect(tt_debug >= 1 && head == &veh_list, 0);
+            if (dbg_veh) {
+                orig_pc = ctx ? (uintptr_t)ctx->Rip : (rec ? (uintptr_t)rec->ExceptionAddress : 0);
                 trace_veh_pre(rec, ctx, (const void *)fn);
+            }
             if (((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
         }
         tt_unix_call_unpause(ucall_slot);
+        if (__builtin_expect(r == -1 && dbg_veh, 0))
+            trace_veh_cont(rec, orig_pc, ctx);
         veh_calls.leave(vsp, pushed, head, cur, snap[i].id);
     }
     if (handled_fn_out) *handled_fn_out = last_fn;

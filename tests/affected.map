@@ -4630,3 +4630,10 @@ src/sync.cpp              ^wave_1251_bdo_freeze_fixes\b
 src/vulkan.cpp            ^wave_1251_bdo_freeze_fixes\b
 src/opengl.cpp            ^wave_1251_bdo_freeze_fixes\b
 src/audio_pw.cpp          ^wave_1251_bdo_freeze_fixes\b
+# wave_1253_bo4_sigint_diag: BO4/AoE3 TITANIA_DEBUG>=1 VEH-cont, widened vp code[0], SIGINT stack dump
+tests/wave_1253_bo4_sigint_diag.c ^wave_1253_bo4_sigint_diag\b
+src/seh.cpp               ^wave_1253_bo4_sigint_diag\b
+src/seh32.cpp             ^wave_1253_bo4_sigint_diag\b
+src/kernel32_vm.cpp       ^wave_1253_bo4_sigint_diag\b
+src/process.cpp           ^wave_1253_bo4_sigint_diag\b
+src/kernel32_more.cpp     ^wave_1253_bo4_sigint_diag\b

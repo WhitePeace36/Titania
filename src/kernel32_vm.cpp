@@ -3254,40 +3254,56 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     add_pc(caller);
     for (int i = 0; i < found && npcs < 4; i++) add_pc(frame_pcs[i]);
     static uint32_t vp_code_n;
+    uint32_t hit = 0;
     if (npcs && __atomic_load_n(&vp_code_n, __ATOMIC_RELAXED) < 16u &&
-        __atomic_fetch_add(&vp_code_n, 1u, __ATOMIC_RELAXED) < 16u) {
+        (hit = __atomic_fetch_add(&vp_code_n, 1u, __ATOMIC_RELAXED)) < 16u) {
         static const char hx[] = "0123456789abcdef";
         for (int i = 0; i < npcs; i++) {
             uintptr_t pc = (uintptr_t)pcs[i];
-            uintptr_t start_c = pc >= 0x80u ? pc - 0x80u : 0;
-            uintptr_t end_c = (UINTPTR_MAX - pc >= 0x40u) ? pc + 0x40u : UINTPTR_MAX;
+            size_t pre_want = (i == 0 && tt_debug >= 1 && hit < 8u) ? 0x580u : 0x80u;
+            size_t post_want = 0x40u;
+            uintptr_t start_c = pc >= pre_want ? pc - pre_want : 0;
+            uintptr_t end_c = (UINTPTR_MAX - pc >= post_want) ? pc + post_want : UINTPTR_MAX;
             size_t want = (size_t)(end_c - start_c);
-            if (want > 0xC0u) want = 0xC0u;
-            unsigned char code[0xC0];
-            size_t first = 0x1000u - (size_t)(start_c & 0xFFFu);
-            if (first > want) first = want;
-            size_t second = want - first;
-            struct iovec lv0 = { code, first }, rv0 = { (void *)start_c, first };
-            ssize_t g0 = process_vm_readv(getpid(), &lv0, 1, &rv0, 1, 0);
+            if (want > 0x5C0u) want = 0x5C0u;
+            unsigned char code[0x5C0];
             uintptr_t base = start_c;
-            size_t got = g0 > 0 ? (size_t)g0 : 0;
-            if (got == first && second) {
-                struct iovec lv1 = { code + first, second }, rv1 = { (void *)(start_c + first), second };
-                ssize_t g1 = process_vm_readv(getpid(), &lv1, 1, &rv1, 1, 0);
-                if (g1 > 0) got += (size_t)g1;
-            } else if (!got && second) {
-                struct iovec lv1 = { code, second }, rv1 = { (void *)(start_c + first), second };
-                ssize_t g1 = process_vm_readv(getpid(), &lv1, 1, &rv1, 1, 0);
-                if (g1 > 0) { got = (size_t)g1; base = start_c + first; }
+            size_t got = 0;
+            for (uintptr_t cur_c = start_c; cur_c < start_c + want; ) {
+                size_t rem = (size_t)(start_c + want - cur_c);
+                size_t to_page = 0x1000u - (size_t)(cur_c & 0xFFFu);
+                size_t step = rem < to_page ? rem : to_page;
+                struct iovec lv_c = { code + got, step }, rv_c = { (void *)cur_c, step };
+                ssize_t g = process_vm_readv(getpid(), &lv_c, 1, &rv_c, 1, 0);
+                if (g > 0) {
+                    if (!got) base = cur_c;
+                    got += (size_t)g;
+                    if ((size_t)g < step) break;
+                } else if (got || cur_c + step > pc) {
+                    break;
+                }
+                cur_c += step;
             }
             if (got) {
-                char hex[0xC0 * 2 + 1], nm[96];
-                for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[code[k] >> 4]; hex[k * 2 + 1] = hx[code[k] & 0xF]; }
-                hex[got * 2] = '\0';
+                char nm[96];
                 tt_code_name(pcs[i], nm, sizeof nm);
                 size_t pre = pc >= base ? (size_t)(pc - base) : 0;
                 size_t post = (pc >= base && got > pre) ? got - pre : 0;
-                tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, pre, post, hex);
+                if (got <= 0xC0u) {
+                    char hex[0xC0 * 2 + 1];
+                    for (size_t k = 0; k < got; k++) { hex[k * 2] = hx[code[k] >> 4]; hex[k * 2 + 1] = hx[code[k] & 0xF]; }
+                    hex[got * 2] = '\0';
+                    tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, pre, post, hex);
+                } else {
+                    tt_log("  vp code[%d] %s [-0x%zx..+0x%zx] (%zu bytes @%p):\n", i, nm, pre, post, got, (void *)base);
+                    for (size_t off = 0; off < got; off += 0x200u) {
+                        size_t n = got - off < 0x200u ? got - off : 0x200u;
+                        char hex[0x200 * 2 + 1];
+                        for (size_t k = 0; k < n; k++) { hex[k * 2] = hx[code[off + k] >> 4]; hex[k * 2 + 1] = hx[code[off + k] & 0xF]; }
+                        hex[n * 2] = '\0';
+                        tt_log("    0x%lx: %s\n", (unsigned long)(base + off), hex);
+                    }
+                }
             }
         }
     }

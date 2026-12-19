@@ -2574,6 +2574,37 @@ run "wave_1250_kbd_klid (Wave 1250: Windows 11 26100 regional KLID/HKL parity fo
 '
 run "wave_1248_path_core_win11 (Wave 1248: core Win32/NT file path parsing & resolution Win11 26100 parity — resolve_ci UTF-8 expansion & >255B, tt_name_eq symmetry, \\\\?\\ vs //?/ verbatim, \\??\\ verbatim NtOpenFile/NtQueryAttributesFile, \\\\.\\ local-device & \\\\?\\NUL, current-drive rooted \\foo, UNC ERROR_BAD_NETPATH, whitespace/pure-dot normalization, ADS/invalid-char APIs, SetCurrentDirectoryW \\\\?\\, //./pipe/*, SearchPathW >8192 PATH, 8.3 GetShortPathName/GetLongPathName)" "WAVE_1248 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1248_path_core_win11.exe
 run "wave_1251_bdo_freeze_fixes (Wave 1251: core recursive mutex no-suspend regions, dynamic nostop refresh, VEH rwlock no-suspend, sync lock_slow tt_ns_blocked, Vulkan wait-present guards)" "WAVE_1251 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1251_bdo_freeze_fixes.exe
+run_serial "wave_1253_bo4_sigint_diag (Wave 1253: BO4/AoE3 TITANIA_DEBUG>=1 — VEH-cont on EXCEPTION_CONTINUE_EXECUTION, widened vp code[0] [-0x580..+0x40] across page boundaries, SIGINT stop-time thread stack dump preserving 0xC000013A and console handlers)" "WAVE_1253_ALL OK" bash -c '
+    set -m
+    rm -f w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log w1253_gui.ready w1253_con.ready
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1253_0.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1253_bo4_sigint_diag.exe 2>/dev/null | tr -d "\r")
+    echo "$o0" | grep -q "^WAVE_1253 OK$" || ok=0
+    [ ! -s w1253_0.log ] || ok=0
+    o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1253_1.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1253_bo4_sigint_diag.exe 2>/dev/null | tr -d "\r")
+    echo "$o1" | grep -q "^WAVE_1253 OK$" || ok=0
+    grep -qE "VEH-cont code=0xc0000096 orig_pc=0x.* -> (rip|eip)=0x.* \(wave_1253_bo4_sigint_diag\.exe\+0x[0-9a-f]+\) (rsp|esp)=0x.* (rax|eax)=0x12530001 (rcx|ecx)=0x12530002 (rdx|edx)=0x12530003 (rbx|ebx)=0x12530004 code\[64\]=[0-9a-f]{128}$" w1253_1.log || ok=0
+    grep -qE "VEH-cont code=0xc000001d orig_pc=0x.* -> (rip|eip)=0x.* \(wave_1253_bo4_sigint_diag\.exe\+0x[0-9a-f]+\) (rsp|esp)=0x.* (rax|eax)=0x12530001 (rcx|ecx)=0x12530002 (rdx|edx)=0x12530003 (rbx|ebx)=0x12530004 code\[64\]=[0-9a-f]{128}$" w1253_1.log || ok=0
+    grep -qE "  vp code\[0\] wave_1253_bo4_sigint_diag\.exe\+0x[0-9a-f]+ \[-0x580\.\.\+0x40\] \(1472 bytes @0x[0-9a-f]+\):" w1253_1.log || ok=0
+    grep -qE "    0x[0-9a-f]+: [0-9a-f]{1024}$" w1253_1.log || ok=0
+    grep -qE "  vp code\[1\] wave_1253_bo4_sigint_diag\.exe\+0x[0-9a-f]+ \[-0x80\.\.\+0x40\]: [0-9a-f]{384}$" w1253_1.log || ok=0
+    grep -qE "  vp code\[0\] 0x[0-9a-f]+ \[-0x3[07]\.\.\+0x40\]: [0-9a-f]+$" w1253_1.log || ok=0
+    o2=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1253_sig.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1253_bo4_sigint_diag.exe sigint-parent 2>/dev/null | tr -d "\r")
+    echo "$o2" | grep -q "^WAVE_1253_SIGINT_PARENT OK$" || ok=0
+    grep -q "SIGINT: thread stacks" w1253_sig.log || ok=0
+    env TITANIA_DEBUG=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1253_bo4_sigint_diag.exe gui-hang w1253_gui.ready </dev/null >w1253_gui.log 2>&1 & p=$!
+    i=0; while [ ! -e w1253_gui.ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    kill -INT $p; wait $p; r_gui=$?
+    [ "$r_gui" = 130 ] || ok=0
+    grep -q "SIGINT: thread stacks" w1253_gui.log || ok=0
+    env TITANIA_DEBUG=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1253_bo4_sigint_diag.exe con-handler w1253_con.ready </dev/null >w1253_con.log 2>&1 & p=$!
+    i=0; while [ ! -e w1253_con.ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    kill -INT $p; wait $p; r_con=$?
+    [ "$r_con" = 42 ] || ok=0
+    grep -q "SIGINT: thread stacks" w1253_con.log && ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1253_ALL OK"; else echo "o0=$o0 o1=$o1 o2=$o2 r_gui=$r_gui r_con=$r_con"; cat w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log 2>/dev/null; fi
+    rm -f w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log w1253_gui.ready w1253_con.ready
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

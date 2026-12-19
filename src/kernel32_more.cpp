@@ -960,6 +960,7 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
  * escalate. A process without a console (a GUI program, FreeConsole) has no console events: a host SIGINT/SIGQUIT
  * ends it as the default handler does, its handlers do not run. */
 extern int tt_has_console;         /* kernel32.cpp */
+extern "C" bool tt_debug_signal_dump(int sig);   /* process.cpp */
 bool tt_console_attached(void);
 namespace {
 pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -972,6 +973,7 @@ enum { CTRL_EV_COUNTED = 0x80 };
 
 void ctrl_default_end(void)    /* async-signal-safe */
 {
+    if (tt_debug_signal_dump(SIGINT)) return;
     signal(SIGINT, SIG_DFL);   /* SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
     sigset_t s; sigemptyset(&s); sigaddset(&s, SIGINT);
     pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
