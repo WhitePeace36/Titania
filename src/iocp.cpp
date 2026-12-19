@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -123,11 +124,41 @@ void tt_ov_wait_sync(void *ovp)
 /* the event of an OVERLAPPED as a handle: bit 0 means "no completion packet" and is not part of it (the one
  * place for GetOverlappedResult and WSAGetOverlappedResult) */
 static inline HANDLE ov_event(const OVERLAPPED_ *ov) { return (HANDLE)((ULONG_PTR)ov->hEvent & ~(ULONG_PTR)1); }
+/* Cold-path grace wait when an OVERLAPPED event/handle wait succeeded while ov->Internal is still
+ * STATUS_PENDING: hooks (e.g. Denuvo) can SetEvent(h) before storing ov->Internal = 0 on their worker
+ * thread. Waiting up to min(ms, 10 ms) lets the worker finish writing ov->Internal before the caller
+ * reuses ov, while preserving Win11/Wine conformance when ov->Internal stays pending. */
+static __attribute__((noinline, cold)) bool ov_wait_pending_grace(OVERLAPPED_ *ov, DWORD ms)
+{
+    if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+    for (int i = 0; i < 64; i++) {
+        __builtin_ia32_pause();
+        if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+    }
+    if (!ms) return false;
+    for (int i = 0; i < 4; i++) {
+        sched_yield();
+        if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return true;
+    }
+    uint64_t cap_ms = (ms == 0xFFFFFFFF || ms > 10) ? 10 : ms;
+    uint64_t end = tt_monotonic_100ns() + cap_ms * 10000ULL;
+    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= end) return false;
+        uint64_t rem_ns = (end - now) * 100ULL;
+        struct timespec ts = { 0, (long)(rem_ns < 50000ULL ? rem_ns : 50000ULL) };
+        nanosleep(&ts, NULL);
+    }
+    return true;
+}
 bool tt_ov_wait_event(void *ovp)
 {
-    HANDLE ev = ov_event((OVERLAPPED_ *)ovp);
+    OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    HANDLE ev = ov_event(ov);
     if (!ev || !tt::handle(ev, TT_OBJ_EVENT)) return false;
-    tt_wait_single(ev, 0xFFFFFFFF, false);
+    if (tt_wait_single(ev, 0xFFFFFFFF, false) == WAIT_OBJECT_0 &&
+        __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING)
+        ov_wait_pending_grace(ov, 0xFFFFFFFF);
     return true;
 }
 
@@ -1507,6 +1538,7 @@ static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL a
     if (r == WAIT_FAILED) return true;   /* last error from the wait */
     if (r && !(compat && r == WAIT_TIMEOUT)) { tt_set_last_error(r); return true; }   /* WAIT_TIMEOUT, WAIT_IO_COMPLETION */
     if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return false;
+    if (!r && ov_wait_pending_grace(ov, ms)) return false;
     *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     *res = TRUE;

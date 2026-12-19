@@ -2628,6 +2628,27 @@ run "wave_1257_unify_probe_utf (Wave 1257: unified guest_probe.h page-boundary/u
 run "wave_1258_unify_time_crc_pe (Wave 1258: unified CRC32, FILETIME epoch math, and bounds-checked PE header helpers)" "WAVE_1258_UNIFY_TIME_CRC_PE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1258_unify_time_crc_pe.exe
 run "wave_1259_unify_guid_b64 (Wave 1259: unified src/util/guid.h, src/util/base64.h, and Batch-1 leftover CRC32/FILETIME migrations)" "WAVE_1259_UNIFY_GUID_B64 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1259_unify_guid_b64.exe
 run "wave_1260_unify_util_polish (Wave 1260: unified src/util/ascii.h, src/util/endian.h, and final probe/str_conv stragglers)" "WAVE_1260_UNIFY_UTIL_POLISH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1260_unify_util_polish.exe
+run_serial "wave_1261_arc_ov_grace (Wave 1261: ARC Raiders GetOverlappedResult/WSAGetOverlappedResult post-SetEvent ov->Internal grace + Win11 pending conformance + AoE3 duplicate SIGINT/SIGTERM debug stack dump)" "WAVE_1261_ALL OK" bash -c '
+    set -m
+    rm -f w1261_int_$$.log w1261_term_$$.log w1261_int_$$.ready w1261_term_$$.ready
+    ok=1
+    o0=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1261_arc_ov_grace.exe 2>/dev/null | tr -d "\r")
+    echo "$o0" | grep -q "^WAVE_1261_ARC_OV_GRACE OK$" || ok=0
+    env TITANIA_DEBUG=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1261_arc_ov_grace.exe gui-hang w1261_int_$$.ready </dev/null >w1261_int_$$.log 2>&1 & p=$!
+    i=0; while [ ! -e w1261_int_$$.ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    t1=$(date +%s%3N)
+    kill -INT $p; sleep 0.02; kill -INT $p 2>/dev/null; wait $p; r_int=$?
+    t2=$(date +%s%3N); dt_int=$((t2 - t1))
+    [ "$r_int" = 130 ] && [ "$dt_int" -ge 150 ] && grep -q "SIGINT: thread stacks" w1261_int_$$.log || ok=0
+    env TITANIA_DEBUG=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1261_arc_ov_grace.exe gui-hang w1261_term_$$.ready </dev/null >w1261_term_$$.log 2>&1 & p=$!
+    i=0; while [ ! -e w1261_term_$$.ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    t1=$(date +%s%3N)
+    kill -TERM $p; sleep 0.02; kill -TERM $p 2>/dev/null; wait $p; r_term=$?
+    t2=$(date +%s%3N); dt_term=$((t2 - t1))
+    [ "$r_term" = 143 ] && [ "$dt_term" -ge 150 ] && grep -q "SIGTERM: thread stacks" w1261_term_$$.log || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1261_ALL OK"; else echo "o0=$o0 r_int=$r_int dt_int=$dt_int r_term=$r_term dt_term=$dt_term"; cat w1261_int_$$.log w1261_term_$$.log 2>/dev/null; fi
+    rm -f w1261_int_$$.log w1261_term_$$.log w1261_int_$$.ready w1261_term_$$.ready
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -1801,19 +1801,22 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
 /* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM or SIGINT (e.g. Steam Stop).
  * Installed only after tt_seh_init() registers SIG_STACKDUMP so SIGTERM/SIGINT can never trigger default SIG_STACKDUMP.
  * Signal handlers only atomically record the signal and futex-wake the watcher (100% async-signal-safe);
- * a second SIGTERM/SIGINT immediately terminates with default disposition. */
+ * duplicate SIGTERM/SIGINT signals (e.g. process-group + steam_sig_forward) are absorbed while the ~200 ms dump
+ * runs, then debug_sig_dumping is cleared right before SIG_DFL is restored and sig is re-raised. */
 static uint32_t debug_sig_ready;
 static uint32_t debug_sig_num;
+static uint32_t debug_sig_dumping;
 extern "C" bool tt_debug_signal_dump(int sig)
 {
     if (tt_debug < 1 || !__atomic_load_n(&debug_sig_ready, __ATOMIC_ACQUIRE)) return false;
     int e = errno;
     uint32_t expected = 0;
     uint32_t want = (uint32_t)(sig > 0 ? sig : SIGTERM);
-    bool first = __atomic_compare_exchange_n(&debug_sig_num, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-    if (first) tt_futex_wake(&debug_sig_num, 1);
+    bool handled = __atomic_compare_exchange_n(&debug_sig_num, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (handled) tt_futex_wake(&debug_sig_num, 1);
+    else handled = __atomic_load_n(&debug_sig_dumping, __ATOMIC_ACQUIRE) != 0;
     errno = e;
-    return first;
+    return handled;
 }
 static void sigterm_debug_init(void)
 {
@@ -1835,9 +1838,10 @@ static void sigterm_debug_init(void)
         tt_dump_thread_stacks();
         tt_relay_dump_all(60);
         fflush(stderr);
-        struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
-        nanosleep(&ts, NULL);
+        struct timespec ts = { 0, 200000000 }, rem = {};   /* let SIG_STACKDUMP handlers flush to stderr */
+        while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
         fflush(stderr);
+        __atomic_store_n(&debug_sig_dumping, 0, __ATOMIC_RELEASE);
         struct sigaction dfl = {};
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
@@ -1849,18 +1853,23 @@ static void sigterm_debug_init(void)
     }, NULL);
     pthread_attr_destroy(&attr);
     if (!rc) {
+        __atomic_store_n(&debug_sig_dumping, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&debug_sig_ready, 1, __ATOMIC_RELEASE);
         struct sigaction prev_term = {};
         if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
             sa.sa_handler = [](int) {
                 if (!tt_debug_signal_dump(SIGTERM)) {
+                    struct sigaction dfl = {};
+                    dfl.sa_handler = SIG_DFL;
+                    sigemptyset(&dfl.sa_mask);
+                    sigaction(SIGTERM, &dfl, NULL);
                     sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
                     pthread_sigmask(SIG_UNBLOCK, &unb, NULL);
                     raise(SIGTERM);
                 }
             };
-            sa.sa_flags = SA_RESTART | SA_RESETHAND | SA_ONSTACK;
+            sa.sa_flags = SA_RESTART | SA_ONSTACK;
             sigemptyset(&sa.sa_mask);
             sigaction(SIGTERM, &sa, NULL);
         }

@@ -4721,3 +4721,8 @@ src/msi_db.cpp            ^wave_1260_unify_util_polish\b
 src/wic_codecs.cpp        ^wave_1260_unify_util_polish\b
 src/wic_convert.cpp       ^wave_1260_unify_util_polish\b
 src/imagehlp.cpp          ^wave_1260_unify_util_polish\b
+# wave_1261_arc_ov_grace: ARC Raiders GetOverlappedResult/WSAGetOverlappedResult post-SetEvent ov->Internal grace + AoE3 duplicate SIGINT/SIGTERM debug stack dump
+tests/wave_1261_arc_ov_grace.c ^wave_1261_arc_ov_grace\b
+src/iocp.cpp              ^wave_1261_arc_ov_grace\b
+src/ws2_32_sock.cpp       ^wave_1261_arc_ov_grace\b
+src/process.cpp           ^wave_1261_arc_ov_grace\b
