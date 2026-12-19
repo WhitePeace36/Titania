@@ -3184,7 +3184,7 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     NTSTATUS st = 0;
     if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
 }
-static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private)
+static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private, const void *caller_fp = nullptr)
 {
     static unsigned vp_exec_n;
     if (!tt_trace_budget(&vp_exec_n, "VirtualProtect(exec)")) return;
@@ -3196,11 +3196,12 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     if (!is_private || !tt_thread_has_teb()) return;
     uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+    bool on_sud_stack = false;
 #ifdef __x86_64__
     extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
     if (tt_syscall_on_stack(sp)) {
         uintptr_t gsp = tt_sud_last_guest_rsp & ~(uintptr_t)(sizeof(void *) - 1);
-        if (gsp && !tt_syscall_on_stack(gsp)) sp = gsp;
+        if (gsp && !tt_syscall_on_stack(gsp)) { sp = gsp; on_sud_stack = true; }
     }
 #endif
     if (!lo || hi <= lo) return;
@@ -3254,37 +3255,77 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     };
     add_pc(caller);
     for (int i = 0; i < found && npcs < 4; i++) add_pc(frame_pcs[i]);
+    static const char hx[] = "0123456789abcdef";
+    auto read_code_window = [](uintptr_t pc, size_t pre_want, size_t post_want, unsigned char *code, size_t max_len, uintptr_t *base_out) -> size_t {
+        uintptr_t start_c = pc >= pre_want ? pc - pre_want : 0;
+        uintptr_t end_c = (UINTPTR_MAX - pc >= post_want) ? pc + post_want : UINTPTR_MAX;
+        size_t want = (size_t)(end_c - start_c);
+        if (want > max_len) want = max_len;
+        uintptr_t base = start_c;
+        size_t got = 0;
+        for (uintptr_t cur_c = start_c; cur_c < start_c + want; ) {
+            size_t rem = (size_t)(start_c + want - cur_c);
+            size_t to_page = 0x1000u - (size_t)(cur_c & 0xFFFu);
+            size_t step = rem < to_page ? rem : to_page;
+            struct iovec lv_c = { code + got, step }, rv_c = { (void *)cur_c, step };
+            ssize_t g = process_vm_readv(getpid(), &lv_c, 1, &rv_c, 1, 0);
+            if (g > 0) {
+                if (!got) base = cur_c;
+                got += (size_t)g;
+                if ((size_t)g < step) break;
+            } else if (got || cur_c + step > pc) {
+                break;
+            }
+            cur_c += step;
+        }
+        *base_out = base;
+        return got;
+    };
+    auto dump_vp_slice = [](const char *tag, uintptr_t sa, size_t want, size_t off_in_vp) {
+        uint8_t hbuf[0x280];
+        if (!want) return;
+        if (want > sizeof hbuf) want = sizeof hbuf;
+        size_t first = 0x1000u - (size_t)(sa & 0xFFFu);
+        if (first > want) first = want;
+        size_t second = want - first;
+        struct iovec bl0 = { hbuf, first }, br0 = { (void *)sa, first };
+        ssize_t g0 = process_vm_readv(getpid(), &bl0, 1, &br0, 1, 0);
+        size_t got = g0 > 0 ? (size_t)g0 : 0;
+        uintptr_t dump_base = sa;
+        size_t dump_off = off_in_vp;
+        if (got == first && second) {
+            struct iovec bl1 = { hbuf + first, second }, br1 = { (void *)(sa + first), second };
+            ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
+            if (g1 > 0) got += (size_t)g1;
+        } else if (!got && second) {
+            struct iovec bl1 = { hbuf, second }, br1 = { (void *)(sa + first), second };
+            ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
+            if (g1 > 0) { got = (size_t)g1; dump_base = sa + first; dump_off = off_in_vp + first; }
+        }
+        if (!got) return;
+        if (dump_off == 0) tt_log("  %s %p [+0..+0x%zx]:\n", tag, (void *)dump_base, got);
+        else tt_log("  %s %p [+0x%zx..+0x%zx]:\n", tag, (void *)dump_base, dump_off, dump_off + got);
+        for (size_t off = 0; off < got; off += 32) {
+            size_t n = got - off < 32 ? got - off : 32;
+            char row[65];
+            for (size_t k = 0; k < n; k++) {
+                row[k * 2] = hx[hbuf[off + k] >> 4];
+                row[k * 2 + 1] = hx[hbuf[off + k] & 0xF];
+            }
+            row[n * 2] = '\0';
+            tt_log("    0x%lx: %s\n", (unsigned long)(dump_base + off), row);
+        }
+    };
     static uint32_t vp_code_n;
     uint32_t hit = 0;
     if (npcs && __atomic_load_n(&vp_code_n, __ATOMIC_RELAXED) < 16u &&
         (hit = __atomic_fetch_add(&vp_code_n, 1u, __ATOMIC_RELAXED)) < 16u) {
-        static const char hx[] = "0123456789abcdef";
         for (int i = 0; i < npcs; i++) {
             uintptr_t pc = (uintptr_t)pcs[i];
             size_t pre_want = (i == 0 && tt_debug >= 1 && hit < 8u) ? 0x580u : 0x80u;
-            size_t post_want = 0x40u;
-            uintptr_t start_c = pc >= pre_want ? pc - pre_want : 0;
-            uintptr_t end_c = (UINTPTR_MAX - pc >= post_want) ? pc + post_want : UINTPTR_MAX;
-            size_t want = (size_t)(end_c - start_c);
-            if (want > 0x5C0u) want = 0x5C0u;
             unsigned char code[0x5C0];
-            uintptr_t base = start_c;
-            size_t got = 0;
-            for (uintptr_t cur_c = start_c; cur_c < start_c + want; ) {
-                size_t rem = (size_t)(start_c + want - cur_c);
-                size_t to_page = 0x1000u - (size_t)(cur_c & 0xFFFu);
-                size_t step = rem < to_page ? rem : to_page;
-                struct iovec lv_c = { code + got, step }, rv_c = { (void *)cur_c, step };
-                ssize_t g = process_vm_readv(getpid(), &lv_c, 1, &rv_c, 1, 0);
-                if (g > 0) {
-                    if (!got) base = cur_c;
-                    got += (size_t)g;
-                    if ((size_t)g < step) break;
-                } else if (got || cur_c + step > pc) {
-                    break;
-                }
-                cur_c += step;
-            }
+            uintptr_t base = 0;
+            size_t got = read_code_window(pc, pre_want, 0x40u, code, sizeof code, &base);
             if (got) {
                 char nm[96];
                 tt_code_name(pcs[i], nm, sizeof nm);
@@ -3322,42 +3363,6 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         static uint32_t vp_buf_n;
         if (__atomic_load_n(&vp_buf_n, __ATOMIC_RELAXED) < 16u &&
             __atomic_fetch_add(&vp_buf_n, 1u, __ATOMIC_RELAXED) < 16u) {
-            auto dump_vp_slice = [](const char *tag, uintptr_t sa, size_t want, size_t off_in_vp) {
-                uint8_t hbuf[0x200];
-                if (!want) return;
-                if (want > sizeof hbuf) want = sizeof hbuf;
-                size_t first = 0x1000u - (size_t)(sa & 0xFFFu);
-                if (first > want) first = want;
-                size_t second = want - first;
-                struct iovec bl0 = { hbuf, first }, br0 = { (void *)sa, first };
-                ssize_t g0 = process_vm_readv(getpid(), &bl0, 1, &br0, 1, 0);
-                size_t got = g0 > 0 ? (size_t)g0 : 0;
-                uintptr_t dump_base = sa;
-                size_t dump_off = off_in_vp;
-                if (got == first && second) {
-                    struct iovec bl1 = { hbuf + first, second }, br1 = { (void *)(sa + first), second };
-                    ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
-                    if (g1 > 0) got += (size_t)g1;
-                } else if (!got && second) {
-                    struct iovec bl1 = { hbuf, second }, br1 = { (void *)(sa + first), second };
-                    ssize_t g1 = process_vm_readv(getpid(), &bl1, 1, &br1, 1, 0);
-                    if (g1 > 0) { got = (size_t)g1; dump_base = sa + first; dump_off = off_in_vp + first; }
-                }
-                if (!got) return;
-                static const char hx[] = "0123456789abcdef";
-                if (dump_off == 0) tt_log("  %s %p [+0..+0x%zx]:\n", tag, (void *)dump_base, got);
-                else tt_log("  %s %p [+0x%zx..+0x%zx]:\n", tag, (void *)dump_base, dump_off, dump_off + got);
-                for (size_t off = 0; off < got; off += 32) {
-                    size_t n = got - off < 32 ? got - off : 32;
-                    char row[65];
-                    for (size_t k = 0; k < n; k++) {
-                        row[k * 2] = hx[hbuf[off + k] >> 4];
-                        row[k * 2 + 1] = hx[hbuf[off + k] & 0xF];
-                    }
-                    row[n * 2] = '\0';
-                    tt_log("    0x%lx: %s\n", (unsigned long)(dump_base + off), row);
-                }
-            };
             uintptr_t ba = (uintptr_t)addr;
             size_t head_len = (size_t)sz < 0x200u ? (size_t)sz : 0x200u;
             dump_vp_slice("vp buf", ba, head_len, 0);
@@ -3368,8 +3373,93 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
             }
         }
     }
+    if (tt_debug >= 1) {
+        static uint32_t vp_sleep_diag_n;
+        if (__atomic_load_n(&vp_sleep_diag_n, __ATOMIC_RELAXED) < 16u &&
+            __atomic_fetch_add(&vp_sleep_diag_n, 1u, __ATOMIC_RELAXED) < 16u) {
+            extern size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, size_t cap);
+            const void *sleep_pcs[8];
+            uint32_t sleep_ms[8];
+            size_t nsleep = tt_recent_sleeps_copy(sleep_pcs, sleep_ms, 8);
+            for (size_t i = 0; i < nsleep; i++) {
+                char snm[96];
+                tt_code_name(sleep_pcs[i], snm, sizeof snm);
+                tt_log("  vp recent-sleep[%zu]: %s ms=%u\n", i, snm, (unsigned)sleep_ms[i]);
+            }
+            const void *distinct[2] = {};
+            int ndist = 0;
+            for (size_t i = nsleep; i > 0 && ndist < 2; i--) {
+                const void *p = sleep_pcs[i - 1];
+                if ((uintptr_t)p < 0x10000 || tt_code_is_titania(p)) continue;
+                bool skip_mod = false;
+                bool in_mod = tt::with_module_by_addr(p, [&](tt_module *m) {
+                    if (!m) return false;
+                    if (m->builtin || (size_t)((const uint8_t *)p - m->base) < 0x1000u)
+                        skip_mod = true;
+                    return true;
+                });
+                if (skip_mod) continue;
+                if (!in_mod) {
+                    MEMORY_BASIC_INFORMATION mbi = {};
+                    DWORD err = 0;
+                    if (!tt_virtual_query(p, &mbi, sizeof mbi, &err) || mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0u))
+                        continue;
+                }
+                if (ndist == 1 && distinct[0] == p) continue;
+                distinct[ndist++] = p;
+            }
+            for (int j = 0; j < ndist; j++) {
+                uintptr_t pc = (uintptr_t)distinct[j];
+                unsigned char code[0xC0];
+                uintptr_t base = 0;
+                size_t got = read_code_window(pc, 0x80u, 0x40u, code, sizeof code, &base);
+                size_t pre = (got && pc >= base) ? (size_t)(pc - base) : 0;
+                size_t post = (got > pre) ? got - pre : 0;
+                if (post) {
+                    char snm[96], hex[0xC0 * 2 + 1];
+                    tt_code_name(distinct[j], snm, sizeof snm);
+                    for (size_t k = 0; k < got; k++) {
+                        hex[k * 2] = hx[code[k] >> 4];
+                        hex[k * 2 + 1] = hx[code[k] & 0xF];
+                    }
+                    hex[got * 2] = '\0';
+                    tt_log("  vp sleep-code[%d] %s [-0x%zx..+0x%zx]: %s\n", j, snm, pre, post, hex);
+                }
+            }
+            uintptr_t gsp = sp;
+            uintptr_t saved_bp = 0;
+            bool has_bp = false;
+            if (caller_fp && !on_sud_stack) {
+                uintptr_t fp = (uintptr_t)caller_fp & ~(uintptr_t)(sizeof(void *) - 1);
+                if (fp >= lo && fp < hi && hi - fp >= sizeof(void *)) {
+                    gsp = fp + sizeof(void *);
+                    uintptr_t bp_val = 0;
+                    struct iovec bl = { &bp_val, sizeof bp_val }, br = { (void *)fp, sizeof bp_val };
+                    if (process_vm_readv(getpid(), &bl, 1, &br, 1, 0) == (ssize_t)sizeof bp_val &&
+                        bp_val >= lo && bp_val < hi) {
+                        saved_bp = bp_val;
+                        has_bp = true;
+                    }
+                }
+            }
+            if (gsp >= lo && gsp < hi) {
+                uintptr_t f_lo = (gsp - lo > 0x40u) ? (gsp - 0x40u) : lo;
+                uintptr_t f_hi = (hi - gsp > 0x200u) ? (gsp + 0x200u) : hi;
+                size_t f_len = (size_t)(f_hi - f_lo);
+                if (f_len > 0x280u) f_len = 0x280u;
+                if (f_len) {
+                    char ftag[96];
+                    if (has_bp)
+                        snprintf(ftag, sizeof ftag, "vp frame-hex sp=%p %s=%p", (void *)gsp, TT_64 ? "rbp" : "ebp", (void *)saved_bp);
+                    else
+                        snprintf(ftag, sizeof ftag, "vp frame-hex sp=%p", (void *)gsp);
+                    dump_vp_slice(ftag, f_lo, f_len, 0);
+                }
+            }
+        }
+    }
 }
-static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr)
+static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr, const void *caller_fp = nullptr)
 {
     vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
@@ -3475,7 +3565,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         }
         mem_lock_leave();
         if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
-            trace_vp_exec(addr, size, cur, np, caller, true);
+            trace_vp_exec(addr, size, cur, np, caller, true, caller_fp);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
         if (tt_debug) {
@@ -3552,7 +3642,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     mem_lock_leave();
     if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
     if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
-        trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE);
+        trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
     return 0;
@@ -3596,7 +3686,7 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st)
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0));
+    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0), __builtin_frame_address(0));
     if (st) {
         vm_zero_old_wow64(old, st);
         tt_set_last_nt_error(st);
@@ -3609,7 +3699,7 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st); tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
-        NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0));
+        NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0), __builtin_frame_address(0));
         if (st) {
             vm_zero_old_wow64(o, st);
             tt_set_last_nt_error(st);

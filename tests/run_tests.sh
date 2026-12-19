@@ -2649,6 +2649,29 @@ run_serial "wave_1261_arc_ov_grace (Wave 1261: ARC Raiders GetOverlappedResult/W
     if [ "$ok" = 1 ]; then echo "WAVE_1261_ALL OK"; else echo "o0=$o0 r_int=$r_int dt_int=$dt_int r_term=$r_term dt_term=$dt_term"; cat w1261_int_$$.log w1261_term_$$.log 2>/dev/null; fi
     rm -f w1261_int_$$.log w1261_term_$$.log w1261_int_$$.ready w1261_term_$$.ready
 '
+run "wave_1262_vp_recent_sleep_diag (Wave 1262: TITANIA_DEBUG>=1 trace_vp_exec recent-sleep ring, last-2 distinct guest sleep-code, and TEB-bounded frame-hex; zero overhead/log when TITANIA_DEBUG=0)" "WAVE_1262_ALL OK" sh -c '
+    rm -f w1262_0_$$.log w1262_1_$$.log
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1262_0_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1262_vp_recent_sleep_diag.exe 2>/dev/null | tr -d "\015")
+    echo "$o0" | grep -q "^WAVE_1262 OK$" || ok=0
+    [ ! -s w1262_0_$$.log ] || ok=0
+    o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1262_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1262_vp_recent_sleep_diag.exe 2>/dev/null | tr -d "\015")
+    echo "$o1" | grep -q "^WAVE_1262 OK$" || ok=0
+    grep -qE "  vp recent-sleep\[0\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=1$" w1262_1_$$.log || ok=0
+    grep -qE "  vp recent-sleep\[1\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=2$" w1262_1_$$.log || ok=0
+    grep -qE "  vp recent-sleep\[2\]: wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ ms=3$" w1262_1_$$.log || ok=0
+    sc0=$(grep -E "  vp sleep-code\[0\] wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ \[-0x80\.\.\+0x40\]: [0-9a-f]{384}$" w1262_1_$$.log | head -n 1)
+    sc1=$(grep -E "  vp sleep-code\[1\] wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+ \[-0x80\.\.\+0x40\]: [0-9a-f]{384}$" w1262_1_$$.log | head -n 1)
+    [ -n "$sc0" ] && [ -n "$sc1" ] || ok=0
+    pc0=$(echo "$sc0" | grep -oE "wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+")
+    pc1=$(echo "$sc1" | grep -oE "wave_1262_vp_recent_sleep_diag\.exe\+0x[0-9a-f]+")
+    [ -n "$pc0" ] && [ -n "$pc1" ] && [ "$pc0" != "$pc1" ] || ok=0
+    grep -qE "  vp frame-hex sp=0x[0-9a-f]+.* \[\+0\.\.\+0x[0-9a-f]+\]:$" w1262_1_$$.log || ok=0
+    awk "/  vp frame-hex /{f=1;next} f && /    0x[0-9a-f]+: /{sub(/.*: /,\"\"); printf \"%s\",\$0; next} f{exit}" w1262_1_$$.log | grep -q "ffeeddccbbaa6212" || ok=0
+    grep -qE "  vp recent-sleep\[7\]: 0x[0-9a-f]+ ms=0$" w1262_1_$$.log || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1262_ALL OK"; else echo "o0=$o0 o1=$o1 pc0=$pc0 pc1=$pc1"; cat w1262_0_$$.log w1262_1_$$.log 2>/dev/null; fi
+    rm -f w1262_0_$$.log w1262_1_$$.log
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

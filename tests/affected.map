@@ -4726,3 +4726,7 @@ tests/wave_1261_arc_ov_grace.c ^wave_1261_arc_ov_grace\b
 src/iocp.cpp              ^wave_1261_arc_ov_grace\b
 src/ws2_32_sock.cpp       ^wave_1261_arc_ov_grace\b
 src/process.cpp           ^wave_1261_arc_ov_grace\b
+# wave_1262_vp_recent_sleep_diag: TITANIA_DEBUG>=1 trace_vp_exec recent-sleep ring, sleep-code, and frame-hex
+tests/wave_1262_vp_recent_sleep_diag.c ^wave_1262_vp_recent_sleep_diag\b
+src/sync.cpp              ^wave_1262_vp_recent_sleep_diag\b
+src/kernel32_vm.cpp       ^wave_1262_vp_recent_sleep_diag\b

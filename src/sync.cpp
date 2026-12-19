@@ -2242,7 +2242,59 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL
     DWORD r = wait_core(NULL, 0, false, ms_to_rel(ms, &ts), alertable != 0, NULL, NULL, &err);
     return (alertable && r == WAIT_IO_COMPLETION) ? r : 0;
 }
-static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
+struct tt_sleep_trace_rec {
+    const void *pc;
+    uint32_t ms;
+};
+static constexpr size_t TT_SLEEP_RING_CAP = 8;
+struct tt_sleep_ring {
+    tt_sleep_trace_rec ent[TT_SLEEP_RING_CAP];
+    uint64_t count;
+};
+static pthread_key_t g_sleep_ring_key;
+static pthread_once_t g_sleep_ring_once = PTHREAD_ONCE_INIT;
+static int g_sleep_ring_ready;
+
+static void sleep_ring_key_init(void)
+{
+    if (pthread_key_create(&g_sleep_ring_key, free) == 0)
+        __atomic_store_n(&g_sleep_ring_ready, 1, __ATOMIC_RELEASE);
+}
+
+static WINAPI __attribute__((noinline, cold)) void trace_sleep_caller(const void *ra, DWORD ms)
+{
+    const void *pc = tt_sud_unwrap_caller(ra);
+    if (!pc || tt_code_is_titania(pc)) return;
+    pthread_once(&g_sleep_ring_once, sleep_ring_key_init);
+    if (!__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return;
+    tt_sleep_ring *r = (tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
+    if (!r) {
+        r = (tt_sleep_ring *)calloc(1, sizeof *r);
+        if (!r) return;
+        if (pthread_setspecific(g_sleep_ring_key, r) != 0) { free(r); return; }
+    }
+    r->ent[r->count & (TT_SLEEP_RING_CAP - 1)] = { pc, (uint32_t)ms };
+    r->count++;
+}
+
+size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, size_t cap)
+{
+    if (!pcs || !ms || !cap || !__atomic_load_n(&g_sleep_ring_ready, __ATOMIC_ACQUIRE)) return 0;
+    const tt_sleep_ring *r = (const tt_sleep_ring *)pthread_getspecific(g_sleep_ring_key);
+    if (!r) return 0;
+    uint64_t total = r->count;
+    size_t n = total < TT_SLEEP_RING_CAP ? (size_t)total : TT_SLEEP_RING_CAP;
+    if (n > cap) n = cap;
+    uint64_t start = total - n;
+    for (size_t i = 0; i < n; i++) {
+        const tt_sleep_trace_rec &e = r->ent[(start + i) & (TT_SLEEP_RING_CAP - 1)];
+        pcs[i] = e.pc;
+        ms[i] = e.ms;
+    }
+    return n;
+}
+
+static __attribute__((always_inline)) inline DWORD sleep_ex_body(DWORD ms, BOOL alertable)
 {
     if (__builtin_expect(ms == 0, 1)) {
         tt_thread *me = tt_current();
@@ -2254,7 +2306,18 @@ static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
     }
     return sleep_ex_slow(ms, alertable);
 }
-static WINAPI void tt_Sleep(DWORD ms) { tt_SleepEx(ms, FALSE); }
+static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
+{
+    if (__builtin_expect(tt_debug >= 1, 0))
+        trace_sleep_caller(__builtin_return_address(0), ms);
+    return sleep_ex_body(ms, alertable);
+}
+static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
+{
+    if (__builtin_expect(tt_debug >= 1, 0))
+        trace_sleep_caller(__builtin_return_address(0), ms);
+    sleep_ex_body(ms, FALSE);
+}
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
 /* Alertable: queued APCs run and the call returns STATUS_USER_APC (exact 100 ns precision). */
