@@ -472,6 +472,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
     else w->need_size = true;
     if (w->destroyed) return NULL;
+    if (tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && w->parent && tt_window_get(w->parent)) {
+        send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_CREATE | ((DWORD)(WORD)w->id << 16)), (LPARAM)w->hwnd);
+        if (w->destroyed) return NULL;
+    }
     if (tt_is_child_style(style) && parent && !tt_window_get(parent) && tt_xwin_owner(parent, NULL)) {   /* created into another process's window */
         xcall(parent, XC_CHILD_ADD, (uint64_t)(uintptr_t)w->hwnd, 0, 0, 0, NULL, false);
         if (pid_t pp = tt_xwin_owner(parent, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
@@ -803,6 +807,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (w->destroying && messages) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
     w->destroying = true;
     if (how == DESTROY_CALL && !w->destroy_sent /* else it goes with its parent */ && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
+    if (how == DESTROY_CALL && !w->destroy_sent && tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && w->parent && tt_window_get(w->parent)) {
+        send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_DESTROY | ((DWORD)(WORD)w->id << 16)), (LPARAM)h);
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
+    }
     overlay_uncover(w);
     {   /* children of other processes go with it: their threads destroy them (queued, as Windows' server does) */
         std::vector<HWND> xs; xchildren_of(h, xs);

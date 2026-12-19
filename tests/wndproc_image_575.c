@@ -197,20 +197,20 @@ static void test_subclass(HMODULE cc)
         CHECK(SetWindowSubclass(h, ssub_proc, 7, 0x575));
         during = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
         CHECK(in_image((const void *)during, cc));
-        CHECK(in_image((const void *)GetWindowLongPtrA(h, GWLP_WNDPROC), cc));
-        /* comctl32's subclass procedure is Unicode: an ANSI window turns Unicode (Wine comctl32 subclass.c
-           check_unicode EXPECT_UNICODE after SetWindowSubclass; bb11b860) */
+        /* comctl32's subclass procedure is Unicode: an ANSI window turns Unicode and A callers read a
+           WNDPROC handle (0xFFFFxxxx), matching Windows 11 (Wine comctl32:subclass). */
+        CHECK((((ULONG_PTR)GetWindowLongPtrA(h, GWLP_WNDPROC)) >> 16) == 0xFFFF);
         CHECK(IsWindowUnicode(h));
         CHECK(GetWindowSubclass(h, ssub_proc, 7, &ref) && ref == 0x575);
         ssub_seen = 0;
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 1);
         CHECK(CallWindowProcW(during, h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 2);   /* the address is callable */
-        /* a program's own subclass on top, set back afterwards: comctl32's procedure and the kind are as before */
+        /* a program's own subclass on top, set back afterwards: comctl32's procedure and Unicode kind are restored */
         old_proc = (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)sub_proc); sub_wide = FALSE;
-        CHECK(old_proc == during);
+        CHECK((((ULONG_PTR)old_proc) >> 16) == 0xFFFF);
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 3);
         CHECK((WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)old_proc) == sub_proc);
-        CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == during && IsWindowUnicode(h) == (kind == 1));
+        CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == during && IsWindowUnicode(h));
         CHECK(RemoveWindowSubclass(h, ssub_proc, 7));
         CHECK(!RemoveWindowSubclass(h, ssub_proc, 7));   /* no longer there */
         CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == before);

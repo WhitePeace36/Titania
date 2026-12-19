@@ -412,7 +412,7 @@ void pager_recalc(HWND h, pager_state *ps)
         RECT r = {};
         pGcr(h, &r);
         int cw = std::max<int>(0, r.right - r.left), ch = std::max<int>(0, r.bottom - r.top);
-        pSwp(ps->child, nullptr, -ps->pos, 0, cw, ch, 0x0004 /* SWP_NOZORDER */);
+        pSwp(ps->child, nullptr, -ps->pos, 0, cw, ch, 0);
     }
 }
 } // namespace
@@ -1315,10 +1315,31 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         uint64_t ft0 = 0, ft1 = 0;
         if ((fl & 1u) && (!dt_fields_valid(in[0]) || !dt_to_ft(in[0], ft0))) return FALSE;
         if ((fl & 2u) && (!dt_fields_valid(in[1]) || !dt_to_ft(in[1], ft1))) return FALSE;
+        /* Windows comctl32 compares the *previous* min/max before updating, flipping the input
+         * indices on subsequent calls whenever the stored range was inverted (min > max). */
+        int i_min = 0, i_max = 1;
+        if ((fl & 3u) == 3u && (st->range_flags & 3u) == 3u) {
+            uint64_t old_min = 0, old_max = 0;
+            if (dt_to_ft(st->min_st, old_min) && dt_to_ft(st->max_st, old_max) && old_min > old_max) {
+                i_min = 1; i_max = 0;
+            }
+        }
         st->range_flags = fl;
-        if (fl & 1u) st->min_st = in[0]; else memset(&st->min_st, 0, sizeof(SYSTEMTIME_DT_));
-        if (fl & 2u) st->max_st = in[1]; else memset(&st->max_st, 0, sizeof(SYSTEMTIME_DT_));
-        if ((fl & 3u) == 3u && ft0 > ft1) std::swap(st->min_st, st->max_st);
+        if (fl & 1u) st->min_st = in[i_min]; else memset(&st->min_st, 0, sizeof(SYSTEMTIME_DT_));
+        if (fl & 2u) st->max_st = in[i_max]; else memset(&st->max_st, 0, sizeof(SYSTEMTIME_DT_));
+        /* Clamp the current date (preserving time fields) into the newly configured bounds. */
+        if (!st->is_none) {
+            uint64_t cft = 0, mft = 0;
+            WORD dow = 0;
+            if ((fl & 1u) && dt_to_ft(st->cur, cft) && dt_to_ft(st->min_st, mft, &dow) && cft < mft) {
+                st->cur.wYear = st->min_st.wYear; st->cur.wMonth = st->min_st.wMonth;
+                st->cur.wDayOfWeek = dow; st->cur.wDay = st->min_st.wDay;
+            }
+            if ((fl & 2u) && dt_to_ft(st->cur, cft) && dt_to_ft(st->max_st, mft, &dow) && cft > mft) {
+                st->cur.wYear = st->max_st.wYear; st->cur.wMonth = st->max_st.wMonth;
+                st->cur.wDayOfWeek = dow; st->cur.wDay = st->max_st.wDay;
+            }
+        }
         return TRUE;
     }
     case 0x1005: /* DTM_SETFORMATA */ {
@@ -1557,7 +1578,7 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         return cwp(passthrough, h, msg, w, l);
     }
     LRESULT r = call_chain(c, h, top, msg, w, l);
-    WNDPROC_ orig = NULL; bool ansi = false, do_restore = false;
+    WNDPROC_ orig = NULL; bool ansi = false, do_restore = false, was_destroyed = false;
     {
         tt::ScopedLock lk(sub_lock);
         if (msg == 0x0082 /* WM_NCDESTROY */) {
@@ -1573,7 +1594,7 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
                     auto it = chains->find(h);
                     if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLED) {
                         c->state = CHAIN_UNINSTALLING;
-                        orig = c->original; ansi = c->ansi; do_restore = true;
+                        orig = c->original; ansi = c->ansi; was_destroyed = c->destroyed; do_restore = true;
                     }
                 }
             }
@@ -1581,6 +1602,12 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     }
     if (do_restore) {
         bool restored = restore_wndproc(h, orig, ansi);
+        if (restored || was_destroyed) {
+            typedef HANDLE (WINAPI *rmprop_t)(HWND, const WCHAR *);
+            static void *rmprop_slot_;
+            if (auto rmprop = (rmprop_t)tt_cached_builtin(&rmprop_slot_, "user32", "RemovePropW"))
+                rmprop(h, (const WCHAR *)u"CC32SubclassInfo");
+        }
         tt::ScopedLock lk(sub_lock);
         if (restored || c->destroyed) {
             if (chains) {
@@ -1634,9 +1661,16 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
     bool ansi = !is_unicode(h);
     WNDPROC_ orig = (WNDPROC_)swl(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
+    bool installed = orig && tt_builtin_thunk_target((const void *)orig) != (const void *)subclass_wndproc;
+    if (installed) {
+        typedef BOOL (WINAPI *setprop_t)(HWND, const WCHAR *, HANDLE);
+        static void *setprop_slot_;
+        if (auto setprop = (setprop_t)tt_cached_builtin(&setprop_slot_, "user32", "SetPropW"))
+            setprop(h, (const WCHAR *)u"CC32SubclassInfo", (HANDLE)fresh.get());
+    }
     {
         tt::ScopedLock lk(sub_lock);
-        if (!orig || tt_builtin_thunk_target((const void *)orig) == (const void *)subclass_wndproc) {   /* the old value reads as its image thunk */
+        if (!installed) {   /* the old value reads as its image thunk */
             auto it = chains->find(h);
             if (it != chains->end() && it->second == fresh) chains->erase(it);
             pthread_cond_broadcast(&sub_cond);
@@ -1670,7 +1704,7 @@ static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 }
 static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id)
 {
-    bool found = false, do_restore = false;
+    bool found = false, do_restore = false, was_destroyed = false;
     WNDPROC_ orig = NULL; bool ansi = false;
     std::shared_ptr<subclass_chain> c;
     {
@@ -1704,13 +1738,19 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
                     c->pending_uninstall = true;
                 } else {
                     c->state = CHAIN_UNINSTALLING;
-                    orig = c->original; ansi = c->ansi; do_restore = true;
+                    orig = c->original; ansi = c->ansi; was_destroyed = c->destroyed; do_restore = true;
                 }
             }
         }
     }
     if (do_restore) {
         bool restored = restore_wndproc(h, orig, ansi);
+        if (restored || was_destroyed) {
+            typedef HANDLE (WINAPI *rmprop_t)(HWND, const WCHAR *);
+            static void *rmprop_slot_;
+            if (auto rmprop = (rmprop_t)tt_cached_builtin(&rmprop_slot_, "user32", "RemovePropW"))
+                rmprop(h, (const WCHAR *)u"CC32SubclassInfo");
+        }
         tt::ScopedLock lk(sub_lock);
         if (restored || c->destroyed) {
             if (chains) {

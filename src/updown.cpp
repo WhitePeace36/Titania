@@ -252,13 +252,15 @@ HWND set_buddy(updown *u, HWND bud)
         else return old;
         set_window_pos(bud, nullptr, br.left, br.top, br.right - br.left, br.bottom - br.top, 0x0010 | 0x0004);
         int w = DEFAULT_WIDTH;
-        if (has_buddy_border(u)) { if (st & UDS_ALIGNLEFT) w += BUDDY_BORDER; else x -= BUDDY_BORDER; }
+        DWORD new_st = st, new_ex = exstyle_of(u->hwnd);
+        if (has_buddy_border(u)) {
+            if (st & UDS_ALIGNLEFT) w += BUDDY_BORDER; else x -= BUDDY_BORDER;
+            new_st &= ~0x00800000u /* WS_BORDER */;
+            new_ex &= ~0x00020200u /* WS_EX_CLIENTEDGE | WS_EX_STATICEDGE */;
+        }
+        set_long(u->hwnd, -16 /* GWL_STYLE */, (LONG)new_st);
+        set_long(u->hwnd, -20 /* GWL_EXSTYLE */, (LONG)new_ex);
         set_window_pos(u->hwnd, nullptr, x, br.top, w, br.bottom - br.top, 0x0010 | 0x0020 | 0x0004 /* SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER */);
-    } else if (!(st & UDS_HORZ) && old) {
-        RECT r; window_rect(u->hwnd, &r);
-        HWND p = parent_of(u->hwnd);
-        POINT o = { 0, 0 }; if (p) client_to_screen(p, &o);
-        set_window_pos(u->hwnd, nullptr, r.left - o.x, r.top - o.y, DEFAULT_WIDTH, r.bottom - r.top, 0x0010 | 0x0020 | 0x0004);
     }
     return old;
 }

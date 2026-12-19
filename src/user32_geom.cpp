@@ -4,6 +4,7 @@
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 bool tt_menu_valid(HMENU h);
+extern const void *const tt_comctl32_subclass_proc;
 namespace tt_user32 {
 void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
 void promote_topmost_owner(tt_window *ow, tt_window *topmost);
@@ -1179,7 +1180,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
-        if (in != p) k = w->unicode;   /* Titania's own procedure keeps the window's kind (review 575 M2) */
+        if (in != p && (const void *)in != ::tt_comctl32_subclass_proc) k = w->unicode;   /* Titania's own procedure keeps the window's kind (review 575 M2) */
         w->proc = in; w->proc_unicode = k;
         break;
     }

@@ -264,7 +264,9 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode)
      * addresses (an A and a W procedure, each run as is), and a W-made EDIT read with the A API gives a 0xFFFFxxxx
      * handle. CallWindowProcA/W translate for the one address by the window's kind (runtime_takes_unicode). */
     WNDPROC out = proc_out(p);
-    if (!p || unicode == want_unicode || out != p) return out;
+    /* SetWindowSubclass's master proc is always Unicode (installed with SetWindowLongPtrW): A callers
+     * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw comctl32 image thunk, matching Windows. */
+    if (!p || unicode == want_unicode || (out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
     pthread_mutex_lock(&proc_lock);
     int i = 0;
     while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;

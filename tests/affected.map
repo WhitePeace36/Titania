@@ -4887,3 +4887,11 @@ src/devenum.cpp           ^wave_1289_reg_win11_trees\b
 tests/wave_1288_reg_perfdata.c ^wave_1288_reg_perfdata\b
 src/pdh.cpp               ^(wave_1288_reg_perfdata|registry|advapi32_etw_elf_537|wave_1107_winreg_nt_reg_tx)\b
 src/advapi32_etw_elf_reg.cpp ^wave_1288_reg_perfdata\b
+# wave_1291_comctl32_conformance: Win11 26100 comctl32 static/pager/subclass/datetime/updown conformance fixes
+tests/wave_1291_comctl32_conformance.c ^wave_1291_comctl32_conformance\b
+src/comctl32.cpp          ^wave_1291_comctl32_conformance\b
+src/stdctrls.cpp          ^wave_1291_comctl32_conformance\b
+src/updown.cpp            ^wave_1291_comctl32_conformance\b
+src/user32_xlate.cpp      ^wave_1291_comctl32_conformance\b
+src/user32_geom.cpp       ^wave_1291_comctl32_conformance\b
+src/user32_window.cpp     ^wave_1291_comctl32_conformance\b

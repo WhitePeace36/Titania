@@ -575,7 +575,7 @@ enum { SS_LEFT, SS_CENTER, SS_RIGHT, SS_ICON, SS_BLACKRECT, SS_GRAYRECT, SS_WHIT
        SS_TYPEMASK = 0x1F };
 constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, SS_SUNKEN = 0x1000, SS_ELLIPSISMASK = 0xC000;
 
-struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr, emf = nullptr; bool bitmap_owned = false; };
+struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr, emf = nullptr; bool bitmap_owned = false, v6 = false; };
 
 bool comctl_v6_active()
 {
@@ -700,8 +700,8 @@ void static_paint(HWND h, stat_ *s)
         }
         break;
     case SS_BITMAP:
+        if (s->bitmap || s->v6) g.fill(r, bg);
         if (s->bitmap) {
-            g.fill(r, bg);
             FN("gdi32", HDC (WINAPI *)(HDC), CreateCompatibleDC);
             FN("gdi32", BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD), BitBlt);
             FN("gdi32", BOOL (WINAPI *)(HDC), DeleteDC);
@@ -761,6 +761,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (w && (t == SS_ETCHEDHORZ || t == SS_ETCHEDVERT || (style_of(h) & SS_SUNKEN)))
             w->exstyle |= 0x00020000 /* WS_EX_STATICEDGE */;
         s = attach<stat_>(h);
+        if (s) s->v6 = comctl_v6_active();
         struct cs_ { void *param; HINSTANCE inst; void *menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name; const WCHAR *cls; DWORD ex; };
         const cs_ *cs = (const cs_ *)lp;
         if (s && cs && w && w->unicode) static_load_image(h, s, cs->inst, cs->name);
