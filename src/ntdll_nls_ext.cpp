@@ -3,6 +3,7 @@
  * NlsAnsiCodePage / NlsMbCodePageTag / NlsMbOemCodePageTag data exports.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nt_internal.h"
 #include "codepage.h"
 #include "nls.h"
@@ -1339,9 +1340,7 @@ static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, 
 
 static WINAPI NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bias, ULONG *bias_type)
 {
-    struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ULONG64 ft = ((ULONG64)ts.tv_sec + 11644473600ULL) * 10000000ULL + (ULONG64)(ts.tv_nsec / 100);
+    ULONG64 ft = tt_now_ft100();
     if (sys_time) *sys_time = ft;
     if (bias) *bias = 0;
     if (bias_type) *bias_type = 0;

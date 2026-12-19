@@ -4,6 +4,7 @@
  * combase), handle comparison and the precise interrupt-time queries.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include "com.h"
@@ -54,9 +55,7 @@ static int64_t session_now_filetime()
         gst(&ft);
         return (int64_t)(((uint64_t)ft.hi << 32) | ft.lo);
     }
-    struct timespec ts = {};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 10000000LL + (int64_t)(ts.tv_nsec / 100) + 116444736000000000LL;
+    return (int64_t)tt_now_ft100();
 }
 static int64_t session_logon_filetime()
 {

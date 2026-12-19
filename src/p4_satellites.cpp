@@ -13,6 +13,7 @@
  * so GCC -O2 never IPA-devirtualizes guest vtable calls.
  */
 #include "titania.h"
+#include "crc32_util.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
@@ -3155,16 +3156,6 @@ struct RANDOM_NUMBER_GENERATOR_ {
 };
 
 /* CRC-32 checksum (type 1: KERB_CHECKSUM_CRC32) */
-static uint32_t g_crc32_tab[256];
-static pthread_once_t g_crc32_once = PTHREAD_ONCE_INIT;
-static void init_crc32_tab(void)
-{
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        g_crc32_tab[i] = c;
-    }
-}
 
 enum KrbCtxKind : uint8_t { KRB_CTX_CRC32 = 1, KRB_CTX_MD5 = 2, KRB_CTX_HMAC = 3, KRB_CTX_AES = 4, KRB_CTX_RC4 = 5 };
 static pthread_mutex_t g_krb_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3183,10 +3174,9 @@ static bool krb_ctx_take(void *p, KrbCtxKind k)
 static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    pthread_once(&g_crc32_once, init_crc32_tab);
     uint32_t *st = (uint32_t *)malloc(sizeof(uint32_t));
     if (!st) return (NTSTATUS)0xC0000017;
-    *st = 0xFFFFFFFFu;
+    *st = 0u;
     krb_ctx_track(st, KRB_CTX_CRC32);
     *ctx = st;
     return STATUS_SUCCESS;
@@ -3194,16 +3184,13 @@ static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
 {
     if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
-    uint32_t c = *(uint32_t *)ctx;
-    for (ULONG i = 0; i < cb; i++) c = g_crc32_tab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-    *(uint32_t *)ctx = c;
+    *(uint32_t *)ctx = tt_crc32_update(*(uint32_t *)ctx, data, cb);
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
     if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || !out || !tt_mem_writable(out, 4)) return STATUS_INVALID_PARAMETER;
-    uint32_t v = ~(*(uint32_t *)ctx);
-    memcpy(out, &v, 4);
+    memcpy(out, ctx, 4);
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_crc32_finish(void **ctx)

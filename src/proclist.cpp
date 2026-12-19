@@ -12,6 +12,7 @@
  * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
  */
 #include "proclist.h"
+#include "filetime_util.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -124,11 +125,11 @@ static uint64_t host_boot_ft(void)
         FILE *f = fopen("/proc/stat", "re");
         while (f && fgets(line, sizeof line, f) && sscanf(line, "btime %llu", &bt) != 1) {}
         if (f) fclose(f);
-        if (bt) return (uint64_t)bt * 10000000ull + 116444736000000000ull;
+        if (bt) return tt_unix_sec_to_ft100((int64_t)bt);
         timespec now, up;   /* (no /proc/stat: the boot as this process sees it) */
         clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &up);
-        return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull -
-               ((uint64_t)up.tv_sec * 10000000ull + (uint64_t)up.tv_nsec / 100);
+        return tt_unix_timespec_to_ft100(now) -
+               ((uint64_t)up.tv_sec * (uint64_t)TT_FT_TICKS_PER_SEC + (uint64_t)up.tv_nsec / 100u);
     }();
     return boot;
 }
@@ -138,9 +139,7 @@ static uint64_t creation_time(pid_t pid)
     uint64_t boot = host_boot_ft();
     uint64_t start = tt_proc_ours() ? tt_proc_start(pid) : 0;   /* clock ticks since boot, + 2 */
     if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
-    timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+    return tt_now_ft100();
 }
 static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out);
 /* Lazy-spawned session-0 service hosts (svchost.exe) must appear older than user-session processes, as on Windows. */

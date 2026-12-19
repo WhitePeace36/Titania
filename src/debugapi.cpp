@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include <dirent.h>
@@ -1680,9 +1681,7 @@ static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertab
             uint64_t rel = (uint64_t)(-(to + 1)) + 1;
             end_100ns = rel > UINT64_MAX - now ? UINT64_MAX : now + rel;
         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            uint64_t ft = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)(ts.tv_nsec / 100) + 116444736000000000ull;
+            uint64_t ft = tt_now_ft100();
             if ((uint64_t)to <= ft) {
                 end_100ns = now;
             } else {

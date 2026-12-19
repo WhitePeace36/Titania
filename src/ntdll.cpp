@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"
@@ -1753,10 +1754,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
         auto set = [](int64_t ft, struct timespec &t) {
             if (ft <= 0) return;
-            ft -= 116444736000000000LL;
-            int64_t s = ft / 10000000; long ns = (long)(ft % 10000000) * 100;
-            if (ns < 0) { ns += 1000000000; s--; }   /* before 1970 (bug: a negative tv_nsec, futimens EINVAL) */
-            t.tv_sec = tt_time_sat(s); t.tv_nsec = ns;
+            t = tt_ft100_to_unix_timespec((uint64_t)ft);
         };
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
         if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
@@ -2802,9 +2800,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
          * EXE entry point or thread proc. Anti-cheats (NCGuard) cross-check both against each other. */
         void *fallback_start = tt_ntdll_rtl_user_thread_start();
         if (!fallback_start) fallback_start = (void *)(uintptr_t)0x1000;
-        struct timespec now_ts;
-        clock_gettime(CLOCK_REALTIME, &now_ts);
-        uint64_t now_ft = (uint64_t)now_ts.tv_sec * 10000000ull + (uint64_t)now_ts.tv_nsec / 100 + 116444736000000000ull;
+        uint64_t now_ft = tt_now_ft100();
 
         DWORD self_pid = (DWORD)getpid();
         DWORD self_ppid = (DWORD)tt_parent_pid();
@@ -4721,10 +4717,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             kut.KernelTime = ft64(ft[2]);
             kut.UserTime = ft64(ft[3]);
         }
-        if (!kut.CreateTime) {
-            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-            kut.CreateTime = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
-        }
+        if (!kut.CreateTime) kut.CreateTime = tt_now_ft100();
         memcpy(b, &kut, sizeof kut);
         return ST_SUCCESS;
     }

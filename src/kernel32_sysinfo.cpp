@@ -1,5 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "filetime_util.h"
 #include "nt_hook_call.h"
 #include <limits.h>
 
@@ -649,7 +650,7 @@ static uint64_t boot_to_filetime(uint64_t since_boot)
 {
     struct timespec now, boot;
     clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &boot);
-    uint64_t real = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+    uint64_t real = tt_unix_timespec_to_ft100(now);
     uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
     return real - up + since_boot;
 }

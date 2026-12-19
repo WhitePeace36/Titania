@@ -8,6 +8,7 @@
  * storage's children form a red-black tree (left/right) hanging off its `child`.
  */
 #include "cfb.h"
+#include "filetime_util.h"
 #include <algorithm>
 #include <stdlib.h>
 #include <string.h>
@@ -100,9 +101,7 @@ bool name_valid(const ustr &n)
 }
 uint64_t filetime_now()
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 116444736000000000ull;
+    return tt_now_ft100();
 }
 
 /* ------------------------------------------------------------------ File: open, create */

@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -939,9 +940,7 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r)
 }
 static FILETIME_ pss_now_ft(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t ft = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)(ts.tv_nsec / 100) + 116444736000000000ull;
+    uint64_t ft = tt_now_ft100();
     return { (DWORD)ft, (DWORD)(ft >> 32) };
 }
 static inline uint64_t pss_tsc(void)

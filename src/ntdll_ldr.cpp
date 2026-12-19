@@ -11,6 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "pe_view.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "nls.h"
@@ -643,83 +644,30 @@ NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
     return ST_SUCCESS;
 }
 
-struct ParsedPeFile {
-    const uint8_t *base;
-    size_t size;
-    uint32_t e_lfanew;
-    bool is_pe64;
-    uint16_t num_sections;
-    uint16_t opt_size;
-    uint16_t characteristics;
-    uint32_t stored_checksum;
-    uint32_t num_data_dirs;
-    size_t data_dirs_off;
-    size_t sections_off;
-    uint32_t size_of_image;
-    uint32_t size_of_headers;
-};
-
-bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe, bool probe_guest = false)
+bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_guest = false)
 {
-    NTSTATUS pst = 0;
-    if (!b || len < 0x40) return false;
-    if (probe_guest && !tt_probe_read_range(b, 0x40, &pst)) return false;
-    if (b[0] != 'M' || b[1] != 'Z') return false;
-    uint32_t e = 0;
-    memcpy(&e, b + 0x3C, 4);
-    size_t opt_off = 0;
-    if (__builtin_add_overflow((size_t)e, (size_t)24, &opt_off) || opt_off > len || len - opt_off < 68)
-        return false;
-    if (probe_guest && !tt_probe_read_range(b + e, 24 + 68, &pst)) return false;
-    if (memcmp(b + e, "PE\0\0", 4) != 0) return false;
-    uint16_t num_sec = 0, opt_sz = 0, chars = 0, magic = 0;
-    memcpy(&num_sec, b + e + 6, 2);
-    memcpy(&opt_sz, b + e + 20, 2);
-    memcpy(&chars, b + e + 22, 2);
-    memcpy(&magic, b + opt_off, 2);
-    bool pe64 = (magic == 0x020Bu);
-    if (!pe64 && magic != 0x010Bu) return false;
-    size_t min_opt = pe64 ? 112u : 96u;
-    if (opt_sz < min_opt || opt_sz > len - opt_off) return false;
-    if (probe_guest && !tt_probe_read_range(b + opt_off, opt_sz, &pst)) return false;
-    size_t sec_off = 0;
-    if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off)) return false;
-    size_t sec_bytes = 0;
-    if (__builtin_mul_overflow((size_t)num_sec, (size_t)40, &sec_bytes) || sec_bytes > len - sec_off)
-        return false;
-    uint32_t soi = 0, soh = 0, csum = 0, ndirs = 0;
-    memcpy(&soi, b + opt_off + 56, 4);
-    memcpy(&soh, b + opt_off + 60, 4);
-    memcpy(&csum, b + opt_off + 64, 4);
-    memcpy(&ndirs, b + opt_off + (pe64 ? 108 : 92), 4);
-    size_t dd_off = opt_off + (pe64 ? 112 : 96);
-    uint32_t max_opt_dirs = (uint32_t)(((size_t)opt_sz - min_opt) / 8u);
-    if (ndirs > 16) ndirs = 16;
-    if (ndirs > max_opt_dirs) ndirs = max_opt_dirs;
-    size_t dd_bytes = 0;
-    if (__builtin_mul_overflow((size_t)ndirs, (size_t)8, &dd_bytes) || dd_off > len || dd_bytes > len - dd_off)
-        ndirs = 0;
-    pe->base = b;
-    pe->size = len;
-    pe->e_lfanew = e;
-    pe->is_pe64 = pe64;
-    pe->num_sections = num_sec;
-    pe->opt_size = opt_sz;
-    pe->characteristics = chars;
-    pe->stored_checksum = csum;
-    pe->num_data_dirs = ndirs;
-    pe->data_dirs_off = dd_off;
-    pe->sections_off = sec_off;
-    pe->size_of_image = soi;
-    pe->size_of_headers = soh;
-    return true;
+    if (probe_guest) {
+        NTSTATUS pst = 0;
+        if (!b || len < 0x40u || !tt_probe_read_range(b, 0x40u, &pst)) return false;
+        uint32_t e = tt_pe_rd32(b + 0x3Cu);
+        size_t opt_off = 0, sec_off = 0, sec_bytes = 0;
+        if (!e || __builtin_add_overflow((size_t)e, (size_t)24u, &opt_off) || opt_off > len || len - opt_off < 2u ||
+            !tt_probe_read_range(b + e, 24u + 2u, &pst)) return false;
+        uint16_t nsec = tt_pe_rd16(b + e + 6u), opt_sz = tt_pe_rd16(b + e + 20u);
+        if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off) ||
+            __builtin_mul_overflow((size_t)nsec, (size_t)40u, &sec_bytes) ||
+            sec_off > len || sec_bytes > len - sec_off ||
+            !tt_probe_read_range(b + opt_off, (size_t)opt_sz + sec_bytes, &pst))
+            return false;
+    }
+    return tt_pe_parse(b, len, pe);
 }
 
-uint32_t compute_pe_checksum(const ParsedPeFile &pe)
+uint32_t compute_pe_checksum(const tt_pe_view &pe)
 {
     uint32_t sum = 0;
     const uint8_t *p = pe.base;
-    size_t n = pe.size;
+    size_t n = pe.len;
     for (size_t i = 0; i + 1 < n; i += 2) {
         sum += (uint32_t)p[i] | ((uint32_t)p[i + 1] << 8);
         sum = (sum & 0xFFFFu) + (sum >> 16);
@@ -728,7 +676,7 @@ uint32_t compute_pe_checksum(const ParsedPeFile &pe)
         sum += p[n - 1];
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
-    uint32_t stored = pe.stored_checksum;
+    uint32_t stored = pe.checksum;
     for (int w = 0; w < 2; w++) {
         uint32_t v = w ? (stored >> 16) : (stored & 0xFFFFu);
         if (sum < v) sum -= 1;
@@ -738,61 +686,31 @@ uint32_t compute_pe_checksum(const ParsedPeFile &pe)
     return (sum & 0xFFFFu) + (uint32_t)n;
 }
 
-bool pe_file_rva_to_off(const ParsedPeFile &pe, uint32_t rva, size_t *out_off)
+bool read_file_cstr(const tt_pe_view &pe, uint32_t rva, std::string *out, size_t max_len = 512)
 {
-    if (rva < pe.size_of_headers && rva < pe.size) {
-        *out_off = rva;
-        return true;
-    }
-    for (uint16_t i = 0; i < pe.num_sections; i++) {
-        const uint8_t *sh = pe.base + pe.sections_off + (size_t)i * 40;
-        uint32_t vsize = 0, vaddr = 0, raw_sz = 0, raw_ptr = 0;
-        memcpy(&vsize, sh + 8, 4);
-        memcpy(&vaddr, sh + 12, 4);
-        memcpy(&raw_sz, sh + 16, 4);
-        memcpy(&raw_ptr, sh + 20, 4);
-        uint32_t span = vsize > raw_sz ? vsize : raw_sz;
-        if (rva >= vaddr && rva - vaddr < span) {
-            uint32_t delta = rva - vaddr;
-            if (delta >= raw_sz) return false;
-            size_t foff = 0;
-            if (__builtin_add_overflow((size_t)raw_ptr, (size_t)delta, &foff) || foff >= pe.size)
-                return false;
-            *out_off = foff;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool read_file_cstr(const ParsedPeFile &pe, uint32_t rva, std::string *out, size_t max_len = 512)
-{
-    size_t off = 0;
-    if (!pe_file_rva_to_off(pe, rva, &off)) return false;
-    size_t avail = pe.size - off;
+    size_t off = tt_pe_rva_to_off(&pe, rva, 1u);
+    if (off == TT_PE_NO_OFF) return false;
+    size_t avail = pe.len - off;
     if (avail > max_len) avail = max_len;
     const char *s = (const char *)(pe.base + off);
     size_t n = 0;
     while (n < avail && s[n] != '\0') n++;
-    if (n == avail && (off + n >= pe.size || s[n] != '\0')) return false;
+    if (n == avail && (off + n >= pe.len || s[n] != '\0')) return false;
     out->assign(s, n);
     return true;
 }
 
-void walk_pe_imports(const ParsedPeFile &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
+void walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
                      std::vector<std::string> *dlls_out, std::vector<std::pair<std::string, std::string>> *pairs_out)
 {
-    if (pe.num_data_dirs <= 1) return;
     uint32_t imp_rva = 0, imp_sz = 0;
-    memcpy(&imp_rva, pe.base + pe.data_dirs_off + 8, 4);
-    memcpy(&imp_sz, pe.base + pe.data_dirs_off + 12, 4);
-    if (!imp_rva || !imp_sz) return;
-    size_t imp_off = 0;
-    if (!pe_file_rva_to_off(pe, imp_rva, &imp_off)) return;
+    if (!tt_pe_dir(&pe, 1u, &imp_rva, &imp_sz) || !imp_rva || !imp_sz) return;
+    size_t imp_off = tt_pe_rva_to_off(&pe, imp_rva, 0u);
+    if (imp_off == TT_PE_NO_OFF) return;
     constexpr size_t kMaxDescs = 4096;
     for (size_t idx = 0; idx < kMaxDescs; idx++) {
         size_t d_off = 0;
-        if (__builtin_add_overflow(imp_off, idx * 20, &d_off) || d_off > pe.size || pe.size - d_off < 20)
+        if (__builtin_add_overflow(imp_off, idx * 20, &d_off) || d_off > pe.len || pe.len - d_off < 20)
             break;
         uint32_t oft = 0, name_rva = 0, ft = 0;
         memcpy(&oft, pe.base + d_off, 4);
@@ -808,15 +726,15 @@ void walk_pe_imports(const ParsedPeFile &pe, void (WINAPI *cb)(void *, const cha
         }
         if (pairs_out) {
             uint32_t thunk_rva = oft ? oft : ft;
-            size_t t_off = 0;
-            if (thunk_rva && pe_file_rva_to_off(pe, thunk_rva, &t_off)) {
+            size_t t_off = thunk_rva ? tt_pe_rva_to_off(&pe, thunk_rva, 0u) : TT_PE_NO_OFF;
+            if (t_off != TT_PE_NO_OFF) {
                 size_t stride = pe.is_pe64 ? 8 : 4;
                 std::string dll_low = dll_name;
                 for (char &c : dll_low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
                 constexpr size_t kMaxThunks = 65536;
                 for (size_t ti = 0; ti < kMaxThunks; ti++) {
                     size_t cur = 0;
-                    if (__builtin_add_overflow(t_off, ti * stride, &cur) || cur > pe.size || pe.size - cur < stride)
+                    if (__builtin_add_overflow(t_off, ti * stride, &cur) || cur > pe.len || pe.len - cur < stride)
                         break;
                     uint64_t val = 0;
                     if (pe.is_pe64) {
@@ -879,11 +797,11 @@ NTSTATUS verify_image_checksum_impl(HANDLE file, void (WINAPI *cb)(void *, const
     if (chars_out && !tt_probe_write_range(chars_out, sizeof(USHORT), &pst)) return pst;
     MappedRegularFile mf;
     if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
-    ParsedPeFile pe = {};
+    tt_pe_view pe{};
     if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
     if (chars_out) *chars_out = pe.characteristics;
     uint32_t computed = compute_pe_checksum(pe);
-    if (pe.stored_checksum != computed) return ST_IMAGE_CHECKSUM_MISMATCH;
+    if (pe.checksum != computed) return ST_IMAGE_CHECKSUM_MISMATCH;
     if (cb) walk_pe_imports(pe, cb, cb_param, nullptr, nullptr);
     return ST_SUCCESS;
 }
@@ -915,7 +833,7 @@ static WINAPI NTSTATUS tt_RtlComputeImportTableHash(HANDLE file, char *hash16, U
     if (!tt_probe_write_range(hash16, 16, &pst)) return pst;
     MappedRegularFile mf;
     if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
-    ParsedPeFile pe = {};
+    tt_pe_view pe{};
     if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
 
     std::vector<std::pair<std::string, std::string>> pairs;
@@ -1060,11 +978,9 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
 
 bool res_view_from_base(const uint8_t *base, size_t size, ResView *rv)
 {
-    ParsedPeFile pe = {};
-    if (!parse_pe_buffer(base, size, &pe, true) || pe.num_data_dirs <= 2) return false;
+    tt_pe_view pe{};
     uint32_t rva = 0, rsz = 0;
-    memcpy(&rva, base + pe.data_dirs_off + 16, 4);
-    memcpy(&rsz, base + pe.data_dirs_off + 20, 4);
+    if (!parse_pe_buffer(base, size, &pe, true) || !tt_pe_dir(&pe, 2u, &rva, &rsz)) return false;
     if (!rva || !rsz || rva >= size || size - rva < sizeof(RES_DIR_)) return false;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(base + rva, sizeof(RES_DIR_), &pst)) return false;
@@ -1333,7 +1249,7 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     const uint8_t *base = nullptr;
     size_t img_size = 0;
     if (!resolve_module_image(hmod, &base, &img_size)) return ST_INVALID_IMAGE_FORMAT;
-    ParsedPeFile pe = {};
+    tt_pe_view pe{};
     if (!parse_pe_buffer(base, img_size, &pe, true)) return ST_INVALID_IMAGE_FORMAT;
     size_t hdr_sz = pe.size_of_headers ? (size_t)pe.size_of_headers : (pe.sections_off + (size_t)pe.num_sections * 40);
     if (hdr_sz > img_size) hdr_sz = img_size;
@@ -1862,34 +1778,15 @@ bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_s
     uintptr_t raw = (uintptr_t)h & ~(uintptr_t)3u;
     if (!raw) return false;
     const uint8_t *base = (const uint8_t *)raw;
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(base, 64, &pst)) return false;
-    USHORT mz = 0;
-    memcpy(&mz, base, 2);
-    if (mz != 0x5A4D) return false;
-    ULONG lfanew = 0;
-    memcpy(&lfanew, base + 60, 4);
-    if (lfanew > 0x100000u || !tt_probe_read_range(base + lfanew, 24 + 240, &pst)) return false;
-    ULONG pe_sig = 0;
-    memcpy(&pe_sig, base + lfanew, 4);
-    if (pe_sig != 0x00004550u) return false;
-    const uint8_t *opt = base + lfanew + 24;
-    USHORT magic = 0;
-    memcpy(&magic, opt, 2);
+    const uint8_t *nt = tt_pe_probe_nt(base);
+    if (!nt) return false;
     ULONG sz_img = 0;
-    memcpy(&sz_img, opt + 56, 4);
+    if (!tt_peek_u32(nt + 24u + 56u, &sz_img)) return false;
     if (img_size) *img_size = sz_img;
-    size_t dd_off = (magic == 0x20B) ? 112 : 96; /* DataDirectory[0] */
-    ULONG num_rva = 0;
-    memcpy(&num_rva, opt + dd_off - 4, 4);
-    if (num_rva > 2) {
-        ULONG rva = 0, sz = 0;
-        memcpy(&rva, opt + dd_off + 2 * 8, 4);
-        memcpy(&sz, opt + dd_off + 2 * 8 + 4, 4);
-        if (rva && sz && rva < sz_img) {
-            if (res_dir) *res_dir = (void *)(base + rva);
-            if (res_size) *res_size = sz;
-        }
+    uint32_t rva = 0, sz = 0;
+    if (tt_pe_probe_dir(nt, 2u, &rva, &sz) && rva && sz && rva < sz_img) {
+        if (res_dir) *res_dir = (void *)(base + rva);
+        if (res_size) *res_size = sz;
     }
     return true;
 }

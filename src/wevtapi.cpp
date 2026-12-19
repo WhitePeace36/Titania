@@ -7,6 +7,8 @@
  * EVT_VARIANT/XML rendering, publisher enumeration/metadata, and message formatting.
  */
 #include "titania.h"
+#include "crc32_util.h"
+#include "filetime_util.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -699,7 +701,7 @@ std::string u16_to_utf8(const std::u16string &s)
 uint64_t timespec_to_ft(const struct timespec &ts)
 {
     if (ts.tv_sec < 0) return 0;
-    return ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL + (uint64_t)(ts.tv_nsec / 100);
+    return tt_unix_timespec_to_ft100(ts);
 }
 
 bool is_local_server(const std::u16string &srv)
@@ -1428,17 +1430,6 @@ bool lookup_publisher(const std::u16string &id, PublisherInfo &info)
 
 /* ------------------------------------------------------------------ EVTX file helpers */
 
-uint32_t crc32_ieee(const uint8_t *data, size_t len)
-{
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
-    }
-    return ~crc;
-}
-
 void build_empty_evtx_header(uint8_t out[4096])
 {
     memset(out, 0, 4096);
@@ -1453,7 +1444,7 @@ void build_empty_evtx_header(uint8_t out[4096])
     memcpy(out + 38, &major_ver, 2);
     memcpy(out + 40, &block_size, 2);
     memcpy(out + 42, &num_chunks, 2);
-    uint32_t crc = crc32_ieee(out, 120);
+    uint32_t crc = tt_crc32(out, 120);
     memcpy(out + 124, &crc, 4);
 }
 
@@ -1571,7 +1562,7 @@ DWORD inspect_evtx_file(const std::u16string &win_path, LogInfoData &info)
 
     if (hdr_size < 128 || hdr_size > 4096 || block_size < 4096 ||
         (uint64_t)st.st_size < (uint64_t)block_size ||
-        crc32_ieee(hdr, 120) != stored_crc) {
+        tt_crc32(hdr, 120) != stored_crc) {
         return ERROR_EVT_INVALID_EVENT_DATA_;
     }
 
@@ -1717,11 +1708,10 @@ std::u16string format_filetime_iso8601(uint64_t ft)
 {
     uint64_t unix_sec = 0;
     uint32_t sub_100ns = 0;
-    constexpr uint64_t kEpochDiff = 11644473600ULL * 10000000ULL;
-    if (ft >= kEpochDiff) {
-        uint64_t rem = ft - kEpochDiff;
-        unix_sec = rem / 10000000ULL;
-        sub_100ns = (uint32_t)(rem % 10000000ULL);
+    if (ft >= TT_FT_EPOCH_100NS) {
+        uint64_t rem = ft - TT_FT_EPOCH_100NS;
+        unix_sec = rem / TT_FT_TICKS_PER_SEC;
+        sub_100ns = (uint32_t)(rem % TT_FT_TICKS_PER_SEC);
     }
     time_t t = (time_t)unix_sec;
     struct tm g = {};
@@ -1809,7 +1799,7 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
 
         EvtEventData ev;
         ev.record_id = rec_hdr[2];
-        ev.time_created = ((uint64_t)rec_hdr[3] + 11644473600ULL) * 10000000ULL;
+        ev.time_created = tt_unix_sec_to_ft100(rec_hdr[3]);
         uint32_t raw_id = rec_hdr[5];
         ev.event_id = (uint16_t)(raw_id & 0xFFFFu);
         ev.qualifiers = (uint16_t)((raw_id >> 16) & 0xFFFFu);

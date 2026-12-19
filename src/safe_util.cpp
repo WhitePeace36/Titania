@@ -6,6 +6,7 @@
  *   - tt_nt_timeout_to_rel_ns / tt_nt_timeout_to_ms: overflow-safe single-clock NT timeout conversion
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -199,23 +200,7 @@ static uint64_t nt_timeout_rel_100ns(const int64_t *timeout)
     memcpy(&v, timeout, sizeof v);
     if (v == 0) return 0;
     if (v < 0) return 0ull - static_cast<uint64_t>(v);   /* unsigned negation: safe for INT64_MIN */
-    struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    constexpr uint64_t EPOCH_BIAS = 116444736000000000ull;   /* 1601-01-01 to 1970-01-01 in 100 ns */
-    uint64_t now = EPOCH_BIAS;
-    uint64_t nsec_100 = static_cast<uint64_t>(ts.tv_nsec >= 0 ? ts.tv_nsec / 100 : 0);
-    if (ts.tv_sec >= 0) {
-        uint64_t sec_100 = 0;
-        if (!tt::checked_mul(static_cast<uint64_t>(ts.tv_sec), 10000000ull, &sec_100) ||
-            !tt::checked_add(now, sec_100, &now) ||
-            !tt::checked_add(now, nsec_100, &now))
-            return 0;
-    } else {
-        uint64_t neg_s = 0ull - static_cast<uint64_t>(ts.tv_sec);
-        uint64_t sub = 0;
-        if (!tt::checked_mul(neg_s, 10000000ull, &sub) || sub >= now) now = nsec_100;
-        else now = (now - sub) + nsec_100;
-    }
+    uint64_t now = tt_now_ft100();
     uint64_t abs = static_cast<uint64_t>(v);
     return abs > now ? abs - now : 0ull;
 }

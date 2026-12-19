@@ -11,6 +11,7 @@
  * A completion runs without either.
  */
 #include "ws2_32_internal.h"
+#include "filetime_util.h"
 #include "nt_io.h"
 #include <poll.h>
 
@@ -305,7 +306,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (h.timeout != INT64_MAX) {
         int64_t rel = h.timeout;   /* 100 ns: negative is relative, else absolute (the system time) */
         if (rel < 0) rel = rel == INT64_MIN ? INT64_MAX : -rel;
-        else { timespec ts; clock_gettime(CLOCK_REALTIME, &ts); rel -= (int64_t)ts.tv_sec * 10000000 + ts.tv_nsec / 100 + 116444736000000000LL; if (rel < 1) rel = 1; }
+        else { rel -= (int64_t)tt_now_ft100(); if (rel < 1) rel = 1; }
         if (rel > INT64_MAX / 400) rel = INT64_MAX / 400;
         p->deadline = mono_ns() + (uint64_t)rel * 100;
     }

@@ -14,6 +14,8 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
+#include "filetime_util.h"
+#include "pe_view.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -201,25 +203,20 @@ sym_process *find_proc(HANDLE h)
 }
 const IMAGE_NT_HEADERS *nt_of(const void *base)
 {
-    const uint8_t *b = (const uint8_t *)base;
-    if (!b || !tt_mem_readable(b, 0x40) || *(const WORD *)b != 0x5A4D) return nullptr;
-    LONG off = *(const LONG *)(b + 0x3C);
-    if (off <= 0 || off > 0x10000) return nullptr;
-    if (!tt_mem_readable(b + off, sizeof(IMAGE_NT_HEADERS))) return nullptr;
-    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(b + off);
-    return nt->Signature == 0x4550 ? nt : nullptr;
+    const uint8_t *nt = tt_pe_probe_nt(base);
+    if (!nt || !tt_mem_readable(nt, 24u + 68u)) return nullptr;
+    return (const IMAGE_NT_HEADERS *)nt;
 }
 const void *dir_data(const void *base, int which, DWORD *size)
 {
-    const IMAGE_NT_HEADERS *nt = nt_of(base);
-    if (!nt || which < 0 || (DWORD)which >= 16u || (DWORD)which >= nt->OptionalHeader.NumberOfRvaAndSizes) return nullptr;
-    const IMAGE_DATA_DIRECTORY &d = nt->OptionalHeader.DataDirectory[which];
-    if (!d.VirtualAddress || !d.Size) return nullptr;
+    const uint8_t *nt = tt_pe_probe_nt(base);
+    uint32_t rva = 0, sz = 0;
+    if (!nt || which < 0 || !tt_pe_probe_dir(nt, (uint32_t)which, &rva, &sz) || !rva || !sz) return nullptr;
     uintptr_t addr = 0;
-    if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)d.VirtualAddress, &addr)) return nullptr;
+    if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)rva, &addr)) return nullptr;
     const uint8_t *ptr = (const uint8_t *)addr;
-    if (!tt_mem_readable(ptr, std::min<DWORD>(d.Size, 64u))) return nullptr;
-    if (size) *size = d.Size;
+    if (!tt_mem_readable(ptr, std::min<DWORD>(sz, 64u))) return nullptr;
+    if (size) *size = sz;
     return ptr;
 }
 std::string base_name(const char *path)
@@ -552,18 +549,13 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
     DWORD got = 0;
     bool ok = api<rf_t>("kernel32", "ReadFile")(h, hdr.data(), (DWORD)hdr.size(), &got, nullptr);
     tt_handle_close(h);
-    DWORD off = 0;
-    if (ok && got >= 0x40) memcpy(&off, &hdr[0x3C], 4);
-    /* the NT signature, the file header and the optional header up to SizeOfImage */
-    if (!ok || got < 0x40 || memcmp(&hdr[0], "MZ", 2) || !off || off > got || got - off < 24 + 68 || memcmp(&hdr[off], "PE\0\0", 4)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
-    const uint8_t *o = &hdr[off + 24];
-    WORD magic; DWORD b32; memcpy(&magic, o, 2); memcpy(&b32, o + 28, 4);
-    if (magic != 0x10b && magic != 0x20b) { tt_set_last_error(193); return false; }
-    if (magic == 0x20b) memcpy(base, o + 24, 8); else *base = b32;
-    memcpy(size, o + 56, 4);
-    if (tstamp) memcpy(tstamp, &hdr[off + 8], 4);
-    if (csum) memcpy(csum, o + 64, 4);
-    if (machine) memcpy(machine, &hdr[off + 4], 2);
+    tt_pe_view pe{};
+    if (!ok || !tt_pe_parse(hdr.data(), got, &pe, false)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
+    *base = pe.image_base;
+    *size = pe.size_of_image;
+    if (tstamp) *tstamp = pe.timestamp;
+    if (csum) *csum = pe.checksum;
+    if (machine) *machine = pe.machine;
     return true;
 }
 static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCHAR *image, const WCHAR *modname, DWORD64 base, DWORD size, void *data, DWORD flags)
@@ -2075,22 +2067,13 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                             }
                         }
                     }
-                    if (sec_rvas.empty() && !mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX &&
-                        tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
-                        const uint8_t *peb = (const uint8_t *)(uintptr_t)mi.base;
-                        WORD mz = 0; LONG lfanew = 0;
-                        memcpy(&mz, peb, 2); memcpy(&lfanew, peb + 0x3C, 4);
-                        if (mz == 0x5A4Du && lfanew > 0 && lfanew <= 0x10000 &&
-                            tt_mem_readable(peb + lfanew, sizeof(IMAGE_NT_HEADERS))) {
-                            const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(peb + lfanew);
-                            if (nt->Signature == 0x4550 && nt->FileHeader.NumberOfSections <= 1024) {
-                                const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-                                size_t sb = (size_t)nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
-                                if (tt_mem_readable(sec, sb)) {
-                                    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++)
-                                        sec_rvas.push_back(sec[si].VirtualAddress);
-                                }
-                            }
+                    if (sec_rvas.empty() && !mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX) {
+                        uint16_t nsec = 0;
+                        const uint8_t *nt = tt_pe_probe_nt((const void *)(uintptr_t)mi.base);
+                        const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(nt, &nsec);
+                        if (sec && nsec <= 1024) {
+                            for (WORD si = 0; si < nsec; si++)
+                                sec_rvas.push_back(sec[si].VirtualAddress);
                         }
                     }
 
@@ -4965,11 +4948,11 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         if (!addr) return false;
         return tt::with_module_by_addr((void *)addr, [&](tt_module *m) -> bool {
             if (!m || !m->base || m->builtin) return false;
-            const IMAGE_NT_HEADERS *nt = nt_of(m->base);
-            if (!nt) return false;
-            const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+            uint16_t nsec = 0;
+            const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(tt_pe_probe_nt(m->base), &nsec);
+            if (!sec) return false;
             DWORD64 rva = addr - (DWORD64)(uintptr_t)m->base;
-            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++) {
+            for (WORD si = 0; si < nsec; si++) {
                 if (!(sec[si].Characteristics & 0x20000020u)) continue;
                 DWORD vsz = sec[si].VirtualSize ? sec[si].VirtualSize : sec[si].SizeOfRawData;
                 if (rva >= sec[si].VirtualAddress && rva < (DWORD64)sec[si].VirtualAddress + vsz) return true;
@@ -5049,11 +5032,11 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         if (!addr) return false;
         return tt::with_module_by_addr((void *)(uintptr_t)addr, [&](tt_module *m) -> bool {
             if (!m || !m->base || m->builtin) return false;
-            const IMAGE_NT_HEADERS *nt = nt_of(m->base);
-            if (!nt) return false;
-            const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+            uint16_t nsec = 0;
+            const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(tt_pe_probe_nt(m->base), &nsec);
+            if (!sec) return false;
             DWORD rva = addr - (DWORD)(uintptr_t)m->base;
-            for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++) {
+            for (WORD si = 0; si < nsec; si++) {
                 if (!(sec[si].Characteristics & 0x20000020u)) continue;
                 DWORD vsz = sec[si].VirtualSize ? sec[si].VirtualSize : sec[si].SizeOfRawData;
                 if (rva >= sec[si].VirtualAddress && rva < sec[si].VirtualAddress + vsz) return true;
@@ -5206,26 +5189,9 @@ static WINAPI BOOL tt_EnumerateLoadedModules(HANDLE process, enum_mod32_t cb, vo
 #endif
 static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base)
 {
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)nt_of(base);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)tt_pe_probe_nt(base);
     if (!nt) tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
     return nt;
-}
-/* a data directory of a PE32 or PE32+ image, whatever the caller's bitness (the optional header by its magic) */
-static const IMAGE_DATA_DIRECTORY *data_dir(const IMAGE_NT_HEADERS *nt, USHORT entry)
-{
-    const uint8_t *o = (const uint8_t *)&nt->OptionalHeader;
-    size_t at = nt->OptionalHeader.Magic == 0x10b ? 92 : nt->OptionalHeader.Magic == 0x20b ? 108 : 0;
-    if (!at || entry >= *(const DWORD *)(o + at)) return nullptr;
-    const IMAGE_DATA_DIRECTORY *d = (const IMAGE_DATA_DIRECTORY *)(o + at + 4) + entry;
-    return tt_mem_readable(d, sizeof *d) ? d : nullptr;
-}
-/* the section whose raw data holds rva (SizeOfRawData, not VirtualSize: the rest is not in the file) */
-static IMAGE_SECTION_HEADER *raw_section(const IMAGE_NT_HEADERS *nt, ULONG rva)
-{
-    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++)
-        if (rva >= sec[i].VirtualAddress && rva - sec[i].VirtualAddress < sec[i].SizeOfRawData) return &sec[i];
-    return nullptr;
 }
 /* Windows: an entry past NumberOfRvaAndSizes or with no data is NULL with *size 0, no error; FoundHeader is
  * NULL for data at base + rva (a mapped image, the headers, the certificates) and untouched if no section has it */
@@ -5233,19 +5199,19 @@ static WINAPI void *tt_ImageDirectoryEntryToDataEx(void *base, BOOLEAN mapped, U
 {
     if (size) *size = 0;
     if (!base) { tt_set_last_error(ERROR_INVALID_HANDLE_); return nullptr; }
-    const IMAGE_NT_HEADERS *nt = nt_of(base);
+    const uint8_t *nt = tt_pe_probe_nt(base);
     if (!nt) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return nullptr; }
-    const IMAGE_DATA_DIRECTORY *d = data_dir(nt, entry);
-    if (!d || !d->VirtualAddress) return nullptr;
-    if (size) *size = d->Size;
-    if (mapped || entry == 4 /* IMAGE_DIRECTORY_ENTRY_SECURITY: a file offset */ || d->VirtualAddress < nt->OptionalHeader.SizeOfHeaders) {
+    uint32_t rva = 0, sz = 0, hdrs = 0;
+    if (!tt_pe_probe_dir(nt, entry, &rva, &sz, &hdrs) || !rva) return nullptr;
+    if (size) *size = sz;
+    if (mapped || entry == 4 /* IMAGE_DIRECTORY_ENTRY_SECURITY: a file offset */ || rva < hdrs) {
         if (found) *found = nullptr;
-        return (uint8_t *)base + d->VirtualAddress;
+        return (uint8_t *)base + rva;
     }
-    IMAGE_SECTION_HEADER *s = raw_section(nt, d->VirtualAddress);
+    IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER *)tt_pe_probe_rva_section(nt, rva);
     if (!s) return nullptr;
     if (found) *found = s;
-    return (uint8_t *)base + s->PointerToRawData + (d->VirtualAddress - s->VirtualAddress);
+    return (uint8_t *)base + s->PointerToRawData + (rva - s->VirtualAddress);
 }
 static WINAPI void *tt_ImageDirectoryEntryToData(void *base, BOOLEAN mapped, USHORT entry, ULONG *size)
 { return tt_ImageDirectoryEntryToDataEx(base, mapped, entry, size, nullptr); }
@@ -5254,14 +5220,14 @@ static WINAPI IMAGE_SECTION_HEADER *tt_ImageRvaToSection(IMAGE_NT_HEADERS *nt, v
 {
     (void)base;
     if (!nt) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    return raw_section(nt, rva);
+    return (IMAGE_SECTION_HEADER *)tt_pe_probe_rva_section((const uint8_t *)nt, rva);
 }
 /* a file-layout image (MapViewOfFile of the file): RVA -> pointer into the raw data */
 static WINAPI void *tt_ImageRvaToVa(IMAGE_NT_HEADERS *nt, void *base, ULONG rva, IMAGE_SECTION_HEADER **last)
 {
     IMAGE_SECTION_HEADER *s = tt_ImageRvaToSection(nt, base, rva);
     if (!s) return nullptr;
-    if (last) *last = s;
+    if (last && tt_mem_writable(last, sizeof(*last))) *last = s;
     return (uint8_t *)base + s->PointerToRawData + (rva - s->VirtualAddress);
 }
 static WINAPI DWORD tt_GetTimestampForLoadedLibrary(HMODULE m)
@@ -5753,10 +5719,9 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         FILETIME ct, et, kt, ut;
         typedef BOOL (WINAPI *gpt_t)(HANDLE, FILETIME *, FILETIME *, FILETIME *, FILETIME *);
         if (api<gpt_t>("kernel32", "GetProcessTimes")(remote ? process : (HANDLE)(LONG_PTR)-1, &ct, &et, &kt, &ut)) {
-            ULONG64 c = ((ULONG64)ct.dwHighDateTime << 32 | ct.dwLowDateTime);
-            mi.ProcessCreateTime = (ULONG32)(c / 10000000ull - 11644473600ull);
-            mi.ProcessUserTime = (ULONG32)(((ULONG64)ut.dwHighDateTime << 32 | ut.dwLowDateTime) / 10000000ull);
-            mi.ProcessKernelTime = (ULONG32)(((ULONG64)kt.dwHighDateTime << 32 | kt.dwLowDateTime) / 10000000ull);
+            mi.ProcessCreateTime = (ULONG32)tt_ft100_to_unix_sec(tt_filetime_to_ft100(ct));
+            mi.ProcessUserTime = (ULONG32)(tt_filetime_to_ft100(ut) / TT_FT_TICKS_PER_SEC);
+            mi.ProcessKernelTime = (ULONG32)(tt_filetime_to_ft100(kt) / TT_FT_TICKS_PER_SEC);
         }
         ULONG32 rva = w.add(&mi, sizeof mi);
         dirs.push_back({ 15 /* MiscInfoStream */, { (ULONG32)sizeof mi, rva } });
@@ -5802,10 +5767,10 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             for (const module_dump &m : modules) {
                 if (!m.base) continue;
                 if (!remote) {
-                    const IMAGE_NT_HEADERS *nt = nt_of((const void *)(uintptr_t)m.base);
-                    if (!nt) continue;
-                    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
-                    for (WORD si = 0; si < nt->FileHeader.NumberOfSections; si++) {
+                    uint16_t nsec = 0;
+                    const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(tt_pe_probe_nt((const void *)(uintptr_t)m.base), &nsec);
+                    if (!sec) continue;
+                    for (WORD si = 0; si < nsec; si++) {
                         if (!(sec[si].Characteristics & 0x20000020u /* IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE */)) continue;
                         DWORD vsz = sec[si].VirtualSize ? sec[si].VirtualSize : sec[si].SizeOfRawData;
                         if (!vsz || vsz > (16u << 20)) continue;

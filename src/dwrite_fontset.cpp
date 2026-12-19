@@ -4,6 +4,7 @@
  * IDWriteFontDownloadQueue (dwrite_3.h).
  */
 #include "dwrite.h"
+#include "filetime_util.h"
 #include <sys/stat.h>
 #include <math.h>
 #include <array>
@@ -72,7 +73,7 @@ bool parse_u16_int(const ws &s, int *out)
 
 int64_t stat_file_time(const struct stat &st)
 {
-    return ((int64_t)st.st_mtim.tv_sec + 11644473600LL) * 10000000LL + st.st_mtim.tv_nsec / 100;
+    return (int64_t)tt_unix_timespec_to_ft100(st.st_mtim);
 }
 
 bool valid_prop_id(int id)

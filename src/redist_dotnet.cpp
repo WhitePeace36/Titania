@@ -31,6 +31,7 @@
  * of at most 2 MiB without a CLR header (an apphost is 100-250 KB): memmem for the 32-byte marker, microseconds.
  */
 #include "titania.h"
+#include "pe_view.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <strings.h>
@@ -303,21 +304,15 @@ const unsigned char BUNDLE_SIG[32] = { 0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20,
  * `base`: its mapped image (headers and sections), `path`: its file (the bundle is appended to the image) */
 int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
 {
-    if (!base || memcmp(base, "MZ", 2)) return 0;
-    uint32_t pe = *(const uint32_t *)(base + 0x3c);
-    /* everything read below up to the data directories lies in the header page (bug: e_lfanew up to 0x1000 read the
-     * signature and the optional header past it, past the image of a one-page program) */
-    if (pe > 0x1000 - 256 || memcmp(base + pe, "PE\0\0", 4)) return 0;
-    uint16_t nsec = *(const uint16_t *)(base + pe + 6), optsz = *(const uint16_t *)(base + pe + 20);
-    const uint8_t *opt = base + pe + 24;
-    bool pe64 = *(const uint16_t *)opt == 0x20B;
-    uint32_t image_size = *(const uint32_t *)(opt + 56), ndirs = *(const uint32_t *)(opt + (pe64 ? 108 : 92));
-    const uint8_t *dirs = opt + (pe64 ? 112 : 96);
-    if (ndirs > 14 && *(const uint32_t *)(dirs + 8 * 14)) return 0;   /* a CLR header: a .NET Framework program */
-    if (image_size > (2u << 20) || pe + 24u + optsz + 40u * nsec > 0x1000) return 0;   /* larger than any apphost */
+    tt_pe_view pe{};
+    if (!tt_pe_parse(base, 0x1000u, &pe)) return 0;
+    uint32_t clr_rva = 0;
+    if (tt_pe_dir(&pe, 14u, &clr_rva, nullptr) && clr_rva) return 0;   /* a CLR header: a .NET Framework program */
+    if (pe.size_of_image > (2u << 20)) return 0;                        /* larger than any apphost */
+    uint32_t image_size = pe.size_of_image;
     const uint8_t *at = nullptr;
-    const uint8_t *sec = opt + optsz;
-    for (uint16_t k = 0; k < nsec && !at; k++, sec += 40) {
+    const uint8_t *sec = base + pe.sections_off;
+    for (uint16_t k = 0; k < pe.num_sections && !at; k++, sec += 40) {
         uint32_t vsize = *(const uint32_t *)(sec + 8), va = *(const uint32_t *)(sec + 12), raw = *(const uint32_t *)(sec + 16);
         uint32_t ch = *(const uint32_t *)(sec + 36);
         uint32_t n = vsize ? vsize : raw;

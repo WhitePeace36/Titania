@@ -17,6 +17,7 @@
  * locks; every length read from ASF data or a program buffer is bounds-checked (tt::ByteReader).
  */
 #include "mf_ext.h"
+#include "filetime_util.h"
 #include <pthread.h>
 #include <time.h>
 #include <deque>
@@ -1014,9 +1015,7 @@ constexpr DWORD FP_BROADCAST = 1, FP_SEEKABLE = 2;
 
 QWORD filetime_now()
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (QWORD)ts.tv_sec * 10000000ull + (QWORD)ts.tv_nsec / 100 + 116444736000000000ull;
+    return tt_now_ft100();
 }
 
 class ContentInfo final : public tt::Com<ContentInfo, IMFASFContentInfo_> {

@@ -13,6 +13,7 @@
  *   - rometadata(1): MetaDataGetDispenser with real COM IMetaDataDispenserEx / IMetaDataImport
  */
 #include "oleauto.h"
+#include "pe_view.h"
 #include "winrt.h"
 #include <dirent.h>
 #include <pthread.h>
@@ -2827,56 +2828,22 @@ struct ParsedMeta {
         return 2;
     }
 
-    static bool rva_to_off(const uint8_t *img, size_t sz, uint32_t sec_off, uint16_t nsec, uint32_t rva, size_t *out_off)
-    {
-        for (uint16_t i = 0; i < nsec; ++i) {
-            size_t sh = 0;
-            if (!tt::checked_add((size_t)sec_off, (size_t)i * 40u, &sh) || sh + 40u > sz) return false;
-            uint32_t vsz = rd32(img + sh + 8);
-            uint32_t va  = rd32(img + sh + 12);
-            uint32_t rsz = rd32(img + sh + 16);
-            uint32_t rpt = rd32(img + sh + 20);
-            uint32_t span = vsz > rsz ? vsz : rsz;
-            if (rva >= va && rva - va < span) {
-                size_t delta = rva - va;
-                if (delta >= rsz) return false;
-                return tt::checked_add((size_t)rpt, delta, out_off) && *out_off < sz;
-            }
-        }
-        return false;
-    }
-
     bool parse(const uint8_t *img, size_t sz)
     {
         if (!img || sz < 16) return false;
         size_t md_off = 0, md_sz = sz;
         if (rd32(img) != 0x424A5342u) { /* Not raw BSJB -> parse PE + CLR header */
-            if (sz < 0x40 || img[0] != 'M' || img[1] != 'Z') return false;
-            uint32_t pe_off = rd32(img + 0x3C);
-            size_t pe_end = 0;
-            if (!tt::checked_add((size_t)pe_off, 24u, &pe_end) || pe_end > sz) return false;
-            if (rd32(img + pe_off) != 0x00004550u) return false;
-            uint16_t nsec = rd16(img + pe_off + 6);
-            uint16_t opt_sz = rd16(img + pe_off + 20);
-            size_t opt_off = pe_off + 24u;
-            size_t sec_off = 0;
-            if (!tt::checked_add(opt_off, (size_t)opt_sz, &sec_off) || sec_off > sz || opt_sz < 2) return false;
-            uint16_t magic = rd16(img + opt_off);
-            size_t dd_rel = (magic == 0x10Bu) ? 96u : (magic == 0x20Bu) ? 112u : 0;
-            if (!dd_rel || dd_rel + 15u * 8u > opt_sz) return false;
-            uint32_t num_rva = rd32(img + opt_off + dd_rel - 4);
-            if (num_rva <= 14) return false;
-            uint32_t cor_rva = rd32(img + opt_off + dd_rel + 14u * 8u);
-            uint32_t cor_sz  = rd32(img + opt_off + dd_rel + 14u * 8u + 4u);
-            if (!cor_rva || cor_sz < 16) return false;
-            size_t cor_off = 0;
-            if (!rva_to_off(img, sz, (uint32_t)sec_off, nsec, cor_rva, &cor_off) || cor_off + 16u > sz) return false;
+            tt_pe_view pe{};
+            uint32_t cor_rva = 0, cor_sz = 0;
+            if (!tt_pe_parse(img, sz, &pe) || !tt_pe_dir(&pe, 14u, &cor_rva, &cor_sz) || !cor_rva || cor_sz < 16u)
+                return false;
+            size_t cor_off = tt_pe_rva_to_off(&pe, cor_rva, 16u);
+            if (cor_off == TT_PE_NO_OFF) return false;
             uint32_t meta_rva = rd32(img + cor_off + 8);
             uint32_t meta_sz  = rd32(img + cor_off + 12);
-            if (!meta_rva || meta_sz < 16) return false;
-            if (!rva_to_off(img, sz, (uint32_t)sec_off, nsec, meta_rva, &md_off)) return false;
-            size_t md_end = 0;
-            if (!tt::checked_add(md_off, (size_t)meta_sz, &md_end) || md_end > sz) return false;
+            if (!meta_rva || meta_sz < 16u) return false;
+            md_off = tt_pe_rva_to_off(&pe, meta_rva, meta_sz);
+            if (md_off == TT_PE_NO_OFF) return false;
             md_sz = meta_sz;
         }
         const uint8_t *md = img + md_off;

@@ -11,6 +11,7 @@
  * custom actions the script reached.
  */
 #include "msi.h"
+#include "pe_view.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"
@@ -1496,44 +1497,18 @@ static NetAsmInfo net_asm_info(const ustr &file)
     size_t n;
     while ((n = fread(buf.data(), 1, buf.size(), f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf.data(), buf.data() + n);
     fclose(f);
-    auto rd16 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 2 ? (uint32_t)(d[o] | d[o + 1] << 8) : 0; };
-    auto rd32 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 4 ? (uint32_t)(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | (uint32_t)d[o + 3] << 24) : 0; };
-    if (rd16(0) != 0x5A4D) return r;
-    size_t pe = rd32(0x3C);
-    if (pe > d.size() || d.size() - pe < 24 || rd32(pe) != 0x4550) return r;
-    uint32_t machine = rd16(pe + 4), nsec = rd16(pe + 6), ohs = rd16(pe + 20);
-    size_t oh = pe + 24;
-    bool pe64 = rd16(oh) == 0x20B;
-    size_t oh_min = pe64 ? 112 : 96;
-    if (oh > d.size() || d.size() - oh < oh_min) return r;
-    size_t dirs = oh + oh_min;
-    if (rd32(oh + (pe64 ? 108 : 92)) <= 14) return r;
-    if (d.size() - dirs < 15 * 8) return r;
-    uint32_t cor_rva = rd32(dirs + 14 * 8);
-    auto off = [&](uint32_t rva) -> size_t {
-        size_t sh0 = 0;
-        if (!tt::checked_add(oh, (size_t)ohs, &sh0)) return (size_t)-1;
-        for (uint32_t i = 0; i < nsec; i++) {
-            size_t sh = 0;
-            if (!tt::checked_add(sh0, (size_t)i * 40, &sh) || sh > d.size() || d.size() - sh < 40) break;
-            uint32_t vs = rd32(sh + 8), va = rd32(sh + 12), rs = rd32(sh + 16), rp = rd32(sh + 20);
-            uint32_t span = std::max(vs, rs);
-            if (rva >= va && (rva - va) < span) {
-                size_t res = 0;
-                return tt::checked_add((size_t)(rva - va), (size_t)rp, &res) ? res : (size_t)-1;
-            }
-        }
-        return (size_t)-1;
-    };
-    size_t cor = cor_rva ? off(cor_rva) : (size_t)-1;
-    if (cor == (size_t)-1 || cor > d.size() || d.size() - cor < 24) return r;
-    uint32_t flags = rd32(cor + 16);
-    size_t md = off(rd32(cor + 8));
-    if (md == (size_t)-1 || md > d.size() || d.size() - md < 16 || rd32(md) != 0x424A5342 /* BSJB */) return r;
-    uint32_t len = rd32(md + 12);
+    tt_pe_view pe{};
+    uint32_t cor_rva = 0;
+    if (!tt_pe_parse(d.data(), d.size(), &pe) || !tt_pe_dir(&pe, 14u, &cor_rva, nullptr) || !cor_rva) return r;
+    size_t cor = tt_pe_rva_to_off(&pe, cor_rva, 24u);
+    if (cor == TT_PE_NO_OFF) return r;
+    uint32_t flags = tt_pe_rd32(d.data() + cor + 16);
+    size_t md = tt_pe_rva_to_off(&pe, tt_pe_rd32(d.data() + cor + 8), 16u);
+    if (md == TT_PE_NO_OFF || tt_pe_rd32(d.data() + md) != 0x424A5342u /* BSJB */) return r;
+    uint32_t len = tt_pe_rd32(d.data() + md + 12);
     if (len < 2 || len > 255 || d.size() - md < 16 + (size_t)len) return r;
     r.v4 = d[md + 16] == 'v' && d[md + 17] >= '4' && d[md + 17] <= '9';
-    if (pe64 || machine == 0x8664) r.arch = "64";
+    if (pe.is_pe64 || pe.machine == 0x8664) r.arch = "64";
     else if ((flags & 0x2 /* 32BITREQUIRED */) || !(flags & 0x1 /* ILONLY */)) r.arch = "32";
     r.ok = true;
     return r;

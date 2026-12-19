@@ -8,6 +8,7 @@
  * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
+#include "filetime_util.h"
 #include "com.h"
 #include "etw_int.h"
 #include "security_internal.h"
@@ -360,9 +361,7 @@ static inline ULONG current_tid(void)
 }
 static LONGLONG now_filetime(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (LONGLONG)ts.tv_sec * 10000000LL + (LONGLONG)(ts.tv_nsec / 100) + 116444736000000000LL;
+    return (LONGLONG)tt_now_ft100();
 }
 static void new_unique_guid(GUID *id)
 {

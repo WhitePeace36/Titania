@@ -7,6 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "nt_io.h"
+#include "filetime_util.h"
 #include "file_internal.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -2531,16 +2532,11 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
  * ext4 store 64-bit seconds) 0x7FFFFFFFFFFFFFFF, never a negative FILETIME (GW2 asserted on one) */
 int64_t tt_unix_ft64(const struct timespec *ts)
 {
-    int64_t s = (int64_t)ts->tv_sec, n = ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000 ? ts->tv_nsec / 100 : 0;
-    if (s < -11644473600LL) return 0;
-    if (s > 910692730085LL) return INT64_MAX;   /* (INT64_MAX / 10^7) - 11644473600 */
-    int64_t t = (s + 11644473600LL) * 10000000LL;
-    return t > INT64_MAX - n ? INT64_MAX : t + n;
+    return (int64_t)tt_unix_timespec_to_ft100(*ts);
 }
 void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
 {
-    int64_t t = tt_unix_ft64(ts);
-    ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
+    tt_ft100_store(tt_unix_timespec_to_ft100(*ts), ft);
 }
 /* fstatat (AT_EMPTY_PATH: of the fd) plus the creation time, in one statx call. Windows' creation time is
  * fixed at create and the same through every API; the inode change time (ctime: moves on chmod, rename,
@@ -2695,13 +2691,9 @@ static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *
  * is accepted without effect */
 static bool ft_to_timespec(const FILETIME *f, struct timespec *t)
 {
-    uint64_t v = f ? (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime : 0;
+    uint64_t v = f ? tt_filetime_to_ft100(*f) : 0;
     if (!v || v == ~0ull) { t->tv_sec = 0; t->tv_nsec = UTIME_OMIT; return false; }
-    const uint64_t epoch = 116444736000000000ull;
-    int64_t d = (int64_t)(v - epoch), s = d / 10000000;
-    long ns = (long)(d % 10000000) * 100;
-    if (ns < 0) { ns += 1000000000; s--; }
-    t->tv_sec = tt_time_sat(s); t->tv_nsec = ns;   /* (bug: i386 wrapped 2050 to 1914) */
+    *t = tt_ft100_to_unix_timespec(v);
     return true;
 }
 static __attribute__((noinline)) WINAPI BOOL set_ftime_via_nt(void *fn, HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w)

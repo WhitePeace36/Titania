@@ -20,6 +20,7 @@
  *                              RtlAssert, RtlCopyMemoryNonTemporal, RtlNtStatusToDosErrorNoTeb, RtlIsEcCode, WinSqm*
  */
 #include "titania.h"
+#include "pe_view.h"
 #include "nt_internal.h"
 #include "nls.h"
 #include "codepage.h"
@@ -2114,12 +2115,8 @@ static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
     *def_commit  = 0x1000;
     if (!tt_peb) return;
     const uint8_t *img = *(const uint8_t *const *)(tt_peb + PEB_ImageBaseAddress);
-    if (!img || !tt_mem_readable(img, 0x40)) return;
-    if (*(const uint16_t *)img != 0x5A4Du) return;
-    uint32_t lfanew = *(const uint32_t *)(img + 0x3C);
-    if (lfanew > 0x1000000u || !tt_mem_readable(img + lfanew, 24 + 88)) return;
-    const uint8_t *nt = img + lfanew;
-    if (*(const uint32_t *)nt != 0x00004550u) return;
+    const uint8_t *nt = tt_pe_probe_nt(img);
+    if (!nt || !tt_mem_readable(nt, 24u + 88u)) return;
     const uint8_t *opt = nt + 24;
     uint16_t magic = *(const uint16_t *)opt;
     if (magic == 0x20Bu) {

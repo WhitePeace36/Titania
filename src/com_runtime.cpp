@@ -18,6 +18,7 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
+#include "filetime_util.h"
 #include <new>
 #include "com.h"
 #include "orpc.h"
@@ -1016,9 +1017,7 @@ void rot_unpin(const std::vector<DWORD> &cookies)
 
 void now_filetime(FILETIME *t)
 {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    ULONGLONG v = (ULONGLONG)ts.tv_sec * 10000000ull + (ULONGLONG)ts.tv_nsec / 100 + 116444736000000000ull;
-    t->dwLowDateTime = (DWORD)v; t->dwHighDateTime = (DWORD)(v >> 32);
+    tt_ft100_store(tt_now_ft100(), t);
 }
 
 class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {

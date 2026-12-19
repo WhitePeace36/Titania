@@ -1,0 +1,234 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* Bounds-checked PE32 / PE32+ header, data-directory, and section walker. */
+inline constexpr size_t TT_PE_NO_OFF = static_cast<size_t>(-1);
+
+struct tt_pe_view {
+    const uint8_t *base;
+    size_t         len;
+    uint32_t       e_lfanew;
+    uint16_t       machine;
+    uint16_t       num_sections;
+    uint32_t       timestamp;
+    uint16_t       opt_size;
+    uint16_t       characteristics;
+    uint16_t       opt_magic;
+    uint8_t        linker_major;
+    uint8_t        linker_minor;
+    bool           is_pe64;
+    uint64_t       image_base;
+    uint32_t       section_align;
+    uint32_t       size_of_image;
+    uint32_t       size_of_headers;
+    uint32_t       checksum;
+    uint16_t       subsystem;
+    uint16_t       subsys_major;
+    uint16_t       subsys_minor;
+    uint16_t       dll_characteristics;
+    uint32_t       num_dirs;
+    size_t         opt_off;
+    size_t         dirs_off;
+    size_t         sections_off;
+    bool           sections_in_buf;
+};
+
+static inline uint16_t tt_pe_rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t tt_pe_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t tt_pe_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static inline bool tt_pe_parse(const void *base, size_t max_len, tt_pe_view *out, bool require_sections = true)
+{
+    if (!base || !out || max_len < 0x40u) return false;
+    const uint8_t *b = static_cast<const uint8_t *>(base);
+    if (tt_pe_rd16(b) != 0x5A4Du) return false;
+    uint32_t e = tt_pe_rd32(b + 0x3Cu);
+    size_t opt_off = 0;
+    if (!e || __builtin_add_overflow(static_cast<size_t>(e), static_cast<size_t>(24u), &opt_off) ||
+        opt_off > max_len || max_len - opt_off < 2u)
+        return false;
+    if (tt_pe_rd32(b + e) != 0x00004550u) return false;
+
+    uint16_t machine = tt_pe_rd16(b + e + 4u);
+    uint16_t num_sec = tt_pe_rd16(b + e + 6u);
+    uint32_t tstamp  = tt_pe_rd32(b + e + 8u);
+    uint16_t opt_sz  = tt_pe_rd16(b + e + 20u);
+    uint16_t chars   = tt_pe_rd16(b + e + 22u);
+    uint16_t magic   = tt_pe_rd16(b + opt_off);
+    bool pe64 = (magic == 0x020Bu);
+    if (!pe64 && magic != 0x010Bu) return false;
+
+    size_t min_opt = pe64 ? 112u : 96u;
+    if (opt_sz < min_opt || opt_sz > max_len - opt_off) return false;
+
+    size_t sec_off = 0, sec_bytes = 0;
+    if (__builtin_add_overflow(opt_off, static_cast<size_t>(opt_sz), &sec_off) ||
+        __builtin_mul_overflow(static_cast<size_t>(num_sec), static_cast<size_t>(40u), &sec_bytes))
+        return false;
+    bool sec_ok = (sec_off <= max_len && sec_bytes <= max_len - sec_off);
+    if (require_sections && !sec_ok) return false;
+
+    const uint8_t *opt = b + opt_off;
+    uint32_t ndirs = tt_pe_rd32(opt + (pe64 ? 108u : 92u));
+    uint32_t max_opt_dirs = static_cast<uint32_t>((static_cast<size_t>(opt_sz) - min_opt) / 8u);
+    if (ndirs > 16u) ndirs = 16u;
+    if (ndirs > max_opt_dirs) ndirs = max_opt_dirs;
+    size_t dd_off = opt_off + min_opt;
+    if (dd_off > max_len || static_cast<size_t>(ndirs) * 8u > max_len - dd_off) ndirs = 0;
+
+    tt_pe_view v{};
+    v.base                = b;
+    v.len                 = max_len;
+    v.e_lfanew            = e;
+    v.machine             = machine;
+    v.num_sections        = num_sec;
+    v.timestamp           = tstamp;
+    v.opt_size            = opt_sz;
+    v.characteristics     = chars;
+    v.opt_magic           = magic;
+    v.linker_major        = opt[2];
+    v.linker_minor        = opt[3];
+    v.is_pe64             = pe64;
+    v.image_base          = pe64 ? tt_pe_rd64(opt + 24u) : static_cast<uint64_t>(tt_pe_rd32(opt + 28u));
+    v.section_align       = tt_pe_rd32(opt + 32u);
+    v.subsys_major        = tt_pe_rd16(opt + 48u);
+    v.subsys_minor        = tt_pe_rd16(opt + 50u);
+    v.size_of_image       = tt_pe_rd32(opt + 56u);
+    v.size_of_headers     = tt_pe_rd32(opt + 60u);
+    v.checksum            = tt_pe_rd32(opt + 64u);
+    v.subsystem           = tt_pe_rd16(opt + 68u);
+    v.dll_characteristics = tt_pe_rd16(opt + 70u);
+    v.num_dirs            = ndirs;
+    v.opt_off             = opt_off;
+    v.dirs_off            = dd_off;
+    v.sections_off        = sec_off;
+    v.sections_in_buf     = sec_ok;
+    *out = v;
+    return true;
+}
+
+static inline bool tt_pe_dir(const tt_pe_view *v, uint32_t idx, uint32_t *rva, uint32_t *sz)
+{
+    if (rva) *rva = 0;
+    if (sz) *sz = 0;
+    if (!v || !v->base || idx >= v->num_dirs) return false;
+    const uint8_t *d = v->base + v->dirs_off + static_cast<size_t>(idx) * 8u;
+    if (rva) *rva = tt_pe_rd32(d);
+    if (sz) *sz = tt_pe_rd32(d + 4u);
+    return true;
+}
+
+static inline size_t tt_pe_rva_to_off(const tt_pe_view *v, uint32_t rva, uint32_t need)
+{
+    if (!v || !v->base || !v->sections_in_buf) return TT_PE_NO_OFF;
+    if (rva < v->size_of_headers) {
+        if (rva <= v->len && need <= v->len - rva && (need > 0u || rva < v->len))
+            return static_cast<size_t>(rva);
+        return TT_PE_NO_OFF;
+    }
+    for (uint16_t i = 0; i < v->num_sections; i++) {
+        const uint8_t *sh = v->base + v->sections_off + static_cast<size_t>(i) * 40u;
+        uint32_t vsize   = tt_pe_rd32(sh + 8u);
+        uint32_t va      = tt_pe_rd32(sh + 12u);
+        uint32_t raw_sz  = tt_pe_rd32(sh + 16u);
+        uint32_t raw_ptr = tt_pe_rd32(sh + 20u);
+        uint32_t span    = vsize > raw_sz ? vsize : raw_sz;
+        if (rva >= va && (rva - va) < span) {
+            uint32_t delta = rva - va;
+            if (delta >= raw_sz || need > raw_sz - delta) return TT_PE_NO_OFF;
+            size_t foff = 0;
+            if (__builtin_add_overflow(static_cast<size_t>(raw_ptr), static_cast<size_t>(delta), &foff) ||
+                foff > v->len || need > v->len - foff || (need == 0u && foff >= v->len))
+                return TT_PE_NO_OFF;
+            return foff;
+        }
+    }
+    return TT_PE_NO_OFF;
+}
+
+#ifdef TT_64
+/* Fault-safe guest-memory PE header probers (never probe full SizeOfImage). */
+static inline const uint8_t *tt_pe_probe_nt(const void *base)
+{
+    if (!base) return nullptr;
+    uintptr_t baddr = reinterpret_cast<uintptr_t>(base);
+    uintptr_t umax = tt_probe_user_max();
+    if (baddr > umax || umax - baddr < 0x3Fu) return nullptr;
+    uint16_t mz = 0;
+    if (!tt_peek_u16(base, &mz) || mz != 0x5A4Du) return nullptr;
+    uint32_t off = 0;
+    if (!tt_peek_u32(static_cast<const uint8_t *>(base) + 0x3Cu, &off) || off == 0u || off >= 0x10000000u)
+        return nullptr;
+    if (static_cast<uint64_t>(off) > static_cast<uint64_t>(umax - baddr) ||
+        static_cast<uint64_t>(umax - baddr) - off < 26u)
+        return nullptr;
+    const uint8_t *nt = static_cast<const uint8_t *>(base) + off;
+    uint32_t sig = 0;
+    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
+    return nt;
+}
+
+static inline bool tt_pe_probe_dir(const uint8_t *nt, uint32_t idx, uint32_t *rva_out, uint32_t *sz_out, uint32_t *hdrs_out = nullptr)
+{
+    if (rva_out) *rva_out = 0;
+    if (sz_out) *sz_out = 0;
+    if (hdrs_out) *hdrs_out = 0;
+    if (!nt) return false;
+    uintptr_t ntaddr = reinterpret_cast<uintptr_t>(nt), umax = tt_probe_user_max();
+    if (ntaddr > umax || umax - ntaddr < 25u) return false;
+    uint16_t magic = 0, opt_sz = 0;
+    if (!tt_peek_u16(nt + 24u, &magic) || !tt_peek_u16(nt + 20u, &opt_sz)) return false;
+    size_t min_opt = (magic == 0x020Bu) ? 112u : (magic == 0x010Bu) ? 96u : 0u;
+    if (!min_opt || opt_sz < min_opt) return false;
+    if (static_cast<uint64_t>(24u) + opt_sz > static_cast<uint64_t>(umax - ntaddr)) return false;
+    uint32_t ndirs = 0;
+    if (!tt_peek_u32(nt + 24u + min_opt - 4u, &ndirs)) return false;
+    uint32_t max_dirs = static_cast<uint32_t>((static_cast<size_t>(opt_sz) - min_opt) / 8u);
+    if (ndirs > 16u) ndirs = 16u;
+    if (ndirs > max_dirs) ndirs = max_dirs;
+    if (hdrs_out) tt_peek_u32(nt + 24u + 60u, hdrs_out);
+    if (idx >= ndirs) return false;
+    const uint8_t *dd = nt + 24u + min_opt + static_cast<size_t>(idx) * 8u;
+    uint32_t rva = 0, sz = 0;
+    if (!tt_peek_u32(dd, &rva) || !tt_peek_u32(dd + 4u, &sz)) return false;
+    if (rva_out) *rva_out = rva;
+    if (sz_out) *sz_out = sz;
+    return true;
+}
+
+static inline const uint8_t *tt_pe_probe_sections(const uint8_t *nt, uint16_t *nsec_out)
+{
+    if (nsec_out) *nsec_out = 0;
+    if (!nt) return nullptr;
+    uintptr_t ntaddr = reinterpret_cast<uintptr_t>(nt), umax = tt_probe_user_max();
+    if (ntaddr > umax || umax - ntaddr < 23u) return nullptr;
+    uint32_t sig = 0;
+    uint16_t nsec = 0, opt_sz = 0;
+    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u ||
+        !tt_peek_u16(nt + 6u, &nsec) || !tt_peek_u16(nt + 20u, &opt_sz))
+        return nullptr;
+    if (static_cast<uint64_t>(24u) + opt_sz > static_cast<uint64_t>(umax - ntaddr)) return nullptr;
+    const uint8_t *sec = nt + 24u + opt_sz;
+    size_t sbytes = static_cast<size_t>(nsec) * 40u;
+    NTSTATUS pst = 0;
+    if (sbytes && !tt_probe_read_range(sec, sbytes, &pst)) return nullptr;
+    if (nsec_out) *nsec_out = nsec;
+    return sec;
+}
+
+static inline const uint8_t *tt_pe_probe_rva_section(const uint8_t *nt, uint32_t rva)
+{
+    uint16_t nsec = 0;
+    const uint8_t *sec = tt_pe_probe_sections(nt, &nsec);
+    if (!sec) return nullptr;
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = sec + static_cast<size_t>(i) * 40u;
+        uint32_t va = tt_pe_rd32(s + 12u), raw_sz = tt_pe_rd32(s + 16u);
+        if (static_cast<uint64_t>(rva) >= va && static_cast<uint64_t>(rva) < static_cast<uint64_t>(va) + raw_sz)
+            return s;
+    }
+    return nullptr;
+}
+#endif

@@ -23,6 +23,8 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#include "crc32_util.h"
+#include "filetime_util.h"
 #include "fingerprint.h"
 #include "skeleton.h"
 #include "nls.h"
@@ -223,7 +225,7 @@ bool have_links;   /* some key is a link: lookups have to watch for them */
  * stopped by SuspendThread inside it blocked every registry call of the suspender) */
 __attribute__((constructor)) static void reg_lock_region(void) { tt_mutex_region(&reg.lock); }
 
-uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull; }
+uint64_t now_ft() { return tt_now_ft100(); }
 
 void touch(Key *k) { k->write_time = now_ft(); }
 
@@ -1558,12 +1560,6 @@ void seed_shared_parents(Key *wow);
  * one a Pro install without its own key has; the rest of the fields stay zero. Seeded once with ProductId
  * (review 136 R4: absent before). */
 static const uint8_t generic_pro_key[15] = { 0xEC, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xA8, 0xD2, 0x7B, 0x6E, 0x89, 0x81, 0x4F, 0x6D, 0x09 };
-static uint32_t crc32_of(const uint8_t *p, size_t n)
-{
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); }
-    return ~c;
-}
 std::vector<uint8_t> digital_product_id(const std::string &pid)
 {
     std::vector<uint8_t> b(0xA4, 0);
@@ -1571,7 +1567,7 @@ std::vector<uint8_t> digital_product_id(const std::string &pid)
     b[4] = 3;                                                            /* version 3.0 */
     memcpy(&b[8], pid.data(), pid.size() < 23 ? pid.size() : 23);
     memcpy(&b[0x34], generic_pro_key, 15);
-    uint32_t crc = crc32_of(b.data(), 0xA0); memcpy(&b[0xA0], &crc, 4);
+    uint32_t crc = tt_crc32(b.data(), 0xA0); memcpy(&b[0xA0], &crc, 4);
     return b;
 }
 std::vector<uint8_t> digital_product_id4(const std::string &pid, uint32_t install_date)
@@ -1643,7 +1639,7 @@ void seed_identity(Key *m, Key *tk)
         if (!has(nt, u"ProductId")) set_sz(nt, u"ProductId", tt_fp::product_id());
         if (!has(nt, u"InstallDate")) set_dword(nt, u"InstallDate", now);
         uint32_t date = now; get_dword(nt, u"InstallDate", &date);
-        if (!has(nt, u"InstallTime")) set_qword(nt, u"InstallTime", (uint64_t)date * 10000000ull + 116444736000000000ull);
+        if (!has(nt, u"InstallTime")) set_qword(nt, u"InstallTime", tt_unix_sec_to_ft100(date));
         std::string pid; get_sz(nt, u"ProductId", &pid);
         if (!has(nt, u"DigitalProductId")) { auto b = digital_product_id(pid); set_binary(nt, u"DigitalProductId", b.data(), b.size()); }
         if (!has(nt, u"DigitalProductId4")) { auto b = digital_product_id4(pid, date); set_binary(nt, u"DigitalProductId4", b.data(), b.size()); }

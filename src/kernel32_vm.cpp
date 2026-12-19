@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "pe_view.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>
@@ -4777,20 +4778,17 @@ static void preload_host_libraries(void)
 /* the program's import table names a graphics DLL (read from the file: nothing is mapped yet) */
 static bool imports_graphics(int fd)
 {
-    uint8_t h[0x40]; uint8_t nt[24 + 240]; 
-    if (pread_full(fd, h, sizeof h, 0) != (int64_t)sizeof h) return false;
-    uint32_t pe = *(uint32_t *)(h + 0x3C);
-    if (pread_full(fd, nt, sizeof nt, (off_t)pe) < 24 + 0x70) return false;
-    unsigned nsec = *(uint16_t *)(nt + 6), ohsz = *(uint16_t *)(nt + 20);
-    bool plus = *(uint16_t *)(nt + 24) == 0x20B;
-    uint32_t imp_rva = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 8), imp_size = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 12);
-    if (!imp_rva || nsec > 96 || *(uint32_t *)(nt + 24 + (plus ? 108 : 92)) < 2) return false;   /* NumberOfRvaAndSizes */
-    uint8_t sec[96 * 40];
-    if (pread_full(fd, sec, nsec * 40, (off_t)pe + 24 + ohsz) != (int64_t)(nsec * 40)) return false;
+    uint8_t hdr[4096];
+    int64_t got = pread_full(fd, hdr, sizeof hdr, 0);
+    if (got < 0x40) return false;
+    tt_pe_view pe{};
+    uint32_t imp_rva = 0, imp_size = 0;
+    if (!tt_pe_parse(hdr, (size_t)got, &pe) || !tt_pe_dir(&pe, 1u, &imp_rva, &imp_size) || !imp_rva) return false;
+    const uint8_t *sec = hdr + pe.sections_off;
     auto off = [&](uint32_t rva) -> off_t {
-        for (unsigned i = 0; i < nsec; i++) {
-            uint32_t va = *(uint32_t *)(sec + i * 40 + 12), raw = *(uint32_t *)(sec + i * 40 + 16), ptr = *(uint32_t *)(sec + i * 40 + 20);
-            if (rva >= va && rva < va + raw) return (off_t)(ptr + (rva - va));
+        for (uint16_t i = 0; i < pe.num_sections; i++) {
+            uint32_t va = tt_pe_rd32(sec + i * 40u + 12u), raw = tt_pe_rd32(sec + i * 40u + 16u), ptr = tt_pe_rd32(sec + i * 40u + 20u);
+            if (rva >= va && (rva - va) < raw) return (off_t)((uint64_t)ptr + (rva - va));
         }
         return -1;
     };

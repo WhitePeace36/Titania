@@ -20,6 +20,8 @@
  *                  NormalizeFileForPatchSignature
  */
 #include "titania.h"
+#include "crc32_util.h"
+#include "filetime_util.h"
 #include "com.h"
 
 #include <openssl/evp.h>
@@ -3403,28 +3405,12 @@ struct PATCH_OPTION_DATA_ {
 
 typedef BOOL (WINAPI *patch_progress_cb_t)(void *ctx, ULONG current_pos, ULONG max_pos);
 
-static uint32_t crc32_ieee(uint32_t crc, const uint8_t *data, size_t len)
-{
-    static const std::array<uint32_t, 256> table = []() {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            t[i] = c;
-        }
-        return t;
-    }();
-    uint32_t c = ~crc;
-    for (size_t i = 0; i < len; i++) c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-    return ~c;
-}
-
 static uint32_t crc32_zeros(uint32_t crc, size_t len)
 {
     static const uint8_t z[1024] = {};
     while (len) {
         size_t chunk = std::min(len, sizeof(z));
-        crc = crc32_ieee(crc, z, chunk);
+        crc = tt_crc32_update(crc, z, chunk);
         len -= chunk;
     }
     return crc;
@@ -3432,7 +3418,7 @@ static uint32_t crc32_zeros(uint32_t crc, size_t len)
 
 static uint32_t crc32_with_ignores(const uint8_t *buf, size_t len, const std::vector<PATCH_IGNORE_RANGE_> &ignores)
 {
-    if (ignores.empty()) return crc32_ieee(0, buf, len);
+    if (ignores.empty()) return tt_crc32(buf, len);
     std::vector<PATCH_IGNORE_RANGE_> sorted = ignores;
     std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.OffsetInOldFile < b.OffsetInOldFile; });
     uint32_t crc = 0;
@@ -3440,10 +3426,10 @@ static uint32_t crc32_with_ignores(const uint8_t *buf, size_t len, const std::ve
     for (const auto &ig : sorted) {
         size_t off = std::min<size_t>(ig.OffsetInOldFile, len);
         size_t end = std::min<size_t>(off + std::min<size_t>(ig.LengthInBytes, len - off), len);
-        if (off > pos) { crc = crc32_ieee(crc, buf + pos, off - pos); pos = off; }
+        if (off > pos) { crc = tt_crc32_update(crc, buf + pos, off - pos); pos = off; }
         if (end > pos) { crc = crc32_zeros(crc, end - pos); pos = end; }
     }
-    if (pos < len) crc = crc32_ieee(crc, buf + pos, len - pos);
+    if (pos < len) crc = tt_crc32_update(crc, buf + pos, len - pos);
     return crc;
 }
 
@@ -3826,7 +3812,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     if (magic != PA19_MAGIC_) return ERR_PATCH_CORRUPT_;
 
     /* Full-file PA19 integrity check: CRC32 over entire patch including trailing 4-byte fixup == 0 */
-    if (crc32_ieee(0, patch_buf, patch_size) != 0)
+    if (tt_crc32(patch_buf, patch_size) != 0)
         return ERR_PATCH_CORRUPT_;
 
     Pa19Reader rd{ patch_buf + 4, patch_buf + patch_size - 4, 0 };
@@ -3905,7 +3891,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     }
 
     /* Check if old file is already identical to patched target */
-    if (old_size == patched_size && crc32_ieee(0, old_buf, old_size) == patched_crc) {
+    if (old_size == patched_size && tt_crc32(old_buf, old_size) == patched_crc) {
         if (new_size_out) *new_size_out = (ULONG)patched_size;
         return (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) ? ERR_PATCH_WRONG_FILE_ : ERR_PATCH_NOT_NECESSARY_;
     }
@@ -3946,7 +3932,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         }
     }
 
-    if (crc32_ieee(0, out.data(), out.size()) != patched_crc)
+    if (tt_crc32(out.data(), out.size()) != patched_crc)
         return ERR_PATCH_DECODE_FAILURE_;
 
     uint8_t *dst_buf = *new_buf_ptr;
@@ -3962,9 +3948,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     }
     if (!out.empty()) memcpy(dst_buf, out.data(), out.size());
     if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
-        uint64_t ft = ((uint64_t)timestamp + 11644473600ull) * 10000000ull;
-        new_time_out->dwLowDateTime = (DWORD)(ft & 0xFFFFFFFFu);
-        new_time_out->dwHighDateTime = (DWORD)(ft >> 32);
+        tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
     }
     return ERROR_SUCCESS;
 }

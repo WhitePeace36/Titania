@@ -14,6 +14,7 @@
  * CRT's own Windows error numbers are stored.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "crt_locale.h"
 #include <errno.h>
 #include <limits.h>
@@ -1073,7 +1074,7 @@ extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now)
     if (fd_closed(i)) return fail_fd(fd);
     if (now) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); atime = mtime = ts.tv_sec; }
     if (atime < 0 || mtime < 0) { errno = EINVAL_; return -1; }
-    uint64_t a = (uint64_t)(atime + 11644473600LL) * 10000000ULL, m = (uint64_t)(mtime + 11644473600LL) * 10000000ULL;
+    uint64_t a = tt_unix_sec_to_ft100(atime), m = tt_unix_sec_to_ft100(mtime);
     KeepErrno k;
     if (!SetFileTime_p()(i->handle, nullptr, &a, &m)) { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); return -1; }
     return 0;

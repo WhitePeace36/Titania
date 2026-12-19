@@ -9,6 +9,7 @@
  * on Windows.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include <stddef.h>
 #include <string>
 #include <tuple>
@@ -947,7 +948,7 @@ static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int
 static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 static WINAPI __attribute__((noinline)) void ms_now(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
-static uint64_t filetime_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+static uint64_t filetime_now(void) { return tt_now_ft100(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_filetime_now(void) { return filetime_now(); }
 
 /* Convert an NT timeout value (negative: relative 100 ns, 0: immediate, positive: absolute FILETIME)

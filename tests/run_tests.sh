@@ -2625,6 +2625,7 @@ run "wave_1254_arc_ov_diag (Wave 1254: ARC Raiders TITANIA_DEBUG>=1 overlapped-I
 run "wave_1255_farever_text_input (Wave 1255: gate Wayland text-input-v3 off plain game windows, enable on EDIT/RichEdit/caret/explicit Imm opt-in)" "WAVE_1255_FAREVER_TEXT_INPUT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wave_1255_farever_text_input.exe
 run "wave_1256_misc_tail_fixes (Wave 1256: GetDIBits DDB bit-depth validation, ApiSetQueryApiSetPresenceEx NULL AV, TabControl TCM_SETMINTABWIDTH SYSTEM_FONT)" "WAVE_1256 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_HEADLESS=1 TITANIA_STRICT=1 ../titania wave_1256_misc_tail_fixes.exe
 run "wave_1257_unify_probe_utf (Wave 1257: unified guest_probe.h page-boundary/unmapped probes & str_conv.h UTF-8/UTF-16 surrogate pairs)" "WAVE_1257 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1257_unify_probe_utf.exe
+run "wave_1258_unify_time_crc_pe (Wave 1258: unified CRC32, FILETIME epoch math, and bounds-checked PE header helpers)" "WAVE_1258_UNIFY_TIME_CRC_PE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1258_unify_time_crc_pe.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

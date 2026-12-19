@@ -17,6 +17,7 @@
  *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include <stddef.h>
@@ -389,9 +390,7 @@ bool is_local_machine(const std::string &m)
 
 LONGLONG now_filetime_100ns()
 {
-    struct timespec ts = {};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return ((LONGLONG)ts.tv_sec + 11644473600LL) * 10000000LL + (LONGLONG)(ts.tv_nsec / 100);
+    return (LONGLONG)tt_now_ft100();
 }
 
 PDH_FILETIME_ to_pdh_filetime(LONGLONG t)

@@ -26,6 +26,7 @@
  * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_PARAMETER, ...).
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nls.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -572,7 +573,7 @@ bool domain_type(DWORD t) { return t == CRED_TYPE_DOMAIN_PASSWORD || t == CRED_T
 /* LSA keeps these from applications: CredRead/CredEnumerate return no blob */
 bool hidden_blob(DWORD t) { return t == CRED_TYPE_DOMAIN_PASSWORD || t == CRED_TYPE_DOMAIN_CERTIFICATE || t == CRED_TYPE_DOMAIN_EXTENDED; }
 bool has_char(const wstr &s, WCHAR c) { for (WCHAR x : s) if (x == c) return true; return false; }
-uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 116444736000000000ull; }
+uint64_t now_ft() { return tt_now_ft100(); }
 
 /* Windows' checks, in its order of precedence; 0 = valid */
 DWORD validate(const cred_rec &r, DWORD flags)

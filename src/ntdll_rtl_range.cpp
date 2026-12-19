@@ -6,6 +6,7 @@
  * Entries are kept sorted by (Start, End) in RTL_RANGE_LIST::ListHead.
  */
 #include "titania.h"
+#include "crc32_util.h"
 #include <algorithm>
 #include <memory>
 #include <pthread.h>
@@ -1107,14 +1108,7 @@ static WINAPI void tt_RtlAvlRemoveNode(AVL_TREE_ *tree, AVL_NODE_ *node)
 
 static WINAPI ULONG tt_RtlCrc32(const void *data, SIZE_T len, ULONG init)
 {
-    if (!data || !len) return init;
-    ULONG crc = ~init;
-    const uint8_t *p = (const uint8_t *)data;
-    for (SIZE_T i = 0; i < len; i++) {
-        crc ^= p[i];
-        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
+    return tt_crc32_update(init, data, len);
 }
 
 static WINAPI ULONG64 tt_RtlCrc64(const void *data, SIZE_T len, ULONG64 init)

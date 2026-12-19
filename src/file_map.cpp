@@ -1,5 +1,6 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
+#include "pe_view.h"
 #include "nt_internal.h"
 
 /* ------------------------------------------------------------------ file mappings */
@@ -46,26 +47,22 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
 {
     hdr.assign(4096, 0);
     int64_t n = pread_all(fd, hdr.data(), hdr.size(), 0);
-    if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
-    uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
-    /* the signature, the file header and the smallest optional header must lie in what was read (review 75 F2:
-     * n - 0x78 underflowed for files of 64-119 bytes, and any e_lfanew passed) */
-    if ((uint64_t)n < 0x78 || pe > (uint64_t)n - 0x78 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
-    uint16_t nsec, ohsize, magic;
-    memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2); memcpy(&magic, &hdr[pe + 24], 2);
-    if (magic != 0x10B && magic != 0x20B) return false;
-    l->pe64 = magic == 0x20B;
+    if (n < 0x40) return false;
+    tt_pe_view pe{};
+    if (!tt_pe_parse(hdr.data(), (size_t)n, &pe, false)) return false;
     /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
-    size_t need = (size_t)pe + 24 + ohsize + (size_t)nsec * 40;
-    if (need > hdr.size() && (uint64_t)n == hdr.size()) {
+    size_t need = pe.sections_off + (size_t)pe.num_sections * 40u;
+    if (!pe.sections_in_buf) {
+        if ((uint64_t)n != hdr.size() || need > (16u << 20)) return false;
         hdr.assign(need, 0);
         n = pread_all(fd, hdr.data(), need, 0);
-        if (n < 0x78) return false;
+        if (n < 0 || !tt_pe_parse(hdr.data(), (size_t)n, &pe, true)) return false;
     }
-    const uint8_t *oh = &hdr[pe + 24];
-    if (need > (uint64_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
-    memcpy(&l->align, oh + 32, 4); memcpy(&l->image_size, oh + 56, 4); memcpy(&l->headers, oh + 60, 4);
-    if (l->pe64) memcpy(&l->image_base, oh + 24, 8); else { uint32_t b; memcpy(&b, oh + 28, 4); l->image_base = b; }
+    l->pe64 = pe.is_pe64;
+    l->align = pe.section_align;
+    l->image_size = pe.size_of_image;
+    l->headers = pe.size_of_headers;
+    l->image_base = pe.image_base;
     if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
     return true;
 }

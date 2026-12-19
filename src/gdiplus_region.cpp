@@ -12,6 +12,7 @@
  * the GpGraphics.
  */
 #include "gdiplus_draw.h"
+#include "crc32_util.h"
 
 using namespace gp;
 
@@ -815,15 +816,6 @@ uint64_t region_data_size(const RTree &t, DWORD *children)
     if (children) *children = ch;
     return sz;
 }
-DWORD crc32(const BYTE *p, size_t n)
-{
-    DWORD c = 0xffffffff;
-    for (size_t i = 0; i < n; i++) {
-        c ^= p[i];
-        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320 & (0 - (c & 1)));
-    }
-    return ~c;
-}
 void put32(BYTE *&w, DWORD v) { memcpy(w, &v, 4); w += 4; }
 void putf(BYTE *&w, REAL v) { memcpy(w, &v, 4); w += 4; }
 }
@@ -870,7 +862,7 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
         }
         }
     });
-    DWORD crc = crc32(buf + 8, (size_t)sz - 8);
+    DWORD crc = tt_crc32(buf + 8, (size_t)sz - 8);
     memcpy(buf + 4, &crc, 4);
     if (needed) *needed = (UINT)sz;
     return Ok;

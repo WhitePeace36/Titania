@@ -12,6 +12,7 @@
  * NULL structure, ERROR_FILE_NOT_FOUND for an unknown structure type or encoding.
  */
 #include "crypt_int.h"
+#include "filetime_util.h"
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>
@@ -29,7 +30,7 @@ std::vector<WCHAR> u2w(const std::string &s)
     std::vector<WCHAR> v(w, w + n); v.push_back(0); free(w);
     return v;
 }
-uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)(ts.tv_sec + 11644473600LL) * 10000000ull + (uint64_t)ts.tv_nsec / 100; }
+uint64_t now_ft() { return tt_now_ft100(); }
 void *heap_alloc(size_t n) { return tt_local_alloc(n ? n : 1, false); }
 BOOL put_bytes(const void *d, size_t n, void *out, DWORD *len)
 {

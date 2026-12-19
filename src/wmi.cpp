@@ -14,6 +14,7 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
+#include "filetime_util.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
@@ -498,8 +499,8 @@ static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM D
 }
 static std::string ft_creation_date(uint64_t ft)
 {
-    if (ft >= 116444736000000000ull) {
-        uint64_t us = (ft - 116444736000000000ull) / 10ull;
+    if (ft >= TT_FT_EPOCH_100NS) {
+        uint64_t us = (ft - TT_FT_EPOCH_100NS) / 10ull;
         return cim_time_local((long long)(us / 1000000ull), (long long)(us % 1000000ull));
     }
     return cim_time_local((long long)time(nullptr), 0);

@@ -9,6 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
+#include "filetime_util.h"
 #include "proclist.h"
 #include <sys/random.h>
 #include <time.h>
@@ -1691,9 +1692,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
             uuid_seq = (((ULONG)rnd[6] << 8) | (ULONG)rnd[7]) & 0x3FFFu;
             uuid_inited = true;
         }
-        struct timespec ts = {};
-        clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t now = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100u + 116444736000000000ull;
+        uint64_t now = tt_now_ft100();
         if (uuid_last_end && now < uuid_last_end) {
             if (now + 10000000ull < uuid_last_end)
                 uuid_seq = (uuid_seq + 1u) & 0x3FFFu;

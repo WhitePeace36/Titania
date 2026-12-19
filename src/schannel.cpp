@@ -14,6 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -1394,11 +1395,7 @@ static SECURITY_STATUS ntlm_client_remote(sch_ctx *c, ULONG req, const uint8_t *
         if (id == 7 /* MsvAvTimestamp */ && len == 8) { memcpy(&now, ti + p + 4, 8); av_time = true; }
         p += 4 + (size_t)len;
     }
-    if (!av_time) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        now = (uint64_t)(ts.tv_sec + 11644473600LL) * 10000000u + (uint64_t)ts.tv_nsec / 100;
-    }
+    if (!av_time) now = tt_now_ft100();
     /* NtChallengeResponse = NTProofStr || temp, temp = 1, 1, Z(6), Time, ClientChallenge, Z(4), ServerName, Z(4) */
     std::vector<uint8_t> nt(16 + 28 + tilen + 4, 0);
     uint8_t *temp = nt.data() + 16, cc[8], lm[24] = {}, sbk[16], esk[16], enc_key[16];

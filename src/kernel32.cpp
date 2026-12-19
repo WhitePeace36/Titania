@@ -6,6 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#include "filetime_util.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "proclist.h"
@@ -109,14 +110,9 @@ DWORD tt_set_last_nt_error(NTSTATUS s)
 
 /* ------------------------------------------------------------------ time */
 
-#define TICKS_1601_TO_1970 116444736000000000ULL
 typedef struct { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 
-static uint64_t now_filetime(void)
-{
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + TICKS_1601_TO_1970;
-}
+static uint64_t now_filetime(void) { return tt_now_ft100(); }
 #define TT_K32_NOSP __attribute__((no_stack_protector))
 #define TT_K32_AI inline __attribute__((always_inline))
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }

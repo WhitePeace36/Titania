@@ -12,6 +12,7 @@
  * INetworkCostManager reports an unrestricted network.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "com.h"
 #include "oleauto.h"
 #include "netlist.h"
@@ -160,11 +161,7 @@ unsigned total(const std::vector<tt_netlist_if> &l)
     return c;
 }
 VARIANT_BOOL vb(bool b) { return b ? VARIANT_TRUE : VARIANT_FALSE; }
-uint64_t filetime_now()
-{
-    timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    return ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100;
-}
+uint64_t filetime_now() { return tt_now_ft100(); }
 
 class Network;
 class Connection final : public tt::Com<Connection, INetworkConnection> {

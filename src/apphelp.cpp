@@ -7,6 +7,7 @@
  * registration, per-application compatibility layers, and SE_* shim hooks).
  */
 #include "titania.h"
+#include "pe_view.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -3155,34 +3156,14 @@ static WINAPI BOOL tt_SdbGetFileAttributes(LPCWSTR lpwszFileName, ATTRINFO_ **pp
     attrs[5].tAttrID = TAG_LINKER_VERSION_;
     attrs[3].dwFlags = attrs[4].dwFlags = attrs[5].dwFlags = ATTRIBUTE_FAILED_;
 
-    if (mtype >= 3 && head.size() >= 64) {
-        DWORD lfanew = 0;
-        memcpy(&lfanew, head.data() + 60, 4);
-        size_t opt_off = 0, pe_csum_end = 0;
-        if (tt::checked_add((size_t)lfanew, (size_t)24, &opt_off) &&
-            opt_off <= head.size()) {
-            DWORD tstamp = 0;
-            memcpy(&tstamp, head.data() + lfanew + 8, 4);
-            attrs[4].dwFlags = ATTRIBUTE_AVAILABLE_;
-            attrs[4].dwAttr  = tstamp;
-            WORD opt_sz = 0;
-            memcpy(&opt_sz, head.data() + lfanew + 20, 2);
-            if (opt_sz >= 68 &&
-                tt::checked_add(opt_off, (size_t)68, &pe_csum_end) &&
-                pe_csum_end <= head.size()) {
-                WORD opt_magic = 0;
-                memcpy(&opt_magic, head.data() + opt_off, 2);
-                if (opt_magic == 0x10Bu /* PE32 */ || opt_magic == 0x20Bu /* PE32+ */) {
-                    DWORD link_ver = ((DWORD)head[opt_off + 2] << 8) | (DWORD)head[opt_off + 3];
-                    attrs[5].dwFlags = ATTRIBUTE_AVAILABLE_;
-                    attrs[5].dwAttr  = link_ver;
-                    DWORD pe_csum = 0;
-                    memcpy(&pe_csum, head.data() + opt_off + 64, 4);
-                    attrs[3].dwFlags = ATTRIBUTE_AVAILABLE_;
-                    attrs[3].dwAttr  = pe_csum;
-                }
-            }
-        }
+    tt_pe_view pe{};
+    if (mtype >= 3 && tt_pe_parse(head.data(), head.size(), &pe, false)) {
+        attrs[4].dwFlags = ATTRIBUTE_AVAILABLE_;
+        attrs[4].dwAttr  = pe.timestamp;
+        attrs[5].dwFlags = ATTRIBUTE_AVAILABLE_;
+        attrs[5].dwAttr  = ((DWORD)pe.linker_major << 8) | (DWORD)pe.linker_minor;
+        attrs[3].dwFlags = ATTRIBUTE_AVAILABLE_;
+        attrs[3].dwAttr  = pe.checksum;
     }
 
     store_ptr(ppAttrInfo, attrs);

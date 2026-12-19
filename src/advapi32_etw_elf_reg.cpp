@@ -15,6 +15,7 @@
  *      Wow64Win32ApiEntry
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdint>
@@ -1319,9 +1320,8 @@ static WINAPI ULONG tt_WmiConvertTimestamp(const LONGLONG *InTime, LONGLONG *Out
     memcpy(&ts, InTime, sizeof(ts));
     if (ts < 0) return ERR_INVALID_PARAMETER_;
 
-    constexpr LONGLONG EPOCH_1970_FT = 116444736000000000LL;
     LONGLONG res = ts;
-    if (ts < EPOCH_1970_FT) {
+    if (ts < (LONGLONG)TT_FT_EPOCH_100NS) {
         typedef BOOL (WINAPI *qpf_t)(LONGLONG *);
         LONGLONG freq = 10000000LL;
         if (auto qpf = lookup_api<qpf_t>("kernel32", "QueryPerformanceFrequency")) {

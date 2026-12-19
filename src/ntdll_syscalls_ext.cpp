@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
@@ -234,9 +235,7 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
         if (ticks > (uint64_t)INT64_MAX / 100ull) return false; /* effectively infinite */
         rel_ns = (int64_t)(ticks * 100ull);
     } else {
-        struct timespec rt{};
-        clock_gettime(CLOCK_REALTIME, &rt);
-        int64_t now_ft = ((int64_t)rt.tv_sec + 11644473600ll) * 10000000ll + rt.tv_nsec / 100;
+        int64_t now_ft = (int64_t)tt_now_ft100();
         if (nt_val <= now_ft) rel_ns = 0;
         else {
             uint64_t diff = (uint64_t)nt_val - (uint64_t)now_ft;
@@ -2390,9 +2389,7 @@ static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_
     NTSTATUS st = 0;
     if (!new_time || !probe_rd(new_time, sizeof *new_time, &st)) return new_time ? st : ST_ACCESS_VIOLATION;
     if (old_time && !probe_wr(old_time, sizeof *old_time, &st)) return st;
-    struct timespec rt{};
-    clock_gettime(CLOCK_REALTIME, &rt);
-    int64_t now = ((int64_t)rt.tv_sec + 11644473600ll) * 10000000ll + rt.tv_nsec / 100;
+    int64_t now = (int64_t)tt_now_ft100();
     if (old_time) memcpy(old_time, &now, sizeof now);
     int64_t req = 0;
     memcpy(&req, new_time, sizeof req);

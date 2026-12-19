@@ -13,6 +13,7 @@
  * an EnvironmentVariableDataBlock when the target was given with %VARIABLES%, terminal block.
  */
 #include "lnk.h"
+#include "filetime_util.h"
 
 namespace {
 
@@ -74,7 +75,7 @@ void dos_time(uint64_t ft, uint16_t &date, uint16_t &time)
 {
     date = 0x21; time = 0;   /* 1980-01-01 */
     if (ft < 119600064000000000ull) return;   /* before 1980 */
-    int64_t secs = (int64_t)(ft / 10000000ull) - 11644473600ll;
+    int64_t secs = tt_ft100_to_unix_sec(ft);
     int64_t days = secs / 86400, rem = secs % 86400;
     /* civil from days (Howard Hinnant) */
     int64_t z = days + 719468, era = z / 146097, doe = z - era * 146097;

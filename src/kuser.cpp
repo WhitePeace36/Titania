@@ -43,6 +43,7 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "fingerprint.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -241,11 +242,7 @@ static void ks_store(volatile uint32_t *k, uint64_t v)
     __atomic_store_n((volatile tt_u64_a4 *)k, v, __ATOMIC_RELEASE);
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
-static uint64_t filetime_now(void)
-{
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull;
-}
+static uint64_t filetime_now(void) { return tt_now_ft100(); }
 WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return tt_tick_100ns(); }
 WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return filetime_now(); }
 WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return tt_unbiased_100ns(); }

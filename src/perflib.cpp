@@ -11,6 +11,7 @@
  * per Windows perflib.h.
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "com.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -417,14 +418,8 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 {
     hdr.PerfTimeStamp = (LONGLONG)tt_qpc_100ns();
     hdr.PerfFreq = 10000000LL;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    hdr.PerfTime100NSec = (LONGLONG)ts.tv_sec * 10000000LL + (LONGLONG)(ts.tv_nsec / 100) + 116444736000000000LL;
-    if (tt_kuser_mapped) {   /* NtQuerySystemTime's clock, which programs compare it with */
-        hdr.PerfTime100NSec = (LONGLONG)tt_kuser_system_time();
-        ts.tv_sec = (time_t)((hdr.PerfTime100NSec - 116444736000000000LL) / 10000000);
-        ts.tv_nsec = (long)((hdr.PerfTime100NSec - 116444736000000000LL) % 10000000 * 100);
-    }
+    hdr.PerfTime100NSec = (LONGLONG)(tt_kuser_mapped ? tt_kuser_system_time() : tt_now_ft100());
+    struct timespec ts = tt_ft100_to_unix_timespec((uint64_t)hdr.PerfTime100NSec);
     struct tm tm_utc = {};
     if (gmtime_r(&ts.tv_sec, &tm_utc)) {
         hdr.SystemTime.wYear = (WORD)(tm_utc.tm_year + 1900);

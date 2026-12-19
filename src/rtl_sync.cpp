@@ -16,6 +16,7 @@
  *                                  RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nt_due.h"
 #include <errno.h>
 #include <sys/syscall.h>
@@ -50,7 +51,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_TIMEOUT = 0x102, ST_PENDING = 0x103, ST_UN
 
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
-uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+uint64_t realtime_100ns(void) { return tt_now_ft100(); }
 inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 
 } // namespace

@@ -11,6 +11,7 @@
  *  - ExtractIcon(Ex): the real icons of an executable's icon groups or of a .ico file.
  */
 #include "titania.h"
+#include "pe_view.h"
 #include "shell32_ns.h"
 #include "nls.h"
 #include <string>
@@ -250,15 +251,13 @@ DWORD_PTR exe_type(const ustr &path)
     FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
     if (!f) return 0;
-    unsigned char h[512] = {};
+    unsigned char h[4096] = {};
     size_t n = fread(h, 1, sizeof h, f); fclose(f);
     if (n < 64 || h[0] != 'M' || h[1] != 'Z') return 0;
-    uint32_t pe = h[60] | h[61] << 8 | h[62] << 16 | (uint32_t)h[63] << 24;
-    if (pe > n || n - pe < 0x5E || memcmp(h + pe, "PE\0\0", 4)) return 0x5A4D;          /* 'MZ': DOS */
-    const unsigned char *opt = h + pe + 24;
-    WORD subsys = opt[68] | opt[69] << 8, maj = opt[48] | opt[49] << 8, min = opt[50] | opt[51] << 8;
-    if (subsys == 3 /* CUI */) return 0x4550;
-    return 0x4550 | (DWORD_PTR)((maj << 8 | min) & 0xFFFF) << 16;
+    tt_pe_view pe{};
+    if (!tt_pe_parse(h, n, &pe, false)) return 0x5A4D;                                    /* 'MZ': DOS */
+    if (pe.subsystem == 3 /* CUI */) return 0x4550;
+    return 0x4550 | (DWORD_PTR)((pe.subsys_major << 8 | pe.subsys_minor) & 0xFFFF) << 16;
 }
 }   // namespace
 

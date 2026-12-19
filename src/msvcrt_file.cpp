@@ -1,5 +1,6 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "filetime_util.h"
 #include <sys/xattr.h>
 
 /* ------------------------------------------------------------------ files (stdio and the descriptors: msvcrt_io.cpp) */
@@ -545,7 +546,7 @@ static bool exec_ext(const WCHAR *p, size_t n)
     char e[4]; for (int i = 0; i < 3; i++) { WCHAR c = p[n - 3 + i]; e[i] = (char)(c < 0x80 ? tolower(c) : 0); } e[3] = 0;
     return !strcmp(e, "exe") || !strcmp(e, "com") || !strcmp(e, "bat") || !strcmp(e, "cmd");
 }
-int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? (int64_t)(v / 10000000ULL) - 11644473600LL : -1; }
+int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? tt_ft100_to_unix_sec(v) : -1; }
 /* _stat on a path, as Windows: GetFileAttributesEx's view of the file (read-only flag, Windows path
  * rules: trailing spaces do not count), "X:" alone is not a file, and msvcrt.dll (not the UCRT) refuses
  * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */

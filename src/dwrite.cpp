@@ -21,6 +21,7 @@
  * match for them, so programs asking for them get a reasonable font, as Wine's substitutes do.
  */
 #include "dwrite.h"
+#include "filetime_util.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -464,7 +465,7 @@ struct MappedStream final : tt::Com<MappedStream, IDWriteFontFileStream> {
     HRESULT WINAPI GetFileSize(UINT64 *s) override { if (!s) return E_INVALIDARG; *s = size; return S_OK; }
     HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; *t = (UINT64)mtime; return S_OK; }
 };
-int64_t file_time(const struct stat &st) { return ((int64_t)st.st_mtim.tv_sec + 11644473600LL) * 10000000LL + st.st_mtim.tv_nsec / 100; }
+int64_t file_time(const struct stat &st) { return (int64_t)tt_unix_timespec_to_ft100(st.st_mtim); }
 std::string key_to_unix(const void *key, UINT32 size)
 {
     if (!key || size < 8 + 2) return std::string();

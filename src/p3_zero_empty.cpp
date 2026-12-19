@@ -13,6 +13,7 @@
  * (The 10th remaining empty P3 DLL, adsldpc.dll with 175 exports, lives in src/p3_adsldpc.cpp.)
  */
 #include "titania.h"
+#include "crc32_util.h"
 #include "com.h"
 #include "com_server.h"
 #include "file_url.h"
@@ -1441,28 +1442,12 @@ struct alignas(8) DELTA_HEADER_INFO_ {
 static_assert(sizeof(DELTA_HEADER_INFO_) == 80, "DELTA_HEADER_INFO ABI size");
 static_assert(offsetof(DELTA_HEADER_INFO_, TargetHash) == (TT_64 ? 44 : 40), "DELTA_HEADER_INFO TargetHash offset");
 
-static uint32_t delta_crc32(const uint8_t *data, size_t len)
-{
-    static const std::array<uint32_t, 256> tbl = []() {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            t[i] = c;
-        }
-        return t;
-    }();
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-    return ~c;
-}
-
 static bool delta_compute_hash(DWORD alg_id, const uint8_t *data, size_t len, DELTA_HASH_ &out)
 {
     memset(&out, 0, sizeof(out));
     const EVP_MD *md = nullptr;
     if (alg_id == 0 || alg_id == 32u || alg_id == 0x8000u) {
-        uint32_t c = delta_crc32(data, len);
+        uint32_t c = tt_crc32(data, len);
         out.HashSize = 4;
         memcpy(out.HashValue, &c, 4);
         return true;
@@ -1644,7 +1629,7 @@ static bool apply_pa30_bytes(const uint8_t *src, size_t slen,
     }
     const uint8_t *pay = delta + sizeof(PA30_HDR_);
     size_t pay_len = dlen - sizeof(PA30_HDR_);
-    if (delta_crc32(pay, pay_len) != hdr.payload_crc32) {
+    if (tt_crc32(pay, pay_len) != hdr.payload_crc32) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return false;
     }
@@ -1724,7 +1709,7 @@ static bool create_pa30_bytes(DELTA_FILE_TYPE_ file_type_set, DELTA_FLAG_TYPE_ s
     memcpy(hdr.target_hash, thash.HashValue, std::min<DWORD>(thash.HashSize, DELTA_MAX_HASH_SZ_));
     hdr.source_size = (uint64_t)slen;
     hdr.op_count = op_count;
-    hdr.payload_crc32 = delta_crc32(payload.data(), payload.size());
+    hdr.payload_crc32 = tt_crc32(payload.data(), payload.size());
 
     delta_out.resize(sizeof(PA30_HDR_) + payload.size());
     memcpy(delta_out.data(), &hdr, sizeof(PA30_HDR_));

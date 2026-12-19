@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "filetime_util.h"
 #include "xwindow.h"
 #include "com.h"
 #include "gdi.h"
@@ -2608,9 +2609,7 @@ static bool kmt_compute_deadline(LONGLONG timeout_100ns, struct timespec *out_ts
         if (ticks >= (uint64_t)INT64_MAX / 100u) return false;
         rel_ns = (int64_t)(ticks * 100u);
     } else {
-        struct timespec rt;
-        clock_gettime(CLOCK_REALTIME, &rt);
-        int64_t now_ft = (int64_t)rt.tv_sec * 10000000LL + (int64_t)(rt.tv_nsec / 100) + 116444736000000000LL;
+        int64_t now_ft = (int64_t)tt_now_ft100();
         if (timeout_100ns <= now_ft) {
             *immediate = true;
             return true;

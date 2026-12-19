@@ -13,6 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi.h"
+#include "filetime_util.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -1312,7 +1313,7 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
     WCHAR *w = nullptr;
     if (!path.empty() && !stat(path.c_str(), &st)) {
         out.size = (uint64_t)st.st_size;
-        out.time = (uint64_t)st.st_mtim.tv_sec * 10000000 + (uint64_t)st.st_mtim.tv_nsec / 100 + 116444736000000000ull;   /* FILETIME */
+        out.time = tt_unix_timespec_to_ft100(st.st_mtim);   /* FILETIME */
         if (char *win = tt_unix_to_win(path.c_str())) { w = tt_u2w(win, -1); free(win); }
     }
     static const WCHAR none[1] = { 0 };

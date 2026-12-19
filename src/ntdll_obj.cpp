@@ -17,6 +17,7 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
+#include "filetime_util.h"
 #include "nt_internal.h"
 #include "fingerprint.h"
 #include "nls.h"
@@ -456,7 +457,7 @@ NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
     if (!r) return ST_INVALID_HANDLE;
     return r->type == type ? ST_SUCCESS : ST_OBJECT_TYPE_MISMATCH;
 }
-uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+uint64_t realtime_100ns(void) { return tt_now_ft100(); }
 int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 /* NT timeout (negative relative 100 ns, non-negative absolute FILETIME) -> relative 100 ns (clock sampled once) */
 static uint64_t nt_timeout_rel_100ns(LONGLONG v)

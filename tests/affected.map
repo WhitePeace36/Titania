@@ -4676,3 +4676,12 @@ src/winrt_classes_ext.cpp ^wave_1257_unify_probe_utf\b
 src/cryptnet.cpp          ^wave_1257_unify_probe_utf\b
 src/p3_nobuiltin_c.cpp    ^wave_1257_unify_probe_utf\b
 src/dmusic.cpp            ^wave_1257_unify_probe_utf\b
+# wave_1258_unify_time_crc_pe: unified CRC32, FILETIME, and bounds-checked PE helpers
+tests/wave_1258_unify_time_crc_pe.c ^wave_1258_unify_time_crc_pe\b
+src/crc32_util.h          ^wave_1258_unify_time_crc_pe\b
+src/filetime_util.h       ^wave_1258_unify_time_crc_pe\b
+src/pe_view.h             ^wave_1258_unify_time_crc_pe\b
+src/dbghelp.cpp           ^wave_1258_unify_time_crc_pe\b
+src/rtl.cpp               ^wave_1258_unify_time_crc_pe\b
+src/ntdll_ldr.cpp         ^wave_1258_unify_time_crc_pe\b
+src/file.cpp              ^wave_1258_unify_time_crc_pe\b

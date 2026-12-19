@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "filetime_util.h"
 #include "proclist.h"
 #include "module_lookup.h"
 #include <link.h>
@@ -818,9 +819,7 @@ static tt_thread *thread_alloc(void)
     *(tt_thread **)(t->teb + 0x1FF8) = t;
     t->exit_code = STILL_ACTIVE;
     t->refs = 1;   /* the host thread's */
-    struct timespec c_ts;
-    clock_gettime(CLOCK_REALTIME, &c_ts);
-    t->create_time = (uint64_t)c_ts.tv_sec * 10000000ull + (uint64_t)c_ts.tv_nsec / 100 + 116444736000000000ull;
+    t->create_time = tt_now_ft100();
     return t;
 }
 /* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap
