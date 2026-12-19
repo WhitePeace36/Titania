@@ -4730,3 +4730,6 @@ src/process.cpp           ^wave_1261_arc_ov_grace\b
 tests/wave_1262_vp_recent_sleep_diag.c ^wave_1262_vp_recent_sleep_diag\b
 src/sync.cpp              ^wave_1262_vp_recent_sleep_diag\b
 src/kernel32_vm.cpp       ^wave_1262_vp_recent_sleep_diag\b
+# wave_1263_sax_pos_linear: AoE3:DE SAXXMLReader60/30 O(N) SaxParseCtx::pos_at line-start index + locator parity
+tests/wave_1263_sax_pos_linear.c ^wave_1263_sax_pos_linear\b
+src/p2_web_script_classes.cpp ^wave_1263_sax_pos_linear\b

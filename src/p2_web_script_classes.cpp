@@ -19675,9 +19675,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
     struct SaxParseCtx {
         const std::string *bytes = nullptr;
-        size_t scan_off = 0;
-        int32_t scan_line = 1;
-        int32_t scan_col = 1;
+        size_t hi_off = 0;
+        int32_t hi_line = 1;
+        int32_t hi_col = 1;
+        std::vector<uint32_t> line_starts = { 0 };
         size_t prev_end_off = 0;
         struct ElemFrame {
             bool self_close = false;
@@ -19720,31 +19721,52 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 *out_col = (ctxt && ctxt->input && ctxt->input->col > 0) ? ctxt->input->col : 1;
                 return;
             }
-            if (off > bytes->size()) off = bytes->size();
-            if (off < scan_off) {
-                scan_off = 0;
-                scan_line = 1;
-                scan_col = 1;
-            }
+            const size_t total = bytes->size();
+            if (off > total) off = total;
             const char *d = bytes->data();
-            while (scan_off < off) {
-                unsigned char c = (unsigned char)d[scan_off];
+            if (off >= hi_off) {
+                while (hi_off < off) {
+                    unsigned char c = (unsigned char)d[hi_off];
+                    if (c == '\r') {
+                        hi_line++;
+                        hi_col = 1;
+                        hi_off++;
+                        if (hi_off < total && d[hi_off] == '\n') hi_off++;
+                        line_starts.push_back((uint32_t)hi_off);
+                    } else if (c == '\n') {
+                        hi_line++;
+                        hi_col = 1;
+                        hi_off++;
+                        line_starts.push_back((uint32_t)hi_off);
+                    } else {
+                        if ((c & 0xC0u) != 0x80u) hi_col++;
+                        hi_off++;
+                    }
+                }
+                *out_line = hi_line;
+                *out_col = hi_col;
+                return;
+            }
+            /* Backward query: binary search cached line starts to avoid O(N) rewind-to-0. */
+            auto it = std::upper_bound(line_starts.begin(), line_starts.end(), (uint32_t)off);
+            size_t idx = (it == line_starts.begin()) ? 0 : (size_t)(it - line_starts.begin()) - 1;
+            int32_t line = (int32_t)idx + 1;
+            int32_t col = 1;
+            size_t p = line_starts[idx];
+            while (p < off) {
+                unsigned char c = (unsigned char)d[p];
                 if (c == '\r') {
-                    scan_line++;
-                    scan_col = 1;
-                    scan_off++;
-                    if (scan_off < off && d[scan_off] == '\n') scan_off++;
-                } else if (c == '\n') {
-                    scan_line++;
-                    scan_col = 1;
-                    scan_off++;
+                    line++;
+                    col = 1;
+                    p++;
+                    if (p < off && d[p] == '\n') p++;
                 } else {
-                    if ((c & 0xC0u) != 0x80u) scan_col++;
-                    scan_off++;
+                    if ((c & 0xC0u) != 0x80u) col++;
+                    p++;
                 }
             }
-            *out_line = scan_line;
-            *out_col = scan_col;
+            *out_line = line;
+            *out_col = col;
         }
 
         size_t cur_offset() const
@@ -19780,52 +19802,44 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         void emit_chars_with_lb(size_t raw_start, size_t raw_end, const xmlChar *ch_utf8, int len)
         {
             if (check_abort() || !ch || len <= 0) return;
-            int32_t sl = 1, sc = 1;
-            pos_at(is_v6 ? raw_end : raw_start, &sl, &sc);
             static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+            auto emit_one = [&](const std::u16string &txt) {
+                if (txt.empty()) return;
+                int32_t sl = 1, sc = 1;
+                pos_at(is_v6 ? raw_end : raw_start, &sl, &sc);
+                loc->set_pos(sl, sc);
+                HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                if (r != S_OK) fail_parse(r, kCb);
+            };
             bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
             if (!can_slice) {
-                std::u16string txt = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
-                if (!txt.empty()) {
-                    loc->set_pos(sl, sc);
-                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                    if (r != S_OK) fail_parse(r, kCb);
-                }
+                emit_one(tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len)));
                 return;
             }
             const char *raw = bytes->data() + raw_start;
             size_t raw_len = raw_end - raw_start;
-            bool has_crlf = false;
-            for (size_t i = 0; i + 1 < raw_len; i++) {
-                if (raw[i] == '\r' && raw[i + 1] == '\n') { has_crlf = true; break; }
-            }
+            bool has_ent = (memchr(raw, '&', raw_len) != nullptr);
             if (!normalize_lb) {
                 /* Deliver raw un-normalized slice if no entity refs, else utf8 */
-                bool has_ent = (memchr(raw, '&', raw_len) != nullptr);
-                std::u16string txt = has_ent
+                emit_one(has_ent
                     ? tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len))
-                    : tt_utf8_to_u16(std::string(raw, raw_len));
-                if (!txt.empty()) {
-                    loc->set_pos(sl, sc);
-                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                    if (r != S_OK) fail_parse(r, kCb);
-                }
+                    : tt_utf8_to_u16(std::string(raw, raw_len)));
                 return;
             }
-            if (!has_crlf || memchr(raw, '&', raw_len) != nullptr) {
-                std::u16string txt = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
-                if (!txt.empty()) {
-                    loc->set_pos(sl, sc);
-                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                    if (r != S_OK) fail_parse(r, kCb);
+            bool has_crlf = false;
+            if (!has_ent) {
+                for (size_t i = 0; i + 1 < raw_len; i++) {
+                    if (raw[i] == '\r' && raw[i + 1] == '\n') { has_crlf = true; break; }
                 }
+            }
+            if (!has_crlf) {
+                emit_one(tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len)));
                 return;
             }
             /* Split on \r\n to match MSXML SAX chunking and column advancement */
             size_t p = 0;
-            int32_t cur_sl = 1, cur_sc = 1;
-            pos_at(raw_start, &cur_sl, &cur_sc);
-            int32_t col = cur_sc;
+            int32_t cur_sl = 1, col = 1;
+            if (!is_v6) pos_at(raw_start, &cur_sl, &col);
             while (p < raw_len) {
                 size_t q = p;
                 int32_t adv = 0;

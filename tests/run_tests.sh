@@ -2672,6 +2672,7 @@ run "wave_1262_vp_recent_sleep_diag (Wave 1262: TITANIA_DEBUG>=1 trace_vp_exec r
     if [ "$ok" = 1 ]; then echo "WAVE_1262_ALL OK"; else echo "o0=$o0 o1=$o1 pc0=$pc0 pc1=$pc1"; cat w1262_0_$$.log w1262_1_$$.log 2>/dev/null; fi
     rm -f w1262_0_$$.log w1262_1_$$.log
 '
+run "wave_1263_sax_pos_linear (Wave 1263, AoE3:DE: SAXXMLReader60/30 O(N) SaxParseCtx::pos_at line-start cache + exact ISAXLocator CRLF/UTF-8/CDATA/comment parity)" "WAVE_1263 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1263_sax_pos_linear.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
