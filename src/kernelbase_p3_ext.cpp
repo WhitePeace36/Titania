@@ -301,14 +301,19 @@ static WINAPI void *tt_VirtualAllocFromApp(void *addr, SIZE_T size, ULONG type, 
 
 static WINAPI BOOL tt_VirtualProtectFromApp(void *addr, SIZE_T size, ULONG new_prot, ULONG *old_prot)
 {
-    DWORD base_prot = new_prot & 0xFFu;
-    if (base_prot == 0x40u || base_prot == 0x80u) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    /* Win11 desktop delegates to NtProtectVirtualMemory (allowing PAGE_EXECUTE_* on non-AppContainer
+     * and reporting PAGE_NOACCESS in *old_prot on STATUS_CONFLICTING_ADDRESSES / STATUS_NOT_COMMITTED). */
+    static void *s_ntpv;
+    auto pNtPV = (NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG, ULONG *))tt_cached_builtin(&s_ntpv, "ntdll", "NtProtectVirtualMemory");
+    if (!pNtPV) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    void *base = addr;
+    SIZE_T sz = size;
+    NTSTATUS st = pNtPV((HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot);
+    if (st < 0) {
+        tt_set_last_nt_error(st);
         return FALSE;
     }
-    static void *s_vp;
-    auto pVP = k32_fn<BOOL (WINAPI *)(void *, SIZE_T, DWORD, DWORD *)>(&s_vp, "VirtualProtect");
-    return pVP ? pVP(addr, size, new_prot, (DWORD *)old_prot) : FALSE;
+    return TRUE;
 }
 
 static WINAPI HANDLE tt_OpenFileMappingFromApp(ULONG desired_access, BOOL inherit, const WCHAR *name)

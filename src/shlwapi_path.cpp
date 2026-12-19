@@ -7,6 +7,7 @@
  */
 #include "shlwapi_int.h"
 #include "user.h"
+#include "util/win_path.h"
 #include <vector>
 
 using namespace shl;
@@ -69,15 +70,7 @@ template <class C> static void remove_args(C *p)
 }
 template <class C> static BOOL is_root(const C *p)
 {
-    if (!p || !*p) return FALSE;
-    if (p[0] == '\\') {
-        if (!p[1]) return TRUE;                      /* "\" */
-        if (p[1] != '\\') return FALSE;
-        int seps = 0;                                /* "\\server" or "\\server\share", nothing below */
-        for (const C *s = p + 2; *s; s = nx(s)) if (*s == '\\' && ++seps > 1) return FALSE;
-        return TRUE;
-    }
-    return p[1] == ':' && p[2] == '\\' && !p[3];
+    return tt_win_path_is_root<C, (sizeof(C) > 1)>(p) ? TRUE : FALSE;
 }
 template <class C> static BOOL is_relative(const C *p)
 {
@@ -96,30 +89,61 @@ template <class C> static BOOL is_unc_server_share(const C *p)
     for (const C *s = p + 2; *s; s = nx(s)) if (*s == '\\' && ++seps > 1) return FALSE;
     return seps == 1;
 }
-/* PathRemoveFileSpec: cut at the last '\' (keeping the root's own '\'), or empty a bare name */
+/* PathRemoveFileSpec: cut at the last '\' (keeping the root's own '\' and collapsing one
+ * duplicate preceding '\' unless followed by '?'), or empty a bare name. Wide recognizes
+ * "\\?\Volume{GUID}[\]" and "\\?\X:[\]" roots; ANSI does not (Win11 26100). */
 template <class C> static BOOL remove_file_spec(C *p)
 {
-    if (!p) return FALSE;
-    C *s = p, *spec = p;
-    if (*s == '\\') spec = ++s;
-    if (*s == '\\') spec = ++s;                      /* UNC: "\\" stays */
-    while (*s) {
-        if (*s == '\\') spec = s;
-        else if (*s == ':') {
-            spec = ++s;                              /* drive: keep "X:" and its '\' */
-            if (*s == '\\') spec++;
-            else continue;
-        }
-        s = nx(s);
+    if (!p || !*p) return FALSE;
+    C *base = p;
+    if constexpr (sizeof(C) > 1) {
+        if (tt_win_path_is_prefixed_volume(p)) base = p + (p[48] == '\\' ? 49 : 48);
+        else if (tt_win_path_is_prefixed_disk(p)) base = p + (p[6] == '\\' ? 7 : 6);
     }
-    if (!*spec) return FALSE;
-    *spec = 0;
+    C *s = base;
+    if (base == p) {
+        if (p[0] == '\\') {
+            if (p[1] == '\\' && p[2] != '?') {
+                s = p + 2;
+                if (tt_win_path_is_drive(s)) s += 2;
+            } else {
+                s = p + 1;
+            }
+        } else if (tt_win_path_is_drive(p)) {
+            s = p + (p[2] == '\\' ? 3 : 2);
+        }
+    }
+    if (!*s) return FALSE;
+    C *last = nullptr;
+    bool prev_slash = false, last_prev_slash = false;
+    for (C *q = s; *q; q = nx(q)) {
+        if (*q == '\\') {
+            last = q;
+            last_prev_slash = prev_slash;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+    }
+    C *cut;
+    if (!last) {
+        cut = s;
+    } else if (last == s && base == p && s == p + 2 && p[0] == '\\' && p[1] == '\\' && last[1]) {
+        cut = last + 1;
+    } else {
+        cut = last;
+        if (cut > s && last_prev_slash && last[1] != '?') cut--;
+    }
+    if (!*cut) return FALSE;
+    *cut = 0;
     return TRUE;
 }
 template <class C> static BOOL strip_to_root(C *p)
 {
     if (!p) return FALSE;
-    while (!is_root(p)) if (!remove_file_spec(p)) return FALSE;
+    ptrdiff_t r = tt_win_path_strip_root_len<C, (sizeof(C) > 1)>(p);
+    if (r < 0) { p[0] = 0; return FALSE; }
+    p[r] = 0;
     return TRUE;
 }
 template <class C> static C *skip_root(const C *p)

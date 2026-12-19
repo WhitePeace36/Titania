@@ -653,7 +653,8 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     pid_t pid = 0;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
-    if (offset & 0xFFFF || ((uintptr_t)*base & 0xFFFF)) return ST_MAPPED_ALIGNMENT;
+    const uint64_t align_mask = (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? 0xFFFu : 0xFFFFu;
+    if ((offset & align_mask) || ((uintptr_t)*base & align_mask)) return ST_MAPPED_ALIGNMENT;
     /* Windows accepts SEC_NO_CHANGE, MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES, and low 6-bit NUMA preferred node */
     if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
                        0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
@@ -1879,9 +1880,8 @@ static WINAPI HANDLE tt_CreateFileMappingNumaW(HANDLE file, void *sa, DWORD prot
 { HANDLE h = create_mapping(file, sa, prot, hi, lo, name, node); TRACE_MAP("CreateFileMappingNumaW", name, 0, h); return h; }
 static WINAPI HANDLE tt_CreateFileMappingFromApp(HANDLE file, void *sa, ULONG prot, ULONG64 size, const WCHAR *name)
 {
-    HANDLE h = NULL;
-    if (prot & 0xF0) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    else h = create_mapping(file, sa, prot, (DWORD)(size >> 32), (DWORD)size, name, 0);
+    /* Win11 desktop (non-AppContainer) allows executable section protections (PAGE_EXECUTE_*). */
+    HANDLE h = create_mapping(file, sa, prot, (DWORD)(size >> 32), (DWORD)size, name, 0);
     TRACE_MAP("CreateFileMappingFromApp", name, 0, h);
     return h;
 }

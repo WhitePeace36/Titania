@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/win_path.h"
 #include <vector>
 
 namespace {
@@ -23,59 +24,24 @@ enum : ULONG {
 using WStr = std::vector<WCHAR>;   /* without terminator */
 bool failed(HRESULT hr) { return hr < 0; }
 
-bool is_alpha(WCHAR c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-bool prefix_ci(const WCHAR *p, const char *s)
-{
-    for (; *s; p++, s++) {
-        WCHAR c = *p; if (c >= 'a' && c <= 'z') c -= 32;
-        char d = *s; if (d >= 'a' && d <= 'z') d -= 32;
-        if (c != (WCHAR)d) return false;
-    }
-    return true;
-}
-bool is_drive(const WCHAR *p) { return is_alpha(p[0]) && p[1] == ':'; }
-bool is_prefixed(const WCHAR *p) { return p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\'; }
-bool is_prefixed_disk(const WCHAR *p) { return is_prefixed(p) && is_drive(p + 4); }
-bool is_prefixed_unc(const WCHAR *p) { return is_prefixed(p) && prefix_ci(p + 4, "UNC\\"); }
-bool is_prefixed_volume(const WCHAR *p)
-{
-    if (!is_prefixed(p) || !prefix_ci(p + 4, "Volume{")) return false;
-    for (int i = 11; i < 47; i++) if (!p[i]) return false;
-    return p[47] == '}';                                   /* \\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} */
-}
-bool is_unc(const WCHAR *p) { return p[0] == '\\' && p[1] == '\\' && p[2] != '?'; }
+bool is_alpha(WCHAR c) { return tt_win_path_is_alpha<WCHAR>(c); }
+bool is_drive(const WCHAR *p) { return tt_win_path_is_drive(p); }
+bool is_prefixed_disk(const WCHAR *p) { return tt_win_path_is_prefixed_disk(p); }
+bool is_prefixed_unc(const WCHAR *p) { return tt_win_path_is_prefixed_unc(p); }
+bool is_prefixed_volume(const WCHAR *p) { return tt_win_path_is_prefixed_volume(p); }
+bool is_unc(const WCHAR *p) { return tt_win_path_is_unc(p); }
 const WCHAR *seg_end(const WCHAR *p) { while (*p && *p != '\\') p++; return p; }
 size_t wlen(const WCHAR *p) { size_t n = 0; while (p[n]) n++; return n; }
 /* length of a string that must be terminated within cch characters, or cch if it is not */
 size_t wnlen(const WCHAR *p, size_t cch) { size_t n = 0; while (n < cch && p[n]) n++; return n; }
 
-/* Length of the root, including its backslash when there is one; -1 for a relative path,
- * -2 for a "\\?\" path whose root is not understood. */
-long root_len(const WCHAR *p)
-{
-    if (is_prefixed_volume(p)) return p[48] == '\\' ? 49 : 48;
-    if (is_prefixed_disk(p)) return p[6] == '\\' ? 7 : 6;
-    if (is_prefixed_unc(p) || is_unc(p)) {                /* \\server\share\ */
-        size_t off = is_unc(p) ? 2 : 8;
-        if (p[off] == '\\') return (long)off;             /* empty server ("\\\\...") */
-        const WCHAR *e = seg_end(p + off);
-        if (*e) {
-            if (!e[1]) return (long)(e + 1 - p);          /* "\\server\" */
-            e = seg_end(e + 1);
-            if (*e) e++;
-        }
-        return (long)(e - p);
-    }
-    if (is_prefixed(p) || (p[0] == '\\' && p[1] == '\\')) return -2;
-    if (p[0] == '\\') return 1;
-    if (is_drive(p)) return p[2] == '\\' ? 3 : 2;
-    return -1;
-}
-/* "X:\", "\", "\\?\X:\" and "\\?\Volume{...}\" roots end with a backslash that is part of the root */
+/* "X:\", "\", "\\", "\\?\UNC\", "\\?\X:\" and "\\?\Volume{...}\" keep their trailing backslash */
 bool backslash_root(const WCHAR *p, size_t len)
 {
-    long r = root_len(p);
-    return r > 0 && (size_t)r == len && p[len - 1] == '\\' && !is_unc(p) && !is_prefixed_unc(p);
+    if (tt_win_path_is_unc(p, len)) return len == 2;
+    if (tt_win_path_is_prefixed_unc(p, len)) return len == 8;
+    ptrdiff_t r = tt_win_path_root_len<WCHAR, true>(p, len);
+    return r > 0 && (size_t)r == len && p[len - 1] == '\\';
 }
 
 HRESULT copy_out(const WStr &s, WCHAR *out, size_t cch)
@@ -216,8 +182,9 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res, size_t *peak = nul
     }
     if (res.empty()) res.push_back('\\');
     bool want_long = (flags & ENSURE_IS_EXTENDED_LENGTH_PATH) != 0;
-    if ((flags & ALLOW_LONG_PATHS) && !(flags & FORCE_DISABLE_LONG) &&
-        ((flags & FORCE_ENABLE_LONG) || res.size() >= MAX_PATH_)) want_long = true;
+    /* FORCE_ENABLE_LONG treats the process as longPathAware (no "\\?\" needed); default/FORCE_DISABLE_LONG adds "\\?\" at >= MAX_PATH. */
+    if ((flags & ALLOW_LONG_PATHS) && !(flags & FORCE_ENABLE_LONG) && res.size() >= MAX_PATH_)
+        want_long = true;
     if (want_long) {
         if (res.size() >= 2 && is_alpha(res[0]) && res[1] == ':')
             res.insert(res.begin(), { '\\', '\\', '?', '\\' });
@@ -241,7 +208,7 @@ HRESULT combine(const WCHAR *p1, const WCHAR *p2, ULONG flags, WStr &res)
         s.assign(p1, p1 + wlen(p1));
         if (p2[0] == '\\') {                               /* root-relative: keep only p1's root */
             s.push_back(0);
-            long r = root_len(s.data());
+            ptrdiff_t r = tt_win_path_root_len<WCHAR, true>(s.data());
             s.pop_back();
             if (r > 0) { s.resize((size_t)r); if (s.back() == '\\') s.pop_back(); }
             else p2++;
@@ -250,7 +217,10 @@ HRESULT combine(const WCHAR *p1, const WCHAR *p2, ULONG flags, WStr &res)
         s.insert(s.end(), p2, p2 + wlen(p2));
     }
     s.push_back(0);
-    return canonicalize(s.data(), flags, res);
+    HRESULT hr = canonicalize(s.data(), flags, res);
+    if (!failed(hr) && res.size() == 2 && is_drive(res.data()) && !(flags & ENSURE_IS_EXTENDED_LENGTH_PATH))
+        res.push_back('\\');
+    return hr;
 }
 
 WCHAR *local_dup(const WStr &s)
@@ -267,6 +237,17 @@ WCHAR *local_dup(const WStr &s)
 static WINAPI HRESULT tt_PathCchCanonicalizeEx(WCHAR *out, size_t cch, const WCHAR *in, ULONG flags)
 {
     if (!out || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    if (in && !bad_flags(flags)) {
+        size_t n = wlen(in);
+        bool has_root = in[0] == '\\' || is_drive(in);
+        /* Win11 26100: rootless relative paths > MAX_PATH - 4 fail with ERROR_FILENAME_EXCED_RANGE before buffer checks
+         * whenever long paths are not active for the supplied buffer capacity. */
+        if (!has_root && n > MAX_PATH_ - 4 &&
+            (!(flags & (ALLOW_LONG_PATHS | ENSURE_IS_EXTENDED_LENGTH_PATH)) || cch <= MAX_PATH_)) {
+            out[0] = 0;
+            return E_RANGE;
+        }
+    }
     WStr r;
     size_t peak = 0;
     HRESULT hr = canonicalize(in, flags, r, &peak);
@@ -411,20 +392,12 @@ static WINAPI HRESULT tt_PathCchRenameExtension(WCHAR *path, size_t cch, const W
 
 static WINAPI BOOL tt_PathCchIsRoot(const WCHAR *path)
 {
-    if (!path || !*path) return FALSE;
-    if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\server" or "\\server\share", no trailing '\' */
-        const WCHAR *e = seg_end(path + (is_unc(path) ? 2 : 8));
-        if (!*e) return TRUE;
-        e = seg_end(e + 1);
-        return !*e && e[-1] != '\\';
-    }
-    size_t n = wlen(path);
-    return backslash_root(path, n);
+    return tt_win_path_is_root<WCHAR, true>(path) ? TRUE : FALSE;
 }
 static WINAPI HRESULT tt_PathCchSkipRoot(const WCHAR *path, const WCHAR **end)
 {
     if (!path || !*path || !end) return E_INVALIDARG;
-    long r = root_len(path);
+    ptrdiff_t r = tt_win_path_root_len<WCHAR, true>(path);
     if (r < 0) return E_INVALIDARG;
     *end = path + r;
     return S_OK;
@@ -432,23 +405,8 @@ static WINAPI HRESULT tt_PathCchSkipRoot(const WCHAR *path, const WCHAR **end)
 static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    size_t n = wnlen(path, cch);
-    if (n == cch || !n) { path[0] = 0; return E_INVALIDARG; }   /* any failure empties the buffer (Win11) */
-    if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\a\b\c" -> "\\a\b", "\\a\" -> "\\a", "\\\\." -> "\\" */
-        size_t off = is_unc(path) ? 2 : 8;
-        if (path[off] == '\\') {
-            path[off] = 0;
-            return S_OK;
-        }
-        WCHAR *e = (WCHAR *)seg_end(path + off);
-        if (!*e) return S_FALSE;
-        if (!e[1]) { *e = 0; return S_OK; }                /* "\\server\" -> "\\server" */
-        e = (WCHAR *)seg_end(e + 1);
-        if (!*e) return S_FALSE;
-        *e = 0;
-        return S_OK;
-    }
-    long r = root_len(path);
+    if (!path[0]) { path[0] = 0; return E_INVALIDARG; }         /* any failure empties the buffer (Win11) */
+    ptrdiff_t r = tt_win_path_strip_root_len<WCHAR, true>(path, cch);
     if (r < 0 || (size_t)r >= cch) { path[0] = 0; return E_INVALIDARG; }
     if (!path[r]) return S_FALSE;
     path[r] = 0;
@@ -457,15 +415,17 @@ static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    if (!is_prefixed_unc(path) && !is_prefixed_disk(path)) return S_FALSE;   /* no length check then (Win11) */
-    size_t n = wnlen(path, cch);
-    if (n == cch) return E_INVALIDARG;
-    if (is_prefixed_unc(path)) {                           /* \\?\UNC\server -> \\server */
-        for (size_t i = 8; i <= n; i++) path[i - 6] = path[i];
+    if (is_prefixed_unc(path)) {                                /* \\?\UNC\server -> \\server */
+        if (cch <= 2) return E_INVALIDARG;
+        size_t tail = wnlen(path + 8, cch - 2);
+        if (tail == cch - 2) return E_INVALIDARG;
+        for (size_t i = 0; i <= tail; i++) path[2 + i] = path[8 + i];
         return S_OK;
     }
-    if (is_prefixed_disk(path)) {                          /* \\?\C:\x -> C:\x */
-        for (size_t i = 4; i <= n; i++) path[i - 4] = path[i];
+    if (is_prefixed_disk(path)) {                               /* \\?\C:\x -> C:\x */
+        size_t tail = wnlen(path + 4, cch);
+        if (tail == cch) return E_INVALIDARG;
+        for (size_t i = 0; i <= tail; i++) path[i] = path[4 + i];
         return S_OK;
     }
     return S_FALSE;
@@ -475,12 +435,10 @@ static WINAPI HRESULT tt_PathCchRemoveFileSpec(WCHAR *path, size_t cch)
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
     size_t n = wnlen(path, cch + 1);
     if (n > cch) return E_INVALIDARG;                      /* exactly cch characters without a terminator pass (Win11) */
-    long r = root_len(path);
+    ptrdiff_t r = tt_win_path_strip_root_len<WCHAR, true>(path, n);
     if (r < 0) r = 0;
-    /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" (keep "\\" and "\\?\UNC\") */
-    if (r > (is_unc(path) ? 2 : 8) && path[r - 1] == '\\' && (is_unc(path) || is_prefixed_unc(path))) r--;
-    if ((long)n <= r) return S_FALSE;
-    long i = (long)n - 1;
+    if ((ptrdiff_t)n <= r) return S_FALSE;
+    ptrdiff_t i = (ptrdiff_t)n - 1;
     while (i >= r && path[i] != '\\') i--;
     if (i >= r) {
         if (i > r && path[i - 1] == '\\' && path[i + 1] != '?') i--;

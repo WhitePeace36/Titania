@@ -130,7 +130,8 @@ int main(void)
             memcpy(edge, L"C:\\a.txt", 8 * sizeof(WCHAR));   /* no NUL within cch=8; next WCHAR is unmapped */
             ext = (const WCHAR *)1;
             CHECK(PathCchFindExtension(edge, 8, &ext) == E_INVALIDARG && ext == NULL);
-            CHECK(PathCchStripToRoot(edge, 8) == E_INVALIDARG);
+            /* Win11 26100: PathCchStripToRoot only requires room for the root + NUL (does not scan past root or cch) */
+            CHECK(PathCchStripToRoot(edge, 8) == S_OK && EQ(edge, L"C:\\"));
             CHECK(PathCchStripToRoot(edge, 0) == E_INVALIDARG);
             memcpy(edge, L"\\\\srv\\sh", 8 * sizeof(WCHAR));
             CHECK(PathCchStripToRoot(edge, 8) == E_INVALIDARG);

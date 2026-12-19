@@ -4899,3 +4899,10 @@ src/user32_window.cpp     ^wave_1291_comctl32_conformance\b
 tests/wave_1292_reg_hku_regf.c ^wave_1292_reg_hku_regf\b
 src/util/regf.h           ^(registry|ntdll|wave_1292_reg_hku_regf)\b
 src/ntdll.cpp             ^wave_1292_reg_hku_regf\b
+# wave_1290_kernelbase_conformance: Win11 26100 kernelbase:process VM/FromApp + kernelbase:path PathCch/shlwapi root parity
+tests/wave_1290_kernelbase_conformance.c ^wave_1290_kernelbase_conformance\b
+src/util/win_path.h       ^wave_1290_kernelbase_conformance\b
+src/pathcch.cpp           ^wave_1290_kernelbase_conformance\b
+src/shlwapi_path.cpp      ^wave_1290_kernelbase_conformance\b
+src/ntdll_vm.cpp          ^wave_1290_kernelbase_conformance\b
+src/kernelbase_p3_ext.cpp ^wave_1290_kernelbase_conformance\b
