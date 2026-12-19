@@ -16,6 +16,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/endian.h` | Unaligned-safe (`memcpy`-based) little-endian and big-endian 16/32/64-bit integer readers and writers | `tt_rd16_le`, `tt_rd32_le`, `tt_rd64_le`, `tt_wr16_le`, `tt_wr32_le`, `tt_wr64_le`, `tt_rd16_be`, `tt_rd32_be`, `tt_rd64_be`, `tt_wr16_be`, `tt_wr32_be`, `tt_wr64_be` |
 
 ## Adding New Helpers
+- Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.
 - Keep headers self-contained, header-only (`static inline` / `inline constexpr`), and `-fno-exceptions -fno-rtti` clean.
 - Avoid putting non-global helpers in `include/titania.h` (rebuilds 600+ TUs).
 - Add a row here and map the new header in `tests/affected.map` to a focused dual-arch regression test.
