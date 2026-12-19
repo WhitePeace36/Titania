@@ -3525,8 +3525,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             return st;
         }
-        /* ProcessDebugPort/ProcessDebugObjectHandle/ProcessDebugFlags need PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
-        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, (cls == 7 || cls == 30 || cls == 31) ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+        /* ProcessDebugPort/ProcessDebugObjectHandle/ProcessDebugFlags/ProcessExecuteFlags need PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, (cls == 7 || cls == 30 || cls == 31 || cls == 34) ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
             return ST_ACCESS_DENIED;
     }
     if (pre_probe_cls && !buf) return ST_ACCESS_VIOLATION;
@@ -4465,8 +4465,8 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
  * anything else, LDT selectors included (a Titania process has none), is STATUS_UNSUCCESSFUL (Win11 WOW64). */
 static NTSTATUS_ query_thread_selector(HANDLE h, void *buf, ULONG *ret, bool probe_guest)
 {
-    if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 12, &pst)) return (NTSTATUS_)pst; }
-    else if (!buf) return ST_ACCESS_VIOLATION;
+    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    if (probe_guest && buf) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 12, &pst)) return (NTSTATUS_)pst; }
     tt::Ref href;
     uint8_t *teb = nullptr;
     if (h == (HANDLE)(LONG_PTR)-2) {
@@ -4476,6 +4476,7 @@ static NTSTATUS_ query_thread_selector(HANDLE h, void *buf, ULONG *ret, bool pro
         if (!tt_process_access_ok(h, 0x0840u)) return ST_ACCESS_DENIED;
         if (href->u.thread.t) teb = href->u.thread.t->teb;
     }
+    if (!buf) return ST_ACCESS_VIOLATION;
     ULONG sel;
     memcpy(&sel, buf, sizeof sel);
     if (sel & 4u) return ST_UNSUCCESSFUL;   /* LDT selector: Titania has no LDT */
@@ -4632,13 +4633,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         ULONG v = 0; memcpy(buf, &v, 4); set_rl(4u);
         return ST_SUCCESS;
     }
-    if (len && cls != 38) {
-        if (probe_guest) {
-            NTSTATUS pst = 0;
-            if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
-        } else if (!buf) {
-            return ST_ACCESS_VIOLATION;
-        }
+    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    if (len && cls != 38 && buf && probe_guest) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     tt::Ref href;
     tt_thread *t = NULL;
@@ -4666,6 +4664,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
         }
     }
+    if (len && cls != 38 && !buf) return ST_ACCESS_VIOLATION;
     if (len && cls == 38) {
         if (probe_guest) {
             NTSTATUS pst = 0;
@@ -5507,9 +5506,9 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (!TT_64 && (cls < 0 || cls > 4)) return ST_INVALID_INFO_CLASS;
-    if (len && (TT_64 || (cls != 0 && cls != 1 && cls != 2))) {
-        if (!tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
-    }
+    const bool pre_probe = len && (TT_64 || (cls != 0 && cls != 1 && cls != 2));
+    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    if (pre_probe && b && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
     bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
     bool is_ptok = tt_is_pseudo_token(h);
     tt::Ref o;
@@ -5532,9 +5531,10 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             if (!o && !is_user) return wow_fail_rl(ST_INVALID_HANDLE);
         }
     }
+    if (pre_probe && !b) return ST_ACCESS_VIOLATION;
     switch (cls) {
     case 0: {   /* ObjectBasicInformation */
-        if (len != 56 || !b) return wow_fail_rl(ST_INFO_LENGTH_MISMATCH);
+        if (len != 56) return wow_fail_rl(ST_INFO_LENGTH_MISMATCH);
         if (!TT_64 && !tt_probe_write_range(b, 56, &pst)) return (NTSTATUS_)pst;
         ULONG sz = 56;
         if (ret) memcpy(ret, &sz, sizeof sz);
@@ -5542,7 +5542,8 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
          * checks that a "read-only" file handle cannot write) */
         ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
         ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
-        ULONG obj_attr = (is_self_proc || is_ptok || is_user) ? 0u : ((tt_handle_flags(h) & 1u) ? 2u /* OBJ_INHERIT */ : 0u);
+        uint8_t hfl = (is_self_proc || is_ptok || is_user) ? 0u : tt_handle_flags(h);
+        ULONG obj_attr = ((hfl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((hfl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u);
         ULONG hdr[4] = { obj_attr, granted, is_user ? refs : 1u, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
@@ -5606,7 +5607,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         /* type information needs the 64-bit size rounded to 8 (WoW64: less the 8 bytes the structure shrinks by), though
          * a 32-bit caller is told the unrounded size on success (Win11 26100 state oracle, wave 930) */
         ULONG fail_rl = (cls == 2 && !TT_64) ? (((104u + text + 7u) & ~7u) - 8u) : total;
-        if (len < fail_rl || !b) {
+        if (len < fail_rl) {
             if (ret) memcpy(ret, &fail_rl, sizeof fail_rl);
             if (cls == 1 && b && len >= sizeof(UNICODE_STRING) && o && o->type == TT_OBJ_FILE) return ST_BUFFER_OVERFLOW;
             return ST_INFO_LENGTH_MISMATCH;

@@ -4852,3 +4852,7 @@ gen/gen_vulkan32.py       ^wave_1283_wininet_vk_conformance\b
 tests/wave_1280_ssn_26100.c ^wave_1280_ssn_26100\b
 src/syscall_table.inc     ^(wave_1280_ssn_26100|syscall|ac_syscalls_528|game_p0_540|keyed_event_probe_508|ntdll_wave3_531|ntdll_wave4_533|ntdll_wave7_539|ntdll_wave8_541|ntdll_wcp_timer2_513|ntdll|security)\b
 src/syscall.cpp           ^wave_1280_ssn_26100\b
+# wave_1285_sib_ntquery_probe: NtQuery* access checks, NULL-buf-after-handle probe order, and OBJ_PROTECT_CLOSE
+tests/wave_1285_sib_ntquery_probe.c ^wave_1285_sib_ntquery_probe\b
+src/ntdll.cpp             ^wave_1285_sib_ntquery_probe\b
+src/ntdll_obj.cpp         ^wave_1285_sib_ntquery_probe\b

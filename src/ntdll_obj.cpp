@@ -1855,12 +1855,13 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
+    if (buf && !tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* EVENT_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    if (!buf) return ST_ACCESS_VIOLATION;
     if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) tt_sock_ev_flush(r.get());
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_evs(r)->manual ? 0 : 1, (LONG)tt_evs(r)->signaled };
@@ -1931,11 +1932,12 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
 #endif
         return ST_INFO_LENGTH_MISMATCH;
     }
-    if (!tt_probe_write_aligned(buf, need, 4, &pst)) return pst;
+    if (buf && !tt_probe_write_aligned(buf, need, 4, &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    if (!buf) return ST_ACCESS_VIOLATION;
     if (cls == 1) {
         ULONG_PTR cid[2] = { 0, 0 };
         tt_obj_lock(r.get()); tt_shobj_lock(r.get());
@@ -2007,6 +2009,7 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
     /* WoW64 whNtQuerySemaphore validates class before probing; x64 ntoskrnl probes buf (8B) first. */
     if (cls != 0) return ST_INVALID_INFO_CLASS;
 #endif
+    /* Win11 26100 unconditionally probes 8B buf (even NULL / len=0) before class/len/handle (Sweep 2 / wave_935). */
     if (!tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
 #if TT_64
@@ -2111,13 +2114,14 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 16) return ST_INFO_LENGTH_MISMATCH;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_aligned(buf, 16, 4, &pst)) return pst;
+    if (buf && !tt_probe_write_aligned(buf, 16, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    if (!buf) return ST_ACCESS_VIOLATION;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     tt_timer_state *ts = tt_tms(r.get());
     bool armed = ts->armed, sig = ts->signaled;
