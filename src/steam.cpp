@@ -300,10 +300,12 @@ void append_win_arg(std::string &out, const char *arg)
     out.push_back('"');
 }
 
-/* The launcher's live children are all Titania service hosts (spawn_service_host: POSIX_SPAWN_SETSID; no program's
- * descendant leads a session): they are not the game, and they run while a session process does, steam.exe included
- * (bug: each waited for the other forever, the game "Running" in Steam after it closed). Orphans of any of its threads
- * count, so every task's list is read; an empty read (a racing fork or exit) is never "only hosts". */
+/* The launcher's live children are all Titania service hosts or session-0 services (spawn_service_host uses
+ * POSIX_SPAWN_SETSID, while StartService-launched user services and their session-0 children run via CreateProcessW
+ * with session == 0 in tt_proclist): they are not the game, and services.exe/svchost.exe run while any user-session
+ * process does, steam.exe included (bug: each waited for the other forever, the game "Running" in Steam after it
+ * closed). Orphans of any of its threads count, so every task's list is read; an empty read (a racing fork or exit)
+ * is never "only hosts". */
 static bool only_service_hosts_left(void)
 {
     DIR *d = opendir("/proc/self/task");
@@ -324,7 +326,10 @@ static bool only_service_hosts_left(void)
             long c = strtol(p, &end, 10);
             if (end == p) break;
             any = true;
-            if (getsid((pid_t)c) != (pid_t)c) other = true;
+            if (getsid((pid_t)c) != (pid_t)c) {
+                tt_procinfo pi;
+                if (c <= 0 || !tt_procinfo_of((DWORD)c, pi) || pi.session != 0) other = true;
+            }
         }
     }
     closedir(d);

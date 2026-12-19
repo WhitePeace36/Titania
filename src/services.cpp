@@ -27,6 +27,8 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <algorithm>
@@ -1539,9 +1541,120 @@ DWORD tt_services_host_parent(void)
     if (!tt_service_name || !tt_prefix) return 0;
     return !strcmp(tt_service_name, "services") ? services_parent() : host_listed(-1);
 }
+/* Send an SCM-originated control (SHUTDOWN/STOP/PRESHUTDOWN) to a running installed service with short timeouts so
+ * a wedged handler cannot block session-end teardown in services.exe. */
+static bool send_scm_control(const std::string &name, DWORD code)
+{
+    socklen_t al; sockaddr_un a;
+    int fd = control_addr(name, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+    if (fd < 0) return false;
+    struct timeval tv = { 0, 500000 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    bool ok = !connect(fd, (sockaddr *)&a, al) && tt_hb_peer_ok(fd);
+    if (ok) {
+        char req[32];
+        snprintf(req, sizeof req, "%s\t%u\n", CTL_TAG, (unsigned)code);
+        std::string r;
+        ok = ctl_write(fd, req) && ctl_read_line(fd, &r, 64, 500);
+    }
+    close(fd);
+    return ok;
+}
+/* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
+ * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
+ * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
+ * terminate stragglers via pidfd so lingering updater/anti-cheat services do not outlive the session and pin Steam's
+ * reaper. Returns false if a new user-session process appeared before termination. */
+static bool shutdown_installed_services(bool (*session_alive)(void))
+{
+    struct target { std::string name; DWORD pid; DWORD code; int pidfd; };
+    std::vector<target> live;
+    std::string d = dir();
+    DIR *dp = opendir(d.c_str());
+    if (!dp) return true;
+    const DWORD self_pid = (DWORD)getpid();
+    while (dirent *e = readdir(dp)) {
+        size_t n = strlen(e->d_name);
+        if (n <= 6 || strcmp(e->d_name + n - 6, ".state")) continue;
+        std::string stem(e->d_name, n - 6);
+        if (find_builtin(stem) >= 0) continue;
+        status st = read_status(stem);
+        if (st.state == SVC_STOPPED || st.pid <= 1 || st.pid == self_pid || !st.has_start || !st.start) continue;
+        int pfd = (int)syscall(SYS_pidfd_open, (pid_t)st.pid, 0);
+        if (pfd < 0) continue;
+        tt_procinfo pi;
+        if (tt_proc_start((pid_t)st.pid) != st.start || !tt_procinfo_of(st.pid, pi) || pi.session != 0) {
+            close(pfd);
+            continue;
+        }
+        DWORD code = (st.controls & 4u) ? 5u /* SERVICE_CONTROL_SHUTDOWN */
+                   : (st.controls & 1u) ? 1u /* SERVICE_CONTROL_STOP */
+                   : (st.controls & 0x100u) ? 15u /* SERVICE_CONTROL_PRESHUTDOWN */
+                   : 0u;
+        live.push_back({ std::move(stem), st.pid, code, pfd });
+    }
+    closedir(dp);
+    if (live.empty()) return true;
+
+    auto close_all = [&] { for (target &t : live) if (t.pidfd >= 0) { close(t.pidfd); t.pidfd = -1; } };
+    auto still_alive = [&](target &t) -> bool {
+        if (t.pidfd < 0) return false;
+        pollfd p = { t.pidfd, POLLIN, 0 };
+        int pr;
+        do { pr = poll(&p, 1, 0); } while (pr < 0 && errno == EINTR);
+        if (pr > 0 && (p.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) { close(t.pidfd); t.pidfd = -1; return false; }
+        return true;
+    };
+
+    if (session_alive()) { close_all(); return false; }
+    for (target &t : live) {
+        if (t.code) {
+            TT_TRACE("services: session end, sending control %u to %s (pid %u)\n", (unsigned)t.code, t.name.c_str(), (unsigned)t.pid);
+            send_scm_control(t.name, t.code);
+        }
+    }
+
+    uint64_t deadline = tt_tick_ms() + 2000;
+    for (;;) {
+        std::vector<pollfd> pfds;
+        for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
+        if (pfds.empty()) { close_all(); return true; }
+        if (session_alive()) { close_all(); return false; }
+        uint64_t now = tt_tick_ms();
+        if (now >= deadline) break;
+        poll(pfds.data(), pfds.size(), (int)std::min<uint64_t>(deadline - now, 100));
+    }
+
+    if (session_alive()) { close_all(); return false; }
+
+    bool any_signaled = false;
+    for (target &t : live) {
+        if (!still_alive(t)) continue;
+        TT_TRACE("services: session end, terminating straggler %s (pid %u)\n", t.name.c_str(), (unsigned)t.pid);
+        syscall(SYS_pidfd_send_signal, t.pidfd, SIGTERM, NULL, 0);
+        any_signaled = true;
+    }
+    if (any_signaled) {
+        uint64_t kill_dl = tt_tick_ms() + 500;
+        for (;;) {
+            std::vector<pollfd> pfds;
+            for (target &t : live) if (still_alive(t)) pfds.push_back({ t.pidfd, POLLIN, 0 });
+            if (pfds.empty()) break;
+            uint64_t now = tt_tick_ms();
+            if (now >= kill_dl) {
+                for (target &t : live) if (still_alive(t)) syscall(SYS_pidfd_send_signal, t.pidfd, SIGKILL, NULL, 0);
+                break;
+            }
+            poll(pfds.data(), pfds.size(), (int)std::min<uint64_t>(kill_dl - now, 50));
+        }
+    }
+    close_all();
+    return true;
+}
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
  * SCM itself is a library in every process). It holds services.lock (fd 3) and svchost.lock shared (fd 4) and ends with
- * the session, as the hosts do (tt_svchost_main): 3 s after the last user-session process. */
+ * the session, as the hosts do (tt_svchost_main): 3 s after the last user-session process, shutting down any running
+ * installed services first. */
 int tt_services_main(void)
 {
     /* only with services.lock at fd 3 (a program's child with the marker in its environment has not): no second one */
@@ -1552,11 +1665,14 @@ int tt_services_main(void)
         return 1;
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
-    auto session_alive = [] {
+    auto session_alive = []() -> bool {
         for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.session) return true;
         return false;
     };
-    for (int idle = 0; idle < 3; idle = session_alive() ? 0 : idle + 1) sleep(1);
+    for (;;) {
+        for (int idle = 0; idle < 3; idle = session_alive() ? 0 : idle + 1) sleep(1);
+        if (shutdown_installed_services(session_alive)) break;
+    }
     return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any

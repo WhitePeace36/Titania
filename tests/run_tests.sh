@@ -2673,6 +2673,30 @@ run "wave_1262_vp_recent_sleep_diag (Wave 1262: TITANIA_DEBUG>=1 trace_vp_exec r
     rm -f w1262_0_$$.log w1262_1_$$.log
 '
 run "wave_1263_sax_pos_linear (Wave 1263, AoE3:DE: SAXXMLReader60/30 O(N) SaxParseCtx::pos_at line-start cache + exact ISAXLocator CRLF/UTF-8/CDATA/comment parity)" "WAVE_1263 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1263_sax_pos_linear.exe
+run "wave_1264_steam_svc_exit (Wave 1264: --builtin steam exits promptly with Session-0 user-installed services, services.exe sends SHUTDOWN/STOP and kills stragglers on session end, Session-1 grandchild still waited for)" "WAVE_1264_ALL OK" sh -c '
+    P=$(mktemp -d) || exit 1
+    ok=1
+    dead() { for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+    o1=$(timeout 15 env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania --builtin steam -- "$PWD/wave_1264_steam_svc_exit.exe" start-svc "C:\\w1264" 2>"$P/e1.log")
+    r1=$?
+    o1=$(printf "%s\n" "$o1" | tr -d "\015")
+    [ "$r1" = 0 ] && echo "$o1" | grep -q "^START_SVC OK$" || { echo "FAIL part1: r1=$r1 o1=$o1"; cat "$P/e1.log"; ok=0; }
+    flock -w 20 "$P/services/svchost.lock" true || { echo "FAIL: svchost.lock not released"; ok=0; }
+    flock -n "$P/services/services.lock" true || { echo "FAIL: services.lock still held"; ok=0; }
+    read p_shut p_stop p_stub < "$P/drive_c/w1264/pids.txt" 2>/dev/null || ok=0
+    [ -n "$p_shut" ] && [ -n "$p_stop" ] && [ -n "$p_stub" ] || { echo "FAIL: missing pids.txt"; ok=0; }
+    grep -qx "ctrl=5" "$P/drive_c/w1264/shutdown.log" 2>/dev/null || { echo "FAIL: shutdown.log=$(cat "$P/drive_c/w1264/shutdown.log" 2>/dev/null)"; ok=0; }
+    grep -qx "ctrl=1" "$P/drive_c/w1264/stoponly.log" 2>/dev/null || { echo "FAIL: stoponly.log=$(cat "$P/drive_c/w1264/stoponly.log" 2>/dev/null)"; ok=0; }
+    for sp in $p_shut $p_stop $p_stub; do dead "$sp" || { echo "FAIL: service pid $sp still alive"; ok=0; }; done
+    o2=$(timeout 15 env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania --builtin steam -- "$PWD/wave_1264_steam_svc_exit.exe" spawn-gc "C:\\w1264" 2>"$P/e2.log")
+    r2=$?
+    o2=$(printf "%s\n" "$o2" | tr -d "\015")
+    [ "$r2" = 7 ] && echo "$o2" | grep -q "^SPAWN_GC OK$" && grep -qx "GC_DONE" "$P/drive_c/w1264/gc.ok" 2>/dev/null || { echo "FAIL part2: r2=$r2 o2=$o2 gc=$(cat "$P/drive_c/w1264/gc.ok" 2>/dev/null)"; cat "$P/e2.log"; ok=0; }
+    flock -w 20 "$P/services/svchost.lock" true 2>/dev/null
+    rm -rf "$P"
+    [ "$ok" = 1 ] && echo "WAVE_1264_ALL OK"
+    [ "$ok" = 1 ]
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

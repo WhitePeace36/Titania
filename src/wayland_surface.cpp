@@ -1720,8 +1720,12 @@ static void top_close(void *d, struct xdg_toplevel *t)
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
     tt_window *win = (ww && t && ww->top == t && ww->shown) ? ww->win : NULL;
+    HWND hwnd = win ? win->hwnd : NULL;
     tt_wl_unlock();
-    if (win) tt_user_on_close(win);
+    if (win) {
+        TT_TRACE("wayland: close window %p\n", (void *)hwnd);
+        tt_user_on_close(win);
+    }
 }
 void tt_wl::test_stale_top_close(struct tt_wl_window *ww)
 {

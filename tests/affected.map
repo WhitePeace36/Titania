@@ -4733,3 +4733,8 @@ src/kernel32_vm.cpp       ^wave_1262_vp_recent_sleep_diag\b
 # wave_1263_sax_pos_linear: AoE3:DE SAXXMLReader60/30 O(N) SaxParseCtx::pos_at line-start index + locator parity
 tests/wave_1263_sax_pos_linear.c ^wave_1263_sax_pos_linear\b
 src/p2_web_script_classes.cpp ^wave_1263_sax_pos_linear\b
+# wave_1264_steam_svc_exit: --builtin steam exit with Session-0 user-installed services + services.exe session-end teardown
+tests/wave_1264_steam_svc_exit.c ^wave_1264_steam_svc_exit\b
+src/steam.cpp             ^wave_1264_steam_svc_exit\b
+src/services.cpp          ^wave_1264_steam_svc_exit\b
+src/wayland_surface.cpp   ^wave_1264_steam_svc_exit\b
