@@ -398,7 +398,7 @@ static int run_trace_child(void)
         "pushl $0\n\t"
         "pushl $-1\n\t"
         "pushl $0\n\t"
-        "movl $0x1d4, %%eax\n\t"
+        "movl $0x01e5, %%eax\n\t"
         "call *%[tr]\n\t"
         "addl $20, %%esp\n\t"
         : "=&a"(ret)

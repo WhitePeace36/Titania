@@ -135,47 +135,47 @@ typedef struct {
 } W8Syscall;
 
 static const W8Syscall W8_ALL[41] = {
-    { "CommitComplete", 0x0096, 2 },
-    { "CommitEnlistment", 0x0097, 2 },
-    { "CommitRegistryTransaction", 0x0098, 2 },
-    { "CreateEnlistment", 0x00aa, 8 },
-    { "CreateRegistryTransaction", 0x00bd, 4 },
-    { "CreateResourceManager", 0x00be, 7 },
-    { "CreateTransactionManager", 0x00c8, 6 },
-    { "EnumerateTransactionObject", 0x00e2, 5 },
-    { "FreezeTransactions", 0x00f0, 2 },
-    { "GetNotificationResourceManager", 0x00fb, 7 },
-    { "OpenEnlistment", 0x011d, 5 },
-    { "OpenRegistryTransaction", 0x012a, 3 },
-    { "OpenResourceManager", 0x012b, 5 },
-    { "OpenTransaction", 0x0131, 5 },
-    { "OpenTransactionManager", 0x0132, 6 },
-    { "PrePrepareComplete", 0x0134, 2 },
-    { "PrePrepareEnlistment", 0x0135, 2 },
-    { "PrepareComplete", 0x0136, 2 },
-    { "PrepareEnlistment", 0x0137, 2 },
-    { "PropagationComplete", 0x013b, 4 },
-    { "PropagationFailed", 0x013c, 3 },
-    { "QueryInformationEnlistment", 0x014a, 5 },
-    { "QueryInformationResourceManager", 0x014d, 5 },
-    { "QueryInformationTransaction", 0x014e, 5 },
-    { "QueryInformationTransactionManager", 0x014f, 5 },
-    { "ReadOnlyEnlistment", 0x016a, 2 },
-    { "RecoverEnlistment", 0x016b, 2 },
-    { "RecoverResourceManager", 0x016c, 1 },
-    { "RecoverTransactionManager", 0x016d, 1 },
-    { "RegisterProtocolAddressInformation", 0x016e, 5 },
-    { "RenameTransactionManager", 0x0175, 2 },
-    { "RollbackComplete", 0x017f, 2 },
-    { "RollbackEnlistment", 0x0180, 2 },
-    { "RollbackRegistryTransaction", 0x0181, 2 },
-    { "RollforwardTransactionManager", 0x0183, 2 },
-    { "SetInformationEnlistment", 0x0198, 4 },
-    { "SetInformationResourceManager", 0x019b, 4 },
-    { "SetInformationTransaction", 0x019e, 4 },
-    { "SetInformationTransactionManager", 0x019f, 4 },
-    { "SinglePhaseReject", 0x01b9, 2 },
-    { "ThawTransactions", 0x01c4, 0 },
+    { "CommitComplete", 0x009a, 2 },
+    { "CommitEnlistment", 0x009b, 2 },
+    { "CommitRegistryTransaction", 0x009c, 2 },
+    { "CreateEnlistment", 0x00af, 8 },
+    { "CreateRegistryTransaction", 0x00c4, 4 },
+    { "CreateResourceManager", 0x00c5, 7 },
+    { "CreateTransactionManager", 0x00d0, 6 },
+    { "EnumerateTransactionObject", 0x00ea, 5 },
+    { "FreezeTransactions", 0x00f8, 2 },
+    { "GetNotificationResourceManager", 0x0103, 7 },
+    { "OpenEnlistment", 0x0127, 5 },
+    { "OpenRegistryTransaction", 0x0134, 3 },
+    { "OpenResourceManager", 0x0135, 5 },
+    { "OpenTransaction", 0x013b, 5 },
+    { "OpenTransactionManager", 0x013c, 6 },
+    { "PrePrepareComplete", 0x013e, 2 },
+    { "PrePrepareEnlistment", 0x013f, 2 },
+    { "PrepareComplete", 0x0140, 2 },
+    { "PrepareEnlistment", 0x0141, 2 },
+    { "PropagationComplete", 0x0145, 4 },
+    { "PropagationFailed", 0x0146, 3 },
+    { "QueryInformationEnlistment", 0x0155, 5 },
+    { "QueryInformationResourceManager", 0x0158, 5 },
+    { "QueryInformationTransaction", 0x0159, 5 },
+    { "QueryInformationTransactionManager", 0x015a, 5 },
+    { "ReadOnlyEnlistment", 0x0176, 2 },
+    { "RecoverEnlistment", 0x0178, 2 },
+    { "RecoverResourceManager", 0x0179, 1 },
+    { "RecoverTransactionManager", 0x017a, 1 },
+    { "RegisterProtocolAddressInformation", 0x017b, 5 },
+    { "RenameTransactionManager", 0x0182, 2 },
+    { "RollbackComplete", 0x018c, 2 },
+    { "RollbackEnlistment", 0x018d, 2 },
+    { "RollbackRegistryTransaction", 0x018e, 2 },
+    { "RollforwardTransactionManager", 0x0190, 2 },
+    { "SetInformationEnlistment", 0x01a7, 4 },
+    { "SetInformationResourceManager", 0x01ab, 4 },
+    { "SetInformationTransaction", 0x01ae, 4 },
+    { "SetInformationTransactionManager", 0x01af, 4 },
+    { "SinglePhaseReject", 0x01c9, 2 },
+    { "ThawTransactions", 0x01d5, 0 },
 };
 
 static void load_all(void)
@@ -306,14 +306,14 @@ static void test_exports_and_stubs(void)
             int ok = 0;
             NTSTATUS st = call_stdcall_check_esp((void *)pn, W8_ALL[i].argc, z, &ok);
             CHECK(ok, "i386 stdcall ESP-pop for %s (argc=%d)", ntname, W8_ALL[i].argc);
-            if (W8_ALL[i].ssn == 0x00f0 && st == ST_OK) fThawTx();
+            if (W8_ALL[i].ssn == 0x00f8 && st == ST_OK) fThawTx();
         }
         if (pz) {
             ULONG z[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             int ok = 0;
             NTSTATUS st = call_stdcall_check_esp((void *)pz, W8_ALL[i].argc, z, &ok);
             CHECK(ok, "i386 stdcall ESP-pop for %s (argc=%d)", zwname, W8_ALL[i].argc);
-            if (W8_ALL[i].ssn == 0x00f0 && st == ST_OK) fThawTx();
+            if (W8_ALL[i].ssn == 0x00f8 && st == ST_OK) fThawTx();
         }
 #endif
     }
@@ -936,7 +936,7 @@ static void test_direct_syscalls(void)
 #ifdef _WIN64
     /* Raw x64 syscall stub: mov r10, rcx; mov eax, SSN; syscall; ret */
     unsigned char tmpl[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
-    DWORD ssn_crtx = 0x00bd, ssn_cmrtx = 0x0098, ssn_frz = 0x00f0, ssn_thaw = 0x01c4;
+    DWORD ssn_crtx = 0x00c4, ssn_cmrtx = 0x009c, ssn_frz = 0x00f8, ssn_thaw = 0x01d5;
     memcpy(code + 0, tmpl, sizeof tmpl); memcpy(code + 4, &ssn_crtx, 4);
     memcpy(code + 32, tmpl, sizeof tmpl); memcpy(code + 36, &ssn_cmrtx, 4);
     memcpy(code + 64, tmpl, sizeof tmpl); memcpy(code + 68, &ssn_frz, 4);
@@ -952,7 +952,7 @@ static void test_direct_syscalls(void)
 #else
     /* Raw i386 WOW64 stub: mov eax, SSN; call dword ptr fs:[0xC0]; ret 4*argc */
     unsigned char tmpl[] = { 0xB8, 0, 0, 0, 0, 0x64, 0xFF, 0x15, 0xC0, 0, 0, 0, 0xC2, 0, 0 };
-    DWORD ssn_crtx = 0x00bd, ssn_cmrtx = 0x0098, ssn_frz = 0x00f0, ssn_thaw = 0x01c4;
+    DWORD ssn_crtx = 0x00c4, ssn_cmrtx = 0x009c, ssn_frz = 0x00f8, ssn_thaw = 0x01d5;
     memcpy(code + 0, tmpl, sizeof tmpl); memcpy(code + 1, &ssn_crtx, 4); code[13] = 16;
     memcpy(code + 32, tmpl, sizeof tmpl); memcpy(code + 33, &ssn_cmrtx, 4); code[45] = 8;
     memcpy(code + 64, tmpl, sizeof tmpl); memcpy(code + 65, &ssn_frz, 4); code[77] = 8;

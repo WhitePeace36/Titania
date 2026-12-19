@@ -56,13 +56,13 @@ typedef struct { USHORT Size; UCHAR HeaderType, MarkerFlags; ULONG Version, Thre
 #define INIT_US(us, s) do { (us).Buffer = (WCHAR *)(s); (us).Length = (USHORT)(wcslen(s) * 2); (us).MaximumLength = (us).Length + 2; } while (0)
 #define INIT_OA(oa) do { memset(&(oa), 0, sizeof (oa)); (oa).Length = sizeof (oa); } while (0)
 
-/* syscall numbers (Windows 10 19041-19045) */
+/* syscall numbers (Windows 11 24H2 / 26100) */
 enum {
     N_WFMO32 = 0x001a, N_APPHELP = 0x004c, N_CREATE_PROCESS_EX = 0x004d, N_TRACE_EVENT = 0x005e,
-    N_COMPARE_SL = 0x009c, N_CREATE_PNS = 0x00b9, N_DELETE_PNS = 0x00d6, N_GET_CACHED_SL = 0x00f1,
-    N_QUERY_INTERVAL = 0x0152, N_QUERY_PORT_INFO = 0x0159, N_QUERY_SEC_ATTR = 0x015b, N_QUERY_SEC_POLICY = 0x015d,
-    N_QUERY_WNF_NAME = 0x0165, N_SET_CACHED_SL = 0x018b, N_SET_IRTIMER = 0x0196, N_SET_TIMER_EX = 0x01b1,
-    N_UPDATE_WNF = 0x01d0,
+    N_COMPARE_SL = 0x00a0, N_CREATE_PNS = 0x00bf, N_DELETE_PNS = 0x00de, N_GET_CACHED_SL = 0x00f9,
+    N_QUERY_INTERVAL = 0x015d, N_QUERY_PORT_INFO = 0x0165, N_QUERY_SEC_ATTR = 0x0167, N_QUERY_SEC_POLICY = 0x0169,
+    N_QUERY_WNF_NAME = 0x0171, N_SET_CACHED_SL = 0x0198, N_SET_IRTIMER = 0x01a4, N_SET_TIMER_EX = 0x01c1,
+    N_UPDATE_WNF = 0x01e1,
 };
 static const struct { const char *name; DWORD num; int nargs; int impl; } table[] = {
     { "WaitForMultipleObjects32", N_WFMO32, 5, 1 },         { "ApphelpCacheControl", N_APPHELP, 2, 1 },

@@ -140,47 +140,47 @@ typedef struct {
 
 static const struct { const char *name; DWORD num; int nargs; } table[] = {
     /* WNF (7) */
-    { "CreateWnfStateName", 0x00cc, 7 },
-    { "DeleteWnfStateData", 0x00d8, 2 },
-    { "DeleteWnfStateName", 0x00d9, 1 },
-    { "GetCompleteWnfStateSubscription", 0x00f2, 6 },
-    { "SetWnfProcessNotificationEvent", 0x01b5, 1 },
-    { "SubscribeWnfStateChange", 0x01bc, 4 },
-    { "UnsubscribeWnfStateChange", 0x01cf, 1 },
+    { "CreateWnfStateName", 0x00d4, 7 },
+    { "DeleteWnfStateData", 0x00e0, 2 },
+    { "DeleteWnfStateName", 0x00e1, 1 },
+    { "GetCompleteWnfStateSubscription", 0x00fa, 6 },
+    { "SetWnfProcessNotificationEvent", 0x01c5, 1 },
+    { "SubscribeWnfStateChange", 0x01cd, 4 },
+    { "UnsubscribeWnfStateChange", 0x01e0, 1 },
     /* WorkerFactory (6 + WorkerReady) */
     { "WorkerFactoryWorkerReady", 0x0001, 1 },
-    { "CreateWorkerFactory", 0x00cd, 10 },
-    { "QueryInformationWorkerFactory", 0x0150, 5 },
-    { "ReleaseWorkerFactoryWorker", 0x0171, 1 },
-    { "SetInformationWorkerFactory", 0x01a1, 4 },
-    { "ShutdownWorkerFactory", 0x01b7, 2 },
-    { "WaitForWorkViaWorkerFactory", 0x01d5, 5 },
+    { "CreateWorkerFactory", 0x00d5, 10 },
+    { "QueryInformationWorkerFactory", 0x015b, 5 },
+    { "ReleaseWorkerFactoryWorker", 0x017e, 1 },
+    { "SetInformationWorkerFactory", 0x01b1, 4 },
+    { "ShutdownWorkerFactory", 0x01c7, 2 },
+    { "WaitForWorkViaWorkerFactory", 0x01e6, 5 },
     /* VM / AWE / Partition / PSS (11) */
     { "MapUserPhysicalPagesScatter", 0x0003, 3 },
-    { "AllocateUserPhysicalPages", 0x0073, 3 },
-    { "AllocateUserPhysicalPagesEx", 0x0074, 5 },
-    { "FreeUserPhysicalPages", 0x00ee, 3 },
-    { "MapUserPhysicalPages", 0x0114, 3 },
-    { "CreatePartition", 0x00b7, 5 },
-    { "OpenPartition", 0x0127, 3 },
-    { "ManagePartition", 0x0112, 5 },
-    { "ReplacePartitionUnit", 0x0177, 3 },
-    { "PssCaptureVaSpaceBulk", 0x013d, 5 },
-    { "MapCMFModule", 0x0113, 6 },
+    { "AllocateUserPhysicalPages", 0x0075, 3 },
+    { "AllocateUserPhysicalPagesEx", 0x0076, 5 },
+    { "FreeUserPhysicalPages", 0x00f6, 3 },
+    { "MapUserPhysicalPages", 0x011d, 3 },
+    { "CreatePartition", 0x00bd, 5 },
+    { "OpenPartition", 0x0131, 3 },
+    { "ManagePartition", 0x011b, 5 },
+    { "ReplacePartitionUnit", 0x0184, 3 },
+    { "PssCaptureVaSpaceBulk", 0x0147, 5 },
+    { "MapCMFModule", 0x011c, 6 },
     /* Security / Token / Audit / Signing (13) */
     { "AccessCheckByTypeResultList", 0x0064, 11 },
     { "AccessCheckByTypeResultListAndAuditAlarm", 0x0065, 16 },
     { "AccessCheckByTypeResultListAndAuditAlarmByHandle", 0x0066, 17 },
     { "AdjustTokenClaimsAndDeviceGroups", 0x006d, 16 },
-    { "CreateTokenEx", 0x00c6, 17 },
-    { "DeleteObjectAuditAlarm", 0x00d5, 3 },
-    { "FilterTokenEx", 0x00e6, 14 },
-    { "ImpersonateThread", 0x00fe, 3 },
-    { "OpenObjectAuditAlarm", 0x0126, 12 },
-    { "PrivilegeObjectAuditAlarm", 0x0139, 6 },
-    { "PrivilegedServiceAuditAlarm", 0x013a, 5 },
-    { "RevertContainerImpersonation", 0x017e, 0 },
-    { "SetCachedSigningLevel2", 0x018c, 6 },
+    { "CreateTokenEx", 0x00ce, 17 },
+    { "DeleteObjectAuditAlarm", 0x00dd, 3 },
+    { "FilterTokenEx", 0x00ee, 14 },
+    { "ImpersonateThread", 0x0106, 3 },
+    { "OpenObjectAuditAlarm", 0x0130, 12 },
+    { "PrivilegeObjectAuditAlarm", 0x0143, 6 },
+    { "PrivilegedServiceAuditAlarm", 0x0144, 5 },
+    { "RevertContainerImpersonation", 0x018b, 0 },
+    { "SetCachedSigningLevel2", 0x0199, 6 },
 };
 
 static HMODULE nt;
@@ -286,15 +286,15 @@ static void test_wnf(void)
 
     create_t  f_create   = (create_t)ntn("CreateWnfStateName");
     create_t  z_create   = (create_t)zwn("CreateWnfStateName");
-    create_t  r_create   = (create_t)emit_raw(0, 0x00cc, 7);
+    create_t  r_create   = (create_t)emit_raw(0, 0x00d4, 7);
     del_data_t f_deldata = (del_data_t)ntn("DeleteWnfStateData");
     del_name_t f_delname = (del_name_t)ntn("DeleteWnfStateName");
-    del_name_t r_delname = (del_name_t)emit_raw(1, 0x00d9, 1);
+    del_name_t r_delname = (del_name_t)emit_raw(1, 0x00e1, 1);
     sub_t     f_sub      = (sub_t)ntn("SubscribeWnfStateChange");
     unsub_t   f_unsub    = (unsub_t)ntn("UnsubscribeWnfStateChange");
     getcomp_t f_getcomp  = (getcomp_t)ntn("GetCompleteWnfStateSubscription");
     setev_t   f_setev    = (setev_t)ntn("SetWnfProcessNotificationEvent");
-    setev_t   r_setev    = (setev_t)emit_raw(2, 0x01b5, 1);
+    setev_t   r_setev    = (setev_t)emit_raw(2, 0x01c5, 1);
     upd_t     f_upd      = (upd_t)ntn("UpdateWnfStateData");
     qry_t     f_qry      = (qry_t)ntn("QueryWnfStateData");
     qni_t     f_qni      = (qni_t)ntn("QueryWnfStateNameInformation");
@@ -437,15 +437,15 @@ static void test_workerfactory(void)
     typedef NTSTATUS (WINAPI *wwf_t)(HANDLE, void *, ULONG, ULONG *, void *);
 
     cwf_t  f_create  = (cwf_t)ntn("CreateWorkerFactory");
-    cwf_t  r_create  = (cwf_t)emit_raw(3, 0x00cd, 10);
+    cwf_t  r_create  = (cwf_t)emit_raw(3, 0x00d5, 10);
     qwf_t  f_query   = (qwf_t)ntn("QueryInformationWorkerFactory");
-    qwf_t  r_query   = (qwf_t)emit_raw(4, 0x0150, 5);
+    qwf_t  r_query   = (qwf_t)emit_raw(4, 0x015b, 5);
     swf_t  f_set     = (swf_t)ntn("SetInformationWorkerFactory");
     rwf_t  f_release = (rwf_t)ntn("ReleaseWorkerFactoryWorker");
     rwf_t  f_ready   = (rwf_t)ntn("WorkerFactoryWorkerReady");
     shwf_t f_shut    = (shwf_t)ntn("ShutdownWorkerFactory");
     wwf_t  f_wait    = (wwf_t)ntn("WaitForWorkViaWorkerFactory");
-    wwf_t  r_wait    = (wwf_t)emit_raw(5, 0x01d5, 5);
+    wwf_t  r_wait    = (wwf_t)emit_raw(5, 0x01e6, 5);
 
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     CHECK(iocp != NULL);
@@ -602,10 +602,10 @@ static void test_vm_awe_partition_pss(void)
     cpart_t        f_cpart  = (cpart_t)ntn("CreatePartition");
     opart_t        f_opart  = (opart_t)ntn("OpenPartition");
     mpart_t        f_mpart  = (mpart_t)ntn("ManagePartition");
-    mpart_t        r_mpart  = (mpart_t)emit_raw(7, 0x0112, 5);
+    mpart_t        r_mpart  = (mpart_t)emit_raw(7, 0x011b, 5);
     rpart_t        f_rpart  = (rpart_t)ntn("ReplacePartitionUnit");
     pss_bulk_t     f_pss    = (pss_bulk_t)ntn("PssCaptureVaSpaceBulk");
-    pss_bulk_t     r_pss    = (pss_bulk_t)emit_raw(8, 0x013d, 5);
+    pss_bulk_t     r_pss    = (pss_bulk_t)emit_raw(8, 0x0147, 5);
     cmf_t          f_cmf    = (cmf_t)ntn("MapCMFModule");
 
     /* AWE round-trip: allocate 2 + 1 pages, map, write, scatter-remap reversed, verify, free */
@@ -765,7 +765,7 @@ static void test_security(void)
     ftex_t   f_ftex   = (ftex_t)ntn("FilterTokenEx");
     impt_t   f_impt   = (impt_t)ntn("ImpersonateThread");
     revc_t   f_revc   = (revc_t)ntn("RevertContainerImpersonation");
-    revc_t   r_revc   = (revc_t)emit_raw(10, 0x017e, 0);
+    revc_t   r_revc   = (revc_t)emit_raw(10, 0x018b, 0);
     scsl2_t  f_scsl2  = (scsl2_t)ntn("SetCachedSigningLevel2");
     delaud_t f_delaud = (delaud_t)ntn("DeleteObjectAuditAlarm");
     opnaud_t f_opnaud = (opnaud_t)ntn("OpenObjectAuditAlarm");

@@ -59,18 +59,18 @@ typedef struct {
     ULONG DefaultNonPagedPoolCharge;
 } OTI_;
 
-/* Syscall numbers (Windows 10 2004-22H2 / 19045) */
+/* Syscall numbers (Windows 11 24H2 / 26100) */
 enum {
-    N_ASSOC_WCP     = 0x0090,
-    N_CANCEL_TIMER2 = 0x0094,
-    N_CANCEL_WCP    = 0x0095,
-    N_CREATE_IRTMR  = 0x00ac,
-    N_CREATE_TIMER2 = 0x00c4,
-    N_CREATE_WCP    = 0x00ca,
-    N_EXTEND_SEC    = 0x00e3,
-    N_FLUSH_WB      = 0x00ed,
-    N_GET_PROC_EX   = 0x00f5,
-    N_SET_TIMER2    = 0x01b0,
+    N_ASSOC_WCP     = 0x0092,
+    N_CANCEL_TIMER2 = 0x0096,
+    N_CANCEL_WCP    = 0x0097,
+    N_CREATE_IRTMR  = 0x00b1,
+    N_CREATE_TIMER2 = 0x00cc,
+    N_CREATE_WCP    = 0x00d2,
+    N_EXTEND_SEC    = 0x00eb,
+    N_FLUSH_WB      = 0x00f5,
+    N_GET_PROC_EX   = 0x00fd,
+    N_SET_TIMER2    = 0x01c0,
 };
 
 typedef NTSTATUS (WINAPI *pNtCreateWaitCompletionPacket)(HANDLE *, ACCESS_MASK, OA_ *);

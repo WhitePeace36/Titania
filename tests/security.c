@@ -5495,29 +5495,29 @@ int main(int argc, char **argv)
                 NTSTATUS (WINAPI *s_probe)(HANDLE, void *, void *, ULONG, ULONG) = MK_S382(10, 0x0027);
                 if (s_probe(NULL, NULL, NULL, 0, 0) < 0) {
                 NTSTATUS (WINAPI *pTA)(void) = (void *)GetProcAddress(nt, "NtTestAlert");
-                NTSTATUS (WINAPI *s_alert)(HANDLE) = MK_S382(0, 0x006f);
+                NTSTATUS (WINAPI *s_alert)(HANDLE) = MK_S382(0, 0x0070);
                 CHECK(s_alert((HANDLE)(INT_PTR)-2) == 0 && pTA && pTA() == (NTSTATUS)0x00000101);
-                NTSTATUS (WINAPI *s_luid)(LUID *) = MK_S382(1, 0x0071);
+                NTSTATUS (WINAPI *s_luid)(LUID *) = MK_S382(1, 0x0073);
                 LUID dl = { 0, 0 }; CHECK(s_luid(&dl) == 0 && (dl.LowPart || dl.HighPart));
-                NTSTATUS (WINAPI *s_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_S382(2, 0x0075);
+                NTSTATUS (WINAPI *s_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_S382(2, 0x0077);
                 ULARGE_INTEGER ut = { 0 }; ULONG ur = 0, usq = 0; UCHAR usd[6] = { 0 };
                 CHECK(s_uuid(&ut, &ur, &usq, usd) == 0 && ut.QuadPart > 0 && ur > 0);
-                NTSTATUS (WINAPI *s_cmpobj)(HANDLE, HANDLE) = MK_S382(3, 0x009b);
+                NTSTATUS (WINAPI *s_cmpobj)(HANDLE, HANDLE) = MK_S382(3, 0x009f);
                 CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
                 CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001AC);
-                NTSTATUS (WINAPI *s_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_S382(4, 0x009d);
+                NTSTATUS (WINAPI *s_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_S382(4, 0x00a1);
                 BOOLEAN eq = 0; CHECK(s_cmptok((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
-                NTSTATUS (WINAPI *s_contex)(CONTEXT *, void *) = MK_S382(5, 0x00a1);
+                NTSTATUS (WINAPI *s_contex)(CONTEXT *, void *) = MK_S382(5, 0x00a5);
                 CHECK(s_contex(NULL, NULL) == (NTSTATUS)0xC0000005);
-                NTSTATUS (WINAPI *s_del)(void *) = MK_S382(6, 0x00d3);
+                NTSTATUS (WINAPI *s_del)(void *) = MK_S382(6, 0x00db);
                 CHECK(s_del(NULL) == (NTSTATUS)0xC0000005);
-                NTSTATUS (WINAPI *s_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_S382(7, 0x00e5);
+                NTSTATUS (WINAPI *s_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_S382(7, 0x00ed);
                 HANDLE fh = NULL; CHECK(s_filt((HANDLE)(INT_PTR)-4, 1, NULL, NULL, NULL, &fh) == 0 && fh != NULL);
                 if (fh) CloseHandle(fh);
-                NTSTATUS (WINAPI *s_flushex)(HANDLE, ULONG, void *, ULONG, void *) = MK_S382(8, 0x00e7);
+                NTSTATUS (WINAPI *s_flushex)(HANDLE, ULONG, void *, ULONG, void *) = MK_S382(8, 0x00ef);
                 struct { LONG st; ULONG_PTR info; } fio = { 0, 0 };
                 CHECK(s_flushex((HANDLE)(INT_PTR)-1, 0, NULL, 0, &fio) == (NTSTATUS)0xC0000024);
-                NTSTATUS (WINAPI *s_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_S382(9, 0x019a);
+                NTSTATUS (WINAPI *s_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_S382(9, 0x01aa);
                 ULONG dummy = 0; CHECK(s_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
                 }
                 #undef MK_S382

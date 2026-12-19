@@ -61,25 +61,25 @@ typedef struct { HANDLE ProcessHandle; BOOLEAN IsVdmProcess; } VDM_QUERY_;
 
 static const struct { const char *name; DWORD num; int nargs; } table[] = {
     /* Registry (10) */
-    { "CompactKeys", 0x009a, 2 }, { "CompressKey", 0x009f, 1 }, { "FreezeRegistry", 0x00ef, 1 },
-    { "InitializeRegistry", 0x0101, 1 }, { "LockRegistryKey", 0x010d, 1 }, { "QueryOpenSubKeys", 0x0157, 2 },
-    { "QueryOpenSubKeysEx", 0x0158, 4 }, { "SaveMergedKeys", 0x0186, 3 }, { "ThawRegistry", 0x01c3, 0 },
-    { "LoadKey3", 0x01d7, 8 },
+    { "CompactKeys", 0x009e, 2 }, { "CompressKey", 0x00a3, 1 }, { "FreezeRegistry", 0x00f7, 1 },
+    { "InitializeRegistry", 0x0109, 1 }, { "LockRegistryKey", 0x0116, 1 }, { "QueryOpenSubKeys", 0x0163, 2 },
+    { "QueryOpenSubKeysEx", 0x0164, 4 }, { "SaveMergedKeys", 0x0193, 3 }, { "ThawRegistry", 0x01d4, 0 },
+    { "LoadKey3", 0x0112, 8 },
     /* Boot / UEFI / driver entries (21) */
-    { "AddBootEntry", 0x006a, 2 }, { "AddDriverEntry", 0x006b, 2 }, { "DeleteBootEntry", 0x00d1, 1 },
-    { "DeleteDriverEntry", 0x00d2, 1 }, { "DisableLastKnownGood", 0x00db, 0 }, { "EnableLastKnownGood", 0x00de, 0 },
-    { "EnumerateBootEntries", 0x00df, 2 }, { "EnumerateDriverEntries", 0x00e0, 2 }, { "FilterBootOption", 0x00e4, 5 },
-    { "ModifyBootEntry", 0x0116, 1 }, { "ModifyDriverEntry", 0x0117, 1 }, { "QueryBootEntryOrder", 0x0140, 2 },
-    { "QueryBootOptions", 0x0141, 2 }, { "QueryDriverEntryOrder", 0x0145, 2 }, { "SerializeBoot", 0x0188, 0 },
-    { "SetBootEntryOrder", 0x0189, 2 }, { "SetBootOptions", 0x018a, 2 }, { "SetDriverEntryOrder", 0x0192, 2 },
-    { "SetSystemEnvironmentValue", 0x01aa, 2 }, { "SetSystemEnvironmentValueEx", 0x01ab, 5 },
-    { "TranslateFilePath", 0x01c6, 4 },
+    { "AddBootEntry", 0x006a, 2 }, { "AddDriverEntry", 0x006b, 2 }, { "DeleteBootEntry", 0x00d9, 1 },
+    { "DeleteDriverEntry", 0x00da, 1 }, { "DisableLastKnownGood", 0x00e3, 0 }, { "EnableLastKnownGood", 0x00e6, 0 },
+    { "EnumerateBootEntries", 0x00e7, 2 }, { "EnumerateDriverEntries", 0x00e8, 2 }, { "FilterBootOption", 0x00ec, 5 },
+    { "ModifyBootEntry", 0x011f, 1 }, { "ModifyDriverEntry", 0x0120, 1 }, { "QueryBootEntryOrder", 0x014a, 2 },
+    { "QueryBootOptions", 0x014b, 2 }, { "QueryDriverEntryOrder", 0x014f, 2 }, { "SerializeBoot", 0x0195, 0 },
+    { "SetBootEntryOrder", 0x0196, 2 }, { "SetBootOptions", 0x0197, 2 }, { "SetDriverEntryOrder", 0x019f, 2 },
+    { "SetSystemEnvironmentValue", 0x01ba, 2 }, { "SetSystemEnvironmentValueEx", 0x01bb, 5 },
+    { "TranslateFilePath", 0x01d7, 4 },
     /* Power / MUI / licensing / PnP / VDM (14) */
-    { "DirectGraphicsCall", 0x00da, 5 }, { "DrawText", 0x00dd, 1 }, { "FlushInstallUILanguage", 0x00e8, 2 },
-    { "GetDevicePowerState", 0x00f6, 2 }, { "GetMUIRegistryInfo", 0x00f7, 3 }, { "IsSystemResumeAutomatic", 0x0103, 0 },
-    { "IsUILanguageComitted", 0x0104, 0 }, { "LockProductActivationKeys", 0x010c, 2 }, { "ManageHotPatch", 0x0111, 4 },
-    { "PlugPlayControl", 0x0133, 3 }, { "SetDefaultHardErrorPort", 0x018f, 1 }, { "SetSystemPowerState", 0x01ad, 3 },
-    { "SetUuidSeed", 0x01b3, 1 }, { "VdmControl", 0x01d1, 2 },
+    { "DirectGraphicsCall", 0x00e2, 5 }, { "DrawText", 0x00e5, 1 }, { "FlushInstallUILanguage", 0x00f0, 2 },
+    { "GetDevicePowerState", 0x00fe, 2 }, { "GetMUIRegistryInfo", 0x00ff, 3 }, { "IsSystemResumeAutomatic", 0x010b, 0 },
+    { "IsUILanguageComitted", 0x010c, 0 }, { "LockProductActivationKeys", 0x0115, 2 }, { "ManageHotPatch", 0x011a, 4 },
+    { "PlugPlayControl", 0x013d, 3 }, { "SetDefaultHardErrorPort", 0x019c, 1 }, { "SetSystemPowerState", 0x01bd, 3 },
+    { "SetUuidSeed", 0x01c3, 1 }, { "VdmControl", 0x01e2, 2 },
 };
 
 static HMODULE nt;
@@ -205,24 +205,24 @@ static void test_raw(HANDLE file)
     typedef NTSTATUS (WINAPI *f2_t)(ULONG_PTR, ULONG_PTR);
     typedef NTSTATUS (WINAPI *f5_t)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
 
-    CHECKX(((f0_t)emit_raw(0, 0x0104, 0))(), ST_SUCCESS);                         /* NtIsUILanguageComitted */
-    CHECKX((BYTE)((fb_t)emit_raw(1, 0x0103, 0))(), FALSE);                         /* NtIsSystemResumeAutomatic */
+    CHECKX(((f0_t)emit_raw(0, 0x010c, 0))(), ST_SUCCESS);                         /* NtIsUILanguageComitted */
+    CHECKX((BYTE)((fb_t)emit_raw(1, 0x010b, 0))(), FALSE);                         /* NtIsSystemResumeAutomatic */
     ULONG ver = 0, safe = 0xFF;
-    CHECKX(((f2_t)emit_raw(2, 0x010c, 2))((ULONG_PTR)&ver, (ULONG_PTR)&safe), ST_SUCCESS);   /* NtLockProductActivationKeys */
+    CHECKX(((f2_t)emit_raw(2, 0x0115, 2))((ULONG_PTR)&ver, (ULONG_PTR)&safe), ST_SUCCESS);   /* NtLockProductActivationKeys */
     CHECKX(ver, 7749);
     CHECKX(safe, 0);
     ULONG state = 0;
-    CHECKX(((f2_t)emit_raw(3, 0x00f6, 2))((ULONG_PTR)file, (ULONG_PTR)&state), ST_SUCCESS);   /* NtGetDevicePowerState */
+    CHECKX(((f2_t)emit_raw(3, 0x00fe, 2))((ULONG_PTR)file, (ULONG_PTR)&state), ST_SUCCESS);   /* NtGetDevicePowerState */
     CHECKX(state, 1);
-    CHECKX(((f1_t)emit_raw(4, 0x0101, 1))(1002), ST_INVALID_PARAMETER);            /* NtInitializeRegistry */
-    CHECKX(((f1_t)emit_raw(4, 0x0101, 1))(0), ST_ACCESS_DENIED);
+    CHECKX(((f1_t)emit_raw(4, 0x0109, 1))(1002), ST_INVALID_PARAMETER);            /* NtInitializeRegistry */
+    CHECKX(((f1_t)emit_raw(4, 0x0109, 1))(0), ST_ACCESS_DENIED);
     ULONG rl = 0xAA;
-    CHECKX(((f5_t)emit_raw(5, 0x00da, 5))(0, 0, 0, 0, (ULONG_PTR)&rl), ST_NOT_SUPPORTED);     /* NtDirectGraphicsCall */
+    CHECKX(((f5_t)emit_raw(5, 0x00e2, 5))(0, 0, 0, 0, (ULONG_PTR)&rl), ST_NOT_SUPPORTED);     /* NtDirectGraphicsCall */
     CHECKX(rl, 0);
-    CHECKX(((f2_t)emit_raw(6, 0x01d1, 2))(16, 0), ST_INVALID_PARAMETER);           /* NtVdmControl */
-    CHECKX(((f2_t)emit_raw(7, 0x009a, 2))(0, 0), ST_SUCCESS);                      /* NtCompactKeys */
-    CHECKX(((f1_t)emit_raw(8, 0x01b3, 1))((ULONG_PTR)"seed!!"), ST_ACCESS_DENIED); /* NtSetUuidSeed */
-    CHECKX(((f0_t)emit_raw(9, 0x0188, 0))(), ST_PRIVILEGE_NOT_HELD);              /* NtSerializeBoot */
+    CHECKX(((f2_t)emit_raw(6, 0x01e2, 2))(16, 0), ST_INVALID_PARAMETER);           /* NtVdmControl */
+    CHECKX(((f2_t)emit_raw(7, 0x009e, 2))(0, 0), ST_SUCCESS);                      /* NtCompactKeys */
+    CHECKX(((f1_t)emit_raw(8, 0x01c3, 1))((ULONG_PTR)"seed!!"), ST_ACCESS_DENIED); /* NtSetUuidSeed */
+    CHECKX(((f0_t)emit_raw(9, 0x0195, 0))(), ST_PRIVILEGE_NOT_HELD);              /* NtSerializeBoot */
 }
 
 /* ---- 2. registry ---- */

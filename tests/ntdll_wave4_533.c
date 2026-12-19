@@ -188,67 +188,67 @@ static unsigned stdcall_popped(void *fn, unsigned nargs)
 
 static const struct { const char *name; DWORD num; int nargs; } table[] = {
     /* ALPC / LPC (21) */
-    { "AlpcCancelMessage", 0x0078, 3 },
-    { "AlpcConnectPortEx", 0x007a, 11 },
-    { "AlpcCreatePortSection", 0x007c, 6 },
-    { "AlpcCreateResourceReserve", 0x007d, 4 },
-    { "AlpcCreateSectionView", 0x007e, 3 },
-    { "AlpcCreateSecurityContext", 0x007f, 3 },
-    { "AlpcDeletePortSection", 0x0080, 3 },
-    { "AlpcDeleteResourceReserve", 0x0081, 3 },
-    { "AlpcDeleteSectionView", 0x0082, 3 },
-    { "AlpcDeleteSecurityContext", 0x0083, 3 },
-    { "AlpcImpersonateClientContainerOfPort", 0x0085, 3 },
-    { "AlpcOpenSenderProcess", 0x0087, 6 },
-    { "AlpcOpenSenderThread", 0x0088, 6 },
-    { "AlpcQueryInformation", 0x0089, 5 },
-    { "AlpcQueryInformationMessage", 0x008a, 6 },
-    { "AlpcRevokeSecurityContext", 0x008b, 3 },
-    { "AlpcSetInformation", 0x008d, 4 },
-    { "CreateWaitablePort", 0x00cb, 5 },
-    { "QueryInformationPort", 0x014c, 5 },
-    { "ReplyWaitReplyPort", 0x0178, 2 },
-    { "RequestPort", 0x0179, 2 },
+    { "AlpcCancelMessage", 0x007a, 3 },
+    { "AlpcConnectPortEx", 0x007c, 11 },
+    { "AlpcCreatePortSection", 0x007e, 6 },
+    { "AlpcCreateResourceReserve", 0x007f, 4 },
+    { "AlpcCreateSectionView", 0x0080, 3 },
+    { "AlpcCreateSecurityContext", 0x0081, 3 },
+    { "AlpcDeletePortSection", 0x0082, 3 },
+    { "AlpcDeleteResourceReserve", 0x0083, 3 },
+    { "AlpcDeleteSectionView", 0x0084, 3 },
+    { "AlpcDeleteSecurityContext", 0x0085, 3 },
+    { "AlpcImpersonateClientContainerOfPort", 0x0087, 3 },
+    { "AlpcOpenSenderProcess", 0x0089, 6 },
+    { "AlpcOpenSenderThread", 0x008a, 6 },
+    { "AlpcQueryInformation", 0x008b, 5 },
+    { "AlpcQueryInformationMessage", 0x008c, 6 },
+    { "AlpcRevokeSecurityContext", 0x008d, 3 },
+    { "AlpcSetInformation", 0x008f, 4 },
+    { "CreateWaitablePort", 0x00d3, 5 },
+    { "QueryInformationPort", 0x0157, 5 },
+    { "ReplyWaitReplyPort", 0x0185, 2 },
+    { "RequestPort", 0x0186, 2 },
     /* EventPair (8) */
-    { "CreateEventPair", 0x00ab, 3 },
-    { "OpenEventPair", 0x011e, 3 },
-    { "SetHighEventPair", 0x0194, 1 },
-    { "SetHighWaitLowEventPair", 0x0195, 1 },
-    { "SetLowEventPair", 0x01a6, 1 },
-    { "SetLowWaitHighEventPair", 0x01a7, 1 },
-    { "WaitHighEventPair", 0x01d6, 1 },
-    { "WaitLowEventPair", 0x01d8, 1 },
+    { "CreateEventPair", 0x00b0, 3 },
+    { "OpenEventPair", 0x0128, 3 },
+    { "SetHighEventPair", 0x01a2, 1 },
+    { "SetHighWaitLowEventPair", 0x01a3, 1 },
+    { "SetLowEventPair", 0x01b6, 1 },
+    { "SetLowWaitHighEventPair", 0x01b7, 1 },
+    { "WaitHighEventPair", 0x01e7, 1 },
+    { "WaitLowEventPair", 0x01e8, 1 },
     /* Enclave (5) */
-    { "CallEnclave", 0x0091, 4 },
-    { "CreateEnclave", 0x00a9, 9 },
-    { "InitializeEnclave", 0x00ff, 5 },
-    { "LoadEnclaveData", 0x0107, 9 },
-    { "TerminateEnclave", 0x01c0, 2 },
+    { "CallEnclave", 0x0093, 4 },
+    { "CreateEnclave", 0x00ae, 9 },
+    { "InitializeEnclave", 0x0107, 5 },
+    { "LoadEnclaveData", 0x010f, 9 },
+    { "TerminateEnclave", 0x01d1, 2 },
     /* Profiling & AuxCounter (5) */
-    { "CreateProfile", 0x00bb, 9 },
-    { "CreateProfileEx", 0x00bc, 10 },
-    { "QueryAuxiliaryCounterFrequency", 0x013f, 1 },
-    { "StartProfile", 0x01ba, 1 },
-    { "StopProfile", 0x01bb, 1 },
+    { "CreateProfile", 0x00c2, 9 },
+    { "CreateProfileEx", 0x00c3, 10 },
+    { "QueryAuxiliaryCounterFrequency", 0x0149, 1 },
+    { "StartProfile", 0x01ca, 1 },
+    { "StopProfile", 0x01cb, 1 },
     /* File / Quota / Copy (6) */
-    { "CopyFileChunk", 0x00a3, 10 },
-    { "NotifyChangeDirectoryFileEx", 0x0119, 10 },
-    { "QueryDirectoryFileEx", 0x0143, 10 },
-    { "QueryInformationByName", 0x0149, 5 },
-    { "QueryQuotaInformationFile", 0x015a, 9 },
-    { "SetQuotaInformationFile", 0x01a8, 4 },
+    { "CopyFileChunk", 0x00a7, 10 },
+    { "NotifyChangeDirectoryFileEx", 0x0122, 10 },
+    { "QueryDirectoryFileEx", 0x014d, 10 },
+    { "QueryInformationByName", 0x0153, 5 },
+    { "QueryQuotaInformationFile", 0x0166, 9 },
+    { "SetQuotaInformationFile", 0x01b8, 4 },
     /* Proc / Obj / Session / CrossVm / UMS (11) */
     { "AcquireCrossVmMutant", 0x0067, 2 },
     { "AcquireProcessActivityReference", 0x0068, 3 },
-    { "CreateCrossVmEvent", 0x00a4, 6 },
-    { "CreateCrossVmMutant", 0x00a5, 6 },
-    { "CreateDirectoryObjectEx", 0x00a8, 5 },
-    { "CreateJobSet", 0x00af, 3 },
-    { "CreateProcess", 0x00ba, 8 },
-    { "NotifyChangeSession", 0x011c, 8 },
-    { "OpenSession", 0x012d, 3 },
-    { "SetInformationSymbolicLink", 0x019c, 4 },
-    { "UmsThreadYield", 0x01c7, 1 },
+    { "CreateCrossVmEvent", 0x00a9, 6 },
+    { "CreateCrossVmMutant", 0x00aa, 6 },
+    { "CreateDirectoryObjectEx", 0x00ad, 5 },
+    { "CreateJobSet", 0x00b5, 3 },
+    { "CreateProcess", 0x00c0, 8 },
+    { "NotifyChangeSession", 0x0125, 8 },
+    { "OpenSession", 0x0137, 3 },
+    { "SetInformationSymbolicLink", 0x01ac, 4 },
+    { "UmsThreadYield", 0x01d8, 1 },
 };
 
 static HMODULE nt;
@@ -701,7 +701,7 @@ static void test_alpc_lpc(void)
     arm_guard(guard_page);
     CHECKX(pACEx(&dummy_cli, &poa, NULL, NULL, 0, NULL, NULL, NULL, NULL, guard_page, NULL), ST_GUARD);
 
-    aqi_t rawAQI = (aqi_t)emit_raw(0, 0x0089, 5);
+    aqi_t rawAQI = (aqi_t)emit_raw(0, 0x008b, 5);
     CHECKX(rawAQI(sctx.server_comm, 0, &bi, sizeof bi, &rl), ST_SUCCESS);
 
     CloseHandle(cli_port);
@@ -823,8 +823,8 @@ static void test_eventpair(void)
     CHECKX(pOpn(&ep3, SYNCHRONIZE, &moa), ST_OBJECT_NAME_NOT_FOUND);
 
     /* Raw direct syscalls */
-    ep1_t rawSH = (ep1_t)emit_raw(1, 0x0194, 1);
-    ep1_t rawWH = (ep1_t)emit_raw(2, 0x01d6, 1);
+    ep1_t rawSH = (ep1_t)emit_raw(1, 0x01a2, 1);
+    ep1_t rawWH = (ep1_t)emit_raw(2, 0x01e7, 1);
     CHECKX(rawSH(ep), ST_SUCCESS);
     CHECKX(rawWH(ep), ST_SUCCESS);
 
@@ -885,7 +885,7 @@ static void test_enclave(void)
     CHECKX(pTE(NULL, 0), ST_INVALID_PARAMETER);
     CHECKX(pTE((void *)0x10000, 0xDEAD0000u), ST_NOT_SUPPORTED);
 
-    te_t rawTE = (te_t)emit_raw(3, 0x01c0, 2);
+    te_t rawTE = (te_t)emit_raw(3, 0x01d1, 2);
     CHECKX(rawTE((void *)0x10000, 1), ST_NOT_SUPPORTED);
 }
 
@@ -954,7 +954,7 @@ static void test_profile_aux(void)
     CHECKX(pAuxF(NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(pAuxF((ULONGLONG *)guard_page), ST_GUARD);
-    auxf_t rawAux = (auxf_t)emit_raw(4, 0x013f, 1);
+    auxf_t rawAux = (auxf_t)emit_raw(4, 0x0149, 1);
     freq = 0;
     CHECKX(rawAux(&freq), ST_SUCCESS);
     CHECKX(freq, 10000000ULL);
@@ -1096,7 +1096,7 @@ static void test_file_quota_copy(void)
     CHECKX(pQIBN(&soa, (IOSB_ *)guard_page, &fstat, sizeof fstat, 68), ST_GUARD);
 
     /* Raw syscall test for NtQueryInformationByName */
-    qibn_t rawQIBN = (qibn_t)emit_raw(5, 0x0149, 5);
+    qibn_t rawQIBN = (qibn_t)emit_raw(5, 0x0153, 5);
     memset(&fstat, 0, sizeof fstat);
     CHECKX(rawQIBN(&soa, &io, &fstat, sizeof fstat, 68), ST_SUCCESS);
     CHECKX(fstat.EndOfFile, (LONGLONG)strlen(payload));
@@ -1262,7 +1262,7 @@ static void test_proc_obj_session(void)
 
     /* NtUmsThreadYield + raw syscall */
     CHECKX(pUMS(NULL), ST_NOT_SUPPORTED);
-    ums_t rawUMS = (ums_t)emit_raw(6, 0x01c7, 1);
+    ums_t rawUMS = (ums_t)emit_raw(6, 0x01d8, 1);
     CHECKX(rawUMS(NULL), ST_NOT_SUPPORTED);
 }
 

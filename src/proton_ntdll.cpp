@@ -4,7 +4,8 @@
  *     ntdll:    wine_get_version, wine_get_build_id, wine_get_host_version,
  *               wine_nt_to_unix_file_name, wine_unix_to_nt_file_name
  *     kernel32: wine_get_unix_file_name, wine_get_dos_file_name
- *   Internal Proton/Wine plumbing (gated to Wine/Proton/layers/EAC callers, omitted from EATs):
+ *   Internal Proton/Wine plumbing (intentionally exported globally in ntdll.dll EAT, matching Proton;
+ *   only opengl32 wglWine* helpers are caller-gated):
  *     __wine_get_unix_env / __wine_set_unix_env   the Linux process environment (not the Windows one)
  *     __wine_dbg_ftrace                            markers into the kernel's ftrace buffer (Proton's
  *                                                  frame tracing; WINE_FTRACE_FILE overrides the file)

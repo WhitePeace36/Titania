@@ -27,10 +27,10 @@ typedef LONG NTSTATUS;
 typedef struct { NTSTATUS ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFrom; } PBI;
 typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } MBI;
 
-/* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
+/* Windows 11 24H2 (26100) numbers */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
-       N_COMMIT_COMPLETE = 0x96 /* NtCommitComplete (implemented in Wave 8) */, N_YIELD = 0x46,
-       N_OUT_OF_RANGE = 0x1E9 /* first slot past 0x000..0x1E8: 19045's 474 + the 15 Windows 11 calls (dbcdfe89) */ };
+       N_COMMIT_COMPLETE = 0x9A /* NtCommitComplete (implemented in Wave 8) */, N_YIELD = 0x46,
+       N_OUT_OF_RANGE = 0x1E9 /* first slot past Windows 11 24H2 (26100) 0x000..0x1E8 (489 syscalls) */ };
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -150,7 +150,7 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
-    /* NtCommitComplete (0x96) is now implemented (474/474 ntdll syscalls wired): invalid handle -> ST_INVALID_HANDLE */
+    /* NtCommitComplete (0x9a) is now implemented (474/474 ntdll syscalls wired): invalid handle -> ST_INVALID_HANDLE */
     CHECKX(((f2)make(7, N_COMMIT_COMPLETE))((HANDLE)(ULONG_PTR)0x7FFFFFF0, NULL), ST_INVALID_HANDLE);
 }
 
@@ -238,11 +238,11 @@ static void test_stubs(void)
     }
     /* NtContinue with a NULL context: STATUS_ACCESS_VIOLATION */
     CHECKX(((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(NULL, FALSE), (NTSTATUS)0xC0000005);
-    /* NtCommitComplete (0x96) has its export and stub too, now wired (474/474 ntdll syscalls implemented) */
+    /* NtCommitComplete (0x9a) has its export and stub too, now wired (474/474 ntdll syscalls implemented) */
     unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwCommitComplete");
     CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtCommitComplete") && dir_lookup(nt, "ZwCommitComplete") == a);
     if (a) {
-        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x96\x00\x00\x00", 8));
+        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x9A\x00\x00\x00", 8));
         CHECKX(((f2)a)((HANDLE)(ULONG_PTR)0x7FFFFFF0, NULL), ST_INVALID_HANDLE);
     }
     /* SysWhispers2 / FreshyCalls: the Zw exports sorted by address, the index is the number (every number up to
@@ -258,7 +258,7 @@ static void test_stubs(void)
         if (!strncmp(en, "Zw", 2)) zw[nz++] = b + funcs[ords[i]];
     }
     for (size_t i = 1; i < nz; i++) for (size_t j = i; j && zw[j - 1] > zw[j]; j--) { unsigned char *t = zw[j]; zw[j] = zw[j - 1]; zw[j - 1] = t; }
-    CHECKX(nz, 489);   /* 19045's 474 numbers 0x000..0x1D9 + the 15 Windows 11 calls ntdll exports (0x1DA..0x1E8) */
+    CHECKX(nz, 489);   /* Windows 11 24H2 (26100) 489 syscalls 0x000..0x1E8 */
     int bad = 0;
     for (size_t i = 0; i < nz; i++) {
         DWORD num;
@@ -1117,12 +1117,12 @@ static void test_p1_6_syscalls(void)
     typedef NTSTATUS (WINAPI *qdir_t)(HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
     typedef NTSTATUS (WINAPI *qsym_t)(HANDLE, US_ *, ULONG *);
 
-    /* Direct syscall dispatch: NtOpenDirectoryObject (0x0058), NtQueryDirectoryObject (0x0144),
-     * NtOpenSymbolicLinkObject (0x012e), NtQuerySymbolicLinkObject (0x015f) */
+    /* Direct syscall dispatch: NtOpenDirectoryObject (0x0058), NtQueryDirectoryObject (0x014e),
+     * NtOpenSymbolicLinkObject (0x0138), NtQuerySymbolicLinkObject (0x016b) */
     open_obj_t sOpenDir = (open_obj_t)sys_stub(30, 0x0058, 3);
-    qdir_t sQueryDir = (qdir_t)sys_stub(31, 0x0144, 7);
-    open_obj_t sOpenSym = (open_obj_t)sys_stub(32, 0x012e, 3);
-    qsym_t sQuerySym = (qsym_t)sys_stub(33, 0x015f, 3);
+    qdir_t sQueryDir = (qdir_t)sys_stub(31, 0x014e, 7);
+    open_obj_t sOpenSym = (open_obj_t)sys_stub(32, 0x0138, 3);
+    qsym_t sQuerySym = (qsym_t)sys_stub(33, 0x016b, 3);
 
     WCHAR p_dos[] = L"\\??", p_c[] = L"\\??\\C:";
     US_ u_dos = { sizeof p_dos - 2, sizeof p_dos, p_dos };
@@ -1150,15 +1150,15 @@ static void test_p1_6_syscalls(void)
         CloseHandle(sym);
     }
 
-    /* Direct syscall dispatch: NtSetInformationVirtualMemory (0x01a0, 6 args),
-     * NtGetWriteWatch (0x00fc, 7 args), NtResetWriteWatch (0x017b, 3 args) */
+    /* Direct syscall dispatch: NtSetInformationVirtualMemory (0x01b0, 6 args),
+     * NtGetWriteWatch (0x0104, 7 args), NtResetWriteWatch (0x0188, 3 args) */
     typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } VMR_;
     typedef NTSTATUS (WINAPI *setvm_t)(HANDLE, ULONG, ULONG_PTR, void *, void *, ULONG);
     typedef NTSTATUS (WINAPI *gww_t)(HANDLE, ULONG, void *, SIZE_T, void **, ULONG_PTR *, ULONG *);
     typedef NTSTATUS (WINAPI *rww_t)(HANDLE, void *, SIZE_T);
-    setvm_t sSetVm = (setvm_t)sys_stub(34, 0x01a0, 6);
-    gww_t sGetWW = (gww_t)sys_stub(35, 0x00fc, 7);
-    rww_t sResetWW = (rww_t)sys_stub(36, 0x017b, 3);
+    setvm_t sSetVm = (setvm_t)sys_stub(34, 0x01b0, 6);
+    gww_t sGetWW = (gww_t)sys_stub(35, 0x0104, 7);
+    rww_t sResetWW = (rww_t)sys_stub(36, 0x0188, 3);
     VMR_ vr = { &vr, sizeof vr };
     ULONG zflag = 0;
     CHECKX(sSetVm(GetCurrentProcess(), 0 /* VmPrefetchInformation */, 1, &vr, &zflag, sizeof zflag), ST_SUCCESS);
@@ -1178,19 +1178,19 @@ static void test_p1_6_syscalls(void)
         CHECKX(sResetWW(NULL, NULL, 0x1000), ST_INVALID_HANDLE);
     }
 
-    /* Direct syscall dispatch: NtGetNextThread (0x00f9, 6 args), NtGetNextProcess (0x00f8, 5 args),
-     * NtAlertResumeThread (0x006e, 2 args), NtCancelIoFile (0x005d, 2 args), NtCancelIoFileEx (0x0092, 3 args) */
+    /* Direct syscall dispatch: NtGetNextThread (0x0101, 6 args), NtGetNextProcess (0x0100, 5 args),
+     * NtAlertResumeThread (0x006f, 2 args), NtCancelIoFile (0x005d, 2 args), NtCancelIoFileEx (0x0094, 3 args) */
     typedef struct { union { LONG Status; void *Pointer; } u; ULONG_PTR Information; } IOSB_S;
     typedef NTSTATUS (WINAPI *gnt_t)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
     typedef NTSTATUS (WINAPI *gnp_t)(HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
     typedef NTSTATUS (WINAPI *art_t)(HANDLE, ULONG *);
     typedef NTSTATUS (WINAPI *cio_t)(HANDLE, IOSB_S *);
     typedef NTSTATUS (WINAPI *cioex_t)(HANDLE, IOSB_S *, IOSB_S *);
-    gnt_t sGnt = (gnt_t)sys_stub(37, 0x00f9, 6);
-    gnp_t sGnp = (gnp_t)sys_stub(38, 0x00f8, 5);
-    art_t sArt = (art_t)sys_stub(39, 0x006e, 2);
+    gnt_t sGnt = (gnt_t)sys_stub(37, 0x0101, 6);
+    gnp_t sGnp = (gnp_t)sys_stub(38, 0x0100, 5);
+    art_t sArt = (art_t)sys_stub(39, 0x006f, 2);
     cio_t sCio = (cio_t)sys_stub(40, 0x005d, 2);
-    cioex_t sCioEx = (cioex_t)sys_stub(41, 0x0092, 3);
+    cioex_t sCioEx = (cioex_t)sys_stub(41, 0x0094, 3);
 
     HANDLE th = NULL, ph = NULL;
     CHECKX(sGnt(GetCurrentProcess(), NULL, THREAD_ALL_ACCESS, 0, 0, &th), ST_SUCCESS);
@@ -1208,21 +1208,21 @@ static void test_p1_6_syscalls(void)
     CHECKX(sCio(NULL, &iosb), ST_INVALID_HANDLE);
     CHECKX(sCioEx(NULL, NULL, &iosb), ST_INVALID_HANDLE);
 
-    /* Direct syscall dispatch: NtRaiseException (0x0168, 3 args), NtCreateDebugObject (0x00a6, 4 args),
-     * NtRemoveProcessDebug (0x0173, 2 args), NtDebugActiveProcess (0x00ce, 2 args),
-     * NtDebugContinue (0x00cf, 3 args), NtSetInformationDebugObject (0x0197, 5 args) */
+    /* Direct syscall dispatch: NtRaiseException (0x0174, 3 args), NtCreateDebugObject (0x00ab, 4 args),
+     * NtRemoveProcessDebug (0x0180, 2 args), NtDebugActiveProcess (0x00d6, 2 args),
+     * NtDebugContinue (0x00d7, 3 args), NtSetInformationDebugObject (0x01a6, 5 args) */
     typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_S;
     typedef NTSTATUS (WINAPI *raise_t)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
     typedef NTSTATUS (WINAPI *cdbg_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
     typedef NTSTATUS (WINAPI *rdbg_t)(HANDLE, HANDLE);
     typedef NTSTATUS (WINAPI *dcont_t)(HANDLE, CID_S *, NTSTATUS);
     typedef NTSTATUS (WINAPI *sdbg_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
-    raise_t sRaise = (raise_t)sys_stub(42, 0x0168, 3);
-    cdbg_t sCdbg = (cdbg_t)sys_stub(43, 0x00a6, 4);
-    rdbg_t sRdbg = (rdbg_t)sys_stub(44, 0x0173, 2);
-    rdbg_t sAdbg = (rdbg_t)sys_stub(45, 0x00ce, 2);
-    dcont_t sDcont = (dcont_t)sys_stub(46, 0x00cf, 3);
-    sdbg_t sSdbg = (sdbg_t)sys_stub(47, 0x0197, 5);
+    raise_t sRaise = (raise_t)sys_stub(42, 0x0174, 3);
+    cdbg_t sCdbg = (cdbg_t)sys_stub(43, 0x00ab, 4);
+    rdbg_t sRdbg = (rdbg_t)sys_stub(44, 0x0180, 2);
+    rdbg_t sAdbg = (rdbg_t)sys_stub(45, 0x00d6, 2);
+    dcont_t sDcont = (dcont_t)sys_stub(46, 0x00d7, 3);
+    sdbg_t sSdbg = (sdbg_t)sys_stub(47, 0x01a6, 5);
 
     CHECKX(sRaise(NULL, NULL, TRUE), (NTSTATUS)0xC0000005);
     void *veh = AddVectoredExceptionHandler(1, sys_raise_veh);
@@ -1273,7 +1273,7 @@ static void test_p1_6_syscalls(void)
         CloseHandle(dbg);
     }
 
-    /* Direct syscall dispatch: NtCreateUserProcess (0x00c9, 11 args — verifies 7-stack-arg SUD forwarding on x64
+    /* Direct syscall dispatch: NtCreateUserProcess (0x00d1, 11 args — verifies 7-stack-arg SUD forwarding on x64
      * and 11-arg WOW64 transition on i386!) */
     {
         typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_CUP;
@@ -1324,7 +1324,7 @@ static void test_p1_6_syscalls(void)
         CHECK(GetProcAddress(nt, "ZwCreateUserProcess") != NULL);
         CHECK(pCreateParamsEx != NULL && pDestroyParams != NULL);
 
-        cup_t sCup = (cup_t)sys_stub(48, 0x00c9, 11);
+        cup_t sCup = (cup_t)sys_stub(48, 0x00d1, 11);
 
         WCHAR self_path[MAX_PATH], nt_path[MAX_PATH + 8], cmd_buf[MAX_PATH + 32];
         DWORD slen = GetModuleFileNameW(NULL, self_path, MAX_PATH);

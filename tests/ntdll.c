@@ -6469,42 +6469,42 @@ static void test_topic382_syscalls(void)
             })
             NTSTATUS (WINAPI *sc_probe)(HANDLE, void *, void *, ULONG, ULONG) = MK_SC(10, 0x0027);
             if (sc_probe(NULL, NULL, NULL, 0, 0) < 0) {
-            /* 0x006f NtAlertThread */
-            NTSTATUS (WINAPI *sc_alert)(HANDLE) = MK_SC(0, 0x006f);
+            /* 0x0070 NtAlertThread */
+            NTSTATUS (WINAPI *sc_alert)(HANDLE) = MK_SC(0, 0x0070);
             CHECK(sc_alert((HANDLE)(INT_PTR)-2) == 0 && pNtTestAlert() == (NTSTATUS)0x00000101);
-            /* 0x0071 NtAllocateLocallyUniqueId */
-            NTSTATUS (WINAPI *sc_luid)(LUID *) = MK_SC(1, 0x0071);
+            /* 0x0073 NtAllocateLocallyUniqueId */
+            NTSTATUS (WINAPI *sc_luid)(LUID *) = MK_SC(1, 0x0073);
             LUID dl = { 0, 0 };
             CHECK(sc_luid(&dl) == 0 && (dl.LowPart || dl.HighPart));
-            /* 0x0075 NtAllocateUuids */
-            NTSTATUS (WINAPI *sc_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_SC(2, 0x0075);
+            /* 0x0077 NtAllocateUuids */
+            NTSTATUS (WINAPI *sc_uuid)(ULARGE_INTEGER *, ULONG *, ULONG *, UCHAR *) = MK_SC(2, 0x0077);
             ULARGE_INTEGER ut = { 0 }; ULONG ur = 0, usq = 0; UCHAR usd[6] = { 0 };
             CHECK(sc_uuid(&ut, &ur, &usq, usd) == 0 && ut.QuadPart > 0 && ur > 0);
-            /* 0x009b NtCompareObjects */
-            NTSTATUS (WINAPI *sc_cmpobj)(HANDLE, HANDLE) = MK_SC(3, 0x009b);
+            /* 0x009f NtCompareObjects */
+            NTSTATUS (WINAPI *sc_cmpobj)(HANDLE, HANDLE) = MK_SC(3, 0x009f);
             CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
             CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001AC);
-            /* 0x009d NtCompareTokens */
-            NTSTATUS (WINAPI *sc_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_SC(4, 0x009d);
+            /* 0x00a1 NtCompareTokens */
+            NTSTATUS (WINAPI *sc_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_SC(4, 0x00a1);
             BOOLEAN eq = 0;
             CHECK(sc_cmptok((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
-            /* 0x00a1 NtContinueEx (error path returns STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
-            NTSTATUS (WINAPI *sc_contex)(CONTEXT *, void *) = MK_SC(5, 0x00a1);
+            /* 0x00a5 NtContinueEx (error path returns STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
+            NTSTATUS (WINAPI *sc_contex)(CONTEXT *, void *) = MK_SC(5, 0x00a5);
             CHECK(sc_contex(NULL, NULL) == (NTSTATUS)0xC0000005);
-            /* 0x00d3 NtDeleteFile (NULL -> STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
-            NTSTATUS (WINAPI *sc_del)(OA *) = MK_SC(6, 0x00d3);
+            /* 0x00db NtDeleteFile (NULL -> STATUS_ACCESS_VIOLATION, not NOT_IMPLEMENTED) */
+            NTSTATUS (WINAPI *sc_del)(OA *) = MK_SC(6, 0x00db);
             CHECK(sc_del(NULL) == (NTSTATUS)0xC0000005);
-            /* 0x00e5 NtFilterToken */
-            NTSTATUS (WINAPI *sc_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_SC(7, 0x00e5);
+            /* 0x00ed NtFilterToken */
+            NTSTATUS (WINAPI *sc_filt)(HANDLE, ULONG, void *, void *, void *, HANDLE *) = MK_SC(7, 0x00ed);
             HANDLE fh = NULL;
             CHECK(sc_filt((HANDLE)(INT_PTR)-4, 1, NULL, NULL, NULL, &fh) == 0 && fh != NULL);
             if (fh) CloseHandle(fh);
-            /* 0x00e7 NtFlushBuffersFileEx */
-            NTSTATUS (WINAPI *sc_flushex)(HANDLE, ULONG, void *, ULONG, IOSB *) = MK_SC(8, 0x00e7);
+            /* 0x00ef NtFlushBuffersFileEx */
+            NTSTATUS (WINAPI *sc_flushex)(HANDLE, ULONG, void *, ULONG, IOSB *) = MK_SC(8, 0x00ef);
             IOSB fio = { { 0 }, 0 };
             CHECK(sc_flushex((HANDLE)(INT_PTR)-1, 0, NULL, 0, &fio) == (NTSTATUS)0xC0000024);
-            /* 0x019a NtSetInformationKey */
-            NTSTATUS (WINAPI *sc_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_SC(9, 0x019a);
+            /* 0x01aa NtSetInformationKey */
+            NTSTATUS (WINAPI *sc_setkey)(HANDLE, ULONG, const void *, ULONG) = MK_SC(9, 0x01aa);
             ULONG dummy = 0;
             CHECK(sc_setkey((HANDLE)(INT_PTR)-1, 1, &dummy, 4) == (NTSTATUS)0xC0000024);
             }

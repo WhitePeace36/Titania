@@ -44,7 +44,7 @@
  *    "syscall; ret"; every jump is absolute, so a copied stub runs the same way, and an indirect system call
  *    (a jump to stub + 0x12) takes the SIGSYS path. "int 0x2e" in the program's code is a system call too
  *    (seh.cpp's fault handler sends it to tt_sud_nt_entry).
- *  - The table: syscall_table.inc, Windows 10 2004-22H2's numbers (Titania reports 10.0.19045) with the argument
+ *  - The table: syscall_table.inc, Windows 11 24H2's numbers (10.0.26100 / Server 2025) with the argument
  *    counts; a number Titania does not implement answers STATUS_NOT_IMPLEMENTED (logged once), an unknown
  *    number STATUS_INVALID_SYSTEM_SERVICE, as on Windows. The second service table (win32k, bit 12): win32u.dll's
  *    stubs and numbers (win32u_table.inc), the same bytes and table page.
@@ -593,6 +593,8 @@ static void stubs_init(void)
     extern void tt_kuser_put32(size_t off, uint32_t v);
     extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
     if (!tt_kuser_page()) return;
+    /* NEVER make TITANIA_NATIVE_STUBS the default: SUD SIGSYS traps on every ntdll syscall are too slow;
+     * keep Titania's fast user-space dispatch (SystemCall=1 -> 0x7FFE1000 table page) as the default. */
     const char *nat = getenv("TITANIA_NATIVE_STUBS");
     if (sud_on && nat && !strcmp(nat, "1")) {
         tt_kuser_put32(0x308, 0);   /* SystemCall = 0 (Windows 10/11): stubs execute syscall -> SUD */

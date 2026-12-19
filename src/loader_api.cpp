@@ -1140,23 +1140,20 @@ bool tt_steam_client_file(const char *p)
     while (l > 1 && dir[l - 1] == '/') l--;
     return !strncmp(p, dir, l) && p[l] == '/' && strncasecmp(p + l, "/steamapps/", 11);   /* old libraries: SteamApps */
 }
-/* ---- Wine-named exports (wine_*, __wine_*, opengl32's wglWine*WINE): Proton's component helpers (proton_ntdll.cpp, unixcall.cpp) and, in
- * EOS Easy Anti-Cheat's processes, wine_get_version/wine_get_build_id. Windows has none of them, and programs test
- * for Wine with GetProcAddress (kernel32!wine_get_unix_file_name, ntdll!wine_get_version): Guild Wars 2 logged
- * "OSVersion: Wine 0.0-unknown" (it found a Wine export, then no version). GetProcAddress resolves them only for
+/* ---- Caller gating for opengl32's internal wglWine*WINE DmaBuf helpers.
+ * Note: ntdll/kernel32 wine_* and __wine_* exports are intentionally exported globally in the PE EAT (matching
+ * Wine/Proton for DXVK, VKD3D-Proton, lsteamclient, and Proton-aware anti-cheats) — only wglWine* is gated and
+ * omitted from export directories (loader.cpp wine_internal_name). GetProcAddress resolves wglWine* only for
  *   (a) code of a module loaded from a Wine/Proton directory (Wine's layout ".../x86_64-windows/", ".../i386-windows/",
  *       or under TITANIA_WINE_DLLS: lsteamclient, Wine's PE DLLs, unix-call split DLLs), an anti-cheat runtime's
  *       bridge DLL (loader.cpp marks it), and Titania's own code,
  *   (b) every caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye: anticheat.cpp, DECISIONS 19/33/35),
  *   (c) the translation layers Titania ships, by name (DXVK d3d8/9/10core/11, dxgi; VKD3D-Proton d3d12, d3d12core;
- *       dxvk-nvapi nvapi/nvapi64, d7vk ddraw, winevulkan), which look up __wine_dbg_output, __wine_set_unix_env and
- *       wine_get_host_version as before,
+ *       dxvk-nvapi nvapi/nvapi64, d7vk ddraw, winevulkan),
  *   (d) a module of the Steam client install (STEAM_COMPAT_CLIENT_INSTALL_PATH, outside steamapps/) in a process whose
- *       main executable is one too: Steam's helpers run through the tool (legacycompat/iscriptevaluator.exe runs a
- *       game's install script and is itself the caller), not its overlay DLL inside a game;
- * everything else gets NULL and ERROR_PROC_NOT_FOUND, as on Windows. Export directories never list them
- * (loader.cpp wine_internal_name). The caller is the return address; its module's answer is kept in the module
- * (wine_names), so only the first lookup per module looks at its path. A GetProcAddress hook (Steam's
+ *       main executable is one too (not its overlay DLL inside a game);
+ * everything else gets NULL and ERROR_PROC_NOT_FOUND. The caller is the return address; its module's answer is kept in
+ * the module (wine_names), so only the first lookup per module looks at its path. A GetProcAddress hook (Steam's
  * gameoverlayrenderer64, ReShade, RTSS, Discord's overlay) is the return address of every lookup it forwards: when
  * the caller is a DLL that is not allowed, up to 8 frames above it are walked (tt_backtrace_from: PE unwind tables,
  * the EBP chain on i386, inside the thread's stack, stops at code outside any module) and one frame in an allowed
