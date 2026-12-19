@@ -5542,7 +5542,8 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
          * checks that a "read-only" file handle cannot write) */
         ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
         ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
-        ULONG hdr[4] = { 0, granted, is_user ? refs : 1u, refs };
+        ULONG obj_attr = (is_self_proc || is_ptok || is_user) ? 0u : ((tt_handle_flags(h) & 1u) ? 2u /* OBJ_INHERIT */ : 0u);
+        ULONG hdr[4] = { obj_attr, granted, is_user ? refs : 1u, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
     }

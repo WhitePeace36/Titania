@@ -446,14 +446,18 @@ static void test_winsock_of_get_byte(void)
             { 0xFFFF /* SOL_SOCKET */, 0x0010 /* SO_DONTROUTE */, "SO_DONTROUTE" },
         };
         for (size_t i = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
-            int v_hi = 0x100, v_zero = 0;
+            int v_hi = 0x100, v_lo = 0x101, v_zero = 0;
             unsigned char out = 0xFF;
             int olen = sizeof(out);
-            /* 4-byte 0x100 (zero low byte) MUST set option to 1 */
+            /* Win11 26100 (ws2_32:sock 1465/1668): 1-byte BOOL options read only low byte even when optlen >= 4 */
+            CHECK(pSso(s, opts[i].lvl, opts[i].opt, (const char *)&v_lo, 4) == 0, "%s setsockopt(0x101, 4)", opts[i].name);
+            olen = sizeof(out); out = 0xFF;
+            CHECK(pGso(s, opts[i].lvl, opts[i].opt, (char *)&out, &olen) == 0 && olen == 1 && out == 1,
+                  "%s getsockopt after 0x101 got %u len=%d (want 1, len=1)", opts[i].name, (unsigned)out, olen);
             CHECK(pSso(s, opts[i].lvl, opts[i].opt, (const char *)&v_hi, 4) == 0, "%s setsockopt(0x100, 4)", opts[i].name);
             olen = sizeof(out); out = 0xFF;
-            CHECK(pGso(s, opts[i].lvl, opts[i].opt, (char *)&out, &olen) == 0 && olen == 1 && out != 0,
-                  "%s getsockopt after 0x100 got %u len=%d (want !=0, len=1)", opts[i].name, (unsigned)out, olen);
+            CHECK(pGso(s, opts[i].lvl, opts[i].opt, (char *)&out, &olen) == 0 && olen == 1 && out == 0,
+                  "%s getsockopt after 0x100 got %u len=%d (want 0, len=1)", opts[i].name, (unsigned)out, olen);
             /* 4-byte 0 clears option */
             CHECK(pSso(s, opts[i].lvl, opts[i].opt, (const char *)&v_zero, 4) == 0, "%s setsockopt(0, 4)", opts[i].name);
             olen = sizeof(out); out = 0xFF;

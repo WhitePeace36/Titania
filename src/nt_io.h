@@ -34,6 +34,10 @@ tt_nt_req *tt_nt_req_begin(tt_object *o, void *iosb, tt_object *ev, void *apc, v
 NTSTATUS tt_nt_req_end(tt_nt_req *r, bool ok, DWORD error, NTSTATUS failed);
 /* tt_overlapped_complete's part for a request; any thread */
 void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes, bool sync_success);
+/* complete a cancelled IOCP-only request without writing user IO_STATUS_BLOCK (Win11 shared-handle close) */
+void tt_nt_req_complete_iocp_only(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes);
+/* silently release a request without touching user IO_STATUS_BLOCK, event, or port */
+void tt_nt_req_abandon(tt_nt_req *r);
 /* an I/O APC: fn(ctx, IO_STATUS_BLOCK *, 0); any thread */
 void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
 /* the engine's OVERLAPPED for what NtCancelIoFileEx/CancelIoEx were given (an IO_STATUS_BLOCK of a pending request, or itself).

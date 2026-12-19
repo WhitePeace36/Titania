@@ -128,6 +128,7 @@ static void sock_teardown(tt_object *o)
 {
     tt_sock *s = o->u.file.sock;
     std::vector<sock_op *> c;
+    HWND close_hwnd = nullptr; UINT close_msg = 0; ULONG_PTR close_wp = 0;
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); return; }
     int fd = o->u.file.fd;
@@ -149,8 +150,15 @@ static void sock_teardown(tt_object *o)
     tt_object *acc_ls = s->accept_listener;
     s->accept_listener = nullptr;
     std::vector<afd_poll *> pc;
-    if (s->afd_polls) afd_closed(s, pc);
+    if (s->afd_polls) {
+        if (__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) afd_close_shared(s, o, pc);
+        else afd_closed(s, pc);
+    }
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
+    /* CloseHandle/NtClose (unlike closesocket) does not cancel WSAAsyncSelect: deliver FD_CLOSE (Win11) */
+    if (!__atomic_load_n(&s->closing_by_closesocket, __ATOMIC_ACQUIRE) && s->hwnd && (s->mask & WS_FD_CLOSE)) {
+        close_hwnd = s->hwnd; close_msg = s->wmsg; close_wp = s->wparam;
+    }
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     sock_notify *nr = notify_take_locked(s, fd);
     /* nothing in flight (fd -1 is published): this thread owns the fd and closes it after unlocking,
@@ -158,6 +166,7 @@ static void sock_teardown(tt_object *o)
     bool own = !__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST), may_block = !s->nonblock;
     if (!own) retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
+    if (close_hwnd) post_msg(close_hwnd, close_msg, (WPARAM)close_wp, (LPARAM)WS_FD_CLOSE);
     excl_bind_remove(s);
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
@@ -207,6 +216,7 @@ static void sock_teardown(tt_object *o)
  * operations and the reactor's registration kept the object, so its completions never came and
  * the connection stayed open. */
 void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
+void tt_sock_mark_shared(tt_object *o) { if (o && o->u.file.sock) __atomic_store_n(&o->u.file.sock->dup_other_proc, true, __ATOMIC_RELEASE); }
 /* closesocket frees this descriptor; the socket itself ends with its last handle (WSADuplicateSocket,
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
@@ -223,7 +233,11 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     }
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (tt_debug >= 2) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
-    if (!tt_handle_close_if((HANDLE)h, obj.get())) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    tt_sock *cs = obj->u.file.sock;
+    if (cs) __atomic_add_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
+    bool ok = tt_handle_close_if((HANDLE)h, obj.get());
+    if (cs) __atomic_sub_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_RELEASE);
+    if (!ok) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return wsa_ok(0);
 }
 static WINAPI int tt_shutdown(SOCKET h, int how)
@@ -545,7 +559,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         }
     }
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
-    if (r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return SOCKET_ERROR; }   /* Linux non-blocking connect returns 0 once after async completion */
+    if (r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) {
+        set_wsa((__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED) && r.s->ex_connector) ? WSAEINVAL : WSAEISCONN);
+        return SOCKET_ERROR;
+    }   /* Linux non-blocking connect returns 0 once after async completion */
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING && connectex_pending(r.s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* (a second connect() is WSAEALREADY) */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     un_host uh;
@@ -628,7 +645,14 @@ int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }
 WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }   /* bug: read 0 bytes and re-enabled FD_READ */
+    if (len < 0) {
+        pthread_mutex_lock(&r.s->m);
+        bool async_sel = r.s->hwnd != nullptr;
+        pthread_mutex_unlock(&r.s->m);
+        if (async_sel) reenable(r.s, WS_FD_READ, true);   /* Win11: WSAAsyncSelect still re-enables FD_READ on len < 0 */
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
@@ -1098,10 +1122,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
     } else {
         if (dword_only && len < 4) return fault();
-        if (byte_bool) {
-            if (len >= 4) { int iv = 0; memcpy(&iv, val, 4); v = iv != 0; }
-            else v = *(const unsigned char *)val != 0;
-        }
+        if (byte_bool) v = *(const unsigned char *)val != 0;
         else if (len >= 4) memcpy(&v, val, 4);
         else if (len >= 2) { uint16_t u16 = 0; memcpy(&u16, val, 2); v = u16; }
         else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
@@ -1177,6 +1198,17 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
             emu_set(r.s, level, opt, v);
             return 0;
         }
+        if (hl == SOL_SOCKET && ho == SO_OOBINLINE && v && r.s->type == SOCK_STREAM &&
+            __atomic_exchange_n(&r.s->oob_consumed, false, __ATOMIC_ACQ_REL)) {
+            /* Linux leaves an already-read MSG_OOB byte in the queue until normal recv advances past it;
+             * drain it before enabling SO_OOBINLINE when no unread normal data is queued. */
+            int cur_inl = 0, avail = 0, at = 0; socklen_t il = sizeof cur_inl;
+            if (!getsockopt(s, SOL_SOCKET, SO_OOBINLINE, &cur_inl, &il) && !cur_inl &&
+                !ioctl(s, FIONREAD, &avail) && avail == 0 && !ioctl(s, SIOCATMARK, &at) && at == 1) {
+                char d;
+                (void)recv(s, &d, 1, MSG_DONTWAIT);
+            }
+        }
         return sso(s, hl, ho, &v, sizeof v);
     }
     /* K_SPECIAL */
@@ -1236,9 +1268,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     case 14: {
         int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
-        if (sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p)) return SOCKET_ERROR;
-        emu_set(r.s, 0, 71, v ? 1 : 2);
-        return 0;
+        return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p);
     }
     case 71: {
         if (v < 1 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -1840,7 +1870,9 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
                 if (s && s->type == SOCK_STREAM) __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
                 int inl = 0; socklen_t il = sizeof inl;
                 if (!getsockopt(p[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) {
-                    if (fds[i].events & WP_RDNORM) re |= WP_RDNORM;
+                    /* Linux keeps POLLPRI set after an inlined OOB byte is read; only report POLLRDNORM if data is queued. */
+                    int avail = 0;
+                    if ((fds[i].events & WP_RDNORM) && !(re & WP_RDNORM) && !ioctl(p[i].fd, FIONREAD, &avail) && avail > 0) re |= WP_RDNORM;
                 } else re |= WP_RDBAND;
             }
             if (h & POLLOUT) re |= WP_WRNORM;

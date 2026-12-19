@@ -4815,3 +4815,16 @@ src/ntdll.cpp             ^wave_1277_diag_vp_sleep_chains\b
 tests/wave_1278_reg_control_parity.c ^wave_1278_reg_control_parity\b
 gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity)\b
 src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity)\b
+# wave_1279_ws2_conformance: Win11 26100 ws2_32:afd + ws2_32:sock conformance fixes
+tests/wave_1279_ws2_conformance.c ^wave_1279_ws2_conformance\b
+src/ws2_32.cpp            ^wave_1279_ws2_conformance\b
+src/ws2_32_sock.cpp       ^wave_1279_ws2_conformance\b
+src/ws2_32_ext.cpp        ^wave_1279_ws2_conformance\b
+src/ws2_32_afd.cpp        ^wave_1279_ws2_conformance\b
+src/ws2_32_internal.h     ^wave_1279_ws2_conformance\b
+src/file.cpp              ^wave_1279_ws2_conformance\b
+src/file_reparse.cpp      ^wave_1279_ws2_conformance\b
+src/nt_io.cpp             ^wave_1279_ws2_conformance\b
+src/nt_io.h               ^wave_1279_ws2_conformance\b
+src/ntdll.cpp             ^wave_1279_ws2_conformance\b
+src/sync.cpp              ^wave_1279_ws2_conformance\b

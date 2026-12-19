@@ -35,6 +35,7 @@ struct tt_ws2::afd_poll {
     size_t n; afd_ent *e;
     bool linked;                           /* in the list: whoever takes it out (afd_lock) completes it */
     bool cancel_on_exit;                   /* true unless IOCP + apc_context + !event (Windows async thread-exit rule) */
+    uint8_t done_mode;                     /* 0: normal, 1: IOCP-only cancel (keep IOSB), 2: silent abandon */
     DWORD status; afd_poll *next, *prev;
 };
 namespace {
@@ -161,6 +162,16 @@ static void free_poll(afd_poll *p)
 /* any thread, no lock held */
 static void complete(afd_poll *p, bool sync)
 {
+    if (p->done_mode == 1 && tt_is_nt_req(p->ov)) {
+        tt_nt_req_complete_iocp_only(p->owner, (tt_nt_req *)p->ov, p->status, 0);
+        free_poll(p);
+        return;
+    }
+    if (p->done_mode == 2 && tt_is_nt_req(p->ov)) {
+        tt_nt_req_abandon((tt_nt_req *)p->ov);
+        free_poll(p);
+        return;
+    }
     ULONG_PTR len = 0;
     if (p->status != S_CANCELLED) {
         ULONG k = 0;
@@ -273,6 +284,18 @@ void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
         take_locked(e->p, 0, out);
     }
 }
+/* s->m held: this process closed its last handle while another process still holds the socket */
+void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll *> &out)
+{
+    tt::ScopedLock l(afd_lock);
+    while (afd_ent *e = s->afd_polls) {
+        afd_poll *p = e->p;
+        bool iocp_only = (p->owner == owner && tt_is_nt_req(p->ov) && owner->port != nullptr &&
+                          ((tt_nt_req *)p->ov)->ctx != nullptr && ((tt_nt_req *)p->ov)->ev == nullptr);
+        p->done_mode = iocp_only ? 1 : 2;
+        take_locked(p, S_CANCELLED, out);
+    }
+}
 static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG inl, void *out, ULONG outl, DWORD *err)
 {
     poll_params h;
@@ -284,7 +307,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
     uint64_t issuer = tt_issuer();
     bool cancel_on_exit = !keep_on_exit && issuer != 0;
-    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, e, false, cancel_on_exit, 0, nullptr, nullptr };
+    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, e, false, cancel_on_exit, 0, 0, nullptr, nullptr };
     if (!p) { free(e); return (NTSTATUS)0xC000009A; }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     if (!reactor_ensure()) { free_poll(p); return (NTSTATUS)0xC000009A; }   /* (its timeout needs the reactor too) */
@@ -334,7 +357,11 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     for (tt_object *so : arm) {
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
-        if (s->closed) { afd_closed(s, done); pthread_mutex_unlock(&s->m); }
+        if (s->closed) {
+            if (__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) afd_close_shared(s, so, done);
+            else afd_closed(s, done);
+            pthread_mutex_unlock(&s->m);
+        }
         else { s->afd_mute = 0; afd_ready(s, 0, done); arm_unlock(s); }
         tt_object_release(so);
     }

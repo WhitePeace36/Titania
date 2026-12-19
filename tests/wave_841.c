@@ -90,7 +90,7 @@ static void test_sockopts_and_bind(void)
     CHECK(setsockopt(u, SOL_SOCKET, SO_TYPE, (const char *)&st, sizeof st) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     CHECK(setsockopt(t, SOL_SOCKET, SO_TYPE, (const char *)&st, sizeof st) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
 
-    /* IP_DONTFRAGMENT defaults to 1 on TCP, updates IP_MTU_DISCOVER; IP_MTU_DISCOVER defaults to 0; IP_GET_IFLIST (33) -> WSAEINVAL */
+    /* IP_DONTFRAGMENT defaults to 1 on TCP; IP_MTU_DISCOVER stays 0 (NOT_SET) unless set directly (Win11 26100); IP_GET_IFLIST (33) -> WSAEINVAL */
     int v = -1; sz = sizeof v;
     CHECK(getsockopt(t, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &sz) == 0 && v == 1);
     v = -1; sz = sizeof v;
@@ -98,7 +98,7 @@ static void test_sockopts_and_bind(void)
     v = 0;
     CHECK(setsockopt(t, IPPROTO_IP, IP_DONTFRAGMENT, (const char *)&v, sizeof v) == 0);
     v = -1; sz = sizeof v;
-    CHECK(getsockopt(t, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, &sz) == 0 && v == 2);
+    CHECK(getsockopt(t, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, &sz) == 0 && v == 0);
     v = 0; sz = sizeof v;
     CHECK(getsockopt(t, IPPROTO_IP, 33 /* IP_GET_IFLIST */, (char *)&v, &sz) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     int tos = 256;

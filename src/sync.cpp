@@ -691,6 +691,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
+        if (v && o->type == TT_OBJ_FILE && o->u.file.sock) {
+            extern void tt_sock_mark_shared(tt_object *o);
+            tt_sock_mark_shared(o);
+        }
         tt_handle_close(tmp);
         if (!v) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);

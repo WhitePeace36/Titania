@@ -1621,7 +1621,7 @@ static void topic448_udp_burst_and_iov(void)
         closesocket(t);
     }
 
-    /* 2. IP_DONTFRAGMENT = 0 -> IP_PMTUDISC_DONT (2), getsockopt(IP_DONTFRAGMENT) == 0 */
+    /* 2. IP_DONTFRAGMENT = 0 -> DF=0 (getsockopt(IP_DONTFRAGMENT) == 0), IP_MTU_DISCOVER stays 0 (Win11 26100) */
     {
         SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         int v = 1, len = sizeof v;
@@ -1631,7 +1631,7 @@ static void topic448_udp_burst_and_iov(void)
         v = 99; len = sizeof v;
         CHECK(getsockopt(u, IPPROTO_IP, 14, (char *)&v, &len) == 0 && v == 0);
         len = sizeof v;
-        CHECK(getsockopt(u, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, &len) == 0 && v == 2 /* IP_PMTUDISC_DONT */);
+        CHECK(getsockopt(u, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, &len) == 0 && v == 0);
         closesocket(u);
     }
 

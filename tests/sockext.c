@@ -264,8 +264,9 @@ static void read_write_events(void)
     CHECK(recv(s, buf, 2, 0) == 2);
     check_events(FD_READ, 0, 200);
     check_events(0, 0, 0);
-    /* a failing recv re-enables nothing (bug: a negative length read 0 bytes) */
+    /* a failing recv(-1) re-enables FD_READ on WSAAsyncSelect only (Win11 26100, ws2_32:sock:7266) */
     CHECK(recv(s, buf, -1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    if (is_message) check_events(FD_READ, 0, 200);
     check_events(0, 0, 0);
     CHECK(recv(s, buf, 8, 0) == 3);
     check_events(0, 0, 0);
@@ -709,20 +710,20 @@ static void socket_options(void)
     CHECK(setsockopt(s, IPPROTO_TCP, TCP_TIMESTAMPS, (char *)&v, sizeof v) == 0);
     v = 0; len = sizeof v;
     CHECK(getsockopt(s, IPPROTO_TCP, TCP_TIMESTAMPS, (char *)&v, &len) == 0 && v == 1);
-    /* IP_DONTFRAGMENT and IP_MTU_DISCOVER share the path-MTU state */
+    /* IP_DONTFRAGMENT does not overwrite IP_MTU_DISCOVER (stays IP_PMTUDISC_NOT_SET=0 on Win11 26100, ws2_32:sock:13809) */
     v = 1;
     CHECK(setsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, sizeof v) == 0);
     v = 0; len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 1);
     len = sizeof v;
-    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == IP_PMTUDISC_DO);
-    /* IP_DONTFRAGMENT = 0 must map to IP_PMTUDISC_DONT (DF=0), not IP_PMTUDISC_WANT (DF=1) */
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == 0);
+    /* IP_DONTFRAGMENT = 0 must map to host IP_PMTUDISC_DONT (DF=0), leaving IP_MTU_DISCOVER unset (0) */
     v = 0;
     CHECK(setsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, sizeof v) == 0);
     v = 99; len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
     len = sizeof v;
-    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == IP_PMTUDISC_DONT);
+    CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == 0);
     v = IP_PMTUDISC_DONT;
     CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == 0);
     len = sizeof v;

@@ -122,6 +122,16 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     if (!out || !outl) return ST_INVALID_USER_BUFFER;
     struct stat ls{};
     bool has_ls = !fstat(o->u.file.fd, &ls);
+    if (has_ls && S_ISSOCK(ls.st_mode)) {
+        if (outl < 8) return ST_TOO_SMALL;
+        uint8_t hdr[8];
+        wr32(hdr, 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */);
+        wr16(hdr + 4, 0);
+        wr16(hdr + 6, 0);
+        memcpy(out, hdr, 8);
+        *ret = 8;
+        return ST_OK;
+    }
     std::vector<uint8_t> raw;
     if (has_ls && raw_reparse_get(ls.st_dev, ls.st_ino, raw)) {
         if (raw.size() >= 4 && ((rd32(raw.data()) & 0x80000000u) != 0) == (o->u.file.link == TT_FILE_LINK)) {
@@ -497,7 +507,7 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     if (o->type == TT_OBJ_FILE && o->u.file.pipe)
         *st = ST_NOT_SUPPORTED;
     else if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
-        || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode)))   /* anonymous pipes, devices */
+        || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode) || (code == FSCTL_GET && S_ISSOCK(fs.st_mode))))   /* anonymous pipes, devices */
         *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
     else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)))
         *st = (NTSTATUS)0xC0000005;   /* a program's bad buffer: STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), never a fault here */

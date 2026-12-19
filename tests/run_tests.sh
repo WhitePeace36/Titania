@@ -2842,6 +2842,7 @@ run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec a
     rm -f w1277_0_$$.log w1277_1_$$.log
 '
 run "wave_1278_reg_control_parity (Wave 1278: Win11 HKLM\\SYSTEM\\CurrentControlSet\\Control values, SYSTEM\\Select, HARDWARE\\DESCRIPTION\\System+BIOS, and HARDWARE\\DEVICEMAP Scsi/VIDEO parity)" "WAVE_1278_REG_CONTROL_PARITY OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1278_reg_control_parity.exe
+run "wave_1279_ws2_conformance (Wave 1279: Win11 26100 ws2_32:afd + ws2_32:sock conformance: OF_GET_BYTE, IP_MTU_DISCOVER, OBJ_INHERIT, async socket ByteOffset, xproc AFD poll close, AF_UNIX reparse, ConnectEx connect, CloseHandle FD_CLOSE, SO_OOBINLINE/WSAPoll, UDP select, recv(-1))" "WAVE_1279 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1279_ws2_conformance.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

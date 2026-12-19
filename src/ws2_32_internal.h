@@ -167,6 +167,9 @@ struct alignas(64) tt_sock {
     bool rd_eof = false;                       /* the peer's FIN was seen */
     bool eof_empty = false;                    /* ... and read to the end: no data can follow, EPOLLIN would fire for good */
     bool oob_used = false;                     /* atomic: MSG_OOB or SIOCATMARK seen: receives keep the urgent byte (stash_oob_locked) */
+    bool oob_consumed = false;                 /* atomic: MSG_OOB read completed while !SO_OOBINLINE (drain Linux ghost byte on enable) */
+    bool dup_other_proc = false;               /* atomic: duplicated into another process (suppress local AFD_POLL_LOCAL_CLOSE) */
+    int closing_by_closesocket = 0;            /* atomic: active closesocket() close count (suppress FD_CLOSE on closesocket) */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
@@ -269,6 +272,7 @@ tt_sock *sock_new(tt_object *o, int family, int type, int proto);
 extern uint64_t afd_next;
 void afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out);
 void afd_closed(tt_sock *s, std::vector<afd_poll *> &out);
+void afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll *> &out);
 void afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out);
 void arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
 void arm_unlock(tt_sock *s);

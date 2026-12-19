@@ -766,8 +766,8 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
         if (fire) post_events(s, fire);
     }
     if (e && !s->dead && (mask & WS_FD_WRITE) && !(s->recorded & WS_FD_WRITE) && (s->enabled & WS_FD_WRITE)) {
-        if ((s->type == SOCK_STREAM && s->state == ST_CONNECTED) ||
-            (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING)) {
+        if (s->state == ST_CONNECTED ||
+            (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0)) {
             pollfd pf = { r.fd, POLLOUT, 0 };
             if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
                 s->errs[1] = 0;

@@ -628,7 +628,7 @@ static uint32_t selected_want_locked(const tt_sock *s)
             if (act & WS_FD_OOB) want |= EPOLLPRI;
             if ((act & WS_FD_CLOSE) && s->type == SOCK_STREAM) want |= EPOLLRDHUP;
         }
-        if (act & WS_FD_WRITE) want |= EPOLLOUT;
+        if ((act & WS_FD_WRITE) && (s->type == SOCK_STREAM || s->hwnd || s->state == ST_CONNECTED || __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0)) want |= EPOLLOUT;
     }
     return want;
 }
@@ -1466,7 +1466,7 @@ LONG tt_ws2::post_events(tt_sock *s, LONG fire)
 static void post_connected(tt_sock *s)
 {
     __atomic_store_n(&s->errs[4], 0, __ATOMIC_RELEASE); s->connect_err = 0; s->errs[1] = 0;
-    post_events(s, WS_FD_CONNECT | WS_FD_WRITE);
+    post_events(s, (s->type == SOCK_DGRAM && s->hwnd) ? WS_FD_WRITE : (WS_FD_CONNECT | WS_FD_WRITE));
 }
 /* s->m held: readiness from epoll */
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
@@ -2903,6 +2903,8 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         }
     }
     if (n >= 0 && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);
+    if (n > 0 && r.s->type == SOCK_STREAM && !(flags & MSG_PEEK))
+        __atomic_store_n(&r.s->oob_consumed, (flags & MSG_OOB) != 0, __ATOMIC_RELEASE);
     bool consumed = (n >= 0 && !(flags & MSG_PEEK)) || (e == ECONNRESET && is_udp(r.s));
     if (n >= 0 || e == EAGAIN || (e == ECONNRESET && is_udp(r.s))) reenable(r.s, WS_FD_READ | WS_FD_OOB, consumed);
     errno = e;

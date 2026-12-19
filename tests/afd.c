@@ -222,11 +222,12 @@ static void test_sock_io(void)
     IO_STATUS_BLOCK io2;
     CHECK(pIoctl((HANDLE)b, NULL, NULL, NULL, &io2, IOCTL_SEND, &q, sizeof q, NULL, 0) == 0 && io2.Information == 3);
     CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 3 && !memcmp(buf, "abc", 3));
-    /* NtReadFile/NtWriteFile on a socket pend too; closing a connected TCP socket aborts them (Win11 26100) */
-    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
-    CHECK(pWrite((HANDLE)b, NULL, NULL, NULL, &io2, (void *)"de", 2, NULL, NULL) == 0);
+    /* NtReadFile/NtWriteFile on an overlapped socket require ByteOffset (Win11 26100) and abort on closesocket */
+    LARGE_INTEGER zoff = { 0 };
+    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, &zoff, NULL) == PENDING);
+    CHECK(pWrite((HANDLE)b, NULL, NULL, NULL, &io2, (void *)"de", 2, &zoff, NULL) == 0);
     CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 2);
-    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, &zoff, NULL) == PENDING);
     closesocket(a);
     CHECK(!WaitForSingleObject(ev, 2000) && io.Status == (NTSTATUS)0xC0000241 /* STATUS_CONNECTION_ABORTED */);
     closesocket(b);

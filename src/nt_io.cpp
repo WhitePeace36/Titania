@@ -127,6 +127,29 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     }
     req_unref(r, 1);
 }
+void tt_nt_req_complete_iocp_only(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes)
+{
+    tt_object *port = o && !r->apc && r->ctx ? o->port : nullptr;
+    ULONG_PTR key = port ? o->port_key : 0;
+    r->ov.InternalHigh = bytes;
+    __atomic_store_n(&r->completed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(&r->ov);
+    req_clear_busy(r);
+    if (port) {
+        if (__builtin_expect(tt_debug >= 1, 0)) trace_nt_io_done(r->iosb, r->ctx, status, bytes, r->ev, port);
+        tt_iocp_post(port, key, r->ctx, status, bytes);
+    }
+    req_unref(r, 1);
+}
+void tt_nt_req_abandon(tt_nt_req *r)
+{
+    __atomic_store_n(&r->completed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->ov.Internal, (ULONG_PTR)0xC0000120u, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(&r->ov);
+    req_clear_busy(r);
+    req_unref(r, 1);
+}
 void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin)
 {
     *pin = nullptr;
