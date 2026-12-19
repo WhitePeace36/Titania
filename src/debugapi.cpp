@@ -56,6 +56,10 @@
 #include <vector>
 #include <time.h>
 
+#ifndef __x86_64__
+extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
+#endif
+
 /* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
 static inline __attribute__((always_inline)) bool dbg_touch_read_byte(const void *a)
 {
@@ -515,6 +519,11 @@ void capture(CONTEXT *c)
 {
     memset(c, 0, sizeof *c);
     tt_capture_context_self(c);
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), c);
+    c->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */;
+#ifndef __x86_64__
+    ::tt_capture_fp_context32(c);
+#endif
 }
 static void *ntdll_export(const char *name)
 {
@@ -762,6 +771,7 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
             if ((f & arch) == arch) tt_context_copy(c, d, f & ~(DWORD)0x40);
+            if ((f & (arch | 0x10u)) == (arch | 0x10u) && !(d->ContextFlags & 0x10u)) tt_dr_get(t, c);
             c->ContextFlags = f;
             if (ymm) { NTSTATUS xst = 0; ymm->state = tt_xstate_ymm_in(d, ymm->h, &xst) ? 1 : 0; }
         } else if ((f & arch) == arch) {

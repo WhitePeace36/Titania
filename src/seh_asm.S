@@ -73,7 +73,7 @@ tt_capture_context_self:
     jnz 1f
     fxsave 0x100(%rcx)
     jmp 2f
-1:  /* unaligned CONTEXT *: fxsave onto a 16-aligned stack buffer and copy 512 bytes */
+1:  /* unaligned CONTEXT *: fxsave onto a 16-aligned stack buffer, copy 464 bytes, zero Reserved4 (464..511) */
     pushq %rbp
     movq %rsp, %rbp
     andq $-16, %rsp
@@ -81,13 +81,20 @@ tt_capture_context_self:
     fxsave (%rsp)
     leaq 0x100(%rcx), %rax
     movq %rsp, %r10
-    movl $64, %r11d
+    movl $58, %r11d
 3:  movq (%r10), %rdx
     movq %rdx, (%rax)
     addq $8, %r10
     addq $8, %rax
     decl %r11d
     jnz 3b
+    xorl %edx, %edx
+    movq %rdx, 0(%rax)
+    movq %rdx, 8(%rax)
+    movq %rdx, 16(%rax)
+    movq %rdx, 24(%rax)
+    movq %rdx, 32(%rax)
+    movq %rdx, 40(%rax)
     movq %rbp, %rsp
     popq %rbp
     movq 0x88(%rcx), %rdx

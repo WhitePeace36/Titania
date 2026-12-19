@@ -1824,9 +1824,9 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
         o->u.iocp.port = new (std::nothrow) port();
         if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
         ((port *)o->u.iocp.port)->obj = o;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
         HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
-        if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref */
+        if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
         v.push_back({ std::move(name_u16), o });
         if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
@@ -2180,9 +2180,9 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
         tt_object *o = tt_wcp_object_new();
         if (!o) return (LONG)0xC0000017;
         tt_wcp_set_last_close_cb(o, wcp_unregister_named_if_last);
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
         HANDLE h = tt_handle_alloc_access(o, tracked);
-        if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
         v.push_back({ std::move(name_u16), o });
         if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);

@@ -243,6 +243,7 @@ static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
+void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
 static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
 static tt_object *job_import_state(uint64_t a, uint64_t b);
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
@@ -1238,6 +1239,7 @@ int fd_of(HANDLE h)
     if (!o) return -1;
     if (o->type != TT_OBJ_FILE) return -1;
     if (o->u.file.pipe) tt_pipe_shared(o.get());   /* the child's standard handle shares the socket */
+    if (o->u.file.sock) tt_sock_mark_shared(o.get());
     return o->u.file.fd;
 }
 ws env_block_of_parent()
@@ -1492,12 +1494,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
             tt_inherit_entry e; int fd; std::string path;
             h = tt_handle_untag(h);   /* (bug: a tagged handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST was skipped) */
             if ((intptr_t)h < 0) continue;
-            if (!tt_object_export(h, &e, &fd, &path)) {
+            tt_object *exp_raw = nullptr;
+            if (!tt_object_export_ref(h, &e, &fd, &path, &exp_raw)) {
                 if (fd != -2) continue;   /* a kind that cannot cross (threads...) */
                 TT_TRACE("CreateProcess: handle %p not inherited: no descriptor free for it\n", h);
                 close_inh_fds();
                 return ERROR_TOO_MANY_OPEN_FILES;
             }
+            tt::Ref exp_ref(exp_raw);
+            if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
             e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
@@ -1544,11 +1549,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
             auto export_cui_std = [&](HANDLE usv, uint32_t hv, DWORD *err_out) -> bool {
                 if (in_inh(hv)) return true;
                 if ((intptr_t)usv < 0) return false;
-                tt_inherit_entry e; int fd; std::string path;
-                if (!tt_object_export(usv, &e, &fd, &path)) {
+                tt_inherit_entry e; int fd; std::string path; tt_object *exp_raw = nullptr;
+                if (!tt_object_export_ref(usv, &e, &fd, &path, &exp_raw)) {
                     if (fd == -2) *err_out = ERROR_TOO_MANY_OPEN_FILES;
                     return false;
                 }
+                tt::Ref exp_ref(exp_raw);
+                if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock) tt_sock_mark_shared(exp_ref.get());
                 e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }

@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
+
 /* ------------------------------------------------------------------ extension functions */
 
 bool tt_ws2::unbound_slow(tt_sock *s, int fd)
@@ -947,6 +949,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
             else set_wsa(WSAEINVAL);   /* no such / terminating (Titania) process */
             return SOCKET_ERROR;
         }
+        ::tt_sock_mark_shared(r.o.get());
     }
     protocol_info(info, r.s->family, r.s->type, r.s->proto);
     info->dwProviderReserved = v;

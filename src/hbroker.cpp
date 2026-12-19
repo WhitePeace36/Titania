@@ -41,6 +41,7 @@
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
+extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
 extern bool tt_xwin_serve_messages(int sock);
@@ -460,12 +461,14 @@ bool serve(int c, bool need_pidfd)
          * has no TEB to resolve "current thread" against */
         if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
         tt_object *exp_raw = nullptr;
-        if (!tt_object_export_ref((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path, (m.flags & 2) ? &exp_raw : nullptr)) {
+        if (!tt_object_export_ref((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path, &exp_raw)) {
             r.status = out_fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE;
             out_fd = -1;
             break;
         }
         tt::Ref exp_ref(exp_raw);
+        if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock)
+            ::tt_sock_mark_shared(exp_ref.get());
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) tt_handle_close_if((HANDLE)(uintptr_t)m.handle, exp_ref.get());
         break;

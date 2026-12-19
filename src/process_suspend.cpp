@@ -2285,7 +2285,14 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         CONTEXT now;
         const CONTEXT *src = self ? &self->ctx : &now;
-        if (!self) tt_capture_context_self(&now);
+        if (!self) {
+            tt_capture_context_self(&now);
+#ifndef __x86_64__
+            extern void tt_capture_fp_context32(CONTEXT *ctx);
+            if ((f & CONTEXT_ARCH) == CONTEXT_ARCH && (f & 0x28u /* CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS */))
+                tt_capture_fp_context32(&now);
+#endif
+        }
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
         c->ContextFlags = f | CONTEXT_ARCH;
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);

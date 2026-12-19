@@ -825,15 +825,20 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
 }
 
-static void capture_extra_context32(CONTEXT *ctx)
+void tt_capture_fp_context32(CONTEXT *ctx)
 {
-    if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
-    else { ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0; }
     alignas(16) uint8_t fx[512] = {};
     __asm__ volatile("fxsave %0" : "=m"(fx));
     memcpy(ctx->ExtendedRegisters, fx, 512);
     fpux_to_fpu(&ctx->FloatSave, fx);
-    ctx->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */ | CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+    ctx->ContextFlags |= CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+}
+static void capture_extra_context32(CONTEXT *ctx)
+{
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
+    else { ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0; }
+    tt_capture_fp_context32(ctx);
+    ctx->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */;
 }
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {

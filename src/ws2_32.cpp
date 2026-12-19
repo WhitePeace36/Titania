@@ -2404,7 +2404,11 @@ static void close_all_sockets()
         if (!o) continue;
         tt_sock *s = o->u.file.sock;
         /* by object: a thread that closed this socket and opened a file meanwhile keeps its file (bug: closed by value) */
-        if (s && s->provider) tt_handle_close_if(hs[i], o);
+        if (s && s->provider) {
+            __atomic_add_fetch(&s->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
+            tt_handle_close_if(hs[i], o);
+            __atomic_sub_fetch(&s->closing_by_closesocket, 1, __ATOMIC_RELEASE);
+        }
         tt_object_release(o);
     }
     free(hs);

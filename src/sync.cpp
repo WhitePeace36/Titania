@@ -688,6 +688,8 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             tt_hb_peer_dead = true;
             return fail(ERROR_ACCESS_DENIED);
         }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref hold(o);   /* keep o alive across tt_hbroker_put even if tmp is closed concurrently (e.g. WSACleanup) */
         HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
@@ -695,7 +697,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             extern void tt_sock_mark_shared(tt_object *o);
             tt_sock_mark_shared(o);
         }
-        tt_handle_close(tmp);
+        tt_handle_close_if(tmp, hold.get());
         if (!v) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
             return fail(err);

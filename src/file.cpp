@@ -1976,11 +1976,11 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
 {
     if (apc && o->port) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER: a completion port's handle takes no APC */
     int fd = o->u.file.fd;
-    bool reg = !o->u.file.pipe && !o->u.file.sock && fd > 2 && seekable(o, fd);
-    if (reg || o->u.file.sock) {   /* overlapped files and sockets have no file pointer: require valid ByteOffset (Win11) */
+    bool reg = !o->u.file.pipe && !o->u.file.sock && !o->u.file.comm && fd > 2 && seekable(o, fd);
+    if (reg || o->u.file.sock || o->u.file.comm) {   /* overlapped files, sockets, and serial ports have no file pointer: require valid ByteOffset (Win11) */
         /* FILE_WRITE_TO_END_OF_FILE stays -1: file_write appends atomically (bug: lseek(SEEK_END) raced other appenders) */
         if (!has_off || (off < 0 && !(write && off == -1))) return (NTSTATUS)0xC000000D;
-        if (o->u.file.sock) off = 0;
+        if (o->u.file.sock || o->u.file.comm) off = 0;
     } else off = 0;
     tt_nt_req *q = tt_nt_req_begin(o, io, ev, apc, ctx, off);
     if (!q) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */

@@ -2871,6 +2871,7 @@ run "wave_1282_reg_tpm_consistency (Wave 1282: SecureBoot/DeviceGuard/Services r
 '
 run "wave_1283_wininet_vk_conformance (Wave 1283: Win11 26100 wininet FormatMessage/InternetGetCookie + vulkan-1 WSI present rects/format ordering/composite alpha)" "WAVE_1283 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1283_wininet_vk_conformance.exe
 run "wave_1285_sib_ntquery_probe (Wave 1285: NtQuery* access checks, NULL-buf-after-handle probe order, and OBJ_PROTECT_CLOSE)" "WAVE_1285_SIB_NTQUERY_PROBE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1285_sib_ntquery_probe.exe
+run "wave_1284_sib_handles_ctx (Wave 1284: cross-process socket sharing, WSACleanup FD_CLOSE, i386/x64 CONTEXT capture, named IOCP/WCP stress, overlapped comm/socket ByteOffset)" "WAVE_1284_SIB_HANDLES_CTX OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania wave_1284_sib_handles_ctx.exe'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

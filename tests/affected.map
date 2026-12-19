@@ -4856,3 +4856,16 @@ src/syscall.cpp           ^wave_1280_ssn_26100\b
 tests/wave_1285_sib_ntquery_probe.c ^wave_1285_sib_ntquery_probe\b
 src/ntdll.cpp             ^wave_1285_sib_ntquery_probe\b
 src/ntdll_obj.cpp         ^wave_1285_sib_ntquery_probe\b
+# wave_1284_sib_handles_ctx: handle refcount/UAF, xproc socket sharing, CONTEXT capture, overlapped comm ByteOffset, WSACleanup FD_CLOSE
+tests/wave_1284_sib_handles_ctx.c ^wave_1284_sib_handles_ctx\b
+src/sync.cpp              ^wave_1284_sib_handles_ctx\b
+src/hbroker.cpp           ^wave_1284_sib_handles_ctx\b
+src/ws2_32_ext.cpp        ^wave_1284_sib_handles_ctx\b
+src/ws2_32.cpp            ^wave_1284_sib_handles_ctx\b
+src/spawn.cpp             ^wave_1284_sib_handles_ctx\b
+src/iocp.cpp              ^wave_1284_sib_handles_ctx\b
+src/process_suspend.cpp   ^wave_1284_sib_handles_ctx\b
+src/debugapi.cpp          ^wave_1284_sib_handles_ctx\b
+src/seh32.cpp             ^wave_1284_sib_handles_ctx\b
+src/seh_asm.S             ^wave_1284_sib_handles_ctx\b
+src/file.cpp              ^wave_1284_sib_handles_ctx\b
