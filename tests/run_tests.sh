@@ -2817,6 +2817,7 @@ run "wave_1274_ioctl_steam_sibs (Wave 1274: NtFsControlFile/NtDeviceIoControlFil
         TITANIA_UI_LANGUAGE=de-DE ../titania wave_1274_ioctl_steam_sibs.exe --steam-check 730 german 123456 --win-steam || exit 1
     printf "%s\n" "$out"
 '
+run "wave_1275_ncrypt_pcp_stub (Wave 1275: Microsoft Platform Crypto Provider lightweight Proton-matching stub + KSP isolation)" "WAVE_1275_NCRYPT_PCP_STUB OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1275_ncrypt_pcp_stub.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -14,8 +14,8 @@
  * sealed with the prefix's DPAPI key, public keys as SubjectPublicKeyInfo). Files of the old format
  * (<hex(name)>.key, sealed PKCS#8 behind a 32-bit header) still load and are rewritten in the new one
  * when they change. Operations run on the bcrypt implementation, with NTSTATUS mapped to the NTE_*
- * codes NCrypt returns. The Platform (TPM) and smart card providers do not exist here: opening them
- * fails as without the device. */
+ * codes NCrypt returns. The Platform (TPM) provider is a lightweight Proton-matching stub (no
+ * /dev/tpmrm0 backend); the smart card provider does not exist here and fails as without the device. */
 #include <set>
 #include <dirent.h>
 #include <openssl/pkcs12.h>
@@ -35,6 +35,7 @@ constexpr LONG NTE_INVALID_HANDLE__ = (LONG)0x80090026, NTE_INVALID_PARAMETER__ 
                NTE_BAD_KEY_STATE___ = (LONG)0x8009000B, RPC_NULL_REF = (LONG)0x800706F4, NTE_NO_MEMORY__ = (LONG)0x8009000E,
                NTE_BAD_TYPE__ = (LONG)0x8009000A;
 const char *const KSP = "Microsoft Software Key Storage Provider";
+const char *const PCP = "Microsoft Platform Crypto Provider";
 
 struct nc_obj {
     DWORD magic;
@@ -42,7 +43,8 @@ struct nc_obj {
 };
 struct nc_prov : nc_obj {
     LONG handles = 1;               /* handle references (NCRYPT_PROVIDER_HANDLE_PROPERTY adds one), under nc_lock */
-    nc_prov() { magic = NC_PROV_MAGIC; }
+    bool is_pcp = false;
+    explicit nc_prov(bool pcp = false) : is_pcp(pcp) { magic = NC_PROV_MAGIC; }
 };
 struct nc_ui_policy { DWORD version, flags; const WCHAR *title, *friendly, *desc; };   /* NCRYPT_UI_POLICY */
 struct nc_key : nc_obj {
@@ -114,7 +116,7 @@ bool nc_close(ULONG_PTR h)
     nc_put(o);
     return true;
 }
-nc_prov *nc_prov_new() { nc_prov *p = new nc_prov(); nc_register(p); return p; }
+nc_prov *nc_prov_new(bool pcp = false) { nc_prov *p = new nc_prov(pcp); nc_register(p); return p; }
 /* a new provider reference for a key (the caller's handle stays its own) */
 nc_prov *nc_prov_ref(nc_prov *p) { p->refs.fetch_add(1, std::memory_order_relaxed); return p; }
 
@@ -460,16 +462,16 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
             n = cr::w2u(tmp.data());
         }
     }
-    if (strcasecmp(n.c_str(), KSP)) {
+    bool is_pcp = !strcasecmp(n.c_str(), PCP);
+    if (strcasecmp(n.c_str(), KSP) && !is_pcp) {
         if (tt_debug) TT_TRACE("NCryptOpenStorageProvider(%s): not found\n", n.c_str());
-        if (!strcasecmp(n.c_str(), "Microsoft Platform Crypto Provider"))
-            return (LONG)0x80090030 /* NTE_DEVICE_NOT_READY */;
         if (!strcasecmp(n.c_str(), "Microsoft Smart Card Key Storage Provider"))
             return NTE_DEVICE_NOT_FOUND__;
         return (LONG)0xC0000225 /* STATUS_NOT_FOUND */;
     }
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    ULONG_PTR pv = (ULONG_PTR)nc_prov_new();
+    // shortcut: Microsoft Platform Crypto Provider is a lightweight Proton-matching stub (no /dev/tpmrm0 TPM 2.0 backend yet); replace with real /dev/tpmrm0 backend only if an app/game requires hardware TPM 2.0 attestation/quotes.
+    ULONG_PTR pv = (ULONG_PTR)nc_prov_new(is_pcp);
     memcpy(out, &pv, sizeof pv);
     return 0;
 }
@@ -501,6 +503,7 @@ static WINAPI LONG tt_NCryptCreatePersistedKey(ULONG_PTR prov, ULONG_PTR *out, c
     if (alen) memcpy(aw.data(), alg, alen * sizeof(WCHAR));
     const nc_alg *a = nc_alg_find(aw.data());
     if (!a) return NTE_NOT_SUPPORTED__;   /* symmetric keys (AES, 3DES) are not stored by this KSP */
+    if (p->is_pcp) return NTE_NOT_SUPPORTED__;   /* PCP stub: no hardware TPM key creation */
     std::string n;
     if (name) {
         size_t nlen = 0;
@@ -550,6 +553,7 @@ static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR 
     if (!out || !name) return RPC_NULL_REF;
     *out = 0;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
+    if (p->is_pcp) return NTE_BAD_KEYSET___;   /* PCP stub: no persisted hardware TPM keys */
     nc_key *k = nc_load(cr::w2u(name), flags & NCRYPT_MACHINE_KEY, p.get());
     if (!k) return NTE_BAD_KEYSET___;
     nc_register(k);
@@ -572,10 +576,13 @@ static WINAPI LONG tt_NCryptDeleteKey(ULONG_PTR h, DWORD flags)
 /* ---- properties ---- */
 namespace {
 bool pn(const WCHAR *p, const char *n) { return wieq(p, n); }
-LONG provider_property(const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
+LONG provider_property(const nc_prov *p, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
 {
-    if (pn(prop, "Name")) return put_wprop(KSP, out, cb, res);
-    if (pn(prop, "Impl Type")) { DWORD v = 2 /* NCRYPT_IMPL_SOFTWARE_FLAG */; return put_prop(&v, 4, out, cb, res); }
+    if (pn(prop, "Name")) return put_wprop(p->is_pcp ? PCP : KSP, out, cb, res);
+    if (pn(prop, "Impl Type")) {
+        DWORD v = p->is_pcp ? 1 /* NCRYPT_IMPL_HARDWARE_FLAG */ : 2 /* NCRYPT_IMPL_SOFTWARE_FLAG */;
+        return put_prop(&v, 4, out, cb, res);
+    }
     if (pn(prop, "Max Name Length")) { DWORD v = 512; return put_prop(&v, 4, out, cb, res); }   /* NCRYPT_MAX_KEY_NAME_LENGTH */
     if (pn(prop, "Version")) { DWORD v = 0x00010000; return put_prop(&v, 4, out, cb, res); }
     if (pn(prop, "Security Descr Support")) { DWORD v = 1; return put_prop(&v, 4, out, cb, res); }
@@ -747,12 +754,12 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
         return r;
     }
     if (flags & NC_SECURITY_INFO) return NTE_BAD_FLAGS__;
-    LONG r = p ? provider_property(pname, out, cb, res) : key_property(k.get(), pname, out, cb, res);
+    LONG r = p ? provider_property(p.get(), pname, out, cb, res) : key_property(k.get(), pname, out, cb, res);
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
         static unsigned nc_getp_n;
         if (tt_trace_budget(&nc_getp_n, "NCryptGetProperty"))
-            TT_TRACE("NCryptGetProperty(%s, %s) -> %#x\n", p ? "provider" : k->alg.c_str(), wstr8(pname).c_str(), (unsigned)r);
+            TT_TRACE("NCryptGetProperty(%s, %s) -> %#x\n", p ? (p->is_pcp ? "pcp" : "provider") : k->alg.c_str(), wstr8(pname).c_str(), (unsigned)r);
     }
     return r;
 }
@@ -1035,6 +1042,10 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     if (impkey) { nc_ref<nc_key> ik(as_nckey(impkey)); return ik ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }   /* encrypted (wrapped) import */
     if (!data || !n) return NTE_INVALID_PARAMETER__;
     if (params && params->cBuffers && !params->pBuffers) return NTE_INVALID_PARAMETER__;
+    if (p->is_pcp) {
+        if (tt_mem_writable(out, sizeof *out)) { ULONG_PTR z = 0; memcpy(out, &z, sizeof z); }
+        return NTE_NOT_SUPPORTED__;
+    }
     EVP_PKEY *pk = nullptr;
     std::string alg;
     if (wieq(type, "PKCS8_PRIVATEKEY")) {
@@ -1389,6 +1400,7 @@ static WINAPI LONG tt_NCryptEnumKeys(ULONG_PTR prov, const WCHAR *scope, NC_KEY_
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !state) return RPC_NULL_REF;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
+    if (p->is_pcp) return NTE_NO_MORE_ITEMS__;   /* PCP stub: no hardware TPM keys */
     /* the state is a buffer of ours (freed with NCryptFreeBuffer) holding the position */
     size_t pos = *state ? *(size_t *)*state : 0;
     std::vector<std::pair<std::string, std::string>> keys = list_keys(flags & NCRYPT_MACHINE_KEY);
@@ -1409,13 +1421,18 @@ static WINAPI LONG tt_NCryptEnumStorageProviders(DWORD *count, NC_PROV_NAME **li
 {
     if (!count || !list) return RPC_NULL_REF;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
-    std::vector<WCHAR> n = cr::u2w(KSP), c = cr::u2w("Microsoft Software Key Storage Provider");
-    BYTE *b = (BYTE *)tt_local_alloc(sizeof(NC_PROV_NAME) + (n.size() + c.size()) * 2, true);
+    std::vector<WCHAR> n0 = cr::u2w(KSP), n1 = cr::u2w(PCP);
+    BYTE *b = (BYTE *)tt_local_alloc(2 * sizeof(NC_PROV_NAME) + (n0.size() * 2 + n1.size() * 2) * 2, true);
     if (!b) return NTE_NO_MEMORY__;
     NC_PROV_NAME *pn_ = (NC_PROV_NAME *)b;
-    pn_->pszName = (WCHAR *)(b + sizeof(NC_PROV_NAME)); memcpy(pn_->pszName, n.data(), n.size() * 2);
-    pn_->pszComment = pn_->pszName + n.size(); memcpy(pn_->pszComment, c.data(), c.size() * 2);
-    *count = 1; *list = pn_;
+    WCHAR *w = (WCHAR *)(b + 2 * sizeof(NC_PROV_NAME));
+    auto put = [&](NC_PROV_NAME &dst, const std::vector<WCHAR> &s) {
+        dst.pszName = w; memcpy(w, s.data(), s.size() * 2); w += s.size();
+        dst.pszComment = w; memcpy(w, s.data(), s.size() * 2); w += s.size();
+    };
+    put(pn_[0], n0);
+    put(pn_[1], n1);
+    *count = 2; *list = pn_;
     return 0;
 }
 /* NCryptTranslateHandle: a CSP key (or the container's key of a spec) as an NCrypt key */

@@ -4795,3 +4795,5 @@ src/hid.cpp               ^wave_1274_ioctl_steam_sibs\b
 src/diskdev.cpp           ^wave_1274_ioctl_steam_sibs\b
 src/file.cpp              ^wave_1274_ioctl_steam_sibs\b
 src/steam.cpp             ^wave_1274_ioctl_steam_sibs\b
+src/crypto.cpp            ^wave_1275_ncrypt_pcp_stub\b
+src/crypto_ncrypt.inc     ^wave_1275_ncrypt_pcp_stub\b

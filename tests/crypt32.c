@@ -2361,7 +2361,10 @@ static void test_ncrypt(void)
 {
     NCRYPT_PROV_HANDLE prov = 0, bad = 0;
     CHECK(NCryptOpenStorageProvider(&prov, NULL, 0) == 0 && prov);
-    CHECK(NCryptOpenStorageProvider(&bad, MS_PLATFORM_CRYPTO_PROVIDER, 0) == (LONG)0x80090030 /* NTE_DEVICE_NOT_READY */ && !bad);   /* no TPM */
+    NCRYPT_PROV_HANDLE pcp = 0;
+    CHECK(NCryptOpenStorageProvider(&pcp, MS_PLATFORM_CRYPTO_PROVIDER, 0) == 0 && pcp);   /* lightweight Proton-matching stub */
+    CHECK(NCryptFreeObject(pcp) == 0);
+    CHECK(NCryptOpenStorageProvider(&bad, L"Nonexistent Crypto Provider", 0) != 0 && !bad);
     CHECK(NCryptOpenStorageProvider(&bad, MS_KEY_STORAGE_PROVIDER, 1) == NTE_BAD_FLAGS);
     CHECK(NCryptIsAlgSupported(prov, BCRYPT_RSA_ALGORITHM, 0) == 0 && NCryptIsAlgSupported(prov, BCRYPT_ECDSA_P256_ALGORITHM, 0) == 0);
     CHECK(NCryptIsAlgSupported(prov, BCRYPT_SHA256_ALGORITHM, 0) == NTE_NOT_SUPPORTED);
