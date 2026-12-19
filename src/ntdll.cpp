@@ -522,29 +522,53 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
         sub = n;
         return ST_SUCCESS;
     }
-    auto take = [&](const char *pfx) { size_t l = strlen(pfx); if (!istarts(n, pfx) || (n.size() > l && n[l] != u'\\')) return false; sub = n.size() > l ? n.substr(l + (n[l] == u'\\' ? 1 : 0)) : u""; return true; };
-    if (take("\\Registry\\Machine")) { *root = (HANDLE)(ULONG_PTR)0x80000002; return ST_SUCCESS; }
-    if (istarts(n, "\\Registry\\User\\")) {
-        std::u16string rest = n.substr(15);
-        size_t bs = rest.find(u'\\');
-        std::u16string who = rest.substr(0, bs);
-        sub = bs == std::u16string::npos ? u"" : rest.substr(bs + 1);
-        std::u16string me = wide(user_sid_string());
-        bool self = who.size() == me.size();
-        for (size_t i = 0; self && i < me.size(); i++) if (tt_upcase16(who[i]) != tt_upcase16(me[i])) self = false;
-        if (self) { *root = (HANDLE)(ULONG_PTR)0x80000001; return ST_SUCCESS; }   /* HKCU */
-        *root = (HANDLE)(ULONG_PTR)0x80000003;                                       /* HKU */
-        sub = rest;
-        return ST_SUCCESS;
-    }
-    if (take("\\Registry\\User")) { *root = (HANDLE)(ULONG_PTR)0x80000003; return ST_SUCCESS; }
     /* the object manager's answers */
     if (n.empty() || n[0] != u'\\') return (NTSTATUS_)0xC000003B;                    /* STATUS_OBJECT_PATH_SYNTAX_BAD */
     if (n.size() == 1) return ST_OBJECT_TYPE_MISMATCH;                               /* the root directory */
     if (n[1] == u'\\') return (NTSTATUS_)0xC0000033;                                 /* STATUS_OBJECT_NAME_INVALID */
-    if (take("\\Registry")) {
-        *root = NULL;
-        return sub.find_first_not_of(u'\\') == sub.npos ? (sub.clear(), ST_SUCCESS) : ST_OBJECT_NAME_NOT_FOUND;
+    if (istarts(n, "\\Registry") && (n.size() == 9 || n[9] == u'\\')) {
+        size_t pos = 9;
+        while (pos < n.size() && n[pos] == u'\\') pos++;
+        if (pos == n.size()) { *root = NULL; sub.clear(); return ST_SUCCESS; }
+        size_t bs = n.find(u'\\', pos);
+        std::u16string seg = (bs == std::u16string::npos) ? n.substr(pos) : n.substr(pos, bs - pos);
+        size_t after = (bs == std::u16string::npos) ? n.size() : bs;
+        while (after < n.size() && n[after] == u'\\') after++;
+        auto ieq_a = [](const std::u16string &a, const char *b) {
+            size_t l = strlen(b);
+            if (a.size() != l) return false;
+            for (size_t i = 0; i < l; i++) if (tt_upcase16(a[i]) != tt_upcase16((char16_t)(unsigned char)b[i])) return false;
+            return true;
+        };
+        auto ieq_u = [](const std::u16string &a, const std::u16string &b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
+            return true;
+        };
+        if (ieq_a(seg, "Machine")) {
+            *root = (HANDLE)(ULONG_PTR)0x80000002;
+            sub = n.substr(after);
+            return ST_SUCCESS;
+        }
+        if (ieq_a(seg, "User")) {
+            if (after == n.size()) { *root = (HANDLE)(ULONG_PTR)0x80000003; sub.clear(); return ST_SUCCESS; }
+            size_t wbs = n.find(u'\\', after);
+            std::u16string who = (wbs == std::u16string::npos) ? n.substr(after) : n.substr(after, wbs - after);
+            size_t wafter = (wbs == std::u16string::npos) ? n.size() : wbs;
+            while (wafter < n.size() && n[wafter] == u'\\') wafter++;
+            std::u16string tail = n.substr(wafter);
+            std::u16string me = wide(user_sid_string());
+            if (ieq_u(who, me)) { *root = (HANDLE)(ULONG_PTR)0x80000001; sub = tail; return ST_SUCCESS; }
+            if (ieq_u(who, me + u"_Classes")) {
+                *root = (HANDLE)(ULONG_PTR)0x80000001;
+                sub = tail.empty() ? u"Software\\Classes" : (u"Software\\Classes\\" + tail);
+                return ST_SUCCESS;
+            }
+            *root = (HANDLE)(ULONG_PTR)0x80000003;
+            sub = n.substr(after);
+            return ST_SUCCESS;
+        }
+        return ST_OBJECT_NAME_NOT_FOUND;
     }
     if (istarts(n, "\\Device\\") || istarts(n, "\\??\\") || istarts(n, "\\DosDevices\\")) return ST_OBJECT_TYPE_MISMATCH;
     return n.find(u'\\', 1) == n.npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
@@ -6529,7 +6553,7 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     /* access 0 is refused once the key is found: a missing one stays STATUS_OBJECT_NAME_NOT_FOUND (Win11 26100) */
     if (probe_out && !access && !root) return ST_ACCESS_DENIED;
     HANDLE h = NULL;
-    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, 0, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
+    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
                   : tt_reg_open_top(access, &h);
     if (e == 0) {
         if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {

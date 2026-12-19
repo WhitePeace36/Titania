@@ -512,6 +512,57 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         return 0;
     };
     if (path) { DWORD r = try_list(path); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
+    bool has_sep = false;
+    for (size_t i = 0; i < fl; i++) if (file[i] == '\\' || file[i] == '/' || file[i] == ':') { has_sep = true; break; }
+    if (!has_sep) {
+        extern NTSTATUS tt_rtl_find_actctx_section_string_internal(ULONG, const void *, ULONG, const void *, void *);
+        struct k32_asm_meta { void *lpInformation, *lpSectionBase; ULONG ulSectionLength; void *lpGlobalBase; ULONG ulGlobalLength; };
+        struct k32_keyed_data {
+            ULONG cbSize, ulDataFormatVersion;
+            void *lpData; ULONG ulLength;
+            void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength;
+            void *lpSectionBase; ULONG ulSectionTotalLength;
+            HANDLE hActCtx; ULONG ulAssemblyRosterIndex;
+            ULONG ulFlags;
+            k32_asm_meta AssemblyMetadata;
+        };
+        auto try_actctx = [&](const std::u16string &q) -> DWORD {
+            if (q.empty() || q.size() > 32767) return 0;
+            struct { USHORT Length, MaximumLength; WCHAR *Buffer; } qs = {
+                (USHORT)(q.size() * 2), (USHORT)(q.size() * 2), (WCHAR *)q.c_str()
+            };
+            k32_keyed_data kd = {};
+            kd.cbSize = sizeof(kd);
+            if (tt_rtl_find_actctx_section_string_internal(4 /* RETURN_ASSEMBLY_METADATA */, nullptr, 2 /* DLL_REDIRECTION */, &qs, &kd) != 0)
+                return 0;
+            const uint8_t *base = (const uint8_t *)kd.AssemblyMetadata.lpSectionBase;
+            const uint8_t *info = (const uint8_t *)kd.AssemblyMetadata.lpInformation;
+            ULONG slen = kd.AssemblyMetadata.ulSectionLength;
+            if (!base || !info || info < base || (size_t)(info - base) + 112 > slen) return 0;
+            ULONG dir_len = 0, dir_off = 0, man_len = 0, man_off = 0;
+            memcpy(&man_len, info + 20, 4); memcpy(&man_off, info + 24, 4);
+            memcpy(&dir_len, info + 88, 4); memcpy(&dir_off, info + 92, 4);
+            std::u16string rdir;
+            if (dir_len >= 2 && !(dir_len & 1u) && dir_off <= slen && dir_len <= slen - dir_off) {
+                rdir.assign((const char16_t *)(base + dir_off), dir_len / 2);
+            } else if (man_len >= 2 && !(man_len & 1u) && man_off <= slen && man_len <= slen - man_off) {
+                std::u16string mp((const char16_t *)(base + man_off), man_len / 2);
+                size_t sl = mp.find_last_of(u"\\/");
+                if (sl != std::u16string::npos) rdir = mp.substr(0, sl + 1);
+            }
+            if (rdir.empty()) return 0;
+            if (rdir.back() != u'\\' && rdir.back() != u'/') rdir.push_back(u'\\');
+            rdir += q;
+            tt_set_last_error(err);
+            return gfpn ? gfpn((const WCHAR *)rdir.c_str(), len, buf, part) : 0;
+        };
+        std::u16string q((const char16_t *)file, fl);
+        if (el) q.append((const char16_t *)ext, el);
+        if (DWORD r = try_actctx(q)) return r;
+        if (!has_ext && !ext) {
+            if (DWORD r = try_actctx(q + u".dll")) return r;
+        }
+    }
     std::vector<WCHAR> dir(1024);
     DWORD n;
     if (gmfn) {
@@ -523,9 +574,12 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         }
         if (n) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir.data(), n) : 0; if (r) return r; }
     }
-    { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
+    extern bool tt_safe_search_mode(void);
+    bool safe_mode = tt_safe_search_mode();
+    if (!safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
     if (gsd && (n = gsd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
     if (gwd && (n = gwd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
+    if (safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
     static const WCHAR name[] = { 'P', 'A', 'T', 'H', 0 };
     if (gev) {
         DWORD pn = gev(name, nullptr, 0);

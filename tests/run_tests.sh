@@ -2605,6 +2605,7 @@ run_serial "wave_1253_bo4_sigint_diag (Wave 1253: BO4/AoE3 TITANIA_DEBUG>=1 — 
     if [ "$ok" = 1 ]; then echo "WAVE_1253_ALL OK"; else echo "o0=$o0 o1=$o1 o2=$o2 r_gui=$r_gui r_con=$r_con"; cat w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log 2>/dev/null; fi
     rm -f w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log w1253_gui.ready w1253_con.ready
 '
+run "wave_1252_path_reg_winrt (Wave 1252: kernel32:path SetSearchPathMode/SearchPathW ActCtx/DOS83/LdrGetDllPath, WinRT Windows.Foundation.Uri, Registry SID_Classes/consecutive-backslash/leading-backslash/RegCreateKeyEx-NULL/NtOpenKeyEx-BACKUP_RESTORE)" "WAVE_1252 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1252_path_reg_winrt.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

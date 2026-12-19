@@ -262,11 +262,11 @@ static void append_search_dir(std::u16string &out, std::u16string d)
     if (!out.empty()) out.push_back(u';');
     out += d;
 }
-static std::u16string dir_of_wpath(const WCHAR *p)
+static std::u16string dir_of_wpath(const WCHAR *p, bool allow_fwd = true)
 {
     if (!p || !*p) return {};
     const WCHAR *last = nullptr;
-    for (const WCHAR *q = p; *q; q++) if (*q == '\\' || *q == '/') last = q;
+    for (const WCHAR *q = p; *q; q++) if (*q == '\\' || (allow_fwd && *q == '/')) last = q;
     if (!last) return {};
     size_t n = (size_t)(last - p);
     if (n == 2 && p[1] == ':') n = 3;   /* keep "C:\" */
@@ -305,7 +305,7 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
 
     std::u16string mod_str = module ? std::u16string((const char16_t *)module) : std::u16string();
     bool mod_abs = absolute_path(mod_str);
-    std::u16string mod_dir = dir_of_wpath(module);
+    std::u16string mod_dir = dir_of_wpath(module, !(flags & kAltered));
 
     ULONG def_flags = tt_default_dll_dirs();
     if (flags & kAltered) {
@@ -371,14 +371,14 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     } else {
         if ((flags & kAltered) && !mod_dir.empty()) append_search_dir(result, mod_dir);
         else append_search_dir(result, app_dir);
+        if (dll_n) append_search_dir(result, std::u16string((const char16_t *)dlldir, dll_n));
         if (sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
         if (win_n) {
             std::u16string wdir((const char16_t *)win, win_n);
             append_search_dir(result, wdir + u"\\system");
             append_search_dir(result, wdir);
         }
-        if (dll_n) append_search_dir(result, std::u16string((const char16_t *)dlldir, dll_n));
-        else append_search_dir(result, u".");
+        if (!dll_n) append_search_dir(result, u".");
         if (genv) {
             static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
             DWORD pn = genv(kPathVar, nullptr, 0);
@@ -401,6 +401,11 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
 }
 
 static LONG g_path_safe_mode = 0; /* 0 = off, 1 = on, 2 = permanently on */
+
+bool tt_safe_search_mode(void)
+{
+    return __atomic_load_n(&g_path_safe_mode, __ATOMIC_ACQUIRE) != 0;
+}
 
 static WINAPI NTSTATUS tt_RtlSetSearchPathMode(ULONG flags)
 {

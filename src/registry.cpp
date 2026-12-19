@@ -2828,7 +2828,7 @@ LONG need_privilege(DWORD luid)
 /* Where the program's path sub below p leads in a view: through "\REGISTRY" and HKEY_USERS\<the user's SID>, the 32-bit
  * view and links (not one the path ends with, with open_link). p and sub change; bufs holds a rewritten sub.
  * ERROR_SUCCESS (whether the key is there is for the caller to find out) or why it leads nowhere. */
-struct PathBufs { u16 view, link; };
+struct PathBufs { u16 view, link, cls; };
 void make_top()
 {
     top_key.name = u"REGISTRY";
@@ -2857,11 +2857,23 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
             }
         }
         if (*p == &reg.users && *sub) {
-            static const u16 sid = [] { char *u = tt_user_sid_string(); u16 r = utf16(u ? u : ""); free(u); return r; }();
+            static const u16 sid_low = [] { char *u = tt_user_sid_string(); u16 r = lower(utf16(u ? u : "")); free(u); return r; }();
+            static const u16 sid_cls_low = sid_low + u"_classes";
             const char16_t *s = *sub;
             auto c = next(s);
             if (!c.empty() && !child(*p, c, false)) {
-                if (lower(c) == lower(sid)) { *p = reg.current_user; *sub = s; }
+                u16 lc = lower(c);
+                if (lc == sid_low) { *p = reg.current_user; *sub = s; }
+                else if (lc == sid_cls_low) {
+                    if (Key *cl = classes_of(1)) { *p = cl; *sub = s; }
+                    else {
+                        u16 rest = u"Software\\Classes";
+                        while (*s == u'\\') s++;
+                        if (*s) { rest.push_back(u'\\'); rest += s; }
+                        bufs.cls = std::move(rest);
+                        *p = reg.current_user; *sub = bufs.cls.c_str();
+                    }
+                }
                 else if (hops > 0) return ERROR_ACCESS_DENIED;   /* Win10/11: symlink into nonexistent \REGISTRY\USER root hive */
             }
         }
@@ -3630,6 +3642,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     DWORD del_want = (sub && (!tree || *sub)) ? 0u : (tree ? (KEY_ENUM | KEY_SET) : DELETE_);
     Key *p = key_of(h, &view, &cr, false, del_want);
     if (!p) return no_key();
+    if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     /* HKCR: the user's key if there is one, else the machine's */
     std::optional<Txn> t;
     Key *k;
@@ -3786,6 +3799,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     Cr cr;
     Key *s = key_of(hsrc, &view, &cr);
     if (!s) return ERROR_INVALID_HANDLE;
+    if (sub && *sub == u'\\' && predefined(hsrc) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     if (closed(s, sub)) return ERROR_ACCESS_DENIED;
     if (LONG e = need(hsrc, s, sub && *sub ? 0 : KEY_QUERY | KEY_ENUM)) return e;
     if (sub && *sub && !(s = sub_key(s, cr, view, sub))) return ERROR_FILE_NOT_FOUND;
@@ -3815,6 +3829,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     Cr cr;
     Key *p = key_of(h, &view, &cr, false, (sub && *sub) ? 0u : 0x20006u);
     if (!p) return no_key();
+    if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     std::optional<Txn> t;
     Key *k;
     if (LONG r = locked_sub(p, cr, view, sub, t, &k)) return r;
@@ -4716,6 +4731,7 @@ LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, 
     if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER;
     opt = (opt & ~(DWORD)REG_OPTION_OPEN_LINK) | (open_link ? REG_OPTION_OPEN_LINK : 0);
     if (cls) return create_key_sa(root, sub, *cls, opt | (parent_there ? OPT_NO_PARENTS : 0), sam, sa, out, disp);
+    if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     return open_key(root, sub, !*sub /* a handle of its own, also for a root key */, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
 }
 /* ... "\REGISTRY" itself */
@@ -4742,9 +4758,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
+{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(cls) && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), from_a(cls), opt, sam, sa, out, disp); }
+{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(cls) && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), from_a(cls), opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)

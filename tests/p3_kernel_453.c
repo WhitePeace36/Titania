@@ -824,7 +824,9 @@ int main(void)
         sspm_fn pSSPM = (sspm_fn)GetProcAddress(k32, "SetSearchPathMode");
         CHECK(pSSPM != NULL, "SetSearchPathMode missing");
         CHECK(pSSPM(0x8001u /* ENABLE | PERMANENT */), "SetSearchPathMode(ENABLE|PERMANENT) failed");
-        CHECK(pSSPM(0x1u /* ENABLE without PERMANENT */), "SetSearchPathMode(ENABLE) re-apply failed");
+        CHECK(!pSSPM(0x1u /* ENABLE without PERMANENT */) && GetLastError() == ERROR_ACCESS_DENIED,
+              "SetSearchPathMode allowed ENABLE without PERMANENT after PERMANENT!");
+        CHECK(pSSPM(0x8001u /* ENABLE | PERMANENT re-apply */), "SetSearchPathMode(ENABLE|PERMANENT) re-apply failed");
         CHECK(!pSSPM(0x10000u /* DISABLE */) && GetLastError() == ERROR_ACCESS_DENIED,
               "SetSearchPathMode allowed DISABLE after PERMANENT!");
 

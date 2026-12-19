@@ -4637,3 +4637,11 @@ src/seh32.cpp             ^wave_1253_bo4_sigint_diag\b
 src/kernel32_vm.cpp       ^wave_1253_bo4_sigint_diag\b
 src/process.cpp           ^wave_1253_bo4_sigint_diag\b
 src/kernel32_more.cpp     ^wave_1253_bo4_sigint_diag\b
+# wave_1252_path_reg_winrt: kernel32:path, WinRT Windows.Foundation.Uri, and Registry paths Win11 26100 parity
+tests/wave_1252_path_reg_winrt.c ^wave_1252_path_reg_winrt\b
+src/kernel32_ext.cpp      ^wave_1252_path_reg_winrt\b
+src/kernel32_p3_ext.cpp   ^wave_1252_path_reg_winrt\b
+src/ntdll_ldr.cpp         ^wave_1252_path_reg_winrt\b
+src/winrt_classes_ext.cpp ^wave_1252_path_reg_winrt\b
+src/ntdll.cpp             ^wave_1252_path_reg_winrt\b
+src/registry.cpp          ^wave_1252_path_reg_winrt\b

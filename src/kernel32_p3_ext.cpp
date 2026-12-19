@@ -873,7 +873,7 @@ static BOOL check_name_legal_dos83_impl(const std::u16string &s, char *oem_name,
     }
 
     bool has_space = false;
-    bool legal = !s.empty();
+    bool legal = true;
     size_t dot = std::u16string::npos;
     for (size_t i = 0; i < s.size(); i++) {
         WCHAR c = s[i];
@@ -886,12 +886,11 @@ static BOOL check_name_legal_dos83_impl(const std::u16string &s, char *oem_name,
             break;
         }
     }
-    if (legal) {
+    if (legal && !s.empty()) {
         size_t base_len = (dot == std::u16string::npos) ? s.size() : dot;
         size_t ext_len = (dot == std::u16string::npos) ? 0 : (s.size() - dot - 1);
         if (base_len == 0 || base_len > 8 || ext_len > 3 || (dot != std::u16string::npos && ext_len == 0))
             legal = false;
-        if (has_space) legal = false;
     }
     if (oem_name && legal) {
         if (oem_size < s.size() + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -3696,23 +3695,14 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
     return TRUE;
 }
 
-static std::atomic<DWORD> g_search_path_mode{0};
-
 static WINAPI BOOL tt_SetSearchPathMode(DWORD flags)
 {
-    /* BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (0x1), DISABLE (0x10000), PERMANENT (0x8000) */
-    if (flags & ~0x18001u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if ((flags & 0x1u) && (flags & 0x10000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD cur = g_search_path_mode.load(std::memory_order_acquire);
-    for (;;) {
-        if ((cur & 0x8000u) && ((cur & 0x10001u) != (flags & 0x10001u))) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
-        DWORD next = flags | (cur & 0x8000u);
-        if (g_search_path_mode.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
-            return TRUE;
-    }
+    typedef LONG (WINAPI *set_t)(ULONG);
+    auto fn = (set_t)tt_builtin_lookup("ntdll", "RtlSetSearchPathMode");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    LONG st = fn(flags);
+    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    return TRUE;
 }
 
 static std::atomic<int> g_profile_mapping_refs{0};
