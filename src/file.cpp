@@ -416,7 +416,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (HANDLE xusb = tt_xusb_open(wpath, acc, flags)) return xusb;
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     { if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
-    if (HANDLE dk = tt_disk_open(wpath, acc)) return dk;   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+    if (HANDLE dk = tt_disk_open(wpath, acc)) {
+        if (dk != INVALID_HANDLE_VALUE && (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */)) {
+            if (tt::Ref dko = tt::handle(dk, TT_OBJ_FILE)) dko->u.file.overlapped = true;
+        }
+        return dk;
+    }   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
     if (!strcasecmp(wpath, "\\\\.\\Nsi") || !strcasecmp(wpath, "\\\\.\\KsecDD")) {
         bool is_nsi = !strcasecmp(wpath, "\\\\.\\Nsi");
         tt_object *o = file_obj(-1, NULL);

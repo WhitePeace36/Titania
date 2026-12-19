@@ -326,7 +326,7 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     } else err = E_INVALID_FUNCTION;
     if (err == E_MORE_DATA) {
         if (ret) *ret = n;
-        if (ov) tt_overlapped_complete(o, ov, 0x80000005u /* STATUS_BUFFER_OVERFLOW */, n, true);
+        if (ov) tt_overlapped_complete(o, ov, 0x80000005u /* STATUS_BUFFER_OVERFLOW */, n, false);
         tt_set_last_error(err);
         return FALSE;
     }

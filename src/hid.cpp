@@ -1915,8 +1915,15 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
     BOOL ok = hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &n);
-    if ((ok || tt_get_last_error() == 234 /* ERROR_MORE_DATA */) && ret) *ret = n;
-    if (ok && ov) tt_overlapped_complete(o, ov, 0, n, true);
+    bool more = !ok && tt_get_last_error() == 234 /* ERROR_MORE_DATA */;
+    if ((ok || more) && ret) *ret = n;
+    if (ov) {
+        if (ok) tt_overlapped_complete(o, ov, 0, n, true);
+        else if (more) {
+            tt_overlapped_complete(o, ov, 0x80000005u /* STATUS_BUFFER_OVERFLOW */, n, false);
+            tt_set_last_error(234 /* ERROR_MORE_DATA */);
+        }
+    }
     return ok;
 }
 

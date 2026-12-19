@@ -2795,6 +2795,28 @@ run "wave_1271_zero_cost_logging (Wave 1271: zero stderr with TITANIA_DEBUG unse
     if [ "$ok" = 1 ]; then echo "WAVE_1271 OK"; else echo "o0=$o0 o1=$o1"; head -n 40 w1271_err_$$.log w1271_dbg_$$.log w1271_r0_$$.log w1271_re_$$.log w1271_r1_$$.log; fi
     rm -f w1271_err_$$.log w1271_dbg_$$.log w1271_r0_$$.log w1271_re_$$.log w1271_r1_$$.log
 '
+run "wave_1274_ioctl_steam_sibs (Wave 1274: NtFsControlFile/NtDeviceIoControlFile Event+APC+IOCP sync completions, DeviceIoControl OVERLAPPED BUFFER_OVERFLOW, Steam Universe/ActiveUser/RunningAppID/Apps + win_steam Language parity)" "WAVE_1274_IOCTL_STEAM_SIBS OK" sh -c '
+    d=$(mktemp -d "$PWD/w1274_XXXXXX")
+    trap "rm -rf \"$d\"" EXIT
+    mkdir -p "$d/steam/legacycompat" "$d/pfx1" "$d/pfx2"
+    out=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx1" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" SteamAppId=1808500 \
+        TITANIA_UI_LANGUAGE=en-US ../titania wave_1274_ioctl_steam_sibs.exe) || { echo "$out"; exit 1; }
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx1" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" SteamAppId=1808500 \
+        TITANIA_UI_LANGUAGE=en-US ../titania wave_1274_ioctl_steam_sibs.exe --steam-check 1808500 english 0 || exit 1
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx1" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" STEAM_COMPAT_APP_ID=440 \
+        TITANIA_UI_LANGUAGE=en-US ../titania --builtin steam -- wave_1274_ioctl_steam_sibs.exe --steam-check 440 english 0 || exit 1
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx1" ../titania wave_1274_ioctl_steam_sibs.exe --steam-check-stopped 440 || exit 1
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx2" ../titania wave_1274_ioctl_steam_sibs.exe --steam-preset-win || exit 1
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 \
+        TITANIA_PREFIX="$d/pfx2" STEAM_COMPAT_CLIENT_INSTALL_PATH="$d/steam" SteamAppId=730 \
+        TITANIA_UI_LANGUAGE=de-DE ../titania wave_1274_ioctl_steam_sibs.exe --steam-check 730 german 123456 --win-steam || exit 1
+    printf "%s\n" "$out"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

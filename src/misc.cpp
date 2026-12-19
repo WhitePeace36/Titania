@@ -2081,7 +2081,10 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         NTSTATUS fst = 0; ULONG fn = 0;
         if (tt_file_fsctl(f.get(), c, i, in, o, on, &fst, &fn)) {
             if (!fst) { if (c == 0x90028) tt_set_last_error(0); return done(fn); }
-            if (r && ((ULONG)fst >> 30) == 2) *r = fn;
+            if (((ULONG)fst >> 30) == 2) {
+                if (r) *r = fn;
+                if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)fst, fn, false);
+            }
             tt_set_last_error(((ULONG)fst >> 16) == 0xC007u ? (DWORD)(fst & 0xFFFFu) : tt_set_last_nt_error(fst));
             return FALSE;
         }
@@ -2093,7 +2096,10 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
             if (!st) return done(n);
-            if (r && ((ULONG)st >> 30) != 3) *r = n;   /* a warning reports its count, an error leaves *r */
+            if (((ULONG)st >> 30) != 3) {   /* a warning reports its count and completes OVERLAPPED, an error leaves *r */
+                if (r) *r = n;
+                if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)st, n, false);
+            }
             typedef DWORD (WINAPI *map_t)(NTSTATUS);
             tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st));
             return FALSE;

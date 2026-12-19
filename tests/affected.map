@@ -4787,3 +4787,11 @@ src/wininet.cpp           ^wave_1271_zero_cost_logging\b
 src/xinput.cpp            ^wave_1271_zero_cost_logging\b
 src/loader_api.cpp        ^wave_1271_zero_cost_logging\b
 src/loader.cpp            ^wave_1271_zero_cost_logging\b
+# wave_1274_ioctl_steam_sibs: NT sync IOCTL/FSCTL Event+APC+IOCP, OVERLAPPED STATUS_BUFFER_OVERFLOW, Steam registry parity
+tests/wave_1274_ioctl_steam_sibs.c ^wave_1274_ioctl_steam_sibs\b
+src/ntdll.cpp             ^wave_1274_ioctl_steam_sibs\b
+src/misc.cpp              ^wave_1274_ioctl_steam_sibs\b
+src/hid.cpp               ^wave_1274_ioctl_steam_sibs\b
+src/diskdev.cpp           ^wave_1274_ioctl_steam_sibs\b
+src/file.cpp              ^wave_1274_ioctl_steam_sibs\b
+src/steam.cpp             ^wave_1274_ioctl_steam_sibs\b

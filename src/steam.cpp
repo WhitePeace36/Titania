@@ -129,6 +129,26 @@ void set_sz_if_missing(HANDLE k, const char *name, const char *v)
     tt::U16 w(v);
     api<set_t>("RegSetValueExW")(k, n, 0, 1 /* REG_SZ */, (const BYTE *)(const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
 }
+void set_dword_if_missing(HANDLE k, const char *name, DWORD v)
+{
+    tt_reg_system reg_sys_;
+    tt::U16 n(name);
+    DWORD ct = 0, cs = 0;
+    if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, NULL, &cs) && ct == 4 /* REG_DWORD */ && cs == sizeof(DWORD)) return;
+    api<set_t>("RegSetValueExW")(k, n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);
+}
+DWORD parse_steam_appid(void)
+{
+    for (const char *name : { "SteamAppId", "STEAM_COMPAT_APP_ID" }) {
+        const char *v = getenv(name);
+        if (!v || *v < '0' || *v > '9') continue;
+        char *end = nullptr;
+        errno = 0;
+        unsigned long long n = strtoull(v, &end, 10);
+        if (!errno && end && !*end && n > 0 && n <= 0xFFFFFFFFull) return (DWORD)n;
+    }
+    return 0;
+}
 /* Map UI BCP-47 locale (tt_nls_ui) to Proton/Steam's lowercase Language registry string. */
 const char *steam_language(void)
 {
@@ -283,12 +303,27 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         tt_stage_file_at(dfd, l.dst, src.c_str(), ".titania-steam-files", is_steam_legacy_link);
     }
     if (dfd >= 0) close(dfd);
+    const DWORD appid = parse_steam_appid();
     const char *wdir = "C:\\Program Files (x86)\\Steam";
-    if (HANDLE k = win_steam ? NULL : create_key(HKCU_, "Software\\Valve\\Steam")) {
-        set_sz(k, "SteamPath", wdir);
-        set_sz(k, "SteamExe", TT_STEAM_EXE);
+    if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam")) {
+        if (!win_steam) {
+            set_sz(k, "SteamPath", wdir);
+            set_sz(k, "SteamExe", TT_STEAM_EXE);
+        }
         set_sz_if_missing(k, "Language", steam_language());
+        if (appid) set_if(k, "RunningAppID", 4 /* REG_DWORD */, &appid, sizeof appid);
         api<close_t>("RegCloseKey")(k);
+    }
+    if (appid) {
+        char sub[64];
+        snprintf(sub, sizeof sub, "Software\\Valve\\Steam\\Apps\\%u", (unsigned)appid);
+        if (HANDLE k = create_key(HKCU_, sub)) {
+            DWORD one = 1, zero = 0;
+            set_if(k, "Installed", 4 /* REG_DWORD */, &one, sizeof one);
+            set_if(k, "Running", 4 /* REG_DWORD */, &one, sizeof one);
+            set_if(k, "Updating", 4 /* REG_DWORD */, &zero, sizeof zero);
+            api<close_t>("RegCloseKey")(k);
+        }
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         if (!active_steam_launcher_alive(k)) {
@@ -299,6 +334,8 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
         set_sz(k, "SteamPath", wdir);
+        set_sz_if_missing(k, "Universe", "Public");
+        set_dword_if_missing(k, "ActiveUser", 0);
         api<close_t>("RegCloseKey")(k);
     }
     /* SteamService / iscriptevaluator look up HKLM\SOFTWARE\Valve\Steam\InstallPath in both 64-bit and 32-bit
@@ -436,6 +473,7 @@ int tt_steam_launcher_main(int argc, char **argv)
         set_if(k, "pid", 4 /* REG_DWORD */, &self_pid, sizeof self_pid);
         api<close_t>("RegCloseKey")(k);
     }
+    const DWORD appid = parse_steam_appid();
     auto clear_pid = [&]() {
         if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
             tt_reg_system reg_sys_;
@@ -446,6 +484,25 @@ int tt_steam_launcher_main(int argc, char **argv)
                 api<set_t>("RegSetValueExW")(k, (const WCHAR *)u"pid", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
             }
             api<close_t>("RegCloseKey")(k);
+        }
+        if (appid) {
+            if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam")) {
+                tt_reg_system reg_sys_;
+                DWORD cur = 0, t = 0, sz = sizeof cur;
+                if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"RunningAppID", NULL, &t, (BYTE *)&cur, &sz) &&
+                    t == 4 && sz == sizeof cur && cur == appid) {
+                    DWORD zero = 0;
+                    api<set_t>("RegSetValueExW")(k, (const WCHAR *)u"RunningAppID", 0, 4 /* REG_DWORD */, (const BYTE *)&zero, sizeof zero);
+                }
+                api<close_t>("RegCloseKey")(k);
+            }
+            char sub[64];
+            snprintf(sub, sizeof sub, "Software\\Valve\\Steam\\Apps\\%u", (unsigned)appid);
+            if (HANDLE k = create_key(HKCU_, sub)) {
+                DWORD zero = 0;
+                set_if(k, "Running", 4 /* REG_DWORD */, &zero, sizeof zero);
+                api<close_t>("RegCloseKey")(k);
+            }
         }
     };
 

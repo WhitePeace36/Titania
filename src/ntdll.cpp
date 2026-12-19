@@ -2232,6 +2232,27 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc
     BOOLEAN single  = (flags & 0x02u /* SL_RETURN_SINGLE_ENTRY */) ? 1 : 0;
     return tt_NtQueryDirectoryFile(h, ev, apc, ctx, io, buf, len, cls, single, mask, restart);
 }
+extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+extern void tt_ov_wake_if_needed(void *ovp);
+/* Synchronous completion for NtDeviceIoControlFile / NtFsControlFile: non-error statuses
+ * (success, informational, warnings such as STATUS_BUFFER_OVERFLOW) write IOSB, signal Event,
+ * and deliver APC or IOCP packet (honoring FILE_SKIP_COMPLETION_PORT_ON_SUCCESS when st == 0). */
+static NTSTATUS_ nt_ioctl_complete_sync(tt_object *o, tt_object *ev, void *apc, void *ctx,
+                                        IOSB *io, NTSTATUS_ st, ULONG_PTR info)
+{
+    if (((ULONG)st >> 30) == 3) return st;
+    tt_object *port = o && !apc && ctx && !(st == 0 && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1))
+                        ? __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) : nullptr;
+    ULONG_PTR key = port ? o->port_key : 0;
+    if (io) {
+        if (tt_poke(&io->Information, info)) tt_poke<true>((ULONG_PTR *)&io->Pointer, (ULONG_PTR)(ULONG)st);
+        tt_ov_wake_if_needed(io);
+    }
+    if (ev) tt_event_set(ev);
+    if (apc) tt_nt_queue_apc(tt_current(), apc, ctx, io);
+    else if (port) tt_iocp_post(port, key, ctx, (DWORD)st, info);
+    return st;
+}
 /* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously. XUSB handles (xusb.cpp) too, but a
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
@@ -2249,6 +2270,8 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
+    if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;
+    if (ev_ref) tt_event_reset(ev_ref.get());
     if (o->type == TT_OBJ_FILE && (o->u.file.sock || (code & ~0xFFFu) == 0x12000)) {
         extern bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *res);
         NTSTATUS st;
@@ -2259,7 +2282,6 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         NTSTATUS_ st = 0;
         bool ok;
         if (o->u.file.xusb && o->u.file.overlapped) {
-            if (apc && o->port) return (NTSTATUS_)0xC000000D;   /* STATUS_INVALID_PARAMETER: an APC on a port's handle, as Windows */
             bool pending;
             ok = tt_xusb_nt_ioctl(o.get(), code, in, inl, out, outl, io, ev_ref.get(), (void (WINAPI *)(void *, void *, ULONG))apc, ctx, &n, &pending);
             if (pending) { tt_set_last_error(saved); return (NTSTATUS_)0x103; }   /* STATUS_PENDING */
@@ -2281,9 +2303,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
             }
         }
         tt_set_last_error(saved);
-        if (io) { io->Status = st; io->Information = n; }
-        if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
-        return st;
+        return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, st, n);
     }
     if (o->type == TT_OBJ_FILE && o->u.file.nsi) {   /* \\.\Nsi / \Device\Nsi (nsi.cpp) */
         extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
@@ -2292,9 +2312,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         tt_nsi_ioctl(code, o->u.file.access, in, inl, out, outl, &st, nullptr, &n);
         tt_set_last_error(saved);
         if (st == (NTSTATUS)0x00000103u) return (NTSTATUS_)st;
-        if (io) { io->Status = (NTSTATUS_)st; io->Information = n; }
-        if (ev_ref && (st >= 0 || st == (NTSTATUS)0x80000005u)) tt_event_set(ev_ref.get());
-        return (NTSTATUS_)st;
+        return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
     }
     if (o->type == TT_OBJ_FILE && o->u.file.ksecdd) {
         DWORD ctl_acc = (code >> 14) & 3u;
@@ -2320,21 +2338,13 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
             }
         }
         tt_set_last_error(saved);
-        if (io) { io->Status = st; io->Information = n; }
-        if (ev && (!st || st == (NTSTATUS_)0x80000005)) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
-        return st;
+        return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, st, n);
     }
     if (o->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
-        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n)) {
-            if (((ULONG)st >> 30) != 3) {
-                if (io) { io->Status = st; io->Information = n; }
-                /* success and warnings (BUFFER_OVERFLOW) complete the request: its event is set */
-                if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
-            }
-            return st;
-        }
+        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n))
+            return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
     }
     if (io) { io->Status = ST_INVALID_DEVICE_REQUEST; io->Information = 0; }
     return ST_INVALID_DEVICE_REQUEST;
@@ -2355,8 +2365,9 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
+    if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;
+    if (ev_ref) tt_event_reset(ev_ref.get());
     if (o->type == TT_OBJ_FILE && o->u.file.pipe && o->u.file.overlapped && (code >> 16) == 0x11) {
-        if (apc && o->port) return ST_INVALID_PARAMETER;
         tt_nt_req *q = tt_nt_req_begin(o.get(), io, ev_ref.get(), apc, ctx, 0);
         if (!q) return (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
         DWORD saved = tt_get_last_error();
@@ -2375,19 +2386,13 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         NTSTATUS_ st;
         { tt::SyncIoBlock sb(io); st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info); }
         tt_set_last_error(saved);
-        io->Status = st; io->Information = info;
-        if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
-        (void)apc; (void)ctx;
-        return st;
+        return nt_ioctl_complete_sync(nullptr, ev_ref.get(), apc, ctx, io, st, info);
     }
     if (o->type == TT_OBJ_FILE && !o->u.file.pipe && ((code >> 16) & 0xFFFFu) == 9u /* FILE_DEVICE_FILE_SYSTEM */) {
         extern bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out);
         NTSTATUS fst = 0; ULONG fn = 0;
-        if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn)) {
-            io->Status = (NTSTATUS_)fst; io->Information = fn;
-            if (ev && ((ULONG)fst >> 30) != 3) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
-            return (NTSTATUS_)fst;
-        }
+        if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn))
+            return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)fst, fn);
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
