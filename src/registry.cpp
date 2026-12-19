@@ -27,6 +27,7 @@
 #include "util/filetime.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
+#include "display.h"
 #include "skeleton.h"
 #include "nls.h"
 #include "timezones.h"
@@ -1519,9 +1520,14 @@ void seed_volatile(Key *m)
         set_sz(walk(m, utf16(p).c_str(), true, nullptr, true, false), u"Identifier", cv.ident);
     }
     /* device names (filled by drivers on Windows): Scsi disk 0 (from /sys/block, no reg.lock reentrancy) and VIDEO */
-    struct devmap_vals { std::string scsi_drv, scsi_id, scsi_serial, video0; };
+    struct devmap_vals {
+        std::string scsi_drv, scsi_id, scsi_serial, video_guid, video0;
+        std::string gpu_desc, gpu_chip, gpu_bios, gpu_svc;
+        uint64_t gpu_vram;
+    };
     static const devmap_vals dv = [] {
-        devmap_vals r{ "stornvme", "NVMe SSD 1TB", tt_fp::hex(tt_fp::machine_hash("scsi-disk-0"), 16), "" };
+        devmap_vals r{ "stornvme", "NVMe SSD 1TB", tt_fp::hex(tt_fp::machine_hash("scsi-disk-0"), 16), "", "",
+                       "Microsoft Basic Display Adapter", "Microsoft Basic Display Adapter", "Hardware Version 0.0", "BasicDisplay", 2ULL << 30 };
         std::vector<std::string> names;
         if (DIR *d = opendir(tt_fp::host_path("/sys/block").c_str())) {
             while (dirent *e = readdir(d)) names.push_back(e->d_name);
@@ -1550,7 +1556,57 @@ void seed_volatile(Key *m)
         char vg[48];
         snprintf(vg, sizeof vg, "{%08X-%04X-%04X-%04X-%012llX}", (unsigned)(va >> 32), (unsigned)(va >> 16) & 0xFFFF,
                  ((unsigned)va & 0x0FFF) | 0x4000, ((unsigned)(vb >> 48) & 0x3FFF) | 0x8000, (unsigned long long)(vb & 0xFFFFFFFFFFFFull));
+        r.video_guid = vg;
         r.video0 = std::string("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\") + vg + "\\0000";
+        /* Unprivileged sysfs PCI display probe (no DRM ioctls, no Wayland init, no reg.lock reentrancy) */
+        const char *dr = getenv("TITANIA_DRM_ROOT");
+        std::string droot = (dr && *dr) ? dr : tt_fp::host_path("/sys/class/drm");
+        std::vector<std::string> cards;
+        if (DIR *d = opendir(droot.c_str())) {
+            while (dirent *e = readdir(d)) {
+                if (!strncmp(e->d_name, "card", 4) && e->d_name[4]) {
+                    bool digits = true;
+                    for (const char *p = e->d_name + 4; *p; p++)
+                        if (!isdigit((unsigned char)*p)) { digits = false; break; }
+                    if (digits) cards.push_back(e->d_name);
+                }
+            }
+            closedir(d);
+        }
+        std::sort(cards.begin(), cards.end(), [](const std::string &a, const std::string &b) {
+            return atoi(a.c_str() + 4) < atoi(b.c_str() + 4);
+        });
+        auto read_sys = [](const std::string &p) -> std::string {
+            FILE *f = fopen(p.c_str(), "re");
+            if (!f) return "";
+            char b[128] = {};
+            std::string s = fgets(b, sizeof b, f) ? b : "";
+            fclose(f);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            return s;
+        };
+        for (const auto &c : cards) {
+            std::string dev = droot + "/" + c + "/device";
+            std::string cls_s = read_sys(dev + "/class"), ven_s = read_sys(dev + "/vendor"), dev_s = read_sys(dev + "/device");
+            if (ven_s.empty() || dev_s.empty()) continue;
+            unsigned long cls = cls_s.empty() ? 0x030000UL : strtoul(cls_s.c_str(), nullptr, 16);
+            if ((cls >> 16) != 0x03) continue;
+            uint16_t ven = (uint16_t)strtoul(ven_s.c_str(), nullptr, 16);
+            uint16_t did = (uint16_t)strtoul(dev_s.c_str(), nullptr, 16);
+            char vn[128] = {}, dn[128] = {};
+            tt_pci_names(ven, did, vn, sizeof vn, dn, sizeof dn);
+            if (dn[0]) { r.gpu_desc = dn; r.gpu_chip = dn; }
+            if (ven == 0x1002) r.gpu_svc = "amdkmdag";
+            else if (ven == 0x10DE) r.gpu_svc = "nvlddmkm";
+            else if (ven == 0x8086) r.gpu_svc = "igdkmd64";
+            std::string vram_s = read_sys(dev + "/mem_info_vram_total");
+            if (!vram_s.empty() && vram_s[0] != '-') {
+                errno = 0; char *end = nullptr;
+                unsigned long long vram = strtoull(vram_s.c_str(), &end, 0);
+                if (!errno && end != vram_s.c_str() && vram > 0) r.gpu_vram = (uint64_t)vram;
+            }
+            break;
+        }
         return r;
     }();
     Key *scsi0 = walk(m, u"HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0", true, nullptr, true, false);
@@ -1563,7 +1619,12 @@ void seed_volatile(Key *m)
     Key *vid = walk(m, u"HARDWARE\\DEVICEMAP\\VIDEO", true, nullptr, true, false);
     if (!has(vid, u"\\Device\\Video0")) set_sz(vid, u"\\Device\\Video0", dv.video0);
     if (!has(vid, u"MaxObjectNumber")) set_dword(vid, u"MaxObjectNumber", 0);
-    walk(m, u"HARDWARE\\RESOURCEMAP", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\RESOURCEMAP\\Hardware Abstraction Layer", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\RESOURCEMAP\\PnP Manager", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\RESOURCEMAP\\System Resources\\Physical Memory", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\ACPI\\DSDT", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\ACPI\\FADT", true, nullptr, true, false);
+    walk(m, u"HARDWARE\\ACPI\\RSDT", true, nullptr, true, false);
     /* the firmware (review 136 R3): from the DMI fields WMI and the SMBIOS table use (src/wmi.cpp) */
     struct bios_vals { std::string ver, date; std::vector<std::pair<const char16_t *, std::string>> sz; uint32_t major, minor; };
     static const bios_vals bv = [] {
@@ -1596,6 +1657,21 @@ void seed_volatile(Key *m)
     Key *sb_state = child(sb_parent, u"State", true, nullptr, true, false);
     if (!has(sb_state, u"UEFISecureBootEnabled"))
         set_dword(sb_state, u"UEFISecureBootEnabled", tt_efi_secureboot_enabled());
+    /* Control\Video\{<guid>}\0000 & ...\Video: target of HARDWARE\DEVICEMAP\VIDEO\Device\Video0 (keep parents persistent) */
+    Key *vid_parent = walk(m, u"System\\ControlSet001\\Control\\Video", true, nullptr, false, false);
+    Key *vid_guid = child(vid_parent, utf16(dv.video_guid), true, nullptr, false, false);
+    Key *vid_0000 = child(vid_guid, u"0000", true, nullptr, false, false);
+    if (!has(vid_0000, u"Device Description")) set_sz(vid_0000, u"Device Description", dv.gpu_desc);
+    if (!has(vid_0000, u"DriverDesc")) set_sz(vid_0000, u"DriverDesc", dv.gpu_desc);
+    if (!has(vid_0000, u"HardwareInformation.AdapterString")) set_sz(vid_0000, u"HardwareInformation.AdapterString", dv.gpu_desc);
+    if (!has(vid_0000, u"HardwareInformation.ChipType")) set_sz(vid_0000, u"HardwareInformation.ChipType", dv.gpu_chip);
+    if (!has(vid_0000, u"HardwareInformation.BiosString")) set_sz(vid_0000, u"HardwareInformation.BiosString", dv.gpu_bios);
+    if (!has(vid_0000, u"HardwareInformation.qwMemorySize")) set_qword(vid_0000, u"HardwareInformation.qwMemorySize", dv.gpu_vram);
+    Key *vid_sub = child(vid_guid, u"Video", true, nullptr, false, false);
+    if (!has(vid_sub, u"Service")) set_sz(vid_sub, u"Service", dv.gpu_svc);
+    /* Display class 0000 default DriverDesc (devenum overwrites with full driver metadata once SetupDi/CfgMgr runs) */
+    Key *disp_0000 = walk(m, u"System\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", true, nullptr, false, false);
+    if (!has(disp_0000, u"DriverDesc")) set_sz(disp_0000, u"DriverDesc", dv.gpu_desc);
     reg.loading = was;
 }
 void migrate_wow64();

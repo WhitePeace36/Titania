@@ -443,12 +443,17 @@ value HKLM\SYSTEM\CurrentControlSet\Control | WaitToKillServiceTimeout | sz | 50
 value HKLM\SYSTEM\CurrentControlSet\Control | OsBootstatPath | sz | \Device\HarddiskVolume1\Boot\BOOTSTAT.DAT
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName | ComputerName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName | ComputerName | sz | * @seed
-key HKLM\SYSTEM\CurrentControlSet\Control\Class
+value HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318} | (default) | sz | Display adapters
+value HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318} | Class | sz | Display
+value HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318} | ClassDesc | sz | Display adapters
+key HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000
 # DeviceGuard: VBS/HVCI disabled defaults matching NtQuerySystemInformation(cls=165) and WMI Win32_DeviceGuard
 value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard | EnableVirtualizationBasedSecurity | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard | RequirePlatformSecurityFeatures | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity | Enabled | dword | 0
-key HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers
+value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | TdrLevel | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | TdrDelay | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | HwSchMode | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Control\FileSystem | LongPathsEnabled | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy | Enabled | dword | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State | UEFISecureBootEnabled | dword | * @seed
@@ -463,7 +468,8 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Locale | (default) | sz | * @see
 key HKLM\SYSTEM\CurrentControlSet\Control\Print\Printers
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductType | sz | WinNT
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductSuite | multi | Terminal Server
-key HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders
+value HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders | SecurityProviders | sz | credssp.dll
+value HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL | EventLogging | dword | 1
 # Session Manager: its own values and subkeys as a fresh Windows 11 has them (smss reads them at boot; programs only look)
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | BootExecute | multi | autocheck autochk *
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager | CriticalSectionTimeout | dword | 2592000
@@ -528,7 +534,10 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | SHLWAPI 
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | user32 | sz | user32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WLDAP32 | sz | WLDAP32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WS2_32 | sz | WS2_32.dll
-key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management | ClearPageFileAtShutdown | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management | DisablePagingExecutive | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management | LargeSystemCache | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management | PagingFiles | multi | C:\pagefile.sys 0 0
 # kernel: on every Windows (anti-cheats open it); obcaseinsensitive: object names compare without case (the default);
 # the rest: the values a fresh Windows 10/11 install has there
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | obcaseinsensitive | dword | 1
