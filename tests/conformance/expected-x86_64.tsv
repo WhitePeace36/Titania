@@ -299,8 +299,8 @@ gdi32:pen	ok	917
 gdiplus:brush	ok	1180
 gdiplus:customlinecap	ok	123
 gdiplus:font	fail	871	font.c:356,368,389,401,449,516,524,528,649,662,670,683,696,709,859,870,872,900,911,913,940,942,1102,1123,1130,1146,1167,1175,1192,1213,1220,1222,1224,1240,1261,1268,1270,1272,1288,1309,1316,1318,1320
-gdiplus:graphics	fail	6132	graphics.c:3491,3492,3494,3990,4007,4079,4096,4108,4656,4663,8261
-gdiplus:graphicspath	fail	1253	graphicspath.c:657,658,659,660
+gdiplus:graphics	fail	6132	graphics.c:3990,4007,4079,4096,4108,4656,4663
+gdiplus:graphicspath	ok	1253
 gdiplus:image	fail	6050	image.c:1873,4467,6740,6756,7425
 gdiplus:matrix	ok	119
 gdiplus:metafile	fail	1291	metafile.c:73,216,269,296,495,497,498,507,508,509,513,514,534,536,537,546,547,548,552,553,581,583,584,593,594,595,599,600,814,870,884,885,886,887,980,981,982,983,1027,1028,1029,1030,1291,1293,1313,1315,1324,1325,1326,1327,1371,1372,1373,1374,1428,1429,1430,1431,1605,1609,1613,1881,1885,1889,1893,1897,1901,1905,1974,1980,2020,2022,2033,2035,2311,2312,2313,2314,2452,2497,2775,2779,2783,2787,2791,3628,3632,3637,3641,3646,3650,3655,3659
@@ -806,12 +806,12 @@ windows.web:web	ok	321
 windowscodecs:bitmap	ok	659
 windowscodecs:bmpformat	ok	298
 windowscodecs:converter	ok	22393
-windowscodecs:ddsformat	fail	3643	ddsformat.c:1060
+windowscodecs:ddsformat	ok	3643
 windowscodecs:gifformat	ok	867
 windowscodecs:icoformat	ok	62
 windowscodecs:info	ok	1038
 windowscodecs:jpegformat	ok	22
-windowscodecs:metadata	fail	7744	metadata.c:5341
+windowscodecs:metadata	ok	7744
 windowscodecs:palette	ok	2801
 windowscodecs:pngformat	ok	541
 windowscodecs:propertybag	ok	49

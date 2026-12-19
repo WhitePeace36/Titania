@@ -878,16 +878,21 @@ static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const Gp
     if (p->pts.size() < 2) { *r = {}; return Ok; }   /* Windows: a single point has empty bounds, also with a pen */
     if (!path_bounds(*p, m, r)) return Ok;
     if (pen) {
-        /* Windows' conservative margin, not the outline's bounds: a miter may reach miter_limit half-widths once there
-         * is a join, an anchor end cap (LineCap*Anchor) 2.2 widths (2.4 for LineCapArrowAnchor); UnitPixel pens do
-         * not scale with m (Wine gdiplus:graphicspath test_worldbounds, Win11 10.0.26100) */
-        REAL w = widen_width(pen), hw = w / 2;
-        if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
-        if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */) {
-            REAL anchor = (pen->end_cap == LineCapArrowAnchor) ? 2.4f : 2.2f;
-            hw = std::max(hw, w * anchor);
+        /* Windows' conservative margin, not the outline's bounds: UnitWorld pens scale by the matrix's
+         * maximum singular value (spectral norm) while UnitPixel pens do not scale; a miter may reach
+         * miter_limit half-widths once there is a join, and anchor end caps (LineCap*Anchor) add
+         * 2.0 * scaled_width + 4.0 (Wine gdiplus:graphicspath test_worldbounds, Win11 10.0.26100). */
+        REAL w = widen_width(pen);
+        if (m && pen->unit != UnitPixel) {
+            REAL s2 = m->m[0] * m->m[0] + m->m[1] * m->m[1] + m->m[2] * m->m[2] + m->m[3] * m->m[3];
+            REAL det = m->m[0] * m->m[3] - m->m[1] * m->m[2];
+            REAL disc = s2 * s2 - 4.0f * det * det;
+            w *= sqrtf(0.5f * (s2 + (disc > 0.0f ? sqrtf(disc) : 0.0f)));
         }
-        if (m && pen->unit != UnitPixel) hw *= sqrtf(fabsf(m->m[0] * m->m[3] - m->m[1] * m->m[2]));
+        REAL hw = w / 2;
+        if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
+        if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */)
+            hw = std::max(hw, 2.0f * w + 4.0f);
         r->X -= hw; r->Y -= hw; r->Width += 2 * hw; r->Height += 2 * hw;
     }
     return Ok;

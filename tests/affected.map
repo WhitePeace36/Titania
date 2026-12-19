@@ -4906,3 +4906,8 @@ src/pathcch.cpp           ^wave_1290_kernelbase_conformance\b
 src/shlwapi_path.cpp      ^wave_1290_kernelbase_conformance\b
 src/ntdll_vm.cpp          ^wave_1290_kernelbase_conformance\b
 src/kernelbase_p3_ext.cpp ^wave_1290_kernelbase_conformance\b
+# wave_1293_wic_gdiplus_conformance: Win11 26100 WIC + GDI+ conformance fixes
+tests/wave_1293_wic_gdiplus_conformance.c ^wave_1293_wic_gdiplus_conformance\b
+src/wic_codecs.cpp        ^wave_1293_wic_gdiplus_conformance\b
+src/gdiplus_path.cpp      ^wave_1293_wic_gdiplus_conformance\b
+src/gdiplus_draw.cpp      ^wave_1293_wic_gdiplus_conformance\b

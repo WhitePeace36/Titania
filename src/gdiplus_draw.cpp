@@ -70,6 +70,13 @@ struct Gdi {
     BOOL (WINAPI *SetWindowOrgEx)(HDC, int, int, POINT_ *);
     BOOL (WINAPI *ModifyWorldTransform)(HDC, const XFORM_ *, DWORD);
     int (WINAPI *SelectClipRgn)(HDC, HANDLE);
+    DWORD (WINAPI *GetObjectType)(HANDLE);
+    BOOL (WINAPI *BeginPath)(HDC);
+    BOOL (WINAPI *EndPath)(HDC);
+    BOOL (WINAPI *FillPath)(HDC);
+    BOOL (WINAPI *PolyPolygon)(HDC, const POINT_ *, const INT *, int);
+    HANDLE (WINAPI *CreateSolidBrush)(DWORD);
+    int (WINAPI *SetPolyFillMode)(HDC, int);
 };
 Gdi G;
 bool gdi_ready;
@@ -86,6 +93,8 @@ const Gdi &gdi()
     L("gdi32", GetWorldTransform); L("gdi32", LPtoDP); L("gdi32", SaveDC); L("gdi32", RestoreDC);
     L("gdi32", SetGraphicsMode); L("gdi32", SetMapMode); L("gdi32", SetViewportOrgEx); L("gdi32", SetWindowOrgEx);
     L("gdi32", ModifyWorldTransform); L("gdi32", SelectClipRgn);
+    L("gdi32", GetObjectType); L("gdi32", BeginPath); L("gdi32", EndPath); L("gdi32", FillPath);
+    L("gdi32", PolyPolygon); L("gdi32", CreateSolidBrush); L("gdi32", SetPolyFillMode);
 #undef L
     __atomic_store_n(&gdi_ready, true, __ATOMIC_RELEASE);
     return G;
@@ -665,6 +674,34 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     }
     if (edges.empty()) return Ok;
     auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
+    if (!g->bmp && g->hdc && brush && brush->type == BrushTypeSolidColor && (brush->color >> 24) == 0xff) {
+        const Gdi &f = gdi();
+        if (f.GetObjectType && f.GetObjectType(g->hdc) == 12 /* OBJ_ENHMETADC */ &&
+            f.BeginPath && f.EndPath && f.FillPath && f.PolyPolygon && f.CreateSolidBrush) {
+            std::vector<POINT_> pts;
+            std::vector<INT> counts;
+            for (const Poly &p : polys) {
+                if (p.size() < 3) continue;
+                counts.push_back((INT)p.size());
+                for (const GpPointF &pt : p)
+                    pts.push_back({ (LONG)clampi(pt.X + 0.5f), (LONG)clampi(pt.Y + 0.5f) });
+            }
+            if (!counts.empty()) {
+                DWORD rgb = ((brush->color >> 16) & 0xffu) | (brush->color & 0xff00u) | ((brush->color & 0xffu) << 16);
+                HANDLE hb = f.CreateSolidBrush(rgb);
+                HANDLE ob = hb ? f.SelectObject(g->hdc, hb) : nullptr;
+                int old_pfm = f.SetPolyFillMode ? f.SetPolyFillMode(g->hdc, winding ? 2 : 1) : 0;
+                f.BeginPath(g->hdc);
+                f.PolyPolygon(g->hdc, pts.data(), counts.data(), (int)counts.size());
+                f.EndPath(g->hdc);
+                f.FillPath(g->hdc);
+                if (old_pfm && f.SetPolyFillMode) f.SetPolyFillMode(g->hdc, old_pfm);
+                if (ob) f.SelectObject(g->hdc, ob);
+                if (hb) f.DeleteObject(hb);
+                return Ok;
+            }
+        }
+    }
     INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
     ClipCursor cc;
     if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
@@ -2796,7 +2833,7 @@ UINT dt_flags(const GpStringFormat *fmt, bool wrap)
         dt |= fmt->align == 1 ? 1 /* DT_CENTER */ : fmt->align == 2 ? 2 /* DT_RIGHT */ : 0;
         if (fmt->flags & 0x1000 /* StringFormatFlagsNoWrap */) wrap = false;
     }
-    if (wrap) dt |= 0x10 /* DT_WORDBREAK */;
+    if (wrap) dt |= 0x10 /* DT_WORDBREAK */ | 0x2000 /* DT_EDITCONTROL */;
     return dt;
 }
 struct TextLayout { REAL x, y, w, h; INT lines; };

@@ -1159,6 +1159,7 @@ struct EncKind {
     const GUID *(*negotiate)(const GUID &want, IPropertyBag2_ *bag);
     HRESULT (*write)(std::vector<BYTE> &out, EncFrame &f);
     HRESULT (*write_multi)(std::vector<BYTE> &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal) = nullptr;
+    bool meta_before_init = false;
 };
 
 class BlockWriterEnum final : public tt::Com<BlockWriterEnum, IEnumUnknown_> {
@@ -1461,7 +1462,7 @@ HRESULT WINAPI FrameEncode::GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w)
 {
     if (!w) return E_INVALIDARG;
     *w = nullptr;
-    if (!f->initialized) return WINCODEC_ERR_NOTINITIALIZED;
+    if (!f->initialized && !kind()->meta_before_init) return WINCODEC_ERR_NOTINITIALIZED;
     if (!kind()->has_meta) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     if (!f->meta) f->meta = wic_query_writer(*enc->codec->container);
     f->meta->AddRef(); *w = f->meta;
@@ -2048,6 +2049,17 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
     return S_OK;
 }
 static const EncKind tiff_kind = { tiff_props, 2, true, tiff_negotiate, nullptr, tiff_write_multi };
+
+/* ---- WMPhoto (JPEG XR) encoder ---- */
+static const GUID *wmp_negotiate(const GUID &g, IPropertyBag2_ *)
+{
+    static const GUID *const direct[] = { &GUID_WICPixelFormat24bppBGR, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat32bppPBGRA,
+        &GUID_WICPixelFormat8bppGray, &GUID_WICPixelFormat16bppGray, &GUID_WICPixelFormat48bppRGB, &GUID_WICPixelFormat64bppRGBA, &GUID_WICPixelFormat32bppCMYK };
+    for (const GUID *d : direct) if (*d == g) return d;
+    return &GUID_WICPixelFormat24bppBGR;
+}
+static HRESULT wmp_write(std::vector<BYTE> &, EncFrame &) { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+static const EncKind wmp_kind = { nullptr, 0, true, wmp_negotiate, wmp_write, nullptr, true };
 }
 
 /* ===================================================================== codec table */
@@ -2067,6 +2079,7 @@ static const GUID *const fmts_gif[] = { G(8bppIndexed), nullptr };
 static const GUID *const fmts_ico[] = { G(32bppBGRA), nullptr };
 static const GUID *const fmts_tif[] = { G(BlackWhite), G(4bppGray), G(8bppGray), G(16bppGray), G(4bppIndexed), G(8bppIndexed), G(24bppBGR), G(32bppBGRA), G(32bppPBGRA), G(48bppRGB), G(64bppRGBA), G(32bppCMYK), nullptr };
 static const GUID *const fmts_dds[] = { G(32bppBGRA), G(32bppPBGRA), G(32bppBGR), G(32bppRGBA), G(16bppBGR565), G(16bppBGRA5551), G(24bppBGR), G(8bppGray), G(8bppAlpha), G(64bppRGBAHalf), G(128bppRGBAFloat), nullptr };
+static const GUID *const fmts_wmp[] = { G(24bppBGR), G(32bppBGRA), G(32bppPBGRA), G(8bppGray), G(16bppGray), G(48bppRGB), G(64bppRGBA), G(32bppCMYK), nullptr };
 #undef G
 
 template <class B> static HRESULT make_dec(const wic_codec *c, B *be, void **out) { *out = new Decoder(c, be); return S_OK; }
@@ -2082,6 +2095,7 @@ static HRESULT create_png_enc(void **o);
 static HRESULT create_jpg_enc(void **o);
 static HRESULT create_gif_enc(void **o);
 static HRESULT create_tif_enc(void **o);
+static HRESULT create_wmp_enc(void **o);
 
 static const wic_codec codecs[] = {
     { &CLSID_WICPngDecoder, &GUID_ContainerFormatPng, "PNG Decoder", "image/png", ".png", fmts_png, false, false, true, false, pats_png, 1, create_png_dec, nullptr },
@@ -2096,6 +2110,7 @@ static const wic_codec codecs[] = {
     { &CLSID_WICJpegEncoder, &GUID_ContainerFormatJpeg, "JPEG Encoder", "image/jpeg,image/jpe,image/jpg", ".jpeg,.jpe,.jpg,.jfif,.exif", fmts_jpg, true, false, false, false, nullptr, 0, create_jpg_enc, jpeg_available },
     { &CLSID_WICGifEncoder, &GUID_ContainerFormatGif, "GIF Encoder", "image/gif", ".gif", fmts_gif, true, true, true, true, nullptr, 0, create_gif_enc, nullptr },
     { &CLSID_WICTiffEncoder, &GUID_ContainerFormatTiff, "TIFF Encoder", "image/tiff,image/tif", ".tiff,.tif", fmts_tif, true, false, true, true, nullptr, 0, create_tif_enc, nullptr },
+    { &CLSID_WICWmpEncoder, &GUID_ContainerFormatWmp, "WMPhoto Encoder", "image/vnd.ms-photo", ".wdp,.jxr", fmts_wmp, true, false, false, false, nullptr, 0, create_wmp_enc, nullptr },
 };
 static HRESULT create_png_dec(void **o) { return make_dec(&codecs[0], new PngBackend(), o); }
 static HRESULT create_jpg_dec(void **o) { return make_dec(&codecs[1], new JpegBackend(), o); }
@@ -2109,6 +2124,7 @@ static HRESULT create_bmp_enc(void **o) { *o = new Encoder(&codecs[8], &bmp_kind
 static HRESULT create_jpg_enc(void **o) { *o = new Encoder(&codecs[9], &jpeg_kind); return S_OK; }
 static HRESULT create_gif_enc(void **o) { *o = new Encoder(&codecs[10], &gif_kind); return S_OK; }
 static HRESULT create_tif_enc(void **o) { *o = new Encoder(&codecs[11], &tiff_kind); return S_OK; }
+static HRESULT create_wmp_enc(void **o) { *o = new Encoder(&codecs[12], &wmp_kind); return S_OK; }
 
 /* the DIB decoder ICO uses for BMP entries */
 wic_decoder_backend *wic_new_dib_backend() { BmpBackend *b = new BmpBackend(); b->dib = true; return b; }
@@ -2175,6 +2191,7 @@ TT_COM_CLASS(wic_bmp_enc, CLSID_WICBmpEncoder, codec_class<8>)
 TT_COM_CLASS(wic_jpg_enc, CLSID_WICJpegEncoder, codec_class<9>)
 TT_COM_CLASS(wic_gif_enc, CLSID_WICGifEncoder, codec_class<10>)
 TT_COM_CLASS(wic_tif_enc, CLSID_WICTiffEncoder, codec_class<11>)
+TT_COM_CLASS(wic_wmp_enc, CLSID_WICWmpEncoder, codec_class<12>)
 
 /* ===================================================================== component infos */
 namespace {

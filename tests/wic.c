@@ -852,7 +852,7 @@ static void test_roundtrip(void)
 static void test_encoder_errors(void)
 {
     IWICBitmapEncoder *e = NULL; IWICBitmapFrameEncode *f = NULL, *f2 = NULL; IPropertyBag2 *bag = NULL;
-    CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatWmp, NULL, &e), WINCODEC_ERR_COMPONENTNOTFOUND);
+    CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatIco, NULL, &e), WINCODEC_ERR_COMPONENTNOTFOUND);
     CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &e), S_OK);
     CHECKHR(IWICBitmapEncoder_CreateNewFrame(e, &f, &bag), WINCODEC_ERR_NOTINITIALIZED);
     CHECKHR(IWICBitmapEncoder_Commit(e), WINCODEC_ERR_NOTINITIALIZED);
