@@ -2502,11 +2502,12 @@ static void test_private_heaps(void)
         CHECK(s1 && s2 && s3 && s2 - s1 == (sizeof(void *) == 8 ? 48 : 32) && s3 - s2 == s2 - s1);
         CHECK(g && HeapDestroy(g));
     }
-    /* review 114 L1: a 4 KiB fixed heap holds what Windows' does (bug: the 2.9 KB header took most of it: 18 blocks) */
+    /* review 114 L1: a 4 KiB fixed heap holds what Windows' does (bug: the 2.9 KB header took most of it: 18 blocks;
+     * Wave 1230 added the 240-byte Win11 26100 _HEAP prefix on i386 -> 87 blocks in 4 KiB, matching real Win11) */
     fx = HeapCreate(0, 0, 0x1000);
     if (fx) {
         int k = 0; while (k < 1000 && HeapAlloc(fx, 0, 16)) k++;
-        CHECK(k >= (sizeof(void *) == 8 ? 60 : 90) && k < 1000);
+        CHECK(k >= (sizeof(void *) == 8 ? 60 : 85) && k < 1000);
         CHECK(HeapDestroy(fx));
     } else CHECK(fx != NULL);
     /* review 114 L2: HEAP_GENERATE_EXCEPTIONS (the heap's or the call's) raises STATUS_NO_MEMORY; without it NULL */
