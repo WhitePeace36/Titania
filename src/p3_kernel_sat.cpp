@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "util/tpm.h"
 #include "com.h"
 #include "proclist.h"
 #include <sys/stat.h>
@@ -2245,9 +2246,19 @@ static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
 
 static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
 {
-    if (!Info || !tt_mem_writable(Info, Size)) return TBS_E_BAD_PARAMETER_;
+    if (!Info) return TBS_E_BAD_PARAMETER_;
     if (Size < sizeof(TPM_DEVICE_INFO_)) return TBS_E_BUFFER_TOO_SMALL_;
-    return TBS_E_TPM_NOT_FOUND_;
+    if (!tt_mem_writable(Info, sizeof(TPM_DEVICE_INFO_))) return TBS_E_BAD_PARAMETER_;
+    const tt_tpm_info &tpm = tt_host_tpm();
+    if (!tpm.present) return TBS_E_TPM_NOT_FOUND_;
+    TPM_DEVICE_INFO_ di = {
+        1u,                                 /* structVersion */
+        tpm.version_major == 2 ? 2u : 1u,   /* tpmVersion: TPM_VERSION_20 (2) / TPM_VERSION_12 (1) */
+        1u,                                 /* tpmInterfaceType: TPM_IFTYPE_1 */
+        0u                                  /* tpmImpRevision */
+    };
+    memcpy(Info, &di, sizeof(di));
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UINT32 Priority,
@@ -2344,15 +2355,15 @@ static WINAPI UINT32 tt_Tbsi_Revoke_Attestation(void)
 
 static WINAPI BOOL tt_Tbsi_Is_Tpm_Present(void)
 {
-    return FALSE;
+    return tt_host_tpm().present ? TRUE : FALSE;
 }
 
 static WINAPI UINT32 tt_Tbsi_Create_Windows_Key(UINT32 keyHandle)
 {
     if (keyHandle != 0 && (keyHandle < 0x80000000u || keyHandle >= 0x82000000u))
         return TBS_E_BAD_PARAMETER_;
-    if (!tt_Tbsi_Is_Tpm_Present()) return TBS_E_TPM_NOT_FOUND_;
-    return TBS_SUCCESS_;
+    /* Honest stub: no /dev/tpmrm0 command submission or key creation */
+    return TBS_E_TPM_NOT_FOUND_;
 }
 
 static WINAPI HRESULT tt_GetDeviceID(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,

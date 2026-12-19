@@ -444,9 +444,14 @@ value HKLM\SYSTEM\CurrentControlSet\Control | OsBootstatPath | sz | \Device\Hard
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName | ComputerName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName | ComputerName | sz | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Class
+# DeviceGuard: VBS/HVCI disabled defaults matching NtQuerySystemInformation(cls=165) and WMI Win32_DeviceGuard
+value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard | EnableVirtualizationBasedSecurity | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard | RequirePlatformSecurityFeatures | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity | Enabled | dword | 0
 key HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers
 value HKLM\SYSTEM\CurrentControlSet\Control\FileSystem | LongPathsEnabled | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy | Enabled | dword | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State | UEFISecureBootEnabled | dword | * @seed
 # Nls, TimeZoneInformation, Control Panel\International: what Titania's locale and zone functions report (the host's
 # locale and zone, TITANIA_LOCALE/TITANIA_ACP), kept in step by src/registry.cpp seed_locale
 value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | ACP | sz | * @seed
@@ -541,25 +546,57 @@ key HKLM\SYSTEM\CurrentControlSet\Control\Video
 value HKLM\SYSTEM\CurrentControlSet\Control\Windows | CSDVersion | dword | 0
 key HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current @seed
 # kernel drivers, as the service control manager reports them (src/services.cpp builtins; src/ntdll_sysinfo.cpp k_sys_modules)
+value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | DisplayName | sz | Microsoft ACPI Driver
+value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | ImagePath | expand | System32\drivers\ACPI.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | Type | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Afd | DisplayName | sz | Ancillary Function Driver for Winsock
 value HKLM\SYSTEM\CurrentControlSet\Services\Afd | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Afd | ImagePath | expand | System32\drivers\afd.sys
 value HKLM\SYSTEM\CurrentControlSet\Services\Afd | Start | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Afd | Type | dword | 1
 key HKLM\SYSTEM\CurrentControlSet\Services\Afd\Parameters
+value HKLM\SYSTEM\CurrentControlSet\Services\cdfs | DisplayName | sz | CD/DVD File System Reader
+value HKLM\SYSTEM\CurrentControlSet\Services\cdfs | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\cdfs | ImagePath | expand | System32\drivers\cdfs.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\cdfs | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\cdfs | Type | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Disk | DisplayName | sz | Disk Driver
+value HKLM\SYSTEM\CurrentControlSet\Services\Disk | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Disk | ImagePath | expand | System32\drivers\disk.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\Disk | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\Disk | Type | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | DisplayName | sz | Mount Point Manager
 value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | ImagePath | expand | System32\drivers\mountmgr.sys
 value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | Start | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Services\MountMgr | Type | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Ntfs | DisplayName | sz | Ntfs
+value HKLM\SYSTEM\CurrentControlSet\Services\Ntfs | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Ntfs | ImagePath | expand | System32\drivers\ntfs.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\Ntfs | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\Ntfs | Type | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Null | DisplayName | sz | Null
 value HKLM\SYSTEM\CurrentControlSet\Services\Null | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Null | ImagePath | expand | System32\drivers\null.sys
 value HKLM\SYSTEM\CurrentControlSet\Services\Null | Start | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Null | Type | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Serial | DisplayName | sz | Serial port driver
+value HKLM\SYSTEM\CurrentControlSet\Services\Serial | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Serial | ImagePath | expand | System32\drivers\serial.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\Serial | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\Serial | Type | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | DisplayName | sz | TCP/IP Protocol Driver
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | ImagePath | expand | System32\drivers\tcpip.sys
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | Start | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip | Type | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\volmgr | DisplayName | sz | Volume Manager Driver
+value HKLM\SYSTEM\CurrentControlSet\Services\volmgr | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\volmgr | ImagePath | expand | System32\drivers\volmgr.sys
+value HKLM\SYSTEM\CurrentControlSet\Services\volmgr | Start | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Services\volmgr | Type | dword | 1
 key HKLM\SYSTEM\CurrentControlSet\Services\Dhcp\Parameters
 key HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters @seed
 key HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application
@@ -652,6 +689,12 @@ value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ObjectName | sz | LocalS
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | DisplayName | sz | Print Spooler
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ImagePath | expand | %SystemRoot%\System32\spoolsv.exe
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | Type | dword | 16
+value HKLM\SYSTEM\CurrentControlSet\Services\Spooler | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | DisplayName | sz | Themes
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ObjectName | sz | LocalSystem
@@ -670,6 +713,12 @@ value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ObjectName | sz | LocalSy
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | DisplayName | sz | Windows Search
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | ImagePath | expand | %SystemRoot%\system32\SearchIndexer.exe /Embedding
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | Type | dword | 16
+value HKLM\SYSTEM\CurrentControlSet\Services\WSearch | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | DisplayName | sz | Windows Update
 value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ObjectName | sz | LocalSystem

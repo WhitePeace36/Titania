@@ -28,6 +28,7 @@
 #include "proclist.h"
 #include "fingerprint.h"
 #include "util/pe_view.h"
+#include "util/secureboot.h"
 extern int tt_process_is_32bit(HANDLE h);
 #include <cpuid.h>
 #include <errno.h>
@@ -398,11 +399,10 @@ NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 {
     if (ret) *ret = 2;
     if (len < 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
-    if (access("/sys/firmware/efi", F_OK)) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
+    if (!tt_efi_is_uefi()) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
     uint8_t *b = (uint8_t *)buf;
-    b[0] = 0; b[1] = 1;
-    FILE *f = fopen("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "rbe");
-    if (f) { uint8_t v[5]; if (fread(v, 1, 5, f) == 5) b[0] = v[4] ? 1 : 0; fclose(f); }   /* 4 attribute bytes, then the value */
+    b[0] = (uint8_t)tt_efi_secureboot_enabled();
+    b[1] = 1;
     return ST_SUCCESS;
 }
 

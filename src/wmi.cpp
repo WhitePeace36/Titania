@@ -16,6 +16,7 @@
 #include "wmi_internal.h"
 #include "util/filetime.h"
 #include "util/str_conv.h"
+#include "util/tpm.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
@@ -1773,53 +1774,19 @@ static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
 static bool collect_tpm_ns(const std::string &cls, std::vector<object> &out)
 {
     if (!ieq(cls, "Win32_Tpm")) return false;
-    struct stat st = {};
-    if (stat(tt_fp::host_path("/sys/class/tpm/tpm0").c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
-        return true;   /* real host inspection only: 0 rows when no host TPM device exists */
-    std::string ver_maj = tt_fp::read_line("/sys/class/tpm/tpm0/tpm_version_major");
-    int major = atoi(ver_maj.c_str());
-    std::string mfg_ver, mfg_id_str;
-    if (FILE *f = fopen(tt_fp::host_path("/sys/class/tpm/tpm0/caps").c_str(), "re")) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            if (major != 1 && major != 2 && strstr(line, "TCG version:") && strstr(line, "1.2"))
-                major = 1;
-            if (const char *p = strstr(line, "Firmware version:")) {
-                p += 17;
-                while (*p == ' ' || *p == '\t') p++;
-                std::string v(p);
-                while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
-                if (!v.empty()) mfg_ver = v;
-            } else if (const char *p = strstr(line, "Manufacturer:")) {
-                p += 13;
-                while (*p == ' ' || *p == '\t') p++;
-                std::string v(p);
-                while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
-                if (!v.empty()) mfg_id_str = v;
-            }
-        }
-        fclose(f);
-    }
-    if (major != 1 && major != 2) return true;
-    auto sysfs_bool = [](const char *p, bool def) {
-        std::string v = tt_fp::read_line(p);
-        return v.empty() ? def : v != "0";
-    };
-    std::string ppi = tt_fp::read_line("/sys/class/tpm/tpm0/ppi/version");
-    if (ppi.empty()) ppi = (major == 2) ? "1.3" : "1.2";
-    if (mfg_ver.empty()) mfg_ver = (major == 2) ? "2.0" : "1.2";
-    unsigned long mfg_id = mfg_id_str.empty() ? 0 : strtoul(mfg_id_str.c_str(), nullptr, 0);
+    const tt_tpm_info &tpm = tt_host_tpm();
+    if (!tpm.present) return true;   /* real host inspection only: 0 rows when no host TPM device exists */
     object o; o.cls = "Win32_Tpm";
-    add_b(o, "IsEnabled_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/enabled", true));
-    add_b(o, "IsActivated_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/active", true));
-    add_b(o, "IsOwned_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/owned", true));
-    add_s(o, "SpecVersion", major == 2 ? "2.0, 0, 1.38" : "1.2, 2, 3");
-    add_s(o, "ManufacturerVersion", mfg_ver);
-    if (major == 2) add_s(o, "ManufacturerVersionFull20", mfg_ver);
+    add_b(o, "IsEnabled_InitialValue", tpm.enabled);
+    add_b(o, "IsActivated_InitialValue", tpm.activated);
+    add_b(o, "IsOwned_InitialValue", tpm.owned);
+    add_s(o, "SpecVersion", tpm.version_major == 2 ? "2.0, 0, 1.38" : "1.2, 2, 3");
+    add_s(o, "ManufacturerVersion", tpm.manufacturer_version);
+    if (tpm.version_major == 2) add_s(o, "ManufacturerVersionFull20", tpm.manufacturer_version);
     add_s(o, "ManufacturerVersionInfo", "");
-    add_i(o, "ManufacturerId", (long long)mfg_id, CIM_UINT32);
+    add_i(o, "ManufacturerId", (long long)tpm.manufacturer_id, CIM_UINT32);
     add_s(o, "ManufacturerIdTxt", "");
-    add_s(o, "PhysicalPresenceVersionInfo", ppi);
+    add_s(o, "PhysicalPresenceVersionInfo", tpm.ppi_version);
     out.push_back(std::move(o));
     return true;
 }

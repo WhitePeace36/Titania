@@ -2844,6 +2844,30 @@ run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec a
 run "wave_1278_reg_control_parity (Wave 1278: Win11 HKLM\\SYSTEM\\CurrentControlSet\\Control values, SYSTEM\\Select, HARDWARE\\DESCRIPTION\\System+BIOS, and HARDWARE\\DEVICEMAP Scsi/VIDEO parity)" "WAVE_1278_REG_CONTROL_PARITY OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1278_reg_control_parity.exe
 run "wave_1279_ws2_conformance (Wave 1279: Win11 26100 ws2_32:afd + ws2_32:sock conformance: OF_GET_BYTE, IP_MTU_DISCOVER, OBJ_INHERIT, async socket ByteOffset, xproc AFD poll close, AF_UNIX reparse, ConnectEx connect, CloseHandle FD_CLOSE, SO_OOBINLINE/WSAPoll, UDP select, recv(-1))" "WAVE_1279 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1279_ws2_conformance.exe
 run "wave_1281_stub_pe_text (Wave 1281: synthetic builtin PE .text section + entry point + SystemModuleInformationEx checksum/timestamp parity)" "WAVE_1281_STUB_PE_TEXT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1281_stub_pe_text.exe
+run "wave_1282_reg_tpm_consistency (Wave 1282: SecureBoot/DeviceGuard/Services registry parity + tbs.dll vs WMI Win32_Tpm consistency)" "WAVE_1282_ALL OK" sh -c '
+    set -e
+    o0=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1282_reg_tpm_consistency.exe)
+    echo "$o0" | grep -q "WAVE_1282_REG_TPM_CONSISTENCY OK"
+    td=$(mktemp -d)
+    trap "rm -rf \"$td\"" EXIT
+    # Absent TPM under mock FP root
+    o1=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_FP_ROOT="$td" ../titania wave_1282_reg_tpm_consistency.exe --expect-tpm 0)
+    echo "$o1" | grep -q "WAVE_1282_REG_TPM_CONSISTENCY OK"
+    # Present TPM 2.0 under mock FP root
+    mkdir -p "$td/sys/class/tpm/tpm0/ppi"
+    printf "2\n" > "$td/sys/class/tpm/tpm0/tpm_version_major"
+    printf "1\n" > "$td/sys/class/tpm/tpm0/enabled"
+    printf "1\n" > "$td/sys/class/tpm/tpm0/active"
+    printf "1\n" > "$td/sys/class/tpm/tpm0/owned"
+    printf "1.3\n" > "$td/sys/class/tpm/tpm0/ppi/version"
+    o2=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_FP_ROOT="$td" ../titania wave_1282_reg_tpm_consistency.exe --expect-tpm 2)
+    echo "$o2" | grep -q "WAVE_1282_REG_TPM_CONSISTENCY OK"
+    # Present TPM 1.2 under mock FP root
+    printf "1\n" > "$td/sys/class/tpm/tpm0/tpm_version_major"
+    o3=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_FP_ROOT="$td" ../titania wave_1282_reg_tpm_consistency.exe --expect-tpm 1)
+    echo "$o3" | grep -q "WAVE_1282_REG_TPM_CONSISTENCY OK"
+    echo "WAVE_1282_ALL OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

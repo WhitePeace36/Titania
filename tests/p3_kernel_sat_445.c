@@ -1227,14 +1227,23 @@ static void test_satellites(void)
     if (mtbs) {
         typedef UINT32 (WINAPI *pTbsCreate)(const UINT32 *, void **);
         typedef UINT32 (WINAPI *pTbsInfo)(UINT32, void *);
+        typedef BOOL   (WINAPI *pTbsPresent)(void);
         typedef HRESULT (WINAPI *pDevId)(WCHAR *, ULONG, ULONG *, BOOL *);
-        pTbsCreate fCr = (pTbsCreate)must_proc(mtbs, "tbs", "Tbsi_Context_Create");
-        pTbsInfo   fIn = (pTbsInfo)must_proc(mtbs, "tbs", "Tbsi_GetDeviceInfo");
-        pDevId     fId = (pDevId)must_proc(mtbs, "tbs", "GetDeviceIDString");
+        pTbsCreate  fCr = (pTbsCreate)must_proc(mtbs, "tbs", "Tbsi_Context_Create");
+        pTbsInfo    fIn = (pTbsInfo)must_proc(mtbs, "tbs", "Tbsi_GetDeviceInfo");
+        pTbsPresent fPr = (pTbsPresent)must_proc(mtbs, "tbs", "Tbsi_Is_Tpm_Present");
+        pDevId      fId = (pDevId)must_proc(mtbs, "tbs", "GetDeviceIDString");
         UINT32 ver = 1; void *ctx = NULL;
         CHECK(fCr(&ver, &ctx) == 0x8028400Fu /* TBS_E_TPM_NOT_FOUND */, "Tbsi_Context_Create");
-        BYTE tinfo[16] = {0};
-        CHECK(fIn(16, tinfo) == 0x8028400Fu, "Tbsi_GetDeviceInfo");
+        UINT32 tinfo[4] = {0};
+        BOOL present = fPr();
+        UINT32 rinfo = fIn(16, tinfo);
+        if (present) {
+            CHECK(rinfo == 0u && tinfo[0] == 1u && (tinfo[1] == 1u || tinfo[1] == 2u) && tinfo[2] == 1u,
+                  "Tbsi_GetDeviceInfo (present)");
+        } else {
+            CHECK(rinfo == 0x8028400Fu, "Tbsi_GetDeviceInfo (absent)");
+        }
         ULONG rlen = 99; BOOL prot = TRUE;
         CHECK(fId(NULL, 0, &rlen, &prot) == (HRESULT)0x8028400Fu && !prot && rlen == 0, "GetDeviceIDString");
     }

@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/filetime.h"
+#include "util/secureboot.h"
 #include "fingerprint.h"
 #include "skeleton.h"
 #include "nls.h"
@@ -1590,6 +1591,11 @@ void seed_volatile(Key *m)
     for (auto &v : bv.sz) set_sz(bios, v.first, v.second);
     set_dword(bios, u"BiosMajorRelease", bv.major); set_dword(bios, u"BiosMinorRelease", bv.minor);
     set_dword(bios, u"ECFirmwareMajorRelease", 0xFF); set_dword(bios, u"ECFirmwareMinorRelease", 0xFF);   /* none (SMBIOS type 0) */
+    /* SecureBoot\State: volatile key under ControlSet001\Control matching NtQuerySystemInformation(cls=145); keep parents persistent */
+    Key *sb_parent = walk(m, u"System\\ControlSet001\\Control\\SecureBoot", true, nullptr, false, false);
+    Key *sb_state = child(sb_parent, u"State", true, nullptr, true, false);
+    if (!has(sb_state, u"UEFISecureBootEnabled"))
+        set_dword(sb_state, u"UEFISecureBootEnabled", tt_efi_secureboot_enabled());
     reg.loading = was;
 }
 void migrate_wow64();

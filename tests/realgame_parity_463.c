@@ -1039,7 +1039,20 @@ static void test_tbs_eat_and_apis(void)
     CHECK(fOwner((void *)1, 1, res, &rlen) == TBS_E_INVALID_CTX, "Tbsi_Get_OwnerAuth -> INVALID_CONTEXT");
     CHECK(fRevoke() == TBS_E_TPM_NOT_FND, "Tbsi_Revoke_Attestation -> TPM_NOT_FOUND");
     CHECK(fWinKey(0) == TBS_E_TPM_NOT_FND, "Tbsi_Create_Windows_Key -> TPM_NOT_FOUND");
-    CHECK(fIsPres() == FALSE, "Tbsi_Is_Tpm_Present -> FALSE");
+    {
+        typedef UINT32 (WINAPI *pGetDevInfo)(UINT32, void *);
+        pGetDevInfo fDevInfo = (pGetDevInfo)(void *)GetProcAddress(tbs, "Tbsi_GetDeviceInfo");
+        BOOL tpm_present = fIsPres();
+        UINT32 dinfo[4] = { 0 };
+        UINT32 di_rc = fDevInfo ? fDevInfo(sizeof dinfo, dinfo) : 0xFFFFFFFFu;
+        CHECK(tpm_present == FALSE || tpm_present == TRUE, "Tbsi_Is_Tpm_Present -> BOOL");
+        if (tpm_present) {
+            CHECK(di_rc == 0u && dinfo[0] == 1u && (dinfo[1] == 1u || dinfo[1] == 2u) && dinfo[2] == 1u,
+                  "Tbsi_GetDeviceInfo agrees with Tbsi_Is_Tpm_Present == TRUE");
+        } else {
+            CHECK(di_rc == TBS_E_TPM_NOT_FND, "Tbsi_GetDeviceInfo agrees with Tbsi_Is_Tpm_Present == FALSE");
+        }
+    }
     UINT32 dlen = 77; BOOL prot = TRUE;
     CHECK(fDevId(NULL, 0, &dlen, &prot) == (HRESULT)TBS_E_TPM_NOT_FND && dlen == 0 && !prot, "GetDeviceID -> TPM_NOT_FOUND");
     dlen = 88; prot = TRUE;
