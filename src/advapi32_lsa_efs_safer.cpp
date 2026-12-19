@@ -39,6 +39,8 @@
  *      InstallApplication, UninstallApplication
  */
 #include "security_internal.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -134,15 +136,6 @@ static std::u16string to_lower_u16(const std::u16string &s)
 {
     std::u16string r = s;
     for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    return r;
-}
-
-static std::u16string ascii_to_u16(const char *s)
-{
-    std::u16string r;
-    if (!s) return r;
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
-        r.push_back((char16_t)*p);
     return r;
 }
 
@@ -383,37 +376,8 @@ static bool read_lsa_us(const LSA_US_ *us_in, std::u16string &out, bool allow_em
     return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
-static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out.resize(len);
-    if (len > 0) memcpy(out.data(), s, len * sizeof(WCHAR));
-    return true;
-}
-
-static bool safe_read_astr(const char *s, size_t max_chars, std::string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &len) || len >= max_chars) return false;
-    out.assign(s, len);
-    return true;
-}
-
-static bool acp_to_u16(const std::string &a, std::u16string &out)
-{
-    out.clear();
-    if (a.empty()) return true;
-    int need = tt_acp_to_utf16(a.c_str(), (int)a.size(), nullptr, 0);
-    if (need < 0) return false;
-    out.resize((size_t)need);
-    if (need > 0) tt_acp_to_utf16(a.c_str(), (int)a.size(), (WCHAR *)out.data(), need);
-    return true;
-}
+static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(s, out, max_chars); }
+static bool safe_read_astr(const char *s, size_t max_chars, std::string &out) { return tt_read_guest_astr(s, out, max_chars); }
 
 static LSA_US_ *alloc_lsa_us(const std::u16string &s)
 {
@@ -1590,13 +1554,13 @@ static WINAPI LONG tt_LsaGetRemoteUserName(LSA_US_ *system, LSA_US_ **user_out, 
         if (!read_lsa_us(system, sys, true, &st)) return st;
     }
 
-    std::u16string uname = ascii_to_u16(tt_user_name());
+    std::u16string uname = tt_ascii_to_u16(tt_user_name());
     LSA_US_ *u_blk = alloc_lsa_us(uname);
     if (!u_blk) return ST_NO_MEMORY_;
 
     if (domain_out) {
         std::string comp = tt_fp::host_computer_name();
-        LSA_US_ *d_blk = alloc_lsa_us(ascii_to_u16(comp.c_str()));
+        LSA_US_ *d_blk = alloc_lsa_us(tt_ascii_to_u16(comp.c_str()));
         if (!d_blk) {
             tt_heap_free(u_blk);
             return ST_NO_MEMORY_;
@@ -1889,7 +1853,7 @@ static WINAPI BOOL tt_LogonUserExA(const char *user, const char *dom, const char
         return FALSE;
     }
     std::u16string wu, wd, wp;
-    if (!acp_to_u16(au, wu) || (dom && !acp_to_u16(ad, wd)) || (pw && !acp_to_u16(ap, wp))) {
+    if (!tt_acp_to_u16(au, wu) || (dom && !tt_acp_to_u16(ad, wd)) || (pw && !tt_acp_to_u16(ap, wp))) {
         if (!ap.empty()) explicit_bzero(ap.data(), ap.size());
         if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(char16_t));
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -1920,7 +1884,7 @@ static WINAPI BOOL tt_CredRenameA(const char *old_target, const char *new_target
         return FALSE;
     }
     std::u16string wo, wn;
-    if (!acp_to_u16(ao, wo) || !acp_to_u16(an, wn)) {
+    if (!tt_acp_to_u16(ao, wo) || !tt_acp_to_u16(an, wn)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -1942,7 +1906,7 @@ static WINAPI DWORD tt_MSChapSrvChangePassword(WCHAR *server_name, WCHAR *user_n
         if (!tt_mem_readable(lm_old_owf, 16) || !tt_mem_readable(lm_new_owf, 16)) return ERR_NOACCESS_;
     }
 
-    std::u16string cur = to_lower_u16(ascii_to_u16(tt_user_name()));
+    std::u16string cur = to_lower_u16(tt_ascii_to_u16(tt_user_name()));
     if (to_lower_u16(usr) != cur) return ERR_NO_SUCH_USER_;
     return ERR_WRONG_PASSWORD_;
 }
@@ -1965,7 +1929,7 @@ static WINAPI DWORD tt_MSChapSrvChangePassword2(WCHAR *server_name, WCHAR *user_
             return ERR_NOACCESS_;
     }
 
-    std::u16string cur = to_lower_u16(ascii_to_u16(tt_user_name()));
+    std::u16string cur = to_lower_u16(tt_ascii_to_u16(tt_user_name()));
     if (to_lower_u16(usr) != cur) return ERR_NO_SUCH_USER_;
     return ERR_WRONG_PASSWORD_;
 }

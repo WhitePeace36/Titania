@@ -3,6 +3,7 @@
  * SSO credential persistence, and SSPI credential prompt APIs.
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -118,15 +119,7 @@ struct CredUiState {
 
 CredUiState &credui_state() { static CredUiState s; return s; }
 
-static bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_chars)
-{
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
-    out.assign((const char16_t *)p, n);
-    return true;
-}
+static bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_chars) { return tt_read_guest_wstr(p, out, max_chars, true); }
 
 static bool read_guest_astr_u16(const char *p, std::u16string &out, size_t max_chars)
 {

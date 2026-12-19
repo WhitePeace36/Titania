@@ -11,6 +11,7 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
+#include "guest_probe.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -253,14 +254,6 @@ static inline bool probe_qi_args(const GUID &iid, void **out, GUID *copy_iid)
     return true;
 }
 
-static inline bool probe_com_ptr(const void *p)
-{
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    return vtbl && tt_mem_readable(vtbl, 3 * sizeof(void *));
-}
-
 template <class T>
 static std::shared_ptr<T> make_com_shared(T *p, bool addref = true)
 {
@@ -298,7 +291,7 @@ static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
         tmp.pbFormat = nullptr;
     }
     if (tmp.pUnk) {
-        if (!probe_com_ptr(tmp.pUnk)) {
+        if (!tt_probe_com_iface(tmp.pUnk)) {
             if (fmt_copy) tt_heap_free(fmt_copy);
             return E_POINTER;
         }
@@ -333,15 +326,7 @@ static inline bool safe_double_to_reftime(double t, REFERENCE_TIME *out)
     return true;
 }
 
-static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out)
-{
-    if (!s || !out) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len)) return false;
-    if (len >= max_chars) return false;
-    out->assign((const char16_t *)s, len);
-    return true;
-}
+static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out) { return out && tt_read_guest_wstr(s, *out, max_chars); }
 
 static std::u16string guid_to_u16(const GUID &g)
 {
@@ -2139,7 +2124,7 @@ public:
     {
         if (!other) return E_INVALIDARG;
         if (other == this) return S_OK;
-        if (!probe_com_ptr(other)) return E_POINTER;
+        if (!tt_probe_com_iface(other)) return E_POINTER;
         WCHAR *dn = nullptr;
         HRESULT hr = other->GetDisplayName(nullptr, nullptr, &dn);
         if (hr < 0 || !dn) return S_FALSE;
@@ -4372,7 +4357,7 @@ public:
     HRESULT WINAPI InitNew() override { return S_OK; }
     HRESULT WINAPI Load(IPropertyBag_ *bag, tt::IUnknown *err) override
     {
-        if (!probe_com_ptr(bag)) return E_POINTER;
+        if (!tt_probe_com_iface(bag)) return E_POINTER;
         if (prop_name_) {
             VARIANT v;
             tt_VariantInit(&v);
@@ -4392,7 +4377,7 @@ public:
     }
     HRESULT WINAPI Save(IPropertyBag_ *bag, BOOL, BOOL) override
     {
-        if (!probe_com_ptr(bag)) return E_POINTER;
+        if (!tt_probe_com_iface(bag)) return E_POINTER;
         return S_OK;
     }
 };
@@ -6519,7 +6504,7 @@ public:
     HRESULT WINAPI PrepareSurface(DWORD_PTR, void *, DWORD) override { return S_OK; }
     HRESULT WINAPI AdviseNotify(tt::IUnknown *n) override
     {
-        if (n && !probe_com_ptr(n)) return E_POINTER;
+        if (n && !tt_probe_com_iface(n)) return E_POINTER;
         std::shared_ptr<tt::IUnknown> next = make_com_shared(n);
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&lock_);
@@ -7220,7 +7205,7 @@ public:
 
     HRESULT WINAPI Init(BOOL bSupportRendering, IPin_ *pPin) override
     {
-        if (!probe_com_ptr(pPin)) return E_POINTER;
+        if (!tt_probe_com_iface(pPin)) return E_POINTER;
         std::shared_ptr<IPin_> next = make_com_shared(pPin);
         std::shared_ptr<IPin_> old;
         pthread_mutex_lock(&lock_);
@@ -7939,7 +7924,7 @@ public:
     HRESULT WINAPI Connect(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
     HRESULT WINAPI ReceiveConnection(IPin_ *conn, const AM_MEDIA_TYPE *mt) override
     {
-        if (!conn || !mt || !probe_com_ptr(conn) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (!conn || !mt || !tt_probe_com_iface(conn) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (major_ == MEDIATYPE_Video) {
             if (check_video_mt(mt, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         } else if (mt->majortype != major_) {
@@ -8211,7 +8196,7 @@ ULONG WINAPI AMStreamMemInput::AddRef() { return pin_->AddRef(); }
 ULONG WINAPI AMStreamMemInput::Release() { return pin_->Release(); }
 HRESULT WINAPI AMStreamMemInput::Receive(IMediaSample_ *s)
 {
-    if (!s || !probe_com_ptr(s)) return E_POINTER;
+    if (!s || !tt_probe_com_iface(s)) return E_POINTER;
     return pin_->is_audio() ? pin_->receive_audio(s) : pin_->receive_video(s);
 }
 HRESULT WINAPI AMStreamMemInput::GetAllocator(IMemAllocator_ **out)
@@ -8227,7 +8212,7 @@ HRESULT WINAPI AMStreamMemInput::GetAllocator(IMemAllocator_ **out)
 }
 HRESULT WINAPI AMStreamMemInput::NotifyAllocator(IMemAllocator_ *a, BOOL)
 {
-    if (!a || !probe_com_ptr(a)) return E_POINTER;
+    if (!a || !tt_probe_com_iface(a)) return E_POINTER;
     std::shared_ptr<IMemAllocator_> next = (a == pin_->stream_alloc_) ? std::shared_ptr<IMemAllocator_>() : make_com_shared(a);
     std::shared_ptr<IMemAllocator_> old;
     pthread_mutex_lock(pin_->lock_);
@@ -8398,7 +8383,7 @@ public:
         (void)dwFlags;
         if (!ppSample || !tt_mem_writable(ppSample, sizeof(*ppSample))) return E_POINTER;
         *ppSample = nullptr;
-        if (!probe_com_ptr(pAudioData)) return E_POINTER;
+        if (!tt_probe_com_iface(pAudioData)) return E_POINTER;
         auto *s = new (std::nothrow) AudioStreamSampleImpl(this, &pin_, pAudioData);
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
@@ -8822,7 +8807,7 @@ public:
     HRESULT WINAPI SetFormat(const void *pDesc, tt::IUnknown *pPal) override
     {
         if (!pDesc || !tt_mem_readable(pDesc, 4)) return E_POINTER;
-        if (pPal && !probe_com_ptr(pPal)) return E_POINTER;
+        if (pPal && !tt_probe_com_iface(pPal)) return E_POINTER;
         DWORD dsz = 0;
         memcpy(&dsz, pDesc, sizeof(DWORD));
         constexpr DWORD kMinDdsd = (TT_64 ? 120u : 108u);
@@ -8872,7 +8857,7 @@ public:
     }
     HRESULT WINAPI SetDirectDraw(tt::IUnknown *pDD) override
     {
-        if (pDD && !probe_com_ptr(pDD)) return E_POINTER;
+        if (pDD && !tt_probe_com_iface(pDD)) return E_POINTER;
         std::shared_ptr<tt::IUnknown> next;
         if (pDD) {
             static const GUID IID_IDirectDraw_l = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
@@ -8892,7 +8877,7 @@ public:
         if (!ppSample || !tt_mem_writable(ppSample, sizeof(*ppSample))) return E_POINTER;
         *ppSample = nullptr;
         if (!pSurface && pRect) return E_INVALIDARG;
-        if (pSurface && !probe_com_ptr(pSurface)) return E_POINTER;
+        if (pSurface && !tt_probe_com_iface(pSurface)) return E_POINTER;
         RECT rc{ 0, 0, 0, 0 };
         bool has_rc = false;
         if (pRect) {
@@ -9257,7 +9242,7 @@ public:
     }
     HRESULT WINAPI SetSyncSource(IReferenceClock_ *c) override
     {
-        if (c && !probe_com_ptr(c)) return E_POINTER;
+        if (c && !tt_probe_com_iface(c)) return E_POINTER;
         std::shared_ptr<IReferenceClock_> next = make_com_shared(c);
         std::shared_ptr<IReferenceClock_> old;
         pthread_mutex_lock(&lock_);
@@ -9394,7 +9379,7 @@ public:
 
     HRESULT WINAPI AddMediaStream(IAMMediaStream_ *pAMMediaStream) override
     {
-        if (!probe_com_ptr(pAMMediaStream)) return E_POINTER;
+        if (!tt_probe_com_iface(pAMMediaStream)) return E_POINTER;
         std::shared_ptr<IAMMediaStream_> sp = make_com_shared(pAMMediaStream);
         pthread_mutex_lock(&lock_);
         streams_.push_back(sp);
@@ -9765,7 +9750,7 @@ public:
     {
         if (StreamType != STREAMTYPE_READ_ && StreamType != STREAMTYPE_WRITE_ && StreamType != STREAMTYPE_TRANSFORM_)
             return E_INVALIDARG;
-        if (pFilterGraph && !probe_com_ptr(pFilterGraph)) return E_POINTER;
+        if (pFilterGraph && !tt_probe_com_iface(pFilterGraph)) return E_POINTER;
         std::shared_ptr<IGraphBuilder_> g;
         if (pFilterGraph) {
             g = make_com_shared(pFilterGraph);
@@ -9876,7 +9861,7 @@ public:
             if (!tt_mem_writable(ppNewStream, sizeof(*ppNewStream))) return E_POINTER;
             *ppNewStream = nullptr;
         }
-        if (pStreamObject && !probe_com_ptr(pStreamObject)) return E_POINTER;
+        if (pStreamObject && !tt_probe_com_iface(pStreamObject)) return E_POINTER;
         if (!PurposeId || !tt_mem_readable(PurposeId, sizeof(GUID))) return E_POINTER;
         GUID purpose{};
         memcpy(&purpose, PurposeId, sizeof(GUID));
@@ -10851,7 +10836,7 @@ public:
 
     HRESULT WINAPI SetFiltergraph(IGraphBuilder_ *pfg) override
     {
-        if (!probe_com_ptr(pfg)) return E_POINTER;
+        if (!tt_probe_com_iface(pfg)) return E_POINTER;
         std::shared_ptr<IGraphBuilder_> next = make_com_shared(pfg);
         pthread_mutex_lock(&lock_);
         if (graph_) {
@@ -10968,7 +10953,7 @@ public:
         static const GUID kLOOK_DOWNSTREAM_ONLY = { 0xac798be1, 0x98e3, 0x11d1, { 0xb3, 0xf1, 0x00, 0xaa, 0x00, 0x37, 0x61, 0xc5 } };
         GUID g{};
         if (!probe_qi_args(riid, ppint, &g)) return E_POINTER;
-        if (!probe_com_ptr(pf)) return E_POINTER;
+        if (!tt_probe_com_iface(pf)) return E_POINTER;
         if (pCategory && !tt_mem_readable(pCategory, sizeof(GUID))) return E_POINTER;
         if (pType && !tt_mem_readable(pType, sizeof(GUID))) return E_POINTER;
         GUID cat{};
@@ -11071,11 +11056,11 @@ public:
     HRESULT WINAPI RenderStream(const GUID *pCategory, const GUID *pType, tt::IUnknown *pSource,
                                 IBaseFilter_ *pfCompressor, IBaseFilter_ *pfRenderer) override
     {
-        if (!probe_com_ptr(pSource)) return E_POINTER;
+        if (!tt_probe_com_iface(pSource)) return E_POINTER;
         if (pCategory && !tt_mem_readable(pCategory, sizeof(GUID))) return E_POINTER;
         if (pType && !tt_mem_readable(pType, sizeof(GUID))) return E_POINTER;
-        if (pfCompressor && !probe_com_ptr(pfCompressor)) return E_POINTER;
-        if (pfRenderer && !probe_com_ptr(pfRenderer)) return E_POINTER;
+        if (pfCompressor && !tt_probe_com_iface(pfCompressor)) return E_POINTER;
+        if (pfRenderer && !tt_probe_com_iface(pfRenderer)) return E_POINTER;
         std::shared_ptr<IGraphBuilder_> g;
         HRESULT hr = ensure_graph(&g);
         if (hr < 0) return hr;
@@ -11267,7 +11252,7 @@ public:
     {
         if (!ppPin || !tt_mem_writable(ppPin, sizeof(*ppPin))) return E_POINTER;
         *ppPin = nullptr;
-        if (!probe_com_ptr(pSource)) return E_POINTER;
+        if (!tt_probe_com_iface(pSource)) return E_POINTER;
         if (pCategory && !tt_mem_readable(pCategory, sizeof(GUID))) return E_POINTER;
         if (pType && !tt_mem_readable(pType, sizeof(GUID))) return E_POINTER;
         GUID want_cat{}, want_type{};
@@ -13676,7 +13661,7 @@ public:
     }
     HRESULT WINAPI AddGroup(IAMTimelineObj_ *group) override
     {
-        if (!probe_com_ptr(group)) return E_POINTER;
+        if (!tt_probe_com_iface(group)) return E_POINTER;
         IAMTimelineGroup_ *grp = nullptr;
         if (group->QueryInterface(IID_IAMTimelineGroup_, (void **)&grp) >= 0 && grp) {
             grp->SetTimeline(this);
@@ -13979,7 +13964,7 @@ public:
     }
     HRESULT WINAPI put_Filter(tt::IUnknown *newVal) override
     {
-        if (!probe_com_ptr(newVal)) return E_POINTER;
+        if (!tt_probe_com_iface(newVal)) return E_POINTER;
         IBaseFilter_ *raw = nullptr;
         HRESULT hr = newVal->QueryInterface(IID_IBaseFilter, (void **)&raw);
         if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
@@ -14400,7 +14385,7 @@ public:
     HRESULT WINAPI ProcessInput(DWORD idx, IMediaBuffer_ *buf, DWORD, REFERENCE_TIME, REFERENCE_TIME) override
     {
         if (idx != 0) return DMO_E_INVALIDSTREAMINDEX_;
-        if (!probe_com_ptr(buf)) return E_POINTER;
+        if (!tt_probe_com_iface(buf)) return E_POINTER;
         pthread_mutex_lock(&lock_);
         bool ok = in_mt_ && out_mt_;
         pthread_mutex_unlock(&lock_);
@@ -14792,7 +14777,7 @@ public:
     }
     HRESULT WINAPI insertItem(LONG idx, IWMPMedia_ *m) override
     {
-        if (!m || !probe_com_ptr(m)) return E_POINTER;
+        if (!m || !tt_probe_com_iface(m)) return E_POINTER;
         if (idx < 0) return E_INVALIDARG;
         auto sp = make_com_shared(m);
         pthread_mutex_lock(&lock_);
@@ -14803,7 +14788,7 @@ public:
     }
     HRESULT WINAPI appendItem(IWMPMedia_ *m) override
     {
-        if (!m || !probe_com_ptr(m)) return E_POINTER;
+        if (!m || !tt_probe_com_iface(m)) return E_POINTER;
         auto sp = make_com_shared(m);
         pthread_mutex_lock(&lock_);
         items_.push_back(std::move(sp));
@@ -14915,7 +14900,7 @@ public:
     HRESULT WINAPI GetConnectionPointContainer(IConnectionPointContainer_wmp **ppCPC) override;
     HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) override
     {
-        if (!pUnkSink || !probe_com_ptr(pUnkSink)) return E_POINTER;
+        if (!pUnkSink || !tt_probe_com_iface(pUnkSink)) return E_POINTER;
         if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
         *pdwCookie = 0;
         tt::IUnknown *sink = nullptr;   /* L9: sink must support iid_ (or IDispatch for _WMPOCXEvents dispinterface) */
@@ -15603,7 +15588,7 @@ public:
             pthread_mutex_unlock(&lock_);
             return S_OK;
         }
-        if (!probe_com_ptr(p)) return E_POINTER;
+        if (!tt_probe_com_iface(p)) return E_POINTER;
         IWMPMedia_ *m = nullptr;
         if (p->QueryInterface(IID_IWMPMedia_, (void **)&m) < 0 || !m) return E_INVALIDARG;
         BSTR bu = nullptr, bn = nullptr;
@@ -15677,7 +15662,7 @@ public:
     }
     HRESULT WINAPI put_currentPlaylist(IDispatch *p) override
     {
-        if (!p || !probe_com_ptr(p)) return E_POINTER;
+        if (!p || !tt_probe_com_iface(p)) return E_POINTER;
         IWMPPlaylist_ *pl = nullptr;
         if (p->QueryInterface(IID_IWMPPlaylist_, (void **)&pl) < 0 || !pl) return E_INVALIDARG;
         std::shared_ptr<IWMPPlaylist_> sp = make_com_shared(pl, false);   /* M6: this playlist, items and all */
@@ -15992,7 +15977,7 @@ ULONG WINAPI WmpOleObjectTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI WmpOleObjectTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI WmpOleObjectTearOff::SetClientSite(tt::IUnknown *site)
 {
-    if (site && !probe_com_ptr(site)) return E_POINTER;
+    if (site && !tt_probe_com_iface(site)) return E_POINTER;
     std::shared_ptr<tt::IUnknown> next = make_com_shared(site);
     std::shared_ptr<tt::IUnknown> old;
     pthread_mutex_lock(&owner_->lock_);
@@ -16069,7 +16054,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
             if (fn_sw) fn_sw(cur_hwnd, 5 /* SW_SHOW */);
             if (verb == -1 /* OLEIVERB_SHOW */) {
                 tt::IUnknown *cs_unk = site ? site.get() : (tt::IUnknown *)active_site;
-                if (cs_unk && probe_com_ptr(cs_unk)) {
+                if (cs_unk && tt_probe_com_iface(cs_unk)) {
                     IOleInPlaceSite_wmp *ips = nullptr;
                     if (cs_unk->QueryInterface(IID_IOleInPlaceSite_, (void **)&ips) >= 0 && ips) {
                         void *frame = nullptr, *doc = nullptr;
@@ -16094,7 +16079,7 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         tt::IUnknown *cs_unk = site ? site.get() : (tt::IUnknown *)active_site;
         RECT pos_rc{ 0, 0, 192, 192 };
         if (pos_void && tt_mem_readable(pos_void, sizeof(RECT))) memcpy(&pos_rc, pos_void, sizeof(RECT));
-        if (cs_unk && probe_com_ptr(cs_unk)) {
+        if (cs_unk && tt_probe_com_iface(cs_unk)) {
             IOleInPlaceSiteWindowless_wmp *ipsw = nullptr;
             IOleInPlaceSiteEx_wmp *ipse = nullptr;
             IOleInPlaceSite_wmp *ips = nullptr;

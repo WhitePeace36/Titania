@@ -8,6 +8,7 @@
  * completing api-ms-win-core-processthreads-l1-1-4 (53 exports total).
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -101,58 +102,6 @@ struct SaveLastError {
     SaveLastError &operator=(const SaveLastError &) = delete;
 };
 
-static bool probe_read(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static bool probe_write(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
-
-static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err)
-{
-    out.clear();
-    if (!p) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
-    for (size_t i = 0; i < max_chars; i++) {
-        WCHAR ch = 0;
-        NTSTATUS st = 0;
-        if (!tt_probe_read_val(p + i, &ch, &st)) {
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
-        if (ch == 0) return true;
-        out.push_back((char16_t)ch);
-    }
-    if (err) *err = ERROR_INVALID_PARAMETER;
-    return false;
-}
-
-static bool probe_copy_astr(const char *p, std::string &out, size_t max_chars, DWORD *err)
-{
-    out.clear();
-    if (!p) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
-    for (size_t i = 0; i < max_chars; i++) {
-        char ch = 0;
-        NTSTATUS st = 0;
-        if (!tt_probe_read_val(p + i, &ch, &st)) {
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
-        if (ch == 0) return true;
-        out.push_back(ch);
-    }
-    if (err) *err = ERROR_INVALID_PARAMETER;
-    return false;
-}
-
 static bool check_process_handle(HANDLE h, DWORD want_access, DWORD *pid_out, DWORD *err_out)
 {
     if (h == (HANDLE)(LONG_PTR)-1) {
@@ -177,11 +126,11 @@ static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err_o
     out.clear();
     if (!sid) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
     BYTE hdr[8];
-    if (!probe_read(sid, sizeof hdr)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+    if (!tt_probe_read(sid, sizeof hdr)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     memcpy(hdr, sid, sizeof hdr);
     if (hdr[0] != 1 || hdr[1] > 15) { if (err_out) *err_out = ERROR_INVALID_SID_KB1; return false; }
     size_t len = 8u + 4u * (size_t)hdr[1];
-    if (!probe_read(sid, len)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+    if (!tt_probe_read(sid, len)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     out.resize(len);
     memcpy(out.data(), sid, len);
     /* Re-verify after full copy against concurrent guest mutation */
@@ -323,7 +272,7 @@ static WINAPI BOOL tt_LoadEnclaveImageW(void *lpEnclaveAddress, const WCHAR *lpI
     }
     std::u16string path;
     DWORD perr = 0;
-    if (!probe_copy_wstr(lpImageName, path, 32768u, &perr)) {
+    if (!tt_probe_copy_wstr_err(lpImageName, path, 32768u, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -338,7 +287,7 @@ static WINAPI BOOL tt_LoadEnclaveImageA(void *lpEnclaveAddress, const char *lpIm
     }
     std::string apath;
     DWORD perr = 0;
-    if (!probe_copy_astr(lpImageName, apath, 32768u, &perr)) {
+    if (!tt_probe_copy_astr_err(lpImageName, apath, 32768u, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -436,7 +385,7 @@ static BOOL set_valid_call_targets_impl(HANDLE hProcess, void *VirtualAddress, S
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(OffsetInformation, total_bytes)) {
+    if (!tt_probe_write(OffsetInformation, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -498,7 +447,7 @@ static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USH
         return FALSE;
     }
     size_t total_bytes = (size_t)NumberOfTargets * sizeof(PROCESS_DYNAMIC_EH_CONTINUATION_TARGET_);
-    if (!probe_write(Targets, total_bytes)) {
+    if (!tt_probe_write(Targets, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -540,7 +489,7 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
         return FALSE;
     }
     size_t total_bytes = (size_t)NumberOfRanges * sizeof(PROCESS_DYNAMIC_ENFORCED_ADDRESS_RANGE_);
-    if (!probe_write(Ranges, total_bytes)) {
+    if (!tt_probe_write(Ranges, total_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -599,7 +548,7 @@ static WINAPI BOOL tt_GetCachedSigningLevel(HANDLE File, ULONG *Flags, ULONG *Si
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(Flags, sizeof *Flags) || !probe_write(SigningLevel, sizeof *SigningLevel)) {
+    if (!tt_probe_write(Flags, sizeof *Flags) || !tt_probe_write(SigningLevel, sizeof *SigningLevel)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -610,16 +559,16 @@ static WINAPI BOOL tt_GetCachedSigningLevel(HANDLE File, ULONG *Flags, ULONG *Si
     ULONG tsz = 0;
     if (ThumbprintSize) {
         NTSTATUS pst = 0;
-        if (!tt_probe_read_val(ThumbprintSize, &tsz, &pst) || !probe_write(ThumbprintSize, sizeof tsz)) {
+        if (!tt_probe_read_val(ThumbprintSize, &tsz, &pst) || !tt_probe_write(ThumbprintSize, sizeof tsz)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        if (tsz && !probe_write(Thumbprint, tsz)) {
+        if (tsz && !tt_probe_write(Thumbprint, tsz)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
     }
-    if (ThumbprintAlgorithm && !probe_write(ThumbprintAlgorithm, sizeof *ThumbprintAlgorithm)) {
+    if (ThumbprintAlgorithm && !tt_probe_write(ThumbprintAlgorithm, sizeof *ThumbprintAlgorithm)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -700,7 +649,7 @@ static bool acl_find_end(ACL_KB1_ *acl, ACL_KB1_ *hdr_out, size_t *end_off_out, 
         if (err_out) *err_out = ERROR_INVALID_ACL_KB1;
         return false;
     }
-    if (!probe_write(acl, hdr.AclSize)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+    if (!tt_probe_write(acl, hdr.AclSize)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     const BYTE *base = (const BYTE *)acl;
     size_t off = sizeof(ACL_KB1_);
     for (WORD i = 0; i < hdr.AceCount; i++) {
@@ -788,7 +737,7 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
         return false;
     }
     std::u16string name;
-    if (!probe_copy_wstr(attr.Name, name, 2048u, err_out)) return false;
+    if (!tt_probe_copy_wstr_err(attr.Name, name, 2048u, err_out)) return false;
     if (name.empty()) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
 
     /* Reserve CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1 header: 16B + 4*ValueCount */
@@ -807,7 +756,7 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     case 6u: /* BOOLEAN */ {
         if (!attr.Values.pUint64) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
         size_t bytes = (size_t)attr.ValueCount * sizeof(uint64_t);
-        if (!probe_read(attr.Values.pUint64, bytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_read(attr.Values.pUint64, bytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
         std::vector<uint64_t> vals(attr.ValueCount);
         memcpy(vals.data(), attr.Values.pUint64, bytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
@@ -819,12 +768,12 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     case 3u: /* STRING */ {
         if (!attr.Values.ppString) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
         size_t pbytes = (size_t)attr.ValueCount * sizeof(WCHAR *);
-        if (!probe_read(attr.Values.ppString, pbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_read(attr.Values.ppString, pbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
         std::vector<WCHAR *> ptrs(attr.ValueCount);
         memcpy(ptrs.data(), attr.Values.ppString, pbytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
             std::u16string sv;
-            if (!probe_copy_wstr(ptrs[i], sv, 4096u, err_out)) return false;
+            if (!tt_probe_copy_wstr_err(ptrs[i], sv, 4096u, err_out)) return false;
             val_offs[i] = (DWORD)rel_out.size();
             std::vector<WCHAR> sz(sv.size() + 1, 0);
             if (!sv.empty()) memcpy(sz.data(), sv.data(), sv.size() * 2u);
@@ -835,12 +784,12 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     case 4u: /* FQBN */ {
         if (!attr.Values.pFqbn) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
         size_t fbytes = (size_t)attr.ValueCount * sizeof(CLAIM_FQBN_KB1_);
-        if (!probe_read(attr.Values.pFqbn, fbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_read(attr.Values.pFqbn, fbytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
         std::vector<CLAIM_FQBN_KB1_> fvals(attr.ValueCount);
         memcpy(fvals.data(), attr.Values.pFqbn, fbytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
             std::u16string fn;
-            if (!probe_copy_wstr(fvals[i].Name, fn, 4096u, err_out)) return false;
+            if (!tt_probe_copy_wstr_err(fvals[i].Name, fn, 4096u, err_out)) return false;
             /* Relative CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE: { DWORD64 Version; DWORD NameOffset; } */
             val_offs[i] = (DWORD)rel_out.size();
             DWORD fqbn_name_off = (DWORD)(rel_out.size() + sizeof(uint64_t) + sizeof(DWORD));
@@ -856,12 +805,12 @@ static bool serialize_resource_attr(const CLAIM_ATTRS_INFO_KB1_ *info_ptr, std::
     case 0x10u: /* OCTET_STRING */ {
         if (!attr.Values.pOctetString) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
         size_t obytes = (size_t)attr.ValueCount * sizeof(CLAIM_OCTET_KB1_);
-        if (!probe_read(attr.Values.pOctetString, obytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_read(attr.Values.pOctetString, obytes)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
         std::vector<CLAIM_OCTET_KB1_> ovals(attr.ValueCount);
         memcpy(ovals.data(), attr.Values.pOctetString, obytes);
         for (DWORD i = 0; i < attr.ValueCount; i++) {
             if (ovals[i].ValueLength > 16384u) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-            if (ovals[i].ValueLength && !probe_read(ovals[i].pValue, ovals[i].ValueLength)) {
+            if (ovals[i].ValueLength && !tt_probe_read(ovals[i].pValue, ovals[i].ValueLength)) {
                 if (err_out) *err_out = ERROR_NOACCESS;
                 return false;
             }
@@ -905,7 +854,7 @@ static WINAPI BOOL tt_AddResourceAttributeAce(ACL_KB1_ *pAcl, DWORD dwAceRevisio
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pReturnLength && !probe_write(pReturnLength, sizeof *pReturnLength)) {
+    if (pReturnLength && !tt_probe_write(pReturnLength, sizeof *pReturnLength)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -965,7 +914,7 @@ static WINAPI BOOL tt_CheckTokenCapability(HANDLE TokenHandle, void *CapabilityS
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(HasCapability, sizeof *HasCapability)) {
+    if (!tt_probe_write(HasCapability, sizeof *HasCapability)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1072,7 +1021,7 @@ static std::unordered_map<GuidKey_, ULONG_PTR, GuidHash_> g_protected_policies;
 static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
 {
     if (!p) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
-    if (!probe_read(p, 16u)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
+    if (!tt_probe_read(p, 16u)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     memcpy(&out->lo, p, 8);
     memcpy(&out->hi, (const BYTE *)p + 8, 8);
     return true;
@@ -1086,7 +1035,7 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
         tt_set_last_error(err);
         return FALSE;
     }
-    if (OldPolicyValue && !probe_write(OldPolicyValue, sizeof *OldPolicyValue)) {
+    if (OldPolicyValue && !tt_probe_write(OldPolicyValue, sizeof *OldPolicyValue)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1121,7 +1070,7 @@ static WINAPI BOOL tt_QueryProtectedPolicy(const void *PolicyGuid, ULONG_PTR *Po
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(PolicyValue, sizeof *PolicyValue)) {
+    if (!tt_probe_write(PolicyValue, sizeof *PolicyValue)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1149,7 +1098,7 @@ static WINAPI BOOL tt_GetMemoryErrorHandlingCapabilities(ULONG *Capabilities)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(Capabilities, sizeof *Capabilities)) {
+    if (!tt_probe_write(Capabilities, sizeof *Capabilities)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1168,7 +1117,7 @@ static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (!probe_read(Callback, 1u)) {
+    if (!tt_probe_read(Callback, 1u)) {
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
@@ -1226,7 +1175,7 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
     if (((uintptr_t)lpProcName >> 16) != 0) {
         std::string pname;
         DWORD perr = 0;
-        if (!probe_copy_astr(lpProcName, pname, 4096u, &perr)) {
+        if (!tt_probe_copy_astr_err(lpProcName, pname, 4096u, &perr)) {
             tt_set_last_error(perr);
             return nullptr;
         }
@@ -1247,14 +1196,14 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
     const BYTE *base = (const BYTE *)((uintptr_t)img_res & ~(uintptr_t)3);
     if (!base) return false;
     BYTE dos[64];
-    if (!probe_read(base, sizeof dos)) return false;
+    if (!tt_probe_read(base, sizeof dos)) return false;
     memcpy(dos, base, sizeof dos);
     if (dos[0] != 'M' || dos[1] != 'Z') return false;
     uint32_t e_lfanew = 0;
     memcpy(&e_lfanew, dos + 60, 4);
     if (e_lfanew < 64 || e_lfanew > 0x1000000u) return false;
     const BYTE *nt_p = rva_ptr64(base, e_lfanew);
-    if (!nt_p || !probe_read(nt_p, 26)) return false;
+    if (!nt_p || !tt_probe_read(nt_p, 26)) return false;
     BYTE nthdr[26];
     memcpy(nthdr, nt_p, sizeof nthdr);
     if (nthdr[0] != 'P' || nthdr[1] != 'E' || nthdr[2] != 0 || nthdr[3] != 0) return false;
@@ -1264,14 +1213,14 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
     if (magic != want_magic) return false;
     constexpr size_t dd_off = TT_64 ? (24u + 108u) : (24u + 92u);
     const BYTE *dd_p = rva_ptr64(nt_p, dd_off);
-    if (!dd_p || !probe_read(dd_p, 12)) return false;
+    if (!dd_p || !tt_probe_read(dd_p, 12)) return false;
     uint32_t num_dd = 0, exp_rva = 0, exp_sz = 0;
     memcpy(&num_dd, dd_p, 4);
     memcpy(&exp_rva, dd_p + 4, 4);
     memcpy(&exp_sz, dd_p + 8, 4);
     if (num_dd == 0 || !exp_rva || exp_sz < 40u) return false;
     const BYTE *ed_p = rva_ptr64(base, exp_rva);
-    if (!ed_p || !probe_read(ed_p, 40u)) return false;
+    if (!ed_p || !tt_probe_read(ed_p, 40u)) return false;
     uint32_t ord_base = 0, num_funcs = 0, num_names = 0, addr_funcs = 0, addr_names = 0, addr_ords = 0;
     memcpy(&ord_base,   ed_p + 16, 4);
     memcpy(&num_funcs,  ed_p + 20, 4);
@@ -1297,7 +1246,7 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
         if (!np || !tt_probe_read_val((const uint32_t *)np, &nrva, &pst) || !nrva) continue;
         const BYTE *sp = rva_ptr64(base, nrva);
         std::string nm;
-        if (!sp || !probe_copy_astr((const char *)sp, nm, 4096u, nullptr)) continue;
+        if (!sp || !tt_probe_copy_astr_err((const char *)sp, nm, 4096u, nullptr)) continue;
         if (nm == ord_or_name) {
             const BYTE *op = rva_ptr64(base, (uint64_t)addr_ords + (uint64_t)i * 2ull);
             uint16_t oi = 0;
@@ -1319,7 +1268,7 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
     }
     std::string dll_name;
     DWORD perr = 0;
-    if (!probe_copy_astr(lpDllName, dll_name, 512u, &perr)) {
+    if (!tt_probe_copy_astr_err(lpDllName, dll_name, 512u, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1330,7 +1279,7 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
     std::string proc_name;
     bool by_ord = (((uintptr_t)lpProcName >> 16) == 0);
     if (!by_ord) {
-        if (!probe_copy_astr(lpProcName, proc_name, 4096u, &perr)) {
+        if (!tt_probe_copy_astr_err(lpProcName, proc_name, 4096u, &perr)) {
             tt_set_last_error(perr);
             return FALSE;
         }
@@ -1441,7 +1390,7 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     if (Flags != 0 || !ParentBase || !TargetDllName) return ST_INVALID_PARAM_KB1;
     std::string target;
     DWORD perr = 0;
-    if (!probe_copy_astr(TargetDllName, target, 512u, &perr))
+    if (!tt_probe_copy_astr_err(TargetDllName, target, 512u, &perr))
         return perr == ERROR_NOACCESS ? ST_ACCESS_VIOLATION_KB1 : ST_INVALID_PARAM_KB1;
     if (target.empty()) return ST_INVALID_PARAM_KB1;
     bool wildcard = (target == "*");
@@ -1449,7 +1398,7 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     SaveLastError guard;
     const BYTE *base = (const BYTE *)ParentBase;
     BYTE dos[64];
-    if (!probe_read(base, sizeof dos)) return ST_ACCESS_VIOLATION_KB1;
+    if (!tt_probe_read(base, sizeof dos)) return ST_ACCESS_VIOLATION_KB1;
     memcpy(dos, base, sizeof dos);
     if (dos[0] != 'M' || dos[1] != 'Z') return ST_INVALID_IMAGE_KB1;
     uint32_t e_lfanew = 0;
@@ -1457,7 +1406,7 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     if (e_lfanew < 64 || e_lfanew > 0x1000000u) return ST_INVALID_IMAGE_KB1;
 
     const BYTE *nt_p = rva_ptr64(base, e_lfanew);
-    if (!nt_p || !probe_read(nt_p, 26)) return ST_ACCESS_VIOLATION_KB1;
+    if (!nt_p || !tt_probe_read(nt_p, 26)) return ST_ACCESS_VIOLATION_KB1;
     BYTE nthdr[26];
     memcpy(nthdr, nt_p, sizeof nthdr);
     if (nthdr[0] != 'P' || nthdr[1] != 'E' || nthdr[2] != 0 || nthdr[3] != 0) return ST_INVALID_IMAGE_KB1;
@@ -1469,7 +1418,7 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
     constexpr size_t dd_off = TT_64 ? (24u + 108u) : (24u + 92u);
 
     const BYTE *dd_p = rva_ptr64(nt_p, dd_off);
-    if (!dd_p || !probe_read(dd_p, 4 + 14 * 8)) return ST_OK_KB1;
+    if (!dd_p || !tt_probe_read(dd_p, 4 + 14 * 8)) return ST_OK_KB1;
     uint32_t num_dd = 0;
     memcpy(&num_dd, dd_p, 4);
     if (num_dd <= 13u) return ST_OK_KB1;
@@ -1500,14 +1449,14 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
         if (!(d.Attributes & 1u) || !d.DllNameRVA || !d.ImportAddressTableRVA || !d.ImportNameTableRVA) continue;
         const BYTE *dn_p = rva_ptr64(base, d.DllNameRVA);
         std::string dname;
-        if (!dn_p || !probe_copy_astr((const char *)dn_p, dname, 512u, nullptr)) return ST_ACCESS_VIOLATION_KB1;
+        if (!dn_p || !tt_probe_copy_astr_err((const char *)dn_p, dname, 512u, nullptr)) return ST_ACCESS_VIOLATION_KB1;
         if (!wildcard && strcasecmp(dname.c_str(), target.c_str()) != 0) continue;
 
         /* C1: probe ModuleHandleRVA slot writable before ResolveDelayLoadedAPI touches it. */
         const BYTE *slot_p = nullptr;
         if (d.ModuleHandleRVA) {
             slot_p = rva_ptr64(base, d.ModuleHandleRVA);
-            if (!slot_p || !probe_write(const_cast<BYTE *>(slot_p), sizeof(HMODULE)))
+            if (!slot_p || !tt_probe_write(const_cast<BYTE *>(slot_p), sizeof(HMODULE)))
                 return ST_ACCESS_VIOLATION_KB1;
         }
         const BYTE *iat_p = rva_ptr64(base, d.ImportAddressTableRVA);
@@ -1520,12 +1469,12 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
             if (!ep || !tt_probe_read_val((const ULONG_PTR *)ep, &entry, &pst)) return ST_ACCESS_VIOLATION_KB1;
             if (entry == 0) break;
             const BYTE *tp = rva_ptr64(iat_p, (uint64_t)j * sizeof(void *));
-            if (!tp || !probe_write(const_cast<BYTE *>(tp), sizeof(void *))) return ST_ACCESS_VIOLATION_KB1;
+            if (!tp || !tt_probe_write(const_cast<BYTE *>(tp), sizeof(void *))) return ST_ACCESS_VIOLATION_KB1;
             /* C1: probe IMAGE_IMPORT_BY_NAME string before ResolveDelayLoadedAPI reads it. */
             if (!(entry & ORD_BIT)) {
                 const BYTE *name_p = rva_ptr64(base, (uint64_t)(DWORD)entry + 2ull);
                 std::string sym_name;
-                if (!name_p || !probe_copy_astr((const char *)name_p, sym_name, 4096u, nullptr))
+                if (!name_p || !tt_probe_copy_astr_err((const char *)name_p, sym_name, 4096u, nullptr))
                     return ST_ACCESS_VIOLATION_KB1;
             }
             pRDLA(ParentBase, dp, nullptr, nullptr, iat + j, 0);
@@ -1543,11 +1492,11 @@ static WINAPI void *tt_DelayLoadFailureHookLookup(const char *pszDllName, const 
 {
     if (!pszDllName || !pszProcName) return nullptr;
     std::string dll;
-    if (!probe_copy_astr(pszDllName, dll, 512u, nullptr) || dll.empty()) return nullptr;
+    if (!tt_probe_copy_astr_err(pszDllName, dll, 512u, nullptr) || dll.empty()) return nullptr;
     bool by_ord = (((uintptr_t)pszProcName >> 16) == 0);
     std::string proc;
     if (!by_ord) {
-        if (!probe_copy_astr(pszProcName, proc, 4096u, nullptr) || proc.empty()) return nullptr;
+        if (!tt_probe_copy_astr_err(pszProcName, proc, 4096u, nullptr) || proc.empty()) return nullptr;
     }
     typedef void *(WINAPI *dlfh_t)(const char *, const char *);
     static void *s_dlfh = nullptr;
@@ -1566,7 +1515,7 @@ static WINAPI BOOL tt_IsProcessCritical(HANDLE hProcess, BOOL *Critical)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(Critical, sizeof *Critical)) {
+    if (!tt_probe_write(Critical, sizeof *Critical)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1596,7 +1545,7 @@ static WINAPI BOOL tt_QueryProcessAffinityUpdateMode(HANDLE hProcess, DWORD *lpd
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(lpdwFlags, sizeof *lpdwFlags)) {
+    if (!tt_probe_write(lpdwFlags, sizeof *lpdwFlags)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1624,7 +1573,7 @@ static WINAPI BOOL tt_GetProcessorSystemCycleTime(USHORT Group, SYS_PROC_CYCLE_T
     }
     DWORD cap = 0;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_val(ReturnedLength, &cap, &pst) || !probe_write(ReturnedLength, sizeof cap)) {
+    if (!tt_probe_read_val(ReturnedLength, &cap, &pst) || !tt_probe_write(ReturnedLength, sizeof cap)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1640,7 +1589,7 @@ static WINAPI BOOL tt_GetProcessorSystemCycleTime(USHORT Group, SYS_PROC_CYCLE_T
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!probe_write(Buffer, need)) {
+    if (!tt_probe_write(Buffer, need)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1677,7 +1626,7 @@ static WINAPI BOOL tt_SetFileIoOverlappedRange(HANDLE FileHandle, BYTE *Overlapp
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(OverlappedRangeStart, Length)) {
+    if (!tt_probe_write(OverlappedRangeStart, Length)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1766,7 +1715,7 @@ static WINAPI HRESULT tt_EncodeRemotePointer(HANDLE ProcessHandle, void *Ptr, vo
 {
     SaveLastError guard;
     if (!EncodedPtr) return E_POINTER;
-    if (!probe_write(EncodedPtr, sizeof *EncodedPtr)) return E_POINTER;
+    if (!tt_probe_write(EncodedPtr, sizeof *EncodedPtr)) return E_POINTER;
     DWORD pid = 0, perr = 0;
     if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
         return HR_FROM_WIN32(perr);
@@ -1788,7 +1737,7 @@ static WINAPI HRESULT tt_DecodeRemotePointer(HANDLE ProcessHandle, void *Ptr, vo
 {
     SaveLastError guard;
     if (!DecodedPtr) return E_POINTER;
-    if (!probe_write(DecodedPtr, sizeof *DecodedPtr)) return E_POINTER;
+    if (!tt_probe_write(DecodedPtr, sizeof *DecodedPtr)) return E_POINTER;
     DWORD pid = 0, perr = 0;
     if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
         return HR_FROM_WIN32(perr);
@@ -1848,7 +1797,7 @@ static WINAPI BOOL tt_GetOsSafeBootMode(DWORD *Flags)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(Flags, sizeof *Flags)) {
+    if (!tt_probe_write(Flags, sizeof *Flags)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1863,7 +1812,7 @@ static WINAPI BOOL tt_GetOsManufacturingMode(BOOL *pbEnabled)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(pbEnabled, sizeof *pbEnabled)) {
+    if (!tt_probe_write(pbEnabled, sizeof *pbEnabled)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1909,7 +1858,7 @@ static WINAPI HRESULT tt_IsDeveloperModeEnabled(BOOL *isEnabled)
 {
     SaveLastError guard;
     if (!isEnabled) return E_INVALIDARG;
-    if (!probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
+    if (!tt_probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
     BOOL res = dev_mode_enabled_impl() ? TRUE : FALSE;
     memcpy(isEnabled, &res, sizeof res);
     return S_OK;
@@ -1919,7 +1868,7 @@ static WINAPI HRESULT tt_IsDeveloperModePolicyApplied(BOOL *isPolicyApplied)
 {
     SaveLastError guard;
     if (!isPolicyApplied) return E_INVALIDARG;
-    if (!probe_write(isPolicyApplied, sizeof *isPolicyApplied)) return E_POINTER;
+    if (!tt_probe_write(isPolicyApplied, sizeof *isPolicyApplied)) return E_POINTER;
     BOOL res = FALSE;
     memcpy(isPolicyApplied, &res, sizeof res);
     return S_OK;
@@ -1935,7 +1884,7 @@ static WINAPI HRESULT tt_IsSideloadingEnabled(BOOL *isEnabled)
 {
     SaveLastError guard;
     if (!isEnabled) return E_INVALIDARG;
-    if (!probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
+    if (!tt_probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
     int st = g_sideload_state.load(std::memory_order_acquire);
     BOOL res = TRUE; /* Enabled by default on Windows 10 2004+ / Windows 11 */
     if (st >= 0) {
@@ -1954,7 +1903,7 @@ static WINAPI HRESULT tt_IsSideloadingPolicyApplied(BOOL *isPolicyApplied)
 {
     SaveLastError guard;
     if (!isPolicyApplied) return E_INVALIDARG;
-    if (!probe_write(isPolicyApplied, sizeof *isPolicyApplied)) return E_POINTER;
+    if (!tt_probe_write(isPolicyApplied, sizeof *isPolicyApplied)) return E_POINTER;
     BOOL res = FALSE;
     memcpy(isPolicyApplied, &res, sizeof res);
     return S_OK;
@@ -1970,7 +1919,7 @@ static WINAPI HRESULT tt_SharedLocalIsEnabled(BOOL *isEnabled)
 {
     SaveLastError guard;
     if (!isEnabled) return E_INVALIDARG;
-    if (!probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
+    if (!tt_probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
     BOOL res = FALSE;
     memcpy(isEnabled, &res, sizeof res);
     return S_OK;
@@ -1993,7 +1942,7 @@ static WINAPI BOOL tt_GetIsEdpEnabled(void)
 static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *context, void **subscription)
 {
     if (!callback || !subscription) return ERROR_INVALID_PARAMETER;
-    if (!probe_read(callback, 1u) || !probe_write(subscription, sizeof *subscription))
+    if (!tt_probe_read(callback, 1u) || !tt_probe_write(subscription, sizeof *subscription))
         return ERROR_NOACCESS;
     uintptr_t h = 0;
     {

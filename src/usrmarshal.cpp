@@ -12,6 +12,7 @@
 #include "oleauto.h"
 #include "istream.h"
 #include "ndr.h"
+#include "guest_probe.h"
 #include <pthread.h>
 #include <unordered_set>
 #include <vector>
@@ -29,11 +30,7 @@ static __attribute__((noinline)) void raise(DWORD code)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(code, 0, 0, nullptr);
 }
-static __attribute__((noinline)) void raise_av(const void *addr)
-{
-    ULONG_PTR info[2] = { 0, (ULONG_PTR)addr };
-    ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(STATUS_ACCESS_VIOLATION_, 0, 2, info);
-}
+static __attribute__((noinline)) void raise_av(const void *addr) { tt_raise_av(false, addr); }
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 ULONG flags_val(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? *flags : 0u; }
 DWORD ctx_of(const ULONG *flags) { return flags_val(flags) & 0xFFFFu; }

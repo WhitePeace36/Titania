@@ -3,6 +3,7 @@
  * Trusted Domain, SAFER, EFS raw backup/restore, WCT, and SHA-1/MD4 APIs.
  */
 #include "security_internal.h"
+#include "str_conv.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <dirent.h>
@@ -111,14 +112,6 @@ static bool read_lsa_us(const LSA_US_ *src, std::u16string &out, bool allow_empt
     return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
-static std::u16string utf8_to_u16(const char *s)
-{
-    if (!s) return {};
-    tt::U16 w(s);
-    const WCHAR *p = w.c_str();
-    return p ? std::u16string((const char16_t *)p, tt_wcslen(p)) : std::u16string();
-}
-
 static std::u16string get_computer_name_u16()
 {
     WCHAR buf[64] = {};
@@ -126,7 +119,7 @@ static std::u16string get_computer_name_u16()
     auto fn = api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
     if (fn && fn(buf, &n) && n > 0) return std::u16string((const char16_t *)buf, n);
     std::string cn = tt_fp::computer_name();
-    if (!cn.empty()) return utf8_to_u16(cn.c_str());
+    if (!cn.empty()) return tt_utf8_to_u16(cn.c_str());
     return u"DESKTOP-PC";
 }
 
@@ -1671,7 +1664,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
                             if (work.size() >= 4096) break;
                             std::u16string child = cur;
                             if (!child.empty() && child.back() != u'\\' && child.back() != u'/') child.push_back(u'\\');
-                            child += utf8_to_u16(de->d_name);
+                            child += tt_utf8_to_u16(de->d_name);
                             work.push_back(std::move(child));
                         }
                         closedir(d);
@@ -2319,7 +2312,7 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
             mapped_cnt++;
         } else {
             char *ss = sid_string(s);
-            if (ss) { items[i].name = utf8_to_u16(ss); free(ss); }
+            if (ss) { items[i].name = tt_utf8_to_u16(ss); free(ss); }
         }
     }
     lsa_assign_domains(items, doms);
@@ -3820,7 +3813,7 @@ static bool darwin_decode_b85_guid(const char16_t *s, std::u16string &out_guid)
     snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
              d1, (unsigned)d2, (unsigned)d3,
              raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-    out_guid = utf8_to_u16(buf);
+    out_guid = tt_utf8_to_u16(buf);
     return true;
 }
 

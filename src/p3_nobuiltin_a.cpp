@@ -9,6 +9,8 @@
  *   5. odbcbcp.dll  (28 exports): SQL Server ODBC Bulk Copy Program (BCP) & server enum.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "com.h"
 #include "nls.h"
 #include <errno.h>
@@ -31,19 +33,12 @@
 #include <vector>
 
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* Exported globals for wdscore.dll (non-code data exports in synthetic PE EAT). */
 static HMODULE g_wdscore_Kernel32 = nullptr;
 static BOOL g_wdscore_bEnableDiagnosticMode = TRUE;
 
 namespace {
-
-static void raise_av(bool write = false, uintptr_t addr = 0)
-{
-    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
-    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-}
 
 constexpr DWORD kErrSuccess = 0;
 constexpr DWORD kErrFileNotFound = 2;
@@ -74,22 +69,6 @@ static inline HRESULT hr_from_win32(DWORD err)
     return (HRESULT)(0x80070000u | (err & 0xFFFFu));
 }
 
-static bool probe_read_arr(const void *p, size_t count, size_t elem)
-{
-    if (count == 0) return true;
-    size_t total = 0;
-    if (!p || !tt::checked_mul(count, elem, &total)) return false;
-    return tt_mem_readable(p, total);
-}
-
-static bool probe_write_arr(void *p, size_t count, size_t elem)
-{
-    if (count == 0) return true;
-    size_t total = 0;
-    if (!p || !tt::checked_mul(count, elem, &total)) return false;
-    return tt_mem_writable(p, total);
-}
-
 static bool read_cstr(const char *p, size_t max_chars, std::string *out)
 {
     if (!p) return false;
@@ -106,16 +85,6 @@ static bool read_wstr(const WCHAR *p, size_t max_chars, std::u16string *out)
     if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
     out->assign(reinterpret_cast<const char16_t *>(p), len);
     return true;
-}
-
-static std::string wstr_to_utf8(const std::u16string &w)
-{
-    if (w.empty()) return {};
-    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(w.c_str()), (int)w.size());
-    if (!u) return {};
-    std::string res(u);
-    free(u);
-    return res;
 }
 
 static std::u16string utf8_to_wstr(const std::string &s)
@@ -149,7 +118,7 @@ static bool write_cstr_checked(const std::string &s, char *dst, size_t cap)
 
 static bool write_wstr_checked(const std::u16string &s, WCHAR *dst, size_t cap)
 {
-    if (!dst || cap == 0 || !probe_write_arr(dst, cap, sizeof(WCHAR))) return false;
+    if (!dst || cap == 0 || !tt_probe_write_array(dst, cap, sizeof(WCHAR))) return false;
     size_t n = std::min(s.size(), cap - 1);
     if (n) memcpy(dst, s.data(), n * sizeof(WCHAR));
     dst[n] = 0;
@@ -168,7 +137,7 @@ static void refresh_kernel32_handle()
 static DWORD check_win_path_exists(const std::u16string &wpath, std::string *unix_out)
 {
     if (wpath.empty()) return kErrInvalidParameter;
-    std::string utf8 = wstr_to_utf8(wpath);
+    std::string utf8 = tt_u16_to_utf8(wpath);
     if (utf8.empty()) return kErrInvalidParameter;
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return kErrPathNotFound;
@@ -397,7 +366,7 @@ static std::string wds_vformat_w(const WCHAR *fmt, void *ap)
     }
     size_t len = 0;
     while (len < 1023 && wbuf[len]) len++;
-    return wstr_to_utf8(std::u16string(reinterpret_cast<const char16_t *>(wbuf), len));
+    return tt_u16_to_utf8(std::u16string(reinterpret_cast<const char16_t *>(wbuf), len));
 }
 
 static WINAPI void *tt_ConstructPartialMsgVA(DWORD dwSeverity, const char *pszFormat, void *vaList)
@@ -434,7 +403,7 @@ static WINAPI void *tt_ConstructPartialMsgVW(DWORD dwSeverity, const WCHAR *pwsz
     }
     std::string text = vaList
         ? wds_vformat_w(reinterpret_cast<const WCHAR *>(fmt.c_str()), vaList)
-        : wstr_to_utf8(fmt);
+        : tt_u16_to_utf8(fmt);
     return wds_alloc_partial_msg(dwSeverity, std::move(text));
 }
 
@@ -521,7 +490,7 @@ static WINAPI const char *tt_GetMajorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_major_tasks.empty()) top = g_wds_major_tasks.back();
     }
-    tl_wds_major_a = wstr_to_utf8(top);
+    tl_wds_major_a = tt_u16_to_utf8(top);
     return tl_wds_major_a.c_str();
 }
 
@@ -566,7 +535,7 @@ static WINAPI const char *tt_GetMinorTaskA(void)
         tt::ScopedLock lk(g_wds_lock);
         if (!g_wds_minor_tasks.empty()) top = g_wds_minor_tasks.back();
     }
-    tl_wds_minor_a = wstr_to_utf8(top);
+    tl_wds_minor_a = tt_u16_to_utf8(top);
     return tl_wds_minor_a.c_str();
 }
 
@@ -930,7 +899,7 @@ static WINAPI BOOL tt_WdsPackCollection(void *hCol, void *pDataOut)
 
 static WINAPI void *tt_WdsUnpackCollection(const void *pData)
 {
-    if (!pData) { raise_av(); return nullptr; }
+    if (!pData) { tt_raise_av(); return nullptr; }
     WdsDataStored raw_data;
     if (!wds_read_guest_data(pData, &raw_data) || raw_data.type != WDS_DATA_BINARY || raw_data.bytes.size() < 8) {
         tt_set_last_error(kErrInvalidParameter);
@@ -1140,7 +1109,7 @@ static WINAPI BOOL tt_WdsSetLogMessageW(void *pPartialMsg, DWORD dwSeverity, con
     if (pwszModule && !read_wstr(pwszModule, 256, &mod)) return FALSE;
     if (pwszFunc && !read_wstr(pwszFunc, 256, &fn)) return FALSE;
     if (pwszFile && !read_wstr(pwszFile, 512, &file)) return FALSE;
-    std::string mod8 = wstr_to_utf8(mod), fn8 = wstr_to_utf8(fn), file8 = wstr_to_utf8(file);
+    std::string mod8 = tt_u16_to_utf8(mod), fn8 = tt_u16_to_utf8(fn), file8 = tt_u16_to_utf8(file);
     return tt_WdsSetLogMessageA(pPartialMsg, dwSeverity,
                                 pwszModule ? mod8.c_str() : nullptr,
                                 pwszFunc ? fn8.c_str() : nullptr,
@@ -1301,7 +1270,7 @@ static WINAPI BOOL tt_WdsGetBlackboardStringA(void *hBB, const WCHAR *pwszNs, co
         size_t wc = copy.bytes.size() / 2;
         std::u16string w(reinterpret_cast<const char16_t *>(copy.bytes.data()), wc);
         while (!w.empty() && w.back() == 0) w.pop_back();
-        out = wstr_to_utf8(w);
+        out = tt_u16_to_utf8(w);
     } else {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
@@ -1707,7 +1676,7 @@ static WINAPI BOOL tt_WdsUnlockExecutionGroup(void)
 static WINAPI BOOL tt_WdsInitializeCallbackArray(void *pCallbacks, DWORD dwCount, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!pCallbacks || dwCount == 0 || dwCount > 65536u || !probe_write_arr(pCallbacks, dwCount, sizeof(void *))) {
+    if (!pCallbacks || dwCount == 0 || dwCount > 65536u || !tt_probe_write_array(pCallbacks, dwCount, sizeof(void *))) {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
@@ -2110,7 +2079,7 @@ static WINAPI DWORD tt_RegCloseServer(HANDLE hServer)
 
 static WINAPI DWORD tt_RegBuildNumberQuery(HANDLE hServer, DWORD *pdwBuild)
 {
-    if (!hServer) { raise_av(); return kErrInvalidHandle; }
+    if (!hServer) { tt_raise_av(); return kErrInvalidHandle; }
     if (!pdwBuild || !tt_mem_writable(pdwBuild, sizeof(DWORD))) return kErrInvalidParameter;
     {
         tt::ScopedLock lk(g_regapi_lock);
@@ -2122,7 +2091,7 @@ static WINAPI DWORD tt_RegBuildNumberQuery(HANDLE hServer, DWORD *pdwBuild)
 
 static WINAPI DWORD tt_RegGetTServerVersion(HANDLE hServer, DWORD *pdwVersion)
 {
-    if (!hServer) { raise_av(); return kErrInvalidHandle; }
+    if (!hServer) { tt_raise_av(); return kErrInvalidHandle; }
     if (!pdwVersion || !tt_mem_writable(pdwVersion, sizeof(DWORD))) return kErrInvalidParameter;
     {
         tt::ScopedLock lk(g_regapi_lock);
@@ -2246,7 +2215,7 @@ static WINAPI DWORD tt_WaitForTSConnectionsPolicyChanges(HANDLE hEvent)
 
 static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppList)
 {
-    if (!pdwCount || !pppList) { raise_av(true); return kErrInvalidParameter; }
+    if (!pdwCount || !pppList) { tt_raise_av(true); return kErrInvalidParameter; }
     if (!tt_mem_writable(pppList, sizeof(void *))) return kErrInvalidParameter;
     *pppList = nullptr;
     if (!tt_mem_writable(pdwCount, sizeof(DWORD))) return kErrInvalidParameter;
@@ -2395,7 +2364,7 @@ static DWORD reg_drv_enum_a(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
         tt::ScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
-        for (const auto &kv : drv_map(srv, k)) names.push_back(wstr_to_utf8(kv.second.name));
+        for (const auto &kv : drv_map(srv, k)) names.push_back(tt_u16_to_utf8(kv.second.name));
     }
     DWORD start = *pIndex;
     if (start >= names.size()) { *pEntries = 0; return kErrNoMoreItems; }
@@ -2543,7 +2512,7 @@ static WINAPI DWORD tt_RegWinStationQueryA(HANDLE hServer, const char *pszName, 
 static WINAPI DWORD tt_RegWinStationEnumerateW(HANDLE hServer, DWORD *pIndex, DWORD *pEntries,
                                                 WCHAR *pBuf, DWORD *pcbBuf)
 {
-    if (!pIndex || !pEntries || !pcbBuf) { raise_av(); return kErrInvalidParameter; }
+    if (!pIndex || !pEntries || !pcbBuf) { tt_raise_av(); return kErrInvalidParameter; }
     if (!tt_mem_writable(pIndex, sizeof(DWORD)) ||
         !tt_mem_writable(pEntries, sizeof(DWORD)) ||
         !tt_mem_writable(pcbBuf, sizeof(DWORD)))
@@ -2582,7 +2551,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateW(HANDLE hServer, DWORD *pIndex, DW
 static WINAPI DWORD tt_RegWinStationEnumerateA(HANDLE hServer, DWORD *pIndex, DWORD *pEntries,
                                                 char *pBuf, DWORD *pcbBuf)
 {
-    if (!pIndex || !pEntries || !pcbBuf) { raise_av(); return kErrInvalidParameter; }
+    if (!pIndex || !pEntries || !pcbBuf) { tt_raise_av(); return kErrInvalidParameter; }
     if (!tt_mem_writable(pIndex, sizeof(DWORD)) ||
         !tt_mem_writable(pEntries, sizeof(DWORD)) ||
         !tt_mem_writable(pcbBuf, sizeof(DWORD)))
@@ -2592,7 +2561,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateA(HANDLE hServer, DWORD *pIndex, DW
         tt::ScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
-        for (const auto &kv : srv->winstations) names.push_back(wstr_to_utf8(kv.second.name));
+        for (const auto &kv : srv->winstations) names.push_back(tt_u16_to_utf8(kv.second.name));
     }
     DWORD start = *pIndex;
     if (start >= names.size()) { *pEntries = 0; return kErrNoMoreItems; }
@@ -2849,7 +2818,7 @@ static WINAPI DWORD tt_RegUserConfigSet(const WCHAR *pwszServer, const WCHAR *pw
 static WINAPI DWORD tt_RegUserConfigQuery(const WCHAR *pwszServer, const WCHAR *pwszUser,
                                            void *pCfg, DWORD cbCfg, DWORD *pcbRet)
 {
-    if (!pwszUser || !pcbRet) { raise_av(); return kErrInvalidParameter; }
+    if (!pwszUser || !pcbRet) { tt_raise_av(); return kErrInvalidParameter; }
     std::u16string srv_name, user;
     if (pwszServer && !read_wstr(pwszServer, 256, &srv_name)) return kErrInvalidParameter;
     if (!read_wstr(pwszUser, 256, &user) || user.empty()) return kErrInvalidParameter;
@@ -3024,7 +2993,7 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     if (!read_wstr(pwszFile, 32768, &path) || path.empty()) return kErrInvalidParameter;
     if (ulFlags & ~0x07u) return kErrInvalidParameter;
     if (ulFlags & 0x02u /* CREATE_FOR_DIR */) return kErrNotSupported;
-    std::string utf8 = wstr_to_utf8(path);
+    std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return kErrPathNotFound;
     bool is_import = (ulFlags & 0x01u /* CREATE_FOR_IMPORT */) != 0;
@@ -3297,7 +3266,7 @@ static FeClientDispatch g_fe_dispatch = {
 
 static WINAPI BOOL tt_FeClientInitialize(DWORD dwVersion, void **ppDispatch)
 {
-    if (!ppDispatch) { raise_av(true); return FALSE; }
+    if (!ppDispatch) { tt_raise_av(true); return FALSE; }
     if (!tt_mem_writable(ppDispatch, sizeof(void *))) {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
@@ -3428,7 +3397,7 @@ static WINAPI HRESULT tt_EdpUnprotectFile(const WCHAR *pwszFile, DWORD dwFlags)
 
 static WINAPI HRESULT tt_EdpGetContainerIdentity(const WCHAR *pwszFile, WCHAR **ppwszIdentity)
 {
-    if (!pwszFile) { raise_av(); return E_INVALIDARG; }
+    if (!pwszFile) { tt_raise_av(); return E_INVALIDARG; }
     if (!ppwszIdentity || !tt_mem_writable(ppwszIdentity, sizeof(void *))) return E_INVALIDARG;
     *ppwszIdentity = nullptr;
     std::u16string path;
@@ -4350,7 +4319,7 @@ static WINAPI SHORT tt_SQLLinkedCatalogsW(HANDLE hstmt, const WCHAR *pServerName
 {
     if (!hstmt || !pServerName) return -1;
     if (cbServerName > 0) {
-        if (!probe_read_arr(pServerName, (size_t)cbServerName, sizeof(WCHAR))) return -1;
+        if (!tt_probe_read_array(pServerName, (size_t)cbServerName, sizeof(WCHAR))) return -1;
     } else {
         std::u16string tmp;
         if (!read_wstr(pServerName, 256, &tmp)) return -1;
@@ -4621,7 +4590,7 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
         dir = it->second.direction;
     }
     if (dfile.empty()) return BCP_FAIL;
-    std::string utf8 = wstr_to_utf8(dfile);
+    std::string utf8 = tt_u16_to_utf8(dfile);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
     LONG rows = 0;
@@ -4658,7 +4627,7 @@ static WINAPI INT tt_bcp_writefmtW(HANDLE hdbc, const WCHAR *szFormatFile)
         if (it == g_bcp_sessions.end()) return BCP_FAIL;
         fmts = it->second.col_fmts;
     }
-    std::string utf8 = wstr_to_utf8(path);
+    std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
     FILE *f = fopen(upath, "wb");
@@ -4689,7 +4658,7 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
         tt::ScopedLock lk(g_bcp_lock);
         if (!g_bcp_sessions.count(hdbc)) return BCP_FAIL;
     }
-    std::string utf8 = wstr_to_utf8(path);
+    std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
     FILE *f = fopen(upath, "rb");

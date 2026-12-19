@@ -2,6 +2,7 @@
  * Enumerates Titania's live ETW providers (src/etw.cpp), decodes string-only events, formats ETW event
  * properties (TdhFormatProperty), manages manifest paths, and creates/aggregates/cleans up payload filters. */
 #include "titania.h"
+#include "str_conv.h"
 #include "com.h"
 #include "etw_int.h"
 #include <errno.h>
@@ -287,24 +288,6 @@ static std::string format_guid(const GUID &g)
     return buf;
 }
 
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    tt::U16 w(s.c_str());
-    if (!w.c_str()) return {};
-    return std::u16string((const char16_t *)w.c_str());
-}
-
-static std::u16string acp_to_u16(const char *s, size_t n)
-{
-    if (!s || !n) return {};
-    int k = tt_acp_to_utf16(s, (int)n, nullptr, 0);
-    if (k <= 0) return {};
-    std::u16string out((size_t)k, u'\0');
-    tt_acp_to_utf16(s, (int)n, (WCHAR *)out.data(), k);
-    return out;
-}
-
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
 {
     if (!w || !a) return false;
@@ -406,7 +389,7 @@ static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULON
     size_t arr_sz = provs.size() * sizeof(tdh_trace_provider_info);
     size_t str_sz = 0;
     for (const auto &p : provs) {
-        std::u16string wn = utf8_to_u16(p.name.empty() ? format_guid(p.guid) : p.name);
+        std::u16string wn = tt_utf8_to_u16(p.name.empty() ? format_guid(p.guid) : p.name);
         str_sz += (wn.size() + 1) * sizeof(WCHAR);
         names.push_back(std::move(wn));
     }
@@ -499,7 +482,7 @@ static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG 
     if (ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) {
         static const char16_t prop_name[] = u"String";
         tt_etw_provider_info pinfo;
-        std::u16string prov_name = utf8_to_u16(
+        std::u16string prov_name = tt_utf8_to_u16(
             tdh_find_provider(ev->EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
                 ? pinfo.name : format_guid(ev->EventHeader.ProviderId));
         size_t hdr_sz = offsetof(tdh_trace_event_info, EventPropertyInfoArray);
@@ -632,7 +615,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         }
         size_t len = 0;
         while (len < max_bytes && user_data[len]) len++;
-        result = acp_to_u16((const char *)user_data, len);
+        result = tt_acp_to_u16((const char *)user_data, len);
         used = (USHORT)(prop_len ? prop_len : (len < max_bytes ? len + 1 : len));
         break;
     }
@@ -654,7 +637,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         USHORT bytes;
         memcpy(&bytes, user_data, 2);
         if (2u + bytes > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
-        result = acp_to_u16((const char *)(user_data + 2), bytes);
+        result = tt_acp_to_u16((const char *)(user_data + 2), bytes);
         used = (USHORT)(2 + bytes);
         break;
     }
@@ -663,7 +646,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         int8_t v = (int8_t)user_data[0];
         if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint8_t)v);
         else snprintf(tmp, sizeof tmp, "%d", (int)v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 1;
         break;
     }
@@ -672,7 +655,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         uint8_t v = user_data[0];
         if (out_type == TDH_OUTTYPE_HEXINT8) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)v);
         else snprintf(tmp, sizeof tmp, "%u", (unsigned)v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 1;
         break;
     }
@@ -681,7 +664,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         int16_t v; memcpy(&v, user_data, 2);
         if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint16_t)v);
         else snprintf(tmp, sizeof tmp, "%d", (int)v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 2;
         break;
     }
@@ -691,7 +674,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (out_type == TDH_OUTTYPE_PORT) v = (uint16_t)((v >> 8) | (v << 8));
         if (out_type == TDH_OUTTYPE_HEXINT16) snprintf(tmp, sizeof tmp, "0x%X", (unsigned)v);
         else snprintf(tmp, sizeof tmp, "%u", (unsigned)v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 2;
         break;
     }
@@ -702,7 +685,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
             snprintf(tmp, sizeof tmp, "0x%X", (unsigned)(uint32_t)v);
         else
             snprintf(tmp, sizeof tmp, "%" PRId32, v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 4;
         break;
     }
@@ -718,7 +701,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         } else {
             snprintf(tmp, sizeof tmp, "%" PRIu32, v);
         }
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 4;
         break;
     }
@@ -727,7 +710,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         int64_t v; memcpy(&v, user_data, 8);
         if (out_type == TDH_OUTTYPE_HEXINT64) snprintf(tmp, sizeof tmp, "0x%" PRIX64, (uint64_t)v);
         else snprintf(tmp, sizeof tmp, "%" PRId64, v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 8;
         break;
     }
@@ -739,7 +722,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
             snprintf(tmp, sizeof tmp, "0x%" PRIX64, v);
         else
             snprintf(tmp, sizeof tmp, "%" PRIu64, v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 8;
         break;
     }
@@ -747,7 +730,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 4) return ERROR_EVT_INVALID_EVENT_DATA;
         float v; memcpy(&v, user_data, 4);
         snprintf(tmp, sizeof tmp, "%g", (double)v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 4;
         break;
     }
@@ -755,7 +738,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         double v; memcpy(&v, user_data, 8);
         snprintf(tmp, sizeof tmp, "%g", v);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 8;
         break;
     }
@@ -771,7 +754,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_GUID: {
         if (user_data_len < 16) return ERROR_EVT_INVALID_EVENT_DATA;
         GUID g; memcpy(&g, user_data, 16);
-        result = utf8_to_u16(format_guid(g));
+        result = tt_utf8_to_u16(format_guid(g));
         used = 16;
         break;
     }
@@ -787,7 +770,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
             uint64_t v; memcpy(&v, user_data, 8);
             snprintf(tmp, sizeof tmp, "0x%" PRIx64, v);
         }
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = need;
         break;
     }
@@ -800,7 +783,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
             hex.push_back(hd[user_data[i] >> 4]);
             hex.push_back(hd[user_data[i] & 0xF]);
         }
-        result = utf8_to_u16(hex);
+        result = tt_utf8_to_u16(hex);
         used = len;
         break;
     }
@@ -829,7 +812,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         } else {
             snprintf(tmp, sizeof tmp, "%" PRIu64, ft);
         }
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 8;
         break;
     }
@@ -838,7 +821,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         WORD st[8]; memcpy(st, user_data, 16);
         snprintf(tmp, sizeof tmp, "%04u-%02u-%02uT%02u:%02u:%02u.%03u",
                  st[0], st[1], st[3], st[4], st[5], st[6], st[7]);
-        result = utf8_to_u16(tmp);
+        result = tt_utf8_to_u16(tmp);
         used = 16;
         break;
     }
@@ -851,7 +834,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     }
     case TDH_INTYPE_ANSICHAR: {
         if (user_data_len < 1) return ERROR_EVT_INVALID_EVENT_DATA;
-        result = acp_to_u16((const char *)user_data, 1);
+        result = tt_acp_to_u16((const char *)user_data, 1);
         used = 1;
         break;
     }

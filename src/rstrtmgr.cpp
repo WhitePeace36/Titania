@@ -7,6 +7,8 @@
  * RmRemoveFilter / RmGetFilterList), and safe shutdown/restart/cancel lifecycle.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -153,33 +155,15 @@ static bool wcs_ieq(const std::u16string &a, const std::u16string &b)
 
 static bool read_guest_wstr(const WCHAR *p, std::u16string &out, DWORD *err)
 {
-    if (!p) { *err = RM_ERR_BAD_ARGUMENTS; return false; }
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, RM_MAX_WSTRING_LEN, &len)) {
-        *err = RM_ERR_NOACCESS;
-        return false;
-    }
-    if (len >= RM_MAX_WSTRING_LEN) {
-        *err = RM_ERR_BAD_ARGUMENTS;
-        return false;
-    }
-    out.assign((const char16_t *)p, len);
-    return true;
-}
-
-static std::string u16_to_utf8(const std::u16string &ws)
-{
-    if (ws.empty()) return {};
-    char *u = tt_w2u((const WCHAR *)ws.data(), (int)ws.size());
-    if (!u) return {};
-    std::string s(u);
-    free(u);
-    return s;
+    DWORD tmp = 0;
+    if (tt_probe_copy_wstr_err(p, out, RM_MAX_WSTRING_LEN, &tmp, RM_ERR_BAD_ARGUMENTS)) return true;
+    *err = (tmp == 998u) ? RM_ERR_NOACCESS : RM_ERR_BAD_ARGUMENTS;
+    return false;
 }
 
 static std::string win_u16_to_unix(const std::u16string &ws)
 {
-    std::string u8 = u16_to_utf8(ws);
+    std::string u8 = tt_u16_to_utf8(ws);
     if (u8.empty()) return {};
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return {};
@@ -531,7 +515,7 @@ static bool filter_matches_proc(const RmFilterEntry &flt, DWORD pid, RM_FILETIME
             if (flt.unix_path == exe_unix) return true;
         }
         /* Also compare basenames case-insensitively (e.g. caller filtered "foo.exe" or full Win path) */
-        std::string fbn = basename_any(u16_to_utf8(flt.str));
+        std::string fbn = basename_any(tt_u16_to_utf8(flt.str));
         if (!fbn.empty() && !app_name.empty() && strcasecmp(fbn.c_str(), app_name.c_str()) == 0)
             return true;
     }

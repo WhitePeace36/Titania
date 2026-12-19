@@ -14,6 +14,8 @@
  *  11. wpc.dll         (1 + 4 plumbing + CLSID_WindowsParentalControls / IWindowsParentalControls / IWPC*Settings)
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "nls.h"
 #include "com.h"
 #include "com_server.h"
@@ -72,33 +74,8 @@ static constexpr DWORD   ERROR_DI_DO_DEFAULT_       = 0xE000020Eu;
 
 static constexpr size_t kMaxGuestStr = 32768u;
 
-static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr)
-{
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(ws, max_chars, &len) || len >= max_chars) return false;
-    out->resize(len);
-    if (len) memcpy(out->data(), ws, len * sizeof(WCHAR));
-    return true;
-}
-
-static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = kMaxGuestStr)
-{
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out->resize(len);
-    if (len) memcpy(out->data(), s, len);
-    return true;
-}
-
-static std::string u16_to_ascii(const std::u16string &ws)
-{
-    std::string r;
-    r.reserve(ws.size());
-    for (char16_t c : ws) r.push_back(c < 0x80u ? (char)c : '?');
-    return r;
-}
+static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(ws, *out, max_chars); }
+static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_astr(s, *out, max_chars); }
 
 static WCHAR *alloc_co_u16(const std::u16string &s)
 {
@@ -713,7 +690,7 @@ static BOOL sc_acquire_w(const ScProvSpec *spec, ULONG_PTR *phProv, const WCHAR 
     if (pszContainer) {
         std::u16string w;
         if (!read_guest_wstr(pszContainer, &w, 512u)) return sc_fail(ERROR_INVALID_PARAM_);
-        cont = u16_to_ascii(w);
+        cont = tt_u16_to_ascii(w);
         has_cont = !cont.empty();
     }
     return sc_acquire_common(spec, phProv, has_cont ? &cont : nullptr, dwFlags, pVTable);
@@ -2556,7 +2533,7 @@ static WINAPI HRESULT tt_LanaCfgFromCommandArgs(const WCHAR *pszCmdArgs)
     if (pszCmdArgs && !read_guest_wstr(pszCmdArgs, &args, 4096u)) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
     if (g_lana_map.empty()) g_lana_map[0] = "Tcpip";
-    if (!args.empty()) g_lana_map[(DWORD)g_lana_map.size()] = u16_to_ascii(args);
+    if (!args.empty()) g_lana_map[(DWORD)g_lana_map.size()] = tt_u16_to_ascii(args);
     return S_OK;
 }
 
@@ -2644,7 +2621,7 @@ static WINAPI HRESULT tt_SvchostChangeSvchostGroup(const WCHAR *pszService, cons
     if (!read_guest_wstr(pszService, &svc, 512u) || svc.empty()) return E_INVALIDARG;
     if (!read_guest_wstr(pszNewGroup, &grp, 512u) || grp.empty()) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
-    g_svchost_groups[u16_to_ascii(svc)] = u16_to_ascii(grp);
+    g_svchost_groups[tt_u16_to_ascii(svc)] = tt_u16_to_ascii(grp);
     return S_OK;
 }
 
@@ -2654,7 +2631,7 @@ static WINAPI HRESULT tt_UpdateLanaConfigUsingAnswerfile(const WCHAR *pszAnswerF
     if (!read_guest_wstr(pszAnswerFile, &file, 1024u) || file.empty()) return E_INVALIDARG;
     if (pszSection && !read_guest_wstr(pszSection, &sec, 512u)) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
-    g_lana_map[0] = u16_to_ascii(file);
+    g_lana_map[0] = tt_u16_to_ascii(file);
     return S_OK;
 }
 
@@ -3820,7 +3797,7 @@ public:
         if (pcszSID) {
             std::u16string w;
             if (!read_guest_wstr(pcszSID, &w, 256u)) return E_INVALIDARG;
-            sid = u16_to_ascii(w);
+            sid = tt_u16_to_ascii(w);
         }
         auto *obj = new (std::nothrow) WpcSettingsImpl(std::move(sid));
         if (!obj) return E_OUTOFMEMORY;
@@ -3835,7 +3812,7 @@ public:
         if (pcszSID) {
             std::u16string w;
             if (!read_guest_wstr(pcszSID, &w, 256u)) return E_INVALIDARG;
-            sid = u16_to_ascii(w);
+            sid = tt_u16_to_ascii(w);
         }
         auto *obj = new (std::nothrow) WpcWebSettingsImpl(std::move(sid));
         if (!obj) return E_OUTOFMEMORY;
@@ -3863,7 +3840,7 @@ public:
         if (pcszSID) {
             std::u16string w;
             if (!read_guest_wstr(pcszSID, &w, 256u)) return E_INVALIDARG;
-            sid = u16_to_ascii(w);
+            sid = tt_u16_to_ascii(w);
         }
         auto *obj = new (std::nothrow) WpcGamesSettingsImpl(std::move(sid));
         if (!obj) return E_OUTOFMEMORY;
@@ -3888,7 +3865,7 @@ static WINAPI HRESULT tt_ApplyParentalControlsW(const WCHAR *pcszUserSid, DWORD 
     std::u16string sid;
     if (pcszUserSid && !read_guest_wstr(pcszUserSid, &sid, 256u)) return E_INVALIDARG;
     tt::ScopedLock lk(g_wpc_lock);
-    g_wpc_user_restrictions[u16_to_ascii(sid)] = dwFlags;
+    g_wpc_user_restrictions[tt_u16_to_ascii(sid)] = dwFlags;
     return S_OK;
 }
 

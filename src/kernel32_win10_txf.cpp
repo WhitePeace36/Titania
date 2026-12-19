@@ -23,6 +23,7 @@
  *   SetProcessUserModeExceptionPolicy, SetTimerQueueTimer, _DebugOut, _DebugPrintf, dprintf
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "codepage.h"
 
 #include <algorithm>
@@ -91,44 +92,6 @@ static DWORD ntstatus_to_win32(NTSTATUS st)
     static void *s_conv;
     auto conv = ntdll_fn<ULONG (WINAPI *)(NTSTATUS)>(&s_conv, "RtlNtStatusToDosError");
     return conv ? (DWORD)conv(st) : ERR_INVALID_PARAMETER;
-}
-
-static bool probe_read(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static bool probe_write(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
-
-static bool probe_copy_wstr(const WCHAR *src, std::u16string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(src, max_chars, &len)) return false;
-    out.resize(len);
-    if (len) memcpy(&out[0], src, len * sizeof(WCHAR));
-    return true;
-}
-
-static bool probe_copy_astr(const char *src, std::string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(src, max_chars, &len)) return false;
-    out.resize(len);
-    if (len) memcpy(&out[0], src, len);
-    return true;
 }
 
 static bool is_pseudo_handle(HANDLE h)
@@ -266,11 +229,11 @@ static WINAPI BOOL tt_CopyFileTransactedW(LPCWSTR existing_name, LPCWSTR new_nam
         return FALSE;
     }
     std::u16string s_src, s_dst;
-    if (!probe_copy_wstr(existing_name, s_src) || !probe_copy_wstr(new_name, s_dst)) {
+    if (!tt_probe_copy_wstr(existing_name, s_src) || !tt_probe_copy_wstr(new_name, s_dst)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
-    if (cancel && !probe_read(cancel, sizeof(*cancel))) {
+    if (cancel && !tt_probe_read(cancel, sizeof(*cancel))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -291,11 +254,11 @@ static WINAPI BOOL tt_CopyFileTransactedA(LPCSTR existing_name, LPCSTR new_name,
         return FALSE;
     }
     std::string s_src, s_dst;
-    if (!probe_copy_astr(existing_name, s_src) || !probe_copy_astr(new_name, s_dst)) {
+    if (!tt_probe_copy_astr(existing_name, s_src) || !tt_probe_copy_astr(new_name, s_dst)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
-    if (cancel && !probe_read(cancel, sizeof(*cancel))) {
+    if (cancel && !tt_probe_read(cancel, sizeof(*cancel))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -313,7 +276,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkTransactedW(LPCWSTR link_name, LPCWST
         return FALSE;
     }
     std::u16string s_link, s_target;
-    if (!probe_copy_wstr(link_name, s_link) || !probe_copy_wstr(target_name, s_target)) {
+    if (!tt_probe_copy_wstr(link_name, s_link) || !tt_probe_copy_wstr(target_name, s_target)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -331,7 +294,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkTransactedA(LPCSTR link_name, LPCSTR 
         return FALSE;
     }
     std::string s_link, s_target;
-    if (!probe_copy_astr(link_name, s_link) || !probe_copy_astr(target_name, s_target)) {
+    if (!tt_probe_copy_astr(link_name, s_link) || !tt_probe_copy_astr(target_name, s_target)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -362,8 +325,8 @@ static WINAPI HANDLE tt_FindFirstStreamTransactedW(LPCWSTR file_name, DWORD info
         return INVALID_HANDLE_VALUE;
     }
     std::u16string s_path;
-    if (!probe_copy_wstr(file_name, s_path) ||
-        !probe_write(find_stream_data, sizeof(WIN32_FIND_STREAM_DATA_K32))) {
+    if (!tt_probe_copy_wstr(file_name, s_path) ||
+        !tt_probe_write(find_stream_data, sizeof(WIN32_FIND_STREAM_DATA_K32))) {
         tt_set_last_error(ERR_NOACCESS);
         return INVALID_HANDLE_VALUE;
     }
@@ -376,7 +339,7 @@ static WINAPI HANDLE tt_FindFirstStreamTransactedW(LPCWSTR file_name, DWORD info
 static WINAPI DWORD tt_GetCompressedFileSizeTransactedW(LPCWSTR file_name, DWORD * size_high, HANDLE tx)
 {
     if (!validate_ktm_tx(tx)) return INVALID_FILE_SIZE_;
-    if (size_high && !probe_write(size_high, sizeof(*size_high))) {
+    if (size_high && !tt_probe_write(size_high, sizeof(*size_high))) {
         tt_set_last_error(ERR_NOACCESS);
         return INVALID_FILE_SIZE_;
     }
@@ -385,7 +348,7 @@ static WINAPI DWORD tt_GetCompressedFileSizeTransactedW(LPCWSTR file_name, DWORD
         return INVALID_FILE_SIZE_;
     }
     std::u16string s_path;
-    if (!probe_copy_wstr(file_name, s_path)) {
+    if (!tt_probe_copy_wstr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return INVALID_FILE_SIZE_;
     }
@@ -397,7 +360,7 @@ static WINAPI DWORD tt_GetCompressedFileSizeTransactedW(LPCWSTR file_name, DWORD
 static WINAPI DWORD tt_GetCompressedFileSizeTransactedA(LPCSTR file_name, DWORD * size_high, HANDLE tx)
 {
     if (!validate_ktm_tx(tx)) return INVALID_FILE_SIZE_;
-    if (size_high && !probe_write(size_high, sizeof(*size_high))) {
+    if (size_high && !tt_probe_write(size_high, sizeof(*size_high))) {
         tt_set_last_error(ERR_NOACCESS);
         return INVALID_FILE_SIZE_;
     }
@@ -406,7 +369,7 @@ static WINAPI DWORD tt_GetCompressedFileSizeTransactedA(LPCSTR file_name, DWORD 
         return INVALID_FILE_SIZE_;
     }
     std::string s_path;
-    if (!probe_copy_astr(file_name, s_path)) {
+    if (!tt_probe_copy_astr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return INVALID_FILE_SIZE_;
     }
@@ -424,11 +387,11 @@ static WINAPI DWORD tt_GetFullPathNameTransactedW(LPCWSTR file_name, DWORD buf_l
         return 0;
     }
     std::u16string s_path;
-    if (!probe_copy_wstr(file_name, s_path)) {
+    if (!tt_probe_copy_wstr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
-    if (file_part && !probe_write(file_part, sizeof(*file_part))) {
+    if (file_part && !tt_probe_write(file_part, sizeof(*file_part))) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
@@ -442,7 +405,7 @@ static WINAPI DWORD tt_GetFullPathNameTransactedW(LPCWSTR file_name, DWORD buf_l
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_write(buf, bytes)) {
+        if (!tt_probe_write(buf, bytes)) {
             tt_set_last_error(ERR_NOACCESS);
             return 0;
         }
@@ -461,11 +424,11 @@ static WINAPI DWORD tt_GetFullPathNameTransactedA(LPCSTR file_name, DWORD buf_le
         return 0;
     }
     std::string s_path;
-    if (!probe_copy_astr(file_name, s_path)) {
+    if (!tt_probe_copy_astr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
-    if (file_part && !probe_write(file_part, sizeof(*file_part))) {
+    if (file_part && !tt_probe_write(file_part, sizeof(*file_part))) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
@@ -474,7 +437,7 @@ static WINAPI DWORD tt_GetFullPathNameTransactedA(LPCSTR file_name, DWORD buf_le
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_write(buf, buf_len)) {
+        if (!tt_probe_write(buf, buf_len)) {
             tt_set_last_error(ERR_NOACCESS);
             return 0;
         }
@@ -493,7 +456,7 @@ static WINAPI DWORD tt_GetLongPathNameTransactedW(LPCWSTR short_path, LPWSTR lon
         return 0;
     }
     std::u16string s_short;
-    if (!probe_copy_wstr(short_path, s_short)) {
+    if (!tt_probe_copy_wstr(short_path, s_short)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
@@ -507,7 +470,7 @@ static WINAPI DWORD tt_GetLongPathNameTransactedW(LPCWSTR short_path, LPWSTR lon
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_write(long_path, bytes)) {
+        if (!tt_probe_write(long_path, bytes)) {
             tt_set_last_error(ERR_NOACCESS);
             return 0;
         }
@@ -526,7 +489,7 @@ static WINAPI DWORD tt_GetLongPathNameTransactedA(LPCSTR short_path, LPSTR long_
         return 0;
     }
     std::string s_short;
-    if (!probe_copy_astr(short_path, s_short)) {
+    if (!tt_probe_copy_astr(short_path, s_short)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
@@ -535,7 +498,7 @@ static WINAPI DWORD tt_GetLongPathNameTransactedA(LPCSTR short_path, LPSTR long_
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_write(long_path, cch_buf)) {
+        if (!tt_probe_write(long_path, cch_buf)) {
             tt_set_last_error(ERR_NOACCESS);
             return 0;
         }
@@ -553,7 +516,7 @@ static WINAPI BOOL tt_SetFileAttributesTransactedW(LPCWSTR file_name, DWORD attr
         return FALSE;
     }
     std::u16string s_path;
-    if (!probe_copy_wstr(file_name, s_path)) {
+    if (!tt_probe_copy_wstr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -570,7 +533,7 @@ static WINAPI BOOL tt_SetFileAttributesTransactedA(LPCSTR file_name, DWORD attrs
         return FALSE;
     }
     std::string s_path;
-    if (!probe_copy_astr(file_name, s_path)) {
+    if (!tt_probe_copy_astr(file_name, s_path)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -666,7 +629,7 @@ static WINAPI DWORD tt_EnableThreadProfiling(HANDLE thread_handle, DWORD flags,
 {
     SaveLastError save_le;
     if (!perf_data_handle) return ERR_INVALID_PARAMETER;
-    if (!probe_write(perf_data_handle, sizeof(*perf_data_handle))) return ERR_NOACCESS;
+    if (!tt_probe_write(perf_data_handle, sizeof(*perf_data_handle))) return ERR_NOACCESS;
     if (flags & ~0x1u /* THREAD_PROFILING_FLAG_DISPATCH */) return ERR_INVALID_PARAMETER;
     if (hw_counters & ~0xFFFFull) return ERR_INVALID_PARAMETER;
 
@@ -730,7 +693,7 @@ static WINAPI DWORD tt_QueryThreadProfiling(HANDLE thread_handle, BOOLEAN *enabl
 {
     SaveLastError save_le;
     if (!enabled) return ERR_INVALID_PARAMETER;
-    if (!probe_write(enabled, sizeof(*enabled))) return ERR_NOACCESS;
+    if (!tt_probe_write(enabled, sizeof(*enabled))) return ERR_NOACCESS;
 
     DWORD tid = 0, err = 0;
     if (!resolve_thread_tid(thread_handle, 0x0040u | 0x0800u, &tid, &err)) return err;
@@ -755,13 +718,13 @@ static WINAPI DWORD tt_ReadThreadProfilingData(HANDLE perf_data_handle, DWORD fl
 
     /* Probe header first (Size, Version) before checking length and full write. */
     BYTE hdr[4]{};
-    if (!probe_read(perf_data, sizeof(hdr))) return ERR_NOACCESS;
+    if (!tt_probe_read(perf_data, sizeof(hdr))) return ERR_NOACCESS;
     memcpy(hdr, perf_data, sizeof(hdr));
     WORD caller_size = (WORD)((WORD)hdr[0] | ((WORD)hdr[1] << 8));
     BYTE caller_ver  = hdr[2];
     if (caller_ver != PERF_DATA_VERSION_) return ERR_INVALID_PARAMETER;
     if (caller_size < sizeof(PERFORMANCE_DATA_)) return ERR_BAD_LENGTH;
-    if (!probe_write(perf_data, sizeof(PERFORMANCE_DATA_))) return ERR_NOACCESS;
+    if (!tt_probe_write(perf_data, sizeof(PERFORMANCE_DATA_))) return ERR_NOACCESS;
 
     tt::Ref o = tt::handle(perf_data_handle, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != KIND_THREAD_PROF || o->u.custom.destroy != thread_prof_destroy || !o->u.custom.data)
@@ -829,7 +792,7 @@ static WINAPI HANDLE tt_CreateFileMappingNumaA(HANDLE file, void *sa, DWORD prot
                                                LPCSTR name, DWORD node)
 {
     std::string aname;
-    if (name && !probe_copy_astr(name, aname)) {
+    if (name && !tt_probe_copy_astr(name, aname)) {
         tt_set_last_error(ERR_NOACCESS);
         return nullptr;
     }
@@ -876,7 +839,7 @@ static WINAPI BOOL tt_FindNextVolumeMountPointW(HANDLE h, LPWSTR out_name, DWORD
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(out_name, bytes)) {
+    if (!tt_probe_write(out_name, bytes)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -918,7 +881,7 @@ static WINAPI BOOL tt_FindNextVolumeMountPointA(HANDLE h, LPSTR out_name, DWORD 
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(out_name, cch_len)) {
+    if (!tt_probe_write(out_name, cch_len)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -992,8 +955,8 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(transfer_size, sizeof(*transfer_size)) ||
-        !probe_write(num_outstanding, sizeof(*num_outstanding))) {
+    if (!tt_probe_write(transfer_size, sizeof(*transfer_size)) ||
+        !tt_probe_write(num_outstanding, sizeof(*num_outstanding))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1036,11 +999,11 @@ static WINAPI BOOL tt_GetFileBandwidthReservation(HANDLE file, DWORD * period_ms
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(period_ms, sizeof(*period_ms)) ||
-        !probe_write(bytes_per_period, sizeof(*bytes_per_period)) ||
-        !probe_write(discardable, sizeof(*discardable)) ||
-        !probe_write(transfer_size, sizeof(*transfer_size)) ||
-        !probe_write(num_outstanding, sizeof(*num_outstanding))) {
+    if (!tt_probe_write(period_ms, sizeof(*period_ms)) ||
+        !tt_probe_write(bytes_per_period, sizeof(*bytes_per_period)) ||
+        !tt_probe_write(discardable, sizeof(*discardable)) ||
+        !tt_probe_write(transfer_size, sizeof(*transfer_size)) ||
+        !tt_probe_write(num_outstanding, sizeof(*num_outstanding))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1119,7 +1082,7 @@ static WINAPI BOOL tt_SetFileShortNameW(HANDLE file, LPCWSTR short_name)
         return FALSE;
     }
     std::u16string sn;
-    if (!probe_copy_wstr(short_name, sn, 260)) {
+    if (!tt_probe_copy_wstr(short_name, sn, 260)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1133,7 +1096,7 @@ static WINAPI BOOL tt_SetFileShortNameA(HANDLE file, LPCSTR short_name)
         return FALSE;
     }
     std::string sn;
-    if (!probe_copy_astr(short_name, sn, 260)) {
+    if (!tt_probe_copy_astr(short_name, sn, 260)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1162,7 +1125,7 @@ static WINAPI BOOL tt_GetUmsSystemThreadInformation(HANDLE thread_handle,
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_read(info, sizeof(*info)) || !probe_write(info, sizeof(*info))) {
+    if (!tt_probe_read(info, sizeof(*info)) || !tt_probe_write(info, sizeof(*info))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1233,7 +1196,7 @@ static WINAPI HANDLE tt_CreateKernelThread(void *sa, SIZE_T stack_size,
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (thread_id && !probe_write(thread_id, sizeof(*thread_id))) {
+    if (thread_id && !tt_probe_write(thread_id, sizeof(*thread_id))) {
         tt_set_last_error(ERR_NOACCESS);
         return nullptr;
     }
@@ -1257,7 +1220,7 @@ static WINAPI BOOL tt_GetProcessUserModeExceptionPolicy(DWORD * flags)
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(flags, sizeof(*flags))) {
+    if (!tt_probe_write(flags, sizeof(*flags))) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1294,7 +1257,7 @@ static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR
     size_t max_entries = (size_t)max_out_len / sizeof(ULONG_PTR);
     size_t count = std::min<size_t>((size_t)num_ranges, max_entries);
     size_t out_bytes = count * sizeof(ULONG_PTR);
-    if (!probe_read(range_list, in_bytes) || !probe_write(virt_page_and_node, out_bytes)) {
+    if (!tt_probe_read(range_list, in_bytes) || !tt_probe_write(virt_page_and_node, out_bytes)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
@@ -1343,7 +1306,7 @@ static WINAPI BOOL tt_PrivMoveFileIdentityW(LPCWSTR old_name, LPCWSTR new_name, 
         return FALSE;
     }
     std::u16string s_old, s_new;
-    if (!probe_copy_wstr(old_name, s_old) || !probe_copy_wstr(new_name, s_new)) {
+    if (!tt_probe_copy_wstr(old_name, s_old) || !tt_probe_copy_wstr(new_name, s_new)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1359,7 +1322,7 @@ static WINAPI BOOL tt_ReplacePartitionUnit(LPWSTR target_part, LPWSTR spare_part
         return FALSE;
     }
     std::u16string s_target, s_spare;
-    if (!probe_copy_wstr(target_part, s_target, 32767) || !probe_copy_wstr(spare_part, s_spare, 32767)) {
+    if (!tt_probe_copy_wstr(target_part, s_target, 32767) || !tt_probe_copy_wstr(spare_part, s_spare, 32767)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1426,7 +1389,7 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         return FALSE;
     }
     std::string name;
-    if (!probe_copy_astr(attr_name, name, 1024)) {
+    if (!tt_probe_copy_astr(attr_name, name, 1024)) {
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
@@ -1444,7 +1407,7 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_read(attr_val, (size_t)attr_val_len)) {
+        if (!tt_probe_read(attr_val, (size_t)attr_val_len)) {
             tt_set_last_error(ERR_NOACCESS);
             return FALSE;
         }

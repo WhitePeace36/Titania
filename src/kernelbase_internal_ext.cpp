@@ -51,6 +51,8 @@
  * symbols automatically resolve on both kernelbase.dll and kernel32.dll.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "nt_internal.h"
 
 #include <algorithm>
@@ -155,44 +157,6 @@ static Fn cached_fn(void **slot, const char *dll, const char *name)
     return (Fn)tt_cached_builtin(slot, dll, name);
 }
 
-static bool probe_read(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static bool probe_write(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
-
-static bool probe_copy_wstr(const WCHAR *src, std::u16string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(src, max_chars, &len)) return false;
-    out.resize(len);
-    if (len) memcpy(&out[0], src, len * sizeof(WCHAR));
-    return true;
-}
-
-static bool probe_copy_astr(const char *src, std::string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(src, max_chars, &len)) return false;
-    out.resize(len);
-    if (len) memcpy(&out[0], src, len);
-    return true;
-}
-
 static bool probe_unicode_str(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st_out)
 {
     out.clear();
@@ -254,38 +218,6 @@ static std::u16string to_upper_u16(const std::u16string &s)
     return r;
 }
 
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        uint32_t cp = s[i];
-        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < s.size()) {
-            uint32_t lo = s[i + 1];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                i++;
-            }
-        }
-        if (cp < 0x80u) {
-            out.push_back((char)cp);
-        } else if (cp < 0x800u) {
-            out.push_back((char)(0xC0u | (cp >> 6)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back((char)(0xE0u | (cp >> 12)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back((char)(0xF0u | (cp >> 18)));
-            out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-}
-
 /* ============================================================================
  * 1. Documented & Ds NGC (4 exports — kernelbase-only)
  * ============================================================================ */
@@ -301,13 +233,13 @@ static WINAPI DWORD tt_DsBindWithSpnExW(LPCWSTR domain_controller, LPCWSTR dns_d
     (void)auth_identity;
     (void)bind_flags;
     if (!ph_ds) return ERR_INVALID_PARAMETER_;
-    if (!probe_write(ph_ds, sizeof(*ph_ds))) return ERR_NOACCESS_;
+    if (!tt_probe_write(ph_ds, sizeof(*ph_ds))) return ERR_NOACCESS_;
     *ph_ds = nullptr;
 
     std::u16string tmp;
-    if (domain_controller && !probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (dns_domain && !probe_copy_wstr(dns_domain, tmp, 1024)) return ERR_NOACCESS_;
-    if (spn && !probe_copy_wstr(spn, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
+    if (dns_domain && !tt_probe_copy_wstr(dns_domain, tmp, 1024)) return ERR_NOACCESS_;
+    if (spn && !tt_probe_copy_wstr(spn, tmp, 1024)) return ERR_NOACCESS_;
 
     /* Standalone workstation: no Active Directory Domain Controller */
     return ERR_NO_SUCH_DOMAIN_;
@@ -330,15 +262,15 @@ static WINAPI DWORD tt_DsReadNgcKeyW(LPCWSTR domain_controller, LPCWSTR account,
 {
     SaveLastError save_le;
     if (!account || !ppb_key) return ERR_INVALID_PARAMETER_;
-    if (!probe_write(ppb_key, sizeof(*ppb_key))) return ERR_NOACCESS_;
+    if (!tt_probe_write(ppb_key, sizeof(*ppb_key))) return ERR_NOACCESS_;
     *ppb_key = nullptr;
     if (pcb_key) {
-        if (!probe_write(pcb_key, sizeof(*pcb_key))) return ERR_NOACCESS_;
+        if (!tt_probe_write(pcb_key, sizeof(*pcb_key))) return ERR_NOACCESS_;
         *pcb_key = 0u;
     }
     std::u16string tmp;
-    if (domain_controller && !probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (!probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     return ERR_NO_SUCH_DOMAIN_;
 }
@@ -349,13 +281,13 @@ static WINAPI DWORD tt_DsWriteNgcKeyW(LPCWSTR domain_controller, LPCWSTR account
     SaveLastError save_le;
     if (!account) return ERR_INVALID_PARAMETER_;
     std::u16string tmp;
-    if (domain_controller && !probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
-    if (!probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 1024)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp, 1024)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     if (cb_key > 0u) {
         if (!pb_key) return ERR_INVALID_PARAMETER_;
         if (cb_key > MAX_PCW_PAYLOAD_BYTES_) return ERR_INVALID_PARAMETER_;
-        if (!probe_read(pb_key, cb_key)) return ERR_NOACCESS_;
+        if (!tt_probe_read(pb_key, cb_key)) return ERR_NOACCESS_;
     }
     return ERR_NO_SUCH_DOMAIN_;
 }
@@ -1246,12 +1178,12 @@ static WINAPI LONG tt_GetHivePath(HKEY h_key, WCHAR *psz_path, DWORD *pcch_path)
 {
     SaveLastError save_le;
     if (!pcch_path) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(pcch_path, sizeof(*pcch_path))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(pcch_path, sizeof(*pcch_path))) return (LONG)ERR_NOACCESS_;
     DWORD cap = *pcch_path;
     if (cap > 0u) {
         if (!psz_path) return (LONG)ERR_INVALID_PARAMETER_;
         if ((size_t)cap > (SIZE_MAX / sizeof(WCHAR))) return (LONG)ERR_INVALID_PARAMETER_;
-        if (!probe_write(psz_path, (size_t)cap * sizeof(WCHAR))) return (LONG)ERR_NOACCESS_;
+        if (!tt_probe_write(psz_path, (size_t)cap * sizeof(WCHAR))) return (LONG)ERR_NOACCESS_;
     }
 
     const char16_t *hive = nullptr;
@@ -1294,10 +1226,10 @@ static WINAPI LONG tt_MapPredefinedHandleInternal(HKEY h_key, HKEY *phk_result,
     SaveLastError save_le;
     (void)reserved;
     if (!phk_result) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
     *phk_result = nullptr;
     if (phk_close) {
-        if (!probe_write(phk_close, sizeof(*phk_close))) return (LONG)ERR_NOACCESS_;
+        if (!tt_probe_write(phk_close, sizeof(*phk_close))) return (LONG)ERR_NOACCESS_;
         *phk_close = nullptr;
     }
 
@@ -1323,7 +1255,7 @@ static WINAPI NTSTATUS tt_OpenRegKey(HKEY *ph_key, const WCHAR *wsz_path,
     *ph_key = nullptr;
 
     std::u16string path;
-    if (!probe_copy_wstr(wsz_path, path, 32768)) return ST_ACCESS_VIOLATION_;
+    if (!tt_probe_copy_wstr(wsz_path, path, 32768)) return ST_ACCESS_VIOLATION_;
     if (path.empty()) return ST_INVALID_PARAMETER_;
 
     std::u16string nt_path;
@@ -1369,12 +1301,12 @@ static WINAPI LONG tt_RegCreateKeyExInternalW(HKEY h_key, LPCWSTR lp_subkey, DWO
     SaveLastError save_le;
     (void)p_ext_param;
     if (reserved != 0u || !phk_result) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
-    if (lpdw_disp && !probe_write(lpdw_disp, sizeof(*lpdw_disp))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
+    if (lpdw_disp && !tt_probe_write(lpdw_disp, sizeof(*lpdw_disp))) return (LONG)ERR_NOACCESS_;
     size_t len = 0u;
     if (lp_subkey && !tt_safe_cwcsnlen(lp_subkey, 32768u, &len)) return (LONG)ERR_NOACCESS_;
     if (lp_class && !tt_safe_cwcsnlen(lp_class, 32768u, &len)) return (LONG)ERR_NOACCESS_;
-    if (lp_sa && !probe_read(lp_sa, sizeof(SECURITY_ATTRIBUTES_KB5)))
+    if (lp_sa && !tt_probe_read(lp_sa, sizeof(SECURITY_ATTRIBUTES_KB5)))
         return (LONG)ERR_NOACCESS_;
 
     static void *s_fn = nullptr;
@@ -1394,12 +1326,12 @@ static WINAPI LONG tt_RegCreateKeyExInternalA(HKEY h_key, LPCSTR lp_subkey, DWOR
     SaveLastError save_le;
     (void)p_ext_param;
     if (reserved != 0u || !phk_result) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
-    if (lpdw_disp && !probe_write(lpdw_disp, sizeof(*lpdw_disp))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
+    if (lpdw_disp && !tt_probe_write(lpdw_disp, sizeof(*lpdw_disp))) return (LONG)ERR_NOACCESS_;
     size_t len = 0u;
     if (lp_subkey && !tt_safe_cstrnlen(lp_subkey, 32768u, &len)) return (LONG)ERR_NOACCESS_;
     if (lp_class && !tt_safe_cstrnlen(lp_class, 32768u, &len)) return (LONG)ERR_NOACCESS_;
-    if (lp_sa && !probe_read(lp_sa, sizeof(SECURITY_ATTRIBUTES_KB5)))
+    if (lp_sa && !tt_probe_read(lp_sa, sizeof(SECURITY_ATTRIBUTES_KB5)))
         return (LONG)ERR_NOACCESS_;
 
     static void *s_fn = nullptr;
@@ -1417,7 +1349,7 @@ static WINAPI LONG tt_RegOpenKeyExInternalW(HKEY h_key, LPCWSTR lp_subkey, DWORD
     SaveLastError save_le;
     (void)p_ext_param;
     if (!phk_result) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
     size_t len = 0u;
     if (lp_subkey && !tt_safe_cwcsnlen(lp_subkey, 32768u, &len)) return (LONG)ERR_NOACCESS_;
 
@@ -1435,7 +1367,7 @@ static WINAPI LONG tt_RegOpenKeyExInternalA(HKEY h_key, LPCSTR lp_subkey, DWORD 
     SaveLastError save_le;
     (void)p_ext_param;
     if (!phk_result) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
+    if (!tt_probe_write(phk_result, sizeof(*phk_result))) return (LONG)ERR_NOACCESS_;
     size_t len = 0u;
     if (lp_subkey && !tt_safe_cstrnlen(lp_subkey, 32768u, &len)) return (LONG)ERR_NOACCESS_;
 
@@ -1565,13 +1497,13 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
 {
     (void)file_handle;
     (void)env;
-    if (pdw_reason && !probe_write(pdw_reason, sizeof(*pdw_reason))) {
+    if (pdw_reason && !tt_probe_write(pdw_reason, sizeof(*pdw_reason))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
     std::u16string name;
     if (app_name) {
-        if (!probe_copy_wstr(app_name, name, 32768)) {
+        if (!tt_probe_copy_wstr(app_name, name, 32768)) {
             tt_set_last_error(ERR_NOACCESS_);
             return FALSE;
         }
@@ -1615,7 +1547,7 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
         return FALSE;
     }
     std::u16string name;
-    if (!probe_copy_wstr(app_name, name, 32768)) {
+    if (!tt_probe_copy_wstr(app_name, name, 32768)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -1691,7 +1623,7 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
 {
     if ((uintptr_t)lp_id < 0x10000u) return (ULONG_PTR)lp_id;
     std::u16string s;
-    if (!probe_copy_wstr(lp_id, s, 4096)) {
+    if (!tt_probe_copy_wstr(lp_id, s, 4096)) {
         tt_set_last_error(ERR_NOACCESS_);
         return (ULONG_PTR)-1;
     }
@@ -1819,7 +1751,7 @@ static WINAPI WCHAR *tt_BaseGetProcessDllPath(LPCWSTR lp_path, const void *reser
     (void)reserved;
     std::u16string extra;
     if (lp_path) {
-        if (!probe_copy_wstr(lp_path, extra, 4096)) {
+        if (!tt_probe_copy_wstr(lp_path, extra, 4096)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -1844,7 +1776,7 @@ static WINAPI WCHAR *tt_BaseGetProcessExePath(LPCWSTR lp_name)
 {
     if (lp_name) {
         std::u16string tmp;
-        if (!probe_copy_wstr(lp_name, tmp, 4096)) {
+        if (!tt_probe_copy_wstr(lp_name, tmp, 4096)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -1909,7 +1841,7 @@ static WINAPI void tt_BasepAdjustObjectAttributesForPrivateNamespace(tt_oa_raw *
 {
     SaveLastError save_le;
     if (!oa) return;
-    if (!probe_write(oa, sizeof(*oa))) return;
+    if (!tt_probe_write(oa, sizeof(*oa))) return;
     if (oa->Length == sizeof(tt_oa_raw) && oa->RootDirectory) {
         /* Private namespace objects carry caller-provided attributes without OBJ_PERMANENT */
         oa->Attributes &= ~0x00000010u; /* clear OBJ_PERMANENT */
@@ -2005,15 +1937,15 @@ static WINAPI BOOL tt_BasepCopyFileExW(LPCWSTR existing_name, LPCWSTR new_name,
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    if (pb_cancel && !probe_read(pb_cancel, sizeof(*pb_cancel))) {
+    if (pb_cancel && !tt_probe_read(pb_cancel, sizeof(*pb_cancel))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    if (lp_existing_handle && !probe_write(lp_existing_handle, sizeof(*lp_existing_handle))) {
+    if (lp_existing_handle && !tt_probe_write(lp_existing_handle, sizeof(*lp_existing_handle))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    if (lp_new_handle && !probe_write(lp_new_handle, sizeof(*lp_new_handle))) {
+    if (lp_new_handle && !tt_probe_write(lp_new_handle, sizeof(*lp_new_handle))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2066,7 +1998,7 @@ static WINAPI BOOL tt_PrivCopyFileExW(LPCWSTR existing_name, LPCWSTR new_name,
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    if (pb_cancel && !probe_read(pb_cancel, sizeof(*pb_cancel))) {
+    if (pb_cancel && !tt_probe_read(pb_cancel, sizeof(*pb_cancel))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2190,7 +2122,7 @@ static WINAPI BOOL tt_GetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         return FALSE;
     }
     std::string name;
-    if (!probe_copy_astr(attr_name, name, 1024)) {
+    if (!tt_probe_copy_astr(attr_name, name, 1024)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2198,7 +2130,7 @@ static WINAPI BOOL tt_GetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (!probe_write(attr_val_len, sizeof(*attr_val_len))) {
+    if (!tt_probe_write(attr_val_len, sizeof(*attr_val_len))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2208,7 +2140,7 @@ static WINAPI BOOL tt_GetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return FALSE;
         }
-        if (!probe_write(attr_val, (size_t)cap)) {
+        if (!tt_probe_write(attr_val, (size_t)cap)) {
             tt_set_last_error(ERR_NOACCESS_);
             return FALSE;
         }
@@ -2280,7 +2212,7 @@ static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, DWORD *p_event_mask, HANDL
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (!probe_write(p_event_mask, sizeof(*p_event_mask))) {
+    if (!tt_probe_write(p_event_mask, sizeof(*p_event_mask))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2312,7 +2244,7 @@ static WINAPI BOOL tt_GetSerializedAtomBytes(WORD atom, void *buffer, DWORD *p_s
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (!probe_write(p_size, sizeof(*p_size))) {
+    if (!tt_probe_write(p_size, sizeof(*p_size))) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -2322,7 +2254,7 @@ static WINAPI BOOL tt_GetSerializedAtomBytes(WORD atom, void *buffer, DWORD *p_s
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return FALSE;
         }
-        if (!probe_write(buffer, cap)) {
+        if (!tt_probe_write(buffer, cap)) {
             tt_set_last_error(ERR_NOACCESS_);
             return FALSE;
         }
@@ -2396,7 +2328,7 @@ static CDECL kb5_onexit_fn tt___dllonexit3(kb5_onexit_fn fn, kb5_onexit_fn **beg
 {
     SaveLastError save_le;
     if (!fn || !begin || !end) return nullptr;
-    if (!probe_write(begin, sizeof(*begin)) || !probe_write(end, sizeof(*end))) return nullptr;
+    if (!tt_probe_write(begin, sizeof(*begin)) || !tt_probe_write(end, sizeof(*end))) return nullptr;
     kb5_onexit_fn *b = *begin;
     kb5_onexit_fn *e = *end;
     if ((b == nullptr) != (e == nullptr)) return nullptr;
@@ -2416,7 +2348,7 @@ static CDECL WCHAR *tt_hgets(WCHAR *buf, int max_count, HANDLE h_file)
     SaveLastError save_le;
     if (!buf || max_count <= 0) return nullptr;
     if ((size_t)max_count > (SIZE_MAX / sizeof(WCHAR))) return nullptr;
-    if (!probe_write(buf, (size_t)max_count * sizeof(WCHAR))) return nullptr;
+    if (!tt_probe_write(buf, (size_t)max_count * sizeof(WCHAR))) return nullptr;
     if (!h_file || h_file == INVALID_HANDLE_VALUE || is_pseudo_handle(h_file)) return nullptr;
     if (max_count == 1) {
         buf[0] = 0;
@@ -2542,7 +2474,7 @@ static CDECL int tt_hwprintf(HANDLE h_file, const WCHAR *fmt, ...)
         if (pWCW(h_file, wbuf, (DWORD)n, &scratch_dw[1], nullptr)) ret = n;
     } else if (pWF) {
         std::u16string u16((const char16_t *)wbuf, (size_t)n);
-        std::string utf8 = u16_to_utf8(u16);
+        std::string utf8 = tt_u16_to_utf8(u16);
         if (utf8.empty()) {
             /* Validate handle with 0-byte write */
             if (pWF(h_file, wbuf, 0u, &scratch_dw[1], nullptr)) ret = 0;

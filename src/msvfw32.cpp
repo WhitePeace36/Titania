@@ -20,6 +20,7 @@
  *     automatic ICM decompression for compressed DIBs.
  */
 #include "titania.h"
+#include "str_conv.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -346,19 +347,11 @@ static void copy_wstr_w(WCHAR *dst, size_t cap, const WCHAR *src)
     dst[i] = 0;
 }
 
-static std::u16string ascii_to_u16(const char *s)
-{
-    std::u16string out;
-    if (!s) return out;
-    for (const char *p = s; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    return out;
-}
-
 static std::u16string mb_to_u16(const char *s)
 {
     if (!s || !*s) return {};
     auto mb = lookup_api<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
-    if (!mb) return ascii_to_u16(s);
+    if (!mb) return tt_ascii_to_u16(s);
     int n = mb(0, 0, s, -1, nullptr, 0);
     if (n <= 1) return {};
     std::u16string out((size_t)(n - 1), u'\0');
@@ -1861,7 +1854,7 @@ static bool lookup_drivers32_registry(DWORD fccType, DWORD fccHandler, std::u16s
     val_a[7] = (char)((fccHandler >> 16) & 0xFF);
     val_a[8] = (char)((fccHandler >> 24) & 0xFF);
     val_a[9] = 0;
-    std::u16string val_w = ascii_to_u16(val_a);
+    std::u16string val_w = tt_ascii_to_u16(val_a);
     WCHAR buf[MAX_PATH] = {};
     if (reg_get) {
         DWORD sz = sizeof(buf);
@@ -2405,7 +2398,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
     for (const auto &b : builtin_codecs()) {
         if (b.fccType == ft && b.fccHandler == match_fh) {
             if (!builtin_available(b)) continue;
-            return open_with_proc(ft, b.fccHandler, wMode, b.proc, nullptr, ascii_to_u16(b.driver));
+            return open_with_proc(ft, b.fccHandler, wMode, b.proc, nullptr, tt_ascii_to_u16(b.driver));
         }
     }
 

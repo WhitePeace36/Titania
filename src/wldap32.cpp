@@ -17,6 +17,8 @@
  *    src/ordinals.inc (all using CDECL calling convention, matching Windows LDAPAPI).
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -358,25 +360,8 @@ static inline bool probe_write(void *p, size_t n)
     return p && (n == 0 || tt_mem_writable(p, n));
 }
 
-static bool safe_read_cstr(const char *s, std::string &out, size_t max_len = STR_MAX_UNITS)
-{
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &len) || len >= max_len) return false;
-    out.assign(s, len);
-    return true;
-}
-
-static bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = STR_MAX_UNITS / 2)
-{
-    out.clear();
-    if (!w) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(w, max_len, &len) || len >= max_len) return false;
-    out.assign((const char16_t *)w, len);
-    return true;
-}
+static bool safe_read_cstr(const char *s, std::string &out, size_t max_len = STR_MAX_UNITS) { return tt_read_guest_astr(s, out, max_len, true); }
+static bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = STR_MAX_UNITS / 2) { return tt_read_guest_wstr(w, out, max_len, true); }
 
 /* ---- Ownership tracker (prevents double-free / foreign-pointer free) ---- */
 
@@ -458,11 +443,7 @@ static std::string wide_to_utf8_safe(const WCHAR *w, bool *ok = nullptr)
     if (!w) return {};
     std::u16string raw;
     if (!safe_read_wstr(w, raw)) { if (ok) *ok = false; return {}; }
-    char *u = tt_w2u((const WCHAR *)raw.c_str(), -1);
-    if (!u) return {};
-    std::string r(u);
-    free(u);
-    return r;
+    return tt_u16_to_utf8(raw);
 }
 
 static char *utf8_to_acp_raw(const std::string &u)

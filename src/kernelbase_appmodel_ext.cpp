@@ -13,6 +13,7 @@
  * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -178,42 +179,9 @@ struct GuestScratch {
     explicit operator bool() const { return ptr != nullptr; }
 };
 
-static bool probe_read(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static bool probe_write(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
-
 static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err)
 {
-    out.clear();
-    if (!p) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
-    for (size_t i = 0; i <= max_chars; i++) {
-        WCHAR ch = 0;
-        NTSTATUS st = 0;
-        if (!tt_probe_read_val(p + i, &ch, &st)) {
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
-        if (ch == 0) return true;
-        if (i == max_chars) {
-            if (err) *err = ERROR_INVALID_PARAMETER;
-            return false;
-        }
-        out.push_back((char16_t)ch);
-    }
-    if (err) *err = ERROR_INVALID_PARAMETER;
-    return false;
+    return tt_probe_copy_wstr_err(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, err);
 }
 
 static char16_t ascii_tolower16(char16_t c)
@@ -251,7 +219,7 @@ static bool eq_ascii_ci_lit(const std::u16string &a, const char16_t *lit)
 static LONG precheck_out_buf(UINT32 *len, void *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!buf && *len > 0) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
@@ -259,7 +227,7 @@ static LONG precheck_out_buf(UINT32 *len, void *buf)
 static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 have = *len;
     if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
     if (s.size() >= (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
@@ -269,7 +237,7 @@ static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(buf, (size_t)need * sizeof(WCHAR))) return ERROR_NOACCESS;
+    if (!tt_probe_write(buf, (size_t)need * sizeof(WCHAR))) return ERROR_NOACCESS;
     memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
     *len = need;
     return ERROR_SUCCESS;
@@ -278,7 +246,7 @@ static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
 static NTSTATUS give_wstr_nt(const std::u16string &s, WCHAR *buf, ULONG *len)
 {
     if (!len) return ST_INVALID_PARAM_KB2;
-    if (!probe_write(len, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    if (!tt_probe_write(len, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
     ULONG have = *len;
     if (!buf && have > 0) return ST_INVALID_PARAM_KB2;
     if (s.size() >= (size_t)UINT32_MAX) return ST_INVALID_PARAM_KB2;
@@ -288,7 +256,7 @@ static NTSTATUS give_wstr_nt(const std::u16string &s, WCHAR *buf, ULONG *len)
         return ST_BUFFER_TOO_SMALL_KB2;
     }
     if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ST_INVALID_PARAM_KB2;
-    if (!probe_write(buf, (size_t)need * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_KB2;
+    if (!tt_probe_write(buf, (size_t)need * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_KB2;
     memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
     *len = need;
     return ST_SUCCESS_KB2;
@@ -297,7 +265,7 @@ static NTSTATUS give_wstr_nt(const std::u16string &s, WCHAR *buf, ULONG *len)
 static LONG give_bytes(const void *src, size_t nbytes, UINT32 *len, void *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 have = *len;
     if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
     if (nbytes > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
@@ -306,7 +274,7 @@ static LONG give_bytes(const void *src, size_t nbytes, UINT32 *len, void *buf)
         *len = need;
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (need > 0 && !probe_write(buf, need)) return ERROR_NOACCESS;
+    if (need > 0 && !tt_probe_write(buf, need)) return ERROR_NOACCESS;
     if (need > 0) memcpy(buf, src, need);
     *len = need;
     return ERROR_SUCCESS;
@@ -555,11 +523,11 @@ static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err)
     out.clear();
     if (!sid) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
     BYTE hdr[8];
-    if (!probe_read(sid, sizeof hdr)) { if (err) *err = ERROR_NOACCESS; return false; }
+    if (!tt_probe_read(sid, sizeof hdr)) { if (err) *err = ERROR_NOACCESS; return false; }
     memcpy(hdr, sid, sizeof hdr);
     if (hdr[0] != 1 || hdr[1] > 15) { if (err) *err = ERROR_INVALID_SID_KB2; return false; }
     size_t len = 8u + 4u * (size_t)hdr[1];
-    if (!probe_read(sid, len)) { if (err) *err = ERROR_NOACCESS; return false; }
+    if (!tt_probe_read(sid, len)) { if (err) *err = ERROR_NOACCESS; return false; }
     out.resize(len);
     memcpy(out.data(), sid, len);
     return true;
@@ -914,7 +882,7 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
 static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved, void **packageInfoReference)
 {
     if (reserved != 0 || !packageInfoReference) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageInfoReference, sizeof(void *))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageInfoReference, sizeof(void *))) return ERROR_NOACCESS;
     *packageInfoReference = nullptr;
 
     DWORD err = 0;
@@ -1065,10 +1033,10 @@ static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
     SaveLastError save_le;
     (void)flags;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 have = *bufferLength;
     if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
-    if (count && !probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (count && !tt_probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
 
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(packageInfoReference, PKGH_INFO, snap))
@@ -1087,7 +1055,7 @@ static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
         if (count) *count = 0;
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (!probe_write(buffer, need)) return ERROR_NOACCESS;
+    if (!tt_probe_write(buffer, need)) return ERROR_NOACCESS;
 
     PACKAGE_INFO_KB2 *pi = (PACKAGE_INFO_KB2 *)buffer;
     memset(pi, 0, sizeof(*pi));
@@ -1122,10 +1090,10 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
 {
     SaveLastError save_le;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 have = *bufferLength;
     if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
-    if (count && !probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (count && !tt_probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
 
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(packageInfoReference, PKGH_INFO, snap))
@@ -1156,7 +1124,7 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
         if (count) *count = (UINT32)aumids.size();
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (!probe_write(buffer, need)) return ERROR_NOACCESS;
+    if (!tt_probe_write(buffer, need)) return ERROR_NOACCESS;
 
     WCHAR **ptrs = (WCHAR **)buffer;
     WCHAR *w = (WCHAR *)(buffer + ptr_bytes);
@@ -1178,7 +1146,7 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
     SaveLastError save_le;
     (void)packageFilters;
     if (!count || !bufferLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(count, sizeof(UINT32)) || !probe_write(bufferLength, sizeof(UINT32)))
+    if (!tt_probe_write(count, sizeof(UINT32)) || !tt_probe_write(bufferLength, sizeof(UINT32)))
         return ERROR_NOACCESS;
     UINT32 have_count = *count;
     UINT32 have_chars = *bufferLength;
@@ -1210,9 +1178,9 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
     if (!packageFullNames || !buffer || have_count < found.size() || have_chars < total_chars)
         return ERROR_INSUFFICIENT_BUFFER;
 
-    if (!probe_write(packageFullNames, found.size() * sizeof(WCHAR *)) ||
-        !probe_write(buffer, total_chars * sizeof(WCHAR)) ||
-        (packageProperties && !probe_write(packageProperties, found.size() * sizeof(UINT32))))
+    if (!tt_probe_write(packageFullNames, found.size() * sizeof(WCHAR *)) ||
+        !tt_probe_write(buffer, total_chars * sizeof(WCHAR)) ||
+        (packageProperties && !tt_probe_write(packageProperties, found.size() * sizeof(UINT32))))
         return ERROR_NOACCESS;
 
     WCHAR *w = buffer;
@@ -1252,8 +1220,8 @@ static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserMo
     SaveLastError save_le;
     if (!packageFamilyNameLength || !packageRelativeApplicationIdLength)
         return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageFamilyNameLength, sizeof(UINT32)) ||
-        !probe_write(packageRelativeApplicationIdLength, sizeof(UINT32)))
+    if (!tt_probe_write(packageFamilyNameLength, sizeof(UINT32)) ||
+        !tt_probe_write(packageRelativeApplicationIdLength, sizeof(UINT32)))
         return ERROR_NOACCESS;
     UINT32 have_pfn   = *packageFamilyNameLength;
     UINT32 have_praid = *packageRelativeApplicationIdLength;
@@ -1275,8 +1243,8 @@ static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserMo
         !packageRelativeApplicationId || have_praid < need_praid)
         return ERROR_INSUFFICIENT_BUFFER;
 
-    if (!probe_write(packageFamilyName, (size_t)need_pfn * sizeof(WCHAR)) ||
-        !probe_write(packageRelativeApplicationId, (size_t)need_praid * sizeof(WCHAR)))
+    if (!tt_probe_write(packageFamilyName, (size_t)need_pfn * sizeof(WCHAR)) ||
+        !tt_probe_write(packageRelativeApplicationId, (size_t)need_praid * sizeof(WCHAR)))
         return ERROR_NOACCESS;
 
     memcpy(packageFamilyName, pfn.c_str(), (size_t)need_pfn * sizeof(WCHAR));
@@ -1306,8 +1274,8 @@ static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyName(const WCHAR *packa
 {
     SaveLastError save_le;
     if (!packageNameLength || !packagePublisherIdLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageNameLength, sizeof(UINT32)) ||
-        !probe_write(packagePublisherIdLength, sizeof(UINT32)))
+    if (!tt_probe_write(packageNameLength, sizeof(UINT32)) ||
+        !tt_probe_write(packagePublisherIdLength, sizeof(UINT32)))
         return ERROR_NOACCESS;
     UINT32 have_name = *packageNameLength;
     UINT32 have_pid  = *packagePublisherIdLength;
@@ -1328,8 +1296,8 @@ static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyName(const WCHAR *packa
     if (!packageName || have_name < need_name || !packagePublisherId || have_pid < need_pid)
         return ERROR_INSUFFICIENT_BUFFER;
 
-    if (!probe_write(packageName, (size_t)need_name * sizeof(WCHAR)) ||
-        !probe_write(packagePublisherId, (size_t)need_pid * sizeof(WCHAR)))
+    if (!tt_probe_write(packageName, (size_t)need_name * sizeof(WCHAR)) ||
+        !tt_probe_write(packagePublisherId, (size_t)need_pid * sizeof(WCHAR)))
         return ERROR_NOACCESS;
 
     memcpy(packageName, name.c_str(), (size_t)need_name * sizeof(WCHAR));
@@ -1361,7 +1329,7 @@ static WINAPI LONG tt_VerifyPackageId(const PACKAGE_ID_KB2 *packageId)
 {
     SaveLastError save_le;
     if (!packageId) return ERROR_INVALID_PARAMETER;
-    if (!probe_read(packageId, sizeof(*packageId))) return ERROR_NOACCESS;
+    if (!tt_probe_read(packageId, sizeof(*packageId))) return ERROR_NOACCESS;
     PACKAGE_ID_KB2 id;
     memcpy(&id, packageId, sizeof(id));
 
@@ -1423,7 +1391,7 @@ static WINAPI LONG tt_GetPackageId(HANDLE hProcess, UINT32 *bufferLength, BYTE *
 {
     SaveLastError save_le;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!buffer && *bufferLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     if (!check_process_handle_kb2(hProcess, 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, &err))
@@ -1437,7 +1405,7 @@ static WINAPI LONG tt_GetApplicationUserModelId(HANDLE hProcess,
 {
     SaveLastError save_le;
     if (!applicationUserModelIdLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!applicationUserModelId && *applicationUserModelIdLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     if (!check_process_handle_kb2(hProcess, 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, &err))
@@ -1451,7 +1419,7 @@ static WINAPI LONG tt_GetApplicationUserModelIdFromToken(HANDLE token,
 {
     SaveLastError save_le;
     if (!applicationUserModelIdLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!applicationUserModelId && *applicationUserModelIdLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
@@ -1464,7 +1432,7 @@ static WINAPI LONG tt_GetPackageFamilyNameFromToken(HANDLE token,
 {
     SaveLastError save_le;
     if (!packageFamilyNameLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageFamilyNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageFamilyNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!packageFamilyName && *packageFamilyNameLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
@@ -1477,7 +1445,7 @@ static WINAPI LONG tt_GetPackageFullNameFromToken(HANDLE token,
 {
     SaveLastError save_le;
     if (!packageFullNameLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageFullNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageFullNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!packageFullName && *packageFullNameLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
@@ -1488,7 +1456,7 @@ static WINAPI LONG tt_GetStagedPackageOrigin(const WCHAR *packageFullName, int32
 {
     SaveLastError save_le;
     if (!origin) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(origin, sizeof(int32_t))) return ERROR_NOACCESS;
+    if (!tt_probe_write(origin, sizeof(int32_t))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -1524,14 +1492,14 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
                                          void **AppContainerAce, DWORD *AppContainerAceIndex)
 {
     if (AppContainerAce) {
-        if (!probe_write(AppContainerAce, sizeof(void *))) {
+        if (!tt_probe_write(AppContainerAce, sizeof(void *))) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
         *AppContainerAce = nullptr;
     }
     if (AppContainerAceIndex) {
-        if (!probe_write(AppContainerAceIndex, sizeof(DWORD))) {
+        if (!tt_probe_write(AppContainerAceIndex, sizeof(DWORD))) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -1540,7 +1508,7 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_read(Acl, sizeof(ACL_HDR_KB2))) {
+    if (!tt_probe_read(Acl, sizeof(ACL_HDR_KB2))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1552,7 +1520,7 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
         tt_set_last_error(ERROR_INVALID_ACL_KB2);
         return FALSE;
     }
-    if (!probe_read(Acl, hdr.AclSize)) {
+    if (!tt_probe_read(Acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1631,7 +1599,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(ReturnLength, sizeof(ULONG))) {
+    if (!tt_probe_write(ReturnLength, sizeof(ULONG))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1681,7 +1649,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!probe_write(ObjectPath, (size_t)need * sizeof(WCHAR))) {
+    if (!tt_probe_write(ObjectPath, (size_t)need * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1696,7 +1664,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
 static HRESULT derive_ac_sid_alloc(const WCHAR *moniker_ptr, void **sid_out)
 {
     if (!sid_out) return E_INVALIDARG;
-    if (!probe_write(sid_out, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(sid_out, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
     *sid_out = nullptr;
 
     DWORD err = 0;
@@ -1772,7 +1740,7 @@ static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
 static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
 {
     if (!out) return E_INVALIDARG;
-    if (!probe_write(out, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(out, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
     *out = nullptr;
 
     DWORD err = 0;
@@ -1817,7 +1785,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_write(TokenHandle, sizeof(HANDLE))) {
+    if (!tt_probe_write(TokenHandle, sizeof(HANDLE))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1827,7 +1795,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_read(SecurityCapabilities, sizeof(*SecurityCapabilities))) {
+    if (!tt_probe_read(SecurityCapabilities, sizeof(*SecurityCapabilities))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -1855,7 +1823,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
             return FALSE;
         }
         size_t arr_sz = (size_t)sc.CapabilityCount * sizeof(SID_AND_ATTRIBUTES_KB2);
-        if (!probe_read(sc.Capabilities, arr_sz)) {
+        if (!tt_probe_read(sc.Capabilities, arr_sz)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -1936,7 +1904,7 @@ static WINAPI HRESULT tt_AppXGetOSMaxVersionTested(const WCHAR *packageFullName,
 {
     SaveLastError save_le;
     if (!targetOsVersion) return E_INVALIDARG;
-    if (!probe_write(targetOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(targetOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
     if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
 
     DWORD err = 0;
@@ -1955,7 +1923,7 @@ static WINAPI HRESULT tt_AppXGetOSMinVersion(const WCHAR *packageFullName, UINT6
 {
     SaveLastError save_le;
     if (!minOsVersion) return E_INVALIDARG;
-    if (!probe_write(minOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(minOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
     if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
 
     DWORD err = 0;
@@ -1974,7 +1942,7 @@ static WINAPI HRESULT tt_AppXGetDevelopmentMode(const WCHAR *packageFullName, DW
 {
     SaveLastError save_le;
     if (!devMode) return E_INVALIDARG;
-    if (!probe_write(devMode, sizeof(DWORD))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(devMode, sizeof(DWORD))) return hr_from_win32(ERROR_NOACCESS);
     if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
 
     DWORD err = 0;
@@ -1993,7 +1961,7 @@ static WINAPI HRESULT tt_AppXGetPackageSid(const WCHAR *packageMoniker, void **s
 {
     SaveLastError save_le;
     if (!sid) return E_INVALIDARG;
-    if (!probe_write(sid, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(sid, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
     *sid = nullptr;
 
     DWORD err = 0;
@@ -2034,7 +2002,7 @@ static WINAPI HRESULT tt_AppXGetApplicationData(const WCHAR *packageFullName,
 {
     SaveLastError save_le;
     if (!value) return E_INVALIDARG;
-    if (!probe_write(value, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
+    if (!tt_probe_write(value, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
     *value = nullptr;
 
     DWORD err = 0;
@@ -2055,10 +2023,10 @@ static WINAPI HRESULT tt_AppXGetPackageCapabilities(const WCHAR *packageMoniker,
     SaveLastError save_le;
     if (!capabilityCount || !capabilitySids || !deviceCapCount || !deviceCapSids)
         return E_INVALIDARG;
-    if (!probe_write(capabilityCount, sizeof(UINT32)) ||
-        !probe_write(capabilitySids, sizeof(void *)) ||
-        !probe_write(deviceCapCount, sizeof(UINT32)) ||
-        !probe_write(deviceCapSids, sizeof(void *)))
+    if (!tt_probe_write(capabilityCount, sizeof(UINT32)) ||
+        !tt_probe_write(capabilitySids, sizeof(void *)) ||
+        !tt_probe_write(deviceCapCount, sizeof(UINT32)) ||
+        !tt_probe_write(deviceCapSids, sizeof(void *)))
         return hr_from_win32(ERROR_NOACCESS);
     *capabilityCount = 0;
     *capabilitySids  = nullptr;
@@ -2086,11 +2054,11 @@ static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMonik
     if (mon.empty()) return E_INVALIDARG;
     if (capCount > 0) {
         if (!capSids || capCount > 4096u) return E_INVALIDARG;
-        if (!probe_read(capSids, (size_t)capCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        if (!tt_probe_read(capSids, (size_t)capCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
     }
     if (devCapCount > 0) {
         if (!devCapSids || devCapCount > 4096u) return E_INVALIDARG;
-        if (!probe_read(devCapSids, (size_t)devCapCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        if (!tt_probe_read(devCapSids, (size_t)devCapCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
     }
     std::u16string path;
     if (reg_get_installed_path(mon, path)) return S_OK;
@@ -2103,7 +2071,7 @@ static WINAPI HRESULT tt_AppXPreCreationExtension(void *token, const WCHAR *imag
     SaveLastError save_le;
     (void)token; (void)imagePath; (void)secCaps; (void)errCtx;
     if (appxCtx) {
-        if (!probe_write(appxCtx, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        if (!tt_probe_write(appxCtx, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
         *appxCtx = nullptr;
     }
     return S_OK;
@@ -2255,7 +2223,7 @@ static WINAPI NTSTATUS tt_PsmGetKeyFromProcess(HANDLE processHandle, WCHAR *keyB
 {
     SaveLastError save_le;
     if (!keyLength) return ST_INVALID_PARAM_KB2;
-    if (!probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    if (!tt_probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
     if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
     DWORD err = 0;
     if (!check_process_handle_kb2(processHandle, 0x1000u, &err))
@@ -2267,7 +2235,7 @@ static WINAPI NTSTATUS tt_PsmGetKeyFromToken(HANDLE tokenHandle, WCHAR *keyBuffe
 {
     SaveLastError save_le;
     if (!keyLength) return ST_INVALID_PARAM_KB2;
-    if (!probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    if (!tt_probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
     if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
     DWORD err = 0;
     if (!query_token_id_kb2(tokenHandle, nullptr, &err))
@@ -2286,7 +2254,7 @@ static LONG current_pkg_ctx_impl(UINT32 index, void *reserved, void **out)
 {
     (void)index;
     if (reserved != nullptr || !out) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
+    if (!tt_probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
     *out = nullptr;
     return APPMODEL_ERROR_NO_PACKAGE_KB2;
 }
@@ -2332,7 +2300,7 @@ static WINAPI LONG tt_GetCurrentTargetPlatformContext(UINT32 index, void *reserv
 static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, void **out, PkgHandleKind kind)
 {
     if (reserved != nullptr || !out) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
+    if (!tt_probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
     *out = nullptr;
 
     uint32_t slot = 0, gen = 0;
@@ -2532,7 +2500,7 @@ static WINAPI LONG tt_GetPackageStatus(const WCHAR *packageFullName, UINT32 *pac
 {
     SaveLastError save_le;
     if (!packageStatus) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2551,7 +2519,7 @@ static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packag
 {
     SaveLastError save_le;
     if (!packageStatus) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::vector<BYTE> usid;
     if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
@@ -2573,7 +2541,7 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
 {
     SaveLastError save_le;
     if (!packageStatus) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::vector<BYTE> usid;
     if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
@@ -2691,7 +2659,7 @@ static WINAPI LONG tt_GetAppModelVersion(UINT32 *version)
 {
     SaveLastError save_le;
     if (!version) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(version, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(version, sizeof(UINT32))) return ERROR_NOACCESS;
     *version = g_appmodel_version.load(std::memory_order_relaxed);
     return ERROR_SUCCESS;
 }
@@ -2721,7 +2689,7 @@ static WINAPI LONG tt_GetPackageInstallTime(const WCHAR *packageFullName, UINT64
 {
     SaveLastError save_le;
     if (!installTime) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(installTime, sizeof(UINT64))) return ERROR_NOACCESS;
+    if (!tt_probe_write(installTime, sizeof(UINT64))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2741,7 +2709,7 @@ static WINAPI LONG tt_GetPackageOSMaxVersionTested(const WCHAR *packageFullName,
 {
     SaveLastError save_le;
     if (!targetOsVersion) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(targetOsVersion, sizeof(UINT64))) return ERROR_NOACCESS;
+    if (!tt_probe_write(targetOsVersion, sizeof(UINT64))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2759,7 +2727,7 @@ static WINAPI LONG tt_CouldMultiUserAppsBehaviorBePossibleForPackage(const WCHAR
 {
     SaveLastError save_le;
     if (!isPossible) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(isPossible, sizeof(BOOL))) return ERROR_NOACCESS;
+    if (!tt_probe_write(isPossible, sizeof(BOOL))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2834,7 +2802,7 @@ static WINAPI LONG tt_GetAlternatePackageRoots(UINT32 *bufferLength, WCHAR *buff
 static LONG state_folder_unavailable(HANDLE hState, WCHAR *path, UINT32 *len)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!path && *len > 0) return ERROR_INVALID_PARAMETER;
     if (!hState) return ERROR_INVALID_HANDLE;
     return APPMODEL_ERROR_NO_PACKAGE_KB2;
@@ -2857,7 +2825,7 @@ static WINAPI LONG tt_GetPublisherCacheFolder(HANDLE hState, const WCHAR *subFol
 {
     SaveLastError save_le;
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!path && *len > 0) return ERROR_INVALID_PARAMETER;
     if (subFolder) {
         DWORD err = 0;
@@ -2885,7 +2853,7 @@ static WINAPI LONG tt_GetSystemAppDataKey(HANDLE hPackage, HKEY *phKey, void *re
     SaveLastError save_le;
     (void)reserved1; (void)reserved2;
     if (!phKey) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(phKey, sizeof(HKEY))) return ERROR_NOACCESS;
+    if (!tt_probe_write(phKey, sizeof(HKEY))) return ERROR_NOACCESS;
     *phKey = nullptr;
     if (!hPackage) return ERROR_INVALID_HANDLE;
     return APPMODEL_ERROR_NO_PACKAGE_KB2;
@@ -2948,7 +2916,7 @@ static WINAPI LONG tt_ProductIdFromPackageFamilyName(const WCHAR *packageFamilyN
 {
     SaveLastError save_le;
     if (!productIdLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(productIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(productIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!productId && *productIdLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     std::u16string fam;
@@ -2961,7 +2929,7 @@ static WINAPI LONG tt_ProductIdFromPackageFamilyName(const WCHAR *packageFamilyN
 static LONG from_product_id_wstr(const WCHAR *productId, UINT32 *len, WCHAR *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!buf && *len > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     std::u16string pid;
@@ -3008,7 +2976,7 @@ static WINAPI LONG tt_PackageIdFromProductId(const WCHAR *productId, UINT32 flag
     SaveLastError save_le;
     (void)flags;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!buffer && *bufferLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     std::u16string pid;
@@ -3022,7 +2990,7 @@ static WINAPI LONG tt_PackageSidFromProductId(const WCHAR *productId,
 {
     SaveLastError save_le;
     if (!sidLength) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(sidLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!tt_probe_write(sidLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!sid && *sidLength > 0) return ERROR_INVALID_PARAMETER;
     DWORD err = 0;
     std::u16string pid;

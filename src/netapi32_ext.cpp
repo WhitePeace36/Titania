@@ -12,6 +12,7 @@
  *     Netlogon/Browser control, Netp* utilities, and exact-ABI NetRepl/NetRpl/I_Net/NlBinding/Rx*
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "netapi32_internal.h"
 #include <algorithm>
 #include <cctype>
@@ -3664,14 +3665,7 @@ static WINAPI DWORD tt_DavGetExtendedError(HANDLE hFile, DWORD *ext_err, LPWSTR 
 }
 
 /* DS A/W wrappers delegating to existing implementations */
-static bool read_guest_astr(const char *s, std::string &out, size_t max_len)
-{
-    if (!s) { out.clear(); return true; }
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
-    out.assign(s, n);
-    return true;
-}
+static bool read_guest_astr(const char *s, std::string &out, size_t max_len) { return tt_read_guest_astr(s, out, max_len, true); }
 static WINAPI DWORD tt_DsAddressToSiteNamesA(const char *comp, DWORD cnt, void *addrs, char ***sites)
 {
     if (!sites) return ERROR_INVALID_PARAMETER;

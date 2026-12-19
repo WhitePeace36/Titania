@@ -7,6 +7,8 @@
  *                                       interface, NmHeap allocator, events, and reg helpers.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -34,16 +36,9 @@
 #include <utility>
 #include <vector>
 
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* Named namespace for all COM interfaces/classes (prevents GCC IPA devirtualization on guest pointers). */
 namespace tt_p3_nobuiltin_c {
-
-static void raise_av(bool write = false, uintptr_t addr = 0)
-{
-    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
-    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-}
 
 using tt::IUnknown;
 
@@ -53,99 +48,9 @@ static constexpr size_t kMaxGuestStr   = 1u << 20;  /* 1 Mi chars max for script
 static constexpr size_t kMaxBlobBytes  = 16u << 20; /* 16 MiB cap on serialized blobs / buffers */
 static constexpr size_t kMaxJsBufBytes = 64u << 20; /* 64 MiB cap on ArrayBuffer / TypedArray */
 
-static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr)
-{
-    if (!ws || !out) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(ws, max_chars, &len) || len >= max_chars) return false;
-    out->resize(len);
-    if (len) memcpy(out->data(), ws, len * sizeof(WCHAR));
-    return true;
-}
-
-static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out, size_t max_chars = kMaxGuestStr)
-{
-    if (!out || len > max_chars) return false;
-    if (len == 0) { out->clear(); return true; }
-    size_t bytes = 0;
-    if (!ws || !tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(ws, bytes)) return false;
-    out->resize(len);
-    memcpy(out->data(), ws, bytes);
-    return true;
-}
-
-static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 65536u)
-{
-    if (!s || !out) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out->resize(len);
-    if (len) memcpy(out->data(), s, len);
-    return true;
-}
-
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        uint32_t cp = (uint16_t)s[i];
-        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < s.size()) {
-            uint32_t lo = (uint16_t)s[i + 1];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                i++;
-            }
-        }
-        if (cp < 0x80u) {
-            out.push_back((char)cp);
-        } else if (cp < 0x800u) {
-            out.push_back((char)(0xC0u | (cp >> 6)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back((char)(0xE0u | (cp >> 12)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back((char)(0xF0u | (cp >> 18)));
-            out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-}
-
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    std::u16string out;
-    out.reserve(s.size());
-    size_t i = 0;
-    while (i < s.size()) {
-        uint8_t b0 = (uint8_t)s[i];
-        uint32_t cp = 0;
-        if (b0 < 0x80u) {
-            cp = b0; i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-            cp = ((b0 & 0x1Fu) << 6) | ((uint8_t)s[i + 1] & 0x3Fu); i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-            cp = ((b0 & 0x0Fu) << 12) | (((uint8_t)s[i + 1] & 0x3Fu) << 6) | ((uint8_t)s[i + 2] & 0x3Fu); i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-            cp = ((b0 & 0x07u) << 18) | (((uint8_t)s[i + 1] & 0x3Fu) << 12) |
-                 (((uint8_t)s[i + 2] & 0x3Fu) << 6) | ((uint8_t)s[i + 3] & 0x3Fu); i += 4;
-        } else {
-            cp = 0xFFFDu; i += 1;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back((char16_t)cp);
-        } else {
-            cp -= 0x10000u;
-            out.push_back((char16_t)(0xD800u | (cp >> 10)));
-            out.push_back((char16_t)(0xDC00u | (cp & 0x3FFu)));
-        }
-    }
-    return out;
-}
+static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(ws, *out, max_chars); }
+static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr_n(ws, len, *out, max_chars); }
+static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 65536u) { return out && tt_read_guest_astr(s, *out, max_chars); }
 
 static std::string ascii_lower(const std::string &s)
 {
@@ -757,7 +662,7 @@ static double js_to_number_internal(JsValueObj *v)
     case JsBoolean:   return v->bool_val ? 1.0 : 0.0;
     case JsNumber:    return v->num_val;
     case JsString: {
-        std::string utf8 = u16_to_utf8(v->str_val);
+        std::string utf8 = tt_u16_to_utf8(v->str_val);
         const char *p = utf8.c_str();
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
         if (*p == '\0') return 0.0;
@@ -790,7 +695,7 @@ static std::u16string js_to_string_internal(JsValueObj *v)
         } else {
             snprintf(buf, sizeof(buf), "%.15g", v->num_val);
         }
-        return utf8_to_u16(buf);
+        return tt_utf8_to_u16(buf);
     }
     case JsSymbol: return u"Symbol()";
     case JsFunction: return u"function () { [native code] }";
@@ -1529,7 +1434,7 @@ struct JsEval {
             if (src[pos] == u'0' && pos + 1 < src.size() && (src[pos + 1] == u'x' || src[pos + 1] == u'X')) {
                 pos += 2;
                 while (pos < src.size() && isxdigit((unsigned char)src[pos])) pos++;
-                std::string hex = u16_to_utf8(src.substr(start, pos - start));
+                std::string hex = tt_u16_to_utf8(src.substr(start, pos - start));
                 return js_make_number(ctx, (double)strtoull(hex.c_str(), nullptr, 16));
             }
             while (pos < src.size() && ((src[pos] >= u'0' && src[pos] <= u'9') || src[pos] == u'.')) pos++;
@@ -1538,7 +1443,7 @@ struct JsEval {
                 if (pos < src.size() && (src[pos] == u'+' || src[pos] == u'-')) pos++;
                 while (pos < src.size() && src[pos] >= u'0' && src[pos] <= u'9') pos++;
             }
-            std::string num = u16_to_utf8(src.substr(start, pos - start));
+            std::string num = tt_u16_to_utf8(src.substr(start, pos - start));
             return js_make_number(ctx, strtod(num.c_str(), nullptr));
         }
         if (match_kw(u"true"))      return ctx->val_true;
@@ -3192,7 +3097,7 @@ static WINAPI JsErrorCode tt_JsParseScript(const WCHAR *script, JsSourceContext 
 static WINAPI JsErrorCode tt_JsRunScript(const WCHAR *script, JsSourceContext sourceContext, const WCHAR *sourceUrl, JsValueRef *result)
 {
     (void)sourceContext;
-    if (!script) { raise_av(); return JsErrorNullArgument; }
+    if (!script) { tt_raise_av(); return JsErrorNullArgument; }
     if (result) {
         if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
         *result = nullptr;

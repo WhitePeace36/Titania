@@ -7,6 +7,8 @@
  * via security_internal.h.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "fingerprint.h"
 #include "security_internal.h"
 #include <algorithm>
@@ -284,22 +286,6 @@ struct USER_PWD_CHANGE_FAILURE_INFORMATION_ {
 };
 
 /* Helpers */
-static std::u16string ascii_to_u16(const std::string &s)
-{
-    std::u16string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) out.push_back((char16_t)c);
-    return out;
-}
-
-static std::string u16_to_ascii(const std::u16string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (char16_t c : s) out.push_back(c < 0x80 ? (char)c : '?');
-    return out;
-}
-
 static char16_t ascii_lower16(char16_t c)
 {
     return (c >= 'A' && c <= 'Z') ? (char16_t)(c + ('a' - 'A')) : c;
@@ -348,18 +334,7 @@ static bool probe_oem_str(const SAM_OEM_STRING_ *os, std::string &out, bool allo
     return true;
 }
 
-static bool probe_wstr_bounded(const WCHAR *ws, std::u16string &out, size_t max_chars = 512)
-{
-    out.clear();
-    if (!ws) return true;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(ws + i, sizeof(WCHAR))) return false;
-        WCHAR c = ws[i];
-        if (!c) return true;
-        out.push_back((char16_t)c);
-    }
-    return false;
-}
+static bool probe_wstr_bounded(const WCHAR *ws, std::u16string &out, size_t max_chars = 512) { return tt_read_guest_wstr(ws, out, max_chars, true); }
 
 static bool sid_bytes_from_guest(const void *sid, std::vector<BYTE> &out)
 {
@@ -515,9 +490,9 @@ struct SamState {
         seeded = true;
         server_sd = make_default_sam_sd();
 
-        std::u16string comp = ascii_to_u16(tt_fp::computer_name());
+        std::u16string comp = tt_ascii_to_u16(tt_fp::computer_name());
         if (comp.empty()) comp = u"DESKTOP";
-        std::u16string cur_user = ascii_to_u16(tt_user_name());
+        std::u16string cur_user = tt_ascii_to_u16(tt_user_name());
         if (cur_user.empty()) cur_user = u"User";
 
         /* Domain 0: local account domain */
@@ -635,9 +610,9 @@ static bool is_local_server_name(const std::u16string &name)
     std::u16string s = name;
     while (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') s.erase(0, 2);
     if (s.empty() || s == u"." || u16_ieq(s, u"localhost") || s == u"127.0.0.1") return true;
-    std::u16string comp = ascii_to_u16(tt_fp::computer_name());
+    std::u16string comp = tt_ascii_to_u16(tt_fp::computer_name());
     if (!comp.empty() && u16_ieq(s, comp)) return true;
-    std::u16string dns = ascii_to_u16(tt_fp::dns_host_name());
+    std::u16string dns = tt_ascii_to_u16(tt_fp::dns_host_name());
     if (!dns.empty() && u16_ieq(s, dns)) return true;
     return false;
 }
@@ -1342,7 +1317,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
             SamBufBuilder bb(arr_sz);
             for (size_t i = 0; i < cnt; i++) {
                 size_t base_off = i * sizeof(DOMAIN_DISPLAY_OEM_USER_);
-                bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_USER_, OemUser), u16_to_ascii(users[Index + i].name));
+                bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_USER_, OemUser), tt_u16_to_ascii(users[Index + i].name));
             }
             BYTE *mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
@@ -1380,7 +1355,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
             SamBufBuilder bb(arr_sz);
             for (size_t i = 0; i < cnt; i++) {
                 size_t base_off = i * sizeof(DOMAIN_DISPLAY_OEM_GROUP_);
-                bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_GROUP_, OemGroup), u16_to_ascii(groups[Index + i].name));
+                bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_GROUP_, OemGroup), tt_u16_to_ascii(groups[Index + i].name));
             }
             BYTE *mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
@@ -2788,9 +2763,9 @@ static WINAPI NTSTATUS tt_SamiOemChangePasswordUser2(SAM_OEM_STRING_ *ServerName
     if (!NewPasswordEncryptedWithOldLm || !tt_mem_readable(NewPasswordEncryptedWithOldLm, 16) ||
         !OldLmOwfPasswordEncryptedWithNewLm || !tt_mem_readable(OldLmOwfPasswordEncryptedWithNewLm, 16))
         return ST_INVALID_PARAMETER;
-    if (!is_local_server_name(ascii_to_u16(sname))) return ST_RPC_SERVER_UNAVAILABLE;
+    if (!is_local_server_name(tt_ascii_to_u16(sname))) return ST_RPC_SERVER_UNAVAILABLE;
 
-    std::u16string u16 = ascii_to_u16(uname);
+    std::u16string u16 = tt_ascii_to_u16(uname);
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
     st.ensure_seeded_locked();

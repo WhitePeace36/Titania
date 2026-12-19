@@ -36,6 +36,8 @@
  * advapi32.dll and kernelbase.dll without leaking into kernel32.dll.
  */
 #include "security_internal.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -130,25 +132,8 @@ static Fn lookup_api(const char *dll, const char *name)
 /* BaseSetLastNTError: Windows' table (bug: a short list here sent every other status to ERROR_INVALID_PARAMETER) */
 static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
 
-static bool safe_read_astr(const char *s, size_t max_chars, std::string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &n) || n >= max_chars) return false;
-    out.assign(s, n);
-    return true;
-}
-
-static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n) || n >= max_chars) return false;
-    out.assign(reinterpret_cast<const char16_t *>(s), n);
-    return true;
-}
+static bool safe_read_astr(const char *s, size_t max_chars, std::string &out) { return tt_read_guest_astr(s, out, max_chars); }
+static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(s, out, max_chars); }
 
 static std::u16string to_lower_u16(const std::u16string &s)
 {
@@ -156,24 +141,6 @@ static std::u16string to_lower_u16(const std::u16string &s)
     for (char16_t &c : r)
         if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
     return r;
-}
-
-static std::u16string ansi_to_u16(const std::string &a)
-{
-    if (a.empty()) return {};
-    tt::A16 w(a.c_str());
-    const WCHAR *p = w.c_str();
-    if (!p) return {};
-    size_t n = 0;
-    while (p[n]) n++;
-    return std::u16string(reinterpret_cast<const char16_t *>(p), n);
-}
-
-static std::string u16_to_ansi(const std::u16string &w)
-{
-    if (w.empty()) return {};
-    tt::A8 a8(reinterpret_cast<const WCHAR *>(w.c_str()));
-    return a8.c_str() ? std::string(a8.c_str()) : std::string();
 }
 
 struct GuestScratch {
@@ -327,19 +294,8 @@ static_assert(sizeof(INHERITED_FROM_S_<char>) == (TT_64 ? 16 : 8), "INHERITED_FR
 
 /* ================================================================== 1. AccessCheckByType*AuditAlarm* */
 
-static bool probe_optional_wstr(const WCHAR *s, size_t max_chars)
-{
-    if (!s) return true;
-    size_t n = 0;
-    return tt_safe_wcsnlen(s, max_chars, &n) && n < max_chars;
-}
-
-static bool probe_optional_astr(const char *s, size_t max_chars)
-{
-    if (!s) return true;
-    size_t n = 0;
-    return tt_safe_strnlen(s, 1, max_chars, &n) && n < max_chars;
-}
+static bool probe_optional_wstr(const WCHAR *s, size_t max_chars) { return !s || tt_safe_cwcsnlen(s, max_chars, nullptr); }
+static bool probe_optional_astr(const char *s, size_t max_chars) { return !s || tt_safe_cstrnlen(s, max_chars, nullptr); }
 
 static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid, DWORD desired,
                                                   DWORD audit_type, DWORD flags,
@@ -703,7 +659,7 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
     std::u16string u16;
     safe_read_wstr(wstr, 1024, u16);
     tt_heap_free(wstr);
-    std::string ansi = u16_to_ansi(u16);
+    std::string ansi = tt_u16_to_acp(u16);
     /* Must be AuditFree-compatible (guest heap). */
     char *out = (char *)tt_heap_alloc(ansi.size() + 1, false);
     if (!out) {
@@ -733,7 +689,7 @@ static WINAPI BOOLEAN tt_AuditQueryGlobalSaclA(const char *obj_type, ACL_ **pp_a
         return FALSE;
     }
     *pp_acl = nullptr;
-    std::u16string w = ansi_to_u16(a);
+    std::u16string w = tt_acp_to_u16(a);
     typedef BOOLEAN (WINAPI *wfn_t)(const WCHAR *, void **);
     auto wfn = lookup_api<wfn_t>("sechost", "AuditQueryGlobalSaclW");
     if (!wfn) {
@@ -761,7 +717,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
             return FALSE;
         }
     }
-    std::u16string w = ansi_to_u16(a);
+    std::u16string w = tt_acp_to_u16(a);
     typedef BOOLEAN (WINAPI *wfn_t)(const WCHAR *, void *);
     auto wfn = lookup_api<wfn_t>("sechost", "AuditSetGlobalSaclW");
     if (!wfn) {
@@ -883,7 +839,7 @@ static WINAPI BOOL tt_GetStringConditionFromBinary(const BYTE *bin_cond, DWORD b
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    std::u16string u16 = ansi_to_u16(cond_str);
+    std::u16string u16 = tt_acp_to_u16(cond_str);
     WCHAR *w = local_dup_wstr(u16);
     if (!w) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
@@ -1005,7 +961,7 @@ static bool parse_sid_text(const std::string &s, sid_buf &out)
 static bool resolve_account_or_sid_u16(const std::u16string &text, sid_buf &out)
 {
     if (text.empty()) return false;
-    std::string a = u16_to_ansi(text);
+    std::string a = tt_u16_to_acp(text);
     if (parse_sid_text(a, out)) return true;
     if (to_lower_u16(text) == u"current_user") {
         out = user_sid();
@@ -1058,7 +1014,7 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
     } else {
         std::string a;
         if (!safe_read_astr(name, 256, a) || a.empty()) return false;
-        u16 = ansi_to_u16(a);
+        u16 = tt_acp_to_u16(a);
     }
     return resolve_account_or_sid_u16(u16, out);
 }
@@ -1079,7 +1035,7 @@ static bool check_provider_ptr(const C *prov)
     } else {
         std::string a;
         if (!safe_read_astr(prov, 256, a)) return false;
-        return valid_provider_u16(ansi_to_u16(a));
+        return valid_provider_u16(tt_acp_to_u16(a));
     }
 }
 
@@ -1157,7 +1113,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
         std::string a;
         if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        path_u16 = ansi_to_u16(a);
+        path_u16 = tt_acp_to_u16(a);
     }
     if (!mapping || !tt_mem_readable(mapping, sizeof(*mapping))) return ERR_INVALID_PARAMETER_;
     if (guid_count > 0) {
@@ -1222,7 +1178,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
 
     auto alloc_name = [](const std::u16string &s) -> C * {
         if constexpr (std::is_same_v<C, WCHAR>) return local_dup_wstr(s);
-        else return local_dup_astr(u16_to_ansi(s));
+        else return local_dup_astr(tt_u16_to_acp(s));
     };
 
     const BYTE *p = acl_snap.data() + sizeof(ACL_);
@@ -1318,7 +1274,7 @@ static DWORD probe_tree_inputs(const char *obj_name, DWORD sec_info, void *owner
         return ERR_INVALID_ACL_;
     if ((sec_info & SACL_SEC_INFO_) && sacl && (!probe_acl_read(sacl, &pst) || !acl_ok(sacl)))
         return ERR_INVALID_ACL_;
-    wname_out = ansi_to_u16(a);
+    wname_out = tt_acp_to_u16(a);
     return ERR_SUCCESS_;
 }
 
@@ -1543,7 +1499,7 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
         } else {
             std::string oa;
             if (!safe_read_astr(owner_name, 256, oa)) return ERR_INVALID_PARAMETER_;
-            ow = ansi_to_u16(oa);
+            ow = tt_acp_to_u16(oa);
         }
         if (!ow.empty()) {
             if (!resolve_account_or_sid_u16(ow, osid)) return ERR_INVALID_PARAMETER_;
@@ -1557,7 +1513,7 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
         } else {
             std::string ga;
             if (!safe_read_astr(group_name, 256, ga)) return ERR_INVALID_PARAMETER_;
-            gr = ansi_to_u16(ga);
+            gr = tt_acp_to_u16(ga);
         }
         if (!gr.empty()) {
             if (!resolve_account_or_sid_u16(gr, gsid)) return ERR_INVALID_PARAMETER_;
@@ -1924,7 +1880,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
         } else {
             std::string pa;
             if (!safe_read_astr(prop_name, 1024, pa)) return ERR_INVALID_PARAMETER_;
-            target_prop = ansi_to_u16(pa);
+            target_prop = tt_acp_to_u16(pa);
         }
         target_has_prop = !target_prop.empty();
     }
@@ -1952,7 +1908,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                 } else {
                     std::string pa;
                     if (!safe_read_astr(pe.lpProperty, 1024, pa)) return ERR_INVALID_PARAMETER_;
-                    mp.name = ansi_to_u16(pa);
+                    mp.name = tt_acp_to_u16(pa);
                 }
                 mp.has_name = !mp.name.empty();
             }
@@ -2055,7 +2011,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
     for (const auto &mp : props) {
         total_entries += mp.entries.size();
         if (mp.has_name) {
-            size_t chars = std::is_same_v<C, WCHAR> ? mp.name.size() : u16_to_ansi(mp.name).size();
+            size_t chars = std::is_same_v<C, WCHAR> ? mp.name.size() : tt_u16_to_acp(mp.name).size();
             extra_bytes += align8((chars + 1) * sizeof(C));
         }
         for (const auto &me : mp.entries)
@@ -2084,7 +2040,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                 np[mp.name.size()] = 0;
                 data += align8((mp.name.size() + 1) * sizeof(WCHAR));
             } else {
-                std::string a = u16_to_ansi(mp.name);
+                std::string a = tt_u16_to_acp(mp.name);
                 memcpy(np, a.c_str(), a.size() + 1);
                 data += align8(a.size() + 1);
             }
@@ -2189,7 +2145,7 @@ static DWORD prepare_sec_info_ex_parts(DWORD &sec_info,
         } else {
             std::string oa;
             if (!safe_read_astr(owner, 256, oa)) return ERR_INVALID_PARAMETER_;
-            ow = ansi_to_u16(oa);
+            ow = tt_acp_to_u16(oa);
         }
         if (!resolve_account_or_sid_u16(ow, osid)) return ERR_INVALID_PARAMETER_;
         has_owner = true;
@@ -2202,7 +2158,7 @@ static DWORD prepare_sec_info_ex_parts(DWORD &sec_info,
         } else {
             std::string ga;
             if (!safe_read_astr(group, 256, ga)) return ERR_INVALID_PARAMETER_;
-            gr = ansi_to_u16(ga);
+            gr = tt_acp_to_u16(ga);
         }
         if (!resolve_account_or_sid_u16(gr, gsid)) return ERR_INVALID_PARAMETER_;
         has_group = true;
@@ -2241,7 +2197,7 @@ static DWORD set_named_sec_info_ex_impl(const C *obj_name, int obj_type, DWORD s
         std::string a;
         if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        wname = ansi_to_u16(a);
+        wname = tt_acp_to_u16(a);
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
     if (ov && !tt_mem_writable(ov, sizeof(*ov))) return ERR_INVALID_PARAMETER_;
@@ -2357,7 +2313,7 @@ static DWORD trustee_access_to_obj_impl(const C *obj_name, int obj_type, const C
         std::string a;
         if (!safe_read_astr(obj_name, MAX_STR_CHARS_, a) || a.empty())
             return ERR_INVALID_PARAMETER_;
-        wname = ansi_to_u16(a);
+        wname = tt_acp_to_u16(a);
     }
     if (!check_provider_ptr<C>(provider)) return ERR_BAD_PROVIDER_;
     if (c_entries == 0 || c_entries > MAX_ACL_ENTRIES_ || !access_list ||
@@ -2468,9 +2424,9 @@ static WINAPI LONG tt_CveEventWrite(const WCHAR *cve_id, const WCHAR *details)
     if (!safe_read_wstr(cve_id, 1024, id) || id.empty()) return (LONG)ERR_INVALID_PARAMETER_;
     std::u16string det;
     if (details && !safe_read_wstr(details, 4096, det)) return (LONG)ERR_INVALID_PARAMETER_;
-    std::string id_a = u16_to_ansi(id);
+    std::string id_a = tt_u16_to_acp(id);
     if (!det.empty()) {
-        std::string det_a = u16_to_ansi(det);
+        std::string det_a = tt_u16_to_acp(det);
         TT_TRACE("CveEventWrite: %s (%s)", id_a.c_str(), det_a.c_str());
     } else {
         TT_TRACE("CveEventWrite: %s", id_a.c_str());

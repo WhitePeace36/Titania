@@ -17,6 +17,8 @@
  * strict guest pointer probing, and zero raw long/unsigned long in ABI signatures.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"
@@ -211,16 +213,6 @@ TT_GUID(IID_NewMonikerObj_Private_,        0x9C489002, 0x5A7E, 0x4891, 0xB4, 0x1
 TT_GUID(IID_MsiRecordObj_Private_,         0x9C489003, 0x5A7E, 0x4891, 0xB4, 0x12, 0x77, 0x33, 0x88, 0x99, 0xAA, 0xBD);
 
 /* Probe both a guest COM interface pointer and its vtable slots before indirect dispatch */
-static bool probe_com_obj(const void *p, size_t min_slots)
-{
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, p, sizeof(void *));
-    size_t vt_bytes = 0;
-    if (!vt || !tt::checked_mul(min_slots, sizeof(void *), &vt_bytes)) return false;
-    return tt_mem_readable(vt, vt_bytes);
-}
-
 struct ISequentialStream_ : IUnknown {
     virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
     virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
@@ -230,12 +222,12 @@ struct ISequentialStream_ : IUnknown {
 static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_bytes)
 {
     out->clear();
-    if (!probe_com_obj(pStm, 3)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
     ISequentialStream_ *ss = nullptr;
     HRESULT hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
     if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
     if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!probe_com_obj(ss, 5)) { if (probe_com_obj(ss, 3)) ss->Release(); return E_INVALIDARG; }
+    if (!tt_probe_com_iface(ss, 5)) { if (tt_probe_com_iface(ss, 3)) ss->Release(); return E_INVALIDARG; }
 
     uint8_t chunk[16384];
     for (;;) {
@@ -311,14 +303,7 @@ struct ScopedLock {
     ScopedLock &operator=(const ScopedLock &) = delete;
 };
 
-static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars = kMaxGuestStr)
-{
-    if (!p) { out->clear(); return true; }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
-    out->assign((const char16_t *)p, len);
-    return true;
-}
+static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr(p, *out, max_chars, true); }
 
 static bool safe_read_bstr_utf8(BSTR b, std::string *out)
 {
@@ -354,71 +339,6 @@ static bool safe_read_bstr_utf8(BSTR b, std::string *out)
     return true;
 }
 
-static std::u16string utf8_to_u16(const char *s, size_t n)
-{
-    std::u16string out;
-    out.reserve(n);
-    size_t i = 0;
-    while (i < n) {
-        uint8_t c = (uint8_t)s[i];
-        uint32_t cp = 0;
-        if (c < 0x80) {
-            cp = c; i += 1;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F);
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
-                   ((uint8_t)s[i + 1] & 0xC0) == 0x80 && ((uint8_t)s[i + 2] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F);
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n &&
-                   ((uint8_t)s[i + 1] & 0xC0) == 0x80 && ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80) {
-            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 12) |
-                 ((uint32_t)((uint8_t)s[i + 2] & 0x3F) << 6) | ((uint8_t)s[i + 3] & 0x3F);
-            i += 4;
-        } else {
-            cp = c; i += 1;
-        }
-        if (cp <= 0xFFFF) {
-            out.push_back((char16_t)cp);
-        } else if (cp <= 0x10FFFF) {
-            cp -= 0x10000;
-            out.push_back((char16_t)(0xD800 + (cp >> 10)));
-            out.push_back((char16_t)(0xDC00 + (cp & 0x3FF)));
-        }
-    }
-    return out;
-}
-
-static std::u16string utf8_to_u16(const std::string &s) { return utf8_to_u16(s.data(), s.size()); }
-
-static std::string u16_to_utf8(const std::u16string &u16)
-{
-    std::string out;
-    out.reserve(u16.size());
-    for (size_t i = 0; i < u16.size(); i++) {
-        uint32_t cp = u16[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < u16.size() &&
-            u16[i + 1] >= 0xDC00 && u16[i + 1] <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (uint32_t)(u16[i + 1] - 0xDC00));
-            i++;
-        }
-        if (cp < 0x80) out.push_back((char)cp);
-        else if (cp < 0x800) { out.push_back((char)(0xC0 | (cp >> 6))); out.push_back((char)(0x80 | (cp & 0x3F))); }
-        else if (cp < 0x10000) {
-            out.push_back((char)(0xE0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back((char)(0xF0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
-    return out;
-}
-
 static BSTR alloc_bstr_u16(const std::u16string &s)
 {
     if (s.size() > (size_t)UINT32_MAX) return nullptr;
@@ -427,7 +347,7 @@ static BSTR alloc_bstr_u16(const std::u16string &s)
 
 static BSTR alloc_bstr_utf8(const std::string &s)
 {
-    return alloc_bstr_u16(utf8_to_u16(s));
+    return alloc_bstr_u16(tt_utf8_to_u16(s));
 }
 
 static WCHAR *alloc_co_wstr(const std::u16string &s)
@@ -550,7 +470,7 @@ static HRESULT safe_variant_copy_ind(VARIANT *dst, const VARIANT &src)
         return S_OK;
     }
     if (val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) {
-        if (val.punkVal && !probe_com_obj(val.punkVal, 3)) return E_INVALIDARG;
+        if (val.punkVal && !tt_probe_com_iface(val.punkVal, 3)) return E_INVALIDARG;
         if (val.punkVal) val.punkVal->AddRef();
         dst->vt = val.vt;
         dst->punkVal = val.punkVal;
@@ -561,7 +481,7 @@ static HRESULT safe_variant_copy_ind(VARIANT *dst, const VARIANT &src)
         return tt_VariantCopy(dst, &val);
     }
     if (val.vt == VT_RECORD) {
-        if (val.rec.pRecInfo && !probe_com_obj(val.rec.pRecInfo, 3)) return E_INVALIDARG;
+        if (val.rec.pRecInfo && !tt_probe_com_iface(val.rec.pRecInfo, 3)) return E_INVALIDARG;
         return tt_VariantCopy(dst, &val);
     }
     return tt_VariantCopy(dst, &val);
@@ -576,7 +496,7 @@ static HRESULT variant_to_bstr(const VARIANT &v, std::u16string *out)
         if (!safe_read_wstr(val.bstrVal, out)) return E_INVALIDARG;
         return S_OK;
     }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !probe_com_obj(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
         return E_INVALIDARG;
     if ((val.vt & VT_ARRAY) && val.parray && !probe_safearray(val.parray, false))
         return E_INVALIDARG;
@@ -599,7 +519,7 @@ static HRESULT variant_to_long(const VARIANT &v, LONG *out)
     if (val.vt == VT_INT) { *out = val.intVal; return S_OK; }
     if (val.vt == VT_UI4) { *out = (LONG)val.ulVal; return S_OK; }
     if (val.vt == VT_BOOL) { *out = val.boolVal ? -1 : 0; return S_OK; }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !probe_com_obj(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
         return E_INVALIDARG;
     VARIANT tmp;
     tt_VariantInit(&tmp);
@@ -615,7 +535,7 @@ static HRESULT variant_to_bool(const VARIANT &v, bool *out)
     HRESULT hr = unwrap_variant_value(v, &val);
     if (hr < 0) return hr;
     if (val.vt == VT_BOOL) { *out = val.boolVal != 0; return S_OK; }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !probe_com_obj(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
         return E_INVALIDARG;
     VARIANT tmp;
     tt_VariantInit(&tmp);
@@ -644,7 +564,7 @@ static HRESULT dispatch_get_ids(const DispNameEntry *table, size_t count, WCHAR 
         ids[i] = -1; /* DISPID_UNKNOWN */
         std::u16string u16;
         if (!names[i] || !safe_read_wstr(names[i], &u16, 1024)) { hr = DISP_E_UNKNOWNNAME; continue; }
-        std::string u8 = u16_to_utf8(u16);
+        std::string u8 = tt_u16_to_utf8(u16);
         bool found = false;
         for (size_t j = 0; j < count; j++) {
             if (ascii_ieq(u8, table[j].name)) { ids[i] = table[j].dispid; found = true; break; }
@@ -1423,9 +1343,9 @@ public:
         if (k.empty()) return E_INVALIDARG;
         ScopedLock lk(&mu_);
         if (state_ != ST_OPENED) return WINHTTP_E_INVALID_STATE_;
-        std::string kl = ascii_lower(u16_to_utf8(k));
+        std::string kl = ascii_lower(tt_u16_to_utf8(k));
         for (auto &kv : req_headers_) {
-            if (ascii_lower(u16_to_utf8(kv.first)) == kl) {
+            if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
                 kv.second = std::move(v);
                 return S_OK;
             }
@@ -1441,14 +1361,14 @@ public:
         if (!header) return E_INVALIDARG;
         std::u16string k;
         if (!safe_read_wstr(header, &k) || k.empty()) return E_INVALIDARG;
-        std::string kl = ascii_lower(u16_to_utf8(k));
+        std::string kl = ascii_lower(tt_u16_to_utf8(k));
         std::u16string joined;
         bool found = false;
         {
             ScopedLock lk(&mu_);
             if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
             for (const auto &kv : resp_headers_) {
-                if (ascii_lower(u16_to_utf8(kv.first)) == kl) {
+                if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
                     if (found) joined += u", ";
                     joined += kv.second;
                     found = true;
@@ -1524,7 +1444,7 @@ public:
                     std::u16string u16;
                     HRESULT hrb = variant_to_bstr(bval, &u16);
                     if (hrb < 0) return hrb;
-                    std::string s = u16_to_utf8(u16);
+                    std::string s = tt_u16_to_utf8(u16);
                     if (s.size() > kMaxHttpBody) return E_OUTOFMEMORY;
                     req_body.assign(s.begin(), s.end());
                 }
@@ -1802,7 +1722,7 @@ public:
             if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
             bytes = resp_body_;
         }
-        std::u16string u16 = utf8_to_u16((const char *)bytes.data(), bytes.size());
+        std::u16string u16 = tt_utf8_to_u16((const char *)bytes.data(), bytes.size());
         *body = alloc_bstr_u16(u16);
         return *body ? S_OK : E_OUTOFMEMORY;
     }
@@ -2562,13 +2482,13 @@ static void serialize_xml_node(const std::shared_ptr<XmlNode> &n, std::string *o
         kids = n->children;
     }
     if (ty == 1 /* TEXT */) {
-        *out += u16_to_utf8(txt);
+        *out += tt_u16_to_utf8(txt);
     } else if (ty == 2 /* COMMENT */) {
-        *out += "<!--"; *out += u16_to_utf8(txt); *out += "-->";
+        *out += "<!--"; *out += tt_u16_to_utf8(txt); *out += "-->";
     } else if (ty == 0 /* ELEMENT */) {
-        std::string t8 = tag.empty() ? std::string("elem") : u16_to_utf8(tag);
+        std::string t8 = tag.empty() ? std::string("elem") : tt_u16_to_utf8(tag);
         *out += "<" + t8;
-        for (const auto &kv : attrs) *out += " " + u16_to_utf8(kv.first) + "=\"" + u16_to_utf8(kv.second) + "\"";
+        for (const auto &kv : attrs) *out += " " + tt_u16_to_utf8(kv.first) + "=\"" + tt_u16_to_utf8(kv.second) + "\"";
         if (kids.empty()) {
             *out += "/>";
         } else {
@@ -2757,7 +2677,7 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI put_text(BSTR p) override { return o_->put_text(p); }
         HRESULT WINAPI addChild(IXMLElement2_ *c, LONG idx, LONG res) override
         {
-            if (!probe_com_obj(c, 3)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(c, 3)) return E_INVALIDARG;
             IXMLElement_ *c1 = nullptr;
             if (c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)) < 0 || !c1) return E_INVALIDARG;
             HRESULT hr = o_->addChild(c1, idx, res);
@@ -2766,7 +2686,7 @@ class XmlElemObj final : public IXMLElement_ {
         }
         HRESULT WINAPI removeChild(IXMLElement2_ *c) override
         {
-            if (!probe_com_obj(c, 3)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(c, 3)) return E_INVALIDARG;
             IXMLElement_ *c1 = nullptr;
             if (c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)) < 0 || !c1) return E_INVALIDARG;
             HRESULT hr = o_->removeChild(c1);
@@ -3013,7 +2933,7 @@ public:
     }
     HRESULT WINAPI addChild(IXMLElement_ *pChildElem, LONG lIndex, LONG) override
     {
-        if (!probe_com_obj(pChildElem, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pChildElem, 3)) return E_INVALIDARG;
         void *priv = nullptr;
         if (pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv) < 0 || !priv) return E_INVALIDARG;
         XmlElemObj *c = static_cast<XmlElemObj *>(priv);
@@ -3033,7 +2953,7 @@ public:
     }
     HRESULT WINAPI removeChild(IXMLElement_ *pChildElem) override
     {
-        if (!probe_com_obj(pChildElem, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pChildElem, 3)) return E_INVALIDARG;
         void *priv = nullptr;
         if (pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv) < 0 || !priv) return E_INVALIDARG;
         XmlElemObj *c = static_cast<XmlElemObj *>(priv);
@@ -3232,10 +3152,10 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
         LONG idx = 0;
         if (!is_optional_missing(var2) && variant_to_long(var2, &idx) < 0) return E_INVALIDARG;
         if (idx < 0) return E_INVALIDARG;
-        std::string nl = ascii_lower(u16_to_utf8(name));
+        std::string nl = ascii_lower(tt_u16_to_utf8(name));
         std::vector<std::shared_ptr<XmlNode>> matches;
         for (const auto &e : snap) {
-            if (ascii_lower(u16_to_utf8(e->tag_copy())) == nl) matches.push_back(e);
+            if (ascii_lower(tt_u16_to_utf8(e->tag_copy())) == nl) matches.push_back(e);
         }
         if ((size_t)idx >= matches.size()) return E_FAIL;
         auto *w = new (std::nothrow) XmlElemObj(matches[(size_t)idx]);
@@ -3256,24 +3176,24 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
 {
     if (!node) return nullptr;
     if (node->type == XML_ELEMENT_NODE) {
-        std::u16string tag = node->name ? ascii_upper_u16(utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
+        std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
         auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(0 /* XMLELEMTYPE_ELEMENT */, std::move(tag)));
         if (!el) return nullptr;
         for (xmlAttrPtr a = node->properties; a; a = a->next) {
             if (!a->name) continue;
-            std::u16string ak = ascii_upper_u16(utf8_to_u16((const char *)a->name, strlen((const char *)a->name)));
+            std::u16string ak = ascii_upper_u16(tt_utf8_to_u16((const char *)a->name, strlen((const char *)a->name)));
             xmlChar *av = xmlNodeListGetString(node->doc, a->children, 1);
-            std::u16string av16 = av ? utf8_to_u16((const char *)av, strlen((const char *)av)) : u"";
+            std::u16string av16 = av ? tt_utf8_to_u16((const char *)av, strlen((const char *)av)) : u"";
             if (av) xmlFree(av);
             el->set_attr_direct(ak, av16);
         }
         for (xmlNodePtr c = node->children; c; c = c->next) {
             if (c->type == XML_PI_NODE) {
-                std::u16string ptag = c->name ? ascii_upper_u16(utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
+                std::u16string ptag = c->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
                 auto pi = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(5 /* XMLELEMTYPE_PI */, std::move(ptag)));
                 if (pi) el->append_child_node(pi);
                 if (c->content && c->content[0]) {
-                    std::u16string ptxt = utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
+                    std::u16string ptxt = tt_utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
                     auto tx = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(1 /* XMLELEMTYPE_TEXT */, u""));
                     if (tx) { tx->set_text_direct(ptxt); el->append_child_node(tx); }
                 }
@@ -3286,7 +3206,7 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
     }
     if (node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) {
         if (!node->content) return nullptr;
-        std::u16string txt = utf8_to_u16((const char *)node->content, strlen((const char *)node->content));
+        std::u16string txt = tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content));
         if (node->type == XML_TEXT_NODE) {
             bool all_ws = true;
             for (char16_t ch : txt) {
@@ -3300,15 +3220,15 @@ static std::shared_ptr<XmlNode> build_xml_elem(xmlNodePtr node)
         return el;
     }
     if (node->type == XML_COMMENT_NODE) {
-        std::u16string txt = node->content ? utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+        std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
         auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(2 /* XMLELEMTYPE_COMMENT */, u""));
         if (!el) return nullptr;
         el->set_text_direct(txt);
         return el;
     }
     if (node->type == XML_PI_NODE) {
-        std::u16string tag = node->name ? ascii_upper_u16(utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
-        std::u16string txt = node->content ? utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+        std::u16string tag = node->name ? ascii_upper_u16(tt_utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
+        std::u16string txt = node->content ? tt_utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
         auto el = std::shared_ptr<XmlNode>(new (std::nothrow) XmlNode(5 /* XMLELEMTYPE_PI */, std::move(tag)));
         if (!el) return nullptr;
         el->set_text_direct(txt);
@@ -3521,13 +3441,13 @@ public:
                 std::string ver, enc;
                 if (extract_xml_decl_attr(decl, "version", &ver)) {
                     if (ver != "1.0") return (HRESULT)0xC00CE57F /* XML_E_INVALID_VERSION */;
-                    parsed_version = utf8_to_u16(ver.c_str(), ver.size());
+                    parsed_version = tt_utf8_to_u16(ver.c_str(), ver.size());
                 }
                 if (extract_xml_decl_attr(decl, "encoding", &enc)) {
                     xmlCharEncodingHandlerPtr h = xmlFindCharEncodingHandler(enc.c_str());
                     if (!h) return (HRESULT)0xC00CE56E /* XML_E_INVALIDENCODING */;
                     xmlCharEncCloseFunc(h);
-                    parsed_charset = utf8_to_u16(enc.c_str(), enc.size());
+                    parsed_charset = tt_utf8_to_u16(enc.c_str(), enc.size());
                 }
             }
         }
@@ -3538,7 +3458,7 @@ public:
         auto new_root = r ? build_xml_elem(r) : std::shared_ptr<XmlNode>();
         std::u16string dt;
         if (doc->intSubset && doc->intSubset->name) {
-            dt = ascii_upper_u16(utf8_to_u16((const char *)doc->intSubset->name, strlen((const char *)doc->intSubset->name)));
+            dt = ascii_upper_u16(tt_utf8_to_u16((const char *)doc->intSubset->name, strlen((const char *)doc->intSubset->name)));
         }
         xmlFreeDoc(doc);
         {
@@ -3555,7 +3475,7 @@ public:
 
     HRESULT load_from_stream(IUnknown *pStm)
     {
-        if (!probe_com_obj(pStm, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
         std::string xml;
         HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
         if (hr < 0) return hr;
@@ -3564,12 +3484,12 @@ public:
 
     HRESULT save_to_stream(IUnknown *pStm)
     {
-        if (!pStm || !probe_com_obj(pStm, 3)) return E_INVALIDARG;
+        if (!pStm || !tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
         ISequentialStream_ *ss = nullptr;
         HRESULT hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
         if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!probe_com_obj(ss, 5)) { if (probe_com_obj(ss, 3)) ss->Release(); return E_INVALIDARG; }
+        if (!tt_probe_com_iface(ss, 5)) { if (tt_probe_com_iface(ss, 3)) ss->Release(); return E_INVALIDARG; }
         std::shared_ptr<XmlNode> r;
         { ScopedLock lk(&mu_); r = root_; }
         std::string out = "<?xml version=\"1.0\"?>\r\n";
@@ -4142,7 +4062,7 @@ static bool msi_extract_record_handle(const VARIANT &v, DWORD *out_h)
     if (u.vt != VT_DISPATCH && u.vt != VT_UNKNOWN) return false;
     IUnknown *unk = (u.vt == VT_DISPATCH) ? static_cast<IUnknown *>(u.pdispVal) : u.punkVal;
     if (!unk) return true;
-    if (!probe_com_obj(unk, 3)) return false;
+    if (!tt_probe_com_iface(unk, 3)) return false;
     void *priv = nullptr;
     if (unk->QueryInterface(IID_MsiRecordObj_Private_, &priv) < 0 || !priv) return false;
     auto *rec = static_cast<MsiRecordObj *>(priv);
@@ -6025,7 +5945,7 @@ struct IADsOpenDSObject_ : IDispatch {
 static HRESULT validate_ldap_path(const std::u16string &sp, bool *is_namespace, bool syntax_error_on_no_prefix)
 {
     if (is_namespace) *is_namespace = false;
-    std::string u8 = ascii_lower(u16_to_utf8(sp));
+    std::string u8 = ascii_lower(tt_u16_to_utf8(sp));
     if (u8.size() < 5 || u8.compare(0, 5, "ldap:") != 0)
         return syntax_error_on_no_prefix ? MK_E_SYNTAX_ : E_ADS_BAD_PATHNAME_;
     std::string rest = u8.substr(5);
@@ -6454,7 +6374,7 @@ public:
     }
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
-        if (!probe_com_obj(pmkOther, 4)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pmkOther, 4)) return E_INVALIDARG;
         GUID g = {};
         if (pmkOther->GetClassID(&g) < 0) return S_FALSE;
         return (g == CLSID_PackagerMoniker_) ? S_OK : S_FALSE;
@@ -6548,7 +6468,7 @@ class StdOleLinkObj final : public IOleObject_ {
         }
         HRESULT WINAPI SetSourceMoniker(IUnknown *pmk, const GUID &rclsid) override
         {
-            if (pmk && !probe_com_obj(pmk, 3)) return E_INVALIDARG;
+            if (pmk && !tt_probe_com_iface(pmk, 3)) return E_INVALIDARG;
             if (!tt_mem_readable(&rclsid, sizeof(GUID))) return E_INVALIDARG;
             GuestRef<IUnknown> *nb = nullptr;
             if (pmk) {
@@ -6675,7 +6595,7 @@ public:
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
-        if (s && !probe_com_obj(s, 3)) return E_INVALIDARG;
+        if (s && !tt_probe_com_iface(s, 3)) return E_INVALIDARG;
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             s->AddRef();
@@ -7064,7 +6984,7 @@ public:
     {
         if (!dispenser || !tt_mem_writable(dispenser, sizeof(void *))) return E_POINTER;
         *dispenser = nullptr;
-        if (!probe_com_obj(driver, 9)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(driver, 9)) return E_INVALIDARG;
         if (name) { std::u16string tmp; if (!safe_read_wstr(name, &tmp)) return E_INVALIDARG; }
         {
             ScopedLock lk(&g_dm_singleton_mu);
@@ -7197,7 +7117,7 @@ public:
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
-        if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         ULONG got = 0;
@@ -7219,7 +7139,7 @@ public:
     }
     HRESULT WINAPI Save(IUnknown *pStm, BOOL) override
     {
-        if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         std::u16string p;
@@ -7284,7 +7204,7 @@ public:
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
         if (!pmkOther) return S_FALSE;
-        if (!probe_com_obj(pmkOther, 4)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pmkOther, 4)) return E_INVALIDARG;
         GUID g = {};
         if (pmkOther->GetClassID(&g) < 0 || !(g == CLSID_NewMoniker_)) return S_FALSE;
         void *priv = nullptr;
@@ -7923,13 +7843,13 @@ class PackageObj final : public IOleObject_ {
         HRESULT WINAPI Load(IUnknown *pStg) override
         {
             if (!pStg) return E_INVALIDARG;
-            if (!probe_com_obj(pStg, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(pStg, 5)) return E_INVALIDARG;
             auto *stg = reinterpret_cast<IStorage_Pkg_ *>(pStg);
             void *stm_raw = nullptr;
             static const WCHAR kStreamName[] = { 1, 'O','l','e','1','0','N','a','t','i','v','e', 0 };
             HRESULT hr = stg->OpenStream(kStreamName, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm_raw);
             if (hr < 0 || !stm_raw) return S_OK;
-            if (!probe_com_obj(stm_raw, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(stm_raw, 5)) return E_INVALIDARG;
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
             std::vector<uint8_t> buf;
             uint8_t chunk[4096];
@@ -8136,7 +8056,7 @@ public:
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
-        if (s && !probe_com_obj(s, 3)) return E_INVALIDARG;
+        if (s && !tt_probe_com_iface(s, 3)) return E_INVALIDARG;
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             s->AddRef();

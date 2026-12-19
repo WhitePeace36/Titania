@@ -10,6 +10,8 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "com.h"
 #include <openssl/evp.h>
 #include <dirent.h>
@@ -316,50 +318,6 @@ static HRESULT safe_qi(const GUID &iid, void **out, void *self, tt::IUnknown *un
     return S_OK;
 }
 
-static bool read_wstr_safe(const WCHAR *src, std::u16string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    const uint8_t *p = (const uint8_t *)src;
-    while (out.size() < max_chars) {
-        size_t to_page = 4096 - ((uintptr_t)p & 4095);
-        size_t chunk = to_page >= 2 ? (to_page & ~(size_t)1) : 2;
-        size_t rem = (max_chars - out.size()) * 2;
-        if (chunk > rem) chunk = rem;
-        if (!tt_mem_readable(p, chunk)) {
-            if (chunk > 2 && tt_mem_readable(p, 2)) chunk = 2;
-            else return false;
-        }
-        for (size_t off = 0; off < chunk; off += 2) {
-            uint16_t ch = rd_u16(p + off);
-            if (ch == 0) return true;
-            out.push_back((char16_t)ch);
-        }
-        p += chunk;
-    }
-    return false;
-}
-
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    int n = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::u16string out((size_t)n, u'\0');
-    tt_utf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)out.data(), n);
-    return out;
-}
-
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    int n = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::string out((size_t)n, '\0');
-    tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), out.data(), n);
-    return out;
-}
-
 static char16_t ascii_tolower16(char16_t c)
 {
     return (c >= u'A' && c <= u'Z') ? (char16_t)(c + (u'a' - u'A')) : c;
@@ -643,8 +601,8 @@ static std::string get_clr_version_utf8()
                 DWORD len = 0;
                 if (fn(ver, 128, &len) == S_OK && ver[0]) {
                     std::u16string u;
-                    if (read_wstr_safe(ver, u, 128) && !u.empty())
-                        res = u16_to_utf8(u);
+                    if (tt_read_guest_wstr(ver, u, 128) && !u.empty())
+                        res = tt_u16_to_utf8(u);
                 }
             }
             fl(hm);
@@ -737,7 +695,7 @@ static bool parse_asm_identity_key(const std::u16string &key, AsmIdentity &out)
     if (p4 == std::u16string::npos) return false;
 
     out.name = key.substr(0, p1);
-    std::string vstr = u16_to_utf8(key.substr(p1 + 1, p2 - p1 - 1));
+    std::string vstr = tt_u16_to_utf8(key.substr(p1 + 1, p2 - p1 - 1));
     unsigned v0 = 0, v1 = 0, v2 = 0, v3 = 0;
     if (sscanf(vstr.c_str(), "%u.%u.%u.%u", &v0, &v1, &v2, &v3) != 4 ||
         v0 > 0xFFFF || v1 > 0xFFFF || v2 > 0xFFFF || v3 > 0xFFFF)
@@ -763,7 +721,7 @@ static bool parse_asm_identity_key(const std::u16string &key, AsmIdentity &out)
         out.pubkey_token[i] = (uint8_t)((hi << 4) | lo);
     }
 
-    std::string pstr = u16_to_utf8(key.substr(p4 + 1));
+    std::string pstr = tt_u16_to_utf8(key.substr(p4 + 1));
     unsigned pk = 0;
     if (sscanf(pstr.c_str(), "%u", &pk) != 1 || pk > (unsigned)peARM_) return false;
     out.pekind = (PEKIND_)pk;
@@ -772,7 +730,7 @@ static bool parse_asm_identity_key(const std::u16string &key, AsmIdentity &out)
 
 static std::u16string make_asm_ref_subkey(const AsmIdentity &id)
 {
-    std::string utf8 = u16_to_utf8(format_asm_identity_key(id));
+    std::string utf8 = tt_u16_to_utf8(format_asm_identity_key(id));
     return sha1_hex_u16(utf8.data(), utf8.size());
 }
 
@@ -780,7 +738,7 @@ static std::u16string make_ref_subkey_name(const StoredInstallRef &ref)
 {
     std::string buf(sizeof(GUID), '\0');
     memcpy(buf.data(), &ref.scheme, sizeof(GUID));
-    buf += u16_to_utf8(ascii_lower_u16(ref.identifier));
+    buf += tt_u16_to_utf8(ascii_lower_u16(ref.identifier));
     std::u16string h = sha1_hex_u16(buf.data(), buf.size());
     if (h.empty()) return {};
     return std::u16string(u"r_") + h;
@@ -1196,7 +1154,7 @@ public:
     HRESULT WINAPI Set(const WCHAR *szName, void *pvValue, DWORD cbValue, DWORD dwFlags) override
     {
         std::u16string key;
-        if (!szName || !read_wstr_safe(szName, key) || key.empty()) return E_INVALIDARG;
+        if (!szName || !tt_read_guest_wstr(szName, key) || key.empty()) return E_INVALIDARG;
         if (cbValue > 0 && (!pvValue || !tt_mem_readable(pvValue, cbValue))) return E_INVALIDARG;
         if (cbValue > kMaxPropBlobBytes) return E_OUTOFMEMORY;
 
@@ -1228,7 +1186,7 @@ public:
     {
         (void)dwFlags;
         std::u16string key;
-        if (!szName || !read_wstr_safe(szName, key) || key.empty()) return E_INVALIDARG;
+        if (!szName || !tt_read_guest_wstr(szName, key) || key.empty()) return E_INVALIDARG;
         if (!pcbValue || !tt_mem_writable(pcbValue, sizeof(DWORD))) return E_INVALIDARG;
 
         DWORD cap = rd_u32(pcbValue);
@@ -1271,7 +1229,7 @@ public:
     HRESULT WINAPI GetAppCacheDirectory(WCHAR *wzAppCacheDir, DWORD *pdwSize) override
     {
         if (!pdwSize || !tt_mem_writable(pdwSize, sizeof(DWORD))) return E_INVALIDARG;
-        std::u16string dl = utf8_to_u16(get_download_cache_win());
+        std::u16string dl = tt_utf8_to_u16(get_download_cache_win());
         return write_u16_buf(wzAppCacheDir, pdwSize, dl);
     }
 
@@ -2305,7 +2263,7 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
     std::u16string input;
     bool has_input = false;
     if (szAssemblyName) {
-        if (!read_wstr_safe(szAssemblyName, input)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(szAssemblyName, input)) return E_INVALIDARG;
         if (input.empty()) return E_INVALIDARG;
         has_input = true;
     }
@@ -2747,9 +2705,9 @@ static bool parse_gac_subdir_name(const char *sub, const char *ver_prefix,
     const char *tok = u2 + 1;
     if (strlen(tok) != 16) return false;
 
-    ver_out = utf8_to_u16(std::string(p, (size_t)(u1 - p)));
-    culture_out = (u2 == u1 + 1) ? std::u16string() : utf8_to_u16(std::string(u1 + 1, (size_t)(u2 - (u1 + 1))));
-    token_out = utf8_to_u16(std::string(tok));
+    ver_out = tt_utf8_to_u16(std::string(p, (size_t)(u1 - p)));
+    culture_out = (u2 == u1 + 1) ? std::u16string() : tt_utf8_to_u16(std::string(u1 + 1, (size_t)(u2 - (u1 + 1))));
+    token_out = tt_utf8_to_u16(std::string(tok));
     return true;
 }
 
@@ -2797,7 +2755,7 @@ static void scan_gac_root(const GacRootSpec &spec, const AssemblyNameImpl::Snaps
         struct stat st;
         if (stat(asm_unix.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
-        std::u16string asm_name_u16 = utf8_to_u16(asm_de->d_name);
+        std::u16string asm_name_u16 = tt_utf8_to_u16(asm_de->d_name);
         if (flt && flt->has_name && u16_icmp(asm_name_u16, flt->name) != 0) continue;
 
         DIR *ver_d = opendir(asm_unix.c_str());
@@ -2832,7 +2790,7 @@ static void scan_gac_root(const GacRootSpec &spec, const AssemblyNameImpl::Snaps
             if (const char16_t *cn = pekind_canonical_name(spec.pekind)) cand->procarch_ = cn;
 
             std::string full_win = spec.win_path + "\\" + asm_de->d_name + "\\" + ver_de->d_name + "\\" + actual_file;
-            cand->gac_path_ = utf8_to_u16(full_win);
+            cand->gac_path_ = tt_utf8_to_u16(full_win);
             cand->finalized_ = true;
 
             if (!matches_filter(cand, flt)) {
@@ -3079,19 +3037,19 @@ static bool read_install_ref_safe(const FUSION_INSTALL_REFERENCE_ *pRefData, Sto
     if (r.cbSize != sizeof(FUSION_INSTALL_REFERENCE_)) return false;
     if (r.dwFlags != 0) return false;
     if (!is_valid_ref_scheme(r.guidScheme)) return false;
-    if (!r.szIdentifier || !read_wstr_safe(r.szIdentifier, out.identifier) || out.identifier.empty())
+    if (!r.szIdentifier || !tt_read_guest_wstr(r.szIdentifier, out.identifier) || out.identifier.empty())
         return false;
     out.flags = r.dwFlags;
     out.scheme = r.guidScheme;
     out.non_canonical.clear();
-    if (r.szNonCannonicalData && !read_wstr_safe(r.szNonCannonicalData, out.non_canonical))
+    if (r.szNonCannonicalData && !tt_read_guest_wstr(r.szNonCannonicalData, out.non_canonical))
         return false;
     return true;
 }
 
 static bool delete_gac_entry_files(const std::u16string &gac_path_u16)
 {
-    std::string win_p = u16_to_utf8(gac_path_u16);
+    std::string win_p = tt_u16_to_utf8(gac_path_u16);
     char *unix_p = tt_win_to_unix(win_p.c_str());
     bool deleted = false;
     if (unix_p) {
@@ -3266,7 +3224,7 @@ public:
             }
             gac_path = best->gac_path_;
             if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
-                std::string wp = u16_to_utf8(gac_path);
+                std::string wp = tt_u16_to_utf8(gac_path);
                 if (char *up = tt_win_to_unix(wp.c_str())) {
                     size_kb = calc_dir_size_kb(up);
                     free(up);
@@ -3332,7 +3290,7 @@ public:
         if (dwFlags & ~valid_inst_flags) return E_INVALIDARG;
 
         std::u16string path_u16;
-        if (!pszManifestFilePath || !read_wstr_safe(pszManifestFilePath, path_u16) || path_u16.empty())
+        if (!pszManifestFilePath || !tt_read_guest_wstr(pszManifestFilePath, path_u16) || path_u16.empty())
             return E_INVALIDARG;
 
         StoredInstallRef ref;
@@ -3342,7 +3300,7 @@ public:
             has_ref = true;
         }
 
-        std::string win_src = u16_to_utf8(path_u16);
+        std::string win_src = tt_u16_to_utf8(path_u16);
         size_t dot = win_src.find_last_of('.');
         if (dot == std::string::npos) return HR_INVALID_NAME;
         std::string ext = win_src.substr(dot);
@@ -3392,7 +3350,7 @@ public:
         char ver_buf[64];
         snprintf(ver_buf, sizeof ver_buf, "%u.%u.%u.%u",
                  meta.version[0], meta.version[1], meta.version[2], meta.version[3]);
-        std::string tok_str = u16_to_utf8(bytes_to_hex16(meta.pubkey_token, 8));
+        std::string tok_str = tt_u16_to_utf8(bytes_to_hex16(meta.pubkey_token, 8));
         std::string subdir = (is_v4 ? "v4.0_" : "") + std::string(ver_buf) + "_" + meta.culture + "_" + tok_str;
         if (!is_safe_path_component(subdir)) {
             close(main_src_fd);
@@ -3407,9 +3365,9 @@ public:
         if (src_dir.empty()) src_dir = "/";
 
         AsmIdentity asm_id;
-        asm_id.name = utf8_to_u16(meta.name);
+        asm_id.name = tt_utf8_to_u16(meta.name);
         memcpy(asm_id.version, meta.version, sizeof asm_id.version);
-        asm_id.culture = utf8_to_u16(meta.culture);
+        asm_id.culture = tt_utf8_to_u16(meta.culture);
         memcpy(asm_id.pubkey_token, meta.pubkey_token, 8);
         asm_id.pekind = meta.arch;
 
@@ -3677,7 +3635,7 @@ static WINAPI HRESULT tt_GetCachePath(DWORD dwCacheFlags, WCHAR *pwzCachePath, D
         return E_INVALIDARG;
     }
 
-    std::u16string u16 = utf8_to_u16(win_path);
+    std::u16string u16 = tt_utf8_to_u16(win_path);
     return write_u16_buf(pwzCachePath, pcchPath, u16);
 }
 
@@ -3765,8 +3723,8 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     set_result(ACR_Unknown_);
 
     std::u16string s1, s2;
-    if (!pwzAssemblyIdentity1 || !read_wstr_safe(pwzAssemblyIdentity1, s1) || s1.empty()) return E_INVALIDARG;
-    if (!pwzAssemblyIdentity2 || !read_wstr_safe(pwzAssemblyIdentity2, s2) || s2.empty()) return E_INVALIDARG;
+    if (!pwzAssemblyIdentity1 || !tt_read_guest_wstr(pwzAssemblyIdentity1, s1) || s1.empty()) return E_INVALIDARG;
+    if (!pwzAssemblyIdentity2 || !tt_read_guest_wstr(pwzAssemblyIdentity2, s2) || s2.empty()) return E_INVALIDARG;
 
     AssemblyNameImpl a1, a2;
     HRESULT hr = a1.parse_display_name(s1);
@@ -3842,7 +3800,7 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
 
     std::u16string path_u16;
-    if (!pwzFilePath || !read_wstr_safe(pwzFilePath, path_u16) || path_u16.empty())
+    if (!pwzFilePath || !tt_read_guest_wstr(pwzFilePath, path_u16) || path_u16.empty())
         return E_INVALIDARG;
 
     GUID want;
@@ -3850,7 +3808,7 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
     if (!(want == IID_IUnknown || want == IID_IAssemblyName_))
         return E_NOINTERFACE;
 
-    std::string win_p = u16_to_utf8(path_u16);
+    std::string win_p = tt_u16_to_utf8(path_u16);
     char *unix_p = tt_win_to_unix(win_p.c_str());
     if (!unix_p) return HR_FILE_NOT_FOUND;
 
@@ -3862,11 +3820,11 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
     auto *obj = new (std::nothrow) AssemblyNameImpl();
     if (!obj) return E_OUTOFMEMORY;
     obj->has_name_ = true;
-    obj->name_ = utf8_to_u16(meta.name);
+    obj->name_ = tt_utf8_to_u16(meta.name);
     memcpy(obj->version_, meta.version, sizeof obj->version_);
     obj->ver_mask_ = 0x0F;
     obj->has_culture_ = true;
-    obj->culture_ = utf8_to_u16(meta.culture);
+    obj->culture_ = tt_utf8_to_u16(meta.culture);
     if (meta.has_pubkey) {
         memcpy(obj->pubkey_token_, meta.pubkey_token, 8);
         obj->has_pubkey_token_ = true;

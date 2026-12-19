@@ -33,6 +33,7 @@
  *                              Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation)
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "com.h"
 #include "com_server.h"
 #include "winrt.h"
@@ -86,50 +87,6 @@ template <class F>
 inline F lookup_api(const char *dll, const char *name)
 {
     return (F)tt_builtin_lookup(dll, name);
-}
-
-inline bool probe_out_ptr(void **ppv)
-{
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return false;
-    *ppv = nullptr;
-    return true;
-}
-
-inline bool probe_guid_ref(const GUID &riid, GUID *out)
-{
-    if (!tt_mem_readable(&riid, sizeof(GUID))) return false;
-    memcpy(out, &riid, sizeof(GUID));
-    return true;
-}
-
-inline bool probe_guid_ptr(const GUID *riid, GUID *out)
-{
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return false;
-    memcpy(out, riid, sizeof(GUID));
-    return true;
-}
-
-template <class T>
-inline bool probe_write(T *p)
-{
-    return p && tt_mem_writable(p, sizeof(T));
-}
-
-template <class T>
-inline bool probe_read(const T *p)
-{
-    return p && tt_mem_readable(p, sizeof(T));
-}
-
-inline bool probe_wstr_strict(const WCHAR *s, std::u16string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out.resize(len);
-    if (len) memcpy(&out[0], s, len * sizeof(WCHAR));
-    return true;
 }
 
 inline WCHAR *co_alloc_wstr(const std::u16string &s)
@@ -306,7 +263,7 @@ struct P2PersistTearOff final : public IPersist_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = *clsid_; return S_OK; }
 };
 
 template <class Owner>
@@ -317,11 +274,11 @@ struct P2PersistStreamTearOff final : public IPersistStream_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = *clsid_; return S_OK; }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_POINTER; }
     HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetSizeMax(uint64_t *pcb) override { if (!probe_write(pcb)) return E_POINTER; *pcb = 0; return S_OK; }
+    HRESULT WINAPI GetSizeMax(uint64_t *pcb) override { if (!tt_probe_write_obj(pcb)) return E_POINTER; *pcb = 0; return S_OK; }
 };
 
 template <class Owner>
@@ -332,12 +289,12 @@ struct P2PersistFileTearOff final : public IPersistFile_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = *clsid_; return S_OK; }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(const WCHAR *p, DWORD) override { return p ? S_OK : E_POINTER; }
     HRESULT WINAPI Save(const WCHAR *, BOOL) override { return S_OK; }
     HRESULT WINAPI SaveCompleted(const WCHAR *) override { return S_OK; }
-    HRESULT WINAPI GetCurFile(WCHAR **pp) override { if (!probe_out_ptr((void **)pp)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI GetCurFile(WCHAR **pp) override { if (!tt_probe_out_ptr((void **)pp)) return E_POINTER; return S_FALSE; }
 };
 
 template <class Owner>
@@ -347,8 +304,8 @@ struct P2NullDispatchTearOff final : public IDispatch {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!probe_write(n)) return E_POINTER; *n = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return probe_out_ptr((void **)ti) ? E_NOTIMPL : E_POINTER; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return tt_probe_out_ptr((void **)ti) ? E_NOTIMPL : E_POINTER; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
     {
         if (cNames) {
@@ -390,7 +347,7 @@ struct P2OleObjectTearOff final : public IOleObject_ {
     }
     HRESULT WINAPI GetClientSite(tt::IUnknown **pp) override
     {
-        if (!probe_out_ptr((void **)pp)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         pthread_mutex_lock(&site_mu_);
         ComBox *b = site_;
         if (b) b->pin();
@@ -404,21 +361,21 @@ struct P2OleObjectTearOff final : public IOleObject_ {
     HRESULT WINAPI SetHostNames(const WCHAR *, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI Close(DWORD) override { return S_OK; }
     HRESULT WINAPI SetMoniker(DWORD, tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMoniker(DWORD, DWORD, tt::IUnknown **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, tt::IUnknown **pp) override { if (tt_probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
     HRESULT WINAPI InitFromData(tt::IUnknown *, BOOL, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetClipboardData(DWORD, tt::IUnknown **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI GetClipboardData(DWORD, tt::IUnknown **pp) override { if (tt_probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
     HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const void *) override { return S_OK; }
-    HRESULT WINAPI EnumVerbs(void **pp) override { if (probe_out_ptr(pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI EnumVerbs(void **pp) override { if (tt_probe_out_ptr(pp)) {} return E_NOTIMPL; }
     HRESULT WINAPI Update() override { return S_OK; }
     HRESULT WINAPI IsUpToDate() override { return S_OK; }
-    HRESULT WINAPI GetUserClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
-    HRESULT WINAPI GetUserType(DWORD, WCHAR **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI GetUserClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI GetUserType(DWORD, WCHAR **pp) override { if (tt_probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
     HRESULT WINAPI SetExtent(DWORD, void *) override { return S_OK; }
     HRESULT WINAPI GetExtent(DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Advise(tt::IUnknown *, DWORD *c) override { if (!probe_write(c)) return E_POINTER; *c = 1; return S_OK; }
+    HRESULT WINAPI Advise(tt::IUnknown *, DWORD *c) override { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 1; return S_OK; }
     HRESULT WINAPI Unadvise(DWORD) override { return S_OK; }
-    HRESULT WINAPI EnumAdvise(void **pp) override { if (probe_out_ptr(pp)) {} return E_NOTIMPL; }
-    HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override { if (!probe_write(st)) return E_POINTER; *st = 0; return S_OK; }
+    HRESULT WINAPI EnumAdvise(void **pp) override { if (tt_probe_out_ptr(pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override { if (!tt_probe_write_obj(st)) return E_POINTER; *st = 0; return S_OK; }
     HRESULT WINAPI SetColorScheme(void *) override { return S_OK; }
 };
 
@@ -701,7 +658,7 @@ class UIAnimationTransitionImpl final : public IUIAnimationTransition_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetDimension(UINT *dimension) override
         {
-            if (!probe_write(dimension)) return E_POINTER;
+            if (!tt_probe_write_obj(dimension)) return E_POINTER;
             *dimension = 1;
             return S_OK;
         }
@@ -759,9 +716,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransition_ || id == IID_TtUIAnimTransInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationTransition_ *>(this);
@@ -816,7 +773,7 @@ public:
     }
     HRESULT WINAPI GetDuration(double *duration) override
     {
-        if (!probe_write(duration)) return E_POINTER;
+        if (!tt_probe_write_obj(duration)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         if (!duration_known_) {
             pthread_mutex_unlock(&mu_);
@@ -878,7 +835,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetDimension(UINT *dimension) override
         {
-            if (!probe_write(dimension)) return E_POINTER;
+            if (!tt_probe_write_obj(dimension)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             *dimension = (UINT)owner_->values_.size();
             pthread_mutex_unlock(&owner_->mu_);
@@ -900,7 +857,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         HRESULT WINAPI GetPreviousIntegerVectorValue(int32_t *previousValue, UINT cDimension) override { return owner_->get_vec_int(2, previousValue, cDimension); }
         HRESULT WINAPI GetCurrentStoryboard(IUIAnimationStoryboard2_ **storyboard) override
         {
-            if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)storyboard)) return E_POINTER;
             IUIAnimationStoryboard_ *sb = nullptr;
             HRESULT hr = owner_->GetCurrentStoryboard(&sb);
             if (hr != S_OK || !sb) return hr;
@@ -1031,9 +988,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationVariable_ || id == IID_TtUIAnimVarInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationVariable_ *>(this);
@@ -1056,7 +1013,7 @@ public:
 
     HRESULT WINAPI GetValue(double *value) override
     {
-        if (!probe_write(value)) return E_POINTER;
+        if (!tt_probe_write_obj(value)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *value = clamp_locked(value_);
         pthread_mutex_unlock(&mu_);
@@ -1064,7 +1021,7 @@ public:
     }
     HRESULT WINAPI GetFinalValue(double *finalValue) override
     {
-        if (!probe_write(finalValue)) return E_POINTER;
+        if (!tt_probe_write_obj(finalValue)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *finalValue = clamp_locked(final_value_);
         pthread_mutex_unlock(&mu_);
@@ -1072,7 +1029,7 @@ public:
     }
     HRESULT WINAPI GetPreviousValue(double *previousValue) override
     {
-        if (!probe_write(previousValue)) return E_POINTER;
+        if (!tt_probe_write_obj(previousValue)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *previousValue = clamp_locked(prev_value_);
         pthread_mutex_unlock(&mu_);
@@ -1080,7 +1037,7 @@ public:
     }
     HRESULT WINAPI GetIntegerValue(int32_t *value) override
     {
-        if (!probe_write(value)) return E_POINTER;
+        if (!tt_probe_write_obj(value)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *value = round_locked(value_);
         pthread_mutex_unlock(&mu_);
@@ -1088,7 +1045,7 @@ public:
     }
     HRESULT WINAPI GetFinalIntegerValue(int32_t *finalValue) override
     {
-        if (!probe_write(finalValue)) return E_POINTER;
+        if (!tt_probe_write_obj(finalValue)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *finalValue = round_locked(final_value_);
         pthread_mutex_unlock(&mu_);
@@ -1096,7 +1053,7 @@ public:
     }
     HRESULT WINAPI GetPreviousIntegerValue(int32_t *previousValue) override
     {
-        if (!probe_write(previousValue)) return E_POINTER;
+        if (!tt_probe_write_obj(previousValue)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *previousValue = round_locked(prev_value_);
         pthread_mutex_unlock(&mu_);
@@ -1104,7 +1061,7 @@ public:
     }
     HRESULT WINAPI GetCurrentStoryboard(IUIAnimationStoryboard_ **storyboard) override
     {
-        if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)storyboard)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         ComBox *b = cur_sb_box_;
         if (b) b->pin();
@@ -1163,8 +1120,8 @@ public:
     }
     HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) override
     {
-        if (object && !probe_out_ptr((void **)object)) return E_POINTER;
-        if (id && !probe_write(id)) return E_POINTER;
+        if (object && !tt_probe_out_ptr((void **)object)) return E_POINTER;
+        if (id && !tt_probe_write_obj(id)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         if (!has_tag_) {
             pthread_mutex_unlock(&mu_);
@@ -1296,7 +1253,7 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
         }
         HRESULT WINAPI AddKeyframeAfterTransition(IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ *keyframe) override
         {
-            if (!probe_write(keyframe)) return E_POINTER;
+            if (!tt_probe_write_obj(keyframe)) return E_POINTER;
             if (!transition) return E_POINTER;
             double dur = 0.0;
             transition->GetDuration(&dur);
@@ -1383,9 +1340,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationStoryboard_ || id == IID_TtUIAnimSbInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationStoryboard_ *>(this);
@@ -1435,7 +1392,7 @@ public:
     }
     HRESULT WINAPI AddKeyframeAtOffset(UI_ANIMATION_KEYFRAME_ existingKeyframe, double offset, UI_ANIMATION_KEYFRAME_ *keyframe) override
     {
-        if (!probe_write(keyframe)) return E_POINTER;
+        if (!tt_probe_write_obj(keyframe)) return E_POINTER;
         if (std::isnan(offset) || std::isinf(offset)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         double base = keyframe_time_locked(existingKeyframe);
@@ -1448,7 +1405,7 @@ public:
     }
     HRESULT WINAPI AddKeyframeAfterTransition(IUIAnimationTransition_ *transition, UI_ANIMATION_KEYFRAME_ *keyframe) override
     {
-        if (!probe_write(keyframe)) return E_POINTER;
+        if (!tt_probe_write_obj(keyframe)) return E_POINTER;
         if (!transition) return E_POINTER;
         double dur = 0.0;
         transition->GetDuration(&dur);
@@ -1482,7 +1439,7 @@ public:
     }
     HRESULT WINAPI Schedule(double timeNow, int32_t *schedulingResult) override
     {
-        if (schedulingResult && !probe_write(schedulingResult)) return E_POINTER;
+        if (schedulingResult && !tt_probe_write_obj(schedulingResult)) return E_POINTER;
         if (std::isnan(timeNow) || std::isinf(timeNow)) return E_INVALIDARG;
         std::vector<Entry> snap;
         pthread_mutex_lock(&mu_);
@@ -1569,8 +1526,8 @@ public:
     }
     HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) override
     {
-        if (object && !probe_out_ptr((void **)object)) return E_POINTER;
-        if (id && !probe_write(id)) return E_POINTER;
+        if (object && !tt_probe_out_ptr((void **)object)) return E_POINTER;
+        if (id && !tt_probe_write_obj(id)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         if (!has_tag_) {
             pthread_mutex_unlock(&mu_);
@@ -1592,7 +1549,7 @@ public:
     }
     HRESULT WINAPI GetStatus(int32_t *status) override
     {
-        if (!probe_write(status)) return E_POINTER;
+        if (!tt_probe_write_obj(status)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *status = status_;
         pthread_mutex_unlock(&mu_);
@@ -1600,7 +1557,7 @@ public:
     }
     HRESULT WINAPI GetElapsedTime(double *elapsedTime) override
     {
-        if (!probe_write(elapsedTime)) return E_POINTER;
+        if (!tt_probe_write_obj(elapsedTime)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *elapsedTime = elapsed_time_;
         pthread_mutex_unlock(&mu_);
@@ -1703,7 +1660,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI CreateAnimationVectorVariable(double *init, UINT dim, IUIAnimationVariable2_ **var) override
         {
-            if (!probe_out_ptr((void **)var)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)var)) return E_POINTER;
             size_t bytes = 0;
             if (!dim || dim > 65536u || !init || !tt::checked_mul((size_t)dim, sizeof(double), &bytes) || !tt_mem_readable(init, bytes))
                 return E_INVALIDARG;
@@ -1726,7 +1683,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         }
         HRESULT WINAPI CreateAnimationVariable(double init, IUIAnimationVariable2_ **var) override
         {
-            if (!probe_out_ptr((void **)var)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)var)) return E_POINTER;
             IUIAnimationVariable_ *v = nullptr;
             HRESULT hr = owner_->CreateAnimationVariable(init, &v);
             if (hr != S_OK) return hr;
@@ -1751,7 +1708,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         }
         HRESULT WINAPI CreateStoryboard(IUIAnimationStoryboard2_ **sb) override
         {
-            if (!probe_out_ptr((void **)sb)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)sb)) return E_POINTER;
             IUIAnimationStoryboard_ *s = nullptr;
             HRESULT hr = owner_->CreateStoryboard(&s);
             if (hr != S_OK) return hr;
@@ -1764,7 +1721,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         HRESULT WINAPI Update(double now, int32_t *res) override { return owner_->Update(now, res); }
         HRESULT WINAPI GetVariableFromTag(tt::IUnknown *o, UINT32 id, IUIAnimationVariable2_ **v) override
         {
-            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             IUIAnimationVariable_ *iv = nullptr;
             HRESULT hr = owner_->GetVariableFromTag(o, id, &iv);
             if (hr != S_OK) return hr;
@@ -1774,7 +1731,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         }
         HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *o, UINT id, IUIAnimationStoryboard2_ **sb) override
         {
-            if (!probe_out_ptr((void **)sb)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)sb)) return E_POINTER;
             IUIAnimationStoryboard_ *isb = nullptr;
             HRESULT hr = owner_->GetStoryboardFromTag(o, id, &isb);
             if (hr != S_OK) return hr;
@@ -1784,7 +1741,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         }
         HRESULT WINAPI EstimateNextEventTime(double *seconds) override
         {
-            if (!probe_write(seconds)) return E_POINTER;
+            if (!tt_probe_write_obj(seconds)) return E_POINTER;
             *seconds = -1.0; /* UI_ANIMATION_SECONDS_EVENTUALLY */
             return S_OK;
         }
@@ -1857,9 +1814,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationManager_) {
             AddRef();
             *ppv = static_cast<IUIAnimationManager_ *>(this);
@@ -1882,7 +1839,7 @@ public:
 
     HRESULT WINAPI CreateAnimationVariable(double initialValue, IUIAnimationVariable_ **variable) override
     {
-        if (!probe_out_ptr((void **)variable)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)variable)) return E_POINTER;
         if (std::isnan(initialValue) || std::isinf(initialValue)) return E_INVALIDARG;
         prune_dead();
         pthread_mutex_lock(&mu_);
@@ -1911,7 +1868,7 @@ public:
     }
     HRESULT WINAPI CreateStoryboard(IUIAnimationStoryboard_ **storyboard) override
     {
-        if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)storyboard)) return E_POINTER;
         prune_dead();
         pthread_mutex_lock(&mu_);
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
@@ -1951,7 +1908,7 @@ public:
     }
     HRESULT WINAPI Update(double timeNow, int32_t *updateResult) override
     {
-        if (updateResult && !probe_write(updateResult)) return E_POINTER;
+        if (updateResult && !tt_probe_write_obj(updateResult)) return E_POINTER;
         if (std::isnan(timeNow) || std::isinf(timeNow)) return E_INVALIDARG;
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
@@ -1976,7 +1933,7 @@ public:
     }
     HRESULT WINAPI GetVariableFromTag(tt::IUnknown *object, UINT32 id, IUIAnimationVariable_ **variable) override
     {
-        if (!probe_out_ptr((void **)variable)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)variable)) return E_POINTER;
         std::vector<UIAnimationVariableImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = vars_;
@@ -1996,7 +1953,7 @@ public:
     }
     HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *object, UINT32 id, IUIAnimationStoryboard_ **storyboard) override
     {
-        if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)storyboard)) return E_POINTER;
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
@@ -2016,7 +1973,7 @@ public:
     }
     HRESULT WINAPI GetStatus(int32_t *status) override
     {
-        if (!probe_write(status)) return E_POINTER;
+        if (!tt_probe_write_obj(status)) return E_POINTER;
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
@@ -2164,9 +2121,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTimer_) {
             AddRef();
             *ppv = static_cast<IUIAnimationTimer_ *>(this);
@@ -2226,7 +2183,7 @@ public:
     }
     HRESULT WINAPI GetTime(double *seconds) override
     {
-        if (!probe_write(seconds)) return E_POINTER;
+        if (!tt_probe_write_obj(seconds)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         double o = origin_sec_;
         pthread_mutex_unlock(&mu_);
@@ -2249,9 +2206,9 @@ class UIAnimationTransitionFactoryImpl final : public IUIAnimationTransitionFact
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransitionFactory_) {
             AddRef();
             *ppv = static_cast<IUIAnimationTransitionFactory_ *>(this);
@@ -2268,7 +2225,7 @@ public:
     }
     HRESULT WINAPI CreateTransition(tt::IUnknown *interpolator, IUIAnimationTransition_ **transition) override
     {
-        if (!probe_out_ptr((void **)transition)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)transition)) return E_POINTER;
         if (!interpolator) return E_POINTER;
         auto *t = new (std::nothrow) UIAnimationTransitionImpl(UIA_T_CUSTOM, 0.0, 0.0, true);
         if (!t) return E_OUTOFMEMORY;
@@ -2283,7 +2240,7 @@ class UIAnimationTransitionLibraryImpl final : public IUIAnimationTransitionLibr
     ~UIAnimationTransitionLibraryImpl() = default;
     static HRESULT make_t(UIAnimTransKind k, double dur, double fin, IUIAnimationTransition_ **out, bool known = true, UIAnimationTransitionImpl **raw = nullptr)
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (std::isnan(dur) || std::isinf(dur) || dur < 0.0 || std::isnan(fin) || std::isinf(fin)) return E_INVALIDARG;
         auto *t = new (std::nothrow) UIAnimationTransitionImpl(k, dur, fin, known);
         if (!t) return E_OUTOFMEMORY;
@@ -2294,9 +2251,9 @@ class UIAnimationTransitionLibraryImpl final : public IUIAnimationTransitionLibr
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAnimationTransitionLibrary_) {
             AddRef();
             *ppv = static_cast<IUIAnimationTransitionLibrary_ *>(this);
@@ -2490,9 +2447,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationContent_) {
             AddRef();
             *ppv = static_cast<IDirectManipulationContent_ *>(this);
@@ -2509,7 +2466,7 @@ public:
     }
     HRESULT WINAPI GetContentRect(RECT_ *size) override
     {
-        if (!probe_write(size)) return E_POINTER;
+        if (!tt_probe_write_obj(size)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *size = rect_;
         pthread_mutex_unlock(&mu_);
@@ -2517,7 +2474,7 @@ public:
     }
     HRESULT WINAPI SetContentRect(const RECT_ *size) override
     {
-        if (!probe_read(size)) return E_POINTER;
+        if (!tt_probe_read_obj(size)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         rect_ = *size;
         pthread_mutex_unlock(&mu_);
@@ -2526,10 +2483,10 @@ public:
     HRESULT WINAPI GetViewport(const GUID &riid, void **object) override;
     HRESULT WINAPI GetTag(const GUID &riid, void **object, UINT32 *id) override
     {
-        if (object && !probe_out_ptr(object)) return E_POINTER;
-        if (id && !probe_write(id)) return E_POINTER;
+        if (object && !tt_probe_out_ptr(object)) return E_POINTER;
+        if (id && !tt_probe_write_obj(id)) return E_POINTER;
         GUID iid = {};
-        if (object && !probe_guid_ref(riid, &iid)) return E_INVALIDARG;
+        if (object && !tt_probe_guid_ref(riid, &iid)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *b = tag_box_;
         if (b && object) b->pin();
@@ -2613,9 +2570,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationViewport_) {
             AddRef();
             *ppv = static_cast<IDirectManipulationViewport_ *>(this);
@@ -2646,7 +2603,7 @@ public:
     HRESULT WINAPI ReleaseAllContacts() override { return S_OK; }
     HRESULT WINAPI GetStatus(int32_t *status) override
     {
-        if (!probe_write(status)) return E_POINTER;
+        if (!tt_probe_write_obj(status)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *status = status_;
         pthread_mutex_unlock(&mu_);
@@ -2654,10 +2611,10 @@ public:
     }
     HRESULT WINAPI GetTag(const GUID &riid, void **object, UINT32 *id) override
     {
-        if (object && !probe_out_ptr(object)) return E_POINTER;
-        if (id && !probe_write(id)) return E_POINTER;
+        if (object && !tt_probe_out_ptr(object)) return E_POINTER;
+        if (id && !tt_probe_write_obj(id)) return E_POINTER;
         GUID iid = {};
-        if (object && !probe_guid_ref(riid, &iid)) return E_INVALIDARG;
+        if (object && !tt_probe_guid_ref(riid, &iid)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *b = tag_box_;
         if (b && object) b->pin();
@@ -2689,7 +2646,7 @@ public:
     }
     HRESULT WINAPI GetViewportRect(RECT_ *viewport) override
     {
-        if (!probe_write(viewport)) return E_POINTER;
+        if (!tt_probe_write_obj(viewport)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *viewport = rect_;
         pthread_mutex_unlock(&mu_);
@@ -2697,7 +2654,7 @@ public:
     }
     HRESULT WINAPI SetViewportRect(const RECT_ *viewport) override
     {
-        if (!probe_read(viewport)) return E_POINTER;
+        if (!tt_probe_read_obj(viewport)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         rect_ = *viewport;
         pthread_mutex_unlock(&mu_);
@@ -2715,9 +2672,9 @@ public:
     HRESULT WINAPI SyncDisplayTransform(const float *matrix, DWORD count) override { return SetViewportTransform(matrix, count); }
     HRESULT WINAPI GetPrimaryContent(const GUID &riid, void **object) override
     {
-        if (!probe_out_ptr(object)) return E_POINTER;
+        if (!tt_probe_out_ptr(object)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (!primary_) return E_OUTOFMEMORY;
         return primary_->QueryInterface(id, object);
     }
@@ -2731,7 +2688,7 @@ public:
     HRESULT WINAPI SetChaining(int32_t) override { return S_OK; }
     HRESULT WINAPI AddEventHandler(HWND, tt::IUnknown *eventHandler, DWORD *cookie) override
     {
-        if (!probe_write(cookie)) return E_POINTER;
+        if (!tt_probe_write_obj(cookie)) return E_POINTER;
         *cookie = 0;
         if (!eventHandler) return E_POINTER;
         eventHandler->AddRef();
@@ -2772,9 +2729,9 @@ public:
 
 inline HRESULT WINAPI DirectManipulationContentImpl::GetViewport(const GUID &riid, void **object)
 {
-    if (!probe_out_ptr(object)) return E_POINTER;
+    if (!tt_probe_out_ptr(object)) return E_POINTER;
     GUID id;
-    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
     pthread_mutex_lock(&mu_);
     DirectManipulationViewportImpl *vp = viewport_;
     if (vp && !vp->try_add_ref()) vp = nullptr;
@@ -2798,9 +2755,9 @@ class DirectManipulationUpdateManagerImpl final : public IDirectManipulationUpda
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationUpdateManager_) {
             AddRef();
             *ppv = static_cast<IDirectManipulationUpdateManager_ *>(this);
@@ -2817,7 +2774,7 @@ public:
     }
     HRESULT WINAPI RegisterWaitHandleCallback(HANDLE handle, tt::IUnknown *handler, DWORD *cookie) override
     {
-        if (!probe_write(cookie)) return E_POINTER;
+        if (!tt_probe_write_obj(cookie)) return E_POINTER;
         *cookie = 0;
         if (!handle || !handler) return E_INVALIDARG;
         handler->AddRef();
@@ -2859,9 +2816,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationManager_ || id == IID_IDirectManipulationManager2_) {
             AddRef();
             *ppv = static_cast<IDirectManipulationManager2_ *>(this);
@@ -2881,23 +2838,23 @@ public:
     HRESULT WINAPI RegisterHitTestTarget(HWND, HWND, int32_t) override { return S_OK; }
     HRESULT WINAPI ProcessInput(const MSG_ *msg, BOOL *handled) override
     {
-        if (!probe_read(msg) || !probe_write(handled)) return E_POINTER;
+        if (!tt_probe_read_obj(msg) || !tt_probe_write_obj(handled)) return E_POINTER;
         *handled = FALSE;
         return S_OK;
     }
     HRESULT WINAPI GetUpdateManager(const GUID &riid, void **obj) override
     {
-        if (!probe_out_ptr(obj)) return E_POINTER;
+        if (!tt_probe_out_ptr(obj)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (!upd_) return E_OUTOFMEMORY;
         return upd_->QueryInterface(id, obj);
     }
     HRESULT WINAPI CreateViewport(tt::IUnknown *, HWND, const GUID &riid, void **obj) override
     {
-        if (!probe_out_ptr(obj)) return E_POINTER;
+        if (!tt_probe_out_ptr(obj)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         auto *vp = new (std::nothrow) DirectManipulationViewportImpl();
         if (!vp) return E_OUTOFMEMORY;
         HRESULT hr = vp->QueryInterface(id, obj);
@@ -2906,9 +2863,9 @@ public:
     }
     HRESULT WINAPI CreateContent(tt::IUnknown *, const GUID &, const GUID &riid, void **obj) override
     {
-        if (!probe_out_ptr(obj)) return E_POINTER;
+        if (!tt_probe_out_ptr(obj)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         auto *c = new (std::nothrow) DirectManipulationContentImpl();
         if (!c) return E_OUTOFMEMORY;
         HRESULT hr = c->QueryInterface(id, obj);
@@ -2917,9 +2874,9 @@ public:
     }
     HRESULT WINAPI CreateBehavior(const GUID &, const GUID &riid, void **obj) override
     {
-        if (!probe_out_ptr(obj)) return E_POINTER;
+        if (!tt_probe_out_ptr(obj)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         return E_NOINTERFACE;
     }
 };
@@ -2936,9 +2893,9 @@ class DirectManipulationCompositorImpl final : public IDirectManipulationComposi
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDirectManipulationCompositor_) {
             AddRef();
             *ppv = static_cast<IDirectManipulationCompositor_ *>(this);
@@ -3077,10 +3034,10 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI Start() override { pthread_mutex_lock(&owner_->mu_); owner_->pump_started_ = true; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI End() override { pthread_mutex_lock(&owner_->mu_); owner_->pump_started_ = false; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI OnTranslateMessage(const MSG_ *pMsg) override { return probe_read(pMsg) ? S_FALSE : E_INVALIDARG; }
+        HRESULT WINAPI OnTranslateMessage(const MSG_ *pMsg) override { return tt_probe_read_obj(pMsg) ? S_FALSE : E_INVALIDARG; }
         HRESULT WINAPI Pause(DWORD *pdwCookie) override
         {
-            if (!probe_write(pdwCookie)) return E_POINTER;
+            if (!tt_probe_write_obj(pdwCookie)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             *pdwCookie = owner_->next_cookie_++;
             pthread_mutex_unlock(&owner_->mu_);
@@ -3113,9 +3070,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IActiveIMMApp_) {
             AddRef();
             *ppv = static_cast<IActiveIMMApp_ *>(this);
@@ -3138,7 +3095,7 @@ public:
 
     HRESULT WINAPI AssociateContext(HWND hWnd, HIMC_ hIME, HIMC_ *phPrev) override
     {
-        if (!probe_write(phPrev)) return E_POINTER;
+        if (!tt_probe_write_obj(phPrev)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         HIMC_ prev = nullptr;
         auto it = hwnd_imc_.find((uintptr_t)hWnd);
@@ -3152,7 +3109,7 @@ public:
     HRESULT WINAPI ConfigureIMEW(HKL_, HWND, DWORD, void *) override { return S_OK; }
     HRESULT WINAPI CreateContext(HIMC_ *phIMC) override
     {
-        if (!probe_write(phIMC)) return E_POINTER;
+        if (!tt_probe_write_obj(phIMC)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         uintptr_t h = next_imc_;
         next_imc_ += 4;
@@ -3168,35 +3125,35 @@ public:
         pthread_mutex_unlock(&mu_);
         return n ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI EnumRegisterWordA(HKL_, char *, DWORD, char *, void *, void **pEnum) override { if (probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI EnumRegisterWordW(HKL_, WCHAR *, DWORD, WCHAR *, void *, void **pEnum) override { if (probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI EscapeA(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
-    HRESULT WINAPI EscapeW(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
-    HRESULT WINAPI GetCandidateListA(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!probe_write(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
-    HRESULT WINAPI GetCandidateListW(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!probe_write(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
-    HRESULT WINAPI GetCandidateListCountA(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !probe_write(ls)) return E_POINTER; if (bl && !probe_write(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
-    HRESULT WINAPI GetCandidateListCountW(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !probe_write(ls)) return E_POINTER; if (bl && !probe_write(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
+    HRESULT WINAPI EnumRegisterWordA(HKL_, char *, DWORD, char *, void *, void **pEnum) override { if (tt_probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI EnumRegisterWordW(HKL_, WCHAR *, DWORD, WCHAR *, void *, void **pEnum) override { if (tt_probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI EscapeA(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!tt_probe_write_obj(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
+    HRESULT WINAPI EscapeW(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!tt_probe_write_obj(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListA(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!tt_probe_write_obj(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListW(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!tt_probe_write_obj(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListCountA(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !tt_probe_write_obj(ls)) return E_POINTER; if (bl && !tt_probe_write_obj(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
+    HRESULT WINAPI GetCandidateListCountW(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !tt_probe_write_obj(ls)) return E_POINTER; if (bl && !tt_probe_write_obj(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
     HRESULT WINAPI GetCandidateWindow(HIMC_, DWORD, void *) override { return E_FAIL; }
     HRESULT WINAPI GetCompositionFontA(HIMC_, void *) override { return E_FAIL; }
     HRESULT WINAPI GetCompositionFontW(HIMC_, void *) override { return E_FAIL; }
-    HRESULT WINAPI GetCompositionStringA(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!probe_write(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
-    HRESULT WINAPI GetCompositionStringW(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!probe_write(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCompositionStringA(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!tt_probe_write_obj(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCompositionStringW(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!tt_probe_write_obj(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
     HRESULT WINAPI GetCompositionWindow(HIMC_, void *) override { return E_FAIL; }
     HRESULT WINAPI GetContext(HWND hWnd, HIMC_ *phIMC) override
     {
-        if (!probe_write(phIMC)) return E_POINTER;
+        if (!tt_probe_write_obj(phIMC)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = hwnd_imc_.find((uintptr_t)hWnd);
         *phIMC = (it != hwnd_imc_.end()) ? it->second : nullptr;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetConversionListA(HKL_, HIMC_, char *, UINT, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
-    HRESULT WINAPI GetConversionListW(HKL_, HIMC_, WCHAR *, UINT, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetConversionListA(HKL_, HIMC_, char *, UINT, UINT, void *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetConversionListW(HKL_, HIMC_, WCHAR *, UINT, UINT, void *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetConversionStatus(HIMC_ hIMC, DWORD *pConv, DWORD *pSent) override
     {
-        if (pConv && !probe_write(pConv)) return E_POINTER;
-        if (pSent && !probe_write(pSent)) return E_POINTER;
+        if (pConv && !tt_probe_write_obj(pConv)) return E_POINTER;
+        if (pSent && !tt_probe_write_obj(pSent)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = imcs_.find((uintptr_t)hIMC);
         DWORD c = (it != imcs_.end()) ? it->second.conv : 0;
@@ -3208,18 +3165,18 @@ public:
     }
     HRESULT WINAPI GetDefaultIMEWnd(HWND hWnd, HWND *phDefWnd) override
     {
-        if (!probe_write(phDefWnd)) return E_POINTER;
+        if (!tt_probe_write_obj(phDefWnd)) return E_POINTER;
         typedef HWND (WINAPI *imm_def_t)(HWND);
         imm_def_t fn = (imm_def_t)tt_builtin_lookup("imm32", "ImmGetDefaultIMEWnd");
         *phDefWnd = fn ? fn(hWnd) : nullptr;
         return S_OK;
     }
-    HRESULT WINAPI GetDescriptionA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
-    HRESULT WINAPI GetDescriptionW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
-    HRESULT WINAPI GetGuideLineA(HIMC_, DWORD, DWORD, char *, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
-    HRESULT WINAPI GetGuideLineW(HIMC_, DWORD, DWORD, WCHAR *, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
-    HRESULT WINAPI GetIMEFileNameA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
-    HRESULT WINAPI GetIMEFileNameW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetDescriptionA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetDescriptionW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetGuideLineA(HIMC_, DWORD, DWORD, char *, DWORD *r) override { if (r) { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetGuideLineW(HIMC_, DWORD, DWORD, WCHAR *, DWORD *r) override { if (r) { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetIMEFileNameA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetIMEFileNameW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetOpenStatus(HIMC_ hIMC) override
     {
         pthread_mutex_lock(&mu_);
@@ -3228,21 +3185,21 @@ public:
         pthread_mutex_unlock(&mu_);
         return o ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI GetProperty(HKL_, DWORD, DWORD *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI GetRegisterWordStyleA(HKL_, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
-    HRESULT WINAPI GetRegisterWordStyleW(HKL_, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetProperty(HKL_, DWORD, DWORD *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetRegisterWordStyleA(HKL_, UINT, void *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetRegisterWordStyleW(HKL_, UINT, void *, UINT *c) override { if (c) { if (!tt_probe_write_obj(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetStatusWindowPos(HIMC_ hIMC, POINT_ *ppt) override
     {
-        if (!probe_write(ppt)) return E_POINTER;
+        if (!tt_probe_write_obj(ppt)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = imcs_.find((uintptr_t)hIMC);
         *ppt = (it != imcs_.end()) ? it->second.status_pos : POINT_{ 0, 0 };
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetVirtualKey(HWND, UINT *vk) override { if (!probe_write(vk)) return E_POINTER; *vk = 0; return S_OK; }
-    HRESULT WINAPI InstallIMEA(char *, char *, HKL_ *h) override { if (h) { if (!probe_write(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
-    HRESULT WINAPI InstallIMEW(WCHAR *, WCHAR *, HKL_ *h) override { if (h) { if (!probe_write(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetVirtualKey(HWND, UINT *vk) override { if (!tt_probe_write_obj(vk)) return E_POINTER; *vk = 0; return S_OK; }
+    HRESULT WINAPI InstallIMEA(char *, char *, HKL_ *h) override { if (h) { if (!tt_probe_write_obj(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
+    HRESULT WINAPI InstallIMEW(WCHAR *, WCHAR *, HKL_ *h) override { if (h) { if (!tt_probe_write_obj(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
     HRESULT WINAPI IsIME(HKL_) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageA(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageW(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
@@ -3274,7 +3231,7 @@ public:
     }
     HRESULT WINAPI SetStatusWindowPos(HIMC_ hIMC, POINT_ *ppt) override
     {
-        if (!probe_read(ppt)) return E_POINTER;
+        if (!tt_probe_read_obj(ppt)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = imcs_.find((uintptr_t)hIMC);
         if (it != imcs_.end()) it->second.status_pos = *ppt;
@@ -3286,10 +3243,10 @@ public:
     HRESULT WINAPI UnregisterWordW(HKL_, WCHAR *, DWORD, WCHAR *) override { return E_NOTIMPL; }
     HRESULT WINAPI Activate(BOOL) override { pthread_mutex_lock(&mu_); active_ = true; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Deactivate() override { pthread_mutex_lock(&mu_); active_ = false; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI OnDefWindowProc(HWND, UINT, WPARAM, LPARAM, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_FALSE; }
+    HRESULT WINAPI OnDefWindowProc(HWND, UINT, WPARAM, LPARAM, LRESULT *plResult) override { if (plResult) { if (!tt_probe_write_obj(plResult)) return E_POINTER; *plResult = 0; } return S_FALSE; }
     HRESULT WINAPI FilterClientWindows(WORD *, UINT) override { return S_OK; }
-    HRESULT WINAPI GetCodePageA(HKL_, UINT *cp) override { if (!probe_write(cp)) return E_POINTER; *cp = 1252; return S_OK; }
-    HRESULT WINAPI GetLangId(HKL_, WORD *lid) override { if (!probe_write(lid)) return E_POINTER; *lid = 0x0409; return S_OK; }
+    HRESULT WINAPI GetCodePageA(HKL_, UINT *cp) override { if (!tt_probe_write_obj(cp)) return E_POINTER; *cp = 1252; return S_OK; }
+    HRESULT WINAPI GetLangId(HKL_, WORD *lid) override { if (!tt_probe_write_obj(lid)) return E_POINTER; *lid = 0x0409; return S_OK; }
     HRESULT WINAPI AssociateContextEx(HWND hWnd, HIMC_ hIMC, DWORD) override
     {
         pthread_mutex_lock(&mu_);
@@ -3298,9 +3255,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI DisableIME(DWORD) override { return S_OK; }
-    HRESULT WINAPI GetImeMenuItemsA(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
-    HRESULT WINAPI GetImeMenuItemsW(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
-    HRESULT WINAPI EnumInputContext(DWORD, void **ppEnum) override { if (!probe_out_ptr(ppEnum)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI GetImeMenuItemsA(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetImeMenuItemsW(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI EnumInputContext(DWORD, void **ppEnum) override { if (!tt_probe_out_ptr(ppEnum)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================
@@ -3463,9 +3420,9 @@ class AccPropServicesImpl final : public IAccPropServices_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IAccPropServices_) {
             AddRef();
             *ppv = static_cast<IAccPropServices_ *>(this);
@@ -3506,7 +3463,7 @@ public:
     HRESULT WINAPI SetHwndPropStr(HWND hwnd, DWORD idObject, DWORD idChild, GUID idProp, const WCHAR *str) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(str, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(str, s)) return E_INVALIDARG;
         VARIANT v;
         tt_VariantInit(&v);
         v.vt = VT_BSTR;
@@ -3526,7 +3483,7 @@ public:
     }
     HRESULT WINAPI ComposeHwndIdentityString(HWND hwnd, DWORD idObject, DWORD idChild, BYTE **ppIDString, DWORD *pdwIDStringLen) override
     {
-        if (!probe_out_ptr((void **)ppIDString) || !probe_write(pdwIDStringLen)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppIDString) || !tt_probe_write_obj(pdwIDStringLen)) return E_POINTER;
         *pdwIDStringLen = 0;
         HwndIdentityWire *w = (HwndIdentityWire *)tt_heap_alloc(sizeof(HwndIdentityWire), false);
         if (!w) return E_OUTOFMEMORY;
@@ -3540,7 +3497,7 @@ public:
     }
     HRESULT WINAPI DecomposeHwndIdentityString(const BYTE *pIDString, DWORD dwIDStringLen, HWND *phwnd, DWORD *pidObject, DWORD *pidChild) override
     {
-        if (!probe_write(phwnd) || !probe_write(pidObject) || !probe_write(pidChild)) return E_POINTER;
+        if (!tt_probe_write_obj(phwnd) || !tt_probe_write_obj(pidObject) || !tt_probe_write_obj(pidChild)) return E_POINTER;
         if (!pIDString || dwIDStringLen != sizeof(HwndIdentityWire) || !tt_mem_readable(pIDString, sizeof(HwndIdentityWire)))
             return E_INVALIDARG;
         HwndIdentityWire w;
@@ -3558,7 +3515,7 @@ public:
     HRESULT WINAPI SetHmenuPropStr(HANDLE hmenu, DWORD idChild, GUID idProp, const WCHAR *str) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(str, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(str, s)) return E_INVALIDARG;
         VARIANT v;
         tt_VariantInit(&v);
         v.vt = VT_BSTR;
@@ -3578,7 +3535,7 @@ public:
     }
     HRESULT WINAPI ComposeHmenuIdentityString(HANDLE hmenu, DWORD idChild, BYTE **ppIDString, DWORD *pdwIDStringLen) override
     {
-        if (!probe_out_ptr((void **)ppIDString) || !probe_write(pdwIDStringLen)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppIDString) || !tt_probe_write_obj(pdwIDStringLen)) return E_POINTER;
         *pdwIDStringLen = 0;
         HmenuIdentityWire *w = (HmenuIdentityWire *)tt_heap_alloc(sizeof(HmenuIdentityWire), false);
         if (!w) return E_OUTOFMEMORY;
@@ -3591,7 +3548,7 @@ public:
     }
     HRESULT WINAPI DecomposeHmenuIdentityString(const BYTE *pIDString, DWORD dwIDStringLen, HANDLE *phmenu, DWORD *pidChild) override
     {
-        if (!probe_write(phmenu) || !probe_write(pidChild)) return E_POINTER;
+        if (!tt_probe_write_obj(phmenu) || !tt_probe_write_obj(pidChild)) return E_POINTER;
         if (!pIDString || dwIDStringLen != sizeof(HmenuIdentityWire) || !tt_mem_readable(pIDString, sizeof(HmenuIdentityWire)))
             return E_INVALIDARG;
         HmenuIdentityWire w;
@@ -3649,9 +3606,9 @@ class UIAutomationRegistrarImpl final : public IUIAutomationRegistrar_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IUIAutomationRegistrar_) {
             AddRef();
             *ppv = static_cast<IUIAutomationRegistrar_ *>(this);
@@ -3669,9 +3626,9 @@ public:
 
     HRESULT WINAPI RegisterProperty(const UIAutomationPropertyInfo_ *property, int32_t *propertyId) override
     {
-        if (!probe_read(property) || !probe_write(propertyId)) return E_INVALIDARG;
+        if (!tt_probe_read_obj(property) || !tt_probe_write_obj(propertyId)) return E_INVALIDARG;
         std::u16string nm;
-        if (!probe_wstr_strict(property->pProgrammaticName, nm)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(property->pProgrammaticName, nm)) return E_INVALIDARG;
         GuidKey k{ property->guid };
         pthread_mutex_lock(&mu_);
         auto it = prop_ids_.find(k);
@@ -3682,9 +3639,9 @@ public:
     }
     HRESULT WINAPI RegisterEvent(const UIAutomationEventInfo_ *event, int32_t *eventId) override
     {
-        if (!probe_read(event) || !probe_write(eventId)) return E_INVALIDARG;
+        if (!tt_probe_read_obj(event) || !tt_probe_write_obj(eventId)) return E_INVALIDARG;
         std::u16string nm;
-        if (!probe_wstr_strict(event->pProgrammaticName, nm)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(event->pProgrammaticName, nm)) return E_INVALIDARG;
         GuidKey k{ event->guid };
         pthread_mutex_lock(&mu_);
         auto it = event_ids_.find(k);
@@ -3697,7 +3654,7 @@ public:
                                    int32_t *pPatternAvailablePropertyId, UINT propertyIdCount,
                                    int32_t *pPropertyIds, UINT eventIdCount, int32_t *pEventIds) override
     {
-        if (!probe_read(pattern) || !probe_write(pPatternId) || !probe_write(pPatternAvailablePropertyId))
+        if (!tt_probe_read_obj(pattern) || !tt_probe_write_obj(pPatternId) || !tt_probe_write_obj(pPatternAvailablePropertyId))
             return E_INVALIDARG;
         if (propertyIdCount > 0) {
             size_t b = 0;
@@ -4010,7 +3967,7 @@ class ACLMultiImpl final : public IACList_ {
         HRESULT WINAPI Next(ULONG celt, WCHAR **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !probe_write(pceltFetched)) return E_POINTER;
+            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
             if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, sizeof(WCHAR *))))
                 return E_POINTER;
             if (pceltFetched) *pceltFetched = 0;
@@ -4077,7 +4034,7 @@ class ACLMultiImpl final : public IACList_ {
         }
         HRESULT WINAPI Clone(IEnumString_ **ppenum) override
         {
-            if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)ppenum)) return E_POINTER;
             return E_OUTOFMEMORY;
         }
     };
@@ -4101,9 +4058,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IACList_) {
             AddRef();
             *ppv = static_cast<IACList_ *>(this);
@@ -4136,7 +4093,7 @@ public:
     HRESULT WINAPI Expand(const WCHAR *pszExpand) override
     {
         std::u16string s;
-        if (pszExpand && !probe_wstr_strict(pszExpand, s)) return E_INVALIDARG;
+        if (pszExpand && !tt_read_guest_wstr(pszExpand, s)) return E_INVALIDARG;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
         snap = items_;
@@ -4171,7 +4128,7 @@ class ACListISFImpl final : public IACList2_ {
         HRESULT WINAPI Next(ULONG celt, WCHAR **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !probe_write(pceltFetched)) return E_POINTER;
+            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
             if (celt > 0) {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(WCHAR *), &bytes) || !tt_mem_writable(rgelt, bytes))
@@ -4184,7 +4141,7 @@ class ACListISFImpl final : public IACList2_ {
         HRESULT WINAPI Reset() override { return S_OK; }
         HRESULT WINAPI Clone(IEnumString_ **ppenum) override
         {
-            if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)ppenum)) return E_POINTER;
             return E_NOTIMPL;
         }
     };
@@ -4202,9 +4159,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IACList_ || id == IID_IACList2_) {
             AddRef();
             *ppv = static_cast<IACList2_ *>(this);
@@ -4227,7 +4184,7 @@ public:
     HRESULT WINAPI Expand(const WCHAR *pszExpand) override
     {
         std::u16string s;
-        if (pszExpand && !probe_wstr_strict(pszExpand, s)) return E_INVALIDARG;
+        if (pszExpand && !tt_read_guest_wstr(pszExpand, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         last_expand_ = std::move(s);
         pthread_mutex_unlock(&mu_);
@@ -4242,7 +4199,7 @@ public:
     }
     HRESULT WINAPI GetOptions(DWORD *pdwFlag) override
     {
-        if (!probe_write(pdwFlag)) return E_POINTER;
+        if (!tt_probe_write_obj(pdwFlag)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pdwFlag = options_;
         pthread_mutex_unlock(&mu_);
@@ -4256,9 +4213,9 @@ class CompCatCacheDaemonImpl final : public IRunnableTask_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IRunnableTask_) {
             AddRef();
             *ppv = static_cast<IRunnableTask_ *>(this);
@@ -4289,7 +4246,7 @@ class ProgressDialogImpl final : public IProgressDialog_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
-            if (!probe_write(phwnd)) return E_POINTER;
+            if (!tt_probe_write_obj(phwnd)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             *phwnd = owner_->parent_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -4347,8 +4304,8 @@ class ProgressDialogImpl final : public IProgressDialog_ {
         HRESULT WINAPI ResumeTimer() override { return owner_->Timer(3, nullptr); }
         HRESULT WINAPI GetMilliseconds(ULONGLONG *elapsed, ULONGLONG *remaining) override
         {
-            if (elapsed && !probe_write(elapsed)) return E_POINTER;
-            if (remaining && !probe_write(remaining)) return E_POINTER;
+            if (elapsed && !tt_probe_write_obj(elapsed)) return E_POINTER;
+            if (remaining && !tt_probe_write_obj(remaining)) return E_POINTER;
             ULONGLONG now = owner_->now_ms();
             pthread_mutex_lock(&owner_->mu_);
             ULONGLONG el = owner_->start_ms_ ? (now >= owner_->start_ms_ ? now - owner_->start_ms_ : 0) : 0;
@@ -4362,7 +4319,7 @@ class ProgressDialogImpl final : public IProgressDialog_ {
         }
         HRESULT WINAPI GetOperationStatus(DWORD *status) override
         {
-            if (!probe_write(status)) return E_POINTER;
+            if (!tt_probe_write_obj(status)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             DWORD st = owner_->cancelled_ ? 3u /* PDOPS_CANCELLED */
                      : !owner_->running_  ? 4u /* PDOPS_STOPPED */
@@ -4409,9 +4366,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IProgressDialog_) {
             AddRef();
             *ppv = static_cast<IProgressDialog_ *>(this);
@@ -4460,7 +4417,7 @@ public:
     HRESULT WINAPI SetTitle(const WCHAR *pwzTitle) override
     {
         std::u16string s;
-        if (pwzTitle && !probe_wstr_strict(pwzTitle, s)) return E_INVALIDARG;
+        if (pwzTitle && !tt_read_guest_wstr(pwzTitle, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         title_ = std::move(s);
         pthread_mutex_unlock(&mu_);
@@ -4491,7 +4448,7 @@ public:
         if (pvReserved != nullptr) return E_INVALIDARG;
         if (dwLineNum < 1 || dwLineNum > 3) return E_INVALIDARG;
         std::u16string s;
-        if (pwzString && !probe_wstr_strict(pwzString, s)) return E_INVALIDARG;
+        if (pwzString && !tt_read_guest_wstr(pwzString, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         lines_[dwLineNum - 1] = std::move(s);
         pthread_mutex_unlock(&mu_);
@@ -4501,7 +4458,7 @@ public:
     {
         if (pvReserved != nullptr) return E_INVALIDARG;
         std::u16string s;
-        if (pwzCancelMsg && !probe_wstr_strict(pwzCancelMsg, s)) return E_INVALIDARG;
+        if (pwzCancelMsg && !tt_read_guest_wstr(pwzCancelMsg, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         cancel_msg_ = std::move(s);
         pthread_mutex_unlock(&mu_);
@@ -4561,9 +4518,9 @@ class TaskbarListImpl final : public ITaskbarList4_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ITaskbarList_ || id == IID_ITaskbarList2_ ||
             id == IID_ITaskbarList3_ || id == IID_ITaskbarList4_) {
             AddRef(); *ppv = static_cast<ITaskbarList4_ *>(this); return S_OK;
@@ -4614,9 +4571,9 @@ public:
     explicit NstcItemArrayImpl(std::vector<IShellItem_ *> v) : items_(std::move(v)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellItemArray_p2) {
             AddRef(); *ppv = static_cast<IShellItemArray_ *>(this); return S_OK;
         }
@@ -4624,20 +4581,20 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI BindToHandler(void *, const GUID &, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetPropertyStore(int32_t, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetPropertyDescriptionList(const PROPERTYKEY &, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetAttributes(int32_t, DWORD, DWORD *out) override { if (!probe_write(out)) return E_POINTER; *out = 0; return S_OK; }
-    HRESULT WINAPI GetCount(DWORD *n) override { if (!probe_write(n)) return E_POINTER; *n = (DWORD)items_.size(); return S_OK; }
+    HRESULT WINAPI BindToHandler(void *, const GUID &, const GUID &, void **ppv) override { if (tt_probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetPropertyStore(int32_t, const GUID &, void **ppv) override { if (tt_probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetPropertyDescriptionList(const PROPERTYKEY &, const GUID &, void **ppv) override { if (tt_probe_out_ptr(ppv)) *ppv = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetAttributes(int32_t, DWORD, DWORD *out) override { if (!tt_probe_write_obj(out)) return E_POINTER; *out = 0; return S_OK; }
+    HRESULT WINAPI GetCount(DWORD *n) override { if (!tt_probe_write_obj(n)) return E_POINTER; *n = (DWORD)items_.size(); return S_OK; }
     HRESULT WINAPI GetItemAt(DWORD i, IShellItem_ **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (i >= items_.size()) return E_INVALIDARG;
         items_[i]->AddRef();
         *out = items_[i];
         return S_OK;
     }
-    HRESULT WINAPI EnumItems(void **out) override { if (probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumItems(void **out) override { if (tt_probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
 };
 
 class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
@@ -4649,7 +4606,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
-            if (!probe_write(phwnd)) return E_POINTER;
+            if (!tt_probe_write_obj(phwnd)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             *phwnd = owner_->hwnd_host_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -4665,7 +4622,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI DragEnter(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
-            if (!probe_write(pdwEffect)) return E_POINTER;
+            if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
             ComBox *dhb = owner_->acquire_drop_handler();
             HRESULT hr = S_OK;
             if (dhb && dhb->ptr) {
@@ -4679,7 +4636,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         }
         HRESULT WINAPI DragOver(DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
-            if (!probe_write(pdwEffect)) return E_POINTER;
+            if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
             ComBox *dhb = owner_->acquire_drop_handler();
             HRESULT hr = S_OK;
             if (dhb && dhb->ptr) {
@@ -4704,7 +4661,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         }
         HRESULT WINAPI Drop(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
-            if (!probe_write(pdwEffect)) return E_POINTER;
+            if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
             ComBox *dhb = owner_->acquire_drop_handler();
             HRESULT hr = S_OK;
             if (dhb && dhb->ptr) {
@@ -5216,9 +5173,9 @@ private:
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_INameSpaceTreeControl_ || id == IID_INameSpaceTreeControl2_) {
             AddRef(); *ppv = static_cast<INameSpaceTreeControl2_ *>(this); return S_OK;
         }
@@ -5242,7 +5199,7 @@ public:
         if (!hwndParent) return (HRESULT)0x8007057E /* HRESULT_FROM_WIN32(ERROR_TLW_WITH_WSCHILD) */;
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         if (iw && !iw(hwndParent)) return (HRESULT)0x80070578 /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */;
-        if (prc && !probe_read(prc)) return E_POINTER;
+        if (prc && !tt_probe_read_obj(prc)) return E_POINTER;
 
         RECT_ rc = { 0, 0, 200, 200 };
         if (prc) rc = *prc;
@@ -5311,7 +5268,7 @@ public:
     }
     HRESULT WINAPI TreeAdvise(tt::IUnknown *punk, DWORD *pdwCookie) override
     {
-        if (!probe_write(pdwCookie)) return E_POINTER;
+        if (!tt_probe_write_obj(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!punk) return E_POINTER;
         pthread_mutex_lock(&mu_);
@@ -5514,7 +5471,7 @@ public:
     }
     HRESULT WINAPI GetRootItems(IShellItemArray_ **ppsiaRootItems) override
     {
-        if (!probe_out_ptr((void **)ppsiaRootItems)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppsiaRootItems)) return E_POINTER;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
         for (auto &n : nodes_) {
@@ -5657,7 +5614,7 @@ public:
     }
     HRESULT WINAPI GetItemState(IShellItem_ *psi, DWORD mask, DWORD *pFlags) override
     {
-        if (!psi || !probe_write(pFlags)) return E_POINTER;
+        if (!psi || !tt_probe_write_obj(pFlags)) return E_POINTER;
         int idx = find_node_index(psi);
         if (idx < 0) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -5668,7 +5625,7 @@ public:
     }
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **psiaItems) override
     {
-        if (!probe_out_ptr((void **)psiaItems)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)psiaItems)) return E_POINTER;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
         for (auto &n : nodes_) {
@@ -5690,7 +5647,7 @@ public:
     }
     HRESULT WINAPI GetItemCustomState(IShellItem_ *psi, int32_t *piState) override
     {
-        if (!psi || !probe_write(piState)) return E_POINTER;
+        if (!psi || !tt_probe_write_obj(piState)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = item_custom_.find((uintptr_t)psi);
         *piState = (it != item_custom_.end()) ? it->second : 0;
@@ -5713,7 +5670,7 @@ public:
     HRESULT WINAPI SetTheme(const WCHAR *pszTheme) override
     {
         std::u16string s;
-        if (pszTheme && !probe_wstr_strict(pszTheme, s)) return E_INVALIDARG;
+        if (pszTheme && !tt_read_guest_wstr(pszTheme, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         theme_ = std::move(s);
         pthread_mutex_unlock(&mu_);
@@ -5721,7 +5678,7 @@ public:
     }
     HRESULT WINAPI GetNextItem(IShellItem_ *psi, int32_t nstcgi, IShellItem_ **ppsiNext) override
     {
-        if (!probe_out_ptr((void **)ppsiNext)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppsiNext)) return E_POINTER;
         int idx = psi ? find_node_index(psi) : -1;
         if (psi && idx < 0) return E_INVALIDARG;
         ComBox *found = nullptr;
@@ -5753,8 +5710,8 @@ public:
     }
     HRESULT WINAPI HitTest(POINT_ *ppt, IShellItem_ **ppsiOut) override
     {
-        if (!probe_out_ptr((void **)ppsiOut)) return E_POINTER;
-        if (!probe_read(ppt)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppsiOut)) return E_POINTER;
+        if (!tt_probe_read_obj(ppt)) return E_POINTER;
         int row_h = 20;
         HWND tv = get_tv_hwnd();
         if (tv) {
@@ -5784,7 +5741,7 @@ public:
     }
     HRESULT WINAPI GetItemRect(IShellItem_ *psi, RECT_ *prect) override
     {
-        if (!psi || !probe_write(prect)) return E_POINTER;
+        if (!psi || !tt_probe_write_obj(prect)) return E_POINTER;
         int idx = find_node_index(psi);
         if (idx < 0) return E_INVALIDARG;
         HANDLE hti = nullptr;
@@ -5829,7 +5786,7 @@ public:
     }
     HRESULT WINAPI GetControlStyle(DWORD mask, DWORD *pSt) override
     {
-        if (!probe_write(pSt)) return E_POINTER;
+        if (!tt_probe_write_obj(pSt)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pSt = style_ & mask;
         pthread_mutex_unlock(&mu_);
@@ -5844,7 +5801,7 @@ public:
     }
     HRESULT WINAPI GetControlStyle2(DWORD mask, DWORD *pSt) override
     {
-        if (!probe_write(pSt)) return E_POINTER;
+        if (!tt_probe_write_obj(pSt)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pSt = style2_ & mask;
         pthread_mutex_unlock(&mu_);
@@ -5917,9 +5874,9 @@ class SharedBitmapImpl final : public ISharedBitmap_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ISharedBitmap_) {
             AddRef();
             *ppv = static_cast<ISharedBitmap_ *>(this);
@@ -5936,7 +5893,7 @@ public:
     }
     HRESULT WINAPI GetSharedBitmap(HANDLE *phbm) override
     {
-        if (!probe_write(phbm)) return E_POINTER;
+        if (!tt_probe_write_obj(phbm)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         HANDLE h = hbm_;
         pthread_mutex_unlock(&mu_);
@@ -5945,7 +5902,7 @@ public:
     }
     HRESULT WINAPI GetSize(SIZE_ *pSize) override
     {
-        if (!probe_write(pSize)) return E_POINTER;
+        if (!tt_probe_write_obj(pSize)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pSize = size_;
         pthread_mutex_unlock(&mu_);
@@ -5953,7 +5910,7 @@ public:
     }
     HRESULT WINAPI GetFormat(int32_t *pat) override
     {
-        if (!probe_write(pat)) return E_POINTER;
+        if (!tt_probe_write_obj(pat)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pat = alpha_;
         pthread_mutex_unlock(&mu_);
@@ -5986,7 +5943,7 @@ public:
     }
     HRESULT WINAPI Detach(HANDLE *phbm) override
     {
-        if (!probe_write(phbm)) return E_POINTER;
+        if (!tt_probe_write_obj(phbm)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         HANDLE h = hbm_;
         hbm_ = nullptr;
@@ -6042,9 +5999,9 @@ class LocalThumbnailCacheImpl final : public IThumbnailCache_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IThumbnailCache_) {
             AddRef();
             *ppv = static_cast<IThumbnailCache_ *>(this);
@@ -6063,15 +6020,15 @@ public:
     HRESULT WINAPI GetThumbnail(IShellItem_ *pShellItem, UINT cxyRequestedThumbSize, DWORD,
                                 ISharedBitmap_ **ppvThumb, DWORD *pOutFlags, WTS_THUMBNAILID_ *pThumbnailID) override
     {
-        if (ppvThumb && !probe_out_ptr((void **)ppvThumb)) return E_POINTER;
-        if (pOutFlags && !probe_write(pOutFlags)) return E_POINTER;
-        if (pThumbnailID && !probe_write(pThumbnailID)) return E_POINTER;
+        if (ppvThumb && !tt_probe_out_ptr((void **)ppvThumb)) return E_POINTER;
+        if (pOutFlags && !tt_probe_write_obj(pOutFlags)) return E_POINTER;
+        if (pThumbnailID && !tt_probe_write_obj(pThumbnailID)) return E_POINTER;
         if (!pShellItem) return E_INVALIDARG;
 
         std::u16string path;
         WCHAR *raw = nullptr;
         if (pShellItem->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &raw) == S_OK && raw) {
-            probe_wstr_strict(raw, path);
+            tt_read_guest_wstr(raw, path);
             tt_heap_free(raw);
         }
         WTS_THUMBNAILID_ tid = hash_key(path, cxyRequestedThumbSize);
@@ -6096,8 +6053,8 @@ public:
     HRESULT WINAPI GetThumbnailByID(WTS_THUMBNAILID_ thumbnailID, UINT cxyRequestedThumbSize,
                                     ISharedBitmap_ **ppvThumb, DWORD *pOutFlags) override
     {
-        if (ppvThumb && !probe_out_ptr((void **)ppvThumb)) return E_POINTER;
-        if (pOutFlags && !probe_write(pOutFlags)) return E_POINTER;
+        if (ppvThumb && !tt_probe_out_ptr((void **)ppvThumb)) return E_POINTER;
+        if (pOutFlags && !tt_probe_write_obj(pOutFlags)) return E_POINTER;
 
         std::string key((const char *)thumbnailID.rgbKey, 16);
         UINT dim = 0;
@@ -6321,9 +6278,9 @@ struct IShellUIHelper_ : IDispatch {
 
 #define TT_DISPATCH_BOILERPLATE                                                                         \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override                                                   \
-    { if (!probe_write(n)) return E_POINTER; *n = 0; return S_OK; }                                     \
+    { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; }                                     \
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override                                     \
-    { if (probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }                             \
+    { if (tt_probe_out_ptr((void **)ti)) return E_NOTIMPL; return E_POINTER; }                             \
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override                 \
     { return DISP_E_UNKNOWNNAME; }                                                                      \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override \
@@ -6337,9 +6294,9 @@ class ScriptErrorListImpl final : public IScriptErrorList_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IScriptErrorList_) {
             AddRef(); *ppv = static_cast<IScriptErrorList_ *>(this); return S_OK;
         }
@@ -6350,17 +6307,17 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI advanceError() override { return S_OK; }
     HRESULT WINAPI retreatError() override { return S_OK; }
-    HRESULT WINAPI canAdvanceError(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI canRetreatError(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorLine(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorChar(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorCode(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI getAlwaysShowLockState(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getDetailsPaneOpen(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = __atomic_load_n(&details_open_, __ATOMIC_ACQUIRE); return S_OK; }
+    HRESULT WINAPI canAdvanceError(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI canRetreatError(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI getErrorLine(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI getErrorChar(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI getErrorCode(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getAlwaysShowLockState(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI getDetailsPaneOpen(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = __atomic_load_n(&details_open_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI setDetailsPaneOpen(LONG v) override { __atomic_store_n(&details_open_, v, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI getPerErrorDisplay(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = __atomic_load_n(&per_err_, __ATOMIC_ACQUIRE); return S_OK; }
+    HRESULT WINAPI getPerErrorDisplay(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = __atomic_load_n(&per_err_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI setPerErrorDisplay(LONG v) override { __atomic_store_n(&per_err_, v, __ATOMIC_RELEASE); return S_OK; }
 };
 
@@ -6373,7 +6330,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetSearchUrl(BSTR *pbstrSearchUrl) override
         {
-            if (!probe_out_ptr((void **)pbstrSearchUrl)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)pbstrSearchUrl)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->search_url_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -6382,7 +6339,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
         }
         HRESULT WINAPI GetSearchText(BSTR *pbstrSearchText) override
         {
-            if (!probe_out_ptr((void **)pbstrSearchText)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)pbstrSearchText)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             std::u16string s = owner_->find_text_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -6391,7 +6348,7 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
         }
         HRESULT WINAPI GetSearchStyle(DWORD *pdwSearchStyle) override
         {
-            if (!probe_write(pdwSearchStyle)) return E_POINTER;
+            if (!tt_probe_write_obj(pdwSearchStyle)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             DWORD st = (DWORD)owner_->as_setting_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -6411,9 +6368,9 @@ class SearchAssistantOCImpl final : public ISearchAssistantOC_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_ISearchAssistantOC_) {
             AddRef(); *ppv = static_cast<ISearchAssistantOC_ *>(this); return S_OK;
         }
@@ -6429,29 +6386,29 @@ public:
     HRESULT WINAPI SetDefaultSearchUrl(BSTR u) override
     {
         std::u16string s;
-        if (u && !probe_wstr_strict(u, s)) return E_INVALIDARG;
+        if (u && !tt_read_guest_wstr(u, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); search_url_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI NavigateToDefaultSearch() override { return S_OK; }
-    HRESULT WINAPI IsRestricted(BSTR, VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_ShellFeaturesEnabled(VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_SearchAssistantDefault(VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI get_Searches(IDispatch **ppid) override { if (!probe_out_ptr((void **)ppid)) return E_POINTER; return E_NOTIMPL; }
-    HRESULT WINAPI get_InWebFolder(VARIANT_BOOL *pVal) override { if (!probe_write(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI IsRestricted(BSTR, VARIANT_BOOL *pVal) override { if (!tt_probe_write_obj(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_ShellFeaturesEnabled(VARIANT_BOOL *pVal) override { if (!tt_probe_write_obj(pVal)) return E_POINTER; *pVal = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_SearchAssistantDefault(VARIANT_BOOL *pVal) override { if (!tt_probe_write_obj(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_Searches(IDispatch **ppid) override { if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI get_InWebFolder(VARIANT_BOOL *pVal) override { if (!tt_probe_write_obj(pVal)) return E_POINTER; *pVal = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI PutProperty(VARIANT_BOOL, BSTR name, BSTR val) override
     {
         std::u16string k, v;
-        if (!probe_wstr_strict(name, k)) return E_INVALIDARG;
-        if (val && !probe_wstr_strict(val, v)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(name, k)) return E_INVALIDARG;
+        if (val && !tt_read_guest_wstr(val, v)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); props_[k] = v; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetProperty(VARIANT_BOOL, BSTR name, BSTR *out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string k, v;
-        if (!probe_wstr_strict(name, k)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(name, k)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         auto it = props_.find(k);
         if (it != props_.end()) v = it->second;
@@ -6468,7 +6425,7 @@ public:
     HRESULT WINAPI FindPeople() override { return S_OK; }
     HRESULT WINAPI GetSearchAssistantURL(VARIANT_BOOL, VARIANT_BOOL, BSTR *out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         *out = tt_SysAllocString((const WCHAR *)u"");
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -6476,33 +6433,33 @@ public:
     HRESULT WINAPI put_ASProvider(BSTR p) override
     {
         std::u16string s;
-        if (p && !probe_wstr_strict(p, s)) return E_INVALIDARG;
+        if (p && !tt_read_guest_wstr(p, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); provider_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI get_ASProvider(BSTR *out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         pthread_mutex_lock(&mu_); std::u16string s = provider_; pthread_mutex_unlock(&mu_);
         *out = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI put_ASSetting(int32_t s) override { pthread_mutex_lock(&mu_); as_setting_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_ASSetting(int32_t *s) override { if (!probe_write(s)) return E_POINTER; pthread_mutex_lock(&mu_); *s = as_setting_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ASSetting(int32_t *s) override { if (!tt_probe_write_obj(s)) return E_POINTER; pthread_mutex_lock(&mu_); *s = as_setting_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI NETDetectNextNavigate() override { return S_OK; }
     HRESULT WINAPI PutFindText(BSTR t) override
     {
         std::u16string s;
-        if (t && !probe_wstr_strict(t, s)) return E_INVALIDARG;
+        if (t && !tt_read_guest_wstr(t, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); find_text_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI get_Version(int32_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 6; return S_OK; }
+    HRESULT WINAPI get_Version(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 6; return S_OK; }
     HRESULT WINAPI EncodeString(BSTR val, BSTR, VARIANT_BOOL, BSTR *out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string s;
-        if (val && !probe_wstr_strict(val, s)) return E_INVALIDARG;
+        if (val && !tt_read_guest_wstr(val, s)) return E_INVALIDARG;
         *out = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -6513,9 +6470,9 @@ class NewWindowManagerImpl final : public INewWindowManager {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_INewWindowManager) {
             AddRef(); *ppv = static_cast<INewWindowManager *>(this); return S_OK;
         }
@@ -6526,7 +6483,7 @@ public:
     HRESULT WINAPI EvaluateNewWindow(const WCHAR *pszUrl, const WCHAR *, const WCHAR *, const WCHAR *, BOOL, DWORD dwFlags, DWORD) override
     {
         std::u16string u;
-        if (!pszUrl || !probe_wstr_strict(pszUrl, u) || u.empty()) return E_INVALIDARG;
+        if (!pszUrl || !tt_read_guest_wstr(pszUrl, u) || u.empty()) return E_INVALIDARG;
         /* NWMF_USERALLOWED (0x10) / NWMF_FORCEWINDOW (0x20) / default allow -> S_OK; NWMF_SUGGESTWINDOW / popup block if unsupported -> S_OK */
         (void)dwFlags;
         return S_OK;
@@ -6543,7 +6500,7 @@ class ShellBrowserWindowImpl final : public IWebBrowser2_ {
         HRESULT WINAPI EvaluateNewWindow(const WCHAR *pszUrl, const WCHAR *, const WCHAR *, const WCHAR *, BOOL, DWORD, DWORD) override
         {
             std::u16string u;
-            if (!pszUrl || !probe_wstr_strict(pszUrl, u) || u.empty()) return E_INVALIDARG;
+            if (!pszUrl || !tt_read_guest_wstr(pszUrl, u) || u.empty()) return E_INVALIDARG;
             return S_OK;
         }
     };
@@ -6567,9 +6524,9 @@ class ShellBrowserWindowImpl final : public IWebBrowser2_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IWebBrowser_ ||
             id == IID_IWebBrowserApp_ || id == IID_IWebBrowser2_) {
             AddRef(); *ppv = static_cast<IWebBrowser2_ *>(this); return S_OK;
@@ -6589,36 +6546,36 @@ public:
     HRESULT WINAPI Navigate(BSTR url, VARIANT *, VARIANT *, VARIANT *, VARIANT *) override
     {
         std::u16string s;
-        if (url && !probe_wstr_strict(url, s)) return E_INVALIDARG;
+        if (url && !tt_read_guest_wstr(url, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); url_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI Refresh2(VARIANT *) override { return S_OK; }
     HRESULT WINAPI Stop() override { return S_OK; }
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Container(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return E_NOINTERFACE; }
-    HRESULT WINAPI get_Document(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI get_TopLevelContainer(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_Type(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"HTML Document"); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Left(LONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = left_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Container(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return E_NOINTERFACE; }
+    HRESULT WINAPI get_Document(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_TopLevelContainer(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_Type(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"HTML Document"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Left(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = left_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Left(LONG v) override { pthread_mutex_lock(&mu_); left_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Top(LONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = top_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Top(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = top_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Top(LONG v) override { pthread_mutex_lock(&mu_); top_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Width(LONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = width_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Width(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = width_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Width(LONG v) override { pthread_mutex_lock(&mu_); width_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Height(LONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = height_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Height(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = height_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Height(LONG v) override { pthread_mutex_lock(&mu_); height_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_LocationName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI get_LocationURL(BSTR *p) override { return get_LocationName(p); }
-    HRESULT WINAPI get_Busy(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_Busy(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI Quit() override { return S_OK; }
-    HRESULT WINAPI ClientToWindow(int32_t *cx, int32_t *cy) override { if (!probe_write(cx) || !probe_write(cy)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI ClientToWindow(int32_t *cx, int32_t *cy) override { if (!tt_probe_write_obj(cx) || !tt_probe_write_obj(cy)) return E_POINTER; return S_OK; }
     HRESULT WINAPI PutProperty(BSTR prop, VARIANT val) override
     {
         std::u16string k;
-        if (!probe_wstr_strict(prop, k)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(prop, k)) return E_INVALIDARG;
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr = tt_VariantCopy(&copy, &val);
         if (hr < 0) return hr;
@@ -6635,10 +6592,10 @@ public:
     }
     HRESULT WINAPI GetProperty(BSTR prop, VARIANT *out) override
     {
-        if (!probe_write(out)) return E_POINTER;
+        if (!tt_probe_write_obj(out)) return E_POINTER;
         tt_VariantInit(out);
         std::u16string k;
-        if (!probe_wstr_strict(prop, k)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(prop, k)) return E_INVALIDARG;
         VariantBox *b = nullptr;
         pthread_mutex_lock(&mu_);
         auto it = props_.find(k);
@@ -6651,44 +6608,44 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI get_Name(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"File Explorer"); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_HWND(intptr_t *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI get_FullName(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\explorer.exe"); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Path(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\"); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_Visible(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = visible_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Name(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"File Explorer"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_HWND(intptr_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI get_FullName(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\explorer.exe"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Path(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u"C:\\windows\\"); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Visible(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = visible_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Visible(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); visible_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_StatusBar(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = statusbar_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_StatusBar(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = statusbar_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_StatusBar(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); statusbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI put_StatusText(BSTR s) override { std::u16string tmp; if (s && !probe_wstr_strict(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); status_text_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_ToolBar(int32_t *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = toolbar_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_StatusText(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = status_text_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI put_StatusText(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); status_text_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ToolBar(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = toolbar_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_ToolBar(int32_t v) override { pthread_mutex_lock(&mu_); toolbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_MenuBar(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = menubar_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_MenuBar(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = menubar_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_MenuBar(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); menubar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_FullScreen(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = fullscreen_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_FullScreen(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = fullscreen_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_FullScreen(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); fullscreen_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Navigate2(VARIANT *url, VARIANT *f, VARIANT *t, VARIANT *p, VARIANT *h) override
     {
-        if (url && probe_read(url) && url->vt == VT_BSTR) return Navigate(url->bstrVal, f, t, p, h);
+        if (url && tt_probe_read_obj(url) && url->vt == VT_BSTR) return Navigate(url->bstrVal, f, t, p, h);
         return S_OK;
     }
-    HRESULT WINAPI QueryStatusWB(int32_t, int32_t *pcmdf) override { if (!probe_write(pcmdf)) return E_POINTER; *pcmdf = 0; return S_OK; }
+    HRESULT WINAPI QueryStatusWB(int32_t, int32_t *pcmdf) override { if (!tt_probe_write_obj(pcmdf)) return E_POINTER; *pcmdf = 0; return S_OK; }
     HRESULT WINAPI ExecWB(int32_t, int32_t, VARIANT *, VARIANT *) override { return S_OK; }
     HRESULT WINAPI ShowBrowserBar(VARIANT *, VARIANT *, VARIANT *) override { return S_OK; }
-    HRESULT WINAPI get_ReadyState(int32_t *p) override { if (!probe_write(p)) return E_POINTER; *p = 4 /* READYSTATE_COMPLETE */; return S_OK; }
-    HRESULT WINAPI get_Offline(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = offline_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ReadyState(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 4 /* READYSTATE_COMPLETE */; return S_OK; }
+    HRESULT WINAPI get_Offline(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = offline_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Offline(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); offline_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Silent(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = silent_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Silent(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = silent_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Silent(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); silent_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_RegisterAsBrowser(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = reg_browser_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_RegisterAsBrowser(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = reg_browser_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_RegisterAsBrowser(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); reg_browser_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_RegisterAsDropTarget(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = reg_drop_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_RegisterAsDropTarget(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = reg_drop_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_RegisterAsDropTarget(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); reg_drop_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_TheaterMode(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = theater_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_TheaterMode(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = theater_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_TheaterMode(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); theater_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_AddressBar(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = addrbar_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_AddressBar(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = addrbar_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_AddressBar(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); addrbar_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Resizable(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = resizable_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Resizable(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = resizable_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Resizable(VARIANT_BOOL v) override { pthread_mutex_lock(&mu_); resizable_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
 };
 
@@ -6708,9 +6665,9 @@ public:
     ShellNameSpaceImpl() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFavoritesNameSpace_ || id == IID_IShellNameSpace_) {
             AddRef(); *ppv = static_cast<IShellNameSpace_ *>(this); return S_OK;
         }
@@ -6731,13 +6688,13 @@ public:
     HRESULT WINAPI Export() override { return S_OK; }
     HRESULT WINAPI InvokeContextMenuCommand(BSTR) override { return S_OK; }
     HRESULT WINAPI MoveSelectionTo() override { return S_OK; }
-    HRESULT WINAPI get_SubscriptionsEnabled(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI CreateSubscriptionForSelection(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI DeleteSubscriptionForSelection(VARIANT_BOOL *p) override { if (!probe_write(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_SubscriptionsEnabled(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI CreateSubscriptionForSelection(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI DeleteSubscriptionForSelection(VARIANT_BOOL *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI SetRoot(BSTR path) override
     {
         std::u16string s;
-        if (path && !probe_wstr_strict(path, s)) return E_INVALIDARG;
+        if (path && !tt_read_guest_wstr(path, s)) return E_INVALIDARG;
         VARIANT nv; tt_VariantInit(&nv);
         nv.vt = VT_BSTR;
         nv.bstrVal = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
@@ -6749,13 +6706,13 @@ public:
         if (old) old->unpin();
         return S_OK;
     }
-    HRESULT WINAPI get_EnumOptions(LONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = enum_opts_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_EnumOptions(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = enum_opts_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_EnumOptions(LONG v) override { pthread_mutex_lock(&mu_); enum_opts_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_SelectedItem(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_SelectedItem(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI put_SelectedItem(IDispatch *) override { return S_OK; }
     HRESULT WINAPI get_Root(VARIANT *p) override
     {
-        if (!probe_write(p)) return E_POINTER;
+        if (!tt_probe_write_obj(p)) return E_POINTER;
         tt_VariantInit(p);
         VariantBox *b = nullptr;
         pthread_mutex_lock(&mu_);
@@ -6781,19 +6738,19 @@ public:
         if (old) old->unpin();
         return S_OK;
     }
-    HRESULT WINAPI get_Depth(int32_t *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = depth_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Depth(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = depth_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Depth(int32_t v) override { pthread_mutex_lock(&mu_); depth_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Mode(UINT *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = mode_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Mode(UINT *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = mode_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Mode(UINT v) override { pthread_mutex_lock(&mu_); mode_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Flags(ULONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = flags_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Flags(ULONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = flags_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Flags(ULONG v) override { pthread_mutex_lock(&mu_); flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_TVFlags(ULONG v) override { pthread_mutex_lock(&mu_); tv_flags_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_TVFlags(ULONG *p) override { if (!probe_write(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = tv_flags_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Columns(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI put_Columns(BSTR s) override { std::u16string tmp; if (s && !probe_wstr_strict(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); cols_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_CountViewTypes(int32_t *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI get_TVFlags(ULONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; pthread_mutex_lock(&mu_); *p = tv_flags_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_Columns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; pthread_mutex_lock(&mu_); std::u16string s = cols_; pthread_mutex_unlock(&mu_); *p = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI put_Columns(BSTR s) override { std::u16string tmp; if (s && !tt_read_guest_wstr(s, tmp)) return E_INVALIDARG; pthread_mutex_lock(&mu_); cols_ = std::move(tmp); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CountViewTypes(int32_t *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI SetViewType(int32_t) override { return S_OK; }
-    HRESULT WINAPI SelectedItems(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI SelectedItems(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI Expand(VARIANT, int32_t) override { return S_OK; }
     HRESULT WINAPI UnselectAll() override { return S_OK; }
 };
@@ -6804,9 +6761,9 @@ class ShellUIHelperImpl final : public IShellUIHelper_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellUIHelper_) {
             AddRef(); *ppv = static_cast<IShellUIHelper_ *>(this); return S_OK;
         }
@@ -6821,7 +6778,7 @@ public:
     HRESULT WINAPI AddFavorite(BSTR, VARIANT *) override { return S_OK; }
     HRESULT WINAPI AddChannel(BSTR) override { return S_OK; }
     HRESULT WINAPI AddDesktopComponent(BSTR, BSTR, VARIANT *, VARIANT *, VARIANT *, VARIANT *) override { return S_OK; }
-    HRESULT WINAPI IsSubscribed(BSTR, VARIANT_BOOL *pBool) override { if (!probe_write(pBool)) return E_POINTER; *pBool = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI IsSubscribed(BSTR, VARIANT_BOOL *pBool) override { if (!tt_probe_write_obj(pBool)) return E_POINTER; *pBool = VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI NavigateAndFind(BSTR, BSTR, VARIANT *) override { return S_OK; }
     HRESULT WINAPI ImportExportFavorites(VARIANT_BOOL, BSTR) override { return S_OK; }
     HRESULT WINAPI AutoCompleteSaveForm(VARIANT *) override { return S_OK; }
@@ -6919,7 +6876,7 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         HRESULT WINAPI Next(ULONG celt, tt::IUnknown **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !probe_write(pceltFetched)) return E_POINTER;
+            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
             if (celt > 0) {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(tt::IUnknown *), &bytes) || !tt_mem_writable(rgelt, bytes))
@@ -6959,7 +6916,7 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         }
         HRESULT WINAPI Clone(IEnumUnknown_ **ppenum) override
         {
-            if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)ppenum)) return E_POINTER;
             auto *clone = new (std::nothrow) ObjectCollectionImpl();
             if (!clone) return E_OUTOFMEMORY;
             std::vector<ComBox *> snap;
@@ -6988,11 +6945,11 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
             if (pceltFetched) {
-                if (!probe_write(pceltFetched)) return E_POINTER;
+                if (!tt_probe_write_obj(pceltFetched)) return E_POINTER;
                 *pceltFetched = 0;
             }
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (celt > 0) {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes))
@@ -7035,7 +6992,7 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
         }
         HRESULT WINAPI Clone(IEnumObjects **ppenum) override
         {
-            if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)ppenum)) return E_POINTER;
             auto *clone = new (std::nothrow) ObjectCollectionImpl();
             if (!clone) return E_OUTOFMEMORY;
             std::vector<ComBox *> snap;
@@ -7070,9 +7027,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IObjectArray_ || id == IID_IObjectCollection_) {
             AddRef();
             *ppv = static_cast<IObjectCollection_ *>(this);
@@ -7100,7 +7057,7 @@ public:
 
     HRESULT WINAPI GetCount(UINT *pcObjects) override
     {
-        if (!probe_write(pcObjects)) return E_POINTER;
+        if (!tt_probe_write_obj(pcObjects)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         *pcObjects = (UINT)items_.size();
         pthread_mutex_unlock(&mu_);
@@ -7108,9 +7065,9 @@ public:
     }
     HRESULT WINAPI GetAt(UINT uiIndex, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         ComBox *b = nullptr;
         pthread_mutex_lock(&mu_);
         if (uiIndex < items_.size()) {
@@ -7231,9 +7188,9 @@ class ActiveDesktopImpl final : public IActiveDesktop_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IActiveDesktop_) {
             AddRef(); *ppv = static_cast<IActiveDesktop_ *>(this); return S_OK;
         }
@@ -7258,19 +7215,19 @@ public:
     HRESULT WINAPI SetWallpaper(const WCHAR *wp, DWORD) override
     {
         std::u16string s;
-        if (wp && !probe_wstr_strict(wp, s)) return E_INVALIDARG;
+        if (wp && !tt_read_guest_wstr(wp, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); wallpaper_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetWallpaperOptions(WALLPAPEROPT_ *pwpo, DWORD) override
     {
-        if (!probe_write(pwpo) || pwpo->dwSize < sizeof(WALLPAPEROPT_)) return E_INVALIDARG;
+        if (!tt_probe_write_obj(pwpo) || pwpo->dwSize < sizeof(WALLPAPEROPT_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); pwpo->dwStyle = wp_style_; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetWallpaperOptions(const WALLPAPEROPT_ *pwpo, DWORD) override
     {
-        if (!probe_read(pwpo) || pwpo->dwSize < sizeof(WALLPAPEROPT_)) return E_INVALIDARG;
+        if (!tt_probe_read_obj(pwpo) || pwpo->dwSize < sizeof(WALLPAPEROPT_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); wp_style_ = pwpo->dwStyle; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7288,13 +7245,13 @@ public:
     HRESULT WINAPI SetPattern(const WCHAR *pat, DWORD) override
     {
         std::u16string s;
-        if (pat && !probe_wstr_strict(pat, s)) return E_INVALIDARG;
+        if (pat && !tt_read_guest_wstr(pat, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); pattern_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetDesktopItemOptions(COMPONENTSOPT_ *pco, DWORD) override
     {
-        if (!probe_write(pco) || pco->dwSize < sizeof(COMPONENTSOPT_)) return E_INVALIDARG;
+        if (!tt_probe_write_obj(pco) || pco->dwSize < sizeof(COMPONENTSOPT_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         pco->fEnableComponents = enable_comp_;
         pco->fActiveDesktop = active_desk_;
@@ -7303,7 +7260,7 @@ public:
     }
     HRESULT WINAPI SetDesktopItemOptions(const COMPONENTSOPT_ *pco, DWORD) override
     {
-        if (!probe_read(pco) || pco->dwSize < sizeof(COMPONENTSOPT_)) return E_INVALIDARG;
+        if (!tt_probe_read_obj(pco) || pco->dwSize < sizeof(COMPONENTSOPT_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         enable_comp_ = pco->fEnableComponents;
         active_desk_ = pco->fActiveDesktop;
@@ -7314,7 +7271,7 @@ public:
     HRESULT WINAPI AddDesktopItemWithUI(HWND, void *, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI ModifyDesktopItem(const void *, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI RemoveDesktopItem(const void *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDesktopItemCount(int32_t *pcItems, DWORD) override { if (!probe_write(pcItems)) return E_POINTER; *pcItems = 0; return S_OK; }
+    HRESULT WINAPI GetDesktopItemCount(int32_t *pcItems, DWORD) override { if (!tt_probe_write_obj(pcItems)) return E_POINTER; *pcItems = 0; return S_OK; }
     HRESULT WINAPI GetDesktopItem(int32_t, void *, DWORD) override { return E_FAIL; }
     HRESULT WINAPI GetDesktopItemByID(uintptr_t, void *, DWORD) override { return E_FAIL; }
     HRESULT WINAPI GenerateDesktopItemHtml(const WCHAR *, void *, DWORD) override { return E_NOTIMPL; }
@@ -7341,9 +7298,9 @@ class AppAssocRegImpl final : public IApplicationAssociationRegistration_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationAssociationRegistration_) {
             AddRef(); *ppv = static_cast<IApplicationAssociationRegistration_ *>(this); return S_OK;
         }
@@ -7354,9 +7311,9 @@ public:
     HRESULT WINAPI QueryCurrentDefault(const WCHAR *pszQuery, int32_t atQueryType, int32_t, WCHAR **ppszAssociation) override
     {
         if (!ppszAssociation) return E_INVALIDARG;
-        if (!probe_out_ptr((void **)ppszAssociation)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppszAssociation)) return E_POINTER;
         std::u16string q;
-        if (!probe_wstr_strict(pszQuery, q)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszQuery, q)) return E_INVALIDARG;
         if (q.empty()) {
             if (atQueryType == 2 /* AT_STARTMENUCLIENT */ || atQueryType == 3 /* AT_MIMETYPE */)
                 return (HRESULT)0x80070483 /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */;
@@ -7381,10 +7338,10 @@ public:
     }
     HRESULT WINAPI QueryAppIsDefault(const WCHAR *pszQuery, int32_t atQueryType, int32_t alQueryLevel, const WCHAR *pszApp, BOOL *pfDefault) override
     {
-        if (!probe_write(pfDefault)) return E_POINTER;
+        if (!tt_probe_write_obj(pfDefault)) return E_POINTER;
         *pfDefault = FALSE;
         std::u16string app;
-        if (!probe_wstr_strict(pszApp, app) || app.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszApp, app) || app.empty()) return E_INVALIDARG;
         WCHAR *cur = nullptr;
         HRESULT hr = QueryCurrentDefault(pszQuery, atQueryType, alQueryLevel, &cur);
         if (hr == S_OK && cur) {
@@ -7396,16 +7353,16 @@ public:
     }
     HRESULT WINAPI QueryAppIsDefaultAll(int32_t, const WCHAR *pszApp, BOOL *pfDefault) override
     {
-        if (!probe_write(pfDefault)) return E_POINTER;
+        if (!tt_probe_write_obj(pfDefault)) return E_POINTER;
         *pfDefault = FALSE;
         std::u16string app;
-        if (!probe_wstr_strict(pszApp, app)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszApp, app)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetAppAsDefault(const WCHAR *pszApp, const WCHAR *pszSet, int32_t atSetType) override
     {
         std::u16string app, set;
-        if (!probe_wstr_strict(pszApp, app) || !probe_wstr_strict(pszSet, set) || app.empty() || set.empty())
+        if (!tt_read_guest_wstr(pszApp, app) || !tt_read_guest_wstr(pszSet, set) || app.empty() || set.empty())
             return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         assocs_[{ atSetType, to_lower_u16(set) }] = app;
@@ -7415,7 +7372,7 @@ public:
     HRESULT WINAPI SetAppAsDefaultAll(const WCHAR *pszApp) override
     {
         std::u16string app;
-        return probe_wstr_strict(pszApp, app) ? S_OK : E_INVALIDARG;
+        return tt_read_guest_wstr(pszApp, app) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ClearUserAssociations() override
     {
@@ -7438,9 +7395,9 @@ class AppDestinationsImpl final : public IApplicationDestinations_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationDestinations_) {
             AddRef(); *ppv = static_cast<IApplicationDestinations_ *>(this); return S_OK;
         }
@@ -7451,7 +7408,7 @@ public:
     HRESULT WINAPI SetAppID(const WCHAR *id) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(id, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(id, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); app_id_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7472,9 +7429,9 @@ class AppDocumentListsImpl final : public IApplicationDocumentLists_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationDocumentLists_) {
             AddRef(); *ppv = static_cast<IApplicationDocumentLists_ *>(this); return S_OK;
         }
@@ -7485,15 +7442,15 @@ public:
     HRESULT WINAPI SetAppID(const WCHAR *id) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(id, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(id, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); app_id_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetList(int32_t, UINT, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         auto *col = new (std::nothrow) ObjectCollectionImpl();
         if (!col) return E_OUTOFMEMORY;
         HRESULT hr = col->QueryInterface(id, ppv);
@@ -7523,9 +7480,9 @@ class DestinationListImpl final : public ICustomDestinationList_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ICustomDestinationList_) {
             AddRef(); *ppv = static_cast<ICustomDestinationList_ *>(this); return S_OK;
         }
@@ -7536,16 +7493,16 @@ public:
     HRESULT WINAPI SetAppID(const WCHAR *id) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(id, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(id, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); app_id_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI BeginList(UINT *pcMinSlots, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
-        if (!probe_write(pcMinSlots)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_write_obj(pcMinSlots)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         auto *col = new (std::nothrow) ObjectCollectionImpl();
         if (!col) return E_OUTOFMEMORY;
         HRESULT hr = col->QueryInterface(id, ppv);
@@ -7559,7 +7516,7 @@ public:
     HRESULT WINAPI AppendCategory(const WCHAR *cat, IObjectArray_ *poa) override
     {
         std::u16string s;
-        if (!probe_wstr_strict(cat, s) || !poa) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(cat, s) || !poa) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI AppendKnownCategory(int32_t) override { return S_OK; }
@@ -7567,9 +7524,9 @@ public:
     HRESULT WINAPI CommitList() override { pthread_mutex_lock(&mu_); in_list_ = false; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetRemovedDestinations(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         auto *col = new (std::nothrow) ObjectCollectionImpl();
         if (!col) return E_OUTOFMEMORY;
         HRESULT hr = col->QueryInterface(id, ppv);
@@ -7579,7 +7536,7 @@ public:
     HRESULT WINAPI DeleteList(const WCHAR *id) override
     {
         std::u16string s;
-        if (id && !probe_wstr_strict(id, s)) return E_INVALIDARG;
+        if (id && !tt_read_guest_wstr(id, s)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI AbortList() override { pthread_mutex_lock(&mu_); in_list_ = false; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -7636,11 +7593,11 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             std::u16string sel = owner_->dd_selected_;
             pthread_mutex_unlock(&owner_->mu_);
             if (pdwFlags) {
-                if (!probe_write(pdwFlags)) return E_POINTER;
+                if (!tt_probe_write_obj(pdwFlags)) return E_POINTER;
                 *pdwFlags = flags;
             }
             if (ppwszString) {
-                if (!probe_out_ptr((void **)ppwszString)) return E_POINTER;
+                if (!tt_probe_out_ptr((void **)ppwszString)) return E_POINTER;
                 *ppwszString = nullptr;
                 if (flags && !sel.empty()) {
                     auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
@@ -7779,7 +7736,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
                     }
                     if (s) {
                         std::u16string u;
-                        if (probe_wstr_strict(s, u)) fetched_items.push_back(std::move(u));
+                        if (tt_read_guest_wstr(s, u)) fetched_items.push_back(std::move(u));
                         if (cfree) cfree(s);
                     } else {
                         break;
@@ -8025,9 +7982,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IAutoComplete_ || id == IID_IAutoComplete2_) {
             AddRef(); *ppv = static_cast<IAutoComplete2_ *>(this); return S_OK;
         }
@@ -8045,8 +8002,8 @@ public:
     {
         if (!hwndEdit || !punkACL) return E_INVALIDARG;
         std::u16string rp, qc;
-        if (regPath && !probe_wstr_strict(regPath, rp)) return E_INVALIDARG;
-        if (quick && !probe_wstr_strict(quick, qc)) return E_INVALIDARG;
+        if (regPath && !tt_read_guest_wstr(regPath, rp)) return E_INVALIDARG;
+        if (quick && !tt_read_guest_wstr(quick, qc)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (inited_) { pthread_mutex_unlock(&mu_); return E_FAIL; }
         inited_ = true;
@@ -8102,7 +8059,7 @@ public:
     }
     HRESULT WINAPI Enable(BOOL fEnable) override { pthread_mutex_lock(&mu_); enabled_ = fEnable; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetOptions(DWORD dwFlag) override { pthread_mutex_lock(&mu_); options_ = dwFlag; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI GetOptions(DWORD *pdwFlag) override { if (!probe_write(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = options_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetOptions(DWORD *pdwFlag) override { if (!tt_probe_write_obj(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = options_; pthread_mutex_unlock(&mu_); return S_OK; }
 };
 TT_IMAGE_PROCS("shell32", wndproc_ac_edit, (void *)AutoCompleteImpl::ac_edit_wndproc)
 
@@ -8241,7 +8198,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
-            if (!probe_write(phwnd)) return E_POINTER;
+            if (!tt_probe_write_obj(phwnd)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             HWND hw = owner_->hwnd_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -8257,11 +8214,11 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI EnableModelessSB(BOOL) override { return S_OK; }
         HRESULT WINAPI TranslateAcceleratorSB(void *, WORD) override { return E_NOTIMPL; }
         HRESULT WINAPI BrowseObject(const void *pidl, UINT wFlags) override { return owner_->BrowseToIDList(pidl, wFlags); }
-        HRESULT WINAPI GetViewStateStream(DWORD, void **ppStrm) override { if (probe_out_ptr(ppStrm)) *ppStrm = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetControlWindow(UINT, HWND *phwnd) override { if (!probe_write(phwnd)) return E_POINTER; *phwnd = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetViewStateStream(DWORD, void **ppStrm) override { if (tt_probe_out_ptr(ppStrm)) *ppStrm = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetControlWindow(UINT, HWND *phwnd) override { if (!tt_probe_write_obj(phwnd)) return E_POINTER; *phwnd = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *pret) override
         {
-            if (pret && probe_write(pret)) *pret = 0;
+            if (pret && tt_probe_write_obj(pret)) *pret = 0;
             return S_OK;
         }
         HRESULT WINAPI QueryActiveShellView(tt::IUnknown **ppshv) override { return owner_->GetCurrentView(IID_IShellView_p2, (void **)ppshv); }
@@ -8279,7 +8236,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI IncludeObject(tt::IUnknown *, const void *) override { return S_OK; }
         HRESULT WINAPI Notify(tt::IUnknown *, DWORD) override { return S_OK; }
         HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *, WCHAR *, int) override { return S_FALSE; }
-        HRESULT WINAPI GetViewFlags(DWORD *pdw) override { if (pdw && probe_write(pdw)) *pdw = 0; return S_OK; }
+        HRESULT WINAPI GetViewFlags(DWORD *pdw) override { if (pdw && tt_probe_write_obj(pdw)) *pdw = 0; return S_OK; }
         HRESULT WINAPI OnColumnClicked(tt::IUnknown *, int) override { return S_OK; }
         HRESULT WINAPI GetCurrentFilter(WCHAR *psz, int cch) override { if (psz && cch > 0) psz[0] = 0; return S_OK; }
         HRESULT WINAPI OnPreviewCreated(tt::IUnknown *) override { return S_OK; }
@@ -8292,10 +8249,10 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
         {
-            if (!probe_out_ptr(ppv)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             *ppv = nullptr;
             GUID svc, id;
-            if (!probe_guid_ref(guidService, &svc) || !probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(guidService, &svc) || !tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (svc == IID_INewWindowManager || id == IID_INewWindowManager) {
                 auto *nwm = new (std::nothrow) NewWindowManagerImpl();
                 if (!nwm) return E_OUTOFMEMORY;
@@ -8344,9 +8301,9 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
         {
-            if (!probe_out_ptr(ppvSite)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppvSite)) return E_POINTER;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             pthread_mutex_lock(&owner_->mu_);
             ComBox *b = owner_->site_;
             if (b) b->pin();
@@ -8415,8 +8372,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI EnumConnectionPoints(void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
+        HRESULT WINAPI EnumConnectionPoints(void **pp) override { if (tt_probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI FindConnectionPoint(const GUID &, void **pp) override { if (tt_probe_out_ptr(pp)) *pp = nullptr; return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */; }
     };
     struct DockingWinTearOff final : public IDockingWindow {
         ExplorerBrowserImpl *owner_;
@@ -8448,7 +8405,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         }
         HRESULT WINAPI ResizeBorderDW(const RECT_ *prcBorder, tt::IUnknown *, BOOL) override
         {
-            if (prcBorder && probe_read(prcBorder)) {
+            if (prcBorder && tt_probe_read_obj(prcBorder)) {
                 RECT_ rc = *prcBorder;
                 pthread_mutex_lock(&owner_->mu_);
                 owner_->rect_ = rc;
@@ -8469,7 +8426,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         {
             if (!punkSrc) return E_INVALIDARG;
             std::u16string nm;
-            if (!pwszItem || !probe_wstr_strict(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
+            if (!pwszItem || !tt_read_guest_wstr(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
             punkSrc->AddRef();
             ComBox *box = new (std::nothrow) ComBox(punkSrc);
             if (!box) { punkSrc->Release(); return E_OUTOFMEMORY; }
@@ -8501,11 +8458,11 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         }
         HRESULT WINAPI FindToolbar(const WCHAR *pwszItem, const GUID &riid, void **ppvObj) override
         {
-            if (!probe_out_ptr(ppvObj)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppvObj)) return E_POINTER;
             std::u16string nm;
-            if (!pwszItem || !probe_wstr_strict(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
+            if (!pwszItem || !tt_read_guest_wstr(pwszItem, nm) || nm.empty()) return E_INVALIDARG;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             ComBox *b = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             auto it = owner_->toolbars_.find(nm);
@@ -8525,14 +8482,14 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetWindowContext(PREVIEWHANDLERFRAMEINFO_ *info) override
         {
-            if (!probe_write(info)) return E_POINTER;
+            if (!tt_probe_write_obj(info)) return E_POINTER;
             info->haccel = nullptr;
             info->cAccelEntries = 0;
             return S_OK;
         }
         HRESULT WINAPI TranslateAccelerator(MSG_ *msg) override
         {
-            if (!probe_read(msg)) return E_INVALIDARG;
+            if (!tt_probe_read_obj(msg)) return E_INVALIDARG;
             return S_FALSE;
         }
     };
@@ -8733,9 +8690,9 @@ private:
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IExplorerBrowser_) {
             AddRef(); *ppv = static_cast<IExplorerBrowser_ *>(this); return S_OK;
         }
@@ -8779,8 +8736,8 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI Initialize(HWND hwndParent, const RECT_ *prc, const FOLDERSETTINGS_ *pfs) override
     {
-        if (!hwndParent || !probe_read(prc)) return E_INVALIDARG;
-        if (pfs && !probe_read(pfs)) return E_INVALIDARG;
+        if (!hwndParent || !tt_probe_read_obj(prc)) return E_INVALIDARG;
+        if (pfs && !tt_probe_read_obj(pfs)) return E_INVALIDARG;
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         if (iw && !iw(hwndParent)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -8850,7 +8807,7 @@ public:
     }
     HRESULT WINAPI SetRect(HANDLE *phdwp, RECT_ rc) override
     {
-        if (phdwp && !probe_write(phdwp)) return E_POINTER;
+        if (phdwp && !tt_probe_write_obj(phdwp)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         HWND hw = hwnd_;
         pthread_mutex_unlock(&mu_);
@@ -8877,20 +8834,20 @@ public:
     HRESULT WINAPI SetPropertyBag(const WCHAR *s) override
     {
         std::u16string tmp;
-        if (!probe_wstr_strict(s, tmp)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(s, tmp)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); propbag_ = std::move(tmp); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetEmptyText(const WCHAR *s) override
     {
         std::u16string tmp;
-        if (!probe_wstr_strict(s, tmp)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(s, tmp)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); empty_text_ = std::move(tmp); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetFolderSettings(const FOLDERSETTINGS_ *pfs) override
     {
-        if (!probe_read(pfs)) return E_INVALIDARG;
+        if (!tt_probe_read_obj(pfs)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *vb = view_;
         if (!vb) {
@@ -8921,7 +8878,7 @@ public:
     }
     HRESULT WINAPI Advise(tt::IUnknown *psbe, DWORD *pdwCookie) override
     {
-        if (!probe_write(pdwCookie)) return E_POINTER;
+        if (!tt_probe_write_obj(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!psbe) return E_INVALIDARG;
         psbe->AddRef();
@@ -8947,7 +8904,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetOptions(int32_t dwFlag) override { pthread_mutex_lock(&mu_); opts_ = dwFlag; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI GetOptions(int32_t *pdwFlag) override { if (!probe_write(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = opts_; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetOptions(int32_t *pdwFlag) override { if (!tt_probe_write_obj(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = opts_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI BrowseToIDList(const void *pidl, UINT uFlags) override
     {
         pthread_mutex_lock(&mu_);
@@ -9079,14 +9036,14 @@ public:
     HRESULT WINAPI RemoveAll() override { return S_OK; }
     HRESULT WINAPI GetCurrentView(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         ComBox *vb = view_;
         if (vb) vb->pin();
         pthread_mutex_unlock(&mu_);
         if (!vb) return E_FAIL;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) { vb->unpin(); return E_INVALIDARG; }
+        if (!tt_probe_guid_ref(riid, &id)) { vb->unpin(); return E_INVALIDARG; }
         HRESULT hr = vb->ptr ? vb->ptr->QueryInterface(id, ppv) : E_FAIL;
         vb->unpin();
         return hr;
@@ -9177,7 +9134,7 @@ class NewMenuImpl final : public IShellExtInit_p2 {
         HRESULT WINAPI HandleMenuMsg(UINT, WPARAM, LPARAM) override { return S_OK; }
         HRESULT WINAPI HandleMenuMsg2(UINT, WPARAM, LPARAM, LRESULT *pl) override
         {
-            if (pl && probe_write(pl)) *pl = 0;
+            if (pl && tt_probe_write_obj(pl)) *pl = 0;
             return S_OK;
         }
     };
@@ -9201,9 +9158,9 @@ class NewMenuImpl final : public IShellExtInit_p2 {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
         {
-            if (!probe_out_ptr(ppvSite)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppvSite)) return E_POINTER;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             pthread_mutex_lock(&owner_->mu_);
             ComBox *b = owner_->site_;
             if (b) b->pin();
@@ -9223,7 +9180,7 @@ class NewMenuImpl final : public IShellExtInit_p2 {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetClassID(GUID *pClassID) override
         {
-            if (!probe_write(pClassID)) return E_POINTER;
+            if (!tt_probe_write_obj(pClassID)) return E_POINTER;
             *pClassID = CLSID_NewMenu_;
             return S_OK;
         }
@@ -9245,9 +9202,9 @@ class NewMenuImpl final : public IShellExtInit_p2 {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellExtInit_p2) {
             AddRef(); *ppv = static_cast<IShellExtInit_p2 *>(this); return S_OK;
         }
@@ -9359,7 +9316,7 @@ class FileOperationImpl final : public IFileOperation_ {
         if (!item) return false;
         WCHAR *p = nullptr;
         if (item->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) != S_OK || !p) return false;
-        bool ok = probe_wstr_strict(p, out) && !out.empty();
+        bool ok = tt_read_guest_wstr(p, out) && !out.empty();
         tt_heap_free(p);
         while (ok && out.size() > 3 && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
         return ok;
@@ -9486,9 +9443,9 @@ class FileOperationImpl final : public IFileOperation_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IFileOperation_) {
             AddRef(); *ppv = static_cast<IFileOperation_ *>(this); return S_OK;
         }
@@ -9499,7 +9456,7 @@ public:
 
     HRESULT WINAPI Advise(tt::IUnknown *pfops, DWORD *pdwCookie) override
     {
-        if (!probe_write(pdwCookie)) return E_POINTER;
+        if (!tt_probe_write_obj(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!pfops) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfops);
@@ -9529,7 +9486,7 @@ public:
     HRESULT WINAPI SetProgressMessage(const WCHAR *msg) override
     {
         std::u16string s;
-        if (msg && !probe_wstr_strict(msg, s)) return E_INVALIDARG;
+        if (msg && !tt_read_guest_wstr(msg, s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); progress_msg_ = std::move(s); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -9558,7 +9515,7 @@ public:
         if (!psiItem) return E_INVALIDARG;
         std::u16string sp, nm;
         if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
-        if (!probe_wstr_strict(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
         queue_.push_back({ OP_RENAME, std::move(sp), {}, nullptr, std::move(nm), 0, s });
@@ -9568,7 +9525,7 @@ public:
     HRESULT WINAPI RenameItems(tt::IUnknown *pUnkItems, const WCHAR *pszNewName) override
     {
         std::u16string nm;
-        if (!probe_wstr_strict(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(pUnkItems, items);
         if (hr < 0) return hr;
@@ -9589,7 +9546,7 @@ public:
         std::u16string sp, dp, nm;
         if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszNewName) {
-            if (!probe_wstr_strict(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
+            if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         }
         psiDest->AddRef();
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
@@ -9626,7 +9583,7 @@ public:
         std::u16string sp, dp, nm;
         if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszCopyName) {
-            if (!probe_wstr_strict(pszCopyName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
+            if (!tt_read_guest_wstr(pszCopyName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         }
         psiDest->AddRef();
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
@@ -9689,7 +9646,7 @@ public:
         if (!psiDest) return E_INVALIDARG;
         std::u16string dp, nm;
         if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
-        if (!probe_wstr_strict(pszName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         psiDest->AddRef();
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
@@ -9961,7 +9918,7 @@ public:
     }
     HRESULT WINAPI GetAnyOperationsAborted(BOOL *pf) override
     {
-        if (!probe_write(pf)) return E_POINTER;
+        if (!tt_probe_write_obj(pf)) return E_POINTER;
         pthread_mutex_lock(&mu_); *pf = aborted_; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -10006,9 +9963,9 @@ class ApplicationActivationManagerImpl final : public IApplicationActivationMana
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IApplicationActivationManager) {
             AddRef(); *ppv = static_cast<IApplicationActivationManager *>(this); return S_OK;
         }
@@ -10018,21 +9975,21 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI ActivateApplication(const WCHAR *appusermodelid, const WCHAR *arguments, DWORD, DWORD *processid) override
     {
-        if (!probe_write(processid)) return E_POINTER;
+        if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
         std::u16string aumid, args;
-        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
-        if (arguments && !probe_wstr_strict(arguments, args)) return E_INVALIDARG;
+        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (arguments && !tt_read_guest_wstr(arguments, args)) return E_INVALIDARG;
         return launch_target(aumid, args, processid);
     }
     HRESULT WINAPI ActivateForFile(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, const WCHAR *verb, DWORD *processid) override
     {
-        if (!probe_write(processid)) return E_POINTER;
+        if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
         std::u16string aumid, v;
-        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
-        if (verb && !probe_wstr_strict(verb, v)) return E_INVALIDARG;
+        if (verb && !tt_read_guest_wstr(verb, v)) return E_INVALIDARG;
         std::u16string arg;
         DWORD cnt = 0;
         if (itemarray->GetCount(&cnt) == S_OK && cnt > 0) {
@@ -10041,7 +9998,7 @@ public:
                 WCHAR *p = nullptr;
                 if (it->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) == S_OK && p) {
                     std::u16string fp;
-                    if (probe_wstr_strict(p, fp)) arg = u"\"" + fp + u"\"";
+                    if (tt_read_guest_wstr(p, fp)) arg = u"\"" + fp + u"\"";
                     tt_heap_free(p);
                 }
                 it->Release();
@@ -10051,10 +10008,10 @@ public:
     }
     HRESULT WINAPI ActivateForProtocol(const WCHAR *appusermodelid, IShellItemArray_ *itemarray, DWORD *processid) override
     {
-        if (!probe_write(processid)) return E_POINTER;
+        if (!tt_probe_write_obj(processid)) return E_POINTER;
         *processid = 0;
         std::u16string aumid;
-        if (!appusermodelid || !probe_wstr_strict(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
+        if (!appusermodelid || !tt_read_guest_wstr(appusermodelid, aumid) || aumid.empty()) return E_INVALIDARG;
         if (!itemarray) return E_INVALIDARG;
         std::u16string arg;
         DWORD cnt = 0;
@@ -10063,7 +10020,7 @@ public:
             if (itemarray->GetItemAt(0, &it) == S_OK && it) {
                 WCHAR *p = nullptr;
                 if (it->GetDisplayName(0x80068000u /* SIGDN_URL */, &p) == S_OK && p) {
-                    probe_wstr_strict(p, arg);
+                    tt_read_guest_wstr(p, arg);
                     tt_heap_free(p);
                 }
                 it->Release();
@@ -10078,9 +10035,9 @@ class QueryCancelAutoPlayImpl final : public IQueryCancelAutoPlay {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IQueryCancelAutoPlay) {
             AddRef(); *ppv = static_cast<IQueryCancelAutoPlay *>(this); return S_OK;
         }
@@ -10091,8 +10048,8 @@ public:
     HRESULT WINAPI AllowAutoPlay(const WCHAR *path, DWORD, const WCHAR *label, DWORD) override
     {
         std::u16string p, l;
-        if (!path || !probe_wstr_strict(path, p) || p.empty()) return E_INVALIDARG;
-        if (label && !probe_wstr_strict(label, l)) return E_INVALIDARG;
+        if (!path || !tt_read_guest_wstr(path, p) || p.empty()) return E_INVALIDARG;
+        if (label && !tt_read_guest_wstr(label, l)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -10150,9 +10107,9 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
         {
-            if (!probe_out_ptr(ppvSite)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppvSite)) return E_POINTER;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             pthread_mutex_lock(&owner_->mu_);
             ComBox *b = owner_->site_;
             if (b) b->pin();
@@ -10172,7 +10129,7 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
         HRESULT WINAPI Initialize(const WCHAR *pszFilePath, DWORD) override
         {
             std::u16string p;
-            if (!pszFilePath || !probe_wstr_strict(pszFilePath, p) || p.empty()) return E_INVALIDARG;
+            if (!pszFilePath || !tt_read_guest_wstr(pszFilePath, p) || p.empty()) return E_INVALIDARG;
             pthread_mutex_lock(&owner_->mu_);
             owner_->file_path_ = std::move(p);
             owner_->initialized_ = true;
@@ -10230,9 +10187,9 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IPreviewHandler) {
             AddRef(); *ppv = static_cast<IPreviewHandler *>(this); return S_OK;
         }
@@ -10254,7 +10211,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI SetWindow(HWND hwnd, const RECT_ *rect) override
     {
-        if (!hwnd || !rect || !probe_read(rect)) return E_INVALIDARG;
+        if (!hwnd || !rect || !tt_probe_read_obj(rect)) return E_INVALIDARG;
         RECT_ rc = *rect;
         pthread_mutex_lock(&mu_);
         parent_ = hwnd;
@@ -10264,7 +10221,7 @@ public:
     }
     HRESULT WINAPI SetRect(const RECT_ *rect) override
     {
-        if (!rect || !probe_read(rect)) return E_INVALIDARG;
+        if (!rect || !tt_probe_read_obj(rect)) return E_INVALIDARG;
         RECT_ rc = *rect;
         pthread_mutex_lock(&mu_);
         rect_ = rc;
@@ -10314,14 +10271,14 @@ public:
     }
     HRESULT WINAPI QueryFocus(HWND *hwnd) override
     {
-        if (!probe_write(hwnd)) return E_POINTER;
+        if (!tt_probe_write_obj(hwnd)) return E_POINTER;
         auto gf = lookup_api<HWND (WINAPI *)()>("user32", "GetFocus");
         *hwnd = gf ? gf() : nullptr;
         return S_OK;
     }
     HRESULT WINAPI TranslateAccelerator(MSG_ *msg) override
     {
-        if (!msg || !probe_read(msg)) return E_INVALIDARG;
+        if (!msg || !tt_probe_read_obj(msg)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *b = site_;
         if (b) b->pin();
@@ -10664,7 +10621,7 @@ extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD, const WCHAR *pszPat
 {
     if (!id || !out_hr) return false;
     std::u16string s;
-    if (!probe_wstr_strict(pszPath, s) || s.empty()) { *out_hr = E_INVALIDARG; return true; }
+    if (!tt_read_guest_wstr(pszPath, s) || s.empty()) { *out_hr = E_INVALIDARG; return true; }
     pthread_mutex_lock(&g_kf_mu);
     auto it = g_custom_kfs.find(GuidKey{ *id });
     if (it == g_custom_kfs.end()) { pthread_mutex_unlock(&g_kf_mu); return false; }
@@ -10699,9 +10656,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IKnownFolder_) {
             AddRef(); *ppv = static_cast<IKnownFolder_ *>(this); return S_OK;
         }
@@ -10712,19 +10669,19 @@ public:
 
     HRESULT WINAPI GetId(GUID *pkfid) override
     {
-        if (!probe_write(pkfid)) return E_POINTER;
+        if (!tt_probe_write_obj(pkfid)) return E_POINTER;
         *pkfid = id_;
         return S_OK;
     }
     HRESULT WINAPI GetCategory(int32_t *pCategory) override
     {
-        if (!probe_write(pCategory)) return E_POINTER;
+        if (!tt_probe_write_obj(pCategory)) return E_POINTER;
         *pCategory = category_;
         return S_OK;
     }
     HRESULT WINAPI GetPath(DWORD dwFlags, WCHAR **ppszPath) override
     {
-        if (!probe_out_ptr((void **)ppszPath)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppszPath)) return E_POINTER;
         *ppszPath = nullptr;
         if (is_custom_) {
             HRESULT hr = HRESULT_ERROR_FILE_NOT_FOUND_;
@@ -10739,7 +10696,7 @@ public:
     {
         if (category_ == 1 || category_ == 2) return E_INVALIDARG;
         std::u16string s;
-        if (!probe_wstr_strict(pszPath, s) || s.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszPath, s) || s.empty()) return E_INVALIDARG;
         if (is_custom_) {
             HRESULT hr = E_FAIL;
             tt_custom_kf_set_path(&id_, dwFlags, pszPath, &hr);
@@ -10749,9 +10706,9 @@ public:
     }
     HRESULT WINAPI GetShellItem(DWORD dwFlags, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         WCHAR *path = nullptr;
         HRESULT hr = GetPath(dwFlags, &path);
         if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
@@ -10762,25 +10719,25 @@ public:
     }
     HRESULT WINAPI GetIDList(DWORD dwFlags, void **ppidl) override
     {
-        if (!probe_out_ptr(ppidl)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppidl)) return E_POINTER;
         auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, void **)>("shell32", "SHGetKnownFolderIDList");
         return fn ? fn(&id_, dwFlags, nullptr, ppidl) : E_NOTIMPL;
     }
     HRESULT WINAPI GetFolderType(GUID *pftid) override
     {
-        if (!probe_write(pftid)) return E_POINTER;
+        if (!tt_probe_write_obj(pftid)) return E_POINTER;
         memset(pftid, 0, sizeof(GUID));
         return S_OK;
     }
     HRESULT WINAPI GetRedirectionCapabilities(DWORD *pCaps) override
     {
-        if (!probe_write(pCaps)) return E_POINTER;
+        if (!tt_probe_write_obj(pCaps)) return E_POINTER;
         *pCaps = (category_ == 3 || category_ == 4) ? 0x1u /* KF_REDIRECTION_CAPABILITIES_ALLOW_ALL */ : 0u;
         return S_OK;
     }
     HRESULT WINAPI GetFolderDefinition(KNOWNFOLDER_DEFINITION_ *pKFD) override
     {
-        if (!probe_write(pKFD)) return E_POINTER;
+        if (!tt_probe_write_obj(pKFD)) return E_POINTER;
         memset(pKFD, 0, sizeof(*pKFD));
         WCHAR *nm = co_alloc_wstr(name_);
         if (!nm) return E_OUTOFMEMORY;
@@ -10821,9 +10778,9 @@ class KnownFolderManagerImpl final : public IKnownFolderManager_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IKnownFolderManager_) {
             AddRef(); *ppv = static_cast<IKnownFolderManager_ *>(this); return S_OK;
         }
@@ -10834,7 +10791,7 @@ public:
 
     HRESULT WINAPI FolderIdFromCsidl(int32_t nCsidl, GUID *pfid) override
     {
-        if (!probe_write(pfid)) return E_POINTER;
+        if (!tt_probe_write_obj(pfid)) return E_POINTER;
         int32_t base = nCsidl & 0x00FF;
         if (base == 0x10) base = 0x00; /* CSIDL_DESKTOPDIRECTORY -> FOLDERID_Desktop */
         for (const auto &kf : kKnownFolders) {
@@ -10847,9 +10804,9 @@ public:
     }
     HRESULT WINAPI FolderIdToCsidl(const GUID &rfid, int32_t *pnCsidl) override
     {
-        if (!probe_write(pnCsidl)) return E_POINTER;
+        if (!tt_probe_write_obj(pnCsidl)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         for (const auto &kf : kKnownFolders) {
             if (kf.id == id && kf.csidl >= 0) {
                 *pnCsidl = kf.csidl;
@@ -10860,7 +10817,7 @@ public:
     }
     HRESULT WINAPI GetFolderIds(GUID **ppKFId, UINT *pCount) override
     {
-        if (!probe_out_ptr((void **)ppKFId) || !probe_write(pCount)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppKFId) || !tt_probe_write_obj(pCount)) return E_POINTER;
         *pCount = 0;
         std::vector<GUID> ids;
         ids.reserve(sizeof(kKnownFolders) / sizeof(kKnownFolders[0]));
@@ -10879,9 +10836,9 @@ public:
     }
     HRESULT WINAPI GetFolder(const GUID &rfid, IKnownFolder_ **ppkf) override
     {
-        if (!probe_out_ptr((void **)ppkf)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppkf)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         for (const auto &kf : kKnownFolders) {
             if (kf.id == id) {
                 auto *obj = make_builtin(kf);
@@ -10905,9 +10862,9 @@ public:
     }
     HRESULT WINAPI GetFolderByName(const WCHAR *pszCanonicalName, IKnownFolder_ **ppkf) override
     {
-        if (!probe_out_ptr((void **)ppkf)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppkf)) return E_POINTER;
         std::u16string nm;
-        if (!probe_wstr_strict(pszCanonicalName, nm) || nm.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszCanonicalName, nm) || nm.empty()) return E_INVALIDARG;
         std::u16string low = to_lower_u16(nm);
         for (const auto &kf : kKnownFolders) {
             if (to_lower_u16(kf.name) == low || (low == u"documents" && kf.csidl == 0x05)) {
@@ -10935,12 +10892,12 @@ public:
     HRESULT WINAPI RegisterFolder(const GUID &rfid, const KNOWNFOLDER_DEFINITION_ *pKFD) override
     {
         GUID id;
-        if (!probe_guid_ref(rfid, &id) || !probe_read(pKFD)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(rfid, &id) || !tt_probe_read_obj(pKFD)) return E_INVALIDARG;
         std::u16string nm, desc, rp, pn;
-        if (!probe_wstr_strict(pKFD->pszName, nm) || nm.empty()) return E_INVALIDARG;
-        if (pKFD->pszDescription && !probe_wstr_strict(pKFD->pszDescription, desc)) return E_INVALIDARG;
-        if (pKFD->pszRelativePath && !probe_wstr_strict(pKFD->pszRelativePath, rp)) return E_INVALIDARG;
-        if (pKFD->pszParsingName && !probe_wstr_strict(pKFD->pszParsingName, pn)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pKFD->pszName, nm) || nm.empty()) return E_INVALIDARG;
+        if (pKFD->pszDescription && !tt_read_guest_wstr(pKFD->pszDescription, desc)) return E_INVALIDARG;
+        if (pKFD->pszRelativePath && !tt_read_guest_wstr(pKFD->pszRelativePath, rp)) return E_INVALIDARG;
+        if (pKFD->pszParsingName && !tt_read_guest_wstr(pKFD->pszParsingName, pn)) return E_INVALIDARG;
         CustomKnownFolderEntry entry;
         entry.category = pKFD->category;
         entry.name = std::move(nm);
@@ -10957,7 +10914,7 @@ public:
     HRESULT WINAPI UnregisterFolder(const GUID &rfid) override
     {
         GUID id;
-        if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         pthread_mutex_lock(&g_kf_mu);
         size_t n = g_custom_kfs.erase(GuidKey{ id });
         pthread_mutex_unlock(&g_kf_mu);
@@ -10974,9 +10931,9 @@ public:
 
     HRESULT WINAPI FindFolderFromPath(const WCHAR *pszPath, int32_t mode, IKnownFolder_ **ppkf) override
     {
-        if (!probe_out_ptr((void **)ppkf)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppkf)) return E_POINTER;
         std::u16string target;
-        if (!probe_wstr_strict(pszPath, target) || target.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszPath, target) || target.empty()) return E_INVALIDARG;
         std::u16string ltarget = normalize_kf_path(std::move(target));
         auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
 
@@ -11050,7 +11007,7 @@ public:
     }
     HRESULT WINAPI FindFolderFromIDList(const void *pidl, IKnownFolder_ **ppkf) override
     {
-        if (!probe_out_ptr((void **)ppkf)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppkf)) return E_POINTER;
         if (!pidl) return E_INVALIDARG;
         WCHAR buf[1024] = {};
         auto fn = lookup_api<BOOL (WINAPI *)(const void *, WCHAR *)>("shell32", "SHGetPathFromIDListW");
@@ -11060,13 +11017,13 @@ public:
     HRESULT WINAPI Redirect(const GUID &rfid, HWND, DWORD flags, const WCHAR *pszTargetPath, UINT, const GUID *, WCHAR **ppszError) override
     {
         if (ppszError) {
-            if (!probe_out_ptr((void **)ppszError)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)ppszError)) return E_POINTER;
             *ppszError = nullptr;
         }
         GUID id;
-        if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         std::u16string target;
-        if (!probe_wstr_strict(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
 
         pthread_mutex_lock(&g_kf_mu);
         auto it = g_custom_kfs.find(GuidKey{ id });
@@ -11147,9 +11104,9 @@ public:
     explicit MinimalTypeInfoImpl(const GUID &g) : guid_(g) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_ITypeInfo_p2) {
             AddRef(); *ppv = static_cast<ITypeInfo_p2 *>(this); return S_OK;
         }
@@ -11159,7 +11116,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) override
     {
-        if (!probe_out_ptr(ppTypeAttr)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppTypeAttr)) return E_POINTER;
         TYPEATTR_p2 *ta = (TYPEATTR_p2 *)tt_heap_alloc(sizeof(TYPEATTR_p2), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = guid_;
@@ -11170,9 +11127,9 @@ public:
         *ppTypeAttr = ta;
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetVarDesc(UINT, void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetVarDesc(UINT, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetNames(LONG, BSTR *, UINT, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetImplTypeFlags(UINT, int *) override { return E_NOTIMPL; }
@@ -11180,11 +11137,11 @@ public:
     HRESULT WINAPI Invoke(void *, LONG, WORD, void *, VARIANT *, void *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDocumentation(LONG, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDllEntry(LONG, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeInfo(DWORD, ITypeInfo_p2 **p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AddressOfMember(LONG, int, void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(LONG, BSTR *p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetContainingTypeLib(void **p, UINT *) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeInfo(DWORD, ITypeInfo_p2 **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddressOfMember(LONG, int, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(LONG, BSTR *p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetContainingTypeLib(void **p, UINT *) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(void *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(void *) override {}
     void WINAPI ReleaseVarDesc(void *) override {}
@@ -11414,9 +11371,9 @@ public:
     explicit ShellLinkDualImpl(IShellLinkW_p2 *sl) : sl_(sl) { if (sl_) sl_->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellLinkDual_p2 || id == IID_IShellLinkDual2_p2) {
             AddRef(); *ppv = static_cast<IShellLinkDual2_p2 *>(this); return S_OK;
         }
@@ -11427,7 +11384,7 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetPath(buf, 1024, nullptr, 0) : E_FAIL;
         if (hr < 0) return hr;
@@ -11437,12 +11394,12 @@ public:
     HRESULT WINAPI put_Path(BSTR bs) override
     {
         std::u16string s;
-        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetPath((const WCHAR *)s.c_str()) : E_FAIL;
     }
     HRESULT WINAPI get_Description(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetDescription(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
@@ -11452,12 +11409,12 @@ public:
     HRESULT WINAPI put_Description(BSTR bs) override
     {
         std::u16string s;
-        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetDescription((const WCHAR *)s.c_str()) : E_FAIL;
     }
     HRESULT WINAPI get_WorkingDirectory(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetWorkingDirectory(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
@@ -11467,12 +11424,12 @@ public:
     HRESULT WINAPI put_WorkingDirectory(BSTR bs) override
     {
         std::u16string s;
-        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetWorkingDirectory((const WCHAR *)s.c_str()) : E_FAIL;
     }
     HRESULT WINAPI get_Arguments(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetArguments(buf, 1024) : E_FAIL;
         if (hr < 0) return hr;
@@ -11482,12 +11439,12 @@ public:
     HRESULT WINAPI put_Arguments(BSTR bs) override
     {
         std::u16string s;
-        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetArguments((const WCHAR *)s.c_str()) : E_FAIL;
     }
     HRESULT WINAPI get_Hotkey(int *piHK) override
     {
-        if (!probe_write(piHK)) return E_POINTER;
+        if (!tt_probe_write_obj(piHK)) return E_POINTER;
         WORD hk = 0;
         HRESULT hr = sl_ ? sl_->GetHotkey(&hk) : E_FAIL;
         if (hr < 0) return hr;
@@ -11497,14 +11454,14 @@ public:
     HRESULT WINAPI put_Hotkey(int iHK) override { return sl_ ? sl_->SetHotkey((WORD)iHK) : E_FAIL; }
     HRESULT WINAPI get_ShowCommand(int *piShow) override
     {
-        if (!probe_write(piShow)) return E_POINTER;
+        if (!tt_probe_write_obj(piShow)) return E_POINTER;
         return sl_ ? sl_->GetShowCmd(piShow) : E_FAIL;
     }
     HRESULT WINAPI put_ShowCommand(int iShow) override { return sl_ ? sl_->SetShowCmd(iShow) : E_FAIL; }
     HRESULT WINAPI Resolve(int fFlags) override { return sl_ ? sl_->Resolve(nullptr, (DWORD)fFlags) : E_FAIL; }
     HRESULT WINAPI GetIconLocation(BSTR *pbs, int *piIcon) override
     {
-        if (!probe_out_ptr((void **)pbs) || !probe_write(piIcon)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs) || !tt_probe_write_obj(piIcon)) return E_POINTER;
         WCHAR buf[1024] = {};
         HRESULT hr = sl_ ? sl_->GetIconLocation(buf, 1024, piIcon) : E_FAIL;
         if (hr < 0) return hr;
@@ -11514,11 +11471,11 @@ public:
     HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override
     {
         std::u16string s;
-        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (bs && !tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         return sl_ ? sl_->SetIconLocation((const WCHAR *)s.c_str(), iIcon) : E_FAIL;
     }
     HRESULT WINAPI Save(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) override { if (probe_out_ptr((void **)ppfi)) *ppfi = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) override { if (tt_probe_out_ptr((void **)ppfi)) *ppfi = nullptr; return E_NOTIMPL; }
 };
 
 class ShellVerbImpl final : public FolderItemVerb_p2 {
@@ -11529,9 +11486,9 @@ public:
     explicit ShellVerbImpl(std::u16string name) : name_(std::move(name)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItemVerb_p2) {
             AddRef(); *ppv = static_cast<FolderItemVerb_p2 *>(this); return S_OK;
         }
@@ -11540,11 +11497,11 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     TT_DISPATCH_BOILERPLATE
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocStringLen((const WCHAR *)name_.data(), (UINT)name_.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
@@ -11559,9 +11516,9 @@ public:
     ShellVerbsImpl() { verbs_.push_back(u"&Open"); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItemVerbs_p2) {
             AddRef(); *ppv = static_cast<FolderItemVerbs_p2 *>(this); return S_OK;
         }
@@ -11572,22 +11529,22 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
-        if (!probe_write(plCount)) return E_POINTER;
+        if (!tt_probe_write_obj(plCount)) return E_POINTER;
         *plCount = (LONG)verbs_.size();
         return S_OK;
     }
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (tt_probe_out_ptr((void **)p)) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI Item(VARIANT index, FolderItemVerb_p2 **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
         if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(u"");
         else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx]);
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override { if (probe_out_ptr((void **)ppunk)) *ppunk = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override { if (tt_probe_out_ptr((void **)ppunk)) *ppunk = nullptr; return E_NOTIMPL; }
 };
 
 class ShellFolderDispImpl;
@@ -11607,9 +11564,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItem_p2 || id == IID_FolderItem2_p2) {
             AddRef(); *ppv = static_cast<FolderItem2_p2 *>(this); return S_OK;
         }
@@ -11620,12 +11577,12 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         return parent_ ? parent_->get_Application(ppid) : E_FAIL;
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         if (!parent_) return E_FAIL;
         parent_->AddRef();
         *ppid = parent_;
@@ -11633,7 +11590,7 @@ public:
     }
     HRESULT WINAPI get_Name(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocStringLen((const WCHAR *)name_.data(), (UINT)name_.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
@@ -11641,19 +11598,19 @@ public:
     {
         if (!bs) return S_OK;
         std::u16string s;
-        if (!probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(bs, s)) return E_INVALIDARG;
         name_ = std::move(s);
         return S_OK;
     }
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocStringLen((const WCHAR *)path_.data(), (UINT)path_.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_GetLink(IDispatch **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         if (is_dir_ || !ends_with_lnk(path_)) return E_NOTIMPL;
         auto cci = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
         if (!cci) return E_FAIL;
@@ -11670,38 +11627,38 @@ public:
         sl->Release();
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_GetFolder(IDispatch **ppid) override { if (probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_GetFolder(IDispatch **ppid) override { if (tt_probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_IsLink(VARIANT_BOOL *pb) override
     {
-        if (!probe_write(pb)) return E_POINTER;
+        if (!tt_probe_write_obj(pb)) return E_POINTER;
         *pb = (!is_dir_ && ends_with_lnk(path_)) ? (VARIANT_BOOL)-1 : (VARIANT_BOOL)0;
         return S_OK;
     }
     HRESULT WINAPI get_IsFolder(VARIANT_BOOL *pb) override
     {
-        if (!probe_write(pb)) return E_POINTER;
+        if (!tt_probe_write_obj(pb)) return E_POINTER;
         *pb = is_dir_ ? (VARIANT_BOOL)-1 : (VARIANT_BOOL)0;
         return S_OK;
     }
     HRESULT WINAPI get_IsFileSystem(VARIANT_BOOL *pb) override
     {
-        if (!probe_write(pb)) return E_POINTER;
+        if (!tt_probe_write_obj(pb)) return E_POINTER;
         *pb = (!path_.empty() && path_[0] != u':') ? (VARIANT_BOOL)-1 : (VARIANT_BOOL)0;
         return S_OK;
     }
-    HRESULT WINAPI get_IsBrowsable(VARIANT_BOOL *pb) override { if (!probe_write(pb)) return E_POINTER; *pb = 0; return S_OK; }
-    HRESULT WINAPI get_ModifyDate(DATE *pdt) override { if (!probe_write(pdt)) return E_POINTER; *pdt = 0.0; return S_OK; }
+    HRESULT WINAPI get_IsBrowsable(VARIANT_BOOL *pb) override { if (!tt_probe_write_obj(pb)) return E_POINTER; *pb = 0; return S_OK; }
+    HRESULT WINAPI get_ModifyDate(DATE *pdt) override { if (!tt_probe_write_obj(pdt)) return E_POINTER; *pdt = 0.0; return S_OK; }
     HRESULT WINAPI put_ModifyDate(DATE) override { return S_OK; }
-    HRESULT WINAPI get_Size(LONG *pul) override { if (!probe_write(pul)) return E_POINTER; *pul = 0; return S_OK; }
+    HRESULT WINAPI get_Size(LONG *pul) override { if (!tt_probe_write_obj(pul)) return E_POINTER; *pul = 0; return S_OK; }
     HRESULT WINAPI get_Type(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocString((const WCHAR *)(is_dir_ ? u"File folder" : u"File"));
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
-        if (!probe_out_ptr((void **)ppfic)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
         *ppfic = new (std::nothrow) ShellVerbsImpl();
         return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
@@ -11709,7 +11666,7 @@ public:
     HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
     HRESULT WINAPI ExtendedProperty(BSTR, VARIANT *ret) override
     {
-        if (!probe_write(ret)) return E_POINTER;
+        if (!tt_probe_write_obj(ret)) return E_POINTER;
         memset(ret, 0, sizeof(*ret));
         return S_FALSE;
     }
@@ -11725,9 +11682,9 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         ~EnumImpl() { owner_->Release(); }
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
-            if (!probe_out_ptr(ppv)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppv)) return E_POINTER;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             if (id == IID_IUnknown || id == IID_IEnumVARIANT_p2) {
                 AddRef(); *ppv = static_cast<IEnumVARIANT_p2 *>(this); return S_OK;
             }
@@ -11737,7 +11694,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override
         {
-            if (pFetched) { if (!probe_write(pFetched)) return E_POINTER; *pFetched = 0; }
+            if (pFetched) { if (!tt_probe_write_obj(pFetched)) return E_POINTER; *pFetched = 0; }
             if (celt > 1 && !pFetched) return E_INVALIDARG;
             if (celt > 0) {
                 size_t bytes = 0;
@@ -11775,7 +11732,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumVARIANT_p2 **pp) override
         {
-            if (!probe_out_ptr((void **)pp)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
             EnumImpl *e = new (std::nothrow) EnumImpl(owner_);
             if (!e) return E_OUTOFMEMORY;
             e->pos_ = pos_;
@@ -11836,9 +11793,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         /* XP..Win11 26100: FolderItems exposes FolderItems and FolderItems3, not FolderItems2 (shelldispatch.c:509) */
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_FolderItems_p2 ||
             id == IID_FolderItems3_p2) {
@@ -11851,23 +11808,23 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
-        if (!probe_write(plCount)) return E_POINTER;
+        if (!tt_probe_write_obj(plCount)) return E_POINTER;
         *plCount = dir_still_exists() ? (LONG)entries_.size() : 0;
         return S_OK;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         return parent_ ? parent_->get_Application(ppid) : E_FAIL;
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override
     {
-        if (probe_out_ptr((void **)ppid)) *ppid = nullptr;
+        if (tt_probe_out_ptr((void **)ppid)) *ppid = nullptr;
         return E_NOTIMPL;
     }
     HRESULT WINAPI Item(VARIANT index, FolderItem_p2 **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         const VARIANT *v = unwrap_var(&index);
         if (!v || v->vt == 0 /* VT_EMPTY */) return E_NOTIMPL;
         if (!dir_still_exists()) return S_FALSE;
@@ -11892,7 +11849,7 @@ public:
         else if (v->vt == (0x4000 | 8) && v->pbstrVal && tt_mem_readable(v->pbstrVal, sizeof(BSTR))) bstr = *v->pbstrVal;
         if (bstr) {
             std::u16string rel;
-            if (!probe_wstr_strict(bstr, rel)) return E_INVALIDARG;
+            if (!tt_read_guest_wstr(bstr, rel)) return E_INVALIDARG;
             if (rel.empty() || rel.find(u"..") != std::u16string::npos || dir_path_.empty() || dir_path_[0] == u':')
                 return S_FALSE;
             std::u16string full = dir_path_;
@@ -11910,7 +11867,7 @@ public:
     }
     HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override
     {
-        if (!probe_out_ptr((void **)ppunk)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppunk)) return E_POINTER;
         *ppunk = new (std::nothrow) EnumImpl(this);
         return *ppunk ? S_OK : E_OUTOFMEMORY;
     }
@@ -11918,7 +11875,7 @@ public:
     HRESULT WINAPI Filter(LONG, BSTR) override { return S_OK; }
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
-        if (!probe_out_ptr((void **)ppfic)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppfic)) return E_POINTER;
         return S_FALSE;
     }
 };
@@ -11938,9 +11895,9 @@ public:
         : path_(std::move(path)), title_(std::move(title)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_Folder_p2 ||
             id == IID_Folder2_p2 || id == IID_Folder3_p2) {
             AddRef(); *ppv = static_cast<Folder3_p2 *>(this); return S_OK;
@@ -11952,13 +11909,13 @@ public:
     TT_DISPATCH_BOILERPLATE
     HRESULT WINAPI get_Title(BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocStringLen((const WCHAR *)title_.data(), (UINT)title_.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         IDispatch *a = __atomic_load_n(&app_, __ATOMIC_ACQUIRE);
         if (!a) {
             IDispatch *created = create_shell_dispatch_p2();
@@ -11975,20 +11932,20 @@ public:
         *ppid = a;
         return S_OK;
     }
-    HRESULT WINAPI get_Parent(IDispatch **ppid) override { if (probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override { if (probe_out_ptr((void **)ppsf)) *ppsf = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Parent(IDispatch **ppid) override { if (tt_probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override { if (tt_probe_out_ptr((void **)ppsf)) *ppsf = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI Items(FolderItems_p2 **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         *ppid = new (std::nothrow) ShellFolderItemsImpl(this, path_);
         return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ParseName(BSTR bName, FolderItem_p2 **ppid) override
     {
-        if (!probe_out_ptr((void **)ppid)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppid)) return E_POINTER;
         if (!bName) return S_FALSE;
         std::u16string rel;
-        if (!probe_wstr_strict(bName, rel)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(bName, rel)) return E_INVALIDARG;
         if (rel.empty() || path_.empty() || path_[0] == u':' || rel.find(u"..") != std::u16string::npos) return S_FALSE;
         std::u16string full = path_;
         if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
@@ -12006,21 +11963,21 @@ public:
     HRESULT WINAPI CopyHere(VARIANT, VARIANT) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDetailsOf(VARIANT, int, BSTR *pbs) override
     {
-        if (!probe_out_ptr((void **)pbs)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
         *pbs = tt_SysAllocString((const WCHAR *)u"");
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Self(FolderItem_p2 **ppfi) override
     {
-        if (!probe_out_ptr((void **)ppfi)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppfi)) return E_POINTER;
         *ppfi = new (std::nothrow) ShellFolderItemImpl(this, path_, title_, true);
         return *ppfi ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_OfflineStatus(LONG *pul) override { if (!probe_write(pul)) return E_POINTER; *pul = -1; return S_OK; }
+    HRESULT WINAPI get_OfflineStatus(LONG *pul) override { if (!tt_probe_write_obj(pul)) return E_POINTER; *pul = -1; return S_OK; }
     HRESULT WINAPI Synchronize() override { return S_OK; }
-    HRESULT WINAPI get_HaveToShowWebViewBarricade(VARIANT_BOOL *pb) override { if (!probe_write(pb)) return E_POINTER; *pb = 0; return S_OK; }
+    HRESULT WINAPI get_HaveToShowWebViewBarricade(VARIANT_BOOL *pb) override { if (!tt_probe_write_obj(pb)) return E_POINTER; *pb = 0; return S_OK; }
     HRESULT WINAPI DismissedWebViewBarricade() override { return S_OK; }
-    HRESULT WINAPI get_ShowWebViewBarricade(VARIANT_BOOL *pb) override { if (!probe_write(pb)) return E_POINTER; *pb = 0; return S_OK; }
+    HRESULT WINAPI get_ShowWebViewBarricade(VARIANT_BOOL *pb) override { if (!tt_probe_write_obj(pb)) return E_POINTER; *pb = 0; return S_OK; }
     HRESULT WINAPI put_ShowWebViewBarricade(VARIANT_BOOL) override { return S_OK; }
 };
 
@@ -12078,9 +12035,9 @@ class ShellDispatchImpl final : public IShellDispatch2_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellDispatch_ || id == IID_IShellDispatch2_) {
             AddRef(); *ppv = static_cast<IShellDispatch2_ *>(this); return S_OK;
         }
@@ -12090,13 +12047,13 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override
     {
-        if (!probe_write(pct)) return E_POINTER;
+        if (!tt_probe_write_obj(pct)) return E_POINTER;
         *pct = 1;
         return S_OK;
     }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **pp) override
     {
-        if (!probe_out_ptr((void **)pp)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
         *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_);
         return *pp ? S_OK : E_OUTOFMEMORY;
@@ -12112,11 +12069,11 @@ public:
         return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
-    HRESULT WINAPI get_Application(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI NameSpace(VARIANT vDir, IDispatch **p) override
     {
-        if (!probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         const VARIANT *v = unwrap_var(&vDir);
         if (!v) return S_FALSE;
         LONG csidl = -1;
@@ -12160,7 +12117,7 @@ public:
         }
         if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
             std::u16string s;
-            if (!probe_wstr_strict(v->bstrVal, s)) return E_INVALIDARG;
+            if (!tt_read_guest_wstr(v->bstrVal, s)) return E_INVALIDARG;
             if (s.empty()) return S_FALSE;
             bool is_abs = (s.size() >= 3 && s[1] == u':' && (s[2] == u'\\' || s[2] == u'/')) ||
                           (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') ||
@@ -12177,8 +12134,8 @@ public:
         }
         return S_FALSE;
     }
-    HRESULT WINAPI BrowseForFolder(LONG, BSTR, LONG, VARIANT, IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI Windows(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI BrowseForFolder(LONG, BSTR, LONG, VARIANT, IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI Windows(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI Open(VARIANT) override { return S_OK; }
     HRESULT WINAPI Explore(VARIANT) override { return S_OK; }
     HRESULT WINAPI MinimizeAll() override { return S_OK; }
@@ -12197,20 +12154,20 @@ public:
     HRESULT WINAPI FindComputer() override { return S_OK; }
     HRESULT WINAPI RefreshMenu() override { return S_OK; }
     HRESULT WINAPI ControlPanelItem(BSTR) override { return S_OK; }
-    HRESULT WINAPI IsRestricted(BSTR, BSTR, LONG *value) override { if (!probe_write(value)) return E_POINTER; *value = 0; return S_OK; }
+    HRESULT WINAPI IsRestricted(BSTR, BSTR, LONG *value) override { if (!tt_probe_write_obj(value)) return E_POINTER; *value = 0; return S_OK; }
     HRESULT WINAPI ShellExecute(BSTR file, VARIANT args, VARIANT dir, VARIANT op, VARIANT show) override
     {
         if (!file) return S_OK;
         std::u16string sfile, sargs, sdir, sop;
-        if (!probe_wstr_strict(file, sfile)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(file, sfile)) return E_INVALIDARG;
         if (sfile.empty()) return S_OK;
         auto se = (HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int))tt_builtin_lookup("shell32", "ShellExecuteW");
         if (!se) return S_OK;
         const VARIANT *va = unwrap_var(&args), *vd = unwrap_var(&dir), *vo = unwrap_var(&op);
         bool has_a = false, has_d = false, has_o = false;
-        if (va && va->vt == 8 && va->bstrVal) { if (!probe_wstr_strict(va->bstrVal, sargs)) return E_INVALIDARG; has_a = true; }
-        if (vd && vd->vt == 8 && vd->bstrVal) { if (!probe_wstr_strict(vd->bstrVal, sdir)) return E_INVALIDARG; has_d = true; }
-        if (vo && vo->vt == 8 && vo->bstrVal) { if (!probe_wstr_strict(vo->bstrVal, sop)) return E_INVALIDARG; has_o = true; }
+        if (va && va->vt == 8 && va->bstrVal) { if (!tt_read_guest_wstr(va->bstrVal, sargs)) return E_INVALIDARG; has_a = true; }
+        if (vd && vd->vt == 8 && vd->bstrVal) { if (!tt_read_guest_wstr(vd->bstrVal, sdir)) return E_INVALIDARG; has_d = true; }
+        if (vo && vo->vt == 8 && vo->bstrVal) { if (!tt_read_guest_wstr(vo->bstrVal, sop)) return E_INVALIDARG; has_o = true; }
         LONG sh = 1;
         var_to_long(&show, &sh);
         se(nullptr, has_o ? (const WCHAR *)sop.c_str() : nullptr, (const WCHAR *)sfile.c_str(),
@@ -12218,18 +12175,18 @@ public:
         return S_OK;
     }
     HRESULT WINAPI FindPrinter(BSTR, BSTR, BSTR) override { return S_OK; }
-    HRESULT WINAPI GetSystemInformation(BSTR, VARIANT *ret) override { if (!probe_write(ret)) return E_POINTER; memset(ret, 0, sizeof(*ret)); return S_FALSE; }
-    HRESULT WINAPI ServiceStart(BSTR, VARIANT, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
-    HRESULT WINAPI ServiceStop(BSTR, VARIANT, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
+    HRESULT WINAPI GetSystemInformation(BSTR, VARIANT *ret) override { if (!tt_probe_write_obj(ret)) return E_POINTER; memset(ret, 0, sizeof(*ret)); return S_FALSE; }
+    HRESULT WINAPI ServiceStart(BSTR, VARIANT, VARIANT *ret) override { if (ret && tt_probe_write_obj(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
+    HRESULT WINAPI ServiceStop(BSTR, VARIANT, VARIANT *ret) override { if (ret && tt_probe_write_obj(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
     HRESULT WINAPI IsServiceRunning(BSTR service, VARIANT *running) override
     {
-        if (!probe_write(running)) return E_POINTER;
+        if (!tt_probe_write_obj(running)) return E_POINTER;
         memset(running, 0, sizeof(*running));
         running->vt = 11 /* VT_BOOL */;
         running->boolVal = 0 /* VARIANT_FALSE */;
         if (!service) return S_OK;
         std::u16string sname;
-        if (!probe_wstr_strict(service, sname)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(service, sname)) return E_INVALIDARG;
         if (sname.empty()) return S_OK;
         auto oscm = (HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("advapi32", "OpenSCManagerW");
         auto os = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD))tt_builtin_lookup("advapi32", "OpenServiceW");
@@ -12251,8 +12208,8 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI CanStartStopService(BSTR, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
-    HRESULT WINAPI ShowBrowserBar(BSTR, VARIANT, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
+    HRESULT WINAPI CanStartStopService(BSTR, VARIANT *ret) override { if (ret && tt_probe_write_obj(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
+    HRESULT WINAPI ShowBrowserBar(BSTR, VARIANT, VARIANT *ret) override { if (ret && tt_probe_write_obj(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
 };
 
 static IDispatch *create_shell_dispatch_p2()
@@ -12296,9 +12253,9 @@ public:
     explicit ShellFolderViewDualImpl(bool is_oc = false) : is_oc_(is_oc) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFolderViewDual_ ||
             id == IID_IShellFolderViewDual2_ || id == IID_IShellFolderViewDual3_) {
             AddRef(); *ppv = static_cast<IShellFolderViewDual_ *>(this); return S_OK;
@@ -12315,13 +12272,13 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override
     {
-        if (!probe_write(pct)) return E_POINTER;
+        if (!tt_probe_write_obj(pct)) return E_POINTER;
         *pct = 1;
         return S_OK;
     }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **pp) override
     {
-        if (!probe_out_ptr((void **)pp)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
         *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellFolderViewDual3_);
         return *pp ? S_OK : E_OUTOFMEMORY;
@@ -12339,29 +12296,29 @@ public:
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
-        if (!probe_out_ptr((void **)p)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         *p = new (std::nothrow) ShellDispatchImpl();
         return *p ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
-    HRESULT WINAPI get_Folder(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI SelectedItems(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI get_FocusedItem(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_Parent(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
+    HRESULT WINAPI get_Folder(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI SelectedItems(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_FocusedItem(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI SelectItem(VARIANT *, int32_t) override { return S_OK; }
-    HRESULT WINAPI PopupItemMenu(IDispatch *, VARIANT, VARIANT, BSTR *pbs) override { if (!probe_out_ptr((void **)pbs)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI get_Script(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
-    HRESULT WINAPI get_ViewOptions(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI get_CurrentViewMode(UINT *p) override { if (!probe_write(p)) return E_POINTER; *p = 1; return S_OK; }
+    HRESULT WINAPI PopupItemMenu(IDispatch *, VARIANT, VARIANT, BSTR *pbs) override { if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_Script(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_ViewOptions(LONG *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI get_CurrentViewMode(UINT *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 1; return S_OK; }
     HRESULT WINAPI put_CurrentViewMode(UINT) override { return S_OK; }
     HRESULT WINAPI SelectItemRelative(int) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_GroupBy(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_GroupBy(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI put_GroupBy(BSTR) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_FolderFlags(DWORD *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI get_FolderFlags(DWORD *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI put_FolderFlags(DWORD) override { return S_OK; }
-    HRESULT WINAPI get_SortColumns(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI get_SortColumns(BSTR *p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI put_SortColumns(BSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI put_IconSize(int) override { return S_OK; }
-    HRESULT WINAPI get_IconSize(int *p) override { if (!probe_write(p)) return E_POINTER; *p = 32; return S_OK; }
+    HRESULT WINAPI get_IconSize(int *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = 32; return S_OK; }
     HRESULT WINAPI FilterView(BSTR) override { return E_NOTIMPL; }
 };
 
@@ -12372,7 +12329,7 @@ class ShellItemComImpl final : public IShellItem_ {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = CLSID_ShellItem_; return S_OK; }
+        HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = CLSID_ShellItem_; return S_OK; }
         HRESULT WINAPI SetIDList(const void *pidl) override
         {
             if (!pidl) return E_INVALIDARG;
@@ -12392,7 +12349,7 @@ class ShellItemComImpl final : public IShellItem_ {
         }
         HRESULT WINAPI GetIDList(void **ppidl) override
         {
-            if (!probe_out_ptr(ppidl)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppidl)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
             void *p = owner_->pidl_;
             auto fn_clone = lookup_api<void *(WINAPI *)(const void *)>("shell32", "ILClone");
@@ -12424,9 +12381,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IShellItem_) {
             AddRef(); *ppv = static_cast<IShellItem_ *>(this); return S_OK;
         }
@@ -12442,15 +12399,15 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI BindToHandler(void *, const GUID &, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI GetParent(IShellItem_ **ppsi) override { if (!probe_out_ptr((void **)ppsi)) return E_POINTER; return E_FAIL; }
+    HRESULT WINAPI GetParent(IShellItem_ **ppsi) override { if (!tt_probe_out_ptr((void **)ppsi)) return E_POINTER; return E_FAIL; }
     HRESULT WINAPI GetDisplayName(DWORD, WCHAR **ppszName) override
     {
-        if (!probe_out_ptr((void **)ppszName)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)ppszName)) return E_POINTER;
         WCHAR buf[1024] = {};
         pthread_mutex_lock(&mu_);
         void *p = pidl_;
@@ -12463,13 +12420,13 @@ public:
     }
     HRESULT WINAPI GetAttributes(DWORD, DWORD *pAttribs) override
     {
-        if (!probe_write(pAttribs)) return E_POINTER;
+        if (!tt_probe_write_obj(pAttribs)) return E_POINTER;
         *pAttribs = 0;
         return S_OK;
     }
     HRESULT WINAPI Compare(IShellItem_ *psi, DWORD, int32_t *piOrder) override
     {
-        if (!psi || !probe_write(piOrder)) return E_POINTER;
+        if (!psi || !tt_probe_write_obj(piOrder)) return E_POINTER;
         int32_t ord = (psi == this) ? 0 : 1;
         *piOrder = ord;
         return (ord == 0) ? S_OK : S_FALSE;
@@ -12518,7 +12475,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = owner_->clsid_; return S_OK; }
+        HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = owner_->clsid_; return S_OK; }
         HRESULT WINAPI Initialize(const void *pidl) override
         {
             void *cloned = nullptr;
@@ -12540,7 +12497,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         }
         HRESULT WINAPI GetCurFolder(void **ppidl) override
         {
-            if (!probe_out_ptr(ppidl)) return E_POINTER;
+            if (!tt_probe_out_ptr(ppidl)) return E_POINTER;
             *ppidl = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             void *p = owner_->pidl_;
@@ -12560,7 +12517,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = owner_->clsid_; return S_OK; }
+        HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = owner_->clsid_; return S_OK; }
         HRESULT WINAPI InitNew() override { return S_OK; }
         HRESULT WINAPI Load(IPropertyBag_vsf *pPropBag, void *pErrorLog) override
         {
@@ -12571,7 +12528,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
             HRESULT hr = pPropBag->Read(kTarget, &v, pErrorLog);
             if (hr >= 0 && v.vt == 8 && v.bstrVal) {
                 std::u16string path;
-                if (probe_wstr_strict(v.bstrVal, path)) {
+                if (tt_read_guest_wstr(v.bstrVal, path)) {
                     IShellFolder_ *tsf = nullptr;
                     auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
                     auto ilf  = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree");
@@ -12640,9 +12597,9 @@ public:
     explicit VirtualShellFolderImpl(const GUID &c) : persist_(this), propbag_(this), clsid_(c), pstm_(this, &clsid_), pfile_(this, &clsid_) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         static const GUID kIID_SF2 = { 0x93f2f68c, 0x1d1b, 0x11d3, { 0xa3, 0x0e, 0x00, 0xc0, 0x4f, 0x79, 0xab, 0xd1 } };
         static const GUID kIID_PF3 = { 0xcef04fdf, 0xfe72, 0x11d2, { 0x87, 0xa5, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xcf } };
         static const GUID kIID_PPB = { 0x37d84f60, 0x42cb, 0x11ce, { 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51 } };
@@ -12665,25 +12622,25 @@ public:
     HRESULT WINAPI ParseDisplayName(HWND hwnd, void *pbc, WCHAR *name, ULONG *eaten, void **ppidl, ULONG *attrs) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->ParseDisplayName(hwnd, pbc, name, eaten, ppidl, attrs); tsf->Release(); return hr; }
-        if (probe_out_ptr(ppidl)) return E_NOTIMPL;
+        if (tt_probe_out_ptr(ppidl)) return E_NOTIMPL;
         return E_POINTER;
     }
     HRESULT WINAPI EnumObjects(HWND hwnd, DWORD flags, void **ppenum) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->EnumObjects(hwnd, flags, ppenum); tsf->Release(); return hr; }
-        if (probe_out_ptr(ppenum)) return S_FALSE;
+        if (tt_probe_out_ptr(ppenum)) return S_FALSE;
         return E_POINTER;
     }
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToObject(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
-        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        if (tt_probe_out_ptr(ppv)) return E_NOTIMPL;
         return E_POINTER;
     }
     HRESULT WINAPI BindToStorage(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToStorage(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
-        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        if (tt_probe_out_ptr(ppv)) return E_NOTIMPL;
         return E_POINTER;
     }
     HRESULT WINAPI CompareIDs(LPARAM l, const void *a, const void *b) override
@@ -12693,10 +12650,10 @@ public:
     }
     HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         *ppv = nullptr;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         static const GUID kIID_CM = { 0x000214e4, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (clsid_ == CLSID_MyDocuments_ && id == kIID_CM) {
             auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
@@ -12712,14 +12669,14 @@ public:
     HRESULT WINAPI GetAttributesOf(UINT n, const void **apidl, ULONG *rgf) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetAttributesOf(n, apidl, rgf); tsf->Release(); return hr; }
-        if (!probe_write(rgf)) return E_POINTER;
+        if (!tt_probe_write_obj(rgf)) return E_POINTER;
         *rgf = 0;
         return S_OK;
     }
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **apidl, const GUID &riid, UINT *res, void **ppv) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetUIObjectOf(hwnd, n, apidl, riid, res, ppv); tsf->Release(); return hr; }
-        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        if (tt_probe_out_ptr(ppv)) return E_NOTIMPL;
         return E_POINTER;
     }
     HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD flags, void *pName) override
@@ -12746,17 +12703,17 @@ public:
     HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, const WCHAR *name, DWORD flags, void **ppidlOut) override
     {
         if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->SetNameOf(hwnd, pidl, name, flags, ppidlOut); tsf->Release(); return hr; }
-        if (ppidlOut && !probe_out_ptr(ppidlOut)) return E_POINTER;
+        if (ppidlOut && !tt_probe_out_ptr(ppidlOut)) return E_POINTER;
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetDefaultSearchGUID(GUID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI EnumSearches(void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumSearches(void **pp) override { if (tt_probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDefaultColumnState(UINT iColumn, DWORD *pcsFlags) override
     {
         if (clsid_ == CLSID_Printers_) {
             if (iColumn >= 6) return E_INVALIDARG;
-            if (!probe_write(pcsFlags)) return E_POINTER;
+            if (!tt_probe_write_obj(pcsFlags)) return E_POINTER;
             *pcsFlags = (iColumn == 1) ? 0x12u /* SHCOLSTATE_TYPE_INT|SHCOLSTATE_ONBYDEFAULT */
                                        : 0x11u /* SHCOLSTATE_TYPE_STR|SHCOLSTATE_ONBYDEFAULT */;
             return S_OK;
@@ -12796,9 +12753,9 @@ public:
     explicit GenericPersistObjectImpl(const GUID &c) : clsid_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IPersist_) {
             AddRef(); *ppv = static_cast<IPersist_ *>(this); return S_OK;
         }
@@ -12806,7 +12763,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = clsid_; return S_OK; }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!tt_probe_write_obj(p)) return E_POINTER; *p = clsid_; return S_OK; }
 };
 
 /* ============================================================================
@@ -12850,7 +12807,7 @@ static ULONG winrt_singleton_release(LONG *refs)
 
 inline HRESULT winrt_make_hstring_out(const char16_t *s, HSTRING *out)
 {
-    if (!probe_write(out)) return E_POINTER;
+    if (!tt_probe_write_obj(out)) return E_POINTER;
     *out = nullptr;
     if (!s || !s[0]) return S_OK;
     return tt_hstring_create(s, out);
@@ -12858,14 +12815,14 @@ inline HRESULT winrt_make_hstring_out(const char16_t *s, HSTRING *out)
 
 inline HRESULT winrt_trust_level_out(int *level)
 {
-    if (!probe_write(level)) return E_POINTER;
+    if (!tt_probe_write_obj(level)) return E_POINTER;
     *level = 0; /* BaseTrust */
     return S_OK;
 }
 
 inline HRESULT winrt_iids_out(ULONG *count, GUID **iids, std::initializer_list<const GUID *> list)
 {
-    if (!probe_write(count) || !probe_out_ptr((void **)iids)) return E_POINTER;
+    if (!tt_probe_write_obj(count) || !tt_probe_out_ptr((void **)iids)) return E_POINTER;
     return tt_winrt_iids(count, iids, list);
 }
 
@@ -12895,9 +12852,9 @@ public:
     AdvertisingManagerFactory() : statics_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -12911,7 +12868,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAdvertisingManagerStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
 /* ---- 9.2 Windows.System.Profile.AnalyticsInfo ---- */
@@ -12932,9 +12889,9 @@ class AnalyticsVersionInfoImpl final : public IAnalyticsVersionInfo_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAnalyticsVersionInfo_) {
             AddRef(); *ppv = static_cast<IAnalyticsVersionInfo_ *>(this); return S_OK;
         }
@@ -12988,7 +12945,7 @@ class AnalyticsInfoFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
         HRESULT WINAPI get_VersionInfo(IAnalyticsVersionInfo_ **value) override
         {
-            if (!probe_out_ptr((void **)value)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
             auto *vi = new (std::nothrow) AnalyticsVersionInfoImpl();
             if (!vi) return E_OUTOFMEMORY;
             *value = vi;
@@ -13004,9 +12961,9 @@ public:
     AnalyticsInfoFactory() : statics_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -13020,7 +12977,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAnalyticsInfoStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
 /* ---- 9.3 Windows.UI.ViewManagement.ApplicationView ---- */
@@ -13055,8 +13012,8 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
-        HRESULT WINAPI get_Value(int32_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0 /* FullScreenLandscape */; return S_OK; }
-        HRESULT WINAPI TryUnsnap(uint8_t *ok) override { if (!probe_write(ok)) return E_POINTER; *ok = 1; return S_OK; }
+        HRESULT WINAPI get_Value(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0 /* FullScreenLandscape */; return S_OK; }
+        HRESULT WINAPI TryUnsnap(uint8_t *ok) override { if (!tt_probe_write_obj(ok)) return E_POINTER; *ok = 1; return S_OK; }
     };
     struct Stat2 final : public IApplicationViewStatics2_ {
         ApplicationViewFactory *owner_;
@@ -13069,10 +13026,10 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
         HRESULT WINAPI GetForCurrentView(IApplicationView_ **cur) override
         {
-            if (!probe_out_ptr((void **)cur)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
             return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND): no UWP view on desktop thread */
         }
-        HRESULT WINAPI get_TerminateAppOnFinalViewClose(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->term_on_close_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
+        HRESULT WINAPI get_TerminateAppOnFinalViewClose(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->term_on_close_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI put_TerminateAppOnFinalViewClose(uint8_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->term_on_close_ = v ? 1 : 0; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
     };
     struct Stat3 final : public IApplicationViewStatics3_ {
@@ -13084,9 +13041,9 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
-        HRESULT WINAPI get_PreferredLaunchWindowingMode(int32_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->launch_mode_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
+        HRESULT WINAPI get_PreferredLaunchWindowingMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->launch_mode_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI put_PreferredLaunchWindowingMode(int32_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->launch_mode_ = v; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI get_PreferredLaunchViewSize(WinRT_Size_ *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->launch_size_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
+        HRESULT WINAPI get_PreferredLaunchViewSize(WinRT_Size_ *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->launch_size_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI put_PreferredLaunchViewSize(WinRT_Size_ v) override { pthread_mutex_lock(&owner_->mu_); owner_->launch_size_ = v; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
     };
 
@@ -13103,9 +13060,9 @@ public:
     ApplicationViewFactory() : s1_(this), s2_(this), s3_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -13122,7 +13079,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
 /* ---- 9.4 Windows.ApplicationModel.Core.CoreApplication ---- */
@@ -13171,9 +13128,9 @@ class CoreApplicationViewImpl final : public ICoreApplicationView_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ICoreApplicationView_) {
             AddRef(); *ppv = static_cast<ICoreApplicationView_ *>(this); return S_OK;
         }
@@ -13184,10 +13141,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ICoreApplicationView_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.ApplicationModel.Core.CoreApplicationView", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_CoreWindow(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI get_CoreWindow(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
     HRESULT WINAPI add_Activated(tt::IUnknown *h, EventRegistrationToken *tok) override
     {
-        if (!probe_write(tok)) return E_POINTER;
+        if (!tt_probe_write_obj(tok)) return E_POINTER;
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         h->AddRef();
@@ -13208,8 +13165,8 @@ public:
         if (old) old->Release();
         return S_OK;
     }
-    HRESULT WINAPI get_IsMain(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 1; return S_OK; }
-    HRESULT WINAPI get_IsHosted(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_IsMain(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_IsHosted(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
 };
 
 class CoreApplicationFactory final : public tt::IActivationFactory {
@@ -13227,10 +13184,10 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         HRESULT WINAPI remove_Suspending(EventRegistrationToken tok) override { return owner_->remove_token(tok); }
         HRESULT WINAPI add_Resuming(tt::IUnknown *h, EventRegistrationToken *tok) override { return owner_->add_token(h, tok); }
         HRESULT WINAPI remove_Resuming(EventRegistrationToken tok) override { return owner_->remove_token(tok); }
-        HRESULT WINAPI get_Properties(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI get_Properties(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI GetCurrentView(ICoreApplicationView_ **v) override
         {
-            if (!probe_out_ptr((void **)v)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             auto *cv = new (std::nothrow) CoreApplicationViewImpl();
             if (!cv) return E_OUTOFMEMORY;
             *v = cv;
@@ -13278,7 +13235,7 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
 
     HRESULT add_token(tt::IUnknown *h, EventRegistrationToken *tok)
     {
-        if (!probe_write(tok)) return E_POINTER;
+        if (!tt_probe_write_obj(tok)) return E_POINTER;
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         h->AddRef();
@@ -13308,9 +13265,9 @@ public:
     CoreApplicationFactory() : core_(this), exit_(this), use_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -13327,7 +13284,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
 /* ---- 9.5 Windows.ApplicationModel.DataTransfer.DataTransferManager ---- */
@@ -13355,7 +13312,7 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
     std::map<int64_t, tt::IUnknown *> handlers_;
     HRESULT add_token(tt::IUnknown *h, EventRegistrationToken *tok)
     {
-        if (!probe_write(tok)) return E_POINTER;
+        if (!tt_probe_write_obj(tok)) return E_POINTER;
         tok->value = 0;
         if (!h) return E_INVALIDARG;
         h->AddRef();
@@ -13384,9 +13341,9 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDataTransferManager_) {
             AddRef(); *ppv = static_cast<IDataTransferManager_ *>(this); return S_OK;
         }
@@ -13417,9 +13374,9 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetForWindow(HWND, const GUID &riid, void **manager) override
         {
-            if (!probe_out_ptr(manager)) return E_POINTER;
+            if (!tt_probe_out_ptr(manager)) return E_POINTER;
             GUID id;
-            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
             auto *obj = new (std::nothrow) DataTransferManagerImpl();
             if (!obj) return E_OUTOFMEMORY;
             HRESULT hr = obj->QueryInterface(id, manager);
@@ -13440,7 +13397,7 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI ShowShareUI() override { return S_OK; }
         HRESULT WINAPI GetForCurrentView(IDataTransferManager_ **res) override
         {
-            if (!probe_out_ptr((void **)res)) return E_POINTER;
+            if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
             auto *obj = new (std::nothrow) DataTransferManagerImpl();
             if (!obj) return E_OUTOFMEMORY;
             *res = obj;
@@ -13456,7 +13413,7 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
-        HRESULT WINAPI IsSupported(uint8_t *res) override { if (!probe_write(res)) return E_POINTER; *res = 1; return S_OK; }
+        HRESULT WINAPI IsSupported(uint8_t *res) override { if (!tt_probe_write_obj(res)) return E_POINTER; *res = 1; return S_OK; }
     };
 
     LONG refs_ = 1;
@@ -13468,9 +13425,9 @@ public:
     DataTransferManagerFactory() : interop_(this), s1_(this), s2_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -13487,7 +13444,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
 /* ---- 9.6 Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation ---- */
@@ -13507,9 +13464,9 @@ class EasClientDeviceInformationImpl final : public IEasClientDeviceInformation_
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IEasClientDeviceInformation_) {
             AddRef(); *ppv = static_cast<IEasClientDeviceInformation_ *>(this); return S_OK;
         }
@@ -13522,7 +13479,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_Id(GUID *value) override
     {
-        if (!probe_write(value)) return E_POINTER;
+        if (!tt_probe_write_obj(value)) return E_POINTER;
         uint64_t h1 = tt_fp::machine_hash("eas-device-id-hi");
         uint64_t h2 = tt_fp::machine_hash("eas-device-id-lo");
         DWORD d1 = (DWORD)(h1 >> 32);
@@ -13586,9 +13543,9 @@ public:
     ~EasClientDeviceInformationFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
@@ -13601,7 +13558,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *obj = new (std::nothrow) EasClientDeviceInformationImpl();
         if (!obj) return E_OUTOFMEMORY;
         *out = obj;
@@ -13616,9 +13573,9 @@ public:
 template <class T>
 HRESULT create_com_obj(const GUID &riid, void **ppv)
 {
-    if (!probe_out_ptr(ppv)) return E_POINTER;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID id;
-    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) T();
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(id, ppv);
@@ -13629,9 +13586,9 @@ HRESULT create_com_obj(const GUID &riid, void **ppv)
 template <class T>
 HRESULT get_singleton_com_obj(const GUID &riid, void **ppv)
 {
-    if (!probe_out_ptr(ppv)) return E_POINTER;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID id;
-    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
     static T *cached = nullptr;
     T *obj = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!obj) {
@@ -13651,9 +13608,9 @@ HRESULT get_singleton_com_obj(const GUID &riid, void **ppv)
 template <class T, const GUID *Clsid>
 HRESULT create_com_obj_clsid(const GUID &riid, void **ppv)
 {
-    if (!probe_out_ptr(ppv)) return E_POINTER;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID id;
-    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) T(*Clsid);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(id, ppv);
@@ -13744,7 +13701,7 @@ __attribute__((constructor)) static void p2ui_shell_progids(void)
 }
 static HRESULT create_shell_folder_view_oc(const GUID &iid, void **out)
 {
-    if (!probe_out_ptr(out)) return E_POINTER;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     auto *obj = new (std::nothrow) ShellFolderViewDualImpl(true);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
@@ -13775,9 +13732,9 @@ TT_WINRT_CLASS(EasClientDeviceInformation, u"Windows.Security.ExchangeActiveSync
 static HRESULT dll_get_class_object_filtered(const GUID *rclsid, const GUID *riid, void **ppv,
                                              const GUID *const *allowed, size_t n_allowed)
 {
-    if (!probe_out_ptr(ppv)) return E_POINTER;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID clsid, iid;
-    if (!probe_guid_ptr(rclsid, &clsid) || !probe_guid_ptr(riid, &iid)) return E_INVALIDARG;
+    if (!tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid)) return E_INVALIDARG;
     for (size_t i = 0; i < n_allowed; i++) {
         if (clsid == *allowed[i]) {
             HRESULT hr = tt_com_builtin_class_object(clsid, iid, ppv);
@@ -13793,7 +13750,7 @@ static WINAPI HRESULT tt_p2ui_DllUnregisterServer() { return S_OK; }
 
 static WINAPI HRESULT tt_p2ui_DllGetVersion(DLLVERSIONINFO_ *dvi)
 {
-    if (!probe_write(dvi) || dvi->cbSize < sizeof(DLLVERSIONINFO_)) return E_INVALIDARG;
+    if (!tt_probe_write_obj(dvi) || dvi->cbSize < sizeof(DLLVERSIONINFO_)) return E_INVALIDARG;
     dvi->dwMajorVersion = 10;
     dvi->dwMinorVersion = 0;
     dvi->dwBuildNumber = TT_WIN_BUILD;
@@ -13805,7 +13762,7 @@ static WINAPI HRESULT tt_browseui_DllInstall(BOOL, const WCHAR *cmdline)
 {
     if (cmdline) {
         std::u16string s;
-        if (!probe_wstr_strict(cmdline, s)) return E_INVALIDARG;
+        if (!tt_read_guest_wstr(cmdline, s)) return E_INVALIDARG;
     }
     return S_OK;
 }
@@ -13833,7 +13790,7 @@ static WINAPI HRESULT tt_directmanipulation_DllGetClassObject(const GUID *rclsid
 
 static WINAPI HRESULT tt_directmanipulation_DllGetActivationFactory(HSTRING, void **factory)
 {
-    if (!probe_out_ptr(factory)) return E_POINTER;
+    if (!tt_probe_out_ptr(factory)) return E_POINTER;
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
@@ -13854,7 +13811,7 @@ static WINAPI HRESULT tt_msimtf_DllGetClassObject(const GUID *rclsid, const GUID
 
 static WINAPI BOOL tt_MsimtfIsGuidMapEnable(HIMC_, BOOL *pfEnable)
 {
-    if (!probe_write(pfEnable)) return FALSE;
+    if (!tt_probe_write_obj(pfEnable)) return FALSE;
     *pfEnable = FALSE;
     return TRUE;
 }

@@ -8,6 +8,7 @@
  *   - msv1_0.dll   : NTLM LSA & User-mode security package dispatch tables (SpLsaModeInitialize, SpUserModeInitialize)
  */
 #include "titania.h"
+#include "str_conv.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstdio>
@@ -41,42 +42,6 @@ static bool read_astr_std(const char *p, std::string &out, size_t max_chars = 40
     if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
     out.assign(p, n);
     return true;
-}
-
-static std::u16string acp_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    int need = tt_acp_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
-    if (need <= 0) return {};
-    std::u16string out((size_t)need, 0);
-    int got = tt_acp_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)&out[0], need);
-    if (got > 0) out.resize((size_t)got);
-    else out.clear();
-    return out;
-}
-
-static std::string u16_to_acp(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    int need = tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
-    if (need <= 0) return {};
-    std::string out((size_t)need, '\0');
-    int got = tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), &out[0], need);
-    if (got > 0) out.resize((size_t)got);
-    else out.clear();
-    return out;
-}
-
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    int need = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
-    if (need <= 0) return {};
-    std::string out((size_t)need, '\0');
-    int got = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &out[0], need);
-    if (got > 0) out.resize((size_t)got);
-    else out.clear();
-    return out;
 }
 
 /* ============================================================================
@@ -369,7 +334,7 @@ static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string key = u16_to_utf8(name);
+    std::string key = tt_u16_to_utf8(name);
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);
@@ -1057,7 +1022,7 @@ static WINAPI BOOL tt_AuthzUninstallSecurityEventSource(DWORD flags, const WCHAR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string key = u16_to_utf8(name);
+    std::string key = tt_u16_to_utf8(name);
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);
@@ -1518,7 +1483,7 @@ static bool is_valid_port_str(const std::string &s, size_t start)
 
 static bool is_ip_literal_u16(const std::u16string &s)
 {
-    std::string a = u16_to_utf8(s);
+    std::string a = tt_u16_to_utf8(s);
     if (a.empty()) return false;
     struct in_addr v4{};
     struct in6_addr v6{};
@@ -1641,10 +1606,10 @@ static WINAPI DWORD tt_DsMakeSpnA(const char *svc_class, const char *svc_name, c
     if (!read_astr_std(svc_class, cls_a, 1024) || !read_astr_std(svc_name, sname_a, 1024) ||
         !read_astr_std(inst_name, iname_a, 1024) || !read_astr_std(referrer, ref_a, 1024))
         return ERROR_INVALID_PARAMETER;
-    std::u16string cls_w = acp_to_u16(cls_a);
-    std::u16string sname_w = acp_to_u16(sname_a);
-    std::u16string iname_w = acp_to_u16(iname_a);
-    std::u16string ref_w = acp_to_u16(ref_a);
+    std::u16string cls_w = tt_acp_to_u16(cls_a);
+    std::u16string sname_w = tt_acp_to_u16(sname_a);
+    std::u16string iname_w = tt_acp_to_u16(iname_a);
+    std::u16string ref_w = tt_acp_to_u16(ref_a);
 
     std::vector<WCHAR> cw(cls_w.begin(), cls_w.end());     cw.push_back(0);
     std::vector<WCHAR> sw(sname_w.begin(), sname_w.end()); sw.push_back(0);
@@ -1660,7 +1625,7 @@ static WINAPI DWORD tt_DsMakeSpnA(const char *svc_class, const char *svc_name, c
                        inst_port, referrer ? rw.data() : nullptr, &wlen, wout.data());
     if (rc != ERROR_SUCCESS) return rc;
 
-    std::string aout = u16_to_acp(std::u16string((const char16_t *)wout.data(), wlen > 0 ? wlen - 1 : 0));
+    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), wlen > 0 ? wlen - 1 : 0));
     DWORD need = (DWORD)(aout.size() + 1);
     if (!spn || *spn_length < need) {
         *spn_length = need;
@@ -1971,10 +1936,10 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
             return ERROR_INVALID_PARAMETER;
         std::u16string d_w, n_w;
         items[i].st = (flags & DS_NAME_FLAG_SYNTACTICAL_)
-            ? crack_single_name_u16(offered, desired, acp_to_u16(in_a), d_w, n_w)
+            ? crack_single_name_u16(offered, desired, tt_acp_to_u16(in_a), d_w, n_w)
             : DS_NAME_ERROR_NOT_FOUND_;
-        items[i].dom = u16_to_acp(d_w);
-        items[i].name = u16_to_acp(n_w);
+        items[i].dom = tt_u16_to_acp(d_w);
+        items[i].name = tt_u16_to_acp(n_w);
         if (!items[i].dom.empty()) str_bytes += items[i].dom.size() + 1;
         if (!items[i].name.empty()) str_bytes += items[i].name.size() + 1;
     }
@@ -2297,15 +2262,15 @@ static WINAPI DWORD tt_DsCrackSpn2A(const char *pszSpn, DWORD cSpn,
         return ERROR_INVALID_PARAMETER;
     size_t actual = 0;
     while (actual < cSpn && pszSpn[actual] != 0) actual++;
-    std::u16string spn = acp_to_u16(std::string(pszSpn, actual));
+    std::u16string spn = tt_acp_to_u16(std::string(pszSpn, actual));
     std::u16string cls, inst, svc;
     USHORT port = 0;
     if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
 
     bool overflow = false;
-    if (!write_a_part(u16_to_acp(cls), pcServiceClass, ServiceClass, overflow) ||
-        !write_a_part(u16_to_acp(svc), pcServiceName, ServiceName, overflow) ||
-        !write_a_part(u16_to_acp(inst), pcInstanceName, InstanceName, overflow))
+    if (!write_a_part(tt_u16_to_acp(cls), pcServiceClass, ServiceClass, overflow) ||
+        !write_a_part(tt_u16_to_acp(svc), pcServiceName, ServiceName, overflow) ||
+        !write_a_part(tt_u16_to_acp(inst), pcInstanceName, InstanceName, overflow))
         return ERROR_INVALID_PARAMETER;
     if (pInstancePort) *pInstancePort = port;
     return overflow ? ERR_BUFFER_OVERFLOW_ : ERROR_SUCCESS;
@@ -2420,7 +2385,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsA(const char *User, const char *
     std::string ua, da, pa;
     if (!read_astr_std(User, ua, 1024) || !read_astr_std(Domain, da, 1024) || !read_astr_std(Password, pa, 1024))
         return ERROR_INVALID_PARAMETER;
-    std::u16string uw = acp_to_u16(ua), dw = acp_to_u16(da), pw = acp_to_u16(pa);
+    std::u16string uw = tt_acp_to_u16(ua), dw = tt_acp_to_u16(da), pw = tt_acp_to_u16(pa);
     std::vector<WCHAR> uz(uw.begin(), uw.end()); uz.push_back(0);
     std::vector<WCHAR> dz(dw.begin(), dw.end()); dz.push_back(0);
     std::vector<WCHAR> pz(pw.begin(), pw.end()); pz.push_back(0);
@@ -2508,14 +2473,14 @@ static WINAPI DWORD tt_DsQuoteRdnValueA(DWORD cUnquoted, const char *psUnquoted,
     if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
     if (cUnquoted > 0 && (!psUnquoted || !tt_mem_readable(psUnquoted, cUnquoted)))
         return ERROR_INVALID_PARAMETER;
-    std::u16string u = cUnquoted ? acp_to_u16(std::string(psUnquoted, cUnquoted)) : std::u16string{};
+    std::u16string u = cUnquoted ? tt_acp_to_u16(std::string(psUnquoted, cUnquoted)) : std::u16string{};
     DWORD qlen = 0;
     DWORD rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, nullptr);
     if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
     std::vector<WCHAR> wout(qlen ? qlen : 1);
     rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, wout.data());
     if (rc != ERROR_SUCCESS) return rc;
-    std::string aout = u16_to_acp(std::u16string((const char16_t *)wout.data(), qlen));
+    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), qlen));
     DWORD need = (DWORD)aout.size();
     if (!psQuoted || *pcQuoted < need) {
         *pcQuoted = need;
@@ -2586,14 +2551,14 @@ static WINAPI DWORD tt_DsUnquoteRdnValueA(DWORD cQuoted, const char *psQuoted,
     if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
     if (cQuoted > 0 && (!psQuoted || !tt_mem_readable(psQuoted, cQuoted)))
         return ERROR_INVALID_PARAMETER;
-    std::u16string u = cQuoted ? acp_to_u16(std::string(psQuoted, cQuoted)) : std::u16string{};
+    std::u16string u = cQuoted ? tt_acp_to_u16(std::string(psQuoted, cQuoted)) : std::u16string{};
     DWORD ulen = 0;
     DWORD rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, nullptr);
     if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
     std::vector<WCHAR> wout(ulen ? ulen : 1);
     rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, wout.data());
     if (rc != ERROR_SUCCESS) return rc;
-    std::string aout = u16_to_acp(std::u16string((const char16_t *)wout.data(), ulen));
+    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), ulen));
     DWORD need = (DWORD)aout.size();
     if (!psUnquoted || *pcUnquoted < need) {
         *pcUnquoted = need;
@@ -2721,7 +2686,7 @@ static WINAPI BOOL tt_DsCrackUnquotedMangledRdnA(const char *pszRDN, DWORD cchRD
     if (!pszRDN || cchRDN == 0 || cchRDN > 4096 || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
     if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
     if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
-    std::u16string rdn = acp_to_u16(std::string(pszRDN, cchRDN));
+    std::u16string rdn = tt_acp_to_u16(std::string(pszRDN, cchRDN));
     return crack_mangled_rdn_u16(rdn, pGuid, peDsMangleFor) ? TRUE : FALSE;
 }
 
@@ -2765,7 +2730,7 @@ static WINAPI BOOL tt_DsIsMangledDnA(const char *pszDn, DWORD eDesired)
 {
     std::string dn_a;
     if (!pszDn || !read_astr_std(pszDn, dn_a, 4096) || dn_a.empty()) return FALSE;
-    std::u16string dn_w = acp_to_u16(dn_a);
+    std::u16string dn_w = tt_acp_to_u16(dn_a);
     std::vector<WCHAR> z(dn_w.begin(), dn_w.end()); z.push_back(0);
     return tt_DsIsMangledDnW(z.data(), eDesired);
 }
@@ -4011,7 +3976,7 @@ static WINAPI BOOL tt_MsvIsIpAddressLocal(const WCHAR *addr)
 {
     std::u16string s;
     if (!addr || !read_wstr_u16(addr, s, 128) || s.empty()) return FALSE;
-    std::string a = u16_to_utf8(s);
+    std::string a = tt_u16_to_utf8(s);
     struct in_addr v4{};
     if (inet_pton(AF_INET, a.c_str(), &v4) == 1)
         return ((ntohl(v4.s_addr) >> 24) == 127u) ? TRUE : FALSE;
@@ -4025,7 +3990,7 @@ static WINAPI BOOL tt_MsvIsLocalhostAliases(const WCHAR *name)
 {
     std::u16string s;
     if (!name || !read_wstr_u16(name, s, 256) || s.empty()) return FALSE;
-    std::string a = u16_to_utf8(s);
+    std::string a = tt_u16_to_utf8(s);
     for (char &c : a) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     if (a == "localhost" || a == "localhost.localdomain" || a == "127.0.0.1" || a == "::1")
         return TRUE;

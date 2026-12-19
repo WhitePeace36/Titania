@@ -8,8 +8,7 @@
 #include "crypt_int.h"
 #include "http.h"
 #include "file_url.h"
-
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+#include "guest_probe.h"
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
@@ -719,12 +718,6 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
 
 } // namespace
 
-static void raise_av(ULONG_PTR is_write, const void *addr)
-{
-    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
-    tt_RaiseException(0xC0000005u, 0, 2, info);
-}
-
 static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWORD dwFlags,
                                         CRYPT_URL_ARRAY_ *pUrlArray, DWORD *pcbUrlArray,
                                         CRYPT_URL_INFO_ *pUrlInfo, DWORD *pcbUrlInfo, void *pvReserved)
@@ -738,11 +731,11 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
         return fail(ERROR_FILE_NOT_FOUND_);
     }
     if (!pvPara || !tt_mem_readable(pvPara, sizeof(void *))) {
-        raise_av(0, pvPara);
+        tt_raise_av(0, pvPara);
         return fail(ERROR_INVALID_PARAMETER);
     }
     if ((oid_id == 3 || oid_id == 4) && !tt_mem_readable(pvPara, sizeof(CTL_CONTEXT))) {
-        raise_av(0, pvPara);
+        tt_raise_av(0, pvPara);
         return fail(ERROR_INVALID_PARAMETER);
     }
     if (dwFlags && !(dwFlags & CRYPT_GET_URL_FROM_EXTENSION_)) {
@@ -1011,7 +1004,7 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
 {
     (void)dwEncodingType;
     if (!pRevStatus || !tt_mem_writable(pRevStatus, offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))) {
-        raise_av(0, pRevStatus);
+        tt_raise_av(0, pRevStatus);
         return fail(ERROR_INVALID_PARAMETER);
     }
     if (pRevStatus->cbSize < offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))
@@ -1232,12 +1225,12 @@ static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, const WCHAR *pw
     if (pwszScheme) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(pwszScheme, 4096, &n)) {
-            raise_av(0, pwszScheme);
+            tt_raise_av(0, pwszScheme);
             return fail(ERROR_INVALID_PARAMETER);
         }
     }
     if (!pfnEnumCallback || !tt_mem_readable(pfnEnumCallback, 1)) {
-        raise_av(0, pfnEnumCallback);
+        tt_raise_av(0, pfnEnumCallback);
         return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;
@@ -1303,14 +1296,14 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
 {
     (void)dwFlags; (void)fToUnicode;
     if (!ppwszOutput || !tt_mem_writable(ppwszOutput, sizeof *ppwszOutput)) {
-        raise_av(1, ppwszOutput);
+        tt_raise_av(1, ppwszOutput);
         return fail(ERROR_INVALID_PARAMETER);
     }
     *ppwszOutput = nullptr;
     if (!pwszInput) return fail(ERROR_INVALID_PARAMETER);
     size_t len = 0;
     if (!tt_safe_wcsnlen(pwszInput, 32768, &len)) {
-        raise_av(0, pwszInput);
+        tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
     typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);

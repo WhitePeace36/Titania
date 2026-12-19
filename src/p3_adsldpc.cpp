@@ -14,6 +14,8 @@
  *    to activeds.dll so allocations and last-error state interoperate)
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "security_internal.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -32,7 +34,6 @@
 #include <vector>
 
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 #ifdef __x86_64__
 #define ADS_THISCALL WINAPI
@@ -62,12 +63,6 @@ static constexpr HRESULT E_ADS_OBJECT_EXISTS_      = (HRESULT)0x80071392;
 static constexpr HRESULT E_ADS_NO_SUCH_OBJECT_     = (HRESULT)0x80072030;
 static constexpr HRESULT E_ADS_SCHEMA_VIOLATION_   = (HRESULT)0x80072014;
 static constexpr HRESULT HR_ERROR_INVALID_SID_     = (HRESULT)0x80070539;
-
-static void adsldpc_raise_av(ULONG_PTR is_write, const void *addr)
-{
-    ULONG_PTR info[2] = { is_write, (ULONG_PTR)addr };
-    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
-}
 
 /* LDAP error codes (WinLDAP) */
 static constexpr DWORD LDAP_SUCCESS_               = 0x00;
@@ -283,22 +278,6 @@ static std::u16string u16_lower(const std::u16string &s)
 {
     std::u16string r = s;
     for (auto &c : r) if (c >= 'A' && c <= 'Z') c = (char16_t)(c - 'A' + 'a');
-    return r;
-}
-
-static std::u16string ascii_to_u16(const char *s)
-{
-    std::u16string r;
-    if (!s) return r;
-    while (*s) r.push_back((char16_t)(unsigned char)*s++);
-    return r;
-}
-
-static std::string u16_to_ascii(const std::u16string &s)
-{
-    std::string r;
-    r.reserve(s.size());
-    for (char16_t c : s) r.push_back(c < 0x80 ? (char)c : '?');
     return r;
 }
 
@@ -718,7 +697,7 @@ static bool split_ads_path(const std::u16string &path,
         size_t pcol = first.rfind(u':');
         if (pcol != std::u16string::npos) {
             server = first.substr(0, pcol);
-            std::string ps = u16_to_ascii(first.substr(pcol + 1));
+            std::string ps = tt_u16_to_ascii(first.substr(pcol + 1));
             unsigned long pval = strtoul(ps.c_str(), nullptr, 10);
             if (pval > 0 && pval <= 65535) port = (DWORD)pval;
         } else {
@@ -857,7 +836,7 @@ static WINAPI HRESULT tt_BuildADsPathFromLDAPPath2(BOOL bServerPresent, const WC
                                                    const WCHAR *szLDAPDn, WCHAR **ppszADsPath)
 {
     if (!ppszADsPath || !tt_mem_writable(ppszADsPath, sizeof(*ppszADsPath))) {
-        adsldpc_raise_av(1, ppszADsPath);
+        tt_raise_av(1, ppszADsPath);
         return E_POINTER_;
     }
     *ppszADsPath = nullptr;
@@ -877,7 +856,7 @@ static WINAPI HRESULT tt_BuildADsPathFromLDAPPath2(BOOL bServerPresent, const WC
         if (dwPort != 0 && dwPort != (DWORD)-1 && dwPort != def_port) {
             char pbuf[32];
             snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)dwPort);
-            out += ascii_to_u16(pbuf);
+            out += tt_ascii_to_u16(pbuf);
         }
         std::u16string dn;
         if (szLDAPDn && read_wstr(szLDAPDn, dn, 16384) && !dn.empty()) {
@@ -896,7 +875,7 @@ static WINAPI HRESULT tt_BuildADsPathFromLDAPPath(const WCHAR *szLDAPServer, con
                                                   WCHAR **ppszADsPath)
 {
     if (!ppszADsPath || !tt_mem_writable(ppszADsPath, sizeof(*ppszADsPath))) {
-        adsldpc_raise_av(1, ppszADsPath);
+        tt_raise_av(1, ppszADsPath);
         return E_POINTER_;
     }
     BOOL has_srv = (szLDAPServer != nullptr);
@@ -966,7 +945,7 @@ static WINAPI HRESULT tt_BuildADsParentPath(const WCHAR *szBuffer, WCHAR **ppszP
     if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) *ppszParent = nullptr;
     if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName))) *ppszCommonName = nullptr;
     if (!szBuffer) {
-        adsldpc_raise_av(0, nullptr);
+        tt_raise_av(0, nullptr);
         return E_ADS_BAD_PATHNAME_;
     }
     std::u16string path;
@@ -1118,7 +1097,7 @@ static WINAPI HRESULT tt_GetServerAndPort(const WCHAR *szServerAndPort, WCHAR **
     DWORD port = (DWORD)-1;
     if (col != std::u16string::npos && s.find(u']') == std::u16string::npos) {
         srv = s.substr(0, col);
-        std::string ps = u16_to_ascii(s.substr(col + 1));
+        std::string ps = tt_u16_to_ascii(s.substr(col + 1));
         if (!ps.empty()) {
             char *endp = nullptr;
             unsigned long v = strtoul(ps.c_str(), &endp, 10);
@@ -1303,7 +1282,7 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyTime(const ADSVALUE_ *pAdsSrc, LDA
                  (unsigned)(st.wYear % 100), (unsigned)st.wMonth, (unsigned)st.wDay,
                  (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     }
-    pLdapDest->strVal = alloc_ads_u16(ascii_to_u16(buf));
+    pLdapDest->strVal = alloc_ads_u16(tt_ascii_to_u16(buf));
     return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
 }
 
@@ -1332,7 +1311,7 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithBinary(const ADSVALUE_ *pAds
     tt_FreeADsStr(hex_w);
     char hdr[32];
     snprintf(hdr, sizeof(hdr), "B:%u:", (unsigned)(dwb->dwLength * 2));
-    std::u16string full = ascii_to_u16(hdr) + hex_u + u":" + dn;
+    std::u16string full = tt_ascii_to_u16(hdr) + hex_u + u":" + dn;
     pLdapDest->strVal = alloc_ads_u16(full);
     if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pLdapDest->strVal ? 1u : 0u;
     return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
@@ -1351,7 +1330,7 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyDNWithString(const ADSVALUE_ *pAds
     if (dws->pszDNString) read_wstr(dws->pszDNString, dn, 16384);
     char hdr[32];
     snprintf(hdr, sizeof(hdr), "S:%u:", (unsigned)sv.size());
-    std::u16string full = ascii_to_u16(hdr) + sv + u":" + dn;
+    std::u16string full = tt_ascii_to_u16(hdr) + sv + u":" + dn;
     pLdapDest->strVal = alloc_ads_u16(full);
     if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pLdapDest->strVal ? 1u : 0u;
     return pLdapDest->strVal ? S_OK_ : E_OUTOFMEMORY_;
@@ -1456,13 +1435,13 @@ static WINAPI HRESULT tt_AdsTypeToLdapTypeCopyConstruct(const ADSVALUE_ *pAdsSrc
             case ADSTYPE_INTEGER_: {
                 char buf[32];
                 snprintf(buf, sizeof(buf), "%ld", (long)v.Integer);
-                dst.strVal = alloc_ads_u16(ascii_to_u16(buf));
+                dst.strVal = alloc_ads_u16(tt_ascii_to_u16(buf));
                 break;
             }
             case ADSTYPE_LARGE_INTEGER_: {
                 char buf[48];
                 snprintf(buf, sizeof(buf), "%lld", (long long)v.LargeInteger);
-                dst.strVal = alloc_ads_u16(ascii_to_u16(buf));
+                dst.strVal = alloc_ads_u16(tt_ascii_to_u16(buf));
                 break;
             }
             case ADSTYPE_UTC_TIME_:
@@ -1508,7 +1487,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeGeneralizedTime(const LDAPOBJECT_ *pLd
         return E_POINTER_;
     std::u16string ws;
     if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, ws, 64)) return E_ADS_CANT_CONVERT_DATATYPE_;
-    std::string s = u16_to_ascii(ws);
+    std::string s = tt_u16_to_ascii(ws);
     ADS_SYSTEMTIME_ st{};
     if (!parse_time_digits(s, 0, 4, st.wYear) ||
         !parse_time_digits(s, 4, 2, st.wMonth) ||
@@ -1530,7 +1509,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeUTCTime(const LDAPOBJECT_ *pLdapSrc, A
         return E_POINTER_;
     std::u16string ws;
     if (!pLdapSrc->strVal || !read_wstr(pLdapSrc->strVal, ws, 64)) return E_ADS_CANT_CONVERT_DATATYPE_;
-    std::string s = u16_to_ascii(ws);
+    std::string s = tt_u16_to_ascii(ws);
     ADS_SYSTEMTIME_ st{};
     WORD yy = 0;
     if (!parse_time_digits(s, 0, 2, yy) ||
@@ -1557,7 +1536,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithBinary(const LDAPOBJECT_ *pLdapS
     if (s.size() < 5 || (s[0] != 'B' && s[0] != 'b') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
     size_t c2 = s.find(u':', 2);
     if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
-    unsigned long hexlen = strtoul(u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
+    unsigned long hexlen = strtoul(tt_u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
     if ((hexlen & 1u) != 0 || c2 + 1 + hexlen >= s.size() || s[c2 + 1 + hexlen] != ':')
         return E_ADS_CANT_CONVERT_DATATYPE_;
     DWORD blen = (DWORD)(hexlen / 2);
@@ -1593,7 +1572,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithString(const LDAPOBJECT_ *pLdapS
     if (s.size() < 5 || (s[0] != 'S' && s[0] != 's') || s[1] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
     size_t c2 = s.find(u':', 2);
     if (c2 == std::u16string::npos) return E_ADS_CANT_CONVERT_DATATYPE_;
-    unsigned long slen = strtoul(u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
+    unsigned long slen = strtoul(tt_u16_to_ascii(s.substr(2, c2 - 2)).c_str(), nullptr, 10);
     if (c2 + 1 + slen >= s.size() || s[c2 + 1 + slen] != ':') return E_ADS_CANT_CONVERT_DATATYPE_;
     auto *dws = (ADS_DN_WITH_STRING_ *)tt_AllocADsMem(sizeof(ADS_DN_WITH_STRING_));
     if (!dws) return E_OUTOFMEMORY_;
@@ -1661,7 +1640,7 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
         !tt_mem_writable(pdwNumValues, sizeof(*pdwNumValues)))
         return E_POINTER_;
     if (!pdwAdsType || !tt_mem_writable(pdwAdsType, sizeof(DWORD))) {
-        adsldpc_raise_av(1, pdwAdsType);
+        tt_raise_av(1, pdwAdsType);
         return E_POINTER_;
     }
     *ppAdsDest = nullptr;
@@ -1697,10 +1676,10 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeCopyConstruct(const LDAPOBJECTARRAY_ *
                 dst.Boolean = u16_ieq(s, u"TRUE") ? 1u : 0u;
                 break;
             case LDAPTYPE_INTEGER_:
-                dst.Integer = (LONG)strtol(u16_to_ascii(s).c_str(), nullptr, 10);
+                dst.Integer = (LONG)strtol(tt_u16_to_ascii(s).c_str(), nullptr, 10);
                 break;
             case LDAPTYPE_INTEGER8_:
-                dst.LargeInteger = strtoll(u16_to_ascii(s).c_str(), nullptr, 10);
+                dst.LargeInteger = strtoll(tt_u16_to_ascii(s).c_str(), nullptr, 10);
                 break;
             case LDAPTYPE_GENERALIZEDTIME_:
                 if (tt_LdapTypeToAdsTypeGeneralizedTime(&src, &dst) != S_OK_)
@@ -1747,7 +1726,7 @@ static WINAPI HRESULT tt_ConvertSidToString(const BYTE *pSid, WCHAR *szString, D
     if (!pSid || !tt_mem_readable(pSid, 8)) return HR_ERROR_INVALID_SID_;
     char *s = tt_sec::sid_string(pSid);
     if (!s) return HR_ERROR_INVALID_SID_;
-    std::u16string ws = ascii_to_u16(s);
+    std::u16string ws = tt_ascii_to_u16(s);
     free(s);
     DWORD need = (DWORD)(ws.size() + 1);
     if (pdwLen && tt_mem_writable(pdwLen, sizeof(DWORD))) {
@@ -1766,7 +1745,7 @@ static WINAPI HRESULT tt_ConvertSidToString(const BYTE *pSid, WCHAR *szString, D
 static bool parse_sid_string_u16(const std::u16string &s, std::vector<BYTE> &sid)
 {
     sid.clear();
-    std::string a = u16_to_ascii(s);
+    std::string a = tt_u16_to_ascii(s);
     if (a.size() < 6 || (a[0] != 'S' && a[0] != 's') || a[1] != '-') return false;
     const char *p = a.c_str() + 2;
     char *endp = nullptr;
@@ -1813,7 +1792,7 @@ static WINAPI HRESULT tt_ConvertSidToU2Trustee(const WCHAR *szServer, void *pCre
     if (result.empty()) {
         char *s = tt_sec::sid_string(pSid);
         if (!s) return E_INVALIDARG_;
-        result = ascii_to_u16(s);
+        result = tt_ascii_to_u16(s);
         free(s);
     }
     DWORD need = (DWORD)(result.size() + 1);
@@ -1912,7 +1891,7 @@ static WINAPI void tt_BerBvFree(BERVAL_ *pBerVal)
 static WINAPI HRESULT tt_SortAndRemoveDuplicateOIDs(WCHAR **ppszOids, DWORD *pdwCount)
 {
     if (!ppszOids) {
-        adsldpc_raise_av(0, nullptr);
+        tt_raise_av(0, nullptr);
         return E_POINTER_;
     }
     if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER_;
@@ -2957,7 +2936,7 @@ static WINAPI HRESULT tt_LdapGetValuesLen(void *hLdap, void *pEntry, const WCHAR
     auto **arr = (BERVAL_ **)tt_AllocADsMem((DWORD)((vals.size() + 1) * sizeof(BERVAL_ *)));
     if (!arr) return E_OUTOFMEMORY_;
     for (size_t i = 0; i < vals.size(); i++) {
-        std::string a = u16_to_ascii(vals[i]);
+        std::string a = tt_u16_to_ascii(vals[i]);
         arr[i] = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
         if (arr[i]) {
             arr[i]->bv_len = (ULONG)a.size();
@@ -3230,7 +3209,7 @@ static WINAPI HRESULT tt_SchemaClose(void *hSchema)
 
 static WINAPI HRESULT tt_SchemaGetObjectCount(void *hSchema, DWORD *pdwClasses, DWORD *pdwProps)
 {
-    if (!hSchema) { adsldpc_raise_av(0, nullptr); return E_INVALIDARG_; }
+    if (!hSchema) { tt_raise_av(0, nullptr); return E_INVALIDARG_; }
     auto sp = find_schema(hSchema);
     if (!sp) return E_INVALIDARG_;
     pthread_mutex_lock(&sp->mu);
@@ -3359,7 +3338,7 @@ static WINAPI HRESULT tt_SchemaGetSyntaxOfAttribute(void *hSchema, const WCHAR *
 
 static WINAPI HRESULT tt_SchemaIsClassAContainer(void *hSchema, const WCHAR *szClass, BOOL *pfContainer)
 {
-    if (!hSchema) { adsldpc_raise_av(0, nullptr); return E_INVALIDARG_; }
+    if (!hSchema) { tt_raise_av(0, nullptr); return E_INVALIDARG_; }
     if (!pfContainer || !tt_mem_writable(pfContainer, sizeof(BOOL))) return E_POINTER_;
     *pfContainer = FALSE;
     auto sp = find_schema(hSchema);
@@ -3669,12 +3648,12 @@ static std::u16string adsvalue_to_u16(const ADSVALUE_ &v)
     case ADSTYPE_INTEGER_: {
         char buf[32];
         snprintf(buf, sizeof(buf), "%ld", (long)v.Integer);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case ADSTYPE_LARGE_INTEGER_: {
         char buf[48];
         snprintf(buf, sizeof(buf), "%lld", (long long)v.LargeInteger);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case ADSTYPE_OCTET_STRING_:
     case ADSTYPE_NT_SECURITY_DESCRIPTOR_: {
@@ -3761,13 +3740,13 @@ static void fill_ads_values_from_strings(const std::u16string &attr_name,
     for (DWORD i = 0; i < cnt_out; i++) {
         arr_out[i].dwType = ads_type_out;
         if (ads_type_out == ADSTYPE_INTEGER_)
-            arr_out[i].Integer = (LONG)strtol(u16_to_ascii(vals[i]).c_str(), nullptr, 10);
+            arr_out[i].Integer = (LONG)strtol(tt_u16_to_ascii(vals[i]).c_str(), nullptr, 10);
         else if (ads_type_out == ADSTYPE_LARGE_INTEGER_)
-            arr_out[i].LargeInteger = strtoll(u16_to_ascii(vals[i]).c_str(), nullptr, 10);
+            arr_out[i].LargeInteger = strtoll(tt_u16_to_ascii(vals[i]).c_str(), nullptr, 10);
         else if (ads_type_out == ADSTYPE_BOOLEAN_)
             arr_out[i].Boolean = u16_ieq(vals[i], u"TRUE") ? 1u : 0u;
         else if (ads_type_out == ADSTYPE_OCTET_STRING_ || ads_type_out == ADSTYPE_NT_SECURITY_DESCRIPTOR_) {
-            std::string a = u16_to_ascii(vals[i]);
+            std::string a = tt_u16_to_ascii(vals[i]);
             arr_out[i].OctetString.dwLength = (DWORD)a.size();
             arr_out[i].OctetString.lpValue = (BYTE *)tt_AllocADsMem((DWORD)(a.size() + 1));
             if (arr_out[i].OctetString.lpValue) memcpy(arr_out[i].OctetString.lpValue, a.data(), a.size());
@@ -4030,7 +4009,7 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
                                            WCHAR **pAttributeNames, DWORD dwNumberAttributes,
                                            void **phSearchResult)
 {
-    if (!hDSObject) { adsldpc_raise_av(0, nullptr); return E_INVALIDARG_; }
+    if (!hDSObject) { tt_raise_av(0, nullptr); return E_INVALIDARG_; }
     if (!phSearchResult || !tt_mem_writable(phSearchResult, sizeof(*phSearchResult))) return E_POINTER_;
     *phSearchResult = nullptr;
     pthread_mutex_lock(&g_adsi_mu);

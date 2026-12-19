@@ -37,6 +37,7 @@
  *      WerpNotifyLoadStringResourceEx, WerpStringLookup
  */
 #include "titania.h"
+#include "guest_probe.h"
 #include "codepage.h"
 
 #include <limits.h>
@@ -142,26 +143,10 @@ static Fn builtin_fn(void **slot, const char *dll, const char *name)
     return (Fn)tt_cached_builtin(slot, dll, name);
 }
 
-static bool probe_read(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static bool probe_write(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
-
 template <typename T>
 static bool read_guest(const T *p, T *out)
 {
-    if (!probe_read(p, sizeof(T))) return false;
+    if (!tt_probe_read(p, sizeof(T))) return false;
     memcpy(out, p, sizeof(T));
     return true;
 }
@@ -169,53 +154,19 @@ static bool read_guest(const T *p, T *out)
 template <typename T>
 static bool write_guest(T *p, const T &val)
 {
-    if (!probe_write(p, sizeof(T))) return false;
+    if (!tt_probe_write(p, sizeof(T))) return false;
     memcpy(p, &val, sizeof(T));
     return true;
 }
 
 static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err = nullptr)
 {
-    out.clear();
-    if (!p) { if (err) *err = ERR_INVALID_PARAM_K32; return false; }
-    for (size_t i = 0; i <= max_chars; i++) {
-        WCHAR ch = 0;
-        NTSTATUS st = 0;
-        if (!tt_probe_read_val(p + i, &ch, &st)) {
-            if (err) *err = ERR_NOACCESS_K32;
-            return false;
-        }
-        if (ch == 0) return true;
-        if (i == max_chars) {
-            if (err) *err = ERR_FILENAME_RANGE_K32;
-            return false;
-        }
-        out.push_back((char16_t)ch);
-    }
-    if (err) *err = ERR_INVALID_PARAM_K32;
-    return false;
+    return tt_probe_copy_wstr_err(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, err, ERR_FILENAME_RANGE_K32);
 }
 
 static bool probe_copy_astr(const char *p, std::string &out, size_t max_chars, DWORD *err = nullptr)
 {
-    out.clear();
-    if (!p) { if (err) *err = ERR_INVALID_PARAM_K32; return false; }
-    for (size_t i = 0; i <= max_chars; i++) {
-        char ch = 0;
-        NTSTATUS st = 0;
-        if (!tt_probe_read_val(p + i, &ch, &st)) {
-            if (err) *err = ERR_NOACCESS_K32;
-            return false;
-        }
-        if (ch == 0) return true;
-        if (i == max_chars) {
-            if (err) *err = ERR_FILENAME_RANGE_K32;
-            return false;
-        }
-        out.push_back(ch);
-    }
-    if (err) *err = ERR_INVALID_PARAM_K32;
-    return false;
+    return tt_probe_copy_astr_err(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, err, ERR_FILENAME_RANGE_K32);
 }
 
 static std::u16string to_lower_ascii(const std::u16string &s)
@@ -309,7 +260,7 @@ static WINAPI BOOL tt_GetConsoleCharType(HANDLE hConsoleOutput, COORD_K32 coordC
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(pdwType, sizeof(DWORD))) {
+    if (!tt_probe_write(pdwType, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -345,7 +296,7 @@ static WINAPI BOOL tt_GetConsoleCursorMode(HANDLE hConsoleOutput, BOOL *pbBlink,
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(pbBlink, sizeof(BOOL)) || !probe_write(pbDbEnable, sizeof(BOOL))) {
+    if (!tt_probe_write(pbBlink, sizeof(BOOL)) || !tt_probe_write(pbDbEnable, sizeof(BOOL))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -368,7 +319,7 @@ static WINAPI BOOL tt_GetConsoleHardwareState(HANDLE hConsoleOutput, DWORD *pdwR
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(pdwResolution, sizeof(DWORD)) || !probe_write(pdwFont, sizeof(DWORD))) {
+    if (!tt_probe_write(pdwResolution, sizeof(DWORD)) || !tt_probe_write(pdwFont, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -391,7 +342,7 @@ static WINAPI BOOL tt_GetConsoleHistoryInfo(CONSOLE_HISTORY_INFO_K32 *lpConsoleH
         return FALSE;
     }
     CONSOLE_HISTORY_INFO_K32 cur = {};
-    if (!read_guest(lpConsoleHistoryInfo, &cur) || !probe_write(lpConsoleHistoryInfo, sizeof(cur))) {
+    if (!read_guest(lpConsoleHistoryInfo, &cur) || !tt_probe_write(lpConsoleHistoryInfo, sizeof(cur))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -436,7 +387,7 @@ static WINAPI BOOL tt_RegisterConsoleIME(HWND hWndConsoleIME, DWORD *lpdwThreadI
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (lpdwThreadId && !probe_write(lpdwThreadId, sizeof(DWORD))) {
+    if (lpdwThreadId && !tt_probe_write(lpdwThreadId, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -487,15 +438,15 @@ static WINAPI BOOL tt_RegisterConsoleVDM(DWORD dwRegisterFlags,
     (void)dwUnused2;
     (void)dwVDMBufferSize;
 
-    if (lpVideoStateLength && !probe_write(lpVideoStateLength, sizeof(DWORD))) {
+    if (lpVideoStateLength && !tt_probe_write(lpVideoStateLength, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (lpVideoState && !probe_write(lpVideoState, sizeof(void *))) {
+    if (lpVideoState && !tt_probe_write(lpVideoState, sizeof(void *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (lpVDMBuffer && !probe_write(lpVDMBuffer, sizeof(void *))) {
+    if (lpVDMBuffer && !tt_probe_write(lpVDMBuffer, sizeof(void *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -581,7 +532,7 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
     }
     size_t row_bytes = ((size_t)cFontSize.X + 7u) / 8u;
     size_t total_bytes = row_bytes * (size_t)cFontSize.Y;
-    if (!probe_read(lpSB, total_bytes)) {
+    if (!tt_probe_read(lpSB, total_bytes)) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -774,7 +725,7 @@ static WINAPI BOOL tt_DosPathToSessionPathW(DWORD SessionId, const WCHAR *InPath
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(OutPath, sizeof(WCHAR *))) {
+    if (!tt_probe_write(OutPath, sizeof(WCHAR *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -807,7 +758,7 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(OutPath, sizeof(char *))) {
+    if (!tt_probe_write(OutPath, sizeof(char *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -875,7 +826,7 @@ static WINAPI BOOL tt_GetNextVDMCommand(void *pVdmInfo)
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_read(pVdmInfo, sizeof(DWORD)) || !probe_write(pVdmInfo, sizeof(DWORD))) {
+    if (!tt_probe_read(pVdmInfo, sizeof(DWORD)) || !tt_probe_write(pVdmInfo, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -891,7 +842,7 @@ static WINAPI DWORD tt_GetVDMCurrentDirectories(DWORD cch, char *lpszBuffer)
             tt_set_last_error(ERR_INVALID_PARAM_K32);
             return 0;
         }
-        if (!probe_write(lpszBuffer, (size_t)cch)) {
+        if (!tt_probe_write(lpszBuffer, (size_t)cch)) {
             tt_set_last_error(ERR_NOACCESS_K32);
             return 0;
         }
@@ -941,7 +892,7 @@ static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer
             tt_set_last_error(ERR_INVALID_PARAM_K32);
             return FALSE;
         }
-        if (!probe_read(lpszBuffer, (size_t)cch)) {
+        if (!tt_probe_read(lpszBuffer, (size_t)cch)) {
             tt_set_last_error(ERR_NOACCESS_K32);
             return FALSE;
         }
@@ -961,7 +912,7 @@ static WINAPI BOOL tt_VDMConsoleOperation(DWORD iFunction, void *lpData)
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (lpData && !probe_write(lpData, sizeof(DWORD))) {
+    if (lpData && !tt_probe_write(lpData, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -992,7 +943,7 @@ static BOOL write_console_input_vdm_impl(HANDLE hConsoleInput, const void *lpBuf
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(lpNumberOfEventsWritten, sizeof(DWORD))) {
+    if (!tt_probe_write(lpNumberOfEventsWritten, sizeof(DWORD))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -1003,7 +954,7 @@ static BOOL write_console_input_vdm_impl(HANDLE hConsoleInput, const void *lpBuf
             return FALSE;
         }
         if ((size_t)nLength > SIZE_MAX / kInputRecordSize ||
-            !probe_read(lpBuffer, (size_t)nLength * kInputRecordSize)) {
+            !tt_probe_read(lpBuffer, (size_t)nLength * kInputRecordSize)) {
             tt_set_last_error(ERR_NOACCESS_K32);
             return FALSE;
         }
@@ -1129,15 +1080,15 @@ static WINAPI BOOL tt_BaseCheckRunApp(HANDLE FileHandle,
             return FALSE;
         }
     }
-    if ((pReason && !probe_write(pReason, sizeof(ULONG))) ||
-        (SdbQueryAppCompatData && !probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
-        (SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
-        (SxsData && !probe_write(SxsData, sizeof(void *))) ||
-        (SxsDataSize && !probe_write(SxsDataSize, sizeof(ULONG))) ||
-        (FusionFlags && !probe_write(FusionFlags, sizeof(ULONG))) ||
-        (SomeFlag1 && !probe_write(SomeFlag1, sizeof(ULONG))) ||
-        (SomeFlag2 && !probe_write(SomeFlag2, sizeof(ULONG))) ||
-        (SomeFlag3 && !probe_write(SomeFlag3, sizeof(ULONG)))) {
+    if ((pReason && !tt_probe_write(pReason, sizeof(ULONG))) ||
+        (SdbQueryAppCompatData && !tt_probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
+        (SdbQueryAppCompatDataSize && !tt_probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
+        (SxsData && !tt_probe_write(SxsData, sizeof(void *))) ||
+        (SxsDataSize && !tt_probe_write(SxsDataSize, sizeof(ULONG))) ||
+        (FusionFlags && !tt_probe_write(FusionFlags, sizeof(ULONG))) ||
+        (SomeFlag1 && !tt_probe_write(SomeFlag1, sizeof(ULONG))) ||
+        (SomeFlag2 && !tt_probe_write(SomeFlag2, sizeof(ULONG))) ||
+        (SomeFlag3 && !tt_probe_write(SomeFlag3, sizeof(ULONG)))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -1178,7 +1129,7 @@ static WINAPI int64_t *tt_BaseFormatTimeOut(int64_t *Timeout, DWORD dwMillisecon
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return nullptr;
     }
-    if (!probe_write(Timeout, sizeof(int64_t))) {
+    if (!tt_probe_write(Timeout, sizeof(int64_t))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return nullptr;
     }
@@ -1206,19 +1157,19 @@ static WINAPI BOOL tt_BaseGenerateAppCompatData(const WCHAR *ApplicationName,
         tt_set_last_error(err);
         return FALSE;
     }
-    if (pcbAppCompatData && !probe_write(pcbAppCompatData, sizeof(ULONG))) {
+    if (pcbAppCompatData && !tt_probe_write(pcbAppCompatData, sizeof(ULONG))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (pcbSxsData && !probe_write(pcbSxsData, sizeof(ULONG))) {
+    if (pcbSxsData && !tt_probe_write(pcbSxsData, sizeof(ULONG))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (pAppCompatData && !probe_write(pAppCompatData, sizeof(void *))) {
+    if (pAppCompatData && !tt_probe_write(pAppCompatData, sizeof(void *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (pSxsData && !probe_write(pSxsData, sizeof(void *))) {
+    if (pSxsData && !tt_probe_write(pSxsData, sizeof(void *))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -1274,10 +1225,10 @@ static WINAPI NTSTATUS tt_BaseQueryModuleData(const char *ModuleName,
     }
     if (DataBufferSize) {
         ULONG sz = 0;
-        if (!read_guest(DataBufferSize, &sz) || !probe_write(DataBufferSize, sizeof(ULONG))) {
+        if (!read_guest(DataBufferSize, &sz) || !tt_probe_write(DataBufferSize, sizeof(ULONG))) {
             return ST_ACCESS_VIOL_K32;
         }
-        if (DataBuffer && sz > 0 && !probe_write(DataBuffer, sz)) {
+        if (DataBuffer && sz > 0 && !tt_probe_write(DataBuffer, sz)) {
             return ST_ACCESS_VIOL_K32;
         }
     }
@@ -1316,7 +1267,7 @@ static WINAPI BOOL tt_BaseVerifyUnicodeString(const UNICODE_STRING *String)
             tt_set_last_error(ERR_INVALID_PARAM_K32);
             return FALSE;
         }
-        if (!probe_read(us.Buffer, us.Length)) {
+        if (!tt_probe_read(us.Buffer, us.Length)) {
             tt_set_last_error(ERR_NOACCESS_K32);
             return FALSE;
         }
@@ -1334,7 +1285,7 @@ static BOOL str_to_dynamic_unicode_string(UNICODE_STRING *UnicodeString, const c
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    if (!probe_write(UnicodeString, sizeof(UNICODE_STRING))) {
+    if (!tt_probe_write(UnicodeString, sizeof(UNICODE_STRING))) {
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
@@ -1406,7 +1357,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
 {
     SaveLastError save_le;
     if (!ActivationBlock) return ST_INVALID_PARAM_K32;
-    if (!probe_write(ActivationBlock, sizeof(void *))) return ST_ACCESS_VIOL_K32;
+    if (!tt_probe_write(ActivationBlock, sizeof(void *))) return ST_ACCESS_VIOL_K32;
     if ((Flags & ~3u) != 0) return ST_INVALID_PARAM_K32;
 
     HANDLE h_cur = nullptr;
@@ -1482,7 +1433,7 @@ static WINAPI NTSTATUS tt_BasepCheckAppCompat(HANDLE FileHandle,
         }
     }
     if (AppCompatData) {
-        if (!probe_write(AppCompatData, sizeof(void *))) return ST_ACCESS_VIOL_K32;
+        if (!tt_probe_write(AppCompatData, sizeof(void *))) return ST_ACCESS_VIOL_K32;
         write_guest(AppCompatData, (void *)nullptr);
     }
     return ST_SUCCESS_K32;
@@ -1516,16 +1467,16 @@ static WINAPI NTSTATUS tt_BasepCheckBadapp(HANDLE FileHandle,
             return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : ST_INVALID_PARAM_K32;
         }
     }
-    if ((SdbQueryAppCompatData && !probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
-        (SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
-        (SxsData && !probe_write(SxsData, sizeof(void *))) ||
-        (SxsDataSize && !probe_write(SxsDataSize, sizeof(ULONG))) ||
-        (FusionFlags && !probe_write(FusionFlags, sizeof(ULONG))) ||
-        (SomeFlag1 && !probe_write(SomeFlag1, sizeof(ULONG))) ||
-        (SomeFlag2 && !probe_write(SomeFlag2, sizeof(ULONG))) ||
-        (SomeFlag3 && !probe_write(SomeFlag3, sizeof(ULONG))) ||
-        (SomeFlag4 && !probe_write(SomeFlag4, sizeof(ULONG))) ||
-        (SomeFlag5 && !probe_write(SomeFlag5, sizeof(ULONG)))) {
+    if ((SdbQueryAppCompatData && !tt_probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
+        (SdbQueryAppCompatDataSize && !tt_probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
+        (SxsData && !tt_probe_write(SxsData, sizeof(void *))) ||
+        (SxsDataSize && !tt_probe_write(SxsDataSize, sizeof(ULONG))) ||
+        (FusionFlags && !tt_probe_write(FusionFlags, sizeof(ULONG))) ||
+        (SomeFlag1 && !tt_probe_write(SomeFlag1, sizeof(ULONG))) ||
+        (SomeFlag2 && !tt_probe_write(SomeFlag2, sizeof(ULONG))) ||
+        (SomeFlag3 && !tt_probe_write(SomeFlag3, sizeof(ULONG))) ||
+        (SomeFlag4 && !tt_probe_write(SomeFlag4, sizeof(ULONG))) ||
+        (SomeFlag5 && !tt_probe_write(SomeFlag5, sizeof(ULONG)))) {
         return ST_ACCESS_VIOL_K32;
     }
 
@@ -1591,7 +1542,7 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
             typedef void (WINAPI *ReleaseActCtx_t)(HANDLE);
             if (auto pRel = builtin_fn<ReleaseActCtx_t>(&s_rel_actctx, "kernel32", "ReleaseActCtx")) pRel(h_actctx);
         }
-        if (probe_write(ActivationBlock, sizeof(ActCtxActivationBlock))) {
+        if (tt_probe_write(ActivationBlock, sizeof(ActCtxActivationBlock))) {
             ActCtxActivationBlock zero_blk = {};
             memcpy(ActivationBlock, &zero_blk, sizeof(zero_blk));
         }
@@ -1655,12 +1606,12 @@ static WINAPI DWORD tt_CheckElevation(const WCHAR *ApplicationName,
     }
     if (pdwFlags) {
         DWORD fl = 0;
-        if (!read_guest(pdwFlags, &fl) || !probe_write(pdwFlags, sizeof(DWORD))) {
+        if (!read_guest(pdwFlags, &fl) || !tt_probe_write(pdwFlags, sizeof(DWORD))) {
             return ERR_NOACCESS_K32;
         }
     }
-    if (pdwRunLevel && !probe_write(pdwRunLevel, sizeof(DWORD))) return ERR_NOACCESS_K32;
-    if (pdwReason && !probe_write(pdwReason, sizeof(DWORD))) return ERR_NOACCESS_K32;
+    if (pdwRunLevel && !tt_probe_write(pdwRunLevel, sizeof(DWORD))) return ERR_NOACCESS_K32;
+    if (pdwReason && !tt_probe_write(pdwReason, sizeof(DWORD))) return ERR_NOACCESS_K32;
 
     if (pdwRunLevel) write_guest(pdwRunLevel, (DWORD)0);
     if (pdwReason) write_guest(pdwReason, (DWORD)0);
@@ -1672,7 +1623,7 @@ static WINAPI DWORD tt_CheckElevationEnabled(BOOL *pResult)
 {
     SaveLastError save_le;
     if (!pResult) return ERR_INVALID_PARAM_K32;
-    if (!probe_write(pResult, sizeof(BOOL))) return ERR_NOACCESS_K32;
+    if (!tt_probe_write(pResult, sizeof(BOOL))) return ERR_NOACCESS_K32;
     BOOL enabled = FALSE;
     write_guest(pResult, enabled);
     return ERR_SUCCESS_K32;
@@ -1702,7 +1653,7 @@ static WINAPI void tt_FreeLSCallback(void *cb)
         }
     }
     if (owned) {
-        if (probe_write(cb, sizeof(LsCallbackDesc))) {
+        if (tt_probe_write(cb, sizeof(LsCallbackDesc))) {
             LsCallbackDesc zero_desc = {};
             memcpy(cb, &zero_desc, sizeof(zero_desc));
         }
@@ -1864,7 +1815,7 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
 {
     SaveLastError save_le;
     if (!pAddress || !pOutInfo) return E_INVALIDARG;
-    if (!probe_write(pOutInfo, sizeof(void *))) {
+    if (!tt_probe_write(pOutInfo, sizeof(void *))) {
         return hr_from_win32_k32(ERR_NOACCESS_K32);
     }
 
@@ -2294,7 +2245,7 @@ static WINAPI ULONG tt_BaseIsDosApplication(const UNICODE_STRING *pathName, NTST
     UNICODE_STRING us = {};
     if (!pathName || !read_guest(pathName, &us) || (us.Length & 1u) || us.Length < 8 || !us.Buffer) return 0;
     WCHAR ext[4];
-    if (!probe_read((const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext)) return 0;
+    if (!tt_probe_read((const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext)) return 0;
     memcpy(ext, (const BYTE *)us.Buffer + us.Length - sizeof ext, sizeof ext);
     if (ext[0] != '.') return 0;
     char e[4] = {};

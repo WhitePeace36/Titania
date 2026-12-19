@@ -8,6 +8,8 @@
  * SCARD_IO_REQUEST data globals (g_rgSCardT0Pci, g_rgSCardT1Pci, g_rgSCardRawPci).
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "com.h"
 
 #include <errno.h>
@@ -119,26 +121,14 @@ struct SCARD_ATRMASK_ {
 
 static bool read_ansi_str(LPCSTR s, std::string &out, size_t max_len = 4096)
 {
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &len)) return false;
-    out.assign(s, len);
-    return true;
+    return tt_read_guest_astr(s, out, max_len);
 }
 
 static bool read_wide_to_utf8(LPCWSTR s, std::string &out, size_t max_len = 4096)
 {
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_len, &len)) return false;
-    if (len == 0) {
-        out.clear();
-        return true;
-    }
-    int need = tt_utf16_to_utf8(s, (int)len, nullptr, 0);
-    if (need < 0) return false;
-    out.resize((size_t)need);
-    if (need > 0) tt_utf16_to_utf8(s, (int)len, out.data(), need);
+    std::u16string w;
+    if (!tt_read_guest_wstr(s, w, max_len)) return false;
+    out = tt_u16_to_utf8(w);
     return true;
 }
 
@@ -174,16 +164,6 @@ static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
         p += len + 1;
     }
     return false;
-}
-
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    int need = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
-    if (need <= 0) return {};
-    std::u16string out((size_t)need, 0);
-    tt_utf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)out.data(), need);
-    return out;
 }
 
 static bool is_pnp_notification(const std::string &name)
@@ -372,7 +352,7 @@ static LONG write_multi_string_w(SCARDCONTEXT_ ctx, const std::vector<std::strin
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
     std::vector<WCHAR> buf;
     for (const auto &s : items) {
-        std::u16string w = utf8_to_u16(s);
+        std::u16string w = tt_utf8_to_u16(s);
         for (char16_t ch : w) buf.push_back((WCHAR)ch);
         buf.push_back(0);
     }
@@ -444,7 +424,7 @@ static LONG write_single_string_a(SCARDCONTEXT_ ctx, const std::string &s, LPSTR
 static LONG write_single_string_w(SCARDCONTEXT_ ctx, const std::string &s, LPWSTR dst, LPDWORD pcch)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return SCARD_E_INVALID_PARAMETER_;
-    std::u16string w = utf8_to_u16(s);
+    std::u16string w = tt_utf8_to_u16(s);
     size_t bytes = 0;
     if (w.size() >= (size_t)SCARD_AUTOALLOCATE_ - 1 ||
         __builtin_mul_overflow(w.size() + 1, sizeof(WCHAR), &bytes))

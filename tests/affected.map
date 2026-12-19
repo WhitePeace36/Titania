@@ -4663,3 +4663,16 @@ src/loader_builtin.cpp    ^wave_1256_misc_tail_fixes\b
 src/tab.cpp               ^wave_1256_misc_tail_fixes\b
 src/gdi_text.cpp          ^wave_1256_misc_tail_fixes\b
 src/kernel32_ext.cpp      ^wave_1256_misc_tail_fixes\b
+# wave_1257_unify_probe_utf: unified guest_probe.h and str_conv.h probing & UTF-8/UTF-16 surrogate pairs
+tests/wave_1257_unify_probe_utf.c ^wave_1257_unify_probe_utf\b
+src/guest_probe.h         ^wave_1257_unify_probe_utf\b
+src/str_conv.h            ^wave_1257_unify_probe_utf\b
+src/wldap32.cpp           ^wave_1257_unify_probe_utf\b
+src/netapi32.cpp          ^wave_1257_unify_probe_utf\b
+src/odbc32.cpp            ^wave_1257_unify_probe_utf\b
+src/rstrtmgr.cpp          ^wave_1257_unify_probe_utf\b
+src/kernel32_p3_ext.cpp   ^wave_1257_unify_probe_utf\b
+src/winrt_classes_ext.cpp ^wave_1257_unify_probe_utf\b
+src/cryptnet.cpp          ^wave_1257_unify_probe_utf\b
+src/p3_nobuiltin_c.cpp    ^wave_1257_unify_probe_utf\b
+src/dmusic.cpp            ^wave_1257_unify_probe_utf\b

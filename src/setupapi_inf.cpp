@@ -19,6 +19,8 @@
  * on these. Strings are UTF-16 inside; the A functions convert with the ANSI code page.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "msi.h"
 #include "cab.h"
 #include "com_server.h"
@@ -43,15 +45,7 @@ using msi::wc;
 using msi::u8;
 
 typedef HANDLE HKEY;
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-
 namespace {
-
-static void raise_av(bool write, const void *addr)
-{
-    ULONG_PTR info[2] = { write ? 1u : 0u, (ULONG_PTR)addr };
-    tt_RaiseException(0xC0000005u, 0, 2, info);
-}
 
 /* ------------------------------------------------------------------ constants */
 
@@ -2974,22 +2968,13 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallA(void *h, const char *section, c
 
 constexpr size_t MAX_SETUP_STR = 32768;
 
-bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars)
-{
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out.assign((const char16_t *)s, len);
-    return true;
-}
+bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars) { return tt_read_guest_wstr(s, out, max_chars); }
 
 bool probe_astr_in(const char *s, ustr &out, size_t max_chars)
 {
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &len) || len >= max_chars) return false;
-    std::string tmp(s, len);
-    out = ansi_to_u16(tmp.c_str());
+    std::string tmp;
+    if (!tt_read_guest_astr(s, tmp, max_chars)) return false;
+    out = tt_acp_to_u16(tmp);
     return true;
 }
 
@@ -6398,16 +6383,6 @@ ustr hex8_u16(uint32_t v)
     return r;
 }
 
-ustr utf8_to_u16(const char *s)
-{
-    if (!s || !*s) return ustr();
-    WCHAR *w = tt_u2w(s, -1);
-    if (!w) return ustr();
-    ustr r = wz(w);
-    free(w);
-    return r;
-}
-
 void remove_tree_under_repo(const ustr &dir)
 {
     ustr repo = fold(system_dir() + u"\\DriverStore\\FileRepository\\");
@@ -6418,7 +6393,7 @@ void remove_tree_under_repo(const ustr &dir)
         struct dirent *de;
         while ((de = readdir(d))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            ustr child = dir + u"\\" + utf8_to_u16(de->d_name);
+            ustr child = dir + u"\\" + tt_utf8_to_u16(de->d_name);
             if (strchr(de->d_name, '\\') || child.back() == u'.' || child.back() == u' ') continue;   /* as a Win32 path: elsewhere */
             char *uc = tt_win_to_unix(u8(child).c_str());
             struct stat st;
@@ -6478,7 +6453,7 @@ bool driver_store_find_pkg(const ustr &inf_path_in, WORD arch, ustr &staged_inf_
             struct dirent *de;
             while ((de = readdir(d))) {
                 if (de->d_name[0] == '.') continue;
-                ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
+                ustr sub = repo + u"\\" + tt_utf8_to_u16(de->d_name);
                 ustr try_inf = sub + u"\\" + base;
                 std::string other;
                 DWORD dummy = 0;
@@ -6525,7 +6500,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                 struct dirent *de;
                 while ((de = readdir(d))) {
                     if (de->d_name[0] == '.') continue;
-                    ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
+                    ustr sub = repo + u"\\" + tt_utf8_to_u16(de->d_name);
                     char *usub = tt_win_to_unix(u8(sub).c_str());
                     if (usub) {
                         if (DIR *sd = opendir(usub)) {
@@ -6535,7 +6510,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                                 if (fn.size() > 4 && !strcasecmp(fn.c_str() + fn.size() - 4, ".inf")) {
                                     std::string other;
                                     DWORD dummy = 0;
-                                    if (read_file(sub + u"\\" + utf8_to_u16(sde->d_name), other, dummy) && other == data) {
+                                    if (read_file(sub + u"\\" + tt_utf8_to_u16(sde->d_name), other, dummy) && other == data) {
                                         to_rm.push_back(sub);
                                         break;
                                     }
@@ -6747,7 +6722,7 @@ static std::vector<ustr> collect_driver_store_infs()
         struct dirent *de;
         while ((de = readdir(d))) {
             if (de->d_name[0] == '.') continue;
-            ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
+            ustr sub = repo + u"\\" + tt_utf8_to_u16(de->d_name);
             char *usub = tt_win_to_unix(u8(sub).c_str());
             if (!usub) continue;
             if (DIR *sd = opendir(usub)) {
@@ -6758,7 +6733,7 @@ static std::vector<ustr> collect_driver_store_infs()
                     if (fn.size() >= 4) {
                         std::string ext = fn.substr(fn.size() - 4);
                         for (char &ch : ext) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
-                        if (ext == ".inf") out.push_back(sub + u"\\" + utf8_to_u16(fn.c_str()));
+                        if (ext == ".inf") out.push_back(sub + u"\\" + tt_utf8_to_u16(fn.c_str()));
                     }
                 }
                 closedir(sd);
@@ -7688,7 +7663,7 @@ WINAPI BOOL tt_GetNewInfName(const WCHAR *dir, BOOL pnf, WCHAR *out_name, DWORD 
     for (unsigned i = 0; i < 10000; i++) {
         char nm[32];
         snprintf(nm, sizeof(nm), "oem%u", i);
-        ustr cand = join(d, utf8_to_u16(nm) + ext);
+        ustr cand = join(d, tt_utf8_to_u16(nm) + ext);
         if (!exists(cand)) {
             if (cand.size() + 1 > out_size) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
             memcpy(out_name, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
@@ -8037,15 +8012,15 @@ static DWORD alloc_text_log_section(DWORD flags, uint64_t *token_out)
 static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)
 {
     ustr s;
-    if (name && !probe_wstr_in(name, s)) { raise_av(false, name); return FALSE; }
-    if (inf && !probe_wstr_in(inf, s)) { raise_av(false, inf); return FALSE; }
+    if (name && !probe_wstr_in(name, s)) { tt_raise_av(false, name); return FALSE; }
+    if (inf && !probe_wstr_in(inf, s)) { tt_raise_av(false, inf); return FALSE; }
     return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCreateTextLogSectionA(const char *name, DWORD flags, const char *inf, uint64_t *token_out)
 {
     ustr s;
-    if (name && !probe_astr_in(name, s)) { raise_av(false, name); return FALSE; }
-    if (inf && !probe_astr_in(inf, s)) { raise_av(false, inf); return FALSE; }
+    if (name && !probe_astr_in(name, s)) { tt_raise_av(false, name); return FALSE; }
+    if (inf && !probe_astr_in(inf, s)) { tt_raise_av(false, inf); return FALSE; }
     return alloc_text_log_section(flags, token_out);
 }
 static WINAPI DWORD tt_pSetupCloseTextLogSection(uint64_t token, DWORD status)
@@ -8243,16 +8218,16 @@ static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *sign
 static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx)
 {
     (void)ctx;
-    if (!cb || !tt_mem_readable(cb, 1)) { raise_av(false, cb); return ERR_INVALID_PARAMETER; }
+    if (!cb || !tt_mem_readable(cb, 1)) { tt_raise_av(false, cb); return ERR_INVALID_PARAMETER; }
     return 0;
 }
 static BOOL pnp_drp_query_false(const WCHAR *path, BOOL *out)
 {
     if (!path) { set_error(0); return TRUE; }
     ustr s;
-    if (!probe_wstr_in(path, s)) { raise_av(false, path); return FALSE; }
+    if (!probe_wstr_in(path, s)) { tt_raise_av(false, path); return FALSE; }
     if (out) {
-        if (!tt_mem_writable(out, sizeof(BOOL))) { raise_av(true, out); return FALSE; }
+        if (!tt_mem_writable(out, sizeof(BOOL))) { tt_raise_av(true, out); return FALSE; }
         *out = FALSE;
     }
     set_error(0);
@@ -8406,7 +8381,7 @@ static WINAPI BOOL tt_pSetupShouldDeviceBeExcluded(const WCHAR *hwid, void *hinf
 static WINAPI DWORD tt_pSetupUninstallCatalog(const WCHAR *cat_name)
 {
     ustr s;
-    if (!cat_name || !probe_wstr_in(cat_name, s)) { raise_av(false, cat_name); return ERR_INVALID_PARAMETER; }
+    if (!cat_name || !probe_wstr_in(cat_name, s)) { tt_raise_av(false, cat_name); return ERR_INVALID_PARAMETER; }
     return 0u;
 }
 

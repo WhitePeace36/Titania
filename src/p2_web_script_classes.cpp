@@ -19,6 +19,8 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "com.h"
 #include "oleauto.h"
 #include "oaidl.h"
@@ -336,25 +338,8 @@ static VarBox adopt_var(VARIANT v)
     return std::make_shared<VarHolder>(v);
 }
 
-static inline bool probe_com_vtable(const void *p, size_t min_slots)
-{
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, p, sizeof(void *));
-    if (!vtbl) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(min_slots, sizeof(void *), &bytes) || !tt_mem_readable(vtbl, bytes)) return false;
-    const void *const *slots = static_cast<const void *const *>(vtbl);
-    for (size_t i = 0; i < min_slots; i++) {
-        if (!slots[i]) return false;
-    }
-    return true;
-}
-
-static inline bool probe_com_ptr(const void *p)
-{
-    return probe_com_vtable(p, 3);
-}
+static inline bool probe_com_vtable(const void *p, size_t min_slots) { return tt_probe_com_iface(p, min_slots, true); }
+static inline bool probe_com_ptr(const void *p) { return tt_probe_com_iface(p, 3, true); }
 
 static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 {
@@ -372,55 +357,14 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 
 static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true)
 {
-    out->clear();
-    if (!s) return allow_null;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, kMaxGuestStr, &len) || len >= kMaxGuestStr) return false;
-    out->assign(reinterpret_cast<const char16_t *>(s), len);
-    return true;
+    return out && tt_read_guest_wstr(s, *out, kMaxGuestStr, allow_null);
 }
 
 static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
 {
-    out->clear();
-    if (n == 0) return true;
-    if (!s) return false;
     if (n == -1) return safe_read_wstr(s, out, false);
-    if (n < 0) return false;
-    if ((size_t)n > kMaxGuestStr) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return false;
-    if (!tt_mem_readable(s, bytes)) return false;
-    out->assign(reinterpret_cast<const char16_t *>(s), (size_t)n);
-    return true;
-}
-
-static std::string u16_to_utf8(const std::u16string &w)
-{
-    if (w.empty()) return std::string();
-    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(w.data()), (int)w.size());
-    if (!u) return std::string();
-    std::string r(u);
-    free(u);
-    return r;
-}
-
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    if (s.empty()) return std::u16string();
-    WCHAR *w = tt_u2w(s.data(), (int)s.size());
-    if (!w) return std::u16string();
-    std::u16string r(reinterpret_cast<const char16_t *>(w), tt_wcslen(w));
-    free(w);
-    return r;
-}
-
-static std::u16string ascii_to_u16(const char *s)
-{
-    std::u16string r;
-    if (!s) return r;
-    while (*s) r.push_back((char16_t)(unsigned char)*s++);
-    return r;
+    if (n < 0 || !out) return false;
+    return tt_read_guest_wstr_n(s, (size_t)n, *out, kMaxGuestStr);
 }
 
 static BSTR alloc_bstr(const std::u16string &w)
@@ -437,7 +381,7 @@ static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
 
 static BSTR alloc_bstr_utf8(const std::string &s)
 {
-    std::u16string w = utf8_to_u16(s);
+    std::u16string w = tt_utf8_to_u16(s);
     return alloc_bstr(w);
 }
 
@@ -743,7 +687,7 @@ public:
     HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
     {
         if (!ppTI || !tt_mem_writable(ppTI, sizeof(void *))) return E_POINTER;
-        *ppTI = new (std::nothrow) CoclassTypeInfoObj(*clsid_, ascii_to_u16(name_));
+        *ppTI = new (std::nothrow) CoclassTypeInfoObj(*clsid_, tt_ascii_to_u16(name_));
         return *ppTI ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -1732,7 +1676,7 @@ class FileTextStreamObj final : public ITextStream_ {
             ptr = w.data();
             total = w.size() * 2;
         } else {
-            raw = u16_to_utf8(w);
+            raw = tt_u16_to_utf8(w);
             ptr = raw.data();
             total = raw.size();
         }
@@ -3385,7 +3329,7 @@ public:
         uint32_t id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
         char buf[32];
         snprintf(buf, sizeof buf, "rad%05X.tmp", (unsigned)(id & 0xFFFFFu));
-        *pbstrResult = alloc_bstr(ascii_to_u16(buf));
+        *pbstrResult = alloc_bstr(tt_ascii_to_u16(buf));
         return *pbstrResult ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DriveExists(BSTR DriveSpec, VARIANT_BOOL *pfExists) override
@@ -3760,7 +3704,7 @@ public:
                 { "AppData",           0x001A },
             };
             for (const auto &e : kMap) {
-                items_.push_back({ ascii_to_u16(e.name), query_csidl(e.csidl) });
+                items_.push_back({ tt_ascii_to_u16(e.name), query_csidl(e.csidl) });
             }
         }
     }
@@ -3790,7 +3734,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshCollection_, ascii_to_u16("IWshCollection"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshCollection_, tt_ascii_to_u16("IWshCollection"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -3910,7 +3854,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshEnvironment_, ascii_to_u16("IWshEnvironment"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshEnvironment_, tt_ascii_to_u16("IWshEnvironment"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -4022,7 +3966,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshExec_, ascii_to_u16("IWshExec"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshExec_, tt_ascii_to_u16("IWshExec"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -4123,7 +4067,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShortcut_, ascii_to_u16("IWshShortcut"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShortcut_, tt_ascii_to_u16("IWshShortcut"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -4271,7 +4215,7 @@ public:
             int idx = 0;
             std::u16string ip = icon;
             if (comma != std::u16string::npos) {
-                std::string num = u16_to_utf8(icon.substr(comma + 1));
+                std::string num = tt_u16_to_utf8(icon.substr(comma + 1));
                 idx = (int)strtol(num.c_str(), nullptr, 10);
                 ip = icon.substr(0, comma);
             }
@@ -4364,7 +4308,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShell3_, ascii_to_u16("IWshShell3"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShell3_, tt_ascii_to_u16("IWshShell3"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -4853,7 +4797,7 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshNetwork2_, ascii_to_u16("IWshNetwork2"), 4 /* TKIND_DISPATCH */);
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshNetwork2_, tt_ascii_to_u16("IWshNetwork2"), 4 /* TKIND_DISPATCH */);
         return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -5345,9 +5289,9 @@ class RegExpObj final : public IRegExp2_ {
 
         if (pat_u16.size() > 4096 || src_u16.size() > (1u << 20)) return E_INVALIDARG;
 
-        std::string src = u16_to_utf8(src_u16);
+        std::string src = tt_u16_to_utf8(src_u16);
         if (out_src_utf8) *out_src_utf8 = src;
-        std::string ere = js_regex_to_posix_ere(u16_to_utf8(pat_u16));
+        std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat_u16));
 
         regex_t re;
         int cflags = REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0);
@@ -5369,7 +5313,7 @@ class RegExpObj final : public IRegExp2_ {
             size_t m_end   = off + (size_t)pmatch[0].rm_eo;
 
             MatchRecord rec;
-            rec.value = utf8_to_u16(src.substr(m_start, m_end - m_start));
+            rec.value = tt_utf8_to_u16(src.substr(m_start, m_end - m_start));
             rec.first_index = (LONG)utf8_to_u16_len(src.data(), m_start);
             rec.length = (LONG)rec.value.size();
             for (size_t g = 1; g <= nsub; g++) {
@@ -5378,7 +5322,7 @@ class RegExpObj final : public IRegExp2_ {
                     sm.matched = true;
                     size_t gs = off + (size_t)pmatch[g].rm_so;
                     size_t ge = off + (size_t)pmatch[g].rm_eo;
-                    sm.value = utf8_to_u16(src.substr(gs, ge - gs));
+                    sm.value = tt_utf8_to_u16(src.substr(gs, ge - gs));
                 }
                 rec.submatches.push_back(std::move(sm));
             }
@@ -5619,7 +5563,7 @@ public:
             *pDestString = alloc_bstr(src);
             return *pDestString ? S_OK : E_OUTOFMEMORY;
         }
-        std::string repl_utf8 = u16_to_utf8(repl);
+        std::string repl_utf8 = tt_u16_to_utf8(repl);
         std::string out;
         auto append_capped = [&](const char *data, size_t n) -> bool {
             if (n > kMaxReplaceOut - out.size()) return false;
@@ -5645,7 +5589,7 @@ public:
                     else if (n >= '1' && n <= '9') {
                         size_t gi = (size_t)(n - '1');
                         if (gi < matches[i].submatches.size() && matches[i].submatches[gi].matched) {
-                            std::string gv = u16_to_utf8(matches[i].submatches[gi].value);
+                            std::string gv = tt_u16_to_utf8(matches[i].submatches[gi].value);
                             if (!append_capped(gv.data(), gv.size())) return E_OUTOFMEMORY;
                         }
                     } else {
@@ -5667,7 +5611,7 @@ public:
 
 static bool eval_simple_expr(const std::u16string &expr_u16, VARIANT *out)
 {
-    std::string s = u16_to_utf8(expr_u16);
+    std::string s = tt_u16_to_utf8(expr_u16);
     size_t a = 0, b = s.size();
     while (a < b && isspace((unsigned char)s[a])) a++;
     while (b > a && isspace((unsigned char)s[b - 1])) b--;
@@ -5957,7 +5901,7 @@ public:
     {
         const char *const *names = dispatch_methods();
         for (int i = 0; i < 7; i++) {
-            if (script_ieq(nm, ascii_to_u16(names[i]))) return i;
+            if (script_ieq(nm, tt_ascii_to_u16(names[i]))) return i;
         }
         return -1;
     }
@@ -6021,7 +5965,7 @@ public:
         if (idx < 0 || idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
         if (max_n > 0) {
             if (!tt_mem_writable(rg, sizeof(BSTR))) return E_INVALIDARG;
-            rg[0] = alloc_bstr(ascii_to_u16(dispatch_methods()[idx]));
+            rg[0] = alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx]));
             *cnt = 1;
         }
         return S_OK;
@@ -6055,7 +5999,7 @@ public:
         }
         int idx = (int)(memid - 0x60000000);
         if (idx < 0 || idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
-        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(ascii_to_u16(dispatch_methods()[idx]));
+        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = alloc_bstr(tt_ascii_to_u16(dispatch_methods()[idx]));
         return S_OK;
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *p1, BSTR *p2, WORD *p3) override
@@ -7361,7 +7305,7 @@ public:
                         }
                         for (size_t k = 0; k < args.size(); k++) {
                             char ib[32]; snprintf(ib, sizeof ib, "%zu", k);
-                            aobj->set_member(ascii_to_u16(ib), args[k], false, false, false, {}, false);
+                            aobj->set_member(tt_ascii_to_u16(ib), args[k], false, false, false, {}, false);
                         }
                         VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)args.size();
                         aobj->set_member(u"length", lv, false, false, false, {}, false);
@@ -8347,13 +8291,13 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
         long long x = (v.vt == VT_I1) ? v.cVal : (v.vt == VT_I2) ? v.iVal :
                       (v.vt == VT_I4) ? v.lVal : (v.vt == VT_I8) ? v.llVal : v.intVal;
         char buf[64]; snprintf(buf, sizeof buf, "%lld", x);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case VT_UI1: case VT_UI2: case VT_UI4: case VT_UI8: case VT_UINT: {
         unsigned long long x = (v.vt == VT_UI1) ? v.bVal : (v.vt == VT_UI2) ? v.uiVal :
                                (v.vt == VT_UI4) ? v.ulVal : (v.vt == VT_UI8) ? v.ullVal : v.uintVal;
         char buf[64]; snprintf(buf, sizeof buf, "%llu", x);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case VT_R4: case VT_R8: {
         double d = (v.vt == VT_R4) ? (double)v.fltVal : v.dblVal;
@@ -8362,15 +8306,15 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
         if (d == 0.0) return u"0";
         if (fabs(d) < 1e15 && floor(d) == d) {
             char buf[64]; snprintf(buf, sizeof buf, "%.0f", d);
-            return ascii_to_u16(buf);
+            return tt_ascii_to_u16(buf);
         }
         char buf[64]; snprintf(buf, sizeof buf, "%.15g", d);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case VT_CY: {
         double d = (double)v.cyVal.int64 / 10000.0;
         char buf[64]; snprintf(buf, sizeof buf, "%.15g", d);
-        return ascii_to_u16(buf);
+        return tt_ascii_to_u16(buf);
     }
     case VT_DATE: {
         auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
@@ -8424,7 +8368,7 @@ static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth 
     case VT_BSTR: {
         std::u16string us;
         if (v.bstrVal) safe_read_wstr(v.bstrVal, &us, true);
-        std::string s = u16_to_utf8(script_trim(us));
+        std::string s = tt_u16_to_utf8(script_trim(us));
         if (s.empty()) { *out = vbs ? NAN : 0.0; return !vbs; }
         if (!vbs) {
             if (s == "Infinity" || s == "+Infinity") { *out = INFINITY; return true; }
@@ -8751,7 +8695,7 @@ static double ole_date_to_linear_days(double dt)
 
 static bool script_parse_number(const std::u16string &t, VARIANT *out, bool is_vbs)
 {
-    std::string s = u16_to_utf8(t);
+    std::string s = tt_u16_to_utf8(t);
     if (s.empty()) return false;
     if (is_vbs && s.size() >= 2 && s[0] == '&') {
         if (s.size() >= 3 && (s[1] == 'h' || s[1] == 'H')) {
@@ -9059,7 +9003,7 @@ static ScriptDispatchObj *script_make_js_regexp(const std::shared_ptr<ScriptRunt
         else { if (out_hr) *out_hr = (HRESULT)0x800A1399u; return nullptr; }
     }
     if (pat.size() > 4096) { if (out_hr) *out_hr = (HRESULT)0x800A1399u; return nullptr; }
-    std::string ere = js_regex_to_posix_ere(u16_to_utf8(pat));
+    std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat));
     regex_t re;
     if (regcomp(&re, ere.c_str(), REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0)) != 0) {
         if (out_hr) *out_hr = (HRESULT)0x800A1399u;
@@ -9091,13 +9035,13 @@ struct JsReMatchInfo {
 static size_t script_utf8_off_to_u16(const std::string &u8, size_t boff)
 {
     if (boff > u8.size()) boff = u8.size();
-    return utf8_to_u16(u8.substr(0, boff)).size();
+    return tt_utf8_to_u16(u8.substr(0, boff)).size();
 }
 
 static size_t script_u16_off_to_utf8(const std::u16string &s, size_t uoff)
 {
     if (uoff > s.size()) uoff = s.size();
-    return u16_to_utf8(s.substr(0, uoff)).size();
+    return tt_u16_to_utf8(s.substr(0, uoff)).size();
 }
 
 static void script_update_regexp_statics(const std::shared_ptr<ScriptRuntimeState> &st,
@@ -9171,13 +9115,13 @@ static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
 {
     out = JsReMatchInfo{};
     if (start_u16 > input.size()) return S_OK;
-    std::string ere = js_regex_to_posix_ere(u16_to_utf8(pat));
+    std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat));
     regex_t re;
     if (regcomp(&re, ere.c_str(), REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0)) != 0)
         return (HRESULT)0x800A1399u;
     size_t nsub = re.re_nsub > 32 ? 32 : re.re_nsub;
     std::vector<regmatch_t> pm(nsub + 1);
-    std::string u8 = u16_to_utf8(input);
+    std::string u8 = tt_u16_to_utf8(input);
     size_t boff = script_u16_off_to_utf8(input, start_u16);
     int eflags = (boff > 0 && !(ml && u8[boff - 1] == '\n')) ? REG_NOTBOL : 0;
     if (regexec(&re, u8.c_str() + boff, nsub + 1, pm.data(), eflags) == 0 && pm[0].rm_so >= 0) {
@@ -9187,7 +9131,7 @@ static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
         out.groups.reserve(nsub + 1);
         for (size_t k = 0; k <= nsub; k++) {
             if (pm[k].rm_so >= 0 && pm[k].rm_eo >= pm[k].rm_so) {
-                out.groups.push_back({ true, utf8_to_u16(u8.substr(boff + (size_t)pm[k].rm_so, (size_t)(pm[k].rm_eo - pm[k].rm_so))) });
+                out.groups.push_back({ true, tt_utf8_to_u16(u8.substr(boff + (size_t)pm[k].rm_so, (size_t)(pm[k].rm_eo - pm[k].rm_so))) });
             } else {
                 out.groups.push_back({ false, u"" });
             }
@@ -9199,7 +9143,7 @@ static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
 
 static std::u16string script_uri_encode(const std::u16string &in, bool is_comp)
 {
-    std::string utf8 = u16_to_utf8(in);
+    std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
     out.reserve(utf8.size() * 2);
     static const char *hex = "0123456789ABCDEF";
@@ -9212,12 +9156,12 @@ static std::u16string script_uri_encode(const std::u16string &in, bool is_comp)
         if (safe) out.push_back((char)c);
         else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
     }
-    return utf8_to_u16(out);
+    return tt_utf8_to_u16(out);
 }
 
 static std::u16string script_uri_decode(const std::u16string &in)
 {
-    std::string utf8 = u16_to_utf8(in);
+    std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
     out.reserve(utf8.size());
     auto hv = [](char c) -> int {
@@ -9237,7 +9181,7 @@ static std::u16string script_uri_decode(const std::u16string &in)
         }
         out.push_back(utf8[i]);
     }
-    return utf8_to_u16(out);
+    return tt_utf8_to_u16(out);
 }
 
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
@@ -9288,7 +9232,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     case JSB_PARSEINT: {
         if (!out) return S_OK;
-        std::string s = u16_to_utf8(script_trim(arg_str(0)));
+        std::string s = tt_u16_to_utf8(script_trim(arg_str(0)));
         int radix = args.size() >= 2 ? script_to_int32(arg_num(1, 0.0)) : 0;
         if (radix != 0 && (radix < 2 || radix > 36)) { script_set_number(out, NAN); return S_OK; }
         size_t p = 0; bool neg = false;
@@ -9312,7 +9256,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_PARSEFLOAT: {
         if (!out) return S_OK;
-        std::string s = u16_to_utf8(script_trim(arg_str(0)));
+        std::string s = tt_u16_to_utf8(script_trim(arg_str(0)));
         if (s.rfind("Infinity", 0) == 0 || s.rfind("+Infinity", 0) == 0) { script_set_number(out, INFINITY); return S_OK; }
         if (s.rfind("-Infinity", 0) == 0) { script_set_number(out, -INFINITY); return S_OK; }
         char *end = nullptr;
@@ -9481,7 +9425,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         } else {
             for (size_t i = 0; i < args.size(); i++) {
                 char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
-                a->set_member(ascii_to_u16(ib), args[i], false);
+                a->set_member(tt_ascii_to_u16(ib), args[i], false);
             }
             script_arr_set_len(a, args.size());
         }
@@ -9669,7 +9613,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 for (size_t i = 0; i < al && i < 256; i++) {
                     char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
                     VARIANT ev; tt_VariantInit(&ev);
-                    a->get_member(ascii_to_u16(ib), &ev);
+                    a->get_member(tt_ascii_to_u16(ib), &ev);
                     call_args.push_back(ev);
                 }
                 a->Release();
@@ -9711,7 +9655,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t len = script_arr_len(a);
         for (const auto &v : args) {
             char ib[32]; snprintf(ib, sizeof ib, "%zu", len++);
-            a->set_member(ascii_to_u16(ib), v, false);
+            a->set_member(tt_ascii_to_u16(ib), v, false);
         }
         script_arr_set_len(a, len);
         a->Release();
@@ -9725,7 +9669,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (len > 0) {
             len--;
             char ib[32]; snprintf(ib, sizeof ib, "%zu", len);
-            std::u16string k = ascii_to_u16(ib);
+            std::u16string k = tt_ascii_to_u16(ib);
             if (out) a->get_member(k, out);
             a->delete_member(k);
             script_arr_set_len(a, len);
@@ -9745,12 +9689,12 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 snprintf(ib1, sizeof ib1, "%zu", i);
                 snprintf(ib0, sizeof ib0, "%zu", i - 1);
                 VARIANT v; tt_VariantInit(&v);
-                if (a->get_member(ascii_to_u16(ib1), &v)) a->set_member(ascii_to_u16(ib0), v, false);
-                else a->delete_member(ascii_to_u16(ib0));
+                if (a->get_member(tt_ascii_to_u16(ib1), &v)) a->set_member(tt_ascii_to_u16(ib0), v, false);
+                else a->delete_member(tt_ascii_to_u16(ib0));
                 tt_VariantClear(&v);
             }
             char ibl[32]; snprintf(ibl, sizeof ibl, "%zu", lim - 1);
-            a->delete_member(ascii_to_u16(ibl));
+            a->delete_member(tt_ascii_to_u16(ibl));
             script_arr_set_len(a, len - 1);
         }
         a->Release();
@@ -9766,12 +9710,12 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             snprintf(s1, sizeof s1, "%zu", i - 1);
             snprintf(s2, sizeof s2, "%zu", i - 1 + add);
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(ascii_to_u16(s1), &v)) a->set_member(ascii_to_u16(s2), v, false);
+            if (a->get_member(tt_ascii_to_u16(s1), &v)) a->set_member(tt_ascii_to_u16(s2), v, false);
             tt_VariantClear(&v);
         }
         for (size_t i = 0; i < add; i++) {
             char s2[32]; snprintf(s2, sizeof s2, "%zu", i);
-            a->set_member(ascii_to_u16(s2), args[i], false);
+            a->set_member(tt_ascii_to_u16(s2), args[i], false);
         }
         script_arr_set_len(a, len + add);
         a->Release();
@@ -9794,7 +9738,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (i > 0) res.append(sep);
             char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(ascii_to_u16(ib), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL)
+            if (a->get_member(tt_ascii_to_u16(ib), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL)
                 res.append(script_to_string(v, false));
             tt_VariantClear(&v);
         }
@@ -9818,7 +9762,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         for (int64_t i = s; i < e && a && n < SCRIPT_ARR_LOOP_CAP; i++) {
             char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)i); snprintf(dk, sizeof dk, "%zu", n++);
             VARIANT v; tt_VariantInit(&v);
-            if (a->get_member(ascii_to_u16(sk), &v)) r->set_member(ascii_to_u16(dk), v, false);
+            if (a->get_member(tt_ascii_to_u16(sk), &v)) r->set_member(tt_ascii_to_u16(dk), v, false);
             tt_VariantClear(&v);
         }
         script_arr_set_len(r, n);
@@ -9834,10 +9778,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         for (size_t i = 0; i < half; i++) {
             char k1[32], k2[32]; snprintf(k1, sizeof k1, "%zu", i); snprintf(k2, sizeof k2, "%zu", len - 1 - i);
             VARIANT v1, v2; tt_VariantInit(&v1); tt_VariantInit(&v2);
-            bool h1 = a->get_member(ascii_to_u16(k1), &v1);
-            bool h2 = a->get_member(ascii_to_u16(k2), &v2);
-            if (h2) a->set_member(ascii_to_u16(k1), v2, false); else a->delete_member(ascii_to_u16(k1));
-            if (h1) a->set_member(ascii_to_u16(k2), v1, false); else a->delete_member(ascii_to_u16(k2));
+            bool h1 = a->get_member(tt_ascii_to_u16(k1), &v1);
+            bool h2 = a->get_member(tt_ascii_to_u16(k2), &v2);
+            if (h2) a->set_member(tt_ascii_to_u16(k1), v2, false); else a->delete_member(tt_ascii_to_u16(k1));
+            if (h1) a->set_member(tt_ascii_to_u16(k2), v1, false); else a->delete_member(tt_ascii_to_u16(k2));
             tt_VariantClear(&v1); tt_VariantClear(&v2);
         }
         if (out) { a->AddRef(); out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a); }
@@ -9855,7 +9799,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             for (size_t i = 0; i < sl && n < SCRIPT_ARR_LOOP_CAP; i++) {
                 char sk[32], dk[32]; snprintf(sk, sizeof sk, "%zu", i); snprintf(dk, sizeof dk, "%zu", n++);
                 VARIANT v; tt_VariantInit(&v);
-                if (src->get_member(ascii_to_u16(sk), &v)) r->set_member(ascii_to_u16(dk), v, false);
+                if (src->get_member(tt_ascii_to_u16(sk), &v)) r->set_member(tt_ascii_to_u16(dk), v, false);
                 tt_VariantClear(&v);
             }
         };
@@ -9872,7 +9816,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             }
             if (!pushed) {
                 char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
-                r->set_member(ascii_to_u16(dk), v, false);
+                r->set_member(tt_ascii_to_u16(dk), v, false);
             }
         }
         script_arr_set_len(r, n);
@@ -9887,13 +9831,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         for (size_t i = 0; i < len && i < 4096; i++) {
             char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
             VARIANT v; tt_VariantInit(&v);
-            a->get_member(ascii_to_u16(sk), &v);
+            a->get_member(tt_ascii_to_u16(sk), &v);
             items.push_back({ script_to_string(v, false), v });
         }
         std::stable_sort(items.begin(), items.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
         for (size_t i = 0; i < items.size(); i++) {
             char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
-            a->set_member(ascii_to_u16(dk), items[i].second, false);
+            a->set_member(tt_ascii_to_u16(dk), items[i].second, false);
             tt_VariantClear(&items[i].second);
         }
         if (out) { a->AddRef(); out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a); }
@@ -9911,7 +9855,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 for (size_t i = 0; i < len; i++) {
                     char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
                     VARIANT v; tt_VariantInit(&v);
-                    bool h = a->get_member(ascii_to_u16(sk), &v);
+                    bool h = a->get_member(tt_ascii_to_u16(sk), &v);
                     if (h && script_strict_eq(v, args[0])) { found = (LONG)i; tt_VariantClear(&v); break; }
                     tt_VariantClear(&v);
                 }
@@ -9919,7 +9863,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 for (size_t i = len; i > 0; i--) {
                     char sk[32]; snprintf(sk, sizeof sk, "%zu", i - 1);
                     VARIANT v; tt_VariantInit(&v);
-                    bool h = a->get_member(ascii_to_u16(sk), &v);
+                    bool h = a->get_member(tt_ascii_to_u16(sk), &v);
                     if (h && script_strict_eq(v, args[0])) { found = (LONG)(i - 1); tt_VariantClear(&v); break; }
                     tt_VariantClear(&v);
                 }
@@ -9945,30 +9889,30 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             for (int64_t i = 0; i < delc; i++) {
                 char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)(start + i)); snprintf(dk, sizeof dk, "%lld", (long long)i);
                 VARIANT v; tt_VariantInit(&v);
-                if (a->get_member(ascii_to_u16(sk), &v)) rem->set_member(ascii_to_u16(dk), v, false);
+                if (a->get_member(tt_ascii_to_u16(sk), &v)) rem->set_member(tt_ascii_to_u16(dk), v, false);
                 tt_VariantClear(&v);
             }
             script_arr_set_len(rem, (size_t)delc);
             for (size_t i = (size_t)(start + delc); i < len; i++) {
                 char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
                 VARIANT v; tt_VariantInit(&v);
-                a->get_member(ascii_to_u16(sk), &v);
+                a->get_member(tt_ascii_to_u16(sk), &v);
                 tail.push_back(v);
             }
             size_t ins = args.size() > 2 ? args.size() - 2 : 0;
             size_t pos = (size_t)start;
             for (size_t i = 0; i < ins; i++) {
                 char dk[32]; snprintf(dk, sizeof dk, "%zu", pos++);
-                a->set_member(ascii_to_u16(dk), args[2 + i], false);
+                a->set_member(tt_ascii_to_u16(dk), args[2 + i], false);
             }
             for (auto &tv : tail) {
                 char dk[32]; snprintf(dk, sizeof dk, "%zu", pos++);
-                a->set_member(ascii_to_u16(dk), tv, false);
+                a->set_member(tt_ascii_to_u16(dk), tv, false);
                 tt_VariantClear(&tv);
             }
             for (size_t i = pos; i < len; i++) {
                 char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
-                a->delete_member(ascii_to_u16(dk));
+                a->delete_member(tt_ascii_to_u16(dk));
             }
             script_arr_set_len(a, pos);
             a->Release();
@@ -10076,7 +10020,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                                 char dk[32]; snprintf(dk, sizeof dk, "%zu", k);
                                 VARIANT sv; tt_VariantInit(&sv);
                                 if (mi.groups[k].first) { sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].second); }
-                                a->set_member(ascii_to_u16(dk), sv, false);
+                                a->set_member(tt_ascii_to_u16(dk), sv, false);
                                 tt_VariantClear(&sv);
                             }
                             script_arr_set_len(a, mi.groups.size());
@@ -10101,7 +10045,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", cnt++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
                             sv.bstrVal = alloc_bstr(mi.groups.empty() ? u"" : mi.groups[0].second);
-                            a->set_member(ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            a->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                             pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                         }
                         VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = (LONG)(last_m.matched ? last_m.end_u16 : 0);
@@ -10207,7 +10151,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
                             sv.bstrVal = alloc_bstr(s.substr(pos, mi.start_u16 - pos));
-                            arr->set_member(ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                             pos = mi.end_u16;
                             search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                             if (mi.end_u16 == mi.start_u16 && pos == s.size()) break;
@@ -10216,7 +10160,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
                             sv.bstrVal = alloc_bstr(s.substr(pos));
-                            arr->set_member(ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                         }
                     } else {
                         rsd->Release();
@@ -10232,7 +10176,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         for (size_t i = 0; i < s.size() && n < lim; i++) {
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(s.substr(i, 1));
-                            arr->set_member(ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                         }
                     } else {
                         size_t pos = 0;
@@ -10241,7 +10185,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             std::u16string part = (f == std::u16string::npos) ? s.substr(pos) : s.substr(pos, f - pos);
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(part);
-                            arr->set_member(ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                             if (f == std::u16string::npos) break;
                             pos = f + sep.size();
                         }
@@ -10380,7 +10324,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (!out) return S_OK;
             if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128]; snprintf(buf, sizeof buf, "%.*f", dig, d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
             return S_OK;
         }
         if (bid == JSB_NUM_TOEXPONENTIAL) {
@@ -10397,7 +10341,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             char buf[128];
             if (dig < 0) snprintf(buf, sizeof buf, "%e", d);
             else snprintf(buf, sizeof buf, "%.*e", dig, d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
             return S_OK;
         }
         if (bid == JSB_NUM_TOPRECISION) {
@@ -10410,7 +10354,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 if (!out) return S_OK;
                 if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
                 char buf[128]; snprintf(buf, sizeof buf, "%.*g", p, d);
-                out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+                out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
                 return S_OK;
             }
             if (!out) return S_OK;
@@ -10422,7 +10366,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (!out) return S_OK;
             if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128]; snprintf(buf, sizeof buf, "%.2f", d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
             return S_OK;
         }
         if (!out) return S_OK;
@@ -10439,7 +10383,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
             return S_OK;
         }
-        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(number_to_radix(d, radix).c_str()));
+        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(number_to_radix(d, radix).c_str()));
         return S_OK;
     }
     case JSB_BOOL_TOSTRING:
@@ -10635,7 +10579,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 snprintf(buf, sizeof buf, "%02d:%02d:%02d", H, M, S);
             else
                 snprintf(buf, sizeof buf, "%s %s %d %02d:%02d:%02d UTC %04d", wdays[wday], mons[mon], mday, H, M, S, y);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
             return S_OK;
         }
         if (!valid) { script_set_number(out, NAN); return S_OK; }
@@ -10699,7 +10643,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     char dk[32]; snprintf(dk, sizeof dk, "%zu", k);
                     VARIANT sv; tt_VariantInit(&sv);
                     if (mi.groups[k].first) { sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].second); }
-                    a->set_member(ascii_to_u16(dk), sv, false);
+                    a->set_member(tt_ascii_to_u16(dk), sv, false);
                     tt_VariantClear(&sv);
                 }
                 script_arr_set_len(a, mi.groups.size());
@@ -11325,7 +11269,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             snprintf(buf, sizeof buf, "%X", (unsigned)(uint16_t)(SHORT)d);
         else
             snprintf(buf, sizeof buf, "%X", (unsigned)(uint32_t)(LONG)d);
-        return ret_bstr(ascii_to_u16(buf));
+        return ret_bstr(tt_ascii_to_u16(buf));
     }
     if (script_ieq(name, u"oct") && args.size() == 1) {
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
@@ -11336,7 +11280,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             snprintf(buf, sizeof buf, "%o", (unsigned)(uint16_t)(SHORT)d);
         else
             snprintf(buf, sizeof buf, "%o", (unsigned)(uint32_t)(LONG)d);
-        return ret_bstr(ascii_to_u16(buf));
+        return ret_bstr(tt_ascii_to_u16(buf));
     }
     if (script_ieq(name, u"rgb") && args.size() == 3) {
         LONG r = std::max<LONG>(0, std::min<LONG>(255, script_double_to_long(a_num(0))));
@@ -12592,7 +12536,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 VARIANT val; tt_VariantInit(&val);
                 script_eval_expr(scope, st, elems[i], &val, depth + 1);
                 char idxbuf[32]; snprintf(idxbuf, sizeof idxbuf, "%zu", i);
-                arr->set_member(ascii_to_u16(idxbuf), val, false);
+                arr->set_member(tt_ascii_to_u16(idxbuf), val, false);
                 tt_VariantClear(&val);
             }
             script_arr_set_len(arr, elems.size());
@@ -12640,7 +12584,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             } else {
                 for (size_t k = 0; k < nargs.size(); k++) {
                     char ib[32]; snprintf(ib, sizeof ib, "%zu", k);
-                    a->set_member(ascii_to_u16(ib), nargs[k], false);
+                    a->set_member(tt_ascii_to_u16(ib), nargs[k], false);
                 }
                 script_arr_set_len(a, nargs.size());
             }
@@ -16285,7 +16229,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     }
 
 public:
-    explicit ActiveScriptEngineObj(const char *lang) : lang_name_(ascii_to_u16(lang))
+    explicit ActiveScriptEngineObj(const char *lang) : lang_name_(tt_ascii_to_u16(lang))
     {
         rt_ = std::make_shared<ScriptRuntimeState>();
         rt_->is_vbscript = script_ieq(lang_name_, u"VBScript");
@@ -16606,7 +16550,7 @@ public:
     HRESULT WINAPI Clone(IActiveScript_ **ppscript) override
     {
         if (!ppscript || !tt_mem_writable(ppscript, sizeof(void *))) return E_POINTER;
-        auto *cl = new (std::nothrow) ActiveScriptEngineObj(u16_to_utf8(lang_name_).c_str());
+        auto *cl = new (std::nothrow) ActiveScriptEngineObj(tt_u16_to_utf8(lang_name_).c_str());
         if (!cl) { *ppscript = nullptr; return E_OUTOFMEMORY; }
         *ppscript = cl;
         return S_OK;
@@ -19880,7 +19824,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
             bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
             if (!can_slice) {
-                std::u16string txt = utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
+                std::u16string txt = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
                 if (!txt.empty()) {
                     loc->set_pos(sl, sc);
                     HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
@@ -19898,8 +19842,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 /* Deliver raw un-normalized slice if no entity refs, else utf8 */
                 bool has_ent = (memchr(raw, '&', raw_len) != nullptr);
                 std::u16string txt = has_ent
-                    ? utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len))
-                    : utf8_to_u16(std::string(raw, raw_len));
+                    ? tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len))
+                    : tt_utf8_to_u16(std::string(raw, raw_len));
                 if (!txt.empty()) {
                     loc->set_pos(sl, sc);
                     HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
@@ -19908,7 +19852,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 return;
             }
             if (!has_crlf || memchr(raw, '&', raw_len) != nullptr) {
-                std::u16string txt = utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
+                std::u16string txt = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
                 if (!txt.empty()) {
                     loc->set_pos(sl, sc);
                     HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
@@ -19943,7 +19887,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                         q++;
                     }
                 }
-                std::u16string txt = utf8_to_u16(chunk);
+                std::u16string txt = tt_utf8_to_u16(chunk);
                 if (!txt.empty()) {
                     if (is_v6) {
                         int32_t el = 1, ec = 1;
@@ -19964,7 +19908,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     static void sax_cb_internal_subset(void *vctx, const xmlChar *, const xmlChar *ext_id, const xmlChar *)
     {
         auto *ctx = static_cast<SaxParseCtx *>(vctx);
-        if (ext_id && ctx->loc) ctx->loc->set_public_id(utf8_to_u16(reinterpret_cast<const char *>(ext_id)));
+        if (ext_id && ctx->loc) ctx->loc->set_public_id(tt_utf8_to_u16(reinterpret_cast<const char *>(ext_id)));
         if (ctx->prohibit_dtd) {
             ctx->dtd_rejected = true;
             static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
@@ -20005,8 +19949,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         frame.col = col;
         if (ctx->use_ns || !ctx->is_v6) {
             for (int i = 0; i < nb_namespaces; i++) {
-                std::u16string pfx = namespaces[i * 2] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
-                std::u16string href = namespaces[i * 2 + 1] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
+                std::u16string pfx = namespaces[i * 2] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
+                std::u16string href = namespaces[i * 2 + 1] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
                 frame.prefixes.push_back(pfx);
                 HRESULT r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
                                                         reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
@@ -20021,10 +19965,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (ctx->ns_pfx || !ctx->use_ns) {
                 for (int i = 0; i < nb_namespaces; i++) {
                     std::u16string aq = namespaces[i * 2]
-                        ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
+                        ? (u"xmlns:" + tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
                         : u"xmlns";
                     std::u16string av = namespaces[i * 2 + 1]
-                        ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1]))
+                        ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1]))
                         : std::u16string();
                     std::u16string au = (ctx->is_v6 && ctx->use_ns) ? std::u16string(u"http://www.w3.org/2000/xmlns/") : std::u16string();
                     ctx->atts->push_attr(std::move(au), std::u16string(), std::move(aq), u"CDATA", std::move(av));
@@ -20038,9 +19982,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             const xmlChar *au_c = attributes[i * 5 + 2];
             const xmlChar *vs_c = attributes[i * 5 + 3];
             const xmlChar *ve_c = attributes[i * 5 + 4];
-            std::u16string al = al_c ? utf8_to_u16(reinterpret_cast<const char *>(al_c)) : std::u16string();
-            std::u16string au = au_c ? utf8_to_u16(reinterpret_cast<const char *>(au_c)) : std::u16string();
-            std::u16string aq = ap_c ? (utf8_to_u16(reinterpret_cast<const char *>(ap_c)) + u":" + al) : al;
+            std::u16string al = al_c ? tt_utf8_to_u16(reinterpret_cast<const char *>(al_c)) : std::u16string();
+            std::u16string au = au_c ? tt_utf8_to_u16(reinterpret_cast<const char *>(au_c)) : std::u16string();
+            std::u16string aq = ap_c ? (tt_utf8_to_u16(reinterpret_cast<const char *>(ap_c)) + u":" + al) : al;
             std::string raw_v = (vs_c && ve_c && ve_c >= vs_c)
                 ? std::string(reinterpret_cast<const char *>(vs_c), (size_t)(ve_c - vs_c))
                 : std::string();
@@ -20082,13 +20026,13 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
             }
             if (!ctx->use_ns) { au.clear(); al.clear(); }
-            ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", utf8_to_u16(norm));
+            ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", tt_utf8_to_u16(norm));
         }
         if (ctx->is_v6) push_ns_attrs();
 
-        std::u16string eu = (ctx->use_ns && uri) ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el_raw = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+        std::u16string eu = (ctx->use_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
         std::u16string el = ctx->use_ns ? el_raw : std::u16string();
         HRESULT r = ctx->ch->startElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
                                           reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
@@ -20126,9 +20070,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx->pos_at(off, &line, &col);
             ctx->loc->set_pos(line, col);
         }
-        std::u16string eu = (ctx->use_ns && uri) ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el_raw = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+        std::u16string eu = (ctx->use_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
         std::u16string el = ctx->use_ns ? el_raw : std::u16string();
         HRESULT r = ctx->ch->endElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
                                         reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
@@ -20199,14 +20143,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         int32_t line = 1, col = 1;
         ctx->pos_at((ctx->is_v6 && off > 0) ? (off - 1) : off, &line, &col);
         ctx->loc->set_pos(line, col);
-        std::u16string tgt = target ? utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
-        std::u16string dat = data ? utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
+        std::u16string tgt = target ? tt_utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
+        std::u16string dat = data ? tt_utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
         if (!ctx->normalize_lb && ctx->raw_utf8()) {
             size_t pi_open = ctx->bytes->find("<?", ctx->prev_end_off);
             if (pi_open != std::string::npos && pi_open < off && off >= 2) {
                 size_t ds = pi_open + 2 + (target ? strlen(reinterpret_cast<const char *>(target)) : 0);
                 while (ds < off - 2 && ((*ctx->bytes)[ds] == ' ' || (*ctx->bytes)[ds] == '\t' || (*ctx->bytes)[ds] == '\r' || (*ctx->bytes)[ds] == '\n')) ds++;
-                if (ds <= off - 2) dat = utf8_to_u16(ctx->bytes->substr(ds, (off - 2) - ds));
+                if (ds <= off - 2) dat = tt_utf8_to_u16(ctx->bytes->substr(ds, (off - 2) - ds));
             }
         }
         HRESULT r = ctx->ch->processingInstruction(reinterpret_cast<const WCHAR *>(tgt.c_str()), (int32_t)tgt.size(),
@@ -20225,7 +20169,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             int32_t line = 1, col = 1;
             ctx->pos_at(ctx->prev_end_off, &line, &col);
             ctx->loc->set_pos(line, col);
-            std::u16string txt = val ? utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
+            std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
             HRESULT r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
             if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
         }
@@ -20743,7 +20687,7 @@ public:
                         char quote = bytes[q++];
                         size_t val_end = bytes.find(quote, q);
                         if (val_end != std::string::npos && val_end < end) {
-                            *out = utf8_to_u16(bytes.substr(q, val_end - q));
+                            *out = tt_utf8_to_u16(bytes.substr(q, val_end - q));
                             *has = true;
                             if (a0) *a0 = p;
                             if (a1) *a1 = val_end + 1;
@@ -20767,7 +20711,7 @@ public:
         if (v.vt == VT_BSTR) {
             std::u16string w;
             if (!safe_read_wstr(v.bstrVal, &w, true)) return E_INVALIDARG;
-            bytes = u16_to_utf8(w);
+            bytes = tt_u16_to_utf8(w);
             from_bstr = true;
         } else if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
             if (!probe_com_ptr(v.punkVal)) return E_INVALIDARG;
@@ -21157,7 +21101,7 @@ public:
                 if (want_bom) { data.push_back((char)0xFF); data.push_back((char)0xFE); }
                 data.append(reinterpret_cast<const char *>(chunk_u16.data()), chunk_u16.size() * sizeof(char16_t));
             } else {
-                data = u16_to_utf8(chunk_u16);
+                data = tt_u16_to_utf8(chunk_u16);
             }
             if (!data.empty()) {
                 ULONG wr = 0;
@@ -22271,7 +22215,7 @@ static void wsc_parse(const std::string &xml, WscInfo *info)
             std::string nm = wsc_get_attr(tag, "name");
             if (!nm.empty()) {
                 WscMember m;
-                m.name = utf8_to_u16(nm);
+                m.name = tt_utf8_to_u16(nm);
                 m.is_prop = (tname == "property");
                 info->members.push_back(std::move(m));
             }
@@ -22528,10 +22472,10 @@ static HRESULT scrobj_dll_install(BOOL bInstall, LPCWSTR pszCmdLine)
     if (!wsc_is_valid_braced_guid(info.classid)) return E_FAIL;
     if (!info.progid.empty() && !wsc_is_valid_progid(info.progid)) return E_INVALIDARG;
     if (!info.version.empty() && !wsc_is_valid_version(info.version)) return E_INVALIDARG;
-    std::u16string clsid = utf8_to_u16(info.classid);
-    std::u16string desc = utf8_to_u16(info.description);
-    std::u16string progid = utf8_to_u16(info.progid);
-    std::u16string ver = utf8_to_u16(info.version);
+    std::u16string clsid = tt_utf8_to_u16(info.classid);
+    std::u16string desc = tt_utf8_to_u16(info.description);
+    std::u16string progid = tt_utf8_to_u16(info.progid);
+    std::u16string ver = tt_utf8_to_u16(info.version);
     std::u16string ver_progid = (!progid.empty() && !ver.empty()) ? (progid + u"." + ver) : progid;
     std::u16string clsid_key = u"CLSID\\" + clsid;
     if (bInstall) {
@@ -22565,7 +22509,7 @@ static HRESULT scrobj_get_scriptlet_cf(const GUID &clsid, const GUID &iid, void 
              (unsigned)clsid.d1, (unsigned)clsid.d2, (unsigned)clsid.d3,
              (unsigned)clsid.d4[0], (unsigned)clsid.d4[1], (unsigned)clsid.d4[2], (unsigned)clsid.d4[3],
              (unsigned)clsid.d4[4], (unsigned)clsid.d4[5], (unsigned)clsid.d4[6], (unsigned)clsid.d4[7]);
-    std::u16string key = ascii_to_u16(gbuf);
+    std::u16string key = tt_ascii_to_u16(gbuf);
     auto open_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
     auto query_v = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
     auto close_k = lookup_fn<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");

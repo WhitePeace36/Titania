@@ -4,6 +4,8 @@
  * network interfaces, and standalone workgroup domain/DC responses.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "netapi32_internal.h"
@@ -643,16 +645,6 @@ enum : UCHAR {
 };
 
 /* ---- String & guest probe helpers ---- */
-static std::u16string u8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    std::u16string r(reinterpret_cast<const char16_t *>(w));
-    free(w);
-    return r;
-}
-
 static std::u16string upper_u16(const std::u16string &s)
 {
     std::u16string r = s;
@@ -686,24 +678,12 @@ static bool iless_u16(const std::u16string &a, const std::u16string &b)
 
 static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!p) return true;
-    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars + 1, &len) || len > max_chars) return false;
-    out.assign(reinterpret_cast<const char16_t *>(p), len);
-    return true;
+    return tt_read_guest_wstr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
 }
 
 static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!p) return true;
-    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars + 1, &len) || len > max_chars) return false;
-    out.assign(p, len);
-    return true;
+    return tt_read_guest_astr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
 }
 
 static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
@@ -727,12 +707,12 @@ struct WipeU16 {
 
 static std::u16string local_computer_u16()
 {
-    return upper_u16(u8_to_u16(tt_fp::computer_name()));
+    return upper_u16(tt_utf8_to_u16(tt_fp::computer_name()));
 }
 
 static std::u16string local_user_u16()
 {
-    return u8_to_u16(tt_user_name());
+    return tt_utf8_to_u16(tt_user_name());
 }
 
 static bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr, bool bad_netpath = false)
@@ -757,7 +737,7 @@ static bool is_local_server(LPCWSTR server, DWORD *err_out = nullptr, bool bad_n
     }
     if (s.empty() || s == u"." || ieq_u16(s, u"localhost") || s == u"127.0.0.1") return true;
     if (ieq_u16(s, local_computer_u16())) return true;
-    std::u16string dns = u8_to_u16(tt_fp::dns_host_name());
+    std::u16string dns = tt_utf8_to_u16(tt_fp::dns_host_name());
     if (!dns.empty() && ieq_u16(s, dns)) return true;
     if (bad_netpath) {
         tt_set_last_error(0);
@@ -1210,7 +1190,7 @@ struct NetState {
             }
         }
         char *ss = tt_sec::sid_string(sid.b);
-        name_out = ss ? u8_to_u16(ss) : u"";
+        name_out = ss ? tt_utf8_to_u16(ss) : u"";
         free(ss);
         dom_name_out = name_out;
         usage_out = 8; /* SidTypeUnknown */
@@ -1544,12 +1524,12 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
     std::vector<DWORD> all_qos, all_vcs;
     std::vector<BOOL> all_wan;
     for (size_t i = 0; i < adapters.size(); i++) {
-        all_tnames.push_back(u8_to_u16("\\Device\\NetBT_Tcpip_" + adapters[i].guid));
+        all_tnames.push_back(tt_utf8_to_u16("\\Device\\NetBT_Tcpip_" + adapters[i].guid));
         char macbuf[16];
         snprintf(macbuf, sizeof macbuf, "%02X%02X%02X%02X%02X%02X",
                  adapters[i].mac[0], adapters[i].mac[1], adapters[i].mac[2],
                  adapters[i].mac[3], adapters[i].mac[4], adapters[i].mac[5]);
-        all_taddrs.push_back(u8_to_u16(macbuf));
+        all_taddrs.push_back(tt_utf8_to_u16(macbuf));
         all_qos.push_back(0);
         all_vcs.push_back(0);
         all_wan.push_back(TRUE);
@@ -4507,7 +4487,7 @@ static WINAPI DWORD tt_DsGetDcNameA(LPCSTR computer, LPCSTR domain, void *domain
     if (!read_guest_astr(computer, comp, 256) || !read_guest_astr(domain, tmp, 256) ||
         !read_guest_astr(site, tmp, 256)) return ERROR_NOACCESS;
     if (!comp.empty()) {
-        std::u16string comp_w = u8_to_u16(comp);
+        std::u16string comp_w = tt_utf8_to_u16(comp);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(comp_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);
@@ -4540,7 +4520,7 @@ static WINAPI DWORD tt_DsGetSiteNameA(LPCSTR computer, LPSTR *site_name)
     std::string comp;
     if (!read_guest_astr(computer, comp, 256)) return ERROR_NOACCESS;
     if (!comp.empty()) {
-        std::u16string comp_w = u8_to_u16(comp);
+        std::u16string comp_w = tt_utf8_to_u16(comp);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(comp_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);
@@ -4580,7 +4560,7 @@ static WINAPI DWORD tt_DsEnumerateDomainTrustsA(LPSTR server, ULONG flags, void 
     std::string srv;
     if (!read_guest_astr(server, srv, 256)) return ERROR_NOACCESS;
     if (!srv.empty()) {
-        std::u16string srv_w = u8_to_u16(srv);
+        std::u16string srv_w = tt_utf8_to_u16(srv);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(srv_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);
@@ -4724,7 +4704,7 @@ static WINAPI DWORD tt_DavGetHTTPFromUNCPath(LPCWSTR unc_path, LPWSTR buf, LPDWO
     if (port && ((ssl && port != 443) || (!ssl && port != 80))) {
         char pbuf[16];
         snprintf(pbuf, sizeof pbuf, ":%lu", port);
-        out += u8_to_u16(pbuf);
+        out += tt_utf8_to_u16(pbuf);
     }
     if (!path.empty()) {
         out.push_back('/');
@@ -4786,7 +4766,7 @@ static WINAPI DWORD tt_DavGetUNCFromHTTPPath(LPCWSTR http_path, LPWSTR buf, LPDW
         if ((!ssl && pv != 80) || (ssl && pv != 443)) {
             char pbuf[16];
             snprintf(pbuf, sizeof pbuf, "%lu", pv);
-            port = u8_to_u16(pbuf);
+            port = tt_utf8_to_u16(pbuf);
         }
     }
 
@@ -5952,16 +5932,8 @@ static WINAPI DWORD tt_NetUserGetInternetIdentityInfo(LPCWSTR user, DWORD *flags
 
 namespace tt_netapi {
 
-std::u16string u8_to_u16(const std::string &s) { return ::u8_to_u16(s); }
-std::string u16_to_u8(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(s.data()), (int)s.size());
-    if (!u) return {};
-    std::string r(u);
-    free(u);
-    return r;
-}
+std::u16string u8_to_u16(const std::string &s) { return tt_utf8_to_u16(s); }
+std::string u16_to_u8(const std::u16string &s) { return tt_u16_to_utf8(s); }
 std::u16string upper_u16(const std::u16string &s) { return ::upper_u16(s); }
 bool ieq_u16(const std::u16string &a, const std::u16string &b) { return ::ieq_u16(a, b); }
 bool iless_u16(const std::u16string &a, const std::u16string &b) { return ::iless_u16(a, b); }

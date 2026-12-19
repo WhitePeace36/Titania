@@ -12,6 +12,7 @@
  *     plus forwarding for WebBrowser / InternetExplorer / TaskbarList / urlmon classes.
  */
 #include "titania.h"
+#include "str_conv.h"
 #include "user.h"
 #include "com.h"
 #include "file_url.h"
@@ -288,46 +289,6 @@ static std::string decode_text_file(const std::string &raw)
     return raw;
 }
 
-static std::u16string acp_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_acp2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    std::u16string r((const char16_t *)w);
-    free(w);
-    return r;
-}
-
-static std::string u16_to_acp(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    char *a = tt_w2acp((const WCHAR *)s.c_str(), (int)s.size());
-    if (!a) return {};
-    std::string r(a);
-    free(a);
-    return r;
-}
-
-static std::u16string utf8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    std::u16string r((const char16_t *)w);
-    free(w);
-    return r;
-}
-
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
-    if (!u) return {};
-    std::string r(u);
-    free(u);
-    return r;
-}
-
 static bool parse_url_shortcut_content(const std::string &content, std::u16string &url_out)
 {
     bool in_section = false;
@@ -360,7 +321,7 @@ static bool parse_url_shortcut_content(const std::string &content, std::u16strin
                     size_t va = val.find_first_not_of(" \t");
                     if (va != std::string::npos) val = val.substr(va);
                     else val.clear();
-                    url_out = utf8_to_u16(val);
+                    url_out = tt_utf8_to_u16(val);
                     return !url_out.empty();
                 }
             }
@@ -475,7 +436,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             url = owner->url_;
             pthread_mutex_unlock(&owner->lock_);
             if (target.empty()) return E_FAIL;
-            std::string body = "[InternetShortcut]\r\nURL=" + u16_to_utf8(url) + "\r\n";
+            std::string body = "[InternetShortcut]\r\nURL=" + tt_u16_to_utf8(url) + "\r\n";
             if (!write_win_file((LPCWSTR)target.c_str(), body.data(), body.size())) return E_FAIL;
             if (fRemember) {
                 pthread_mutex_lock(&owner->lock_);
@@ -519,7 +480,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!pcszURL) return owner->SetURL(nullptr, dwInFlags);
             size_t len = 0;
             if (!tt_safe_strnlen(pcszURL, 1, 32768, &len)) return E_INVALIDARG;
-            std::u16string w = acp_to_u16(std::string(pcszURL, len));
+            std::u16string w = tt_acp_to_u16(std::string(pcszURL, len));
             return owner->SetURL((LPCWSTR)w.c_str(), dwInFlags);
         }
         HRESULT WINAPI GetURL(LPSTR *ppszURL) override
@@ -530,7 +491,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string u = owner->url_;
             pthread_mutex_unlock(&owner->lock_);
             if (u.empty()) return S_FALSE;
-            std::string s = u16_to_acp(u);
+            std::string s = tt_u16_to_acp(u);
             char *r = (char *)tt_heap_alloc(s.size() + 1, false);
             if (!r) return E_OUTOFMEMORY;
             memcpy(r, s.c_str(), s.size() + 1);
@@ -546,7 +507,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!(purlici->dwFlags & IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_) && purlici->pcszVerb) {
                 size_t len = 0;
                 if (!tt_safe_strnlen(purlici->pcszVerb, 1, 1024, &len)) return E_INVALIDARG;
-                verb = acp_to_u16(std::string(purlici->pcszVerb, len));
+                verb = tt_acp_to_u16(std::string(purlici->pcszVerb, len));
             }
             URLINVOKECOMMANDINFOW_ w {};
             w.dwcbSize = sizeof(w);
@@ -569,7 +530,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
     static HRESULT copy_a_out(LPSTR dst, int cch, const std::u16string &src)
     {
         if (!dst || cch <= 0 || !tt_mem_writable(dst, (size_t)cch)) return E_INVALIDARG;
-        std::string a = u16_to_acp(src);
+        std::string a = tt_u16_to_acp(src);
         size_t n = a.size() < (size_t)(cch - 1) ? a.size() : (size_t)(cch - 1);
         if (n) memcpy(dst, a.data(), n);
         dst[n] = 0;
@@ -653,7 +614,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!pcszReferent) return E_INVALIDARG;
             size_t len = 0;
             if (!tt_safe_strnlen(pcszReferent, 1, 32768, &len) || len == 0) return E_INVALIDARG;
-            std::u16string w = acp_to_u16(std::string(pcszReferent, len));
+            std::u16string w = tt_acp_to_u16(std::string(pcszReferent, len));
             return owner->nshw_.SetReferent((LPCWSTR)w.c_str(), hwnd);
         }
         HRESULT WINAPI GetReferent(LPSTR pcszReferent, int cchReferent) override
@@ -669,7 +630,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!pcszFolder) return E_INVALIDARG;
             size_t len = 0;
             if (!tt_safe_strnlen(pcszFolder, 1, 32768, &len)) return E_INVALIDARG;
-            std::u16string w = acp_to_u16(std::string(pcszFolder, len));
+            std::u16string w = tt_acp_to_u16(std::string(pcszFolder, len));
             return owner->nshw_.SetFolder((LPCWSTR)w.c_str());
         }
         HRESULT WINAPI GetFolder(LPSTR pcszFolder, int cchFolder) override
@@ -741,9 +702,9 @@ public:
             if (!tt_safe_wcsnlen(pcszURL, 32768, &len)) return E_INVALIDARG;
             nu.assign((const char16_t *)pcszURL, len);
             if ((dwInFlags & IURL_SETURL_FL_GUESS_PROTOCOL_) && !nu.empty()) {
-                std::string utf8 = u16_to_utf8(nu);
+                std::string utf8 = tt_u16_to_utf8(nu);
                 if (!looks_like_url(utf8))
-                    nu = utf8_to_u16("http://" + utf8);
+                    nu = tt_utf8_to_u16("http://" + utf8);
             }
         }
         pthread_mutex_lock(&lock_);
@@ -1326,7 +1287,7 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, LPCSTR lpcstrUrl, int 
     if (!lpcstrUrl || !tt_safe_strnlen(lpcstrUrl, 1, 32768, &len) || len == 0) return;
 
     std::string raw(lpcstrUrl, len);
-    std::u16string target_w = acp_to_u16(raw);
+    std::u16string target_w = tt_acp_to_u16(raw);
     if (target_w.empty()) return;
 
     InternetShortcut *sc = new (std::nothrow) InternetShortcut();
@@ -1356,7 +1317,7 @@ static WINAPI BOOL tt_DoFileDownload(LPWSTR filename)
     }
 
     std::u16string w((const char16_t *)filename, len);
-    std::string u8 = u16_to_utf8(w);
+    std::string u8 = tt_u16_to_utf8(w);
     if (!looks_like_url(u8)) {
         static void *vu_s;
         auto vu = shdoc_fn<isvalidurl_fn>(&vu_s, "urlmon", "IsValidURL");
@@ -1429,7 +1390,7 @@ static WINAPI BOOL tt_DoOrganizeFavDlg(HWND hwnd, LPCSTR initDir)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string w = acp_to_u16(std::string(initDir, len));
+    std::u16string w = tt_acp_to_u16(std::string(initDir, len));
     return tt_DoOrganizeFavDlgW(hwnd, (LPCWSTR)w.c_str());
 }
 

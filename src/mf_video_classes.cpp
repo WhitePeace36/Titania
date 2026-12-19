@@ -17,6 +17,7 @@
  * namespace) to avoid GCC IPA devirtualization hazards on guest-visible COM objects.
  */
 #include "mf.h"
+#include "guest_probe.h"
 #include "mf_attr.h"
 #include "com_server.h"
 #include <ctype.h>
@@ -82,8 +83,8 @@ constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_v = (HRESULT)0x80040111;
 constexpr DWORD MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v = 0x40u;
 
 /* Safe pointer / GUID probing helpers */
-inline bool probe_guid(const GUID *g) { return g && tt_mem_readable(g, sizeof(GUID)); }
-inline bool probe_out_ptr(void **p) { return p && tt_mem_writable(p, sizeof(*p)); }
+inline bool probe_guid(const GUID *g) { return tt_probe_read_guid(g); }
+inline bool probe_out_ptr(void **p) { return tt_probe_out_ptr(p); }
 inline bool probe_obj(const void *p) { return p && tt_mem_readable(p, sizeof(void *)); }
 
 /* Safe COM QueryInterface helper with strict pointer probing */

@@ -4,6 +4,8 @@
  * universal/remote name resolution, provider/network info, and per-thread extended error state.
  */
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <cctype>
@@ -179,36 +181,6 @@ static const std::u16string &default_provider_u16()
     return p;
 }
 
-static std::u16string u8_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    std::u16string r(reinterpret_cast<const char16_t *>(w));
-    free(w);
-    return r;
-}
-
-static std::u16string acp_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    WCHAR *w = tt_acp2w(s.c_str(), (int)s.size());
-    if (!w) return {};
-    std::u16string r(reinterpret_cast<const char16_t *>(w));
-    free(w);
-    return r;
-}
-
-static std::string u16_to_acp(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    char *a = tt_w2acp(reinterpret_cast<LPCWSTR>(s.c_str()), (int)s.size());
-    if (!a) return {};
-    std::string r(a);
-    free(a);
-    return r;
-}
-
 static std::u16string upper_u16(const std::u16string &s)
 {
     std::u16string r = s;
@@ -230,22 +202,12 @@ static bool ieq_u16(const std::u16string &a, const std::u16string &b)
 
 static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!p) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars + 1, &len) || len > max_chars) return false;
-    out.assign(reinterpret_cast<const char16_t *>(p), len);
-    return true;
+    return tt_read_guest_wstr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
 }
 
 static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!p) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars + 1, &len) || len > max_chars) return false;
-    out.assign(p, len);
-    return true;
+    return tt_read_guest_astr(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, true);
 }
 
 static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
@@ -266,7 +228,7 @@ static bool read_guest_astr_as_u16(LPCSTR p, std::u16string &out, size_t max_cha
 {
     std::string a;
     if (!read_guest_astr(p, a, max_chars)) return false;
-    out = acp_to_u16(a);
+    out = tt_acp_to_u16(a);
     return true;
 }
 
@@ -318,7 +280,7 @@ static DWORD write_out_wstr(const std::u16string &val, LPWSTR buf, LPDWORD cch)
 static DWORD write_out_astr(const std::u16string &val_u16, LPSTR buf, LPDWORD cch)
 {
     if (!cch || !tt_mem_writable(cch, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
-    std::string val = u16_to_acp(val_u16);
+    std::string val = tt_u16_to_acp(val_u16);
     DWORD need = (DWORD)(val.size() + 1);
     if (*cch < need) {
         *cch = need;
@@ -508,7 +470,7 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
     c.remote_name = remote_in;
     c.comment     = comment_in;
     c.provider    = provider_in.empty() ? default_provider_u16() : provider_in;
-    c.username    = username_in.empty() ? u8_to_u16(tt_user_name()) : username_in;
+    c.username    = username_in.empty() ? tt_utf8_to_u16(tt_user_name()) : username_in;
     c.type        = (res_type == RESOURCETYPE_ANY_) ? RESOURCETYPE_DISK_ : res_type;
     c.persistent  = (flags & CONNECT_UPDATE_PROFILE_) != 0;
     st.conns.push_back(std::move(c));
@@ -890,9 +852,9 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
     DWORD r = resolve_universal_core(path, univ16, conn16, rem16);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
 
-    std::string univ = u16_to_acp(univ16);
-    std::string conn = u16_to_acp(conn16);
-    std::string rem  = u16_to_acp(rem16);
+    std::string univ = tt_u16_to_acp(univ16);
+    std::string conn = tt_u16_to_acp(conn16);
+    std::string rem  = tt_u16_to_acp(rem16);
     size_t hdr = (infoLevel == UNIVERSAL_NAME_INFO_LEVEL_) ? sizeof(UNIVERSAL_NAME_INFOA_) : sizeof(REMOTE_NAME_INFOA_);
     size_t b_univ = univ.size() + 1;
     size_t b_conn = (infoLevel == REMOTE_NAME_INFO_LEVEL_) ? (conn.size() + 1) : 0;
@@ -932,7 +894,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
 static DWORD get_user_core(const std::u16string &name, std::u16string &user_out)
 {
     if (name.empty()) {
-        user_out = u8_to_u16(tt_user_name());
+        user_out = tt_utf8_to_u16(tt_user_name());
         return WN_NO_ERROR_;
     }
     auto &st = mpr_state();
@@ -1034,7 +996,7 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
                 srv.type         = RESOURCETYPE_ANY_;
                 srv.display_type = RESOURCEDISPLAYTYPE_SERVER_;
                 srv.usage        = RESOURCEUSAGE_CONTAINER_;
-                srv.remote_name  = u"\\\\" + upper_u16(u8_to_u16(tt_fp::computer_name()));
+                srv.remote_name  = u"\\\\" + upper_u16(tt_utf8_to_u16(tt_fp::computer_name()));
                 srv.provider     = default_provider_u16();
                 es.items.push_back(std::move(srv));
             }
@@ -1210,8 +1172,8 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     for (size_t i = 0; i < max_take; i++) {
         const auto &e = es.items[es.cursor + i];
         AnsiItem ai{ e.scope, e.type, e.display_type, e.usage,
-                     u16_to_acp(e.local_name), u16_to_acp(e.remote_name),
-                     u16_to_acp(e.comment), u16_to_acp(e.provider) };
+                     tt_u16_to_acp(e.local_name), tt_u16_to_acp(e.remote_name),
+                     tt_u16_to_acp(e.comment), tt_u16_to_acp(e.provider) };
         size_t sbytes = 0;
         if (!ai.local.empty())    sbytes += ai.local.size() + 1;
         if (!ai.remote.empty())   sbytes += ai.remote.size() + 1;
@@ -1391,9 +1353,9 @@ static WINAPI DWORD tt_WNetGetResourceInformationA(NETRESOURCEA_ *res, LPVOID bu
     DWORD r = compute_resource_info(rem, prv, disp, usage, type, out_rem16, out_prv16, out_sys16);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
 
-    std::string out_rem = u16_to_acp(out_rem16);
-    std::string out_prv = u16_to_acp(out_prv16);
-    std::string out_sys = u16_to_acp(out_sys16);
+    std::string out_rem = tt_u16_to_acp(out_rem16);
+    std::string out_prv = tt_u16_to_acp(out_prv16);
+    std::string out_sys = tt_u16_to_acp(out_sys16);
     size_t b_rem = out_rem.size() + 1;
     size_t b_prv = out_prv.size() + 1;
     size_t b_sys = out_sys.empty() ? 0 : (out_sys.size() + 1);
@@ -1528,8 +1490,8 @@ static WINAPI DWORD tt_WNetGetResourceParentA(NETRESOURCEA_ *res, LPVOID buf, LP
     std::u16string prem16, pprv16;
     compute_parent_info(rem, prv, disp, usage, prem16, pprv16);
 
-    std::string prem = u16_to_acp(prem16);
-    std::string pprv = u16_to_acp(pprv16);
+    std::string prem = tt_u16_to_acp(prem16);
+    std::string pprv = tt_u16_to_acp(pprv16);
     size_t b_rem = prem.empty() ? 0 : (prem.size() + 1);
     size_t b_prv = pprv.size() + 1;
     size_t need  = 0;
@@ -1680,8 +1642,8 @@ static WINAPI DWORD tt_WNetGetLastErrorA(LPDWORD lpError, LPSTR lpErrorBuf, DWOR
         auto it = st.ext_errors.find(cur_tid_key());
         if (it != st.ext_errors.end()) ex = it->second;
     }
-    std::string t = nErrorBufSize > 0 ? u16_to_acp(ex.text) : std::string();
-    std::string p = nNameBufSize > 0 ? u16_to_acp(ex.provider) : std::string();
+    std::string t = nErrorBufSize > 0 ? tt_u16_to_acp(ex.text) : std::string();
+    std::string p = nNameBufSize > 0 ? tt_u16_to_acp(ex.provider) : std::string();
     if (nErrorBufSize > 0) {
         size_t need = std::min(t.size(), (size_t)(nErrorBufSize - 1)) + 1;
         if (!tt_mem_writable(lpErrorBuf, need)) return wnet_ret(WN_BAD_POINTER_);
@@ -1858,15 +1820,7 @@ static std::string mpr_ascii_upper(const std::string &s)
     return out;
 }
 
-static bool read_guest_astr_raw(LPCSTR p, std::string &out, size_t max_chars)
-{
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
-    out.assign(p, n);
-    return true;
-}
+static bool read_guest_astr_raw(LPCSTR p, std::string &out, size_t max_chars) { return tt_read_guest_astr(p, out, max_chars, true); }
 
 static WINAPI DWORD tt_NPSAuthenticationDialogA(AUTHDLGSTRUCTA_ *dlg)
 {
@@ -2505,11 +2459,11 @@ static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProvid
     ex.code = err;
     if (lpError) {
         std::string s;
-        if (read_guest_astr(lpError, s, 4096)) ex.text = acp_to_u16(s);
+        if (read_guest_astr(lpError, s, 4096)) ex.text = tt_acp_to_u16(s);
     }
     if (lpProviders) {
         std::string s;
-        if (read_guest_astr(lpProviders, s, 4096)) ex.provider = acp_to_u16(s);
+        if (read_guest_astr(lpProviders, s, 4096)) ex.provider = tt_acp_to_u16(s);
     }
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);

@@ -28,6 +28,8 @@
  */
 #include "p2_web_ifaces.h"
 #include "titania.h"
+#include "guest_probe.h"
+#include "str_conv.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oaidl.h"
@@ -109,27 +111,14 @@ static bool probe_vtable(const void *obj, size_t min_slots)
 
 static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
 {
-    if (!p) {
-        if (!allow_null) return false;
-        out->clear();
-        return true;
-    }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, kMaxWstrChars, &len)) return false;
-    out->assign(reinterpret_cast<const char16_t *>(p), len);
-    return true;
+    return out && tt_read_guest_wstr(p, *out, kMaxWstrChars, allow_null);
 }
 
 static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
 {
     if (n == -1) return safe_read_wstr(p, out, true);
-    if (n < 0) return false;
-    if (n == 0) { out->clear(); return true; }
-    if (!p || (size_t)n > kMaxWstrChars) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
-    out->assign(reinterpret_cast<const char16_t *>(p), (size_t)n);
-    return true;
+    if (n < 0 || !out) return false;
+    return tt_read_guest_wstr_n(p, (size_t)n, *out, kMaxWstrChars);
 }
 
 static bool safe_read_bstr_ptr(BSTR *pb, std::u16string *out)
@@ -143,23 +132,9 @@ static bool safe_read_bstr_ptr(BSTR *pb, std::u16string *out)
 static std::u16string utf8_to_u16(const char *s, int len = -1)
 {
     if (!s) return {};
-    WCHAR *w = tt_u2w(s, len);
-    if (!w) return {};
-    size_t n = tt_wcslen(w);
-    std::u16string out(reinterpret_cast<const char16_t *>(w), n);
-    free(w);
-    return out;
+    return len < 0 ? tt_utf8_to_u16(s) : tt_utf8_to_u16(s, (size_t)len);
 }
-
-static std::string u16_to_utf8(const std::u16string &s)
-{
-    if (s.empty()) return {};
-    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(s.data()), (int)s.size());
-    if (!u) return {};
-    std::string out(u);
-    free(u);
-    return out;
-}
+static std::string u16_to_utf8(const std::u16string &s) { return tt_u16_to_utf8(s); }
 
 static BSTR alloc_bstr(const std::u16string &s)
 {
