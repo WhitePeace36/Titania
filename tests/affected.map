@@ -4883,3 +4883,7 @@ src/gdi_internal.h        ^wave_1287_gdi32_uxtheme_conformance\b
 # wave_1289_reg_win11_trees: on-demand PnP Enum\*, dynamic Fonts, ActiveTimeBias, HKCU Volatile Environment & Themes\Personalize, volatile BCD00000000, Win11 polish keys
 tests/wave_1289_reg_win11_trees.c ^wave_1289_reg_win11_trees\b
 src/devenum.cpp           ^wave_1289_reg_win11_trees\b
+# wave_1288_reg_perfdata: Win11 HKEY_PERFORMANCE_DATA/TEXT/NLSTEXT PERF_DATA_BLOCK objects & Counter/Help tables
+tests/wave_1288_reg_perfdata.c ^wave_1288_reg_perfdata\b
+src/pdh.cpp               ^(wave_1288_reg_perfdata|registry|advapi32_etw_elf_537|wave_1107_winreg_nt_reg_tx)\b
+src/advapi32_etw_elf_reg.cpp ^wave_1288_reg_perfdata\b

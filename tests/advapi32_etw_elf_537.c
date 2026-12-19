@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail = 0;
@@ -317,8 +318,10 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
     CHECK(pPQVal(HKEY_PERFORMANCE_DATA, &usGlobal, NULL, &vtype, smallBuf, &cbData, &cbLen) == ERROR_MORE_DATA);
     CHECK(cbData >= sizeof(TT_PERF_DATA_BLOCK));
 
-    BYTE perfBuf[512] = {0};
-    cbData = sizeof(perfBuf);
+    DWORD bufCap = cbData > 65536 ? cbData + 4096 : 65536;
+    BYTE *perfBuf = (BYTE *)calloc(1, bufCap);
+    CHECK(perfBuf != NULL);
+    cbData = bufCap;
     SetLastError(0x13579BDFu);
     CHECK(pPQVal(HKEY_PERFORMANCE_DATA, &usGlobal, NULL, &vtype, perfBuf, &cbData, &cbLen) == ERROR_SUCCESS);
     CHECK(GetLastError() == 0x13579BDFu); /* M3: LastError preserved */
@@ -332,7 +335,7 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
     /* HKEY_PERFORMANCE_TEXT Counter query: exact double-NUL REG_MULTI_SZ (not triple-NUL) */
     WCHAR cntStr[] = L"Counter";
     TT_UNICODE_STRING usCnt = make_us(cntStr);
-    cbData = sizeof(perfBuf);
+    cbData = bufCap;
     CHECK(pPQVal(HKEY_PERFORMANCE_TEXT, &usCnt, NULL, &vtype, perfBuf, &cbData, &cbLen) == ERROR_SUCCESS);
     CHECK(vtype == REG_MULTI_SZ && cbData >= 6);
     {
@@ -343,13 +346,14 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
 
     /* PerfRegEnumValue */
     usName.Length = 0;
-    cbData = sizeof(perfBuf);
+    cbData = bufCap;
     CHECK(pPEVal(HKEY_PERFORMANCE_DATA, 0, &usName, NULL, &vtype, perfBuf, &cbData, &cbLen) == ERROR_SUCCESS);
     CHECK(wcscmp(nameBuf, L"Global") == 0 && vtype == REG_BINARY);
     CHECK(pPEVal(HKEY_PERFORMANCE_DATA, 1, &usName, NULL, NULL, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS);
 
     /* PerfRegSetValue denied on HKEY_PERFORMANCE_DATA */
     CHECK(pPSVal(HKEY_PERFORMANCE_DATA, &usGlobal, 0, REG_BINARY, perfBuf, 8) == ERROR_ACCESS_DENIED);
+    free(perfBuf);
 
     /* PerfRegCloseKey */
     HKEY hPerf = HKEY_PERFORMANCE_DATA;

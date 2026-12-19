@@ -17,7 +17,9 @@
  *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/str_conv.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include <stddef.h>
@@ -105,9 +107,13 @@ constexpr LONG PDH_MAX_SCALE_ = 7;
 constexpr DWORD PERF_COUNTER_RAWCOUNT_       = 0x00010000;
 constexpr DWORD PERF_COUNTER_LARGE_RAWCOUNT_ = 0x00010100;
 constexpr DWORD PERF_COUNTER_COUNTER_        = 0x10410400;
+constexpr DWORD PERF_COUNTER_BULK_COUNT_     = 0x10410500;
 constexpr DWORD PERF_100NSEC_TIMER_          = 0x20510500;
 constexpr DWORD PERF_100NSEC_TIMER_INV_      = 0x21510500;
 constexpr DWORD PERF_ELAPSED_TIME_           = 0x30240500;
+constexpr DWORD PERF_DETAIL_NOVICE_          = 100;
+constexpr LONG  PERF_NO_INSTANCES_           = -1;
+constexpr LONG  PERF_NO_UNIQUE_ID_           = -1;
 
 /* Windows ABI structures (8-byte aligned 64-bit fields on both x64 and i386) */
 struct PDH_FILETIME_ {
@@ -428,130 +434,146 @@ bool wild_match_ci(const char *pat, const char *s)
 struct perf_index_entry {
     DWORD index;
     const char *name;
+    const char *help;
 };
 
 static const perf_index_entry kPerfIndexTable[] = {
-    {    2, "System" },
-    {    4, "Memory" },
-    {    6, "% Processor Time" },
-    {   10, "File Read Operations/sec" },
-    {   12, "File Write Operations/sec" },
-    {   14, "File Control Operations/sec" },
-    {   24, "Available Bytes" },
-    {   26, "Committed Bytes" },
-    {   28, "Page Faults/sec" },
-    {   30, "Commit Limit" },
-    {   36, "Write Copies/sec" },
-    {   40, "Pages/sec" },
-    {   44, "Processor Queue Length" },
-    {   56, "Pool Paged Bytes" },
-    {   58, "Pool Nonpaged Bytes" },
-    {   64, "Pool Paged Allocs" },
-    {  142, "% User Time" },
-    {  144, "% Privileged Time" },
-    {  148, "Interrupts/sec" },
-    {  150, "Context Switches/sec" },
-    {  152, "System Calls/sec" },
-    {  172, "Virtual Bytes Peak" },
-    {  174, "Virtual Bytes" },
-    {  178, "Working Set Peak" },
-    {  180, "Working Set" },
-    {  182, "Page File Bytes Peak" },
-    {  184, "Page File Bytes" },
-    {  186, "Private Bytes" },
-    {  198, "Current Disk Queue Length" },
-    {  200, "% Disk Time" },
-    {  202, "% Disk Read Time" },
-    {  204, "% Disk Write Time" },
-    {  212, "Disk Transfers/sec" },
-    {  214, "Disk Reads/sec" },
-    {  216, "Disk Writes/sec" },
-    {  218, "Disk Bytes/sec" },
-    {  220, "Disk Read Bytes/sec" },
-    {  222, "Disk Write Bytes/sec" },
-    {  230, "Process" },
-    {  232, "Thread" },
-    {  234, "PhysicalDisk" },
-    {  236, "LogicalDisk" },
-    {  238, "Processor" },
-    {  248, "Processes" },
-    {  250, "Threads" },
-    {  264, "Bytes Received/sec" },
-    {  388, "Bytes Total/sec" },
-    {  506, "Bytes Sent/sec" },
-    {  510, "Network Interface" },
-    {  674, "System Up Time" },
-    {  680, "Thread Count" },
-    {  684, "Elapsed Time" },
-    {  696, "% DPC Time" },
-    {  698, "% Interrupt Time" },
-    {  784, "ID Process" },
-    {  786, "Creating Process ID" },
-    {  804, "ID Thread" },
-    {  952, "Handle Count" },
-    { 1380, "Available KBytes" },
-    { 1382, "Available MBytes" },
-    { 1408, "Working Set - Private" },
-    { 1482, "% Idle Time" },
-    { 1746, "% Idle Time" },
-    { 1846, "Processor Information" },
-    { 1848, "% Processor Utility" },
+    {    2, "System",                      "The System performance object consists of counters that apply to more than one instance of a component processors on the computer." },
+    {    4, "Memory",                      "The Memory performance object consists of counters that describe the behavior of physical and virtual memory on the computer." },
+    {    6, "% Processor Time",            "Percentage of elapsed time that the processor spends to execute a non-Idle thread." },
+    {   10, "File Read Operations/sec",    "Combined rate of file system read requests to all devices on the computer." },
+    {   12, "File Write Operations/sec",   "Combined rate of file system write requests to all devices on the computer." },
+    {   14, "File Control Operations/sec", "Combined rate of file system operations that are neither reads nor writes." },
+    {   24, "Available Bytes",             "Amount of physical memory, in bytes, immediately available for allocation to a process or for system use." },
+    {   26, "Committed Bytes",             "Amount of committed virtual memory, in bytes." },
+    {   28, "Page Faults/sec",             "Average number of pages faulted per second." },
+    {   30, "Commit Limit",                "Amount of virtual memory, in bytes, that can be committed without having to extend the paging file." },
+    {   36, "Write Copies/sec",            "Rate at which page faults are caused by attempts to write that have been satisfied by copying the page from elsewhere in physical memory." },
+    {   40, "Pages/sec",                   "Rate at which pages are read from or written to disk to resolve hard page faults." },
+    {   44, "Processor Queue Length",      "Number of threads in the processor queue." },
+    {   56, "Pool Paged Bytes",            "Size, in bytes, of the paged pool, an area of the system virtual memory that is used for objects that can be written to disk when they are not being used." },
+    {   58, "Pool Nonpaged Bytes",         "Size, in bytes, of the nonpaged pool, an area of the system virtual memory that is used for objects that cannot be written to disk." },
+    {   64, "Pool Paged Allocs",           "Number of calls to allocate space in the paged pool." },
+    {  142, "% User Time",                 "Percentage of elapsed time the processor spends in user mode." },
+    {  144, "% Privileged Time",           "Percentage of elapsed time that the process threads spent executing code in privileged mode." },
+    {  148, "Interrupts/sec",              "Average rate, in incidents per second, at which the processor received and serviced hardware interrupts." },
+    {  150, "Context Switches/sec",        "Combined rate at which all processors on the computer are switched from one thread to another." },
+    {  152, "System Calls/sec",            "Combined rate of calls to operating system service routines by all processes running on the computer." },
+    {  172, "Virtual Bytes Peak",          "Maximum size, in bytes, of virtual address space the process has used at any one time." },
+    {  174, "Virtual Bytes",               "Current size, in bytes, of the virtual address space the process is using." },
+    {  178, "Working Set Peak",            "Maximum size, in bytes, in the Working Set of this process at any point in time." },
+    {  180, "Working Set",                 "Current size, in bytes, of the Working Set of this process." },
+    {  182, "Page File Bytes Peak",        "Maximum amount of virtual memory, in bytes, that this process has reserved for use in the paging file." },
+    {  184, "Page File Bytes",             "Current amount of virtual memory, in bytes, that this process has reserved for use in the paging file." },
+    {  186, "Private Bytes",               "Current size, in bytes, that this process has allocated that cannot be shared with other processes." },
+    {  198, "Current Disk Queue Length",   "Number of requests outstanding on the disk at the time the performance data is collected." },
+    {  200, "% Disk Time",                 "Percentage of elapsed time that the selected disk drive was busy servicing read or write requests." },
+    {  202, "% Disk Read Time",            "Percentage of elapsed time that the selected disk drive was busy servicing read requests." },
+    {  204, "% Disk Write Time",           "Percentage of elapsed time that the selected disk drive was busy servicing write requests." },
+    {  212, "Disk Transfers/sec",          "Rate of read and write operations on the disk." },
+    {  214, "Disk Reads/sec",              "Rate of read operations on the disk." },
+    {  216, "Disk Writes/sec",             "Rate of write operations on the disk." },
+    {  218, "Disk Bytes/sec",              "Rate bytes are transferred to or from the disk during write or read operations." },
+    {  220, "Disk Read Bytes/sec",         "Rate at which bytes are transferred from the disk during read operations." },
+    {  222, "Disk Write Bytes/sec",        "Rate at which bytes are transferred to the disk during write operations." },
+    {  230, "Process",                     "The Process performance object consists of counters that monitor running application program and system processes." },
+    {  232, "Thread",                      "The Thread performance object consists of counters that measure aspects of thread behavior." },
+    {  234, "PhysicalDisk",                "The Physical Disk performance object consists of counters that monitor hard or fixed disk drive on the computer." },
+    {  236, "LogicalDisk",                 "The Logical Disk performance object consists of counters that monitor logical partitions of a hard or fixed disk drives." },
+    {  238, "Processor",                   "The Processor performance object consists of counters that measure aspects of processor activity." },
+    {  248, "Processes",                   "Number of processes in the computer at the time of data collection." },
+    {  250, "Threads",                     "Number of threads in the computer at the time of data collection." },
+    {  264, "Bytes Received/sec",          "Rate at which bytes are received over each network adapter, including framing characters." },
+    {  388, "Bytes Total/sec",             "Rate at which bytes are sent and received over each network adapter, including framing characters." },
+    {  506, "Bytes Sent/sec",              "Rate at which bytes are sent over each network adapter, including framing characters." },
+    {  510, "Network Interface",           "The Network Interface performance object consists of counters that measure the rates at which bytes and packets are sent and received over a TCP/IP network connection." },
+    {  674, "System Up Time",              "Elapsed time (in seconds) that the computer has been running since it was last started." },
+    {  680, "Thread Count",                "Number of threads currently active in this process." },
+    {  684, "Elapsed Time",                "Total elapsed time, in seconds, that this process has been running." },
+    {  696, "% DPC Time",                  "Percentage of time that the processor spent receiving and servicing deferred procedure calls (DPCs)." },
+    {  698, "% Interrupt Time",            "Percentage of time the processor spends receiving and servicing hardware interrupts." },
+    {  784, "ID Process",                  "Unique identifier of this process." },
+    {  786, "Creating Process ID",         "Process ID of the process that created this process." },
+    {  804, "ID Thread",                   "Unique identifier of this thread." },
+    {  952, "Handle Count",                "Total number of handles currently open by this process." },
+    { 1380, "Available KBytes",            "Amount of physical memory, in Kilobytes, immediately available for allocation to a process or for system use." },
+    { 1382, "Available MBytes",            "Amount of physical memory, in Megabytes, immediately available for allocation to a process or for system use." },
+    { 1408, "Working Set - Private",       "Size of working set, in bytes, that is use for this process only and not shared nor shareable by other processes." },
+    { 1482, "% Idle Time",                 "Percentage of time during the sample interval that the disk was idle." },
+    { 1746, "% Idle Time",                 "Percentage of time the processor is idle." },
+    { 1846, "Processor Information",       "The Processor Information performance object consists of counters that measure aspects of processor activity." },
+    { 1848, "% Processor Utility",         "Amount of work a processor is completing, as a percentage of the amount of work the processor could complete if it were running at its nominal performance and never idle." },
 };
 
 /* ---- HKEY_PERFORMANCE_DATA, _TEXT, _NLSTEXT (RegQueryValueEx, registry.cpp) ---- */
-/* winperf.h: alignas because i386 Linux aligns 64-bit fields to 4 */
+/* winperf.h: alignas because i386 Linux aligns 64-bit fields to 4; Title pointers are DWORD on Win64 & Win32 */
 struct perf_data_block {
     WCHAR Signature[4];
     DWORD LittleEndian, Version, Revision, TotalByteLength, HeaderLength, NumObjectTypes;
     LONG DefaultObject;
     WORD SystemTime[8];
     alignas(8) LONGLONG PerfTime;
-    LONGLONG PerfFreq, PerfTime100nSec;
+    alignas(8) LONGLONG PerfFreq;
+    alignas(8) LONGLONG PerfTime100nSec;
     DWORD SystemNameLength, SystemNameOffset;
 };
-static_assert(sizeof(perf_data_block) == 88 && offsetof(perf_data_block, PerfTime) == 56);
+static_assert(sizeof(perf_data_block) == 88 && offsetof(perf_data_block, PerfTime) == 56 &&
+              offsetof(perf_data_block, SystemNameOffset) == 84);
+
+struct perf_object_type {
+    DWORD TotalByteLength, DefinitionLength, HeaderLength;
+    DWORD ObjectNameTitleIndex, ObjectNameTitle;
+    DWORD ObjectHelpTitleIndex, ObjectHelpTitle;
+    DWORD DetailLevel, NumCounters;
+    LONG DefaultCounter, NumInstances;
+    DWORD CodePage;
+    alignas(8) LONGLONG PerfTime;
+    alignas(8) LONGLONG PerfFreq;
+};
+static_assert(sizeof(perf_object_type) == 64 && offsetof(perf_object_type, PerfTime) == 48 &&
+              offsetof(perf_object_type, PerfFreq) == 56);
+
+struct perf_counter_definition {
+    DWORD ByteLength;
+    DWORD CounterNameTitleIndex, CounterNameTitle;
+    DWORD CounterHelpTitleIndex, CounterHelpTitle;
+    LONG DefaultScale;
+    DWORD DetailLevel, CounterType, CounterSize, CounterOffset;
+};
+static_assert(sizeof(perf_counter_definition) == 40);
+
+struct perf_instance_definition {
+    DWORD ByteLength, ParentObjectTitleIndex, ParentObjectInstance;
+    LONG UniqueID;
+    DWORD NameOffset, NameLength;
+};
+static_assert(sizeof(perf_instance_definition) == 24);
+
+struct perf_counter_block {
+    DWORD ByteLength;
+};
+static_assert(sizeof(perf_counter_block) == 4);
 
 /* "Counter [language]" and "Help [language]" start with that word, whatever follows */
 static bool perf_value_is(const char16_t *name, const char *word)
 {
-    for (; name && *word; name++, word++) if (*name > 0x7F || tolower(*name) != *word) return false;
+    for (; name && *word; name++, word++)
+        if (*name > 0x7F || (char)tt_ascii_tolower((char)*name) != *word) return false;
     return name != nullptr;
 }
-/* the index/name pairs of "Counter"; Titania has no explanation texts: "Help" holds the first and the last entry */
+/* Perflib 009 sorted index/text pairs; 1846/1847 End Marker required by Windows & Wine advapi32:registry */
 static std::string perf_texts(bool help)
 {
     std::string out;
+    out.reserve(help ? 8192 : 2048);
     auto add = [&](const std::string &index, const char *text) { out += index; out += '\0'; out += text; out += '\0'; };
     add("1", "1847");
-    if (!help) for (const perf_index_entry &e : kPerfIndexTable) if (e.index > 1 && e.index < 1846) add(std::to_string(e.index), e.name);
+    for (const perf_index_entry &e : kPerfIndexTable) {
+        if (e.index > 1 && e.index < 1846)
+            add(std::to_string(help ? (e.index + 1) : e.index), help ? e.help : e.name);
+    }
     add(help ? "1847" : "1846", "End Marker");
     out += '\0';
-    return out;
-}
-/* the header a query for objects gets; the registry interface hands out no objects (pdh.dll and perflib v2 do) */
-static std::vector<BYTE> perf_block()
-{
-    typedef BOOL (WINAPI *name_t)(LPWSTR, DWORD *);
-    typedef BOOL (WINAPI *qpc_t)(LONGLONG *);
-    typedef void (WINAPI *time_t_)(LONGLONG *);
-    typedef BOOL (WINAPI *conv_t)(const LONGLONG *, WORD *);
-    WCHAR name[256] = {};
-    DWORD n = 255;
-    if (!((name_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(name, &n)) n = 0;
-    perf_data_block b = {};
-    memcpy(b.Signature, u"PERF", sizeof b.Signature);
-    b.LittleEndian = b.Version = b.Revision = 1;
-    b.SystemNameLength = (n + 1) * sizeof(WCHAR);
-    b.SystemNameOffset = sizeof b;
-    b.HeaderLength = b.TotalByteLength = (DWORD)((sizeof b + b.SystemNameLength + 7) & ~(size_t)7);
-    b.DefaultObject = 238;   /* Processor */
-    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceFrequency"))(&b.PerfFreq);
-    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceCounter"))(&b.PerfTime);
-    ((time_t_)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime"))(&b.PerfTime100nSec);
-    ((conv_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime"))(&b.PerfTime100nSec, b.SystemTime);
-    std::vector<BYTE> out(b.TotalByteLength);
-    memcpy(out.data(), &b, sizeof b);
-    memcpy(out.data() + sizeof b, name, b.SystemNameLength);
     return out;
 }
 
@@ -817,6 +839,7 @@ void read_loadavg_tasks(int *running, int *total)
 
 struct proc_info {
     pid_t pid = 0;
+    DWORD ppid = 0;
     std::string name; /* instance name (deduplicated) */
     uint64_t vm_size = 0;
     uint64_t vm_rss = 0;
@@ -842,6 +865,7 @@ std::string image_instance(const std::string &image)
 bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
 {
     pid_t pid = (pid_t)listed.pid;
+    pi.ppid = listed.ppid;
     if (listed.kernel) {   /* Idle and System: Windows' instances "Idle" and "System"; no /proc of theirs */
         pi.pid = pid;
         pi.name = pid ? "System" : "Idle";
@@ -1007,6 +1031,421 @@ std::vector<net_stat> read_netdev()
     }
     fclose(f);
     if (out.empty()) out.push_back({ "Loopback", 0, 0 });
+    return out;
+}
+
+/* ---- HKEY_PERFORMANCE_DATA PERF_DATA_BLOCK builder (100% lazy on-demand) ---- */
+struct perf_cdef_spec {
+    DWORD title_idx;
+    DWORD type;
+    DWORD size;
+};
+
+struct perf_inst_row {
+    std::string name;
+    uint64_t vals[12];
+};
+
+struct meminfo_snapshot {
+    uint64_t avail = 0, sreclaim = 0, sunreclaim = 0;
+};
+
+meminfo_snapshot read_meminfo_snapshot()
+{
+    meminfo_snapshot m;
+    FILE *f = fopen("/proc/meminfo", "re");
+    if (!f) return m;
+    char line[128];
+    int left = 3;
+    while (left > 0 && fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "MemAvailable:", 13)) { m.avail = strtoull(line + 13, nullptr, 10) * 1024ULL; left--; }
+        else if (!strncmp(line, "SReclaimable:", 13)) { m.sreclaim = strtoull(line + 13, nullptr, 10) * 1024ULL; left--; }
+        else if (!strncmp(line, "SUnreclaim:", 11)) { m.sunreclaim = strtoull(line + 11, nullptr, 10) * 1024ULL; left--; }
+    }
+    fclose(f);
+    return m;
+}
+
+bool perf_supported_object(DWORD id)
+{
+    return id == 2 || id == 4 || id == 238 || id == 230 || id == 234 || id == 510;
+}
+
+std::vector<DWORD> parse_perf_query(const char16_t *name)
+{
+    static constexpr DWORD kGlobalObjects[] = { 2, 4, 238, 230, 234, 510 };
+    if (!name) return std::vector<DWORD>(kGlobalObjects, kGlobalObjects + 6);
+    while (*name == u' ' || *name == u'\t') name++;
+    if (!*name) return std::vector<DWORD>(kGlobalObjects, kGlobalObjects + 6);
+    const char16_t *end = name;
+    while (*end) end++;
+    while (end > name && (end[-1] == u' ' || end[-1] == u'\t')) end--;
+    size_t len = (size_t)(end - name);
+    auto eq_word = [&](const char *w) -> bool {
+        size_t wl = strlen(w);
+        if (len != wl) return false;
+        for (size_t i = 0; i < wl; i++)
+            if (name[i] > 0x7F || (char)tt_ascii_tolower((char)name[i]) != w[i]) return false;
+        return true;
+    };
+    if (eq_word("global") || eq_word("costly"))
+        return std::vector<DWORD>(kGlobalObjects, kGlobalObjects + 6);
+
+    std::vector<DWORD> wanted;
+    const char16_t *p = name;
+    while (p < end) {
+        while (p < end && (*p == u' ' || *p == u'\t')) p++;
+        if (p >= end) break;
+        if (*p < u'0' || *p > u'9') return {};
+        uint64_t val = 0;
+        bool overflow = false;
+        while (p < end && *p >= u'0' && *p <= u'9') {
+            val = val * 10 + (uint64_t)(*p - u'0');
+            if (val > 0xFFFFFFFFull) overflow = true;
+            p++;
+        }
+        if (p < end && *p != u' ' && *p != u'\t') return {};
+        if (!overflow && perf_supported_object((DWORD)val)) {
+            DWORD id = (DWORD)val;
+            if (std::find(wanted.begin(), wanted.end(), id) == wanted.end()) wanted.push_back(id);
+        }
+    }
+    return wanted;
+}
+
+void append_perf_object(std::vector<BYTE> &out, DWORD obj_idx, LONG default_counter,
+                        LONGLONG perf_time, LONGLONG perf_freq,
+                        const perf_cdef_spec *defs, size_t ndefs,
+                        bool has_instances, const uint64_t *single_vals,
+                        const std::vector<perf_inst_row> *insts)
+{
+    DWORD offsets[12] = {};
+    DWORD cb_off = sizeof(perf_counter_block);
+    for (size_t i = 0; i < ndefs; i++) {
+        if (defs[i].size == 8) cb_off = (cb_off + 7u) & ~7u;
+        offsets[i] = cb_off;
+        cb_off += defs[i].size;
+    }
+    DWORD cb_len = (cb_off + 7u) & ~7u;
+
+    size_t obj_start = out.size();
+    DWORD def_len = (DWORD)(sizeof(perf_object_type) + ndefs * sizeof(perf_counter_definition));
+    perf_object_type obj{};
+    obj.DefinitionLength = def_len;
+    obj.HeaderLength = sizeof(perf_object_type);
+    obj.ObjectNameTitleIndex = obj_idx;
+    obj.ObjectHelpTitleIndex = obj_idx + 1;
+    obj.DetailLevel = PERF_DETAIL_NOVICE_;
+    obj.NumCounters = (DWORD)ndefs;
+    obj.DefaultCounter = default_counter;
+    obj.NumInstances = has_instances ? (LONG)insts->size() : PERF_NO_INSTANCES_;
+    obj.CodePage = 0; /* Unicode instance names */
+    obj.PerfTime = perf_time;
+    obj.PerfFreq = perf_freq;
+
+    out.resize(obj_start + def_len, 0);
+    memcpy(out.data() + obj_start, &obj, sizeof(obj));
+    for (size_t i = 0; i < ndefs; i++) {
+        perf_counter_definition cd{};
+        cd.ByteLength = sizeof(perf_counter_definition);
+        cd.CounterNameTitleIndex = defs[i].title_idx;
+        cd.CounterHelpTitleIndex = defs[i].title_idx + 1;
+        cd.DefaultScale = 0;
+        cd.DetailLevel = PERF_DETAIL_NOVICE_;
+        cd.CounterType = defs[i].type;
+        cd.CounterSize = defs[i].size;
+        cd.CounterOffset = offsets[i];
+        memcpy(out.data() + obj_start + sizeof(perf_object_type) + i * sizeof(perf_counter_definition), &cd, sizeof(cd));
+    }
+
+    auto append_cb = [&](const uint64_t *vals) {
+        size_t cb_start = out.size();
+        out.resize(cb_start + cb_len, 0);
+        perf_counter_block cb{ cb_len };
+        memcpy(out.data() + cb_start, &cb, sizeof(cb));
+        for (size_t i = 0; i < ndefs; i++) {
+            if (defs[i].size == 8) {
+                uint64_t v = vals[i];
+                memcpy(out.data() + cb_start + offsets[i], &v, 8);
+            } else {
+                DWORD v = (DWORD)vals[i];
+                memcpy(out.data() + cb_start + offsets[i], &v, 4);
+            }
+        }
+    };
+
+    if (!has_instances) {
+        append_cb(single_vals);
+    } else {
+        for (const perf_inst_row &row : *insts) {
+            std::u16string u16name = tt_utf8_to_u16(row.name);
+            DWORD name_bytes = (DWORD)((u16name.size() + 1) * sizeof(WCHAR));
+            DWORD inst_len = (DWORD)((sizeof(perf_instance_definition) + name_bytes + 7u) & ~7u);
+            size_t inst_start = out.size();
+            out.resize(inst_start + inst_len, 0);
+            perf_instance_definition id{};
+            id.ByteLength = inst_len;
+            id.UniqueID = PERF_NO_UNIQUE_ID_;
+            id.NameOffset = sizeof(perf_instance_definition);
+            id.NameLength = name_bytes;
+            memcpy(out.data() + inst_start, &id, sizeof(id));
+            if (!u16name.empty())
+                memcpy(out.data() + inst_start + sizeof(perf_instance_definition), u16name.data(), u16name.size() * sizeof(WCHAR));
+            append_cb(row.vals);
+        }
+    }
+
+    DWORD total_obj = (DWORD)(out.size() - obj_start);
+    memcpy(out.data() + obj_start, &total_obj, sizeof(total_obj));
+}
+
+std::vector<BYTE> perf_block(const char16_t *query)
+{
+    typedef BOOL (WINAPI *name_t)(LPWSTR, DWORD *);
+    typedef BOOL (WINAPI *qpc_t)(LONGLONG *);
+    typedef void (WINAPI *time_t_)(LONGLONG *);
+    typedef BOOL (WINAPI *conv_t)(const LONGLONG *, WORD *);
+    WCHAR comp_name[256] = {};
+    DWORD n = 255;
+    if (!((name_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(comp_name, &n)) n = 0;
+
+    perf_data_block b = {};
+    memcpy(b.Signature, u"PERF", sizeof b.Signature);
+    b.LittleEndian = b.Version = b.Revision = 1;
+    b.SystemNameLength = (n + 1) * sizeof(WCHAR);
+    b.SystemNameOffset = sizeof b;
+    b.HeaderLength = (DWORD)((sizeof b + b.SystemNameLength + 7) & ~(size_t)7);
+    b.DefaultObject = 238;   /* Processor */
+    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceFrequency"))(&b.PerfFreq);
+    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceCounter"))(&b.PerfTime);
+    ((time_t_)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime"))(&b.PerfTime100nSec);
+    ((conv_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime"))(&b.PerfTime100nSec, b.SystemTime);
+
+    std::vector<DWORD> wanted = parse_perf_query(query);
+    std::vector<BYTE> out(b.HeaderLength, 0);
+    out.reserve(b.HeaderLength + wanted.size() * 2048);
+    memcpy(out.data() + sizeof b, comp_name, b.SystemNameLength);
+
+    long hz_l = sysconf(_SC_CLK_TCK);
+    uint64_t ticks_to_100ns = hz_l > 0 ? (10000000ULL / (uint64_t)hz_l) : 100000ULL;
+    LONGLONG now_ft = b.PerfTime100nSec;
+    LONGLONG qpc_freq = b.PerfFreq ? b.PerfFreq : 10000000LL;
+
+    bool have_stat = false, have_uptime = false;
+    proc_stat_snapshot st;
+    double up_sec = 0.0;
+    auto ensure_stat = [&]() { if (!have_stat) { st = read_proc_stat(); have_stat = true; } };
+    auto ensure_uptime = [&]() { if (!have_uptime) { up_sec = read_uptime_sec(); have_uptime = true; } };
+
+    DWORD emitted = 0;
+    for (DWORD oid : wanted) {
+        if (oid == 2) { /* System */
+            static constexpr perf_cdef_spec kSysDefs[] = {
+                { 150, PERF_COUNTER_COUNTER_,  4 }, /* Context Switches/sec */
+                { 152, PERF_COUNTER_COUNTER_,  4 }, /* System Calls/sec */
+                { 248, PERF_COUNTER_RAWCOUNT_, 4 }, /* Processes */
+                { 250, PERF_COUNTER_RAWCOUNT_, 4 }, /* Threads */
+                { 674, PERF_ELAPSED_TIME_,     8 }, /* System Up Time */
+                {  44, PERF_COUNTER_RAWCOUNT_, 4 }, /* Processor Queue Length */
+            };
+            ensure_stat();
+            ensure_uptime();
+            int running = 0, total_t = 0;
+            read_loadavg_tasks(&running, &total_t);
+            long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            uint64_t qlen = (running > cpus && cpus > 0) ? (uint64_t)(running - cpus) : 0;
+            DWORD nprocs = 0, nthreads = 0, nhandles = 0;
+            tt_visible_totals(&nprocs, &nthreads, &nhandles);
+            uint64_t up_100ns = up_sec > 0.0 ? (uint64_t)(up_sec * 10000000.0) : 0;
+            uint64_t boot_ft = (uint64_t)now_ft > up_100ns ? ((uint64_t)now_ft - up_100ns) : 0;
+            uint64_t vals[] = { st.ctxt_total, 0, nprocs, nthreads, boot_ft, qlen };
+            append_perf_object(out, 2, 0, now_ft, 10000000LL, kSysDefs, 6, false, vals, nullptr);
+            emitted++;
+        } else if (oid == 4) { /* Memory */
+            static constexpr perf_cdef_spec kMemDefs[] = {
+                {   24, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Available Bytes */
+                {   26, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Committed Bytes */
+                {   30, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Commit Limit */
+                {   28, PERF_COUNTER_COUNTER_,        4 }, /* Page Faults/sec */
+                {   56, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Pool Paged Bytes */
+                {   58, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Pool Nonpaged Bytes */
+                { 1380, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Available KBytes */
+                { 1382, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Available MBytes */
+            };
+            meminfo_snapshot mi = read_meminfo_snapshot();
+            unsigned long long cch = 0, clim = 0;
+            tt_commit_kb(&cch, &clim);
+            uint64_t pgf = read_vmstat_val("pgfault");
+            uint64_t vals[] = {
+                mi.avail, cch * 1024ULL, clim * 1024ULL, pgf,
+                mi.sreclaim, mi.sunreclaim, mi.avail / 1024ULL, mi.avail / (1024ULL * 1024ULL)
+            };
+            append_perf_object(out, 4, 0, b.PerfTime, qpc_freq, kMemDefs, 8, false, vals, nullptr);
+            emitted++;
+        } else if (oid == 238) { /* Processor */
+            static constexpr perf_cdef_spec kCpuDefs[] = {
+                {    6, PERF_100NSEC_TIMER_INV_, 8 }, /* % Processor Time */
+                {  142, PERF_100NSEC_TIMER_,     8 }, /* % User Time */
+                {  144, PERF_100NSEC_TIMER_,     8 }, /* % Privileged Time */
+                { 1746, PERF_100NSEC_TIMER_,     8 }, /* % Idle Time */
+                {  148, PERF_COUNTER_COUNTER_,   4 }, /* Interrupts/sec */
+                {  696, PERF_100NSEC_TIMER_,     8 }, /* % DPC Time */
+                {  698, PERF_100NSEC_TIMER_,     8 }, /* % Interrupt Time */
+            };
+            ensure_stat();
+            size_t ncpu = st.per_cpu.size();
+            if (!ncpu) {
+                long n_onln = sysconf(_SC_NPROCESSORS_ONLN);
+                ncpu = n_onln > 0 ? (size_t)n_onln : 1;
+            }
+            std::vector<perf_inst_row> rows;
+            rows.reserve(ncpu + 1);
+            auto make_cpu_row = [&](std::string rname, const cpu_times &ct, uint64_t div, uint64_t intr) {
+                perf_inst_row r{};
+                r.name = std::move(rname);
+                uint64_t idle_t = (ct.idle + ct.iowait) * ticks_to_100ns / div;
+                uint64_t user_t = (ct.user + ct.nice) * ticks_to_100ns / div;
+                uint64_t priv_t = (ct.sys + ct.irq + ct.softirq) * ticks_to_100ns / div;
+                r.vals[0] = idle_t; /* PERF_100NSEC_TIMER_INV takes idle ticks */
+                r.vals[1] = user_t;
+                r.vals[2] = priv_t;
+                r.vals[3] = idle_t;
+                r.vals[4] = intr;
+                r.vals[5] = ct.softirq * ticks_to_100ns / div;
+                r.vals[6] = ct.irq * ticks_to_100ns / div;
+                rows.push_back(std::move(r));
+            };
+            make_cpu_row("_Total", st.total_cpu, ncpu, st.intr_total);
+            for (size_t i = 0; i < ncpu; i++) {
+                cpu_times ct = i < st.per_cpu.size() ? st.per_cpu[i] : cpu_times{};
+                make_cpu_row(std::to_string(i), ct, 1, st.intr_total / ncpu);
+            }
+            append_perf_object(out, 238, 0, b.PerfTime, qpc_freq, kCpuDefs, 7, true, nullptr, &rows);
+            emitted++;
+        } else if (oid == 230) { /* Process */
+            static constexpr perf_cdef_spec kProcDefs[] = {
+                {    6, PERF_100NSEC_TIMER_,          8 }, /* % Processor Time */
+                {  784, PERF_COUNTER_RAWCOUNT_,       4 }, /* ID Process */
+                {  786, PERF_COUNTER_RAWCOUNT_,       4 }, /* Creating Process ID */
+                {  680, PERF_COUNTER_RAWCOUNT_,       4 }, /* Thread Count */
+                {  952, PERF_COUNTER_RAWCOUNT_,       4 }, /* Handle Count */
+                {  180, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Working Set */
+                {  186, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Private Bytes */
+                {  174, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Virtual Bytes */
+                {  184, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Page File Bytes */
+                { 1408, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Working Set - Private */
+                {  684, PERF_ELAPSED_TIME_,           8 }, /* Elapsed Time */
+            };
+            ensure_uptime();
+            uint64_t up_100ns = up_sec > 0.0 ? (uint64_t)(up_sec * 10000000.0) : 0;
+            uint64_t boot_ft = (uint64_t)now_ft > up_100ns ? ((uint64_t)now_ft - up_100ns) : 0;
+            std::vector<proc_info> procs = enumerate_procs();
+            std::vector<perf_inst_row> rows;
+            rows.reserve(procs.size() + 1);
+            perf_inst_row tot{};
+            tot.name = "_Total";
+            tot.vals[10] = boot_ft;
+            for (const proc_info &p : procs) {
+                tot.vals[0] += (p.utime + p.stime) * ticks_to_100ns;
+                tot.vals[3] += p.threads;
+                tot.vals[4] += p.handles;
+                tot.vals[5] += p.vm_rss;
+                tot.vals[6] += p.vm_data;
+                tot.vals[7] += p.vm_size;
+                tot.vals[8] += p.vm_swap;
+                tot.vals[9] += p.rss_anon;
+            }
+            rows.push_back(std::move(tot));
+            for (const proc_info &p : procs) {
+                perf_inst_row r{};
+                r.name = p.name;
+                r.vals[0] = (p.utime + p.stime) * ticks_to_100ns;
+                r.vals[1] = (uint64_t)(DWORD)p.pid;
+                r.vals[2] = p.ppid;
+                r.vals[3] = p.threads;
+                r.vals[4] = p.handles;
+                r.vals[5] = p.vm_rss;
+                r.vals[6] = p.vm_data;
+                r.vals[7] = p.vm_size;
+                r.vals[8] = p.vm_swap;
+                r.vals[9] = p.rss_anon;
+                uint64_t start_ft = boot_ft + p.start_ticks * ticks_to_100ns;
+                if (start_ft > (uint64_t)now_ft) start_ft = (uint64_t)now_ft;
+                r.vals[10] = p.start_ticks ? start_ft : boot_ft;
+                rows.push_back(std::move(r));
+            }
+            append_perf_object(out, 230, 0, now_ft, 10000000LL, kProcDefs, 11, true, nullptr, &rows);
+            emitted++;
+        } else if (oid == 234) { /* PhysicalDisk */
+            static constexpr perf_cdef_spec kDiskDefs[] = {
+                {  198, PERF_COUNTER_RAWCOUNT_,  4 }, /* Current Disk Queue Length */
+                {  200, PERF_100NSEC_TIMER_,     8 }, /* % Disk Time */
+                {  212, PERF_COUNTER_COUNTER_,   4 }, /* Disk Transfers/sec */
+                {  214, PERF_COUNTER_COUNTER_,   4 }, /* Disk Reads/sec */
+                {  216, PERF_COUNTER_COUNTER_,   4 }, /* Disk Writes/sec */
+                {  218, PERF_COUNTER_BULK_COUNT_, 8 }, /* Disk Bytes/sec */
+                {  220, PERF_COUNTER_BULK_COUNT_, 8 }, /* Disk Read Bytes/sec */
+                {  222, PERF_COUNTER_BULK_COUNT_, 8 }, /* Disk Write Bytes/sec */
+                { 1482, PERF_100NSEC_TIMER_INV_, 8 }, /* % Idle Time */
+            };
+            std::vector<disk_stat> disks = read_diskstats();
+            std::vector<perf_inst_row> rows;
+            rows.reserve(disks.size() + 1);
+            perf_inst_row tot{};
+            tot.name = "_Total";
+            for (const disk_stat &d : disks) {
+                tot.vals[0] += d.in_flight;
+                tot.vals[1] += d.io_ms * 10000ULL;
+                tot.vals[2] += d.reads + d.writes;
+                tot.vals[3] += d.reads;
+                tot.vals[4] += d.writes;
+                tot.vals[5] += d.read_bytes + d.write_bytes;
+                tot.vals[6] += d.read_bytes;
+                tot.vals[7] += d.write_bytes;
+                tot.vals[8] += d.io_ms * 10000ULL;
+            }
+            rows.push_back(std::move(tot));
+            for (const disk_stat &d : disks) {
+                perf_inst_row r{};
+                r.name = d.name;
+                r.vals[0] = d.in_flight;
+                r.vals[1] = d.io_ms * 10000ULL;
+                r.vals[2] = d.reads + d.writes;
+                r.vals[3] = d.reads;
+                r.vals[4] = d.writes;
+                r.vals[5] = d.read_bytes + d.write_bytes;
+                r.vals[6] = d.read_bytes;
+                r.vals[7] = d.write_bytes;
+                r.vals[8] = d.io_ms * 10000ULL;
+                rows.push_back(std::move(r));
+            }
+            append_perf_object(out, 234, 1, b.PerfTime, qpc_freq, kDiskDefs, 9, true, nullptr, &rows);
+            emitted++;
+        } else if (oid == 510) { /* Network Interface */
+            static constexpr perf_cdef_spec kNetDefs[] = {
+                { 388, PERF_COUNTER_BULK_COUNT_, 8 }, /* Bytes Total/sec */
+                { 264, PERF_COUNTER_BULK_COUNT_, 8 }, /* Bytes Received/sec */
+                { 506, PERF_COUNTER_BULK_COUNT_, 8 }, /* Bytes Sent/sec */
+            };
+            std::vector<net_stat> nets = read_netdev();
+            std::vector<perf_inst_row> rows;
+            rows.reserve(nets.size());
+            for (const net_stat &ns : nets) {
+                perf_inst_row r{};
+                r.name = ns.name;
+                r.vals[0] = ns.rx_bytes + ns.tx_bytes;
+                r.vals[1] = ns.rx_bytes;
+                r.vals[2] = ns.tx_bytes;
+                rows.push_back(std::move(r));
+            }
+            append_perf_object(out, 510, 0, b.PerfTime, qpc_freq, kNetDefs, 3, true, nullptr, &rows);
+            emitted++;
+        }
+    }
+
+    b.TotalByteLength = (DWORD)out.size();
+    b.NumObjectTypes = emitted;
+    memcpy(out.data(), &b, sizeof b);
     return out;
 }
 
@@ -4134,7 +4573,7 @@ std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type)
 {
     bool counter = perf_value_is(name, "counter"), help = !counter && perf_value_is(name, "help");
     *type = counter || help ? 7 /* REG_MULTI_SZ */ : 3 /* REG_BINARY */;
-    if (!counter && !help) return perf_block();
+    if (!counter && !help) return perf_block(name);
     std::string t = perf_texts(help);
     return std::vector<BYTE>(t.begin(), t.end());
 }

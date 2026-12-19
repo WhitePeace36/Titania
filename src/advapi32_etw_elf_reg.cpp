@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+extern std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type); /* pdh.cpp */
+
 namespace {
 
 /* ------------------------------------------------------------------ error & status constants */
@@ -207,25 +209,6 @@ struct EVENT_DATA_DESCRIPTOR_ {
     ULONG Reserved;
 };
 static_assert(sizeof(EVENT_DATA_DESCRIPTOR_) == 16 && offsetof(EVENT_DATA_DESCRIPTOR_, Size) == 8, "EVENT_DATA_DESCRIPTOR");
-
-struct PERF_DATA_BLOCK_ {
-    WCHAR Signature[4];
-    DWORD LittleEndian;
-    DWORD Version;
-    DWORD Revision;
-    DWORD TotalByteLength;
-    DWORD HeaderLength;
-    DWORD NumObjectTypes;
-    LONG DefaultObject;
-    SYSTEMTIME_ SystemTime;
-    alignas(8) LONGLONG PerfTime;
-    alignas(8) LONGLONG PerfFreq;
-    alignas(8) LONGLONG PerfTime100nSec;
-    DWORD SystemNameLength;
-    DWORD SystemNameOffset;
-};
-static_assert(sizeof(PERF_DATA_BLOCK_) == 88 && offsetof(PERF_DATA_BLOCK_, PerfTime) == 56 &&
-              offsetof(PERF_DATA_BLOCK_, SystemNameOffset) == 84, "PERF_DATA_BLOCK");
 
 struct ETW_EVENT_TRACE_HEADER_ {
     USHORT Size;
@@ -455,66 +438,18 @@ static int perf_hkey_kind(HANDLE h)
     return 0;
 }
 
-static std::vector<BYTE> build_perf_data_block()
+static std::vector<BYTE> perf_query_payload(const char16_t *name, DWORD *out_type)
 {
-    SaveLastError save_le;
-    WCHAR comp_buf[64] = {};
-    DWORD comp_len = 64;
-    typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
-    auto gcn = lookup_api<gcn_t>("kernel32", "GetComputerNameW");
-    std::u16string host;
-    if (gcn && gcn(comp_buf, &comp_len) && comp_len > 0 && comp_len < 64) {
-        host.assign(reinterpret_cast<const char16_t *>(comp_buf), comp_len);
-    } else {
-        host = u"LOCALHOST";
+    std::vector<BYTE> raw = tt_perf_key_value(name, out_type);
+    if (*out_type == REG_MULTI_SZ_) {
+        std::vector<BYTE> wide(raw.size() * sizeof(WCHAR), 0);
+        for (size_t i = 0; i < raw.size(); i++) {
+            WCHAR wc = raw[i];
+            memcpy(wide.data() + i * sizeof(WCHAR), &wc, sizeof(WCHAR));
+        }
+        return wide;
     }
-
-    size_t name_bytes = (host.size() + 1) * sizeof(WCHAR);
-    size_t total = (sizeof(PERF_DATA_BLOCK_) + name_bytes + 7u) & ~size_t(7);
-
-    PERF_DATA_BLOCK_ hdr{};
-    hdr.Signature[0] = 'P';
-    hdr.Signature[1] = 'E';
-    hdr.Signature[2] = 'R';
-    hdr.Signature[3] = 'F';
-    hdr.LittleEndian = 1;
-    hdr.Version = 1;
-    hdr.Revision = 1;
-    hdr.TotalByteLength = (DWORD)total;
-    hdr.HeaderLength = (DWORD)total;
-    hdr.NumObjectTypes = 0;
-    hdr.DefaultObject = -1;
-
-    typedef void (WINAPI *gst_t)(SYSTEMTIME_ *);
-    typedef void (WINAPI *gsft_t)(FILETIME_ *);
-    typedef BOOL (WINAPI *qp_t)(LONGLONG *);
-    if (auto gst = lookup_api<gst_t>("kernel32", "GetSystemTime")) gst(&hdr.SystemTime);
-    if (auto qpc = lookup_api<qp_t>("kernel32", "QueryPerformanceCounter")) qpc(&hdr.PerfTime);
-    if (auto qpf = lookup_api<qp_t>("kernel32", "QueryPerformanceFrequency")) qpf(&hdr.PerfFreq);
-    if (hdr.PerfFreq == 0) hdr.PerfFreq = 10000000LL;
-    FILETIME_ ft{};
-    if (auto gsft = lookup_api<gsft_t>("kernel32", "GetSystemTimeAsFileTime")) gsft(&ft);
-    hdr.PerfTime100nSec = ((LONGLONG)ft.dwHighDateTime << 32) | (LONGLONG)ft.dwLowDateTime;
-    hdr.SystemNameLength = (DWORD)name_bytes;
-    hdr.SystemNameOffset = (DWORD)sizeof(PERF_DATA_BLOCK_);
-
-    std::vector<BYTE> out(total, 0);
-    memcpy(out.data(), &hdr, sizeof(hdr));
-    memcpy(out.data() + sizeof(hdr), host.data(), host.size() * sizeof(WCHAR));
-    return out;
-}
-
-static std::vector<BYTE> build_perf_text_multi_sz(bool help)
-{
-    static const char16_t kCounter[] = u"1\0" u"1847\0" u"2\0" u"System\0" u"4\0" u"Memory\0" u"238\0" u"Processor\0";
-    static const char16_t kHelp[]    = u"1\0" u"1847\0" u"3\0" u"System performance counters\0"
-                                       u"5\0" u"Memory performance counters\0" u"239\0" u"Processor performance counters\0";
-    const char16_t *p = help ? kHelp : kCounter;
-    /* Literals end with explicit '\0' plus the compiler's implicit '\0' (double-NUL REG_MULTI_SZ). */
-    size_t units = help ? (sizeof(kHelp) / sizeof(char16_t)) : (sizeof(kCounter) / sizeof(char16_t));
-    std::vector<BYTE> out(units * sizeof(WCHAR), 0);
-    memcpy(out.data(), p, units * sizeof(WCHAR));
-    return out;
+    return raw;
 }
 
 /* ================================================================== 2b. WMI Trace Cursor Table */
@@ -920,20 +855,8 @@ static WINAPI LONG tt_PerfRegQueryValue(
         memcpy(&avail, lpcbData, sizeof(avail));
         if (lpData && avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
 
-        std::vector<BYTE> payload;
         DWORD vtype = REG_BINARY_;
-        if (pk == 1) {
-            payload = build_perf_data_block();
-            vtype = REG_BINARY_;
-        } else {
-            bool want_help = (vname.size() == 4 &&
-                              (vname[0] == 'H' || vname[0] == 'h') &&
-                              (vname[1] == 'E' || vname[1] == 'e') &&
-                              (vname[2] == 'L' || vname[2] == 'l') &&
-                              (vname[3] == 'P' || vname[3] == 'p'));
-            payload = build_perf_text_multi_sz(want_help);
-            vtype = REG_MULTI_SZ_;
-        }
+        std::vector<BYTE> payload = perf_query_payload(vname.c_str(), &vtype);
         DWORD need = (DWORD)payload.size();
         if (lpType) memcpy(lpType, &vtype, sizeof(vtype));
         if (!lpData || avail < need) {
@@ -1101,15 +1024,18 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
         set_dw(lpcbMaxSubKeyLen, 0);
         set_dw(lpcbMaxClassLen, 0);
         if (pk == 1) {
-            std::vector<BYTE> blk = build_perf_data_block();
+            DWORD vt = 0;
+            std::vector<BYTE> blk = perf_query_payload(u"Global", &vt);
             set_dw(lpcValues, 1);
             set_dw(lpcbMaxValueNameLen, 6); /* WCHAR count for "Global" per [MS-RRP] */
             set_dw(lpcbMaxValueLen, (DWORD)blk.size());
         } else {
-            std::vector<BYTE> txt = build_perf_text_multi_sz(true);
+            DWORD vt = 0;
+            std::vector<BYTE> cnt = perf_query_payload(u"Counter", &vt);
+            std::vector<BYTE> hlp = perf_query_payload(u"Help", &vt);
             set_dw(lpcValues, 2);
             set_dw(lpcbMaxValueNameLen, 7); /* WCHAR count for "Counter" per [MS-RRP] */
-            set_dw(lpcbMaxValueLen, (DWORD)txt.size());
+            set_dw(lpcbMaxValueLen, (DWORD)(cnt.size() > hlp.size() ? cnt.size() : hlp.size()));
         }
         set_dw(lpcbSecurityDescriptor, 0);
         if (lpftLastWriteTime) {
