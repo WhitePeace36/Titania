@@ -38,6 +38,7 @@
 #include <vector>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -1516,7 +1517,51 @@ void seed_volatile(Key *m)
         snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\FloatingPointProcessor\\%ld", i);
         set_sz(walk(m, utf16(p).c_str(), true, nullptr, true, false), u"Identifier", cv.ident);
     }
-    walk(m, u"HARDWARE\\DEVICEMAP", true, nullptr, true, false);     /* device names (filled by drivers on Windows) */
+    /* device names (filled by drivers on Windows): Scsi disk 0 (from /sys/block, no reg.lock reentrancy) and VIDEO */
+    struct devmap_vals { std::string scsi_drv, scsi_id, scsi_serial, video0; };
+    static const devmap_vals dv = [] {
+        devmap_vals r{ "stornvme", "NVMe SSD 1TB", tt_fp::hex(tt_fp::machine_hash("scsi-disk-0"), 16), "" };
+        std::vector<std::string> names;
+        if (DIR *d = opendir(tt_fp::host_path("/sys/block").c_str())) {
+            while (dirent *e = readdir(d)) names.push_back(e->d_name);
+            closedir(d);
+        }
+        std::string sys = tt_fp::system_disk();
+        struct dk { int rank; std::string serial, name; };
+        std::vector<dk> keyed;
+        for (auto &n : names) {
+            if (n[0] == '.' || !n.compare(0, 4, "loop") || !n.compare(0, 3, "ram") || !n.compare(0, 4, "zram") || !n.compare(0, 2, "dm") ||
+                !n.compare(0, 2, "sr") || !n.compare(0, 2, "md") || !n.compare(0, 3, "nbd")) continue;
+            keyed.push_back({ n == sys ? 0 : tt_fp::disk_removable(n) ? 2 : 1, tt_fp::disk_serial(n), n });
+        }
+        std::sort(keyed.begin(), keyed.end(), [](const dk &a, const dk &b) {
+            return a.rank != b.rank ? a.rank < b.rank : a.serial != b.serial ? a.serial < b.serial : a.name < b.name;
+        });
+        for (auto &k : keyed) {
+            std::string model = tt_fp::read_line("/sys/block/" + k.name + "/device/model");
+            if (model.empty()) continue;
+            r.scsi_drv = !k.name.compare(0, 4, "nvme") ? "stornvme" : "storahci";
+            r.scsi_id = model;
+            r.scsi_serial = k.serial;
+            break;
+        }
+        uint64_t va = tt_fp::machine_hash("devicemap-video0-a"), vb = tt_fp::machine_hash("devicemap-video0-b");
+        char vg[48];
+        snprintf(vg, sizeof vg, "{%08X-%04X-%04X-%04X-%012llX}", (unsigned)(va >> 32), (unsigned)(va >> 16) & 0xFFFF,
+                 ((unsigned)va & 0x0FFF) | 0x4000, ((unsigned)(vb >> 48) & 0x3FFF) | 0x8000, (unsigned long long)(vb & 0xFFFFFFFFFFFFull));
+        r.video0 = std::string("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\") + vg + "\\0000";
+        return r;
+    }();
+    Key *scsi0 = walk(m, u"HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0", true, nullptr, true, false);
+    if (!has(scsi0, u"Driver")) set_sz(scsi0, u"Driver", dv.scsi_drv);
+    if (!has(scsi0, u"DMAEnabled")) set_dword(scsi0, u"DMAEnabled", 1);
+    Key *lun0 = walk(m, u"HARDWARE\\DEVICEMAP\\Scsi\\Scsi Port 0\\Scsi Bus 0\\Target Id 0\\Logical Unit Id 0", true, nullptr, true, false);
+    if (!has(lun0, u"Identifier")) set_sz(lun0, u"Identifier", dv.scsi_id);
+    if (!has(lun0, u"Type")) set_sz(lun0, u"Type", "DiskPeripheral");
+    if (!has(lun0, u"SerialNumber")) set_sz(lun0, u"SerialNumber", dv.scsi_serial);
+    Key *vid = walk(m, u"HARDWARE\\DEVICEMAP\\VIDEO", true, nullptr, true, false);
+    if (!has(vid, u"\\Device\\Video0")) set_sz(vid, u"\\Device\\Video0", dv.video0);
+    if (!has(vid, u"MaxObjectNumber")) set_dword(vid, u"MaxObjectNumber", 0);
     walk(m, u"HARDWARE\\RESOURCEMAP", true, nullptr, true, false);
     /* the firmware (review 136 R3): from the DMI fields WMI and the SMBIOS table use (src/wmi.cpp) */
     struct bios_vals { std::string ver, date; std::vector<std::pair<const char16_t *, std::string>> sz; uint32_t major, minor; };
@@ -1539,6 +1584,7 @@ void seed_volatile(Key *m)
     Key *sys = walk(m, u"HARDWARE\\DESCRIPTION\\System", true, nullptr, true, false);
     set_sz(sys, u"SystemBiosVersion", bv.ver, REG_MULTI_SZ);
     set_sz(sys, u"SystemBiosDate", bv.date);
+    set_sz(sys, u"VideoBiosVersion", std::string("Hardware Version 0.0\0", 21), REG_MULTI_SZ);
     set_sz(sys, u"Identifier", "AT/AT COMPATIBLE");
     Key *bios = walk(m, u"HARDWARE\\DESCRIPTION\\System\\BIOS", true, nullptr, true, false);
     for (auto &v : bv.sz) set_sz(bios, v.first, v.second);
@@ -2069,6 +2115,9 @@ void seed_defaults()
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
+    /* standard Win11 boot/service control values (leading space on SystemStartOptions matches ntoskrnl) */
+    Key *ctrl = walk(cs001, u"Control", true);
+    if (!has(ctrl, u"SystemStartOptions")) set_sz(ctrl, u"SystemStartOptions", " NOEXECUTE=OPTIN");
     {   /* NUMBER_OF_PROCESSORS: the host's logical processors, as Windows writes it at boot (rewritten only when it changed) */
         Key *env = walk(cs001, u"Control\\Session Manager\\Environment", true);
         long n = sysconf(_SC_NPROCESSORS_ONLN);

@@ -2841,6 +2841,7 @@ run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec a
     if [ "$ok" = 1 ]; then echo "WAVE_1277_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1277_0_$$.log w1277_1_$$.log 2>/dev/null; fi
     rm -f w1277_0_$$.log w1277_1_$$.log
 '
+run "wave_1278_reg_control_parity (Wave 1278: Win11 HKLM\\SYSTEM\\CurrentControlSet\\Control values, SYSTEM\\Select, HARDWARE\\DESCRIPTION\\System+BIOS, and HARDWARE\\DEVICEMAP Scsi/VIDEO parity)" "WAVE_1278_REG_CONTROL_PARITY OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1278_reg_control_parity.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

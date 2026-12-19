@@ -435,6 +435,12 @@ value HKLM\SOFTWARE\Classes\batfile | (default) | sz | Windows Batch File
 value HKLM\SOFTWARE\Classes\dllfile | (default) | sz | Application extension
 
 # ---------------------------------------------------------------- HKLM\SYSTEM
+# Control: standard Win11 boot/service control values (SystemStartOptions keeps ntoskrnl's leading space via @seed)
+value HKLM\SYSTEM\CurrentControlSet\Control | SystemStartOptions | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control | SystemBootDevice | sz | multi(0)disk(0)rdisk(0)partition(1)
+value HKLM\SYSTEM\CurrentControlSet\Control | FirmwareBootDevice | sz | multi(0)disk(0)rdisk(0)partition(1)
+value HKLM\SYSTEM\CurrentControlSet\Control | WaitToKillServiceTimeout | sz | 5000
+value HKLM\SYSTEM\CurrentControlSet\Control | OsBootstatPath | sz | \Device\HarddiskVolume1\Boot\BOOTSTAT.DAT
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName | ComputerName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName | ComputerName | sz | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Class
@@ -671,6 +677,10 @@ value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ErrorControl | dword | 1
 key HKLM\SYSTEM\MountedDevices @seed
+value HKLM\SYSTEM\Select | Current | dword | 1
+value HKLM\SYSTEM\Select | Default | dword | 1
+value HKLM\SYSTEM\Select | Failed | dword | 0
+value HKLM\SYSTEM\Select | LastKnownGood | dword | 1
 value HKLM\SYSTEM\Setup | CmdLine | sz |
 value HKLM\SYSTEM\Setup | OOBEInProgress | dword | 0
 value HKLM\SYSTEM\Setup | SetupType | dword | 0

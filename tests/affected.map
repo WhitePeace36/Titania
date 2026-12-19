@@ -4811,3 +4811,7 @@ src/kernel32_vm.cpp       ^wave_1276_bo4_antidebug_parity\b
 tests/wave_1277_diag_vp_sleep_chains.c ^wave_1277_diag_vp_sleep_chains\b
 src/kernel32_vm.cpp       ^wave_1277_diag_vp_sleep_chains\b
 src/ntdll.cpp             ^wave_1277_diag_vp_sleep_chains\b
+# wave_1278_reg_control_parity: Win11 CurrentControlSet\Control values, SYSTEM\Select, HARDWARE\DESCRIPTION\System+BIOS, HARDWARE\DEVICEMAP
+tests/wave_1278_reg_control_parity.c ^wave_1278_reg_control_parity\b
+gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity)\b
+src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity)\b
