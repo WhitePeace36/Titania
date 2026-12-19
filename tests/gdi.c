@@ -1656,13 +1656,14 @@ static void test_overflow_and_ub_safety(void)
     CHECK(bm24 != NULL);
     if (bm24) {
         HDC mdc = CreateCompatibleDC(NULL);
-        /* 24-bpp DDB cannot be selected into a 32-bpp screen-compatible DC on Windows */
+        /* 24-bpp DDB cannot be selected into or read via GetDIBits on a 32-bpp screen-compatible DC on Windows */
         CHECK(SelectObject(mdc, bm24) == NULL);
         BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 2, -2, 1, 32, BI_RGB } };
         DWORD px[4] = { 0 };
-        CHECK(GetDIBits(mdc, bm24, 0, 2, px, &bi, DIB_RGB_COLORS) == 2);
-        CHECK((px[0] & 0xFFFFFF) == 0x332211 && (px[1] & 0xFFFFFF) == 0x665544);
-        CHECK((px[2] & 0xFFFFFF) == 0x998877 && (px[3] & 0xFFFFFF) == 0xCCBBAA);
+        CHECK(GetDIBits(mdc, bm24, 0, 2, px, &bi, DIB_RGB_COLORS) == 0);
+        BYTE raw24[sizeof b24_ddb] = { 0 };
+        CHECK(GetBitmapBits(bm24, (LONG)sizeof raw24, raw24) == (LONG)sizeof raw24 &&
+              memcmp(raw24, b24_ddb, sizeof b24_ddb) == 0);
         DeleteDC(mdc);
         DeleteObject(bm24);
     }

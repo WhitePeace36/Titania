@@ -4656,3 +4656,10 @@ src/imm.cpp               ^wave_1255_farever_text_input\b
 src/wayland_input.cpp     ^wave_1255_farever_text_input\b
 src/stdctrls.cpp          ^wave_1255_farever_text_input\b
 src/wlhints.cpp           ^wave_1255_farever_text_input\b
+# wave_1256_misc_tail_fixes: GetDIBits DDB bit-depth validation, ApiSetQueryApiSetPresenceEx NULL AV, TCM_SETMINTABWIDTH SYSTEM_FONT
+tests/wave_1256_misc_tail_fixes.c ^wave_1256_misc_tail_fixes\b
+src/gdi.cpp               ^wave_1256_misc_tail_fixes\b
+src/loader_builtin.cpp    ^wave_1256_misc_tail_fixes\b
+src/tab.cpp               ^wave_1256_misc_tail_fixes\b
+src/gdi_text.cpp          ^wave_1256_misc_tail_fixes\b
+src/kernel32_ext.cpp      ^wave_1256_misc_tail_fixes\b

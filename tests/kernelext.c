@@ -3355,6 +3355,18 @@ static void test_wer_registrations(void)
     CHECK(setf(0) == S_OK && getf(GetCurrentProcess(), &f) == S_OK && f == 0);
 }
 
+static volatile LONG ke_apiset_av_armed;
+static volatile DWORD ke_apiset_av_code;
+static jmp_buf ke_apiset_av_jb;
+static LONG CALLBACK ke_apiset_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!ke_apiset_av_armed || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    ke_apiset_av_armed = 0;
+    ke_apiset_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(ke_apiset_av_jb, 1);
+}
+
 static void test_apiset_quirks_wer(void)
 {
     HMODULE k = GetModuleHandleA("kernelbase.dll");
@@ -3410,7 +3422,12 @@ static void test_apiset_quirks_wer(void)
         here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
         in = here = 7; CHECK(presx(&us, &in, &here) == (LONG)0xC000000D && in == FALSE && here == FALSE);
         CHECK(pres(&us, NULL) == (LONG)0xC000000D);
-        CHECK(presx(&us, NULL, &here) == (LONG)0xC000000D);
+        /* Win11 26100 (eaca6f3e1 / wave_1181): user-mode ApiSetQueryApiSetPresenceEx raises AV on NULL output ptrs */
+        void *avh = AddVectoredExceptionHandler(1, ke_apiset_av_veh);
+        ke_apiset_av_code = 0;
+        if (setjmp(ke_apiset_av_jb) == 0) { ke_apiset_av_armed = 1; (void)presx(&us, NULL, &here); ke_apiset_av_armed = 0; }
+        CHECK(ke_apiset_av_code == EXCEPTION_ACCESS_VIOLATION);
+        if (avh) RemoveVectoredExceptionHandler(avh);
     }
     CHECK(!quirk(0) && !quirk(12345));
     CHECK(reg(L"Build", L"1.0") == S_OK);

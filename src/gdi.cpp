@@ -1099,6 +1099,16 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         memcpy(bi, &hdr, sizeof hdr);
         return 1;
     }
+    /* Win32 NtGdiGetDIBitsInternal rejects DDBs incompatible with the DC outside header queries */
+    if (!b->dib && b->bpp != 1) {
+        if (dc->print) {
+            if (b->bpp != (dc->print->m.color ? 24 : 1)) return 0;
+        } else {
+            tt_monitor *m = tt_wl_monitor(dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
+            int eb = m ? __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED) : 0;
+            if (b->bpp != 32 && !(eb == 8 && b->bpp == 8)) return 0;
+        }
+    }
     if (w <= 0 || !h) return 0;
     switch (comp) {
     case 1: case 2:   /* BI_RLE8/4: only the size */

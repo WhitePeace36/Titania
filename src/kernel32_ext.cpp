@@ -1738,7 +1738,7 @@ static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool fir
         pe.wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
     }
     while (hw((HANDLE)heap_id, &pe)) {
-        if (pe.wFlags & 1 /* PROCESS_HEAP_REGION */) continue;
+        if (pe.wFlags & (1 /* PROCESS_HEAP_REGION */ | 2 /* PROCESS_HEAP_UNCOMMITTED_RANGE */)) continue;
         he->dwSize = sizeof *he;
         he->hHandle = (HANDLE)pe.lpData;
         he->dwAddress = (ULONG_PTR)pe.lpData;

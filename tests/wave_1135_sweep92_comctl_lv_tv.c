@@ -97,9 +97,21 @@ static void test_tabcontrol(HWND parent)
     CHECK(!g && ir.left == 0 && ir.top == 0 && ir.right == 0 && ir.bottom == 37,
           "post-SETITEMSIZE(64,37) invalid rect=(%ld,%ld,%ld,%ld)", ir.left, ir.top, ir.right, ir.bottom);
 
-    /* Default min tab width uses SYSTEM_FONT (tmAveCharWidth=7 -> 7*6+12=54) */
+    /* Default min tab width uses SYSTEM_FONT (tmAveCharWidth*6+12; Win11 vgasys=54, DejaVu=60; not DEFAULT_GUI_FONT) */
+    HDC tdc = GetDC(tc);
+    TEXTMETRICW sys_tm = { 0 }, gui_tm = { 0 };
+    HGDIOBJ prev_f = SelectObject(tdc, GetStockObject(SYSTEM_FONT));
+    GetTextMetricsW(tdc, &sys_tm);
+    SelectObject(tdc, GetStockObject(DEFAULT_GUI_FONT));
+    GetTextMetricsW(tdc, &gui_tm);
+    SelectObject(tdc, prev_f);
+    ReleaseDC(tc, tdc);
+    LRESULT exp_min = sys_tm.tmAveCharWidth * 6 + 12;
+    LRESULT gui_min = gui_tm.tmAveCharWidth * 6 + 12;
     LRESULT old_min = SendMessageW(tc, TCM_SETMINTABWIDTH, 0, 18);
-    CHECK(old_min == 54, "initial TCM_SETMINTABWIDTH returned %ld expected 54", (long)old_min);
+    CHECK(old_min == exp_min && old_min != gui_min,
+          "initial TCM_SETMINTABWIDTH returned %ld expected %ld (gui=%ld)",
+          (long)old_min, (long)exp_min, (long)gui_min);
 
     /* Second TCM_SETITEMSIZE returns previous (64, 37) and sets height 19 */
     old_sz = SendMessageW(tc, TCM_SETITEMSIZE, 0, MAKELPARAM(55, 19));
