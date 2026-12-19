@@ -36,6 +36,7 @@
  * advapi32.dll and kernelbase.dll without leaking into kernel32.dll.
  */
 #include "security_internal.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -135,13 +136,7 @@ static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_erro
 static bool safe_read_astr(const char *s, size_t max_chars, std::string &out) { return tt_read_guest_astr(s, out, max_chars); }
 static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(s, out, max_chars); }
 
-static std::u16string to_lower_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r)
-        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
-    return r;
-}
+static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 struct GuestScratch {
     void *p;

@@ -13,6 +13,7 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_attr.h"
+#include "util/endian.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -1973,11 +1974,8 @@ bool archive_wave_params(IMFMediaType_ *t, WORD *out_tag, WORD *out_ch, DWORD *o
     return true;
 }
 
-void archive_put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-void archive_put_le32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
+inline void archive_put_le16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+inline void archive_put_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 HRESULT archive_bs_write_all(IMFByteStream_ *bs, const BYTE *buf, ULONG len)
 {
     ULONG off = 0;

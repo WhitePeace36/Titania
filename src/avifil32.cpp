@@ -9,6 +9,7 @@
  * AVISaveV / AVISave / AVIMakeFileFromStreams / clipboard helpers.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "util/guid.h"
 #include "com.h"
 #include "ffmpeg_libs.h"
@@ -401,23 +402,11 @@ struct MutexGuard {
     MutexGuard &operator=(const MutexGuard &) = delete;
 };
 
-static inline uint16_t rd_le16(const uint8_t *p)
-{
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-static inline uint32_t rd_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+static inline uint16_t rd_le16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd_le32(const uint8_t *p) { return tt_rd32_le(p); }
 static inline int16_t rd_le16s(const uint8_t *p) { return (int16_t)rd_le16(p); }
-static inline void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
-static inline void wr_le32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFF);
-    p[1] = (uint8_t)((v >> 8) & 0xFF);
-    p[2] = (uint8_t)((v >> 16) & 0xFF);
-    p[3] = (uint8_t)((v >> 24) & 0xFF);
-}
+static inline void wr_le16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 static void append_u16(std::vector<uint8_t> &v, uint16_t x)
 {

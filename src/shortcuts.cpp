@@ -26,6 +26,7 @@
  * TITANIA_SHORTCUTS=0 turns the automatic sync off.
  */
 #include "lnk.h"
+#include "util/endian.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -231,8 +232,8 @@ std::string default_prefix()
 /* ------------------------------------------------------------------ icons: PE resources and .ico */
 
 struct Blob { const uint8_t *d = nullptr; size_t n = 0; };
-uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-uint32_t rd32(const uint8_t *p) { return (uint32_t)rd16(p) | (uint32_t)rd16(p + 2) << 16; }
+inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 
 struct PE {
     const uint8_t *d; size_t n;

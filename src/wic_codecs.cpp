@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "util/endian.h"
 #include "nls.h"
 #include "oleauto.h"
 #include <png.h>
@@ -23,10 +24,10 @@
 
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
 
-static inline uint16_t le16(const BYTE *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static inline uint32_t le32(const BYTE *p) { return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
-static inline uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
-static inline uint16_t be16(const BYTE *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
+static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
+static inline uint32_t be32(const BYTE *p) { return tt_rd32_be(p); }
+static inline uint16_t be16(const BYTE *p) { return tt_rd16_be(p); }
 
 static WCHAR *ascii_w(const char *s, WCHAR *buf, size_t n)
 {

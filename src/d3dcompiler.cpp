@@ -19,6 +19,7 @@
  * HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and the runtime logs why once.
  */
 #include "d3dcompiler_int.h"
+#include "util/endian.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdio>
@@ -405,8 +406,8 @@ constexpr uint32_t TAG_DXBC = 0x43425844, TAG_PRIV = 0x56495250, TAG_SHDR = 0x52
 constexpr int BLOB_PRIVATE_DATA = 10;
 constexpr UINT STRIP_PRIVATE_DATA = 8;
 using chunk = dxbc_chunk;
-uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-void wr32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+inline uint32_t rd32(const unsigned char *p) { return tt_rd32_le(p); }
+inline void wr32(unsigned char *p, uint32_t v) { tt_wr32_le(p, v); }
 /* the checksum: MD5 over everything after it, with DXBC's own final block (bit count first, then
  * the bytes left over, 0x80, zeros, and bit count / 4 | 1 in the last word) */
 struct md5 {

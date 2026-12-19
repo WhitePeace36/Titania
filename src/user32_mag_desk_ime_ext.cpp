@@ -7,6 +7,7 @@
  * = 55 exports total.
  */
 #include "user32_internal.h"
+#include "util/guest_probe.h"
 #include "proclist.h"
 #include <cmath>
 #include <limits.h>
@@ -305,17 +306,6 @@ static inline F cached_fn(void **slot, const char *dll, const char *name)
     return (F)tt_cached_builtin(slot, dll, name);
 }
 
-static inline bool probe_r(const void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static inline bool probe_w(void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
 
 static inline DWORD current_tid(void)
 {
@@ -540,7 +530,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         return FALSE;
     }
     if (dwControl == MAG_CTRL_QUERY_) {
-        if (pData && !probe_w(pData, sizeof(DWORD))) {
+        if (pData && !tt_probe_write(pData, sizeof(DWORD))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -564,7 +554,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             g_mag_input_dst = {};
             return TRUE;
         }
-        if (!probe_r(pData, sizeof(MagInputXform_))) {
+        if (!tt_probe_read(pData, sizeof(MagInputXform_))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -584,7 +574,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_w(pData, sizeof(MagInputXform_))) {
+        if (!tt_probe_write(pData, sizeof(MagInputXform_))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -598,7 +588,7 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         memcpy(pData, &out, sizeof(out));
         return TRUE;
     }
-    if (pData && !probe_r(pData, sizeof(DWORD))) {
+    if (pData && !tt_probe_read(pData, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -629,7 +619,7 @@ static WINAPI BOOL tt_GetMagnificationDesktopColorEffect(MAGCOLOREFFECT_U32_ *pE
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pEffect, sizeof(MAGCOLOREFFECT_U32_))) {
+    if (!tt_probe_write(pEffect, sizeof(MAGCOLOREFFECT_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -646,7 +636,7 @@ static WINAPI BOOL tt_SetMagnificationDesktopColorEffect(const MAGCOLOREFFECT_U3
 {
     MAGCOLOREFFECT_U32_ eff = mag_identity_color();
     if (pEffect) {
-        if (!probe_r(pEffect, sizeof(MAGCOLOREFFECT_U32_))) {
+        if (!tt_probe_read(pEffect, sizeof(MAGCOLOREFFECT_U32_))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -669,9 +659,9 @@ static WINAPI BOOL tt_GetMagnificationDesktopMagnification(double *pScale, int *
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pScale, sizeof(double)) ||
-        !probe_w(pxOffset, sizeof(int)) ||
-        !probe_w(pyOffset, sizeof(int))) {
+    if (!tt_probe_write(pScale, sizeof(double)) ||
+        !tt_probe_write(pxOffset, sizeof(int)) ||
+        !tt_probe_write(pyOffset, sizeof(int))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -711,7 +701,7 @@ static WINAPI BOOL tt_GetMagnificationDesktopSamplingMode(DWORD *pMode)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pMode, sizeof(DWORD))) {
+    if (!tt_probe_write(pMode, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -748,7 +738,7 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pBuffer, (size_t)cbSize)) {
+    if (!tt_probe_write(pBuffer, (size_t)cbSize)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -819,7 +809,7 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pBuffer, (size_t)cbSize)) {
+    if (!tt_probe_read(pBuffer, (size_t)cbSize)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -870,7 +860,7 @@ static WINAPI BOOL tt_SetMagnificationDesktopMagnifierOffsetsDWMUpdated(const vo
     bool has_pt = false;
     if (pOffsets) {
         if ((uintptr_t)pOffsets >= 0x10000u) {
-            if (!probe_r(pOffsets, sizeof(POINT))) {
+            if (!tt_probe_read(pOffsets, sizeof(POINT))) {
                 tt_set_last_error(U32_ERR_NOACCESS);
                 return FALSE;
             }
@@ -921,7 +911,7 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pData, sizeof(REASONDATA_U32_))) {
+    if (!tt_probe_write(pData, sizeof(REASONDATA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -990,7 +980,7 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
 static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
 {
     if (!pData) return;
-    if (!probe_r(pData, sizeof(REASONDATA_U32_)) || !probe_w(pData, sizeof(REASONDATA_U32_))) {
+    if (!tt_probe_read(pData, sizeof(REASONDATA_U32_)) || !tt_probe_write(pData, sizeof(REASONDATA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return;
     }
@@ -1074,7 +1064,7 @@ static WINAPI BOOL tt_GetReasonTitleFromReasonCode(DWORD dwCode, WCHAR *lpTitle,
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lpTitle, buf_bytes)) {
+    if (!tt_probe_write(lpTitle, buf_bytes)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1150,7 +1140,7 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pReason, sizeof(SHUTDOWN_REASON_HDR_))) {
+    if (!tt_probe_read(pReason, sizeof(SHUTDOWN_REASON_HDR_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1160,7 +1150,7 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pReason, (size_t)hdr.cbSize)) {
+    if (!tt_probe_read(pReason, (size_t)hdr.cbSize)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1287,7 +1277,7 @@ static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pDesktopId, sizeof(ULONG_PTR))) {
+    if (!tt_probe_write(pDesktopId, sizeof(ULONG_PTR))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1329,7 +1319,7 @@ static WINAPI BOOL tt_GetWinStationInfo(void *pInfo)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pInfo, sizeof(DWORD))) {
+    if (!tt_probe_write(pInfo, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1465,8 +1455,8 @@ static WINAPI NTSTATUS tt_UnregisterSessionPort(void)
 static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName)
 {
     if (!pDesktopName) return U32_STATUS_INVALID_PARAMETER;
-    if (!probe_r(pDesktopName, sizeof(UNICODE_STRING_U32_)) ||
-        !probe_w(pDesktopName, sizeof(UNICODE_STRING_U32_))) {
+    if (!tt_probe_read(pDesktopName, sizeof(UNICODE_STRING_U32_)) ||
+        !tt_probe_write(pDesktopName, sizeof(UNICODE_STRING_U32_))) {
         return U32_STATUS_ACCESS_VIOLATION;
     }
     UNICODE_STRING_U32_ u{};
@@ -1477,7 +1467,7 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
     std::u16string req;
     if (u.Length > 0) {
         if (!u.Buffer) return U32_STATUS_INVALID_PARAMETER;
-        if (!probe_r(u.Buffer, u.Length)) return U32_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_read(u.Buffer, u.Length)) return U32_STATUS_ACCESS_VIOLATION;
         req.assign((const char16_t *)u.Buffer, u.Length / sizeof(WCHAR));
         while (!req.empty() && req.back() == 0) req.pop_back();
     }
@@ -1527,7 +1517,7 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
     size_t write_bytes = need_bytes;
     bool write_nul = ((size_t)u.MaximumLength >= need_bytes + sizeof(WCHAR));
     if (write_nul) write_bytes += sizeof(WCHAR);
-    if (!probe_w(u.Buffer, write_bytes)) {
+    if (!tt_probe_write(u.Buffer, write_bytes)) {
         return U32_STATUS_ACCESS_VIOLATION;
     }
     if (need_bytes > 0) memcpy(u.Buffer, resolved.data(), need_bytes);
@@ -1601,7 +1591,7 @@ static WINAPI BOOL tt_UpdatePerUserSystemParameters(DWORD dwFlags)
 
 static WINAPI NTSTATUS tt__UserTestTokenForInteractive(HANDLE hToken, LUID_U32_ *pAuthId)
 {
-    if (pAuthId && !probe_w(pAuthId, sizeof(LUID_U32_))) {
+    if (pAuthId && !tt_probe_write(pAuthId, sizeof(LUID_U32_))) {
         return U32_STATUS_ACCESS_VIOLATION;
     }
     if (!hToken) {
@@ -1723,7 +1713,7 @@ static WINAPI BOOL tt_IMPGetIMEW(HWND hWnd, IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lpIme, sizeof(IMEPROW_U32_))) {
+    if (!tt_probe_write(lpIme, sizeof(IMEPROW_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1755,7 +1745,7 @@ static WINAPI BOOL tt_IMPGetIMEA(HWND hWnd, IMEPROA_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lpIme, sizeof(IMEPROA_U32_))) {
+    if (!tt_probe_write(lpIme, sizeof(IMEPROA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1789,7 +1779,7 @@ static WINAPI BOOL tt_IMPSetIMEW(HWND hWnd, const IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lpIme, sizeof(IMEPROW_U32_))) {
+    if (!tt_probe_read(lpIme, sizeof(IMEPROW_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1825,7 +1815,7 @@ static WINAPI BOOL tt_IMPSetIMEA(HWND hWnd, const IMEPROA_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lpIme, sizeof(IMEPROA_U32_))) {
+    if (!tt_probe_read(lpIme, sizeof(IMEPROA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1852,7 +1842,7 @@ static WINAPI BOOL tt_IMPQueryIMEW(IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lpIme, sizeof(IMEPROW_U32_)) || !probe_w(lpIme, sizeof(IMEPROW_U32_))) {
+    if (!tt_probe_read(lpIme, sizeof(IMEPROW_U32_)) || !tt_probe_write(lpIme, sizeof(IMEPROW_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1891,7 +1881,7 @@ static WINAPI BOOL tt_IMPQueryIMEA(IMEPROA_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lpIme, sizeof(IMEPROA_U32_)) || !probe_w(lpIme, sizeof(IMEPROA_U32_))) {
+    if (!tt_probe_read(lpIme, sizeof(IMEPROA_U32_)) || !tt_probe_write(lpIme, sizeof(IMEPROA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1935,7 +1925,7 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
         g_lpk_hooks_installed = false;
         return;
     }
-    if (!probe_r(pHooks, sizeof(LPK_HOOKS_U32_))) {
+    if (!tt_probe_read(pHooks, sizeof(LPK_HOOKS_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return;
     }
@@ -1948,7 +1938,7 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
         copy.lpfnLpkEditControl,
     };
     for (void *fn : ptrs) {
-        if (fn && !probe_r(fn, 1u)) {
+        if (fn && !tt_probe_read(fn, 1u)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return;
         }
@@ -2020,7 +2010,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_w(ppUnicodeString, sizeof(LPWSTR))) {
+        if (!tt_probe_write(ppUnicodeString, sizeof(LPWSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2029,7 +2019,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(ppUnicodeString, sizeof(LPWSTR))) {
+        if (!tt_probe_read(ppUnicodeString, sizeof(LPWSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2042,7 +2032,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
             return 0;
         }
     } else {
-        if (!probe_r(pMBString, (size_t)nMBCount)) {
+        if (!tt_probe_read(pMBString, (size_t)nMBCount)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2103,7 +2093,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
-    if (!probe_w(dst, dst_bytes)) {
+    if (!tt_probe_write(dst, dst_bytes)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -2126,7 +2116,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_w(ppMBString, sizeof(LPSTR))) {
+        if (!tt_probe_write(ppMBString, sizeof(LPSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2135,7 +2125,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(ppMBString, sizeof(LPSTR))) {
+        if (!tt_probe_read(ppMBString, sizeof(LPSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2153,7 +2143,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(pUnicodeString, in_bytes)) {
+        if (!tt_probe_read(pUnicodeString, in_bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2204,7 +2194,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
-    if (!probe_w(dst, (size_t)nMBCount)) {
+    if (!tt_probe_write(dst, (size_t)nMBCount)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -2234,7 +2224,7 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (bytes > 0 && !probe_r(lpString, bytes)) {
+        if (bytes > 0 && !tt_probe_read(lpString, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -2246,7 +2236,7 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkPSMTextOut;
     }
     if (hook_fn) {
-        if (!probe_r(hook_fn, 1u)) {
+        if (!tt_probe_read(hook_fn, 1u)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -2339,7 +2329,7 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (bytes > 0 && !probe_r(lpString, bytes)) {
+        if (bytes > 0 && !tt_probe_read(lpString, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2354,7 +2344,7 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(lpnTabStopPositions, tab_bytes)) {
+        if (!tt_probe_read(lpnTabStopPositions, tab_bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2366,7 +2356,7 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkTabbedTextOut;
     }
     if (hook_fn) {
-        if (!probe_r(hook_fn, 1u)) {
+        if (!tt_probe_read(hook_fn, 1u)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }

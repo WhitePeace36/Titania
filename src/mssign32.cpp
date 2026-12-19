@@ -14,6 +14,7 @@
  *     SignerTimeStamp(Ex), SignError).
  */
 #include "crypt_int.h"
+#include "util/endian.h"
 #include <atomic>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -225,17 +226,8 @@ void free_tracked_local(void *p)
 }
 
 /* Safe LE readers/writers */
-inline uint32_t rd32_le(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-inline void wr32_le(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
+inline uint32_t rd32_le(const uint8_t *p) { return tt_rd32_le(p); }
+inline void wr32_le(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 bool read_safe_wstr(const WCHAR *ws, std::vector<WCHAR> &out)
 {

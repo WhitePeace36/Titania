@@ -17,6 +17,7 @@
  * strict guest pointer probing, and zero raw long/unsigned long in ABI signatures.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -362,22 +363,8 @@ static WCHAR *alloc_co_wstr(const std::u16string &s)
     return p;
 }
 
-static bool ascii_ieq(const std::string &a, const char *b)
-{
-    size_t n = strlen(b);
-    if (a.size() != n) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
-    }
-    return true;
-}
-
-static std::string ascii_lower(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) c = (char)tolower((unsigned char)c);
-    return r;
-}
+static bool ascii_ieq(const std::string &a, const char *b) { return b && tt_ascii_ieq(a, b); }
+static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
 static bool is_optional_missing(const VARIANT &v)
 {
@@ -2306,12 +2293,7 @@ static const XmlTypeInfoMember kXmlElemMembers[] = {
     { 0x100CF, "type" }, { 0x100D0, "text" },
 };
 
-static std::u16string ascii_upper_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) if (c >= u'a' && c <= u'z') c = (char16_t)(c - u'a' + u'A');
-    return r;
-}
+static std::u16string ascii_upper_u16(const std::u16string &s) { return tt_u16_ascii_upper(s); }
 
 class XmlAttrObj final : public IXMLAttribute_ {
     LONG refs_ = 1;

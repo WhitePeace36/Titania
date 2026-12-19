@@ -1,5 +1,6 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
+#include "util/endian.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
 #include <limits.h>
@@ -251,8 +252,8 @@ void tt_trace_env(const char *api, const char *name, const void *caller, bool fo
 /* callers pass WCHAR strings from packed structs (PIDLs, dialog templates) at odd addresses */
 template <class C> static inline C rd_ch(const C *p) { C v; memcpy(&v, p, sizeof v); return v; }
 template <class C> static inline void wr_ch(C *p, C v) { memcpy(p, &v, sizeof v); }
-static inline WCHAR rd16(const WCHAR *p) { return rd_ch(p); }
-static inline void wr16(WCHAR *p, WCHAR v) { wr_ch(p, v); }
+static inline WCHAR rd16(const WCHAR *p) { return tt_rd16_le(p); }
+static inline void wr16(WCHAR *p, WCHAR v) { tt_wr16_le(p, v); }
 static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; return n; }
 /* ---- The CRT's environment (getenv/_putenv/_environ and the wide forms) ----
    Windows' CRT keeps its own tables, apart from the process environment: _environ (ANSI) and _wenviron, each an

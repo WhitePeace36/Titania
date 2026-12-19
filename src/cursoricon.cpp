@@ -16,6 +16,7 @@
  * it is asked for.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include <png.h>
 #include <algorithm>
 #include <atomic>
@@ -171,8 +172,8 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     return true;
 }
 /* ICO/CUR/ANI resources and files pack headers, palettes, pixels, and chunks at 2-byte alignment */
-inline WORD rd16(const void *p) { WORD v; memcpy(&v, p, sizeof v); return v; }
-inline DWORD rd32(const void *p) { DWORD v; memcpy(&v, p, sizeof v); return v; }
+inline WORD rd16(const void *p) { return tt_rd16_le(p); }
+inline DWORD rd32(const void *p) { return tt_rd32_le(p); }
 inline LONG rd32s(const void *p) { LONG v; memcpy(&v, p, sizeof v); return v; }
 inline uint32_t mask_extract8(uint32_t px, uint32_t m)
 {

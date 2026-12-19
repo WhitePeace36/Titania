@@ -19,6 +19,7 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -400,30 +401,8 @@ static BSTR alloc_bstr_acp(const std::string &s)
     return alloc_bstr_utf8(s);
 }
 
-static bool ascii_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
-static bool ascii_ieq_cstr(const std::u16string &a, const char *b)
-{
-    size_t i = 0;
-    for (; b[i] && i < a.size(); i++) {
-        char16_t ca = a[i];
-        char16_t cb = (char16_t)(unsigned char)b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return b[i] == 0 && i == a.size();
-}
+static bool ascii_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
+static bool ascii_ieq_cstr(const std::u16string &a, const char *b) { return b && tt_u16_ascii_ieq(a, b); }
 
 static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out);
 
@@ -5794,26 +5773,8 @@ struct ScriptEnterSuppress {
     ~ScriptEnterSuppress() { if (active) g_script_enter_depth--; }
 };
 
-static inline std::u16string script_ascii_lower(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) {
-        if (c >= 'A' && c <= 'Z') c = (char16_t)(c - 'A' + 'a');
-    }
-    return r;
-}
-
-static inline bool script_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb - 'A' + 'a');
-        if (ca != cb) return false;
-    }
-    return true;
-}
+static inline std::u16string script_ascii_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
+static inline bool script_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 class ActiveScriptErrorObj final : public IActiveScriptError_ {
     LONG refs_ = 1;
@@ -22107,12 +22068,7 @@ static bool wsc_read_file(const std::u16string &url, std::string *out)
     return !out->empty();
 }
 
-static std::string wsc_lower_ascii(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-    return r;
-}
+static std::string wsc_lower_ascii(const std::string &s) { return tt_ascii_lower_str(s); }
 
 static size_t wsc_find_tag_end(const std::string &xml, size_t lt)
 {

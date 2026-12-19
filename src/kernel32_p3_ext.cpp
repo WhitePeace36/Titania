@@ -18,6 +18,7 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "codepage.h"
@@ -98,21 +99,8 @@ static Fn k32_fn(void **slot, const char *name)
     return (Fn)tt_cached_builtin(slot, "kernel32", name);
 }
 
-static std::string to_lower_ascii(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) c = (char)tolower((unsigned char)c);
-    return r;
-}
-
-static std::u16string to_lower_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) {
-        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    }
-    return r;
-}
+static std::string to_lower_ascii(const std::string &s) { return tt_ascii_lower_str(s); }
+static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 static std::u16string wptr_to_u16(const WCHAR *w)
 {

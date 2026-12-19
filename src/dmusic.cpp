@@ -25,6 +25,8 @@
  * and PipeWire-ready DirectSound / audio stack.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -670,12 +672,7 @@ static bool write_wstr_safe(WCHAR *dst, size_t cap, const std::u16string &src, b
     return true;
 }
 
-static std::u16string to_lower_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
-    return r;
-}
+static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 static REFERENCE_TIME monotonic_reftime()
 {
@@ -3979,8 +3976,8 @@ public:
     }
 };
 
-static uint16_t dm_be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
-static uint32_t dm_be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static inline uint16_t dm_be16(const uint8_t *p) { return tt_rd16_be(p); }
+static inline uint32_t dm_be32(const uint8_t *p) { return tt_rd32_be(p); }
 
 static bool dm_read_vlq(const uint8_t *buf, size_t end, size_t &pos, uint32_t &out)
 {

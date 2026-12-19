@@ -20,6 +20,7 @@
  *     pointer-sized.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include <atomic>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -201,7 +202,7 @@ static inline bool set_err_safe(cl_int *errcode_ret, cl_int err)
 
 static inline bool probe_out_err(cl_int *errcode_ret)
 {
-    return !errcode_ret || tt_mem_writable(errcode_ret, sizeof(cl_int));
+    return !errcode_ret || tt_probe_write_obj(errcode_ret);
 }
 
 /* Every valid Khronos ICD dispatchable object begins with a dispatch table pointer. */
@@ -210,29 +211,11 @@ static inline bool valid_cl_obj(const void *obj)
     return obj && tt_mem_readable(obj, sizeof(void *));
 }
 
-static inline bool probe_array_read(const void *p, size_t count, size_t elem_sz)
-{
-    if (count == 0) return true;
-    if (!p) return false;
-    size_t bytes = 0;
-    if (__builtin_mul_overflow(count, elem_sz, &bytes)) return false;
-    return tt_mem_readable(p, bytes);
-}
-
-static inline bool probe_array_write(void *p, size_t count, size_t elem_sz)
-{
-    if (count == 0) return true;
-    if (!p) return false;
-    size_t bytes = 0;
-    if (__builtin_mul_overflow(count, elem_sz, &bytes)) return false;
-    return tt_mem_writable(p, bytes);
-}
-
 static inline bool probe_info_out(size_t param_value_size, void *param_value, size_t *param_value_size_ret)
 {
     if (param_value && param_value_size > 0 && !tt_mem_writable(param_value, param_value_size))
         return false;
-    if (param_value_size_ret && !tt_mem_writable(param_value_size_ret, sizeof(size_t)))
+    if (param_value_size_ret && !tt_probe_write_obj(param_value_size_ret))
         return false;
     return true;
 }
@@ -242,7 +225,7 @@ static inline bool probe_wait_list(cl_uint num_events, const cl_event *wait_list
     if (num_events > 0 && !wait_list) return false;
     if (num_events == 0 && wait_list) return false;
     if (num_events > 0) {
-        if (!probe_array_read(wait_list, num_events, sizeof(cl_event))) return false;
+        if (!tt_probe_read_array(wait_list, num_events, sizeof(cl_event))) return false;
         for (cl_uint i = 0; i < num_events; i++) {
             cl_event ev = nullptr;
             memcpy(&ev, wait_list + i, sizeof(ev));
@@ -257,7 +240,7 @@ template <typename T>
 static bool probe_obj_array(const T *arr, cl_uint count)
 {
     if (count == 0) return true;
-    if (!probe_array_read(arr, count, sizeof(T))) return false;
+    if (!tt_probe_read_array(arr, count, sizeof(T))) return false;
     for (cl_uint i = 0; i < count; i++) {
         T obj = nullptr;
         memcpy(&obj, arr + i, sizeof(obj));
@@ -518,9 +501,7 @@ static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t 
 
 static bool probe_cstr(const char *s, size_t max_len = 65536)
 {
-    if (!s) return false;
-    size_t len = 0;
-    return tt_safe_strnlen(s, 1, max_len, &len) && len < max_len;
+    return s && tt_safe_cstrnlen(s, max_len, nullptr);
 }
 
 /* ---- Host libOpenCL.so.1 lazy loader ---- */
@@ -1048,7 +1029,7 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
         return CL_INVALID_VALUE;
     if (num_platforms && !tt_mem_writable(num_platforms, sizeof(cl_uint)))
         return CL_INVALID_VALUE;
-    if (platforms && !probe_array_write(platforms, num_entries, sizeof(cl_platform_id)))
+    if (platforms && !tt_probe_write_array(platforms, num_entries, sizeof(cl_platform_id)))
         return CL_INVALID_VALUE;
 
     cl_ensure_host();
@@ -1126,7 +1107,7 @@ static WINAPI cl_int tt_clGetDeviceIDs(cl_platform_id platform, cl_device_type d
         return CL_INVALID_VALUE;
     if (num_devices && !tt_mem_writable(num_devices, sizeof(cl_uint)))
         return CL_INVALID_VALUE;
-    if (devices && !probe_array_write(devices, num_entries, sizeof(cl_device_id)))
+    if (devices && !tt_probe_write_array(devices, num_entries, sizeof(cl_device_id)))
         return CL_INVALID_VALUE;
 
     cl_ensure_host();
@@ -1192,7 +1173,7 @@ static WINAPI cl_int tt_clCreateSubDevices(cl_device_id in_device, const cl_devi
                                            cl_uint num_devices, cl_device_id *out_devices, cl_uint *num_devices_ret)
 {
     if (num_devices_ret && !tt_mem_writable(num_devices_ret, sizeof(cl_uint))) return CL_INVALID_VALUE;
-    if (out_devices && !probe_array_write(out_devices, num_devices, sizeof(cl_device_id))) return CL_INVALID_VALUE;
+    if (out_devices && !tt_probe_write_array(out_devices, num_devices, sizeof(cl_device_id))) return CL_INVALID_VALUE;
     if (!properties || !probe_partition_props(properties)) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clCreateSubDevices || !valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
@@ -1266,7 +1247,7 @@ static WINAPI cl_context tt_clCreateContext(const cl_context_properties *propert
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
-    if (!probe_array_read(devices, num_devices, sizeof(cl_device_id))) {
+    if (!tt_probe_read_array(devices, num_devices, sizeof(cl_device_id))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
@@ -1684,7 +1665,7 @@ static WINAPI cl_int tt_clGetSupportedImageFormats(cl_context context, cl_mem_fl
 {
     if (num_entries == 0 && image_formats != nullptr) return CL_INVALID_VALUE;
     if (num_image_formats && !tt_mem_writable(num_image_formats, sizeof(cl_uint))) return CL_INVALID_VALUE;
-    if (image_formats && !probe_array_write(image_formats, num_entries, sizeof(cl_image_format))) return CL_INVALID_VALUE;
+    if (image_formats && !tt_probe_write_array(image_formats, num_entries, sizeof(cl_image_format))) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clGetSupportedImageFormats || !valid_cl_obj(context)) return CL_INVALID_CONTEXT;
     cl_uint n = 0;
@@ -1827,8 +1808,8 @@ static WINAPI cl_program tt_clCreateProgramWithSource(cl_context context, cl_uin
                                                       const size_t *lengths, cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (count == 0 || !strings || !probe_array_read(strings, count, sizeof(const char *)) ||
-        (lengths && !probe_array_read(lengths, count, sizeof(size_t)))) {
+    if (count == 0 || !strings || !tt_probe_read_array(strings, count, sizeof(const char *)) ||
+        (lengths && !tt_probe_read_array(lengths, count, sizeof(size_t)))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
@@ -1869,10 +1850,10 @@ static WINAPI cl_program tt_clCreateProgramWithBinary(cl_context context, cl_uin
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
     if (num_devices == 0 || !device_list || !lengths || !binaries ||
-        !probe_array_read(device_list, num_devices, sizeof(cl_device_id)) ||
-        !probe_array_read(lengths, num_devices, sizeof(size_t)) ||
-        !probe_array_read(binaries, num_devices, sizeof(const unsigned char *)) ||
-        (binary_status && !probe_array_write(binary_status, num_devices, sizeof(cl_int)))) {
+        !tt_probe_read_array(device_list, num_devices, sizeof(cl_device_id)) ||
+        !tt_probe_read_array(lengths, num_devices, sizeof(size_t)) ||
+        !tt_probe_read_array(binaries, num_devices, sizeof(const unsigned char *)) ||
+        (binary_status && !tt_probe_write_array(binary_status, num_devices, sizeof(cl_int)))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
     }
@@ -1905,7 +1886,7 @@ static WINAPI cl_program tt_clCreateProgramWithBuiltInKernels(cl_context context
                                                               const char *kernel_names, cl_int *errcode_ret)
 {
     if (!probe_out_err(errcode_ret)) return nullptr;
-    if (num_devices == 0 || !device_list || !probe_array_read(device_list, num_devices, sizeof(cl_device_id)) ||
+    if (num_devices == 0 || !device_list || !tt_probe_read_array(device_list, num_devices, sizeof(cl_device_id)) ||
         !probe_cstr(kernel_names)) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
@@ -1959,7 +1940,7 @@ static WINAPI cl_int tt_clBuildProgram(cl_program program, cl_uint num_devices, 
 {
     if ((!pfn_notify && user_data != nullptr) ||
         (num_devices > 0 && !device_list) || (num_devices == 0 && device_list != nullptr) ||
-        (num_devices > 0 && !probe_array_read(device_list, num_devices, sizeof(cl_device_id))) ||
+        (num_devices > 0 && !tt_probe_read_array(device_list, num_devices, sizeof(cl_device_id))) ||
         (options && !probe_cstr(options)))
         return CL_INVALID_VALUE;
     if (num_devices > 0 && !probe_obj_array(device_list, num_devices)) return CL_INVALID_DEVICE;
@@ -1986,11 +1967,11 @@ static WINAPI cl_int tt_clCompileProgram(cl_program program, cl_uint num_devices
 {
     if ((!pfn_notify && user_data != nullptr) ||
         (num_devices > 0 && !device_list) || (num_devices == 0 && device_list != nullptr) ||
-        (num_devices > 0 && !probe_array_read(device_list, num_devices, sizeof(cl_device_id))) ||
+        (num_devices > 0 && !tt_probe_read_array(device_list, num_devices, sizeof(cl_device_id))) ||
         (num_input_headers > 0 && (!input_headers || !header_include_names)) ||
         (num_input_headers == 0 && (input_headers || header_include_names)) ||
-        (num_input_headers > 0 && (!probe_array_read(input_headers, num_input_headers, sizeof(cl_program)) ||
-                                   !probe_array_read(header_include_names, num_input_headers, sizeof(const char *)))) ||
+        (num_input_headers > 0 && (!tt_probe_read_array(input_headers, num_input_headers, sizeof(cl_program)) ||
+                                   !tt_probe_read_array(header_include_names, num_input_headers, sizeof(const char *)))) ||
         (options && !probe_cstr(options)))
         return CL_INVALID_VALUE;
     if (num_devices > 0 && !probe_obj_array(device_list, num_devices)) return CL_INVALID_DEVICE;
@@ -2027,8 +2008,8 @@ static WINAPI cl_program tt_clLinkProgram(cl_context context, cl_uint num_device
     if (!probe_out_err(errcode_ret)) return nullptr;
     if ((!pfn_notify && user_data != nullptr) ||
         (num_devices > 0 && !device_list) || (num_devices == 0 && device_list != nullptr) ||
-        (num_devices > 0 && !probe_array_read(device_list, num_devices, sizeof(cl_device_id))) ||
-        (num_input_programs == 0 || !input_programs || !probe_array_read(input_programs, num_input_programs, sizeof(cl_program))) ||
+        (num_devices > 0 && !tt_probe_read_array(device_list, num_devices, sizeof(cl_device_id))) ||
+        (num_input_programs == 0 || !input_programs || !tt_probe_read_array(input_programs, num_input_programs, sizeof(cl_program))) ||
         (options && !probe_cstr(options))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
         return nullptr;
@@ -2151,7 +2132,7 @@ static WINAPI cl_int tt_clCreateKernelsInProgram(cl_program program, cl_uint num
                                                  cl_kernel *kernels, cl_uint *num_kernels_ret)
 {
     if (num_kernels_ret && !tt_mem_writable(num_kernels_ret, sizeof(cl_uint))) return CL_INVALID_VALUE;
-    if (kernels && !probe_array_write(kernels, num_kernels, sizeof(cl_kernel))) return CL_INVALID_VALUE;
+    if (kernels && !tt_probe_write_array(kernels, num_kernels, sizeof(cl_kernel))) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clCreateKernelsInProgram || !valid_cl_obj(program)) return CL_INVALID_PROGRAM;
     cl_uint n = 0;
@@ -2278,7 +2259,7 @@ static WINAPI cl_int tt_clGetKernelSubGroupInfo(cl_kernel kernel, cl_device_id d
 
 static WINAPI cl_int tt_clWaitForEvents(cl_uint num_events, const cl_event *event_list)
 {
-    if (num_events == 0 || !event_list || !probe_array_read(event_list, num_events, sizeof(cl_event)))
+    if (num_events == 0 || !event_list || !tt_probe_read_array(event_list, num_events, sizeof(cl_event)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clWaitForEvents) return CL_INVALID_EVENT;
@@ -2406,9 +2387,9 @@ static WINAPI cl_int tt_clEnqueueReadBufferRect(cl_command_queue command_queue, 
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!buffer_offset || !host_offset || !region || !ptr ||
-        !probe_array_read(buffer_offset, 3, sizeof(size_t)) ||
-        !probe_array_read(host_offset, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(buffer_offset, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(host_offset, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueReadBufferRect || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2448,9 +2429,9 @@ static WINAPI cl_int tt_clEnqueueWriteBufferRect(cl_command_queue command_queue,
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!buffer_offset || !host_offset || !region || !ptr ||
-        !probe_array_read(buffer_offset, 3, sizeof(size_t)) ||
-        !probe_array_read(host_offset, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(buffer_offset, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(host_offset, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueWriteBufferRect || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2505,9 +2486,9 @@ static WINAPI cl_int tt_clEnqueueCopyBufferRect(cl_command_queue command_queue, 
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!src_origin || !dst_origin || !region ||
-        !probe_array_read(src_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(dst_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(src_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(dst_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueCopyBufferRect || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2527,8 +2508,8 @@ static WINAPI cl_int tt_clEnqueueReadImage(cl_command_queue command_queue, cl_me
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!origin || !region || !ptr ||
-        !probe_array_read(origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueReadImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2548,8 +2529,8 @@ static WINAPI cl_int tt_clEnqueueWriteImage(cl_command_queue command_queue, cl_m
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!origin || !region || !ptr ||
-        !probe_array_read(origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueWriteImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2570,8 +2551,8 @@ static WINAPI cl_int tt_clEnqueueFillImage(cl_command_queue command_queue, cl_me
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!fill_color || !origin || !region ||
         !tt_mem_readable(fill_color, 16) ||
-        !probe_array_read(origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueFillImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2590,9 +2571,9 @@ static WINAPI cl_int tt_clEnqueueCopyImage(cl_command_queue command_queue, cl_me
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!src_origin || !dst_origin || !region ||
-        !probe_array_read(src_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(dst_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(src_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(dst_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueCopyImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2611,8 +2592,8 @@ static WINAPI cl_int tt_clEnqueueCopyImageToBuffer(cl_command_queue command_queu
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!src_origin || !region ||
-        !probe_array_read(src_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(src_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueCopyImageToBuffer || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2631,8 +2612,8 @@ static WINAPI cl_int tt_clEnqueueCopyBufferToImage(cl_command_queue command_queu
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!dst_origin || !region ||
-        !probe_array_read(dst_origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(dst_origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueCopyBufferToImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2679,8 +2660,8 @@ static WINAPI void *tt_clEnqueueMapImage(cl_command_queue command_queue, cl_mem 
         return nullptr;
     }
     if (!origin || !region || !image_row_pitch ||
-        !probe_array_read(origin, 3, sizeof(size_t)) ||
-        !probe_array_read(region, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
+        !tt_probe_read_array(region, 3, sizeof(size_t)) ||
         !tt_mem_writable(image_row_pitch, sizeof(size_t)) ||
         (image_slice_pitch && !tt_mem_writable(image_slice_pitch, sizeof(size_t)))) {
         set_err_safe(errcode_ret, CL_INVALID_VALUE);
@@ -2726,7 +2707,7 @@ static WINAPI cl_int tt_clEnqueueMigrateMemObjects(cl_command_queue command_queu
                                                    cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (num_mem_objects == 0 || !mem_objects || !probe_array_read(mem_objects, num_mem_objects, sizeof(cl_mem)))
+    if (num_mem_objects == 0 || !mem_objects || !tt_probe_read_array(mem_objects, num_mem_objects, sizeof(cl_mem)))
         return CL_INVALID_VALUE;
     if (!probe_obj_array(mem_objects, num_mem_objects)) return CL_INVALID_MEM_OBJECT;
     cl_ensure_host();
@@ -2746,9 +2727,9 @@ static WINAPI cl_int tt_clEnqueueNDRangeKernel(cl_command_queue command_queue, c
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (work_dim == 0 || work_dim > 64 || !global_work_size ||
-        !probe_array_read(global_work_size, work_dim, sizeof(size_t)) ||
-        (global_work_offset && !probe_array_read(global_work_offset, work_dim, sizeof(size_t))) ||
-        (local_work_size && !probe_array_read(local_work_size, work_dim, sizeof(size_t))))
+        !tt_probe_read_array(global_work_size, work_dim, sizeof(size_t)) ||
+        (global_work_offset && !tt_probe_read_array(global_work_offset, work_dim, sizeof(size_t))) ||
+        (local_work_size && !tt_probe_read_array(local_work_size, work_dim, sizeof(size_t))))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueNDRangeKernel || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2789,8 +2770,8 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
     if (num_mem_objects == 0 && (mem_list || args_mem_loc)) return CL_INVALID_VALUE;
     if (args && !tt_mem_readable(args, cb_args)) return CL_INVALID_VALUE;
     if (num_mem_objects > 0 &&
-        (!probe_array_read(mem_list, num_mem_objects, sizeof(cl_mem)) ||
-         !probe_array_read(args_mem_loc, num_mem_objects, sizeof(const void *))))
+        (!tt_probe_read_array(mem_list, num_mem_objects, sizeof(cl_mem)) ||
+         !tt_probe_read_array(args_mem_loc, num_mem_objects, sizeof(const void *))))
         return CL_INVALID_VALUE;
 
     cl_ensure_host();
@@ -2863,7 +2844,7 @@ static WINAPI cl_int tt_clEnqueueMarkerWithWaitList(cl_command_queue command_que
 static WINAPI cl_int tt_clEnqueueWaitForEvents(cl_command_queue command_queue, cl_uint num_events,
                                                const cl_event *event_list)
 {
-    if (num_events == 0 || !event_list || !probe_array_read(event_list, num_events, sizeof(cl_event)))
+    if (num_events == 0 || !event_list || !tt_probe_read_array(event_list, num_events, sizeof(cl_event)))
         return CL_INVALID_VALUE;
     if (!probe_obj_array(event_list, num_events)) return CL_INVALID_EVENT;
     cl_ensure_host();
@@ -2897,7 +2878,7 @@ static WINAPI cl_int tt_clEnqueueSVMFree(cl_command_queue command_queue, cl_uint
                                          cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (num_svm_pointers == 0 || !svm_pointers || !probe_array_read(svm_pointers, num_svm_pointers, sizeof(void *)))
+    if (num_svm_pointers == 0 || !svm_pointers || !tt_probe_read_array(svm_pointers, num_svm_pointers, sizeof(void *)))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2989,8 +2970,8 @@ static WINAPI cl_int tt_clEnqueueSVMMigrateMem(cl_command_queue command_queue, c
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (num_svm_pointers == 0 || !svm_pointers ||
-        !probe_array_read(svm_pointers, num_svm_pointers, sizeof(const void *)) ||
-        (sizes && !probe_array_read(sizes, num_svm_pointers, sizeof(size_t))))
+        !tt_probe_read_array(svm_pointers, num_svm_pointers, sizeof(const void *)) ||
+        (sizes && !tt_probe_read_array(sizes, num_svm_pointers, sizeof(size_t))))
         return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -3107,7 +3088,7 @@ static WINAPI cl_int tt_clEnqueueAcquireGLObjects(cl_command_queue command_queue
                                                   const cl_event *event_wait_list, cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (num_objects > 0 && (!mem_objects || !probe_array_read(mem_objects, num_objects, sizeof(cl_mem))))
+    if (num_objects > 0 && (!mem_objects || !tt_probe_read_array(mem_objects, num_objects, sizeof(cl_mem))))
         return CL_INVALID_VALUE;
     if (num_objects > 0 && !probe_obj_array(mem_objects, num_objects)) return CL_INVALID_MEM_OBJECT;
     cl_ensure_host();
@@ -3126,7 +3107,7 @@ static WINAPI cl_int tt_clEnqueueReleaseGLObjects(cl_command_queue command_queue
                                                   const cl_event *event_wait_list, cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (num_objects > 0 && (!mem_objects || !probe_array_read(mem_objects, num_objects, sizeof(cl_mem))))
+    if (num_objects > 0 && (!mem_objects || !tt_probe_read_array(mem_objects, num_objects, sizeof(cl_mem))))
         return CL_INVALID_VALUE;
     if (num_objects > 0 && !probe_obj_array(mem_objects, num_objects)) return CL_INVALID_MEM_OBJECT;
     cl_ensure_host();
@@ -3151,7 +3132,7 @@ static WINAPI cl_int tt_ext_clCreateSubDevicesEXT(cl_device_id in_device, const 
                                                   cl_uint num_entries, cl_device_id *out_devices, cl_uint *num_devices)
 {
     if (num_devices && !tt_mem_writable(num_devices, sizeof(cl_uint))) return CL_INVALID_VALUE;
-    if (out_devices && !probe_array_write(out_devices, num_entries, sizeof(cl_device_id))) return CL_INVALID_VALUE;
+    if (out_devices && !tt_probe_write_array(out_devices, num_entries, sizeof(cl_device_id))) return CL_INVALID_VALUE;
     if (!props || !probe_partition_props_ext(props)) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!valid_cl_obj(in_device)) return CL_INVALID_DEVICE;

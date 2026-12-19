@@ -5,6 +5,7 @@
  * src/lzx.cpp, one frame per block.
  */
 #include "cab.h"
+#include "util/endian.h"
 #include <errno.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -25,8 +26,8 @@ void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base)
 }
 
 namespace {
-uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 
 /* a NUL-terminated name of at most 1023 bytes, read in blocks up to cbCabinet (bug: one read per
    byte, two FDI callbacks each); a cabinet shorter than its cbCabinet falls back to single bytes */

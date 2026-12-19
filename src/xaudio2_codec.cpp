@@ -9,6 +9,7 @@
  * lengths; a WMAUDIO2WAVEFORMAT/WMAUDIO3WAVEFORMAT tail (as in ASF files) is used as given.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include <new>
 #include <vector>
 
@@ -59,8 +60,8 @@ struct tt_xa_codec {
     std::vector<uint8_t> padded;
 };
 
-static void put_le16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put_le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static inline void put_le16(uint8_t *p, unsigned v) { tt_wr16_le(p, (uint16_t)v); }
+static inline void put_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
                               const BYTE *extra, unsigned extra_len)

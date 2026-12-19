@@ -4698,3 +4698,26 @@ src/msdmo.cpp             ^wave_1259_unify_guid_b64\b
 src/p3_nobuiltin_c.cpp    ^wave_1259_unify_guid_b64\b
 src/netapi32.cpp          ^wave_1259_unify_guid_b64\b
 src/tdh.cpp               ^wave_1259_unify_guid_b64\b
+# wave_1260_unify_util_polish: unified src/util/ascii.h, src/util/endian.h, and final probe/str_conv stragglers
+tests/wave_1260_unify_util_polish.c ^wave_1260_unify_util_polish\b
+src/util/ascii.h          ^wave_1260_unify_util_polish\b
+src/util/endian.h         ^wave_1260_unify_util_polish\b
+src/util/guest_probe.h    ^wave_1260_unify_util_polish\b
+src/util/str_conv.h       ^wave_1260_unify_util_polish\b
+src/user32_dwm_band_ext.cpp ^wave_1260_unify_util_polish\b
+src/user32_mag_desk_ime_ext.cpp ^wave_1260_unify_util_polish\b
+src/user32_rim_inject_ext.cpp ^wave_1260_unify_util_polish\b
+src/user32_shell_legacy_ext.cpp ^wave_1260_unify_util_polish\b
+src/fwpuclnt.cpp          ^wave_1260_unify_util_polish\b
+src/fltlib.cpp            ^wave_1260_unify_util_polish\b
+src/windows_storage.cpp   ^wave_1260_unify_util_polish\b
+src/wmi.cpp               ^wave_1260_unify_util_polish\b
+src/wmi_internal.h        ^wave_1260_unify_util_polish\b
+src/odbc32.cpp            ^wave_1260_unify_util_polish\b
+src/dplay.cpp             ^wave_1260_unify_util_polish\b
+src/p2_web_script_classes.cpp ^wave_1260_unify_util_polish\b
+src/cfb.cpp               ^wave_1260_unify_util_polish\b
+src/msi_db.cpp            ^wave_1260_unify_util_polish\b
+src/wic_codecs.cpp        ^wave_1260_unify_util_polish\b
+src/wic_convert.cpp       ^wave_1260_unify_util_polish\b
+src/imagehlp.cpp          ^wave_1260_unify_util_polish\b

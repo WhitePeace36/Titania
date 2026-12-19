@@ -7,6 +7,9 @@
  * virtual _Tables, _Columns and _Streams tables).
  */
 #include "msi.h"
+#include "util/endian.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <tuple>
 #include <fcntl.h>
@@ -18,17 +21,8 @@ namespace msi {
 
 /* ================================================================== strings */
 
-ustr u16(const char *s)
-{
-    if (!s) return ustr();
-    tt::U16 w(s);
-    return w.c_str() ? ustr((const char16_t *)w.c_str()) : ustr();
-}
-std::string u8(const ustr &s)
-{
-    tt::U8 a((const WCHAR *)s.c_str(), (int)s.size());
-    return a.c_str() ? std::string(a.c_str()) : std::string();
-}
+ustr u16(const char *s) { return tt_utf8_to_u16(s); }
+std::string u8(const ustr &s) { return tt_u16_to_utf8(s); }
 ustr wz(const WCHAR *s) { return s ? ustr((const char16_t *)s) : ustr(); }
 ustr cp_decode(const std::string &s, UINT cp)
 {
@@ -58,8 +52,8 @@ std::string cp_encode(const ustr &s, UINT cp)
     if (n > 0) w2m(cp, 0, wc(s), (int)s.size(), &o[0], n, nullptr, nullptr);
     return o;
 }
-ustr ansi_to_u16(const char *s) { return s ? cp_decode(s, 0) : ustr(); }
-std::string u16_to_ansi(const ustr &s) { return cp_encode(s, 0); }
+ustr ansi_to_u16(const char *s) { return tt_acp_to_u16(s); }
+std::string u16_to_ansi(const ustr &s) { return tt_u16_to_acp(s); }
 ustr itos(long long v) { char b[32]; snprintf(b, sizeof b, "%lld", v); return ustr(b, b + strlen(b)); }
 bool stoi_strict(const ustr &s, int &v)
 {
@@ -92,30 +86,8 @@ bool ieq(const ustr &a, const ustr &b)
     for (size_t i = 0; i < a.size(); i++) if (up(a[i]) != up(b[i])) return false;
     return true;
 }
-bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
-{
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR c = s[i];
-        if (!c) return true;
-        out.push_back((char16_t)c);
-    }
-    return false;
-}
-bool probe_astr(const char *s, std::string &out, size_t max_chars)
-{
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, 1)) return false;
-        char c = s[i];
-        if (!c) return true;
-        out.push_back(c);
-    }
-    return false;
-}
+bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars) { return tt_read_guest_wstr(s, out, max_chars); }
+bool probe_astr(const char *s, std::string &out, size_t max_chars) { return tt_read_guest_astr(s, out, max_chars); }
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
 {
     if (!len) { if (buf) return ERROR_INVALID_PARAMETER; return ERROR_SUCCESS; }
@@ -193,10 +165,10 @@ int Field::integer() const
 /* ================================================================== compound files */
 
 enum : uint32_t { FREESECT = 0xFFFFFFFF, ENDOFCHAIN = 0xFFFFFFFE, FATSECT = 0xFFFFFFFD, DIFSECT = 0xFFFFFFFC, NOSTREAM = 0xFFFFFFFF };
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
-static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 Storage::~Storage() { if (map) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
 

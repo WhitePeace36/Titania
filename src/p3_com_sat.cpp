@@ -13,6 +13,7 @@
  *   - rometadata(1): MetaDataGetDispenser with real COM IMetaDataDispenserEx / IMetaDataImport
  */
 #include "oleauto.h"
+#include "util/endian.h"
 #include "util/pe_view.h"
 #include "winrt.h"
 #include <dirent.h>
@@ -2764,9 +2765,9 @@ static const TblSchema kSchemas[kNumTables] = {
     { "GenericParamConstraint", 0, 2, { {42,"Owner"}, {kCT_TypeDefOrRef,"Constraint"} } },
 };
 
-static inline uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+static inline uint64_t rd64(const uint8_t *p) { return tt_rd64_le(p); }
 
 static bool decode_compressed_uint(const uint8_t *base, size_t size, size_t pos, uint32_t *val, size_t *consumed)
 {

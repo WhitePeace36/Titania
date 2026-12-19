@@ -14,6 +14,7 @@
  *    to activeds.dll so allocations and last-error state interoperate)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -275,17 +276,8 @@ static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 40
     return true;
 }
 
-static std::u16string u16_lower(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (auto &c : r) if (c >= 'A' && c <= 'Z') c = (char16_t)(c - 'A' + 'a');
-    return r;
-}
-
-static bool u16_ieq(const std::u16string &a, const std::u16string &b)
-{
-    return u16_lower(a) == u16_lower(b);
-}
+static std::u16string u16_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
+static bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 static bool u16_istarts(const std::u16string &s, const char16_t *prefix)
 {

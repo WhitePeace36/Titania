@@ -39,6 +39,7 @@
  *      InstallApplication, UninstallApplication
  */
 #include "security_internal.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -132,12 +133,7 @@ static Fn lookup_api(const char *dll, const char *name)
 
 static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
-static std::u16string to_lower_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    return r;
-}
+static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 /* ------------------------------------------------------------------ Win32 ABI structures */
 

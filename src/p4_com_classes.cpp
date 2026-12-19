@@ -25,6 +25,7 @@
  * all guest pointers with tt_mem_readable/tt_mem_writable/tt_safe_cstrnlen/tt_safe_cwcsnlen.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -354,30 +355,8 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 
 static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null = true) { return out && tt_read_guest_wstr(s, *out, kMaxGuestStr, allow_null); }
 
-static bool ascii_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
-static bool ascii_ieq_cstr(const std::u16string &a, const char *b)
-{
-    size_t i = 0;
-    for (; b[i] && i < a.size(); i++) {
-        char16_t ca = a[i];
-        char16_t cb = (char16_t)(unsigned char)b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return b[i] == 0 && i == a.size();
-}
+static bool ascii_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
+static bool ascii_ieq_cstr(const std::u16string &a, const char *b) { return b && tt_u16_ascii_ieq(a, b); }
 
 static BSTR alloc_bstr(const std::u16string &w)
 {
@@ -6138,18 +6117,7 @@ static std::u16string oledb_trim(const std::u16string &s)
     return s.substr(a, b - a);
 }
 
-static bool oledb_ieq(const std::u16string &a, const char16_t *b)
-{
-    size_t n = std::char_traits<char16_t>::length(b);
-    if (a.size() != n) return false;
-    for (size_t i = 0; i < n; i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
-        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
+static bool oledb_ieq(const std::u16string &a, const char16_t *b) { return b && tt_u16_ieq(a, b); }
 
 static bool oledb_parse_i64(const std::u16string &s, int64_t *out)
 {

@@ -5,6 +5,7 @@
  * = 52 exports total.
  */
 #include "user32_internal.h"
+#include "util/guest_probe.h"
 #include <deque>
 #include <limits.h>
 #include <pthread.h>
@@ -308,17 +309,6 @@ static inline F cached_fn(void **slot, const char *dll, const char *name)
     return (F)tt_cached_builtin(slot, dll, name);
 }
 
-static inline bool probe_r(const void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static inline bool probe_w(void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
 
 static inline DWORD current_pid(void)
 {
@@ -694,7 +684,7 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
 
     for (auto &pc : obs_copies) {
         size_t n = pc.payload.size() < (size_t)pc.guest_cap ? pc.payload.size() : (size_t)pc.guest_cap;
-        if (n > 0 && probe_w(pc.guest_buf, n)) {
+        if (n > 0 && tt_probe_write(pc.guest_buf, n)) {
             memcpy(pc.guest_buf, pc.payload.data(), n);
         }
         signal_pinned_event(pc.ev);
@@ -725,18 +715,18 @@ static NTSTATUS rim_register_common(
 {
     (void)dwReserved;
     if (!phRim) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(phRim, sizeof(HANDLE))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(phRim, sizeof(HANDLE))) return RIM_STATUS_ACCESS_VIOLATION;
     if (dwInputType == 0 || (dwInputType & ~RIM_INPUT_MASK_ALL_)) return RIM_STATUS_INVALID_PARAMETER;
 
     std::u16string filter;
     if (pDeviceName) {
-        if (!probe_r(pDeviceName, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_read(pDeviceName, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
         UNICODE_STRING_ us = {};
         memcpy(&us, pDeviceName, sizeof us);
         if ((us.Length & 1u) != 0 || us.Length > us.MaximumLength) return RIM_STATUS_INVALID_PARAMETER;
         if (us.Length > 0) {
             if (!us.Buffer) return RIM_STATUS_INVALID_PARAMETER;
-            if (!probe_r(us.Buffer, us.Length)) return RIM_STATUS_ACCESS_VIOLATION;
+            if (!tt_probe_read(us.Buffer, us.Length)) return RIM_STATUS_ACCESS_VIOLATION;
             size_t chars = us.Length / sizeof(WCHAR);
             filter.resize(chars);
             memcpy(filter.data(), us.Buffer, us.Length);
@@ -840,12 +830,12 @@ static WINAPI NTSTATUS tt_RIMAddInputObserver(
     HANDLE *phObserver)
 {
     if (!phObserver) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(phObserver, sizeof(HANDLE))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(phObserver, sizeof(HANDLE))) return RIM_STATUS_ACCESS_VIOLATION;
     if (dwInputType == 0 || (dwInputType & ~RIM_INPUT_MASK_ALL_)) return RIM_STATUS_INVALID_PARAMETER;
     if (cbMessageBuffer > MAX_INJ_PAYLOAD_BYTES_) return RIM_STATUS_INVALID_PARAMETER;
     if (cbMessageBuffer > 0) {
         if (!pMessageBuffer) return RIM_STATUS_INVALID_PARAMETER;
-        if (!probe_w(pMessageBuffer, cbMessageBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_write(pMessageBuffer, cbMessageBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
     }
 
     PinnedEvent pinned_ev = pin_event_handle(hInputReadyEvent);
@@ -905,7 +895,7 @@ static WINAPI NTSTATUS tt_RIMUpdateInputObserverRegistration(
     if (cbMessageBuffer > MAX_INJ_PAYLOAD_BYTES_) return RIM_STATUS_INVALID_PARAMETER;
     if (cbMessageBuffer > 0) {
         if (!pMessageBuffer) return RIM_STATUS_INVALID_PARAMETER;
-        if (!probe_w(pMessageBuffer, cbMessageBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_write(pMessageBuffer, cbMessageBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
     }
     tt_object *o = get_custom_obj(hObserver, TT_RIM_OBS_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
@@ -974,7 +964,7 @@ static WINAPI NTSTATUS tt_RIMObserveNextInput(HANDLE hObserver)
     if (has_pkt) {
         if (dst && cap > 0 && !payload.empty()) {
             size_t n = payload.size() < (size_t)cap ? payload.size() : (size_t)cap;
-            if (!probe_w(dst, n)) {
+            if (!tt_probe_write(dst, n)) {
                 release_pinned_event(ev);
                 return RIM_STATUS_ACCESS_VIOLATION;
             }
@@ -997,9 +987,9 @@ static WINAPI NTSTATUS tt_RIMReadInput(
 {
     (void)dwFlags;
     if (cbBuffer > 0 && !pBuffer) return RIM_STATUS_INVALID_PARAMETER;
-    if (cbBuffer > 0 && !probe_w(pBuffer, cbBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
-    if (pcbBytesRead && !probe_w(pcbBytesRead, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
-    if (pAsyncIoStatus && !probe_w(pAsyncIoStatus, sizeof(RIM_IO_STATUS_BLOCK_)))
+    if (cbBuffer > 0 && !tt_probe_write(pBuffer, cbBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
+    if (pcbBytesRead && !tt_probe_write(pcbBytesRead, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (pAsyncIoStatus && !tt_probe_write(pAsyncIoStatus, sizeof(RIM_IO_STATUS_BLOCK_)))
         return RIM_STATUS_ACCESS_VIOLATION;
 
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
@@ -1099,7 +1089,7 @@ static WINAPI NTSTATUS tt_RIMFreeInputBuffer(HANDLE hRim, void *pInputBuffer)
 static WINAPI NTSTATUS tt_RIMAreSiblingDevices(HANDLE hDevice1, HANDLE hDevice2, BOOL *pbAreSiblings)
 {
     if (!pbAreSiblings) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pbAreSiblings, sizeof(BOOL))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pbAreSiblings, sizeof(BOOL))) return RIM_STATUS_ACCESS_VIOLATION;
     ResolvedDevInfo d1 = resolve_device_info(hDevice1);
     ResolvedDevInfo d2 = resolve_device_info(hDevice2);
     if (!d1.valid || !d2.valid) return RIM_STATUS_INVALID_HANDLE;
@@ -1128,11 +1118,11 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
     (void)dwFlags;
     if (nInBufferSize > MAX_INJ_PAYLOAD_BYTES_ || nOutBufferSize > MAX_INJ_PAYLOAD_BYTES_)
         return RIM_STATUS_INVALID_PARAMETER;
-    if (nInBufferSize > 0 && (!lpInBuffer || !probe_r(lpInBuffer, nInBufferSize)))
+    if (nInBufferSize > 0 && (!lpInBuffer || !tt_probe_read(lpInBuffer, nInBufferSize)))
         return lpInBuffer ? RIM_STATUS_ACCESS_VIOLATION : RIM_STATUS_INVALID_PARAMETER;
-    if (nOutBufferSize > 0 && (!lpOutBuffer || !probe_w(lpOutBuffer, nOutBufferSize)))
+    if (nOutBufferSize > 0 && (!lpOutBuffer || !tt_probe_write(lpOutBuffer, nOutBufferSize)))
         return lpOutBuffer ? RIM_STATUS_ACCESS_VIOLATION : RIM_STATUS_INVALID_PARAMETER;
-    if (lpBytesReturned && !probe_w(lpBytesReturned, sizeof(DWORD)))
+    if (lpBytesReturned && !tt_probe_write(lpBytesReturned, sizeof(DWORD)))
         return RIM_STATUS_ACCESS_VIOLATION;
 
     tt_object *rim_o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
@@ -1265,7 +1255,7 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
 static NTSTATUS rim_get_preparsed_common(HANDLE hDevice, void *pPreparsedData, DWORD *pcbPreparsedData)
 {
     if (!pcbPreparsedData) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
@@ -1283,7 +1273,7 @@ static NTSTATUS rim_get_preparsed_common(HANDLE hDevice, void *pPreparsedData, D
         return RIM_STATUS_BUFFER_TOO_SMALL;
     }
     if (need > 0) {
-        if (!probe_w(pPreparsedData, need)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_write(pPreparsedData, need)) return RIM_STATUS_ACCESS_VIOLATION;
         memcpy(pPreparsedData, dev.preparsed.data(), need);
     }
     memcpy(pcbPreparsedData, &need, sizeof need);
@@ -1297,7 +1287,7 @@ static WINAPI NTSTATUS tt_RIMGetDevicePreparsedData(
     DWORD *pcbPreparsedData)
 {
     if (!pcbPreparsedData) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     tt_object_release(o);
@@ -1315,7 +1305,7 @@ static WINAPI NTSTATUS tt_RIMGetDevicePreparsedDataLockfree(
 static NTSTATUS rim_get_properties_common(HANDLE hDevice, void *pProperties)
 {
     if (!pProperties) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pProperties, sizeof(RIM_DEVICE_PROPERTIES_))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pProperties, sizeof(RIM_DEVICE_PROPERTIES_))) return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
@@ -1336,7 +1326,7 @@ static NTSTATUS rim_get_properties_common(HANDLE hDevice, void *pProperties)
 static WINAPI NTSTATUS tt_RIMGetDeviceProperties(HANDLE hRim, HANDLE hDevice, void *pProperties)
 {
     if (!pProperties) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pProperties, sizeof(RIM_DEVICE_PROPERTIES_))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pProperties, sizeof(RIM_DEVICE_PROPERTIES_))) return RIM_STATUS_ACCESS_VIOLATION;
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     tt_object_release(o);
@@ -1351,7 +1341,7 @@ static WINAPI NTSTATUS tt_RIMGetDevicePropertiesLockfree(HANDLE hDevice, void *p
 static WINAPI NTSTATUS tt_RIMGetPhysicalDeviceRect(HANDLE hRim, HANDLE hDevice, RECT *pRect)
 {
     if (!pRect) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pRect, sizeof(RECT))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pRect, sizeof(RECT))) return RIM_STATUS_ACCESS_VIOLATION;
 
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
@@ -1367,7 +1357,7 @@ static WINAPI NTSTATUS tt_RIMGetPhysicalDeviceRect(HANDLE hRim, HANDLE hDevice, 
 static WINAPI NTSTATUS tt_RIMGetSourceProcessId(HANDLE hRim, HANDLE hDevice, DWORD *pdwProcessId)
 {
     if (!pdwProcessId) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pdwProcessId, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pdwProcessId, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
 
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
@@ -1435,7 +1425,7 @@ static WINAPI NTSTATUS tt_RIMOnTimerNotification(HANDLE hRim, DWORD dwTimerId)
 static WINAPI NTSTATUS tt_RIMQueryDevicePath(HANDLE hDevice, UNICODE_STRING_ *pDevicePath)
 {
     if (!pDevicePath) return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_w(pDevicePath, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(pDevicePath, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
@@ -1457,7 +1447,7 @@ static WINAPI NTSTATUS tt_RIMQueryDevicePath(HANDLE hDevice, UNICODE_STRING_ *pD
     }
     size_t copy_bytes = (us.MaximumLength >= str_bytes + sizeof(WCHAR)) ? (str_bytes + sizeof(WCHAR)) : str_bytes;
     if (copy_bytes > 0) {
-        if (!probe_w(us.Buffer, copy_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_write(us.Buffer, copy_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
         memcpy(us.Buffer, wpath.data(), copy_bytes);
     }
     us.Length = (USHORT)str_bytes;
@@ -1469,7 +1459,7 @@ static WINAPI NTSTATUS tt_RIMSetExtendedDeviceProperty(HANDLE hDevice, const voi
 {
     if (!pProperty || cbProperty < sizeof(DWORD) || cbProperty > MAX_INJ_PAYLOAD_BYTES_)
         return RIM_STATUS_INVALID_PARAMETER;
-    if (!probe_r(pProperty, cbProperty)) return RIM_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_read(pProperty, cbProperty)) return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
@@ -1534,7 +1524,7 @@ static WINAPI BOOL tt_InitializeGenericHidInjection(const void *pDeviceInfo, HAN
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pDeviceInfo, sizeof(INJ_GENERIC_HID_INFO_)) || !probe_w(phDevice, sizeof(HANDLE))) {
+    if (!tt_probe_read(pDeviceInfo, sizeof(INJ_GENERIC_HID_INFO_)) || !tt_probe_write(phDevice, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1580,7 +1570,7 @@ static WINAPI BOOL tt_InitializeInputDeviceInjection(
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(phDevice, sizeof(HANDLE))) {
+    if (!tt_probe_write(phDevice, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1590,7 +1580,7 @@ static WINAPI BOOL tt_InitializeInputDeviceInjection(
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_r(pDeviceInfo, cbDeviceInfo)) {
+        if (!tt_probe_read(pDeviceInfo, cbDeviceInfo)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -1641,7 +1631,7 @@ static BOOL init_pointer_injection_common(
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(phDevice, sizeof(HANDLE))) {
+    if (!tt_probe_write(phDevice, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1755,7 +1745,7 @@ static WINAPI BOOL tt_InjectDeviceInput(HANDLE hDevice, const void *pInputData, 
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pInputData, cbInputData)) {
+    if (!tt_probe_read(pInputData, cbInputData)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1799,7 +1789,7 @@ static WINAPI BOOL tt_InjectGenericHidInput(HANDLE hDevice, const void *pReport,
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pReport, cbReport)) {
+    if (!tt_probe_read(pReport, cbReport)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1873,7 +1863,7 @@ static WINAPI BOOL tt_InjectKeyboardInput(const void *pInputs, UINT32 count)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pInputs, bytes)) {
+    if (!tt_probe_read(pInputs, bytes)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1904,7 +1894,7 @@ static WINAPI BOOL tt_InjectMouseInput(const void *pInputs, UINT32 count)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pInputs, bytes)) {
+    if (!tt_probe_read(pInputs, bytes)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1935,7 +1925,7 @@ static WINAPI BOOL tt_InjectPointerInput(HANDLE hDevice, const void *pPointerInf
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pPointerInfo, bytes)) {
+    if (!tt_probe_read(pPointerInfo, bytes)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2018,7 +2008,7 @@ static WINAPI BOOL tt_SetFeatureReportResponse(HANDLE hDevice, const void *pRepo
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pReport, cbReport)) {
+    if (!tt_probe_read(pReport, cbReport)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2055,7 +2045,7 @@ static WINAPI BOOL tt_GetExtendedPointerDeviceProperty(HANDLE hDevice, void *pPr
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pProperty, sizeof(EXT_PTR_PROP_))) {
+    if (!tt_probe_write(pProperty, sizeof(EXT_PTR_PROP_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2092,7 +2082,7 @@ static WINAPI BOOL tt_GetInputLocaleInfo(HANDLE hkl, WCHAR *pwszLayoutName)
         return FALSE;
     }
     constexpr size_t KL_LEN = 9u; /* 8 hex digits + NUL (KL_NAMELENGTH) */
-    if (!probe_w(pwszLayoutName, KL_LEN * sizeof(WCHAR))) {
+    if (!tt_probe_write(pwszLayoutName, KL_LEN * sizeof(WCHAR))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2165,7 +2155,7 @@ static WINAPI BOOL tt_InputSpaceRegionFromPoint(
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pRegionRect, sizeof(RECT))) {
+    if (!tt_probe_write(pRegionRect, sizeof(RECT))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2316,7 +2306,7 @@ static WINAPI BOOL tt_ReportInertia(
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_r(pInertiaData, cbInertiaData)) {
+        if (!tt_probe_read(pInertiaData, cbInertiaData)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -2354,7 +2344,7 @@ static WINAPI BOOL tt_ReportPointerDeviceInertia(
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_r(pInertiaData, cbInertiaData)) {
+        if (!tt_probe_read(pInertiaData, cbInertiaData)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -2491,7 +2481,7 @@ static WINAPI BOOL tt_ShellHandwritingHandleDelegatedInput(HWND hwnd, const void
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (pInputInfo && !probe_r(pInputInfo, sizeof(DWORD))) {
+    if (pInputInfo && !tt_probe_read(pInputInfo, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2534,7 +2524,7 @@ static WINAPI BOOL tt_UpdateWindowInputSinkHints(HWND hwnd, const void *pHints)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pHints, sizeof(WINDOW_INPUT_SINK_HINTS_))) {
+    if (!tt_probe_read(pHints, sizeof(WINDOW_INPUT_SINK_HINTS_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }

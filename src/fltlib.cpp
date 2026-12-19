@@ -10,6 +10,9 @@
  *    and full guest pointer probing.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -207,45 +210,25 @@ HRESULT probe_read_opt(const void *p, size_t n)
 {
     if (!n) return HR_OK;
     if (!p) return HR_INVALID_PARAMETER;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st) ? HR_OK : HR_NOACCESS;
+    return tt_probe_read(p, n) ? HR_OK : HR_NOACCESS;
 }
 
 HRESULT probe_write_req(void *p, size_t n)
 {
     if (!p) return HR_INVALID_PARAMETER;
     if (!n) return HR_OK;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st) ? HR_OK : HR_NOACCESS;
+    return tt_probe_write(p, n) ? HR_OK : HR_NOACCESS;
 }
 
 HRESULT probe_write_buf(void *p, DWORD sz)
 {
     if (!sz) return HR_OK;
     if (!p) return HR_INVALID_PARAMETER;
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, sz, &st) ? HR_OK : HR_NOACCESS;
+    return tt_probe_write(p, sz) ? HR_OK : HR_NOACCESS;
 }
 
-std::u16string to_u16(const std::string &s)
-{
-    std::u16string r;
-    r.reserve(s.size());
-    for (unsigned char c : s) r.push_back((char16_t)c);
-    return r;
-}
-
-bool u16_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
+std::u16string to_u16(const std::string &s) { return tt_ascii_to_u16(s); }
+bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 /* ---- Logical drive & NT volume helpers ---- */
 std::string logical_drives()

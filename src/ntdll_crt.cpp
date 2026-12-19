@@ -10,6 +10,8 @@
  *           tolower toupper _stricmp _strcmpi _strnicmp _memicmp _strlwr _strupr _strlwr_s _strupr_s
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/endian.h"
 #include "nls.h"
 #include <stdint.h>
 #include <string.h>
@@ -43,9 +45,9 @@ inline unsigned short wtype(WCHAR c) { return c < 256 ? g_types.t[c] : 0; }
 /* the narrow functions classify ASCII only, and a tab is not a blank there (isprint('\t') is 0) */
 inline unsigned short ctype(int c) { return (unsigned)c < 0x80 ? (c == '\t' ? CNTRL | SPACE : g_types.t[c]) : 0; }
 
-inline WCHAR rd16(const WCHAR *p) { WCHAR c; memcpy(&c, p, sizeof c); return c; }
-inline void wr16(WCHAR *p, WCHAR c) { memcpy(p, &c, sizeof c); }
-inline int ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+inline WCHAR rd16(const WCHAR *p) { return tt_rd16_le(p); }
+inline void wr16(WCHAR *p, WCHAR c) { tt_wr16_le(p, c); }
+inline int ascii_lower(WCHAR c) { return (int)tt_ascii_tolower(c); }
 
 typedef WINAPI WCHAR (*ansi_char_fn)(char **);
 typedef WINAPI LONG (*upcase_mb_fn)(char *, DWORD, DWORD *, const WCHAR *, DWORD);

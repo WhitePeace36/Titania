@@ -11,6 +11,7 @@
  * per Windows perflib.h.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include "com.h"
 #include "fingerprint.h"
@@ -210,17 +211,7 @@ std::vector<Query *> queries;
 static inline size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 
 
-static bool u16_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
-        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
+static bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 static std::u16string guid_to_u16(const GUID &g)
 {

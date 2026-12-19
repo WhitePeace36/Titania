@@ -8,6 +8,8 @@
  * FwpmFreeMemory0() releases the entire deep graph cleanly and safely.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -1157,7 +1159,7 @@ template <class T>
 DWORD probe_read_struct(const T *p, T &out)
 {
     if (!p) return FWP_E_NULL_POINTER_;
-    if (!tt_mem_readable(p, sizeof(T))) return FWP_E_INVALID_PARAMETER_;
+    if (!tt_probe_read_obj(p)) return FWP_E_INVALID_PARAMETER_;
     memcpy(&out, p, sizeof(T));
     return 0;
 }
@@ -1166,8 +1168,7 @@ template <class T>
 DWORD probe_write_out(T *p)
 {
     if (!p) return FWP_E_NULL_POINTER_;
-    if (!tt_mem_writable(p, sizeof(T))) return FWP_E_INVALID_PARAMETER_;
-    return 0;
+    return tt_probe_write_obj(p) ? 0 : FWP_E_INVALID_PARAMETER_;
 }
 
 DWORD probe_read_bytes(const UINT8 *p, UINT32 sz, std::vector<uint8_t> &out)
@@ -1175,8 +1176,7 @@ DWORD probe_read_bytes(const UINT8 *p, UINT32 sz, std::vector<uint8_t> &out)
     out.clear();
     if (sz == 0) return 0;
     if (!p) return FWP_E_NULL_POINTER_;
-    if (sz > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
-    if (!tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
+    if (sz > MAX_OBJECT_PAYLOAD || !tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
     out.assign(p, p + sz);
     return 0;
 }
@@ -1185,12 +1185,10 @@ bool probe_read_wstr(const WCHAR *p, std::u16string &out, DWORD &err)
 {
     out.clear();
     if (!p) { err = FWP_E_NULL_POINTER_; return false; }
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, MAX_WFP_STRING_CHARS, &len) || len >= MAX_WFP_STRING_CHARS) {
+    if (!tt_read_guest_wstr(p, out, MAX_WFP_STRING_CHARS)) {
         err = FWP_E_INVALID_PARAMETER_;
         return false;
     }
-    out.assign((const char16_t *)p, len);
     return true;
 }
 
@@ -2361,38 +2359,20 @@ bool valid_action_type(UINT32 t)
     }
 }
 
-bool is_local_server_name(const WCHAR *s)
+bool is_local_server_name(std::u16string_view sv)
 {
-    if (!s || !*s) return true;
-    while (*s == '\\') s++;
-    if (!*s) return true;
-    auto eq_ci = [](const WCHAR *a, const char *b) -> bool {
-        while (*a && *b) {
-            unsigned ca = *a++, cb = (unsigned char)*b++;
-            if (ca >= 'A' && ca <= 'Z') ca += 32;
-            if (cb >= 'A' && cb <= 'Z') cb += 32;
-            if (ca != cb) return false;
-        }
-        return *a == 0 && *b == 0;
-    };
-    if (eq_ci(s, ".") || eq_ci(s, "localhost") || eq_ci(s, "127.0.0.1")) return true;
+    size_t pos = 0;
+    while (pos < sv.size() && sv[pos] == u'\\') pos++;
+    sv.remove_prefix(pos);
+    if (sv.empty()) return true;
+    if (tt_u16_ascii_ieq(sv, ".") || tt_u16_ascii_ieq(sv, "localhost") || tt_u16_ascii_ieq(sv, "127.0.0.1")) return true;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
     auto gcn = kapi<gcn_t>("kernel32", "GetComputerNameW");
     if (gcn) {
         WCHAR me[128]; DWORD n = 128;
-        if (gcn(me, &n) && n < 128) {
-            size_t slen = tt_wcslen(s);
-            if (slen == n) {
-                bool match = true;
-                for (size_t i = 0; i < n; i++) {
-                    WCHAR ca = s[i], cb = me[i];
-                    if (ca >= 'A' && ca <= 'Z') ca = (WCHAR)(ca + 32);
-                    if (cb >= 'A' && cb <= 'Z') cb = (WCHAR)(cb + 32);
-                    if (ca != cb) { match = false; break; }
-                }
-                if (match) return true;
-            }
-        }
+        if (gcn(me, &n) && n < 128 &&
+            tt_u16_ieq(sv, std::u16string_view(reinterpret_cast<const char16_t *>(me), n)))
+            return true;
     }
     return false;
 }
@@ -3404,25 +3384,34 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
                                        const FWPM_SESSION0_W *session, HANDLE *engineHandle)
 {
     (void)authIdentity;
-    if (!engineHandle) return FWP_E_NULL_POINTER_;
+    if (DWORD err = probe_write_out(engineHandle)) return err;
     *engineHandle = nullptr;
     if (authnService != 0u && authnService != 9u && authnService != 10u && authnService != 16u && authnService != 0xFFFFFFFFu)
         return FWP_E_INVALID_PARAMETER_;
-    if (!is_local_server_name(serverName)) return RPC_S_SERVER_UNAVAILABLE_;
+    if (serverName) {
+        std::u16string sname;
+        DWORD serr = 0;
+        if (!probe_read_wstr(serverName, sname, serr)) return serr;
+        if (!is_local_server_name(sname)) return RPC_S_SERVER_UNAVAILABLE_;
+    }
 
     SessionRec sr;
     if (session) {
-        if (session->flags & ~FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_INVALID_FLAGS_;
-        sr.key = session->sessionKey;
-        sr.flags = session->flags;
-        sr.txn_timeout = session->txnWaitTimeoutInMSec;
-        if (session->displayData.name) {
+        FWPM_SESSION0_W sess{};
+        if (DWORD err = probe_read_struct(session, sess)) return err;
+        if (sess.flags & ~FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_INVALID_FLAGS_;
+        sr.key = sess.sessionKey;
+        sr.flags = sess.flags;
+        sr.txn_timeout = sess.txnWaitTimeoutInMSec;
+        if (sess.displayData.name) {
+            DWORD serr = 0;
+            if (!probe_read_wstr(sess.displayData.name, sr.name, serr)) return serr;
             sr.has_name = true;
-            sr.name.assign((const char16_t *)session->displayData.name, tt_wcslen(session->displayData.name));
         }
-        if (session->displayData.description) {
+        if (sess.displayData.description) {
+            DWORD serr = 0;
+            if (!probe_read_wstr(sess.displayData.description, sr.desc, serr)) return serr;
             sr.has_desc = true;
-            sr.desc.assign((const char16_t *)session->displayData.description, tt_wcslen(session->displayData.description));
         }
     }
     typedef DWORD (WINAPI *gcpid_t)(void);

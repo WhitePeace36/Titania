@@ -8,6 +8,7 @@
  * storage's children form a red-black tree (left/right) hanging off its `child`.
  */
 #include "cfb.h"
+#include "util/endian.h"
 #include "util/filetime.h"
 #include <algorithm>
 #include <stdlib.h>
@@ -25,12 +26,12 @@ bool can_alloc(uint64_t n)
     return true;
 }
 
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
-static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
-static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void wr32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (i * 8)); }
-static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (uint32_t)(v >> 32)); }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+static inline uint64_t rd64(const uint8_t *p) { return tt_rd64_le(p); }
+static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
+static inline void wr64(uint8_t *p, uint64_t v) { tt_wr64_le(p, v); }
 static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
 /* the sector that holds file offset 0x7FFFFF00 (Windows' lock bytes) is never allocated */
 static constexpr uint64_t LOCK_OFF = 0x7FFFFF00;

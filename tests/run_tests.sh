@@ -2627,6 +2627,7 @@ run "wave_1256_misc_tail_fixes (Wave 1256: GetDIBits DDB bit-depth validation, A
 run "wave_1257_unify_probe_utf (Wave 1257: unified guest_probe.h page-boundary/unmapped probes & str_conv.h UTF-8/UTF-16 surrogate pairs)" "WAVE_1257 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1257_unify_probe_utf.exe
 run "wave_1258_unify_time_crc_pe (Wave 1258: unified CRC32, FILETIME epoch math, and bounds-checked PE header helpers)" "WAVE_1258_UNIFY_TIME_CRC_PE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1258_unify_time_crc_pe.exe
 run "wave_1259_unify_guid_b64 (Wave 1259: unified src/util/guid.h, src/util/base64.h, and Batch-1 leftover CRC32/FILETIME migrations)" "WAVE_1259_UNIFY_GUID_B64 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1259_unify_guid_b64.exe
+run "wave_1260_unify_util_polish (Wave 1260: unified src/util/ascii.h, src/util/endian.h, and final probe/str_conv stragglers)" "WAVE_1260_UNIFY_UTIL_POLISH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1260_unify_util_polish.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

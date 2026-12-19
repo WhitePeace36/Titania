@@ -7,6 +7,7 @@
  * symbol functions forward to dbghelp.dll via src/loader.cpp.
  */
 #include "titania.h"
+#include "util/endian.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
@@ -366,27 +367,12 @@ typedef BOOL (WINAPI *PIMAGEHLP_STATUS_ROUTINE_)(DWORD Reason, const char *Image
 
 /* ---- Little-endian unaligned-safe helpers ---- */
 
-static inline uint16_t rd16(const uint8_t *p)
-{
-    uint16_t v;
-    memcpy(&v, p, 2);
-    return v;
-}
-static inline uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-static inline uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
-}
-static inline void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
-static inline void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
-static inline void wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+static inline uint64_t rd64(const uint8_t *p) { return tt_rd64_le(p); }
+static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
+static inline void wr64(uint8_t *p, uint64_t v) { tt_wr64_le(p, v); }
 
 static inline BOOL fail(DWORD err)
 {

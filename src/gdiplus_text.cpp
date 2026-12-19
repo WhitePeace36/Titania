@@ -8,6 +8,7 @@
  * than the line at characters, '\n' always) and pads each side by 1/6 em unless the format is typographic.
  */
 #include "gdiplus_draw.h"
+#include "util/endian.h"
 #include <memory>
 #include <string>
 #include <new>
@@ -128,8 +129,8 @@ int WINAPI enum_proc(const LOGFONTW_ *lf, const void *, DWORD type, LPARAM p)
     if (type & 4 /* TRUETYPE_FONTTYPE */) add_family((GpFontCollection *)p, std::u16string((const char16_t *)lf->lfFaceName));
     return 1;
 }
-uint16_t be16(const BYTE *p) { return (uint16_t)(p[0] << 8 | p[1]); }
-uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+inline uint16_t be16(const BYTE *p) { return tt_rd16_be(p); }
+inline uint32_t be32(const BYTE *p) { return tt_rd32_be(p); }
 /* the family names (name ID 1, Windows English preferred) of a TrueType/OpenType font or collection */
 bool font_families(const BYTE *p, size_t n, std::vector<std::u16string> &out)
 {

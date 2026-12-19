@@ -14,6 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "util/filetime.h"
 #include "fingerprint.h"
 #include "nls.h"
@@ -844,10 +845,10 @@ static bool parse_winnt_auth_id(const void *auth, std::string *out_user)
     return true;
 }
 
-uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
-uint32_t rd_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
-void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-void wr_le32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+inline uint16_t rd_le16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd_le32(const uint8_t *p) { return tt_rd32_le(p); }
+inline void wr_le16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+inline void wr_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 static bool extract_alpn_list(SecBufferDesc *in, std::vector<uint8_t> *out)
 {

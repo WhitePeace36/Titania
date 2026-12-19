@@ -7,6 +7,7 @@
  *                                       interface, NmHeap allocator, events, and reg helpers.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -53,14 +54,7 @@ static bool read_guest_wstr(const WCHAR *ws, std::u16string *out, size_t max_cha
 static bool read_guest_wstr_len(const WCHAR *ws, size_t len, std::u16string *out, size_t max_chars = kMaxGuestStr) { return out && tt_read_guest_wstr_n(ws, len, *out, max_chars); }
 static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 65536u) { return out && tt_read_guest_astr(s, *out, max_chars); }
 
-static std::string ascii_lower(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    }
-    return r;
-}
+static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
 static bool write_all_fd(int fd, const uint8_t *buf, size_t len)
 {

@@ -6,6 +6,7 @@
  * DIAMONDAPI is cdecl, for the exports and the callbacks.
  */
 #include "cab.h"
+#include "util/endian.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1266,32 +1267,11 @@ inline void wr_le64(std::vector<uint8_t> &out, uint64_t v)
     wr_le32(out, (uint32_t)(v & 0xFFFFFFFFu));
     wr_le32(out, (uint32_t)(v >> 32));
 }
-inline void patch_le16(std::vector<uint8_t> &out, size_t off, uint16_t v)
-{
-    uint8_t *p = out.data() + off;
-    p[0] = (uint8_t)(v & 0xFF);
-    p[1] = (uint8_t)((v >> 8) & 0xFF);
-}
-inline void patch_le32(std::vector<uint8_t> &out, size_t off, uint32_t v)
-{
-    uint8_t *p = out.data() + off;
-    p[0] = (uint8_t)(v & 0xFF);
-    p[1] = (uint8_t)((v >> 8) & 0xFF);
-    p[2] = (uint8_t)((v >> 16) & 0xFF);
-    p[3] = (uint8_t)((v >> 24) & 0xFF);
-}
-inline uint16_t rd_le16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-inline uint32_t rd_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-inline uint64_t rd_le64(const uint8_t *p)
-{
-    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
-}
+inline void patch_le16(std::vector<uint8_t> &out, size_t off, uint16_t v) { tt_wr16_le(out.data() + off, v); }
+inline void patch_le32(std::vector<uint8_t> &out, size_t off, uint32_t v) { tt_wr32_le(out.data() + off, v); }
+inline uint16_t rd_le16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd_le32(const uint8_t *p) { return tt_rd32_le(p); }
+inline uint64_t rd_le64(const uint8_t *p) { return tt_rd64_le(p); }
 
 /* ---- MSZIP raw codec: sequential 'CK' + RFC 1951 raw deflate 32 KiB chunks ---- */
 

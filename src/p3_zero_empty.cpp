@@ -13,7 +13,10 @@
  * (The 10th remaining empty P3 DLL, adsldpc.dll with 175 exports, lives in src/p3_adsldpc.cpp.)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/crc32.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include "com_server.h"
 #include "util/file_url.h"
@@ -78,37 +81,16 @@ static constexpr DWORD ERR_MORE_DATA_          = 234u;
 
 static bool read_cstr(const char *s, std::string &out, size_t max_len = 4096)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(s, max_len, &n)) return false;
-    out.assign(s, n);
-    return true;
+    return tt_read_guest_astr(s, out, max_len);
 }
 
 static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 4096)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(s, max_len, &n)) return false;
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_read_guest_wstr(s, out, max_len);
 }
 
-static std::string str_lower(std::string s)
-{
-    for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    return s;
-}
-
-static std::u16string ansi_to_u16(const std::string &s)
-{
-    std::u16string r;
-    r.reserve(s.size());
-    for (unsigned char c : s) r.push_back((char16_t)c);
-    return r;
-}
+static std::string str_lower(const std::string &s) { return tt_ascii_lower_str(s); }
+static std::u16string ansi_to_u16(const std::string &s) { return tt_ascii_to_u16(s); }
 
 static bool read_file_bytes_w(const WCHAR *path, std::vector<uint8_t> &out)
 {

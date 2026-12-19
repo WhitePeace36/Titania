@@ -5,6 +5,7 @@
  * and OneCore Transform/ICS/SET/SoftModalMessageBox/Diagnostics (8).
  */
 #include "user32_internal.h"
+#include "util/guest_probe.h"
 #include "proclist.h"
 #include "nls.h"
 #include <limits.h>
@@ -242,17 +243,6 @@ static inline F u32_fn(void **slot, const char *dll, const char *name)
     return (F)tt_cached_builtin(slot, dll, name);
 }
 
-static inline bool probe_r(const void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static inline bool probe_w(void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
 
 static inline DWORD current_tid(void)
 {
@@ -856,7 +846,7 @@ static WINAPI BOOL tt_ShellSetWindowPos(HWND hwnd, HWND hwndInsertAfter, int x, 
 
 static WINAPI BOOL tt_RegisterNetworkCapabilities(DWORD dwCapabilities, void *pReserved)
 {
-    if (pReserved && !probe_r(pReserved, 1)) {
+    if (pReserved && !tt_probe_read(pReserved, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -874,7 +864,7 @@ static WINAPI BOOL tt_CheckProcessForClipboardAccess(DWORD dwProcessId, BOOL *pb
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pbAllowed, sizeof(BOOL))) {
+    if (!tt_probe_write(pbAllowed, sizeof(BOOL))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -892,7 +882,7 @@ static WINAPI BOOL tt_CheckProcessForClipboardAccess(DWORD dwProcessId, BOOL *pb
 static WINAPI NTSTATUS tt_GetClipboardAccessToken(HANDLE *phToken, DWORD dwDesiredAccess)
 {
     if (!phToken) return U32_STATUS_INVALID_PARAMETER;
-    if (!probe_w(phToken, sizeof(HANDLE))) return U32_STATUS_ACCESS_VIOLATION;
+    if (!tt_probe_write(phToken, sizeof(HANDLE))) return U32_STATUS_ACCESS_VIOLATION;
 
     DWORD saved_err = tt_get_last_error();
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
@@ -920,7 +910,7 @@ static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata, DWORD 
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pcbMetadata, sizeof(DWORD))) {
+    if (!tt_probe_write(pcbMetadata, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -932,7 +922,7 @@ static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata, DWORD 
         tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!probe_w(pMetadata, need)) {
+    if (!tt_probe_write(pMetadata, need)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1229,7 +1219,7 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
     if (Command > 12u) return U32_STATUS_INVALID_INFO_CLASS;
     if (ConsoleInformationLength > 0) {
         if (!ConsoleInformation) return U32_STATUS_INVALID_PARAMETER;
-        if (!probe_r(ConsoleInformation, ConsoleInformationLength)) return U32_STATUS_ACCESS_VIOLATION;
+        if (!tt_probe_read(ConsoleInformation, ConsoleInformationLength)) return U32_STATUS_ACCESS_VIOLATION;
     }
 
     DWORD saved_err = tt_get_last_error();
@@ -1314,7 +1304,7 @@ static WINAPI BOOL tt_CreateSystemThreads(DWORD dwFlags, void *pContext, DWORD d
 {
     (void)dwFlags;
     (void)dwReserved;
-    if (pContext && !probe_r(pContext, 1)) {
+    if (pContext && !tt_probe_read(pContext, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1338,12 +1328,12 @@ static WINAPI LONG tt_CsrBroadcastSystemMessageExW(DWORD dwFlags, DWORD *lpdwRec
                                                   UINT uiMessage, WPARAM wParam,
                                                   LPARAM lParam, void *pBSMInfo)
 {
-    if (lpdwRecipients && !probe_w(lpdwRecipients, sizeof(DWORD))) {
+    if (lpdwRecipients && !tt_probe_write(lpdwRecipients, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return -1;
     }
     if (pBSMInfo) {
-        if (!probe_w(pBSMInfo, sizeof(BSMINFO_U32_))) {
+        if (!tt_probe_write(pBSMInfo, sizeof(BSMINFO_U32_))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return -1;
         }
@@ -1433,7 +1423,7 @@ static WINAPI BOOL tt_QuerySendMessage(MSG *pMsg)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pMsg, sizeof(MSG))) {
+    if (!tt_probe_write(pMsg, sizeof(MSG))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1451,7 +1441,7 @@ static WINAPI BOOL tt_RegisterMessagePumpHook(void *pfnHook)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pfnHook, 1)) {
+    if (!tt_probe_read(pfnHook, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1494,13 +1484,13 @@ static WINAPI BOOL tt_ServerSetFunctionPointers(const void *pFnTable)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pFnTable, sizeof(void *))) {
+    if (!tt_probe_read(pFnTable, sizeof(void *))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
     const void *first_entry = nullptr;
     memcpy(&first_entry, pFnTable, sizeof(first_entry));
-    if (first_entry && !probe_r(first_entry, 1)) {
+    if (first_entry && !tt_probe_read(first_entry, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1517,7 +1507,7 @@ static WINAPI BOOL tt_TranslateMessageEx(const MSG *lpMsg, UINT flags)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lpMsg, sizeof(MSG))) {
+    if (!tt_probe_read(lpMsg, sizeof(MSG))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1539,7 +1529,7 @@ static WINAPI LRESULT tt_WNDPROC_CALLBACK(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
     WNDPROC p = __atomic_load_n(&w->proc, __ATOMIC_ACQUIRE);
     if (!p) return tt_DefWindowProcW(hwnd, msg, wParam, lParam);
-    if (!runtime_proc((const void *)p) && !probe_r((const void *)p, 1)) {
+    if (!runtime_proc((const void *)p) && !tt_probe_read((const void *)p, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -1557,7 +1547,7 @@ static WINAPI BOOL tt_DdeGetQualityOfService(HWND hwndClient, HWND hwndServer, v
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pqos, sizeof(SQOS_U32_))) {
+    if (!tt_probe_write(pqos, sizeof(SQOS_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1625,7 +1615,7 @@ static WINAPI BOOL tt_DrawFrame(HDC hdc, RECT *lprc, int clFrame, DWORD cmd)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(lprc, sizeof(RECT))) {
+    if (!tt_probe_read(lprc, sizeof(RECT))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1715,7 +1705,7 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
         return FALSE;
     }
     constexpr size_t disp_sz = offsetof(DEVMODEW_U32_, dmICMMethod);
-    if (!probe_w(lpDevMode, disp_sz)) {
+    if (!tt_probe_write(lpDevMode, disp_sz)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1746,7 +1736,7 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
         return FALSE;
     }
     constexpr size_t disp_sz = offsetof(DEVMODEA_U32_, dmICMMethod);
-    if (!probe_w(lpDevMode, disp_sz)) {
+    if (!tt_probe_write(lpDevMode, disp_sz)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1927,7 +1917,7 @@ static WINAPI BOOL tt_PrivateRegisterICSProc(void *pfnICSProc)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_r(pfnICSProc, 1)) {
+    if (!tt_probe_read(pfnICSProc, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1949,7 +1939,7 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         return 0;
     }
     /* SoftModalMessageBox always requires a full MSGBOXDATA structure. */
-    if (!probe_r(pMsgBoxData, sizeof(MSGBOXDATA_U32_))) {
+    if (!tt_probe_read(pMsgBoxData, sizeof(MSGBOXDATA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -1965,7 +1955,7 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    if (mbp.lpfnMsgBoxCallback && !probe_r(mbp.lpfnMsgBoxCallback, 1)) {
+    if (mbp.lpfnMsgBoxCallback && !tt_probe_read(mbp.lpfnMsgBoxCallback, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -2008,7 +1998,7 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(ext.pidButton, ids_bytes)) {
+        if (!tt_probe_read(ext.pidButton, ids_bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -2018,7 +2008,7 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         if (ext.ppszButtonText) {
             size_t ptrs_bytes = 0;
             if (!tt::checked_mul((size_t)ext.cButtons, sizeof(LPCWSTR), &ptrs_bytes) ||
-                !probe_r(ext.ppszButtonText, ptrs_bytes)) {
+                !tt_probe_read(ext.ppszButtonText, ptrs_bytes)) {
                 tt_set_last_error(U32_ERR_NOACCESS);
                 return 0;
             }

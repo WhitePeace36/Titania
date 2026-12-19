@@ -1985,15 +1985,7 @@ static bool like(const std::string &v, const std::string &pat)   /* % and _ wild
     while (pi < pat.size() && pat[pi] == '%') pi++;
     return pi == pat.size();
 }
-static int icmp_str(const std::string &a, const std::string &b)
-{
-    size_t n = a.size() < b.size() ? a.size() : b.size();
-    for (size_t i = 0; i < n; i++) {
-        int ca = tolower((unsigned char)a[i]), cb = tolower((unsigned char)b[i]);
-        if (ca != cb) return ca < cb ? -1 : 1;
-    }
-    return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
-}
+static int icmp_str(const std::string &a, const std::string &b) { return tt_ascii_icmp(a, b); }
 static bool cmp_op_int(const std::string &op, int cmp)
 {
     if (op == "=") return cmp == 0;

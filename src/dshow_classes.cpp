@@ -11,6 +11,8 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
+#include "util/ascii.h"
+#include "util/endian.h"
 #include "util/guest_probe.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
@@ -390,17 +392,7 @@ static BSTR alloc_bstr_u16(const std::u16string &s)
     return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
 }
 
-static bool u16_ieq(const std::u16string &a, const char16_t *b)
-{
-    size_t i = 0;
-    for (; i < a.size() && b[i]; ++i) {
-        char16_t x = a[i], y = b[i];
-        if (x >= u'A' && x <= u'Z') x = (char16_t)(x + 32);
-        if (y >= u'A' && y <= u'Z') y = (char16_t)(y + 32);
-        if (x != y) return false;
-    }
-    return i == a.size() && b[i] == 0;
-}
+static bool u16_ieq(const std::u16string &a, const char16_t *b) { return b && tt_u16_ieq(a, b); }
 
 static HRESULT co_create_helper(const GUID &clsid, const GUID &iid, void **out)
 {
@@ -1366,12 +1358,7 @@ static void seed_builtin_filters_locked()
 
 /* ================================================================== DirectShow binary FilterData encoder & parser */
 
-static inline DWORD read_le32(const BYTE *p)
-{
-    DWORD v = 0;
-    memcpy(&v, p, 4);
-    return v;
-}
+static inline DWORD read_le32(const BYTE *p) { return tt_rd32_le(p); }
 static inline void push_le32(std::vector<BYTE> &buf, DWORD v)
 {
     BYTE b[4];

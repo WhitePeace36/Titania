@@ -18,6 +18,7 @@
  *   - dpwsockx.dll : SPInit (#1)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guid.h"
 #include "com.h"
 #include <algorithm>
@@ -160,12 +161,7 @@ constexpr DWORD DPNA_DATATYPE_STRING_ANSI_ = 5;
 
 /* ================================================================== string & GUID helpers */
 
-static std::string to_lower_ascii(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    return r;
-}
+static std::string to_lower_ascii(const std::string &s) { return tt_ascii_lower_str(s); }
 
 static bool read_safe_wstr(const WCHAR *ws, size_t max_chars, std::string &out)
 {

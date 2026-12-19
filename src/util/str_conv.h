@@ -35,6 +35,11 @@ static inline std::string tt_u16_to_utf8(const std::u16string &s)
     return tt_u16_to_utf8(s.data(), s.size());
 }
 
+static inline std::string tt_u16_to_utf8(const WCHAR *s)
+{
+    return s ? tt_u16_to_utf8(s, tt_wcslen(s)) : std::string();
+}
+
 static inline std::u16string tt_utf8_to_u16(const char *s, size_t n)
 {
     if (!s || !n || n > (size_t)INT_MAX) return {};
@@ -124,6 +129,11 @@ static inline std::u16string tt_acp_to_u16(const std::string &s)
     return tt_acp_to_u16(s.data(), s.size());
 }
 
+static inline std::u16string tt_acp_to_u16(const char *s)
+{
+    return s ? tt_acp_to_u16(s, strlen(s)) : std::u16string();
+}
+
 static inline bool tt_u16_to_acp(const char16_t *s, size_t n, std::string &out)
 {
     out.clear();
@@ -157,6 +167,11 @@ static inline std::string tt_u16_to_acp(const char16_t *s, size_t n)
 static inline std::string tt_u16_to_acp(const std::u16string &s)
 {
     return tt_u16_to_acp(s.data(), s.size());
+}
+
+static inline std::string tt_u16_to_acp(const WCHAR *s, size_t n)
+{
+    return tt_u16_to_acp(reinterpret_cast<const char16_t *>(s), n);
 }
 
 #endif

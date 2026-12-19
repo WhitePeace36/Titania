@@ -12,6 +12,7 @@
  *     plus forwarding for WebBrowser / InternetExplorer / TaskbarList / urlmon classes.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/str_conv.h"
 #include "user.h"
 #include "com.h"
@@ -265,12 +266,7 @@ static bool write_win_file(LPCWSTR path, const void *data, size_t len)
     return ok;
 }
 
-static std::string to_lower_ascii(const std::string &s)
-{
-    std::string r = s;
-    for (char &c : r) c = (char)tolower((unsigned char)c);
-    return r;
-}
+static std::string to_lower_ascii(const std::string &s) { return tt_ascii_lower_str(s); }
 
 static std::string decode_text_file(const std::string &raw)
 {

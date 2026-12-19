@@ -31,6 +31,7 @@
  * callback times on stderr when the synthesiser stops).
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "com.h"
 #include "mmcss.h"
 #include "winmm_int.h"
@@ -71,7 +72,7 @@ constexpr UINT HDR_MIN = offsetof(MIDIHDR_, dwOffset);   /* the pre-stream MIDIH
 static_assert(sizeof(MIDIHDR_) == (sizeof(void *) == 8 ? 112 : 64));
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-inline DWORD rd32(const BYTE *p) { DWORD v; memcpy(&v, p, 4); return v; }
+inline DWORD rd32(const BYTE *p) { return tt_rd32_le(p); }
 
 constexpr const GUID &CLSID_MMDeviceEnumerator_ = tt_wasapi::CLSID_MMDeviceEnumerator;
 constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumerator;

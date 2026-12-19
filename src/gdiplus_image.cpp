@@ -9,6 +9,7 @@
  * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
  */
 #include "gdiplus_draw.h"
+#include "util/endian.h"
 #include <new>
 
 namespace {
@@ -115,7 +116,7 @@ void ifd_props(IWICMetadataReader_ *m, std::vector<GpProp> &out, int depth)
     for (auto *s : subs) { ifd_props(s, out, depth + 1); s->Release(); }
 }
 
-uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+inline uint32_t be32(const BYTE *p) { return tt_rd32_be(p); }
 
 /* the JPEG quantisation tables 0 and 1 as 64 shorts in natural (row) order */
 void jpeg_tables(const BYTE *p, size_t n, std::vector<GpProp> &out)

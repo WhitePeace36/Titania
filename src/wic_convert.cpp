@@ -18,6 +18,7 @@
  * swizzles, premultiply/unpremultiply with SSE2); everything else goes through a float RGBA row.
  */
 #include "wic.h"
+#include "util/endian.h"
 #include <math.h>
 #include <emmintrin.h>
 #include <algorithm>
@@ -185,11 +186,11 @@ static inline uint16_t u16(float v) { v = v * 65535.0f + 0.5f; return v <= 0 ? 0
 static inline uint32_t un(float v, int bits) { float mx = (float)((1u << bits) - 1); v = v * mx + 0.5f; return v <= 0 ? 0 : v >= mx ? (uint32_t)mx : (uint32_t)v; }
 static inline int16_t fix13(float v) { v = v * 8192.0f; v += v < 0 ? -0.5f : 0.5f; return (int16_t)std::clamp(v, -32768.0f, 32767.0f); }
 static inline int32_t fix24(float v) { double d = (double)v * 16777216.0; d += d < 0 ? -0.5 : 0.5; return (int32_t)std::clamp(d, -2147483648.0, 2147483647.0); }
-static inline uint16_t rd16(const BYTE *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint32_t rd32(const BYTE *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint16_t rd16(const BYTE *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const BYTE *p) { return tt_rd32_le(p); }
 static inline float rdf(const BYTE *p) { float v; memcpy(&v, p, 4); return v; }
-static inline void wr16(BYTE *p, uint16_t v) { memcpy(p, &v, 2); }
-static inline void wr32(BYTE *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void wr16(BYTE *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr32(BYTE *p, uint32_t v) { tt_wr32_le(p, v); }
 static inline void wrf(BYTE *p, float v) { memcpy(p, &v, 4); }
 static inline unsigned div255(unsigned x) { x += 128; return (x + (x >> 8)) >> 8; }   /* round(x / 255) for x <= 65025 */
 

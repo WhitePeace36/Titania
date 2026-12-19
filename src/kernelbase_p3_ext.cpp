@@ -16,6 +16,7 @@
  *   - Process / Thread / StdHandle / Timers / Strings / RtlIsEcCode / BaseThreadInitThunk
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "util/guest_probe.h"
 #include "codepage.h"
 #include "fingerprint.h"
@@ -1320,10 +1321,10 @@ struct ResUpdateCtx {
 static pthread_mutex_t g_resupd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HANDLE, ResUpdateCtx *> g_resupd_active;   /* by ResUpdateCtx::hglobal */
 
-static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
-static void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 static bool align_up64(uint64_t v, uint64_t a, uint64_t *out)
 {

@@ -6,6 +6,7 @@
  * directory, file_path.cpp tt_link_mark_get); a host link as IO_REPARSE_TAG_SYMLINK. Other tags (third-party data) are
  * not supported. */
 #include "file_internal.h"
+#include "util/endian.h"
 #include <atomic>
 #include <map>
 #include <string>
@@ -79,10 +80,10 @@ NTSTATUS errno_status(int e)
     default: return ST_INVALID_PARAMETER_;
     }
 }
-uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
-void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
+inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
 
 /* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */

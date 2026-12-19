@@ -4,6 +4,7 @@
  * MC-NBFX 488-entry static binary XML dictionary).
  */
 #include "webservices_internal.h"
+#include "util/ascii.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -1158,15 +1159,7 @@ static const char *scheme_prefix_str(WS_URL_SCHEME_TYPE scheme) {
     }
 }
 
-static bool ascii_ieq(const WCHAR *a, size_t len, const char *lit) {
-    size_t llen = strlen(lit);
-    if (len != llen) return false;
-    for (size_t i = 0; i < len; ++i) {
-        if (a[i] > 127) return false;
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)lit[i])) return false;
-    }
-    return true;
-}
+static bool ascii_ieq(const WCHAR *a, size_t len, const char *lit) { return lit && tt_u16_ascii_ieq(a, len, lit); }
 
 static std::u16string collapse_path_u16(const std::u16string &in) {
     if (in.empty()) return in;

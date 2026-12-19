@@ -1081,8 +1081,8 @@ int b_md(const ws &rest, const IO &io)
 
 bool is_regular_unix_file(const ws &p)
 {
-    tt::U8 u8(W(p));
-    char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+    std::string u8 = to_u8(p);
+    char *u = !u8.empty() ? tt_win_to_unix(u8.c_str()) : nullptr;
     if (!u) return false;
     struct stat st;
     bool reg = !lstat(u, &st) && S_ISREG(st.st_mode);

@@ -7,6 +7,8 @@
  */
 #pragma once
 #include "oleauto.h"
+#include "util/ascii.h"
+#include "util/str_conv.h"
 #include <ctype.h>
 #include <string>
 #include <vector>
@@ -418,29 +420,12 @@ struct IWbemPath : tt::IUnknown {
 /* ------------------------------------------------------------------ shared helpers */
 
 inline BSTR bstr(const std::u16string &s) { return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); }
-inline std::u16string u16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
-inline std::string u8(const WCHAR *s) { if (!s) return ""; tt::U8 u(s); return std::string(u.c_str()); }
+inline std::u16string u16(const std::string &s) { return tt_utf8_to_u16(s); }
+inline std::string u8(const WCHAR *s) { return tt_u16_to_utf8(s); }
 inline BSTR bstr_u8(const std::string &s) { return bstr(u16(s)); }
 
-inline bool ieq(const std::string &a, const std::string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++)
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
-    return true;
-}
-
-inline bool ieq_u16(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
-        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
-        if (ca != cb) return false;
-    }
-    return true;
-}
+inline bool ieq(const std::string &a, const std::string &b) { return tt_ascii_ieq(a, b); }
+inline bool ieq_u16(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 inline const char *cim_type_name(LONG cim)
 {

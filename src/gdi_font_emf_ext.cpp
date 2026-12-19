@@ -21,6 +21,7 @@
  *     gdiPlaySpoolStream
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "nls.h"
 #include "gdi_internal.h"
 #include "print.h"
@@ -713,18 +714,9 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
 }
 
 /* ---- Big-endian readers for OpenType ItemVariationStore ---- */
-uint16_t be16(const uint8_t *p)
-{
-    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-int16_t sbe16(const uint8_t *p)
-{
-    return (int16_t)be16(p);
-}
-uint32_t be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
+inline uint16_t be16(const uint8_t *p) { return tt_rd16_be(p); }
+inline int16_t sbe16(const uint8_t *p) { return (int16_t)tt_rd16_be(p); }
+inline uint32_t be32(const uint8_t *p) { return tt_rd32_be(p); }
 
 /* ---- Shared EMF record validation ---- */
 bool validate_emr_snapshot(const void *pht, const void *pmr, DWORD *type_out, DWORD *size_out)

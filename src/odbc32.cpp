@@ -13,6 +13,8 @@
  * - odbccu32.dll: All 36 ODBC Cursor Library entrypoints wired to odbc32.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/str_conv.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <ctype.h>
@@ -316,46 +318,10 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
     return false;
 }
 
-static std::u16string a_to_u16(const std::string &s)
-{
-    if (s.empty()) return {};
-    tt::A16 w(s.c_str(), static_cast<int>(s.size()));
-    return w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
-}
-
-static std::string u16_to_a(const std::u16string &w)
-{
-    if (w.empty()) return {};
-    tt::A8 a(reinterpret_cast<const WCHAR *>(w.c_str()), static_cast<int>(w.size()));
-    return a.c_str() ? std::string(a.c_str()) : std::string();
-}
-
-static bool u16_ieq(const std::u16string &a, const char16_t *b)
-{
-    size_t i = 0;
-    while (i < a.size() && b[i]) {
-        char16_t ca = a[i];
-        char16_t cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char16_t>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char16_t>(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-        ++i;
-    }
-    return i == a.size() && b[i] == 0;
-}
-
-static bool u16_ieq_str(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        char16_t ca = a[i];
-        char16_t cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char16_t>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char16_t>(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return true;
-}
+static std::u16string a_to_u16(const std::string &s) { return tt_acp_to_u16(s); }
+static std::string u16_to_a(const std::u16string &w) { return tt_u16_to_acp(w); }
+static bool u16_ieq(const std::u16string &a, const char16_t *b) { return b && tt_u16_ieq(a, b); }
+static bool u16_ieq_str(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
 
 enum class WriteStrRes { Ok, Truncated, BadPtr };
 
@@ -3750,14 +3716,7 @@ static std::string trim_ws(const std::string &s)
     return s.substr(a, b - a);
 }
 
-static bool ieq_ascii(const std::string &a, const std::string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) return false;
-    }
-    return true;
-}
+static bool ieq_ascii(const std::string &a, const std::string &b) { return tt_ascii_ieq(a, b); }
 
 } /* anonymous namespace */
 

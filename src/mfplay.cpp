@@ -17,6 +17,7 @@
  *     Shutdown() detects worker_tid_ == GetCurrentThreadId() and lets the worker unwind cleanly.
  */
 #include "mf_attr.h"
+#include "util/endian.h"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -233,11 +234,8 @@ template <class F> static F mfapi(const char *dll, const char *name) { return (F
 
 namespace {
 
-static uint16_t read_le16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
-static uint32_t read_le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+static inline uint16_t read_le16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t read_le32(const uint8_t *p) { return tt_rd32_le(p); }
 static HRESULT bs_read_exact(IMFByteStream_ *bs, uint8_t *buf, ULONG len)
 {
     ULONG off = 0;

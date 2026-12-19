@@ -6,12 +6,13 @@
  * IWICDdsDecoder/IWICDdsFrameDecode raw blocks).
  */
 #include "wic.h"
+#include "util/endian.h"
 #include <zlib.h>
 #include <algorithm>
 #include <new>
 
-static inline uint16_t le16(const BYTE *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static inline uint32_t le32(const BYTE *p) { return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
+static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
+static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
 
 static wic_item named(const char *name, PROPVARIANT v)
 {

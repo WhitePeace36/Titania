@@ -10,6 +10,8 @@
  * Windows.Storage.Streams.RandomAccessStreamReference.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include "winrt.h"
 #include <atomic>
@@ -884,17 +886,12 @@ static inline HRESULT hr_from_win32(DWORD err)
 
 static inline bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 32767)
 {
-    size_t len = 0;
-    if (!s || !tt_safe_cwcsnlen(s, max_len + 1, &len) || len > max_len) return false;
-    out.assign((const char16_t *)s, len);
-    return true;
+    return tt_read_guest_wstr(s, out, max_len + 1);
 }
 
 static inline std::u16string lower_u16(const std::u16string &s)
 {
-    std::u16string r = s;
-    for (char16_t &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    return r;
+    return tt_u16_ascii_lower(s);
 }
 
 static inline WCHAR *cotask_dup(const std::u16string &s)

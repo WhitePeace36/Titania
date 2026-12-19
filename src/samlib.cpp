@@ -7,6 +7,7 @@
  * via security_internal.h.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -286,29 +287,8 @@ struct USER_PWD_CHANGE_FAILURE_INFORMATION_ {
 };
 
 /* Helpers */
-static char16_t ascii_lower16(char16_t c)
-{
-    return (c >= 'A' && c <= 'Z') ? (char16_t)(c + ('a' - 'A')) : c;
-}
-
-static bool u16_ieq(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++)
-        if (ascii_lower16(a[i]) != ascii_lower16(b[i])) return false;
-    return true;
-}
-
-static int u16_icmp(const std::u16string &a, const std::u16string &b)
-{
-    size_t n = std::min(a.size(), b.size());
-    for (size_t i = 0; i < n; i++) {
-        char16_t ca = ascii_lower16(a[i]), cb = ascii_lower16(b[i]);
-        if (ca != cb) return ca < cb ? -1 : 1;
-    }
-    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
-    return 0;
-}
+static bool u16_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
+static int u16_icmp(const std::u16string &a, const std::u16string &b) { return tt_u16_icmp(a, b); }
 
 static bool probe_ustr(const UNICODE_STRING *us, std::u16string &out, bool allow_null = false)
 {

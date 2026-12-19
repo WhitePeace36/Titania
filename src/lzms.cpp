@@ -15,6 +15,7 @@
  * power-of-two span apart. The whole block passes through an x86 relative-to-absolute address filter.
  */
 #include "cab.h"
+#include "util/endian.h"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -67,9 +68,9 @@ unsigned num_offset_slots(size_t size)
     return size < 2 ? 0 : 1 + slot_of((uint32_t)(size - 1), kSlots.off_base, MAX_OFF);
 }
 
-inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-inline uint32_t rd32(const uint8_t *p) { return (uint32_t)rd16(p) | ((uint32_t)rd16(p + 2) << 16); }
-inline void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
+inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
 /* ---- adaptive binary probabilities ---- */
 

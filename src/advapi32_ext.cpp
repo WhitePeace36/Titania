@@ -3,6 +3,7 @@
  * Trusted Domain, SAFER, EFS raw backup/restore, WCT, and SHA-1/MD4 APIs.
  */
 #include "security_internal.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -75,12 +76,7 @@ static_assert(sizeof(GUID_EXT_) == 16, "GUID size");
 
 struct LSA_US_ { WORD Length, MaximumLength; WCHAR *Buffer; };
 
-static std::u16string to_lower_u16(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    return r;
-}
+static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 static bool read_lsa_us_val(const LSA_US_ &u, std::u16string &out, bool allow_empty, LONG *st_out)
 {

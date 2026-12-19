@@ -6,6 +6,7 @@
  * in user32_misc.cpp for 59 missing + 1 stub = 60 items).
  */
 #include "user32_internal.h"
+#include "util/guest_probe.h"
 #include <limits.h>
 #include <pthread.h>
 #include <unordered_map>
@@ -121,17 +122,6 @@ static inline F u32_fn(void **slot, const char *dll, const char *name)
     return (F)tt_cached_builtin(slot, dll, name);
 }
 
-static inline bool probe_r(const void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, n, &st);
-}
-
-static inline bool probe_w(void *p, size_t n)
-{
-    NTSTATUS st = 0;
-    return tt_probe_write_range(p, n, &st);
-}
 
 static inline DWORD current_tid(void)
 {
@@ -433,7 +423,7 @@ static WINAPI HWND tt_CreateWindowIndirect(const void *pParam)
         return nullptr;
     }
     CREATESTRUCTW cs{};
-    if (!probe_r(pParam, sizeof(CREATESTRUCTW))) {
+    if (!tt_probe_read(pParam, sizeof(CREATESTRUCTW))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return nullptr;
     }
@@ -477,7 +467,7 @@ static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pdwBand, sizeof(DWORD))) {
+    if (!tt_probe_write(pdwBand, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -504,7 +494,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
         return FALSE;
     }
     WINDOWCOMPOSITIONATTRIBDATA_ d{};
-    if (!probe_r(pAttrData, sizeof(d))) {
+    if (!tt_probe_read(pAttrData, sizeof(d))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -518,7 +508,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_w(d.pvData, d.cbData)) {
+        if (!tt_probe_write(d.pvData, d.cbData)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -560,13 +550,13 @@ static WINAPI BOOL tt_GetWindowCompositionInfo(HWND hwnd, void *pCompInfo)
         return FALSE;
     }
     DWORD first = 0u;
-    if (!probe_r(pCompInfo, sizeof(DWORD))) {
+    if (!tt_probe_read(pCompInfo, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
     memcpy(&first, pCompInfo, sizeof(first));
     size_t sz = (first >= 8u && first <= 1024u) ? (size_t)first : (2u * sizeof(DWORD));
-    if (!probe_w(pCompInfo, sz)) {
+    if (!tt_probe_write(pCompInfo, sz)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -593,7 +583,7 @@ static WINAPI BOOL tt_GetWindowMinimizeRect(HWND hwnd, RECT *lprc)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(lprc, sizeof(RECT))) {
+    if (!tt_probe_write(lprc, sizeof(RECT))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -735,7 +725,7 @@ static WINAPI BOOL tt_AddVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId)
         return FALSE;
     }
     U32_GUID_ id{};
-    if (!probe_r(pVisualId, sizeof(id))) {
+    if (!tt_probe_read(pVisualId, sizeof(id))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -772,7 +762,7 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(phTarget, sizeof(HANDLE))) {
+    if (!tt_probe_write(phTarget, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -819,7 +809,7 @@ static WINAPI BOOL tt_GetDCompositionHwndBitmap(HWND hwnd, HANDLE *phBitmap)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(phBitmap, sizeof(HANDLE))) {
+    if (!tt_probe_write(phBitmap, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -875,23 +865,23 @@ static WINAPI BOOL tt_DwmGetDxSharedSurface(HWND hwnd, HANDLE *phSurface, LUID_ 
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (phSurface && !probe_w(phSurface, sizeof(HANDLE))) {
+    if (phSurface && !tt_probe_write(phSurface, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (pAdapterLuid && !probe_w(pAdapterLuid, sizeof(LUID_))) {
+    if (pAdapterLuid && !tt_probe_write(pAdapterLuid, sizeof(LUID_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (pFmtWindow && !probe_w(pFmtWindow, sizeof(ULONG))) {
+    if (pFmtWindow && !tt_probe_write(pFmtWindow, sizeof(ULONG))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (pPresentFlags && !probe_w(pPresentFlags, sizeof(ULONG))) {
+    if (pPresentFlags && !tt_probe_write(pPresentFlags, sizeof(ULONG))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (pWin32kUpdateId && !probe_w(pWin32kUpdateId, sizeof(ULONGLONG))) {
+    if (pWin32kUpdateId && !tt_probe_write(pWin32kUpdateId, sizeof(ULONGLONG))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1022,7 +1012,7 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
     U32_GUID_ req_id{};
     bool has_req = false;
     if (pVisualId) {
-        if (!probe_r(pVisualId, sizeof(req_id))) {
+        if (!tt_probe_read(pVisualId, sizeof(req_id))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -1035,7 +1025,7 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!probe_r(pPtsIn, bytes) || !probe_w(pPtsOut, bytes)) {
+        if (!tt_probe_read(pPtsIn, bytes) || !tt_probe_write(pPtsOut, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
@@ -1076,11 +1066,11 @@ static WINAPI int tt_MapVisualRelativePoints(HWND hwndFrom, const U32_GUID_ *pVi
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
-    if (pVisFrom && !probe_r(pVisFrom, sizeof(U32_GUID_))) {
+    if (pVisFrom && !tt_probe_read(pVisFrom, sizeof(U32_GUID_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
-    if (pVisTo && !probe_r(pVisTo, sizeof(U32_GUID_))) {
+    if (pVisTo && !tt_probe_read(pVisTo, sizeof(U32_GUID_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
@@ -1090,7 +1080,7 @@ static WINAPI int tt_MapVisualRelativePoints(HWND hwndFrom, const U32_GUID_ *pVi
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (!probe_r(pPtsIn, bytes) || !probe_w(pPtsOut, bytes)) {
+        if (!tt_probe_read(pPtsIn, bytes) || !tt_probe_write(pPtsOut, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
@@ -1159,7 +1149,7 @@ static WINAPI BOOL tt_ApplyWindowAction(HWND hwnd, const void *pAction)
         return FALSE;
     }
     DWORD action_kind = 0u;
-    if (!probe_r(pAction, sizeof(DWORD))) {
+    if (!tt_probe_read(pAction, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1209,7 +1199,7 @@ static WINAPI BOOL tt_GetProcessUIContextInformation(HANDLE hProcess, void *pInf
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pInfo, sizeof(PROCESS_UICONTEXT_INFORMATION_))) {
+    if (!tt_probe_write(pInfo, sizeof(PROCESS_UICONTEXT_INFORMATION_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1231,7 +1221,7 @@ static WINAPI BOOL tt_GetSuppressedWindowActions(HWND hwnd, DWORD *pdwActions)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!probe_w(pdwActions, sizeof(DWORD))) {
+    if (!tt_probe_write(pdwActions, sizeof(DWORD))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1381,7 +1371,7 @@ static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds)
             return FALSE;
         }
         size_t bytes = (size_t)cHwnds * sizeof(HWND);
-        if (!probe_r(pHwnds, bytes)) {
+        if (!tt_probe_read(pHwnds, bytes)) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }

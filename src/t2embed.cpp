@@ -7,6 +7,7 @@
  *   - fntcache: Windows Font Cache Service entry point (ServiceMain).
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "ui.h"
 #include <atomic>
 #include <mutex>
@@ -72,10 +73,10 @@ std::string ascii_lower(const char *s)
     return r;
 }
 
-uint16_t be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
-uint32_t be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
-uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
-uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+inline uint16_t be16(const uint8_t *p) { return tt_rd16_be(p); }
+inline uint32_t be32(const uint8_t *p) { return tt_rd32_be(p); }
+inline uint16_t le16(const uint8_t *p) { return tt_rd16_le(p); }
+inline uint32_t le32(const uint8_t *p) { return tt_rd32_le(p); }
 
 ULONG fstype_to_embed(uint16_t fsType)
 {

@@ -6,6 +6,7 @@
 #pragma once
 #include "titania.h"
 #include "nls.h"
+#include "util/str_conv.h"
 #include <string>
 #include <vector>
 
@@ -81,8 +82,8 @@ enum : DWORD { R_SZ = 1, R_EXPAND_SZ = 2, R_BINARY = 3, R_DWORD = 4, R_DWORD_BE 
 enum : DWORD { K_READ = 0x20019, K_ALL = 0xF003F, K_WOW64_64 = 0x100, K_WOW64_32 = 0x200 };
 
 inline const WCHAR *W(const ws &s) { return (const WCHAR *)s.c_str(); }
-inline ws from_u8(const char *s) { tt::U16 w(s); return w.c_str() ? ws((const char16_t *)w.c_str()) : ws(); }
-inline std::string to_u8(const ws &s) { tt::U8 u(W(s), (int)s.size()); return u.c_str() ? std::string(u.c_str()) : std::string(); }
+inline ws from_u8(const char *s) { return tt_utf8_to_u16(s); }
+inline std::string to_u8(const ws &s) { return tt_u16_to_utf8(s); }
 inline char16_t lc(char16_t c) { return c < 128 ? (char16_t)tolower(c) : (char16_t)tt_downcase16_hot(c); }
 inline char16_t uc(char16_t c) { return c < 128 ? (char16_t)toupper(c) : (char16_t)tt_upcase16_hot(c); }
 inline bool ieq(const ws &a, const char16_t *b)

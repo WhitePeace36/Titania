@@ -5,6 +5,7 @@
  *   - irprops.cpl       : 100% Wine .spec coverage (+ CPlApplet, legacy Bluetooth* exports)
  */
 #include "titania.h"
+#include "util/endian.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #include <cstdio>
@@ -252,15 +253,9 @@ static BOOL bth_find_next_sdp(HANDLE hFind, void *pOut, BthFindKind kind)
     return FALSE;
 }
 
-static uint16_t read_be16(const BYTE *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
-static uint32_t read_be32(const BYTE *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-static uint64_t read_be64(const BYTE *p)
-{
-    return ((uint64_t)read_be32(p) << 32) | read_be32(p + 4);
-}
+static inline uint16_t read_be16(const BYTE *p) { return tt_rd16_be(p); }
+static inline uint32_t read_be32(const BYTE *p) { return tt_rd32_be(p); }
+static inline uint64_t read_be64(const BYTE *p) { return tt_rd64_be(p); }
 
 /* Parse a single SDP data element; optionally returns total consumed bytes and header length. */
 static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT_DATA_ *out,

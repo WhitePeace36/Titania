@@ -13,6 +13,7 @@
  * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "fingerprint.h"
@@ -185,37 +186,10 @@ static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_char
     return tt_probe_copy_wstr_err(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, err);
 }
 
-static char16_t ascii_tolower16(char16_t c)
-{
-    return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c;
-}
-
-static std::u16string to_lower_ascii(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) c = ascii_tolower16(c);
-    return r;
-}
-
-static bool eq_ascii_ci(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        if (ascii_tolower16(a[i]) != ascii_tolower16(b[i])) return false;
-    }
-    return true;
-}
-
-static bool eq_ascii_ci_lit(const std::u16string &a, const char16_t *lit)
-{
-    size_t n = 0;
-    while (lit[n]) n++;
-    if (a.size() != n) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (ascii_tolower16(a[i]) != ascii_tolower16(lit[i])) return false;
-    }
-    return true;
-}
+static char16_t ascii_tolower16(char16_t c) { return (char16_t)tt_ascii_tolower(c); }
+static std::u16string to_lower_ascii(const std::u16string &s) { return tt_u16_ascii_lower(s); }
+static bool eq_ascii_ci(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
+static bool eq_ascii_ci_lit(const std::u16string &a, const char16_t *lit) { return lit && tt_u16_ieq(a, lit); }
 
 static LONG precheck_out_buf(UINT32 *len, void *buf)
 {

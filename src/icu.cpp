@@ -12,6 +12,7 @@
  * UChar is char16_t on both sides and UBool int8_t, so data passes through unchanged.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include <stdarg.h>
 #include <map>
 #include <memory>
@@ -545,14 +546,13 @@ bool probe_icu_uchar(const UChar *s, int32_t len, std::vector<UChar> &copy, cons
     if (len == 0) { out_p = s; out_len = 0; return true; }
     if (len < -1) return false;
     if (len > 0) {
-        size_t bytes = 0;
-        if (!tt::checked_mul<size_t>((size_t)len, sizeof(UChar), &bytes) || !tt_mem_readable(s, bytes)) return false;
+        if (!tt_probe_read_array(s, (size_t)len, sizeof(UChar))) return false;
         out_p = s;
         out_len = len;
         return true;
     }
     size_t n = 0;
-    if (!tt_safe_wcsnlen((const WCHAR *)s, 65536, &n) || n == 65536) return false;
+    if (!tt_safe_cwcsnlen((const WCHAR *)s, 65536, &n)) return false;
     copy.assign(s, s + n);
     copy.push_back(0);
     out_p = copy.data();
@@ -563,19 +563,14 @@ bool probe_icu_uchar(const UChar *s, int32_t len, std::vector<UChar> &copy, cons
 bool probe_icu_cstr(const char *s, size_t max_len, std::string &copy, const char *&out_p)
 {
     if (!s) { out_p = nullptr; return true; }
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n) || n == max_len) return false;
-    copy.assign(s, n);
+    if (!tt_read_guest_astr(s, copy, max_len)) return false;
     out_p = copy.c_str();
     return true;
 }
 
 bool probe_icu_out_uchar(UChar *buf, int32_t len)
 {
-    if (len < 0) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    return buf && tt::checked_mul<size_t>((size_t)len, sizeof(UChar), &bytes) && tt_mem_writable(buf, bytes);
+    return len >= 0 && tt_probe_write_array(buf, (size_t)len, sizeof(UChar));
 }
 
 #if TT_64
@@ -706,23 +701,20 @@ template <> struct icu_thunk<&utrace_vformat> {
 
 static bool probe_from_u_cb(UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UErrorCode *err)
 {
-    if (!err || !tt_mem_writable(err, sizeof(*err))) return false;
-    if (!args || !tt_mem_readable(args, sizeof(*args))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
-    if (len > 0) {
-        size_t bytes = 0;
-        if (!units || !tt::checked_mul<size_t>((size_t)len, sizeof(UChar), &bytes) || !tt_mem_readable(units, bytes)) {
-            *err = U_ILLEGAL_ARGUMENT_ERROR;
-            return false;
-        }
+    if (!tt_probe_write_obj(err)) return false;
+    if (!tt_probe_read_obj(args)) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
+    if (len > 0 && !tt_probe_read_array(units, (size_t)len, sizeof(UChar))) {
+        *err = U_ILLEGAL_ARGUMENT_ERROR;
+        return false;
     }
     return true;
 }
 
 static bool probe_to_u_cb(UConverterToUnicodeArgs *args, const char *units, int32_t len, UErrorCode *err)
 {
-    if (!err || !tt_mem_writable(err, sizeof(*err))) return false;
-    if (!args || !tt_mem_readable(args, sizeof(*args))) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
-    if (len > 0 && (!units || !tt_mem_readable(units, (size_t)len))) {
+    if (!tt_probe_write_obj(err)) return false;
+    if (!tt_probe_read_obj(args)) { *err = U_ILLEGAL_ARGUMENT_ERROR; return false; }
+    if (len > 0 && !tt_probe_read_array(units, (size_t)len, 1)) {
         *err = U_ILLEGAL_ARGUMENT_ERROR;
         return false;
     }

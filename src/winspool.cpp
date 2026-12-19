@@ -17,6 +17,7 @@
  * the GetPrinter levels report, AddPrinter/forms changes, and the XPS print APIs.
  */
 #include "print_internal.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
@@ -57,10 +58,10 @@ static const char16_t PDF_NAME[] = u"Microsoft Print to PDF";
 /* ================================================================== helpers */
 
 static tt_wstr wstr_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
-static tt_wstr from_u8(const char *s) { tt::U16 w(s ? s : ""); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }
-static std::string to_u8(const tt_wstr &s) { tt::U8 u(s.c_str()); return u.c_str() ? u.c_str() : ""; }
-static tt_wstr from_acp(const char *s) { if (!s) return tt_wstr(); tt::A16 w(s); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }
-static std::string to_acp(const tt_wstr &s) { tt::A8 a(s.c_str()); return a.c_str() ? a.c_str() : ""; }
+static tt_wstr from_u8(const char *s) { std::u16string w = tt_utf8_to_u16(s); return tt_wstr(reinterpret_cast<const WCHAR *>(w.data()), w.size()); }
+static std::string to_u8(const tt_wstr &s) { return tt_u16_to_utf8(s.data(), s.size()); }
+static tt_wstr from_acp(const char *s) { std::u16string w = tt_acp_to_u16(s); return tt_wstr(reinterpret_cast<const WCHAR *>(w.data()), w.size()); }
+static std::string to_acp(const tt_wstr &s) { return tt_u16_to_acp(s.data(), s.size()); }
 static bool same_name(const tt_wstr &a, const WCHAR *b)
 {
     size_t i = 0;
@@ -153,8 +154,8 @@ void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_
     if (*opt("printer-type")) { q.color = type & 0x4 /* CUPS_PRINTER_COLOR */; q.duplex = type & 0x8 /* CUPS_PRINTER_DUPLEX */; }
     const char *media = opt("media");
     for (size_t f = 0; *media && f < sizeof(forms) / sizeof(forms[0]); f++) {
-        tt::U8 short_name((const WCHAR *)forms[f].name);
-        if (!strcasecmp(media, pwg_media[f]) || (short_name.c_str() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
+        std::string short_name = tt_u16_to_utf8(reinterpret_cast<const WCHAR *>(forms[f].name));
+        if (!strcasecmp(media, pwg_media[f]) || (!short_name.empty() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
     }
     cache.push_back(q);
 }
@@ -554,8 +555,8 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         j->spool_fd = fd;
         j->path = "/proc/self/fd/" + std::to_string(fd); j->queue = q.queue; j->to_cups = true;
     } else {
-        tt::U8 u(out.c_str());
-        char *up = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
+        std::string u = to_u8(out);
+        char *up = !u.empty() ? tt_win_to_unix(u.c_str()) : nullptr;
         if (!up) { delete j; tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
         j->path = up; free(up);
         j->f = fopen(j->path.c_str(), "w+be");

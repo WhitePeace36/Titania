@@ -21,6 +21,7 @@
  *   9. Resource / Indirect String / MUI Cache Internals (5)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "codepage.h"
@@ -187,14 +188,7 @@ static bool probe_copy_astr(const char *p, std::string &out, size_t max_chars, D
     return tt_probe_copy_astr_err(p, out, max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX, err);
 }
 
-static std::u16string to_lower_ascii(const std::u16string &s)
-{
-    std::u16string r = s;
-    for (char16_t &c : r) {
-        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-    }
-    return r;
-}
+static std::u16string to_lower_ascii(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
 static WCHAR fold_wchar_upper(WCHAR c)
 {

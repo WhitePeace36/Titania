@@ -20,14 +20,15 @@
  * supported.
  */
 #include "msi.h"
+#include "util/endian.h"
 #include <algorithm>
 #include <set>
 #include <sys/stat.h>
 
 namespace msi {
 
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
-static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
+static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 static ustr S(const char *s) { return ustr(s, s + strlen(s)); }
 
 std::vector<ustr> split_semicolons(const ustr &s)

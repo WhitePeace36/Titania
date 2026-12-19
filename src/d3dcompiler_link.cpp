@@ -7,6 +7,7 @@
  *   - D3DReflectLibrary (ID3D11LibraryReflection, ID3D11FunctionReflection, ID3D11FunctionParameterReflection).
  */
 #include "d3dcompiler_int.h"
+#include "util/endian.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -227,8 +228,8 @@ TT_GUID(IID_TT_ModuleImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 
 TT_GUID(IID_TT_ModuleInstanceImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 0xc4, 0x92, 0x11, 0x02);
 TT_GUID(IID_TT_LinkingNodeImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 0xc4, 0x92, 0x11, 0x03);
 
-inline uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-inline void wr32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+inline uint32_t rd32(const unsigned char *p) { return tt_rd32_le(p); }
+inline void wr32(unsigned char *p, uint32_t v) { tt_wr32_le(p, v); }
 inline bool read_cstr(const unsigned char *base, size_t size, uint32_t off, std::string &out)
 {
     if (off >= size) return false;
