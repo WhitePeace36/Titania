@@ -4833,7 +4833,7 @@ tests/wave_1281_stub_pe_text.c ^wave_1281_stub_pe_text\b
 src/builtin_programs.cpp  ^wave_1281_stub_pe_text\b
 src/ntdll_sysinfo.cpp     ^wave_1281_stub_pe_text\b
 gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees)\b
-src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees)\b
+src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees|wave_1292_reg_hku_regf)\b
 # wave_1282_reg_tpm_consistency: SecureBoot/DeviceGuard/Services registry parity + tbs.dll vs WMI Win32_Tpm consistency
 tests/wave_1282_reg_tpm_consistency.c ^wave_1282_reg_tpm_consistency\b
 src/util/secureboot.h     ^(ntdll|registry|wave_1282_reg_tpm_consistency)\b
@@ -4895,3 +4895,7 @@ src/updown.cpp            ^wave_1291_comctl32_conformance\b
 src/user32_xlate.cpp      ^wave_1291_comctl32_conformance\b
 src/user32_geom.cpp       ^wave_1291_comctl32_conformance\b
 src/user32_window.cpp     ^wave_1291_comctl32_conformance\b
+# wave_1292_reg_hku_regf: real HKEY_USERS SID enumeration, Windows binary regf hive codec, NtQueryKey KeyFlagsInformation user_flags
+tests/wave_1292_reg_hku_regf.c ^wave_1292_reg_hku_regf\b
+src/util/regf.h           ^(registry|ntdll|wave_1292_reg_hku_regf)\b
+src/ntdll.cpp             ^wave_1292_reg_hku_regf\b

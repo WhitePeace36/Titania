@@ -16,6 +16,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/endian.h` | Unaligned-safe (`memcpy`-based) little-endian and big-endian 16/32/64-bit integer readers and writers | `tt_rd16_le`, `tt_rd32_le`, `tt_rd64_le`, `tt_wr16_le`, `tt_wr32_le`, `tt_wr64_le`, `tt_rd16_be`, `tt_rd32_be`, `tt_rd64_be`, `tt_wr16_be`, `tt_wr32_be`, `tt_wr64_be` |
 | `src/util/secureboot.h` | Shared Linux UEFI / Secure Boot efivars probing used by `NtQuerySystemInformation(cls=145)` and registry volatile seeding | `tt_efi_is_uefi`, `tt_efi_secureboot_enabled` |
 | `src/util/tpm.h` | Shared `/sys/class/tpm/tpm0` sysfs probing (version, state, caps, PPI) cached per process for WMI `Win32_Tpm` and `tbs.dll` consistency | `tt_tpm_info`, `tt_probe_host_tpm`, `tt_host_tpm` |
+| `src/util/regf.h` | Bounds-checked Windows binary registry hive (`regf`) reader and writer (4KB base block + XOR checksum, `hbin` allocator, `nk`/`vk`/`lf`/`lh`/`li`/`ri`/`db`/`sk` cells) | `tt_regf_is_regf`, `tt_regf_checksum`, `tt_regf_lh_hash`, `tt_regf_write`, `tt_regf_read` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.

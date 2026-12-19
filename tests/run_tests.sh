@@ -2877,6 +2877,7 @@ run "wave_1287_gdi32_uxtheme_conformance (Wave 1287: Win11 26100 uxtheme DefWind
 run "wave_1289_reg_win11_trees (Wave 1289: on-demand PnP Enum\\*, dynamic Fonts, ActiveTimeBias, HKCU Volatile Environment & Themes\\Personalize, volatile BCD00000000, Win11 polish keys)" "WAVE_1289_REG_WIN11_TREES OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1289_reg_win11_trees.exe
 run "wave_1288_reg_perfdata (Wave 1288: Win11 HKEY_PERFORMANCE_DATA/TEXT/NLSTEXT PERF_DATA_BLOCK objects & Counter/Help tables)" "WAVE_1288_REG_PERFDATA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1288_reg_perfdata.exe
 run "wave_1291_comctl32_conformance (Wave 1291: Win11 26100 comctl32 static v5/v6 SS_BITMAP, pager PGM_SETCHILD Z-order, SetWindowSubclass WNDPROC handle+CC32SubclassInfo, datetime DTM_SETRANGE, updown UDM_SETBUDDY+WM_PARENTNOTIFY)" "WAVE_1291 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1291_comctl32_conformance.exe
+run "wave_1292_reg_hku_regf (Wave 1292: real HKEY_USERS SID enumeration, Windows binary regf hive codec, NtQueryKey KeyFlagsInformation user_flags)" "WAVE_1292_REG_HKU_REGF OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1292_reg_hku_regf.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

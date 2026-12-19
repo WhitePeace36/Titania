@@ -6855,7 +6855,7 @@ static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, v
     return nt_enumerate_value_key_impl(k, index, cls, buf, len, ret, true);
 }
 extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);   /* registry.cpp */
-extern uint32_t tt_reg_key_flags(HANDLE h);   /* registry.cpp */
+extern uint32_t tt_reg_key_flags(HANDLE h, uint32_t *user_flags);   /* registry.cpp */
 /* KEY_BASIC/NODE/FULL/NAME/CACHED_INFORMATION of k */
 static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -6889,7 +6889,7 @@ static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
     case 2: u[3] = class_at; u[4] = cl; u[5] = subs; u[6] = maxsub * 2; u[7] = maxcls * 2; u[8] = vals; u[9] = maxvn * 2; u[10] = maxvd; break;
     case 3: u[0] = nl; break;
     case 4: u[3] = subs; u[4] = maxsub * 2; u[5] = vals; u[6] = maxvn * 2; u[7] = maxvd; u[8] = nl; break;
-    case 5: u[1] = tt_reg_key_flags(k); break;   /* Wow64Flags, KeyFlags, ControlFlags */
+    case 5: { uint32_t uf = 0; u[1] = tt_reg_key_flags(k, &uf); u[0] = uf; break; }   /* Wow64Flags/UserFlags, KeyFlags, ControlFlags */
     }
     memcpy(b, u, fixed);
     auto put = [&](ULONG at, const void *src, ULONG n) { if (n && at < len) memcpy(b + at, src, n < len - at ? n : len - at); };
@@ -7160,18 +7160,18 @@ static NTSTATUS_ copy_file_data(HANDLE from, HANDLE to)
     while (rf(from, b.data(), b.size(), &got, NULL) && got) if (!wf(to, b.data(), got, &put, NULL) || put != got) return win32_to_status(tt_get_last_error());
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)
+static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
-    FN(rsk, "advapi32", RegSaveKeyW, LONG (WINAPI *RegSaveKeyW_t)(HANDLE, const WCHAR *, void *));
+    FN(rske, "advapi32", RegSaveKeyExW, LONG (WINAPI *RegSaveKeyExW_t)(HANDLE, const WCHAR *, void *, DWORD));
     FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
     std::u16string tmp = temp_hive();
     if (tmp.empty()) return ST_UNSUCCESSFUL;
     df((const WCHAR *)tmp.c_str());
-    NTSTATUS_ st = reg_status(rsk(k, (const WCHAR *)tmp.c_str(), NULL));
+    NTSTATUS_ st = reg_status(rske(k, (const WCHAR *)tmp.c_str(), NULL, format));
     if (!st) {
         HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x80000000 /* GENERIC_READ */, 1, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
         if (h == (HANDLE)(LONG_PTR)-1) st = ST_UNSUCCESSFUL;
@@ -7180,7 +7180,8 @@ static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file)
     df((const WCHAR *)tmp.c_str());
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return tt_NtSaveKey(k, file); }
+static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file) { return save_key_impl(k, file, 2 /* REG_LATEST_FORMAT */); }
+static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return save_key_impl(k, file, format); }
 static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
