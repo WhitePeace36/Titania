@@ -4807,3 +4807,7 @@ src/ntdll.cpp             ^wave_1276_bo4_antidebug_parity\b
 src/proclist.cpp          ^wave_1276_bo4_antidebug_parity\b
 src/ntdll_sysinfo.cpp     ^wave_1276_bo4_antidebug_parity\b
 src/kernel32_vm.cpp       ^wave_1276_bo4_antidebug_parity\b
+# wave_1277_diag_vp_sleep_chains: TITANIA_DEBUG>=1 trace_vp_exec all distinct[0..7] sleep-chains, deeper enumwin-chain, ThreadNameInformation trace
+tests/wave_1277_diag_vp_sleep_chains.c ^wave_1277_diag_vp_sleep_chains\b
+src/kernel32_vm.cpp       ^wave_1277_diag_vp_sleep_chains\b
+src/ntdll.cpp             ^wave_1277_diag_vp_sleep_chains\b

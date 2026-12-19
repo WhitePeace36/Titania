@@ -2819,6 +2819,28 @@ run "wave_1274_ioctl_steam_sibs (Wave 1274: NtFsControlFile/NtDeviceIoControlFil
 '
 run "wave_1275_ncrypt_pcp_stub (Wave 1275: Microsoft Platform Crypto Provider lightweight Proton-matching stub + KSP isolation)" "WAVE_1275_NCRYPT_PCP_STUB OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1275_ncrypt_pcp_stub.exe
 run "wave_1276_bo4_antidebug_parity (Wave 1276: CONTEXT_DEBUG_REGISTERS LBR/DebugControl zeroing, QIP cls=7/30/31 rights & NULL probe order, QSI cls=11 & System PID 4 HandleCount)" "WAVE_1276_BO4_ANTIDEBUG_PARITY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1276_bo4_antidebug_parity.exe
+run "wave_1277_diag_vp_sleep_chains (Wave 1277: TITANIA_DEBUG>=1 trace_vp_exec all distinct[0..7] sleep-chains + deeper enumwin-chain + ThreadNameInformation trace; zero log when TITANIA_DEBUG=0)" "WAVE_1277_ALL OK" sh -c '
+    rm -f w1277_0_$$.log w1277_1_$$.log
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1277_0_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1277_diag_vp_sleep_chains.exe 2>/dev/null | tr -d "\015")
+    echo "$o0" | grep -qE "^WAVE_1277 OK (x64|i386)$" || ok=0
+    [ ! -s w1277_0_$$.log ] || ok=0
+    o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1277_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1277_diag_vp_sleep_chains.exe 2>/dev/null | tr -d "\015")
+    echo "$o1" | grep -qE "^WAVE_1277 OK (x64|i386)$" || ok=0
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tm=$(echo "$tids" | awk "{print \$1}")
+    tw=$(echo "$tids" | awk "{print \$2}")
+    [ -n "$tm" ] && [ -n "$tw" ] || ok=0
+    grep -qE "thread name tid=${tm}: Wave1277MainThread$" w1277_1_$$.log || ok=0
+    grep -qE "thread name tid=${tw}: VoiceConversionWorker$" w1277_1_$$.log || ok=0
+    for s in 0 1 2 3 4; do
+        grep -qE "  vp sleep-chain\[${s}\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): 83c8017410 -> jcc " w1277_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[${s}\] br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, (6|4) B\): 90(4883c428c3|c20400)$" w1277_1_$$.log || ok=0
+    done
+    grep -qE "  vp enumwin-chain br\[6\] d=7 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, (7|3) B\): 9090(4883c428c3|c3)$" w1277_1_$$.log || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1277_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1277_0_$$.log w1277_1_$$.log 2>/dev/null; fi
+    rm -f w1277_0_$$.log w1277_1_$$.log
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

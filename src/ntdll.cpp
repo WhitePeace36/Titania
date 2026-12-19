@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/str_conv.h"
 #include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"
@@ -4929,6 +4930,11 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     if (st || ok) return st;
     return e == ERROR_BAD_LENGTH ? ST_INFO_LENGTH_MISMATCH : win32_to_status(e);
 }
+static __attribute__((noinline, cold)) void trace_thread_name(tt_thread *t, const std::u16string &n)
+{
+    std::string u8 = tt_u16_to_utf8(n);
+    TT_TRACE("thread name tid=%u: %s\n", t ? (unsigned)tt_thread_id(t) : 0u, u8.c_str());
+}
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
     /* Win11 10.0.26100 PsThreadInfoClass set table (cls 0..80).
@@ -5104,6 +5110,8 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         }
         extern LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d);
         tt_set_thread_description_local(h, (const WCHAR *)n.c_str());
+        if (__builtin_expect(tt_debug, 0))
+            trace_thread_name(t, n);
         return ST_SUCCESS;
     }
     /* the settings kernel32 keeps per thread (process_thread.cpp; never the host's scheduling): set through it, so

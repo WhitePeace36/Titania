@@ -3600,15 +3600,18 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 }
                 return true;
             };
-            const void *distinct[2] = {};
+            const void *distinct[8] = {};
             int ndist = 0;
-            for (size_t i = nsleep; i > 0 && ndist < 2; i--) {
+            for (size_t i = nsleep; i > 0 && ndist < 8; i--) {
                 const void *p = sleep_pcs[i - 1];
                 if (!is_guest_code(p)) continue;
-                if (ndist == 1 && distinct[0] == p) continue;
+                bool dup = false;
+                for (int k = 0; k < ndist; k++)
+                    if (distinct[k] == p) { dup = true; break; }
+                if (dup) continue;
                 distinct[ndist++] = p;
             }
-            for (int j = 0; j < ndist; j++) {
+            for (int j = 0; j < ndist && j < 2; j++) {
                 uintptr_t pc = (uintptr_t)distinct[j];
                 unsigned char code[0xC0];
                 uintptr_t base = 0;
@@ -3649,20 +3652,19 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     return true;
                 };
 #endif
-                const int MAX_DEPTH = 6;
-                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget) {
-                    uintptr_t visited[128];
+                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget, int max_depth) {
+                    uintptr_t visited[256];
                     int nvis = 0;
                     int used_hops = 0;
                     struct wl_item { uintptr_t pc; int depth; };
-                    wl_item wl[32];
+                    wl_item wl[64];
                     int wl_head = 0, wl_tail = 0;
                     auto is_visited = [&](uintptr_t p) -> bool {
                         for (int v = 0; v < nvis; v++) if (visited[v] == p) return true;
                         return false;
                     };
                     auto enq = [&](uintptr_t pc, int depth) {
-                        if (!pc || depth > MAX_DEPTH || wl_tail >= 32 || !is_guest_code((const void *)pc)) return;
+                        if (!pc || depth > max_depth || wl_tail >= 64 || !is_guest_code((const void *)pc)) return;
                         if (is_visited(pc)) return;
                         for (int q = wl_head; q < wl_tail; q++) if (wl[q].pc == pc) return;
                         wl[wl_tail++] = { pc, depth };
@@ -3675,7 +3677,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                         int nmovabs = 0;
 #endif
                         for (int hop = 0; hop < max_hops && used_hops < budget && cur; hop++) {
-                            if (is_visited(cur) || nvis >= 128 || !is_guest_code((const void *)cur)) break;
+                            if (is_visited(cur) || nvis >= 256 || !is_guest_code((const void *)cur)) break;
                             unsigned char blk[48];
                             uintptr_t bbase = 0;
                             size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
@@ -3809,10 +3811,10 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 for (int s = 0; s < ndist; s++) {
                     char tag[32];
                     snprintf(tag, sizeof tag, "vp sleep-chain[%d]", s);
-                    run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 16, s == 0 ? 96 : 16);
+                    run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 24, s == 0 ? 96 : 48, s == 0 ? 6 : 5);
                 }
                 if (have_enumwin)
-                    run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 32, 96);
+                    run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 48, 160, 8);
             }
             uintptr_t gsp = sp;
             uintptr_t saved_bp = 0;
