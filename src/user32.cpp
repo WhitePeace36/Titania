@@ -607,7 +607,10 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     } else if (tt_comctl32_register(sys_name)) {
         ensure_actctx_module_loaded((const WCHAR *)u"comctl32.dll");
         if (versioned_lookup) {
-            tt_class *cc = find_ver(sys_name, false);
+            /* register_classes() registers under the active v6 actctx (ver) if one is active,
+             * or unversioned (sys_name) if it ran earlier without one. */
+            tt_class *cc = find_ver(ver, false);
+            if (!cc) cc = find_ver(sys_name, false);
             return (cc && copy->global) ? cc : nullptr;
         }
     }

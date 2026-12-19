@@ -99,7 +99,18 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     }
     gdi_bitmap view; dib_to_view(d, bits, &view);
     src_info si = dib_source(dc, &view);
-    double top_y = d.h > 0 ? (double)view.h - sy - sh : sy;
+    /* Top-down DIBs use sy from top on 1:1 unflipped copies (SetDIBitsToDevice fast path), and
+     * view.h - sy - sh when stretching or flipping (Win11 StretchDIBits parity). */
+    bool same_size = (w == sw && h == sh && w > 0 && h > 0);
+    double top_y = (d.h > 0 || !same_size) ? (double)view.h - sy - sh : sy;
+    if ((w < 0) != (sw < 0)) {
+        if (w < 0 && x < INT_MAX) x++;
+        if (sw < 0 && sx < INT_MAX) sx++;
+    }
+    if ((h < 0) != (sh < 0)) {
+        if (h < 0 && y < INT_MAX) y++;
+        if (sh < 0 && top_y < INT_MAX) top_y++;
+    }
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
     view.top = nullptr;
     free(rle_buf);
@@ -210,6 +221,24 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
     uint32_t v; bitmap_to32(dc->surface, px, py, 1, 1, &v, 1);
     return gdi_colorref(v);
 }
+/* Round-trip a 32-bit pixel through a surface's pixel format (masks/bit-depth/palette) */
+static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
+{
+    if (!b || b->argb()) return px;
+    uint8_t buf[8] = {};
+    gdi_bitmap tmp;
+    tmp.w = 1; tmp.h = 1; tmp.bpp = b->bpp; tmp.stride = 4; tmp.pitch = 4;
+    tmp.dib = b->dib; tmp.bitfields = b->bitfields;
+    tmp.top = buf; tmp.mem = buf;
+    memcpy(tmp.masks, b->masks, sizeof tmp.masks);
+    tmp.ncolors = b->ncolors;
+    if (b->bpp <= 8) memcpy(tmp.pal, b->pal, sizeof tmp.pal);
+    bitmap_from32(&tmp, 0, 0, 1, 1, &px, 1);
+    uint32_t out = 0;
+    bitmap_to32(&tmp, 0, 0, 1, 1, &out, 1);
+    tmp.top = nullptr; tmp.mem = nullptr;
+    return out;
+}
 static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -228,8 +257,8 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     if (!in) return 0xFFFFFFFF;
     gdi_end(dc, &ch);
     /* the colour the pixel got: the nearest one the bitmap can hold (the colour itself, not the ROP2's result) */
-    /* shortcut: a non-copy ROP2 on a non-32 bpp surface returns the colour unmapped; map it if a program cares */
-    if (dc->surface->argb() || p.rop2 != 13) return gdi_colorref(p.color);
+    if (dc->surface->argb()) return gdi_colorref(p.color);
+    if (p.rop2 != 13) return gdi_colorref(surface_quantize_color(dc->surface, p.color));
     uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
     return gdi_colorref(got);
 }
@@ -246,11 +275,14 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
     int sx = (int)rnd(dx) + dc->origin.x, sy = (int)rnd(dy) + dc->origin.y;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     if (!pixman_region32_contains_point(&clip, sx, sy, nullptr)) { pixman_region32_fini(&clip); gdi_end(dc, nullptr); return FALSE; }
-    uint32_t key = gdi_pixel(c);
+    uint32_t key = dc->surface && dc->surface->dib
+                 ? (surface_quantize_color(dc->surface, gdi_dc_pixel(dc, c, false)) & 0xFFFFFFu)
+                 : gdi_pixel(c);
     auto inside = [&](int px, int py) {
         uint32_t d = v.px[(long)py * v.pitch + px] & 0xFFFFFF;
         return type == 1 /* FLOODFILLSURFACE */ ? d == key : d != key;
     };
+    if (!inside(sx, sy)) { pixman_region32_fini(&clip); gdi_end(dc, nullptr); return FALSE; }
     uint64_t npix = (uint64_t)v.w * (uint64_t)v.h;
     if (npix == 0 || npix > (1ULL << 26) || npix > SIZE_MAX) {
         pixman_region32_fini(&clip); gdi_end(dc, nullptr); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;

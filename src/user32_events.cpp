@@ -11,6 +11,7 @@ bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
 void tt_menu_cancel_mode(HWND h);                               /* menu.cpp */
 void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp */
 bool tt_menu_in_mode(void);
+HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child); /* shell_ext.cpp */
 /* ------------------------------------------------------------------ moving and sizing toplevels
  * Wayland clients cannot place their windows: the compositor moves and resizes them
  * (xdg_toplevel.move/resize) with the serial of the button press that started the drag. Windows'
@@ -236,6 +237,10 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x0136 /* WM_CTLCOLORDLG */:
     case 0x0137 /* WM_CTLCOLORSCROLLBAR */:
     case 0x0138 /* WM_CTLCOLORSTATIC */: {
+        /* uxtheme hooks DefWindowProcA/W for dialog WM_CTLCOLOR* except WM_CTLCOLORDLG (Win11) */
+        if (m == 0x0132 || m == 0x0135 || m == 0x0138) {
+            if (HANDLE ubr = ::tt_ux_dialog_ctlcolor(h, m, (HDC)wp, (HWND)lp)) return (LRESULT)ubr;
+        }
         typedef DWORD (WINAPI *gsc_t)(int);
         typedef HANDLE (WINAPI *gscb_t)(int);
         typedef DWORD (WINAPI *stc_t)(HDC, DWORD);

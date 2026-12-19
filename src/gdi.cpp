@@ -1400,7 +1400,14 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     if (!h) return 0;
     gdi_guard g;
     gdi_obj *o = gdi_get(h);
-    if (!o) return 0; /* invalid handle leaves LastError unchanged */
+    if (!o) {
+        /* Win11: deleted/missing handles whose encoded ExtType is a valid GetObject type reach
+         * NtGdiExtGetObjectW and set ERROR_INVALID_PARAMETER; bogus handles leave LastError alone. */
+        uint8_t et = (uint8_t)(((uintptr_t)h >> 16) & 0x7Fu);
+        if (et == 0x08 || et == 0x09 || et == 0x0a || et == 0x10 || et == 0x30 || et == 0x50)
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (out && (uintptr_t)out < 0x10000) { tt_set_last_error(ERROR_NOACCESS); return 0; }   /* the first 64 KB are never mapped on Windows */
     switch (o->type) {
     case G_PEN: {

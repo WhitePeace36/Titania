@@ -352,9 +352,9 @@ double sweep_of(gdi_dc *dc, double a0, double a1)
 {
     double s = a1 - a0;
     bool ccw = dc->s.arcdir == 1;
-    double sy = 1;
-    { double x0, y0, x1, y1; gdi_lp_to_dp(dc, 0, 0, &x0, &y0); gdi_lp_to_dp(dc, 0, 1, &x1, &y1); sy = y1 - y0; }
-    if (sy < 0) ccw = !ccw;   /* y up in device space flips the visual direction */
+    /* Page-to-device Y-up (MM_LOMETRIC/HIENGLISH/etc.) flips visual CCW in logical space;
+     * SetWorldTransform is applied after the arc is generated in logical space (Win11 GM_ADVANCED). */
+    if ((dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0)) ccw = !ccw;
     if (ccw) { while (s <= 0) s += 2 * M_PI; }
     else { while (s >= 0) s -= 2 * M_PI; }
     return s;

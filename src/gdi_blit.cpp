@@ -242,6 +242,58 @@ static void fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
     tls_trim(fetch_cols);
     tls_trim(fetch_row);
 }
+/* BLACKONWHITE (mode 1: AND) / WHITEONBLACK (mode 2: OR) downscale merge for [ax0, ax1) x [ay0, ay1). */
+static void fetch_merge(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+                        int ax0, int ay0, int ax1, int ay1, int mode, bool exc_x, bool exc_y, std::vector<uint32_t> &out)
+{
+    int aw = ax1 - ax0, ah = ay1 - ay0;
+    out.assign((size_t)aw * (size_t)ah, 0);
+    const gdi_bitmap *b = s.b;
+    bool is_or = (mode == 2);
+    int cx0 = b->w, cx1 = -1;
+    auto x_span = [&](int x, int *c0, int *c1) {
+        double da = floor(sx + (double)(ax0 + x) * sw / dw);
+        double de = exc_x ? da + floor(sw + 0.5) - 1.0 : floor(sx + (double)(ax0 + x + 1) * sw / dw);
+        if (de <= da) de = da + 1.0;
+        if (!(da < (double)b->w && de > 0.0)) { *c0 = *c1 = 0; return; }
+        *c0 = da <= 0.0 ? 0 : (int)da;
+        *c1 = de >= (double)b->w ? b->w : (int)de;
+    };
+    for (int x = 0; x < aw; x++) {
+        int c0, c1; x_span(x, &c0, &c1);
+        if (c0 < c1) { cx0 = std::min(cx0, c0); cx1 = std::max(cx1, c1 - 1); }
+    }
+    if (cx1 < cx0) return;
+    size_t rlen = (size_t)(cx1 - cx0 + 1);
+    if (fetch_row.size() < rlen) fetch_row.resize(rlen);
+    uint32_t *row = fetch_row.data();
+    for (int y = 0; y < ah; y++) {
+        double ry0 = floor(sy + (double)(ay0 + y) * sh / dh);
+        double ry1 = exc_y ? ry0 + floor(sh + 0.5) - 1.0 : floor(sy + (double)(ay0 + y + 1) * sh / dh);
+        if (ry1 <= ry0) ry1 = ry0 + 1.0;
+        if (!(ry0 < (double)b->h && ry1 > 0.0)) continue;
+        int r0 = ry0 <= 0.0 ? 0 : (int)ry0;
+        int r1 = ry1 >= (double)b->h ? b->h : (int)ry1;
+        if (r0 >= r1) continue;
+        uint32_t *o = out.data() + (size_t)y * (size_t)aw;
+        for (int x = 0; x < aw; x++) o[x] = is_or ? 0u : 0xFFFFFFFFu;
+        for (int yy = r0; yy < r1; yy++) {
+            bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0);
+            for (int x = 0; x < aw; x++) {
+                int c0, c1; x_span(x, &c0, &c1);
+                if (c0 >= c1) { o[x] = 0; continue; }
+                uint32_t acc = o[x];
+                for (int xx = c0; xx < c1; xx++) {
+                    uint32_t v = row[xx - cx0];
+                    if (s.mono_ddb) v = (v & 0xFFFFFFu) ? s.bk : s.text;
+                    acc = is_or ? (acc | v) : (acc & v);
+                }
+                o[x] = acc;
+            }
+        }
+    }
+    tls_trim(fetch_row);
+}
 /* HALFTONE: a filtered scale (pixman bilinear) of the destination pixels [ax0, ax1) x [ay0, ay1).
  * pixman works in 16.16 fixed point, so every composite covers one destination tile from (0, 0) with
  * the source cropped to the columns and rows that tile reads: offsets, translations and source
@@ -309,7 +361,7 @@ static RECT blit_rect(int x, int y, int w, int h)
 static thread_local std::vector<uint32_t> blit_row, blit_srow, blit_surf;
 static thread_local std::vector<int> blit_cols;
 /* the common blit: destination rectangle in logical units of dc, source in surface pixels of src */
-BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode)
+BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc)
 {
     RECT lr = blit_rect(x, y, w, h);
     RECT d = gdi_rect_to_dev(dc, &lr);
@@ -332,12 +384,20 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         ax = sw < 0 ? sx + sw : sx; ay = sh < 0 ? sy + sh : sy; aw = fabs(sw); ah = fabs(sh);
         scaled = fabs(aw - dw) > 1e-6 || fabs(ah - dh) > 1e-6;
         if (!scaled) {
-            /* a 1:1 blit leaves the destination alone where the source rectangle leaves the source
-             * bitmap, as Windows clips both rectangles */
+            /* a 1:1 blit clips out-of-bounds source margins against matching destination edges before flipping
+             * (Windows win32k StretchBlt/StretchDIBits parity) */
             sxi = (int)std::max(-1e9, std::min(1e9, floor(ax + 0.5))); syi = (int)std::max(-1e9, std::min(1e9, floor(ay + 0.5)));
-            long long lo_x = flip_x ? oxl + sxi + dw - src->b->w : oxl - sxi, lo_y = flip_y ? oyl + syi + dh - src->b->h : oyl - syi;
-            a0 = std::max(a0, lo_x); a1 = std::min(a1, lo_x + src->b->w);
-            b0 = std::max(b0, lo_y); b1 = std::min(b1, lo_y + src->b->h);
+            long long cl = sxi < 0 ? -(long long)sxi : 0;
+            long long cr = (long long)sxi + dw > src->b->w ? (long long)sxi + dw - src->b->w : 0;
+            long long ct = syi < 0 ? -(long long)syi : 0;
+            long long cb = (long long)syi + dh > src->b->h ? (long long)syi + dh - src->b->h : 0;
+            if (cl + cr >= dw || ct + cb >= dh) { pixman_region32_fini(&clip); return TRUE; }
+            sxi += (int)cl; syi += (int)ct;
+            ax = sxi; ay = syi;
+            oxl += cl; dw -= (int)(cl + cr); aw = dw;
+            oyl += ct; dh -= (int)(ct + cb); ah = dh;
+            a0 = std::max(a0, oxl); a1 = std::min(a1, oxl + dw);
+            b0 = std::max(b0, oyl); b1 = std::min(b1, oyl + dh);
         }
     }
     if (a0 >= a1 || b0 >= b1) { pixman_region32_fini(&clip); return TRUE; }
@@ -418,7 +478,8 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     std::vector<uint32_t> &s = blit_surf; int sax0 = 0, say0 = 0, saw = 0;
     bool direct = src && !scaled && !flip_x && !flip_y && !same;
     bool filtered = src && mode == 4 && scaled && !src->mono_ddb;
-    bool gather = src && scaled && !filtered && !same;
+    bool merged = src && (mode == 1 || mode == 2) && scaled && (aw > dw + 1e-6 || ah > dh + 1e-6);
+    bool gather = src && scaled && !filtered && !merged && !same;
     std::vector<int> &cols = blit_cols; int gx0 = 0, gx1 = -1;
     std::vector<uint32_t> &srow = blit_srow;
     if (gather) {
@@ -438,7 +499,11 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
         if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
         if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
-        if (!filtered || !fetch_filtered(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s))
+        if (merged)
+            /* Win11 StretchBlt dw==1 / dh==1 merges n-1 pixels only for positive signed sw/sh (not negative sw/sh; bitmap.c:3222-3243). */
+            fetch_merge(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, mode,
+                        stretch_blt_exc && dw == 1 && sw > 1.0, stretch_blt_exc && dh == 1 && sh > 1.0, s);
+        else if (!filtered || !fetch_filtered(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s))
             fetch_scaled(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, true);
         sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
     }
@@ -566,18 +631,27 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
         return TRUE;
     }
-    /* Win32 StretchBlt: negative width/height includes origin pixel (covers [x+w+1, x+1) rather than [x+w, x)) */
-    if (w < 0 && x < INT_MAX) x++;
-    if (h < 0 && y < INT_MAX) y++;
-    if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+    if (!rop_uses_src(rop)) {
+        if (w < 0 && x < INT_MAX) x++;
+        if (h < 0 && y < INT_MAX) y++;
+        return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+    }
     gdi_dc *sdc = gdi_get_dc(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
-    if (sw < 0 && sx < INT_MAX) sx++;
-    if (sh < 0 && sy < INT_MAX) sy++;
+    /* Win32 StretchBlt: negative width/height includes origin pixel only when flipping (signs differ);
+     * when both dst and src are negative, Windows negates both without shifting (covers [x+w, x)). */
+    if ((w < 0) != (sw < 0)) {
+        if (w < 0 && x < INT_MAX) x++;
+        if (sw < 0 && sx < INT_MAX) sx++;
+    }
+    if ((h < 0) != (sh < 0)) {
+        if (h < 0 && y < INT_MAX) y++;
+        if (sh < 0 && sy < INT_MAX) sy++;
+    }
     double ax, ay, bx, by;
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
-    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch);
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
 static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {
