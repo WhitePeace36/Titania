@@ -2978,6 +2978,17 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
             if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
+            else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats (Idle PID 0 stays 0) */
+                constexpr SIZE_T sys_ws = 4096u * 64u, sys_priv = 4096u * 32u;
+                spi.WorkingSetPrivateSize = (LONGLONG)sys_priv;
+                spi.VmCounters[0] = sys_ws * 4u; /* PeakVirtualSize */
+                spi.VmCounters[1] = sys_ws * 4u; /* VirtualSize */
+                spi.VmCounters[3] = sys_ws;      /* PeakWorkingSetSize */
+                spi.VmCounters[4] = sys_ws;      /* WorkingSetSize */
+                spi.VmCounters[9] = sys_priv;    /* PagefileUsage */
+                spi.VmCounters[10] = sys_priv;   /* PeakPagefileUsage */
+                spi.VmCounters[11] = sys_priv;   /* PrivatePageCount */
+            }
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -3489,15 +3500,13 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         return pre;
     }
-    if (len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88) {
-        if (probe_guest) {
-            NTSTATUS pst = 0;
-            size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
-                             : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
-            if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
-        } else if (!buf) {
-            return ST_ACCESS_VIOLATION;
-        }
+    const bool pre_probe_cls = len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88;
+    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    if (pre_probe_cls && buf && probe_guest) {
+        NTSTATUS pst = 0;
+        size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
+                         : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
+        if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
     }
     /* Win11 x64 writes PROCESS_EXTENDED_BASIC_INFORMATION.Size before ObReferenceObjectByHandle. */
     if (TT_64 && cls == 0 && len == 64u && buf) {
@@ -3515,10 +3524,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             return st;
         }
-        /* ProcessDebugPort needs PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
-        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, cls == 7 ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+        /* ProcessDebugPort/ProcessDebugObjectHandle/ProcessDebugFlags need PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, (cls == 7 || cls == 30 || cls == 31) ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
             return ST_ACCESS_DENIED;
     }
+    if (pre_probe_cls && !buf) return ST_ACCESS_VIOLATION;
     if (cls == 3 || cls == 37 || cls == 47 || cls == 61 || cls == 88) {
         if (cls == 61 && len < 1u) return ST_INFO_LENGTH_MISMATCH;
         if (len) {

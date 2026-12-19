@@ -3685,7 +3685,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                             size_t pos = 0;
                             uint8_t stop_kind = VP_DEC_NORM;
                             uintptr_t next = 0, jcc_taken = 0;
-                            char rip_ann[256];
+                            char rip_ann[512];
                             rip_ann[0] = '\0';
 #ifdef __x86_64__
                             size_t rpos = 0;
@@ -3707,7 +3707,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                 pos += ilen;
                                 uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
 #ifdef __x86_64__
-                                if (d.has_rip && nrip < 2 && fall) {
+                                if (d.has_rip && nrip < 4 && fall) {
                                     uintptr_t raddr = fall + (uintptr_t)(intptr_t)d.rip_disp;
                                     uint64_t rval = 0;
                                     if (safe_read_u64(raddr, &rval)) {
@@ -3812,7 +3812,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 16, s == 0 ? 96 : 16);
                 }
                 if (have_enumwin)
-                    run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 32, 48);
+                    run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 32, 96);
             }
             uintptr_t gsp = sp;
             uintptr_t saved_bp = 0;

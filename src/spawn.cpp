@@ -2375,6 +2375,11 @@ static void widen_wow64_to_amd64(CONTEXT *dst, const WOW64_CONTEXT_ &src)
     if (parts & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
         dst->Dr0 = src.Dr0; dst->Dr1 = src.Dr1; dst->Dr2 = src.Dr2;
         dst->Dr3 = src.Dr3; dst->Dr6 = src.Dr6; dst->Dr7 = src.Dr7;
+        dst->DebugControl = 0;
+        dst->LastBranchToRip = 0;
+        dst->LastBranchFromRip = 0;
+        dst->LastExceptionToRip = 0;
+        dst->LastExceptionFromRip = 0;
     }
     if (parts & 0x01u) {   /* CONTEXT_CONTROL */
         dst->SegCs = 0x23u;

@@ -3431,7 +3431,16 @@ static void copy_context_fields(CONTEXT *d, const CONTEXT *s, DWORD f)
     if (f & 8) memcpy(&d->FloatSave, &s->FloatSave, sizeof d->FloatSave);
     if (f & 0x20) memcpy(d->ExtendedRegisters, s->ExtendedRegisters, sizeof d->ExtendedRegisters);
 #endif
-    if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
+    if (f & 0x10) {
+        d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7;
+#ifdef __x86_64__
+        d->DebugControl = s->DebugControl;
+        d->LastBranchToRip = s->LastBranchToRip;
+        d->LastBranchFromRip = s->LastBranchFromRip;
+        d->LastExceptionToRip = s->LastExceptionToRip;
+        d->LastExceptionFromRip = s->LastExceptionFromRip;
+#endif
+    }
 }
 /* copies the parts named by flags (CONTROL 1, INTEGER 2, SEGMENTS 4, FLOATING_POINT 8, DEBUG 0x10) */
 static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)

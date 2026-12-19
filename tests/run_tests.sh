@@ -2818,6 +2818,7 @@ run "wave_1274_ioctl_steam_sibs (Wave 1274: NtFsControlFile/NtDeviceIoControlFil
     printf "%s\n" "$out"
 '
 run "wave_1275_ncrypt_pcp_stub (Wave 1275: Microsoft Platform Crypto Provider lightweight Proton-matching stub + KSP isolation)" "WAVE_1275_NCRYPT_PCP_STUB OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1275_ncrypt_pcp_stub.exe
+run "wave_1276_bo4_antidebug_parity (Wave 1276: CONTEXT_DEBUG_REGISTERS LBR/DebugControl zeroing, QIP cls=7/30/31 rights & NULL probe order, QSI cls=11 & System PID 4 HandleCount)" "WAVE_1276_BO4_ANTIDEBUG_PARITY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1276_bo4_antidebug_parity.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

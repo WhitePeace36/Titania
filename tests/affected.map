@@ -4797,3 +4797,13 @@ src/file.cpp              ^wave_1274_ioctl_steam_sibs\b
 src/steam.cpp             ^wave_1274_ioctl_steam_sibs\b
 src/crypto.cpp            ^wave_1275_ncrypt_pcp_stub\b
 src/crypto_ncrypt.inc     ^wave_1275_ncrypt_pcp_stub\b
+# wave_1276_bo4_antidebug_parity: CONTEXT_DEBUG_REGISTERS zeroing, QIP cls=7/30/31 rights & NULL probe, QSI cls=5/11
+tests/wave_1276_bo4_antidebug_parity.c ^wave_1276_bo4_antidebug_parity\b
+src/debugapi.cpp          ^wave_1276_bo4_antidebug_parity\b
+src/seh.cpp               ^wave_1276_bo4_antidebug_parity\b
+src/kernel32_ext.cpp      ^wave_1276_bo4_antidebug_parity\b
+src/spawn.cpp             ^wave_1276_bo4_antidebug_parity\b
+src/ntdll.cpp             ^wave_1276_bo4_antidebug_parity\b
+src/proclist.cpp          ^wave_1276_bo4_antidebug_parity\b
+src/ntdll_sysinfo.cpp     ^wave_1276_bo4_antidebug_parity\b
+src/kernel32_vm.cpp       ^wave_1276_bo4_antidebug_parity\b

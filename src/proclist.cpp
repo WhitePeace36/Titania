@@ -640,7 +640,7 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
     std::vector<DWORD> r;
     *handles = 1;
     if (p.kernel) {
-        *handles = 0;   /* shortcut: no handle count for System, report one when a program checks it */
+        *handles = p.pid ? 512u : 0u;   /* Idle (PID 0): 0; System (PID 4): non-zero kernel handle count */
         for (int i = 0, n = std::max(tt_ncpus(), 1); i < n; i++) r.push_back(p.pid ? SYSTEM_TID_BASE + 4u * (DWORD)(i + 1) : 0);
         return r;
     }
