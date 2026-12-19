@@ -391,6 +391,36 @@ value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders | Co
 value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders | Common AppData | expand | * @seed
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | DisplayName | sz | Computer
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | CurrentLevel | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | Flags | dword | 33
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | DisplayName | sz | Local intranet
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | CurrentLevel | dword | 69632
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | Flags | dword | 219
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | DisplayName | sz | Trusted sites
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | CurrentLevel | dword | 69632
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | Flags | dword | 67
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | DisplayName | sz | Internet
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | CurrentLevel | dword | 70912
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | Flags | dword | 1
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | DisplayName | sz | Restricted sites
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | CurrentLevel | dword | 73728
+value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | Flags | dword | 1
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | DisplayName | sz | Computer
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | CurrentLevel | dword | 0
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\0 | Flags | dword | 33
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | DisplayName | sz | Local intranet
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | CurrentLevel | dword | 69632
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\1 | Flags | dword | 219
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | DisplayName | sz | Trusted sites
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | CurrentLevel | dword | 69632
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2 | Flags | dword | 67
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | DisplayName | sz | Internet
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | CurrentLevel | dword | 70912
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3 | Flags | dword | 1
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | DisplayName | sz | Restricted sites
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | CurrentLevel | dword | 73728
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\4 | Flags | dword | 1
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer
@@ -424,6 +454,10 @@ key HKLM\SOFTWARE\Wow6432Node\Microsoft\NET Framework Setup\NDP
 value HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full | Release | dword | * @redist
 value HKLM\SOFTWARE\Microsoft\Ole | EnableDCOM | sz | Y
 key HKLM\SOFTWARE\Microsoft\Rpc
+value HKLM\SOFTWARE\Microsoft\WBEM\CIMOM | Working Directory | expand | %SystemRoot%\system32\wbem
+value HKLM\SOFTWARE\Microsoft\WBEM\CIMOM | EnableEvents | dword | 1
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\WBEM\CIMOM | Working Directory | expand | %SystemRoot%\system32\wbem
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\WBEM\CIMOM | EnableEvents | dword | 1
 key HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting
 key HKLM\SOFTWARE\Policies\Microsoft
 key HKLM\SOFTWARE\RegisteredApplications
@@ -455,7 +489,12 @@ value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | TdrLevel | dword |
 value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | TdrDelay | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers | HwSchMode | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Control\FileSystem | LongPathsEnabled | dword | 0
+value HKLM\SYSTEM\CurrentControlSet\Control\Lsa | Authentication Packages | multi | msv1_0
+value HKLM\SYSTEM\CurrentControlSet\Control\Lsa | Security Packages | multi | kerberos\0msv1_0\0schannel\0wdigest\0tspkg\0pku2u
+value HKLM\SYSTEM\CurrentControlSet\Control\Lsa | Notification Packages | multi | scecli
+value HKLM\SYSTEM\CurrentControlSet\Control\Lsa | LmCompatibilityLevel | dword | 5
 value HKLM\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy | Enabled | dword | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order | ProviderOrder | sz | RDPNP,LanmanWorkstation,webclient
 value HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State | UEFISecureBootEnabled | dword | * @seed
 # Nls, TimeZoneInformation, Control Panel\International: what Titania's locale and zone functions report (the host's
 # locale and zone, TITANIA_LOCALE/TITANIA_ACP), kept in step by src/registry.cpp seed_locale
@@ -465,6 +504,7 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | MACCP | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language | Default | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language | InstallLanguage | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Locale | (default) | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Sorting\Versions | (default) | sz | 00060403
 key HKLM\SYSTEM\CurrentControlSet\Control\Print\Printers
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductType | sz | WinNT
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductSuite | multi | Terminal Server
@@ -501,6 +541,9 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | NUMBER
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | Path | expand | %SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PATHEXT | sz | .COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PROCESSOR_ARCHITECTURE | sz | AMD64
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PROCESSOR_IDENTIFIER | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PROCESSOR_LEVEL | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PROCESSOR_REVISION | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PSModulePath | expand | %ProgramFiles%\WindowsPowerShell\Modules;%SystemRoot%\system32\WindowsPowerShell\v1.0\Modules
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TEMP | expand | %SystemRoot%\TEMP
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TMP | expand | %SystemRoot%\TEMP
@@ -544,8 +587,10 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | obcaseinsen
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | KernelSEHOPEnabled | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | DpcWatchdogProfileOffset | dword | 0x2710
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel | ObUnsecureGlobalNames | multi | netfxcustomperfcounters.1.0\0SharedPerfIPCBlock\0Cor_Private_IPCBlock\0Cor_Public_IPCBlock_
+value HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server | fDenyTSConnections | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | TimeZoneKeyName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | Bias | dword | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | ActiveTimeBias | dword | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | StandardName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DaylightName | sz | * @seed
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | StandardStart | binary | * @seed
@@ -553,7 +598,9 @@ value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DaylightStart 
 value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DynamicDaylightTimeDisabled | dword | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Video
 value HKLM\SYSTEM\CurrentControlSet\Control\Windows | CSDVersion | dword | 0
+key HKLM\SYSTEM\CurrentControlSet\Enum
 key HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current @seed
+key HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current\System\CurrentControlSet\Control\VIDEO
 # kernel drivers, as the service control manager reports them (src/services.cpp builtins; src/ntdll_sysinfo.cpp k_sys_modules)
 value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | DisplayName | sz | Microsoft ACPI Driver
 value HKLM\SYSTEM\CurrentControlSet\Services\ACPI | ErrorControl | dword | 1
@@ -804,7 +851,10 @@ value HKCU\Control Panel\Desktop | MenuShowDelay | sz | 400
 value HKCU\Control Panel\Desktop | UserPreferencesMask | binary | 9e 1e 07 80 12 00 00 00
 value HKCU\Control Panel\Desktop | WheelScrollChars | sz | 3
 value HKCU\Control Panel\Desktop | WheelScrollLines | sz | 3
-key HKCU\Control Panel\Desktop\WindowMetrics
+value HKCU\Control Panel\Desktop\WindowMetrics | AppliedDPI | dword | 96
+value HKCU\Control Panel\Desktop\WindowMetrics | CaptionHeight | sz | -330
+value HKCU\Control Panel\Desktop\WindowMetrics | ScrollWidth | sz | -255
+value HKCU\Control Panel\Desktop\WindowMetrics | IconSpacing | sz | -1125
 value HKCU\Control Panel\Mouse | DoubleClickHeight | sz | 4
 value HKCU\Control Panel\Mouse | DoubleClickSpeed | sz | 500
 value HKCU\Control Panel\Mouse | DoubleClickWidth | sz | 4
@@ -834,6 +884,10 @@ key HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 key HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer
 key HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 key HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce
+value HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize | AppsUseLightTheme | dword | 1
+value HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize | SystemUsesLightTheme | dword | 1
+value HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize | EnableTransparency | dword | 1
+value HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize | ColorPrevalence | dword | 0
 key HKCU\Software\Policies\Microsoft
 
 # ---------------------------------------------------------------- file contents (written for Titania in Windows' formats)

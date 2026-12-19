@@ -1842,6 +1842,161 @@ int tt_devenum_driver_index(const std::string &id)
     return ni < 0 ? 0 : class_ordinal(ni);
 }
 
+/* On-demand PnP HKLM\SYSTEM\ControlSet001\Enum\* seeding (called by registry.cpp on first open of Enum\*
+ * outside reg.lock, once per process). Pure sysfs/PCI enumeration: zero Wayland or DRM ioctl init. */
+bool tt_devenum_ensure_pnp_registry()
+{
+    static bool done;
+    static __thread bool busy;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
+    if (busy) return false;
+    pthread_mutex_lock(&mu);
+    if (!done) {
+        busy = true;
+        tt_reg_system reg_sys_;
+        auto rq = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+        auto rs = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+        auto rc = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        auto put_missing_sz = [&](HANDLE k, const char *name, const std::string &val) {
+            if (val.empty()) return;
+            tt::U16 wn(name);
+            if (rq(k, wn, NULL, NULL, NULL, NULL) == 0) return;
+            DWORD n = put_w(val, NULL, 0);
+            std::vector<WCHAR> w(n);
+            put_w(val, w.data(), n);
+            rs(k, wn, 0, 1 /* REG_SZ */, (const BYTE *)w.data(), n * 2);
+        };
+        auto put_missing_multi = [&](HANDLE k, const char *name, const std::vector<std::string> &vals) {
+            if (vals.empty()) return;
+            tt::U16 wn(name);
+            if (rq(k, wn, NULL, NULL, NULL, NULL) == 0) return;
+            std::vector<WCHAR> w;
+            for (const auto &s : vals) {
+                DWORD n = put_w(s, NULL, 0);
+                size_t off = w.size();
+                w.resize(off + n);
+                put_w(s, w.data() + off, n);
+            }
+            w.push_back(0);
+            rs(k, wn, 0, 7 /* REG_MULTI_SZ */, (const BYTE *)w.data(), (DWORD)(w.size() * 2));
+        };
+        auto seed_node = [&](const std::string &inst_id, const std::string &cls, const std::string &cls_guid,
+                             const std::string &desc, const std::string &mfg, const std::string &svc,
+                             const std::vector<std::string> &hwids) {
+            std::string ep = "SYSTEM\\ControlSet001\\Enum\\" + inst_id;
+            HANDLE k = NULL, dp = NULL;
+            if (reg_open_or_create(HKEY_LOCAL_MACHINE_, ep, 0x2001F /* KEY_READ|KEY_WRITE */, false, &k) != 0 || !k) return;
+            put_missing_sz(k, "Class", cls);
+            put_missing_sz(k, "ClassGUID", cls_guid);
+            put_missing_sz(k, "DeviceDesc", desc);
+            put_missing_sz(k, "Mfg", mfg);
+            put_missing_sz(k, "Service", svc);
+            put_missing_multi(k, "HardwareID", hwids);
+            rc(k);
+            if (reg_open_or_create(HKEY_LOCAL_MACHINE_, ep + "\\Device Parameters", 0x20006, false, &dp) == 0 && dp) rc(dp);
+        };
+
+        /* 1. PCI display adapters via unprivileged sysfs scan (no Wayland, no DRM ioctl) */
+        auto read_sys = [](const std::string &p) -> std::string {
+            FILE *f = fopen(p.c_str(), "re");
+            if (!f) return "";
+            char b[128] = {};
+            std::string s = fgets(b, sizeof b, f) ? b : "";
+            fclose(f);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            return s;
+        };
+        const char *dr = getenv("TITANIA_DRM_ROOT");
+        std::string droot = (dr && *dr) ? dr : tt_fp::host_path("/sys/class/drm");
+        std::vector<std::string> cards;
+        if (DIR *d = opendir(droot.c_str())) {
+            while (dirent *e = readdir(d)) {
+                if (!strncmp(e->d_name, "card", 4) && e->d_name[4]) {
+                    bool digits = true;
+                    for (const char *p = e->d_name + 4; *p; p++)
+                        if (!isdigit((unsigned char)*p)) { digits = false; break; }
+                    if (digits) cards.push_back(e->d_name);
+                }
+            }
+            closedir(d);
+        }
+        std::sort(cards.begin(), cards.end(), [](const std::string &a, const std::string &b) {
+            return atoi(a.c_str() + 4) < atoi(b.c_str() + 4);
+        });
+        std::vector<std::string> seen_real;
+        bool seeded_pci_gpu = false;
+        std::string disp_guid = guid_str(GUID_DISPLAYCLASS);
+        for (const auto &c : cards) {
+            std::string dev = droot + "/" + c + "/device";
+            std::string ven_s = read_sys(dev + "/vendor"), dev_s = read_sys(dev + "/device");
+            if (ven_s.empty() || dev_s.empty()) continue;
+            std::string cls_s = read_sys(dev + "/class");
+            unsigned long cls = cls_s.empty() ? 0x030000UL : strtoul(cls_s.c_str(), nullptr, 16);
+            if ((cls >> 16) != 0x03) continue;
+            char real[PATH_MAX] = {};
+            const char *rp = realpath(dev.c_str(), real);
+            std::string key = rp ? rp : dev;
+            if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
+            seen_real.push_back(key);
+            tt_display_adapter a = {};
+            a.pci = true;
+            a.ven = (uint16_t)strtoul(ven_s.c_str(), nullptr, 16);
+            a.dev = (uint16_t)strtoul(dev_s.c_str(), nullptr, 16);
+            a.sven = (uint16_t)strtoul(read_sys(dev + "/subsystem_vendor").c_str(), nullptr, 16);
+            a.sdev = (uint16_t)strtoul(read_sys(dev + "/subsystem_device").c_str(), nullptr, 16);
+            a.rev = (uint8_t)strtoul(read_sys(dev + "/revision").c_str(), nullptr, 16);
+            a.cls = (uint32_t)cls;
+            a.hash = fnv(key.c_str());
+            tt_pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
+            if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
+            if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+            const char *svc = a.ven == 0x1002 ? "amdkmdag" : a.ven == 0x10DE ? "nvlddmkm" : a.ven == 0x8086 ? "igdkmd64" : "BasicDisplay";
+            seed_node(tt_display_adapter_id(a), "Display", disp_guid, a.name, a.vendor, svc, { tt_display_adapter_hwid(a) });
+            seeded_pci_gpu = true;
+        }
+        if (!seeded_pci_gpu) {
+            tt_display_adapter a = {};
+            a.ven = 0x1414; a.dev = 0x008C; a.cls = 0x030000; a.hash = 0x54540001;
+            seed_node(tt_display_adapter_id(a), "Display", disp_guid, "Microsoft Basic Display Adapter",
+                      "(Standard display types)", "BasicDisplay", { tt_display_adapter_hwid(a) });
+        }
+
+        /* 2. Physical disks and NICs (sysfs only) */
+        for (const tt_fp::disk &dk : tt_fp::physical_disks()) {
+            HwInfo h = disk_hw(dk);
+            seed_node(tt_devenum_disk_id(dk.vendor, dk.model, dk.name), "DiskDrive", guid_str(h.cls), h.desc, h.mfg, h.service, h.hwids);
+        }
+        if (DIR *nd = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
+            std::vector<std::pair<std::string, HwInfo>> nics;
+            tt_devenum_nic_info ni;
+            while (dirent *e = readdir(nd))
+                if (e->d_name[0] != '.' && tt_devenum_nic(e->d_name, ni)) nics.push_back({ ni.instance_id, nic_hw(ni) });
+            closedir(nd);
+            std::sort(nics.begin(), nics.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+            for (const auto &n : nics)
+                seed_node(n.first, "Net", guid_str(n.second.cls), n.second.desc, n.second.mfg, n.second.service, n.second.hwids);
+        }
+
+        /* 3. Standard Win11 bus subtrees (ACPI, STORAGE\Volume, SWD\MMDEVAPI, ROOT\BASICDISPLAY, ROOT\VOLMGR) */
+        std::string sys_guid = guid_str(GUID_SYSTEM);
+        seed_node("ACPI\\PNP0A08\\0", "System", sys_guid, "PCI Express Root Complex", "(Standard system devices)", "pci", { "ACPI\\PNP0A08", "*PNP0A08" });
+        seed_node("ACPI\\PNP0C08\\0", "System", sys_guid, "Microsoft ACPI-Compliant System", "Microsoft", "ACPI", { "ACPI\\PNP0C08", "*PNP0C08" });
+        seed_node("STORAGE\\Volume\\{00000000-0000-0000-0000-000000000000}#0000000000100000", "Volume",
+                  "{71a27cdd-812a-11d0-bec7-08002be2092f}", "Volume", "Microsoft", "volume", { "STORAGE\\Volume" });
+        seed_node("SWD\\MMDEVAPI\\MicrosoftGSWavetableSynth", "SoftwareDevice",
+                  "{62f9c741-b25a-46ce-b54c-9bccce08b6f2}", "Microsoft GS Wavetable Synth", "Microsoft", "", { "SWD\\MMDEVAPI" });
+        seed_node("ROOT\\BASICDISPLAY\\0000", "System", sys_guid, "Microsoft Basic Display Driver",
+                  "(Standard display types)", "BasicDisplay", { "ROOT\\BasicDisplay" });
+        seed_node("ROOT\\VOLMGR\\0000", "System", sys_guid, "Volume Manager", "Microsoft", "volmgr", { "ROOT\\VOLMGR" });
+
+        busy = false;
+        __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&mu);
+    return true;
+}
+
 /* the joystick id of a present XUSB interface path ("\\?\usb#vid_..#..#{ec87f1e3-...}"), or false */
 bool tt_xusb_path_lookup(const char *path, uint32_t *joy)
 {

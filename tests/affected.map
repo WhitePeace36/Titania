@@ -4832,8 +4832,8 @@ src/sync.cpp              ^wave_1279_ws2_conformance\b
 tests/wave_1281_stub_pe_text.c ^wave_1281_stub_pe_text\b
 src/builtin_programs.cpp  ^wave_1281_stub_pe_text\b
 src/ntdll_sysinfo.cpp     ^wave_1281_stub_pe_text\b
-gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video)\b
-src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video)\b
+gen/skeleton.txt          ^(registry|skeleton|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees)\b
+src/registry.cpp          ^(registry|skeleton|fingerprint|wave_1278_reg_control_parity|wave_1282_reg_tpm_consistency|wave_1286_sib_reg_video|wave_1289_reg_win11_trees)\b
 # wave_1282_reg_tpm_consistency: SecureBoot/DeviceGuard/Services registry parity + tbs.dll vs WMI Win32_Tpm consistency
 tests/wave_1282_reg_tpm_consistency.c ^wave_1282_reg_tpm_consistency\b
 src/util/secureboot.h     ^(ntdll|registry|wave_1282_reg_tpm_consistency)\b
@@ -4880,3 +4880,6 @@ src/gdi_draw.cpp          ^wave_1287_gdi32_uxtheme_conformance\b
 src/gdi_blit.cpp          ^wave_1287_gdi32_uxtheme_conformance\b
 src/gdi_misc.cpp          ^wave_1287_gdi32_uxtheme_conformance\b
 src/gdi_internal.h        ^wave_1287_gdi32_uxtheme_conformance\b
+# wave_1289_reg_win11_trees: on-demand PnP Enum\*, dynamic Fonts, ActiveTimeBias, HKCU Volatile Environment & Themes\Personalize, volatile BCD00000000, Win11 polish keys
+tests/wave_1289_reg_win11_trees.c ^wave_1289_reg_win11_trees\b
+src/devenum.cpp           ^wave_1289_reg_win11_trees\b

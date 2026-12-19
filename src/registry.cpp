@@ -48,6 +48,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <time.h>
+#include <cpuid.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 
@@ -94,6 +95,7 @@ bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn);
 char *tt_user_sid_string(void);          /* security.cpp, malloc'd */
 std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type);   /* pdh.cpp */
 bool tt_audio_ensure_mmdevices_registry();   /* audio.cpp: the audio endpoint store, once per process */
+bool tt_devenum_ensure_pnp_registry();       /* devenum.cpp: on-demand PnP Enum\* seeding, once per process */
 
 namespace {
 #define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
@@ -949,6 +951,7 @@ void sync(Key *live, Key *fresh)
 }
 Key *hive_root(int hive) { return hive == 0 ? &reg.machine : reg.current_user; }
 void seed_volatile(Key *m);
+void seed_volatile_user(Key *u);
 
 /* take the files' state as the live tree (another process compacted, or first load) */
 void reload(int hive)
@@ -960,6 +963,7 @@ void reload(int hive)
     if (h.log_fd >= 0) close(h.log_fd);
     load_hive(&fresh, hive, &h.log_fd, &h.log_dev, &h.log_ino, &h.log_off);
     if (hive == 0) seed_volatile(&fresh);
+    else seed_volatile_user(&fresh);
     sync(hive_root(hive), &fresh);
     reg.loading = was;
     destroy_children(&fresh);
@@ -1404,8 +1408,7 @@ static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int la
 /* TimeZoneInformation (GetDynamicTimeZoneInformation's zone) and its Time Zones key's rules (TZI, Dynamic DST) from the
  * tzdata of now, as kernel32 sees it: a tzdata update after the build must not split the two (.NET's TimeZoneInfo.Local
  * reads the key). The source has /etc/localtime's link target and its inode and mtime (a copied file, a tzdata update),
- * the year (the rules are the current year's) and the table (seed_time_zones rewrote the key). No ActiveTimeBias:
- * Windows updates it at every DST switch, a seeded one would go stale. */
+ * the year, current DST flag (so ActiveTimeBias stays truthful across transitions), and the table hash. */
 void seed_zone(Key *m, Key *tk)
 {
     std::string src = env_source({ "TZ" });
@@ -1417,15 +1420,19 @@ void seed_zone(Key *m, Key *tk)
     size_t nz; uint64_t hash; tt_tz_zones(&nz, &hash);
     src += '|'; src += zone;
     src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900)
-         + '|' + std::to_string((unsigned long long)hash);
+         + '|' + (tm.tm_isdst > 0 ? "1" : "0") + '|' + std::to_string((unsigned long long)hash);
     Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
-    if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName")) return;
+    if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     uint8_t tzi[44], years[TT_TZ_LAST - TT_TZ_FIRST + 1][44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
     bool windows_id = tt_tz_host_registry(tzi, years, key, sn, dn);
     put_sz(tzk, u"TimeZoneKeyName", w16(key));
     put_sz(tzk, u"StandardName", w16(sn)); put_sz(tzk, u"DaylightName", w16(dn));
     put_value(tzk, u"Bias", REG_DWORD, tzi, 4); put_value(tzk, u"StandardBias", REG_DWORD, tzi + 4, 4);
     put_value(tzk, u"DaylightBias", REG_DWORD, tzi + 8, 4);
+    int32_t bias = 0, std_bias = 0, dlt_bias = 0;
+    memcpy(&bias, tzi, 4); memcpy(&std_bias, tzi + 4, 4); memcpy(&dlt_bias, tzi + 8, 4);
+    uint32_t active_bias = (uint32_t)(bias + (tm.tm_isdst > 0 ? dlt_bias : std_bias));
+    put_value(tzk, u"ActiveTimeBias", REG_DWORD, &active_bias, 4);
     put_value(tzk, u"StandardStart", REG_BINARY, tzi + 12, 16); put_value(tzk, u"DaylightStart", REG_BINARY, tzi + 28, 16);
     uint32_t zero = 0; put_value(tzk, u"DynamicDaylightTimeDisabled", REG_DWORD, &zero, 4);
     /* a zone ICU has no Windows ID for ("+03", "CET" from tzname) gets no Time Zones key: Windows has none by that name */
@@ -1485,20 +1492,52 @@ void seed_volatile(Key *m)
     walk(m, u"HARDWARE", true, nullptr, true, false)->vol = true;
     /* the processor (review 136 R3): CPUID's family, model and stepping (was "Intel64 Family 6 Model 0 Stepping 0" on
      * every CPU) and the nominal clock (was /proc/cpuinfo's current one, a new value every start), as WMI says */
-    struct cpu_vals { std::string model, vendor, ident; uint32_t mhz; };
+    struct cpu_vals { std::string model, vendor, ident; uint32_t mhz, feature_set; uint8_t update_rev[8]; };
     static const cpu_vals cv = [] {
-        cpu_vals r{ "Unknown CPU", "GenuineIntel", tt_fp::cpu_identifier(), tt_fp::cpu_mhz_host() };
+        cpu_vals r{ "Unknown CPU", "GenuineIntel", tt_fp::cpu_identifier(), tt_fp::cpu_mhz_host(), 0, {} };
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (__get_cpuid(1, &a, &b, &c, &d)) {
+            /* Windows KPRCB FeatureBits lower 32 bits derived from CPUID leaf 1 */
+            uint32_t f = 0x00000001u /* KF_V86_VIS */ | 0x00000002u /* KF_RDTSC */ | 0x00000004u /* KF_CR4 */;
+            if (d & (1u << 8))  f |= 0x00000008u; /* KF_CMPXCHG8B */
+            if (d & (1u << 11)) f |= 0x00000020u; /* KF_FAST_SYSCALL */
+            if (d & (1u << 12)) f |= 0x00000040u; /* KF_MTRR */
+            if (d & (1u << 13)) f |= 0x00000080u; /* KF_GLOBAL_PAGE */
+            if (d & (1u << 15)) f |= 0x00000100u; /* KF_CMOV */
+            if (d & (1u << 16)) f |= 0x00000200u; /* KF_PAT */
+            if (d & (1u << 17)) f |= 0x00000400u; /* KF_PSE36 */
+            if (d & (1u << 23)) f |= 0x00001000u; /* KF_MMX */
+            if (d & (1u << 24)) f |= 0x00002000u; /* KF_FXSR */
+            if (d & (1u << 25)) f |= 0x00004000u; /* KF_XMMI (SSE) */
+            if (d & (1u << 26)) f |= 0x00008000u; /* KF_XMMI64 (SSE2) */
+            if (c & (1u << 0))  f |= 0x00010000u; /* KF_SSE3 */
+            if (c & (1u << 13)) f |= 0x00020000u; /* KF_CMPXCHG16B */
+            if (c & (1u << 9))  f |= 0x00040000u; /* KF_SSSE3 */
+            if (c & (1u << 19)) f |= 0x00080000u; /* KF_SSE4_1 */
+            if (c & (1u << 20)) f |= 0x00100000u; /* KF_SSE4_2 */
+            if (c & (1u << 23)) f |= 0x00200000u; /* KF_POPCNT */
+            if (c & (1u << 26)) f |= 0x00800000u; /* KF_XSTATE */
+            if (c & (1u << 28)) f |= 0x01000000u; /* KF_AVX */
+            r.feature_set = f;
+        }
+        if (!r.feature_set) r.feature_set = 0x2000BFFF;
+        uint32_t ucode = 1;
         if (FILE *f = fopen("/proc/cpuinfo", "re")) {
             char l[512];
             while (fgets(l, sizeof l, f)) {
-                char *c = strchr(l, ':');
-                if (!c) continue;
-                std::string v(c + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                char *col = strchr(l, ':');
+                if (!col) continue;
+                std::string v(col + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
                 if (!strncmp(l, "model name", 10) && r.model == "Unknown CPU") r.model = v;
                 else if (!strncmp(l, "vendor_id", 9)) r.vendor = v;
+                else if (!strncmp(l, "microcode", 9) && ucode == 1) {
+                    unsigned long u = strtoul(v.c_str(), nullptr, 0);
+                    if (u) ucode = (uint32_t)u;
+                }
             }
             fclose(f);
         }
+        memcpy(r.update_rev + 4, &ucode, 4);   /* IA32_BIOS_SIGN_ID MSR: 32-bit rev in high dword */
         return r;
     }();
     /* ~MHz: the clock persisted for this CPU (seed_identity, tt_fp::cpu_mhz), the host's own before the first seeding */
@@ -1515,6 +1554,8 @@ void seed_volatile(Key *m)
         set_sz(c, u"VendorIdentifier", cv.vendor);
         set_sz(c, u"Identifier", cv.ident);
         set_dword(c, u"~MHz", mhz);
+        if (!has(c, u"FeatureSet")) set_dword(c, u"FeatureSet", cv.feature_set);
+        if (!has(c, u"Update Revision")) set_binary(c, u"Update Revision", cv.update_rev, sizeof cv.update_rev);
         /* each processor's floating-point unit, as Windows lists it next to the processor */
         snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\FloatingPointProcessor\\%ld", i);
         set_sz(walk(m, utf16(p).c_str(), true, nullptr, true, false), u"Identifier", cv.ident);
@@ -1619,6 +1660,10 @@ void seed_volatile(Key *m)
     Key *vid = walk(m, u"HARDWARE\\DEVICEMAP\\VIDEO", true, nullptr, true, false);
     if (!has(vid, u"\\Device\\Video0")) set_sz(vid, u"\\Device\\Video0", dv.video0);
     if (!has(vid, u"MaxObjectNumber")) set_dword(vid, u"MaxObjectNumber", 0);
+    Key *kbd = walk(m, u"HARDWARE\\DEVICEMAP\\KeyboardClass", true, nullptr, true, false);
+    if (!has(kbd, u"\\Device\\KeyboardClass0")) set_sz(kbd, u"\\Device\\KeyboardClass0", "\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\kbdclass");
+    Key *ptr = walk(m, u"HARDWARE\\DEVICEMAP\\PointerClass", true, nullptr, true, false);
+    if (!has(ptr, u"\\Device\\PointerClass0")) set_sz(ptr, u"\\Device\\PointerClass0", "\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\mouclass");
     walk(m, u"HARDWARE\\RESOURCEMAP\\Hardware Abstraction Layer", true, nullptr, true, false);
     walk(m, u"HARDWARE\\RESOURCEMAP\\PnP Manager", true, nullptr, true, false);
     walk(m, u"HARDWARE\\RESOURCEMAP\\System Resources\\Physical Memory", true, nullptr, true, false);
@@ -1672,6 +1717,69 @@ void seed_volatile(Key *m)
     /* Display class 0000 default DriverDesc (devenum overwrites with full driver metadata once SetupDi/CfgMgr runs) */
     Key *disp_0000 = walk(m, u"System\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", true, nullptr, false, false);
     if (!has(disp_0000, u"DriverDesc")) set_sz(disp_0000, u"DriverDesc", dv.gpu_desc);
+    /* Volatile Win11 UEFI Boot Configuration Data (HKLM\BCD00000000) */
+    Key *bcd = walk(m, u"BCD00000000", true, nullptr, true, false);
+    bcd->vol = true;
+    Key *bcd_desc = walk(bcd, u"Description", true, nullptr, true, false);
+    if (!has(bcd_desc, u"KeyName")) set_sz(bcd_desc, u"KeyName", "BCD00000000");
+    if (!has(bcd_desc, u"System")) set_dword(bcd_desc, u"System", 1);
+    if (!has(bcd_desc, u"TreatAsSystem")) set_dword(bcd_desc, u"TreatAsSystem", 1);
+    Key *bootmgr = walk(bcd, u"Objects\\{9dea862c-5cdd-4e70-acc1-f32b344d4795}", true, nullptr, true, false);
+    Key *bm_desc = walk(bootmgr, u"Description", true, nullptr, true, false);
+    if (!has(bm_desc, u"Type")) set_dword(bm_desc, u"Type", 0x10100002u);
+    Key *bm_name = walk(bootmgr, u"Elements\\12000004", true, nullptr, true, false);
+    if (!has(bm_name, u"Element")) set_sz(bm_name, u"Element", "Windows Boot Manager");
+    Key *bm_def = walk(bootmgr, u"Elements\\23000003", true, nullptr, true, false);
+    if (!has(bm_def, u"Element")) set_sz(bm_def, u"Element", "{fa926493-6f1c-4193-a414-58f0b2456d1e}");
+    Key *bm_ord = walk(bootmgr, u"Elements\\24000001", true, nullptr, true, false);
+    if (!has(bm_ord, u"Element")) set_sz(bm_ord, u"Element", std::string("{fa926493-6f1c-4193-a414-58f0b2456d1e}\0", 39), REG_MULTI_SZ);
+    Key *bm_to = walk(bootmgr, u"Elements\\25000004", true, nullptr, true, false);
+    if (!has(bm_to, u"Element")) { uint64_t t = 30; set_binary(bm_to, u"Element", &t, 8); }
+    Key *osldr = walk(bcd, u"Objects\\{fa926493-6f1c-4193-a414-58f0b2456d1e}", true, nullptr, true, false);
+    Key *os_desc = walk(osldr, u"Description", true, nullptr, true, false);
+    if (!has(os_desc, u"Type")) set_dword(os_desc, u"Type", 0x10200003u);
+    Key *os_app = walk(osldr, u"Elements\\12000002", true, nullptr, true, false);
+    if (!has(os_app, u"Element")) set_sz(os_app, u"Element", "\\Windows\\system32\\winload.efi");
+    Key *os_name = walk(osldr, u"Elements\\12000004", true, nullptr, true, false);
+    if (!has(os_name, u"Element")) set_sz(os_name, u"Element", "Windows 11");
+    Key *os_root = walk(osldr, u"Elements\\22000002", true, nullptr, true, false);
+    if (!has(os_root, u"Element")) set_sz(os_root, u"Element", "\\Windows");
+    const uint8_t bcd_false = 0;
+    const uint8_t bcd_zero8[8] = {};
+    for (const char16_t *el : { u"Elements\\26000049", u"Elements\\26000048", u"Elements\\260000a0" }) {
+        Key *ek = walk(osldr, el, true, nullptr, true, false);
+        if (!has(ek, u"Element")) set_binary(ek, u"Element", &bcd_false, 1);
+    }
+    Key *os_nx = walk(osldr, u"Elements\\25000020", true, nullptr, true, false);
+    if (!has(os_nx, u"Element")) set_binary(os_nx, u"Element", bcd_zero8, 8);
+    reg.loading = was;
+}
+/* volatile user environment (HKCU\Volatile Environment): built per session from user/prefix, never stored */
+void seed_volatile_user(Key *u)
+{
+    bool was = reg.loading;
+    reg.loading = true;
+    const char *user = tt_user_name();
+    std::string homepath = std::string("\\users\\") + user;
+    std::string profile = "C:" + homepath;
+    std::string cn;
+    if (Key *ak = walk(&reg.machine, u"System\\ControlSet001\\Control\\ComputerName\\ActiveComputerName", false))
+        get_sz(ak, u"ComputerName", &cn);
+    if (cn.empty())
+        if (Key *ck = walk(&reg.machine, u"System\\ControlSet001\\Control\\ComputerName\\ComputerName", false))
+            get_sz(ck, u"ComputerName", &cn);
+    if (cn.empty()) cn = tt_fp::host_computer_name();
+    Key *ve = walk(u, u"Volatile Environment", true, nullptr, true, false);
+    ve->vol = true;
+    if (!has(ve, u"APPDATA")) set_sz(ve, u"APPDATA", profile + "\\AppData\\Roaming");
+    if (!has(ve, u"HOMEDRIVE")) set_sz(ve, u"HOMEDRIVE", "C:");
+    if (!has(ve, u"HOMEPATH")) set_sz(ve, u"HOMEPATH", homepath);
+    if (!has(ve, u"LOCALAPPDATA")) set_sz(ve, u"LOCALAPPDATA", profile + "\\AppData\\Local");
+    if (!has(ve, u"LOGONSERVER")) set_sz(ve, u"LOGONSERVER", "\\\\" + cn);
+    if (!has(ve, u"USERDOMAIN")) set_sz(ve, u"USERDOMAIN", cn);
+    if (!has(ve, u"USERNAME")) set_sz(ve, u"USERNAME", user);
+    if (!has(ve, u"USERPROFILE")) set_sz(ve, u"USERPROFILE", profile);
+    if (!has(ve, u"SESSIONNAME")) set_sz(ve, u"SESSIONNAME", "Console");
     reg.loading = was;
 }
 void migrate_wow64();
@@ -2200,11 +2308,26 @@ void seed_defaults()
     /* standard Win11 boot/service control values (leading space on SystemStartOptions matches ntoskrnl) */
     Key *ctrl = walk(cs001, u"Control", true);
     if (!has(ctrl, u"SystemStartOptions")) set_sz(ctrl, u"SystemStartOptions", " NOEXECUTE=OPTIN");
-    {   /* NUMBER_OF_PROCESSORS: the host's logical processors, as Windows writes it at boot (rewritten only when it changed) */
+    {   /* NUMBER_OF_PROCESSORS + PROCESSOR_*: host CPU identity matching process_env.cpp cpu_environment() */
         Key *env = walk(cs001, u"Control\\Session Manager\\Environment", true);
         long n = sysconf(_SC_NPROCESSORS_ONLN);
         std::string want = std::to_string(n > 0 ? n : 1), have;
         if (!get_sz(env, u"NUMBER_OF_PROCESSORS", &have) || have != want) set_sz(env, u"NUMBER_OF_PROCESSORS", want);
+        if (!has(env, u"PROCESSOR_IDENTIFIER") || !has(env, u"PROCESSOR_LEVEL") || !has(env, u"PROCESSOR_REVISION")) {
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            __get_cpuid(0, &a, &b, &c, &d);
+            char vendor[13]; memcpy(vendor, &b, 4); memcpy(vendor + 4, &d, 4); memcpy(vendor + 8, &c, 4); vendor[12] = 0;
+            __get_cpuid(1, &a, &b, &c, &d);
+            unsigned family = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
+            if (family == 0xF) family += (a >> 20) & 0xFF;
+            if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
+            char lvl[16], rev[16];
+            snprintf(lvl, sizeof lvl, "%u", family);
+            snprintf(rev, sizeof rev, "%04x", (model << 8 | (a & 0xF)) & 0xFFFF);
+            if (!has(env, u"PROCESSOR_IDENTIFIER")) set_sz(env, u"PROCESSOR_IDENTIFIER", tt_fp::cpu_identifier() + ", " + vendor);
+            if (!has(env, u"PROCESSOR_LEVEL")) set_sz(env, u"PROCESSOR_LEVEL", lvl);
+            if (!has(env, u"PROCESSOR_REVISION")) set_sz(env, u"PROCESSOR_REVISION", rev);
+        }
     }
     walk(cs001, u"Hardware Profiles\\Current\\Software", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
@@ -2264,6 +2387,7 @@ void ensure_loaded()
     }
     reg.loading = true;
     seed_volatile(&reg.machine);
+    seed_volatile_user(reg.current_user);
     reg.loading = false;
     for (int h = 0; h < 2; h++) {
         if (reg.gen) reg.hv[h].seen_gen = __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE);
@@ -3271,6 +3395,81 @@ static void mmdevices_open(const char16_t *sub)
         return;
     }
 }
+static bool path_has_comp(const char16_t *sub, const char16_t *comp)
+{
+    for (const char16_t *s = sub; *s; ) {
+        while (*s == u'\\') s++;
+        if (!*s) break;
+        const char16_t *e = s;
+        while (*e && *e != u'\\') e++;
+        size_t i = 0;
+        while (comp[i] && s + i < e && (s[i] | 0x20) == comp[i]) i++;
+        if (!comp[i] && s + i == e) return true;
+        s = e;
+    }
+    return false;
+}
+static bool may_be_hklm(HANDLE parent)
+{
+    HANDLE p = predefined(parent);
+    return p != HKEY_CURRENT_USER && p != HKEY_USERS && p != HKEY_CLASSES_ROOT;
+}
+/* On-demand PnP HKLM\SYSTEM\CurrentControlSet\Enum\* seeding (same outside-reg.lock pattern as mmdevices_open) */
+static void pnp_enum_open(HANDLE parent, const char16_t *sub)
+{
+    static bool done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub || reg.no_seed || !may_be_hklm(parent)) return;
+    if (!path_has_comp(sub, u"enum")) return;
+    int depth = tt_reg_depth; bool app = tt_reg_app;
+    tt_reg_depth = 0;
+    bool ok = tt_devenum_ensure_pnp_registry();
+    tt_reg_depth = depth; tt_reg_app = app;
+    if (ok) __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+}
+/* On-demand HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts seeding from C:\Windows\Fonts (non-destructive) */
+static void fonts_open(HANDLE parent, const char16_t *sub)
+{
+    static bool done;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub || reg.no_seed || !may_be_hklm(parent)) return;
+    if (!path_has_comp(sub, u"fonts")) return;
+    tt::ScopedLock fl(mu);
+    if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
+    char dir[4096] = {};
+    tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/Fonts");
+    std::vector<std::string> files;
+    if (*dir) {
+        if (DIR *d = opendir(dir)) {
+            while (dirent *e = readdir(d)) {
+                const char *ext = strrchr(e->d_name, '.');
+                if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".otf") && strcasecmp(ext, ".ttc"))) continue;
+                files.emplace_back(e->d_name);
+            }
+            closedir(d);
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (!files.empty()) {
+        tt::ScopedLock l(reg.lock);
+        refresh_all();
+        if (!reg.no_seed) {
+            Txn t0(0);
+            Key *fk = walk(&reg.machine, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", true);
+            for (const auto &fn : files) {
+                size_t dot = fn.rfind('.');
+                std::string disp = fn.substr(0, dot);
+                for (char &ch : disp) if (ch == '_' || ch == '-') ch = ' ';
+                while (!disp.empty() && disp.front() == ' ') disp.erase(disp.begin());
+                while (!disp.empty() && disp.back() == ' ') disp.pop_back();
+                if (disp.empty()) disp = fn.substr(0, dot);
+                disp += " (TrueType)";
+                u16 wname = utf16(disp);
+                if (!has(fk, wname.c_str())) set_sz(fk, wname.c_str(), fn);
+            }
+        }
+    }
+    __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+}
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
  * that is not there may start that runtime's install; outside the registry lock */
 LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt = 0, DWORD sam = 0,
@@ -3279,6 +3478,8 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
     if (!out) return ERROR_INVALID_PARAMETER;
     if (is_performance(parent) && (create || sub)) return performance_key(parent, ERROR_INVALID_HANDLE);
     mmdevices_open(sub);
+    pnp_enum_open(parent, sub);
+    fonts_open(parent, sub);
     HANDLE h = nullptr;   /* the program's variables are written without the lock */
     DWORD d = 0;
     LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls);
