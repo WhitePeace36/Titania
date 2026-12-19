@@ -1597,12 +1597,44 @@ static inline __attribute__((always_inline)) BOOL ov_result(HANDLE h, OVERLAPPED
     tt_set_last_error(0);
     return TRUE;
 }
+static WINAPI __attribute__((noinline, cold)) BOOL ov_result_diag(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, bool always_wait)
+{
+    static uint32_t s_cnt_wait, s_cnt_poll;
+    uint32_t *cap = ms ? &s_cnt_wait : &s_cnt_poll;
+    uint32_t lim = ms ? 256u : 32u;
+    if (!ov || !n || __atomic_load_n(cap, __ATOMIC_RELAXED) >= lim)
+        return ov_result(h, ov, n, ms, alertable, always_wait);
+    void *int_in = nullptr, *hev = nullptr;
+    tt_peek_ptr(&ov->Internal, &int_in);
+    tt_peek_ptr(&ov->hEvent, &hev);
+    BOOL ret = ov_result(h, ov, n, ms, alertable, always_wait);
+    DWORD gle = tt_get_last_error();
+    int type = -1;
+    tt::Ref o = tt::handle((HANDLE)((uintptr_t)h & ~(uintptr_t)1), 0);
+    if (o) {
+        if (o->type == TT_OBJ_SOCKET || (o->type == TT_OBJ_FILE && (o->u.file.sock || o->u.file.pipe)))
+            return ret;
+        type = o->type;
+    }
+    if (__atomic_fetch_add(cap, 1, __ATOMIC_RELAXED) >= lim) return ret;
+    void *int_out = nullptr;
+    tt_peek_ptr(&ov->Internal, &int_out);
+    uint32_t n_out = 0;
+    tt_peek_u32(n, &n_out);
+    tt_log("ov_res: h=%p (type=%d) ov=%p hEvent=%p wait=%u always=%d int_in=0x%lx -> ret=%d n=%u int_out=0x%lx gle=%u\n",
+           h, type, (const void *)ov, hev, (unsigned)ms, (int)always_wait,
+           (unsigned long)(uintptr_t)int_in, (int)ret, (unsigned)n_out,
+           (unsigned long)(uintptr_t)int_out, (unsigned)gle);
+    return ret;
+}
 static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {
+    if (__builtin_expect(tt_debug >= 1, 0)) return ov_result_diag(h, ov, n, ms, alertable, true);
     return ov_result(h, ov, n, ms, alertable, true);
 }
 static WINAPI TT_NOSP BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED_ *ov, DWORD *n, BOOL wait)
 {
+    if (__builtin_expect(tt_debug >= 1, 0)) return ov_result_diag(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE, false);
     return ov_result(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE, false);
 }
 

@@ -1455,6 +1455,17 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov && eof) { tt_set_last_error(o->u.file.overlapped ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
+static __attribute__((noinline, cold)) void trace_rw_nt_ov(bool write, HANDLE h, const OVERLAPPED *ov, HANDLE hEv, uint64_t off, DWORD len, NTSTATUS st)
+{
+    static uint32_t s_cnt;
+    if (__atomic_load_n(&s_cnt, __ATOMIC_RELAXED) >= 256u) return;
+    if (__atomic_fetch_add(&s_cnt, 1, __ATOMIC_RELAXED) >= 256u) return;
+    void *in = nullptr, *hi = nullptr;
+    if (ov) { tt_peek_ptr(&ov->Internal, &in); tt_peek_ptr(&ov->InternalHigh, &hi); }
+    tt_log("rw_nt_ov: %s h=%p ov=%p hEvent=%p off=0x%llx len=%u -> st=0x%x int=0x%lx high=%lu\n",
+           write ? "W" : "R", h, (const void *)ov, hEv, (unsigned long long)off, (unsigned)len,
+           (unsigned)st, (unsigned long)(uintptr_t)in, (unsigned long)(uintptr_t)hi);
+}
 static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, void *buf, DWORD len, DWORD *got, OVERLAPPED *ov, bool write)
 {
     struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off; };
@@ -1462,10 +1473,13 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (ov) {
         ov->Internal = 0x103 /* STATUS_PENDING */;
-        HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
-        void *apc_ctx = ((uintptr_t)ov->hEvent & 1) ? NULL : ov;
-        sc->off = (LONGLONG)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset);
+        HANDLE hEv = ov->hEvent;
+        HANDLE ev = (HANDLE)((uintptr_t)hEv & ~(uintptr_t)1);
+        void *apc_ctx = ((uintptr_t)hEv & 1) ? NULL : ov;
+        uint64_t off = ((uint64_t)ov->OffsetHigh << 32) | ov->Offset;
+        sc->off = (LONGLONG)off;
         NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, (IO_STATUS_BLOCK_ *)ov, buf, len, &sc->off, NULL);
+        if (__builtin_expect(tt_debug >= 1, 0)) trace_rw_nt_ov(write, h, ov, hEv, off, len, st);
         if (st == (NTSTATUS)0x103) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
         if (st < 0) {
             if (got && ((ULONG)st >> 30) == 2 /* warning, e.g. STATUS_BUFFER_OVERFLOW */) *got = (DWORD)ov->InternalHigh;

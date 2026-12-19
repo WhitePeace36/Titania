@@ -4645,3 +4645,8 @@ src/ntdll_ldr.cpp         ^wave_1252_path_reg_winrt\b
 src/winrt_classes_ext.cpp ^wave_1252_path_reg_winrt\b
 src/ntdll.cpp             ^wave_1252_path_reg_winrt\b
 src/registry.cpp          ^wave_1252_path_reg_winrt\b
+# wave_1254_arc_ov_diag: ARC Raiders TITANIA_DEBUG>=1 overlapped-I/O diagnostics
+tests/wave_1254_arc_ov_diag.c ^wave_1254_arc_ov_diag\b
+src/file.cpp              ^wave_1254_arc_ov_diag\b
+src/iocp.cpp              ^wave_1254_arc_ov_diag\b
+src/nt_io.cpp             ^wave_1254_arc_ov_diag\b

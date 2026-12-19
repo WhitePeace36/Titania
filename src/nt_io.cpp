@@ -98,6 +98,15 @@ void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
     tt_queue_apc(t, nt_apc_thunk, (ULONG_PTR)a);
 }
 
+static __attribute__((noinline, cold)) void trace_nt_io_done(const void *iosb, const void *ctx, DWORD status, ULONG_PTR bytes, const void *ev, const void *port)
+{
+    static uint32_t s_cnt;
+    if (__atomic_load_n(&s_cnt, __ATOMIC_RELAXED) >= 256u) return;
+    if (__atomic_fetch_add(&s_cnt, 1, __ATOMIC_RELAXED) >= 256u) return;
+    tt_log("nt_io_done: iosb=%p ctx=%p st=0x%x bytes=%lu ev=%p port=%p\n",
+           iosb, ctx, (unsigned)status, (unsigned long)bytes, ev, port);
+}
+
 void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
     tt_object *port = o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)) ? o->port : nullptr;
@@ -112,7 +121,10 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     req_clear_busy(r);
     if (r->ev) tt_event_set(r->ev);
     if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);
-    else if (port) tt_iocp_post(port, key, r->ctx, status, bytes);
+    else if (port) {
+        if (__builtin_expect(tt_debug >= 1, 0)) trace_nt_io_done(r->iosb, r->ctx, status, bytes, r->ev, port);
+        tt_iocp_post(port, key, r->ctx, status, bytes);
+    }
     req_unref(r, 1);
 }
 void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin)

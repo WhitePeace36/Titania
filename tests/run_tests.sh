@@ -2606,6 +2606,22 @@ run_serial "wave_1253_bo4_sigint_diag (Wave 1253: BO4/AoE3 TITANIA_DEBUG>=1 — 
     rm -f w1253_0.log w1253_1.log w1253_sig.log w1253_gui.log w1253_con.log w1253_gui.ready w1253_con.ready
 '
 run "wave_1252_path_reg_winrt (Wave 1252: kernel32:path SetSearchPathMode/SearchPathW ActCtx/DOS83/LdrGetDllPath, WinRT Windows.Foundation.Uri, Registry SID_Classes/consecutive-backslash/leading-backslash/RegCreateKeyEx-NULL/NtOpenKeyEx-BACKUP_RESTORE)" "WAVE_1252 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1252_path_reg_winrt.exe
+run "wave_1254_arc_ov_diag (Wave 1254: ARC Raiders TITANIA_DEBUG>=1 overlapped-I/O diagnostics — rw_nt_ov, nt_io_done, ov_res with separate poll/wait caps, silent under TITANIA_DEBUG=0)" "WAVE_1254_ALL OK" sh -c '
+    rm -f w1254_0_$$.log w1254_1_$$.log
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1254_0_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1254_arc_ov_diag.exe 2>/dev/null | tr -d "\015")
+    echo "$o0" | grep -q "^WAVE_1254 OK$" || ok=0
+    [ ! -s w1254_0_$$.log ] || ok=0
+    o1=$(env TITANIA_DEBUG=1 TITANIA_LOG=w1254_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1254_arc_ov_diag.exe 2>/dev/null | tr -d "\015")
+    echo "$o1" | grep -q "^WAVE_1254 OK$" || ok=0
+    grep -qE "rw_nt_ov: R h=0x[0-9a-f]+ ov=0x[0-9a-f]+ hEvent=0x[0-9a-f]+ off=0x10 len=32 -> st=0x[0-9a-f]+ int=0x[0-9a-f]+ high=[0-9]+" w1254_1_$$.log || ok=0
+    grep -qE "nt_io_done: iosb=0x[0-9a-f]+ ctx=0x[0-9a-f]+ st=0x0 bytes=32 ev=0x[0-9a-f]+ port=0x[0-9a-f]+" w1254_1_$$.log || ok=0
+    grep -qE "ov_res: h=0x[0-9a-f]+ \(type=1\) ov=0x[0-9a-f]+ hEvent=0x[0-9a-f]+ wait=4294967295 always=0 int_in=0x[0-9a-f]+ -> ret=1 n=32 int_out=0x0 gle=0" w1254_1_$$.log || ok=0
+    grep -qE "ov_res: h=0x[0-9a-f]+ \(type=1\) ov=0x[0-9a-f]+ hEvent=0x[0-9a-f]+ wait=1000 always=1 int_in=0x0 -> ret=1 n=32 int_out=0x0 gle=0" w1254_1_$$.log || ok=0
+    [ "$(grep -c "ov_res: .* wait=0 " w1254_1_$$.log)" -eq 32 ] || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1254_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1254_0_$$.log w1254_1_$$.log 2>/dev/null; fi
+    rm -f w1254_0_$$.log w1254_1_$$.log
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
