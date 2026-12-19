@@ -43,7 +43,7 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "fingerprint.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>

@@ -4,7 +4,7 @@
  * and softpub.dll Authenticode policy provider entry points.
  */
 #include "crypt_int.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>

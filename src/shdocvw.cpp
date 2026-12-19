@@ -12,10 +12,10 @@
  *     plus forwarding for WebBrowser / InternetExplorer / TaskbarList / urlmon classes.
  */
 #include "titania.h"
-#include "str_conv.h"
+#include "util/str_conv.h"
 #include "user.h"
 #include "com.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>

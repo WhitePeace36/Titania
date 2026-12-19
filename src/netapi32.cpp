@@ -4,8 +4,9 @@
  * network interfaces, and standalone workgroup domain/DC responses.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/filetime.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "netapi32_internal.h"
@@ -2480,7 +2481,7 @@ static WINAPI DWORD tt_NetStatisticsGet(LPCWSTR server, LPCWSTR service, DWORD l
         auto *st = (STAT_WORKSTATION_0_ *)tt_heap_alloc(sizeof(STAT_WORKSTATION_0_), true);
         if (!st) return ERROR_NOT_ENOUGH_MEMORY;
         /* Windows FILETIME = 100ns intervals since 1601-01-01 */
-        st->StatisticsStartTime = (LONGLONG)((boot_unix + 11644473600ull) * 10000000ull);
+        st->StatisticsStartTime = static_cast<LONGLONG>(tt_unix_sec_to_ft100(static_cast<int64_t>(boot_unix)));
         *bufptr = (BYTE *)st;
         return NERR_Success_;
     }

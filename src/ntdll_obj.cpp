@@ -17,7 +17,7 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nt_internal.h"
 #include "fingerprint.h"
 #include "nls.h"

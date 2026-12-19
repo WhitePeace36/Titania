@@ -14,7 +14,7 @@
 #include "authroot_ctl.h"
 #include "authroot_certs.h"
 #include "http.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>

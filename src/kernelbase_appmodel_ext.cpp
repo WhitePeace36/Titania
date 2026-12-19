@@ -13,7 +13,8 @@
  * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -2698,10 +2699,7 @@ static WINAPI LONG tt_GetPackageInstallTime(const WCHAR *packageFullName, UINT64
 
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
-    struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    UINT64 ft = ((UINT64)ts.tv_sec + 11644473600ull) * 10000000ull + (UINT64)(ts.tv_nsec / 100);
-    *installTime = ft;
+    *installTime = tt_now_ft100();
     return ERROR_SUCCESS;
 }
 

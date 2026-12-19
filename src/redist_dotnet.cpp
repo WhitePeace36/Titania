@@ -31,7 +31,7 @@
  * of at most 2 MiB without a CLR header (an apphost is 100-250 KB): memmem for the 32-byte marker, microseconds.
  */
 #include "titania.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <strings.h>

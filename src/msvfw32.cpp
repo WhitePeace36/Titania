@@ -20,7 +20,7 @@
  *     automatic ICM decompression for compressed DIBs.
  */
 #include "titania.h"
-#include "str_conv.h"
+#include "util/str_conv.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif

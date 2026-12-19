@@ -7,8 +7,9 @@
  *                                       interface, NmHeap allocator, events, and reg helpers.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/crc32.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -59,17 +60,6 @@ static std::string ascii_lower(const std::string &s)
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }
     return r;
-}
-
-static uint32_t calc_crc32(const uint8_t *data, size_t len)
-{
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
 }
 
 static bool write_all_fd(int fd, const uint8_t *buf, size_t len)
@@ -3146,7 +3136,7 @@ static WINAPI JsErrorCode tt_JsSerializeScript(const WCHAR *script, uint8_t *buf
     hdr.magic = kJsSerMagic;
     hdr.version = 1;
     hdr.char_count = (uint32_t)code.size();
-    hdr.crc32 = payload ? calc_crc32((const uint8_t *)code.data(), payload) : 0u;
+    hdr.crc32 = payload ? tt_crc32(code.data(), payload) : 0u;
     memcpy(buffer, &hdr, sizeof(hdr));
     if (payload) memcpy(buffer + sizeof(hdr), code.data(), payload);
     *bufferSize = needed;
@@ -3162,7 +3152,7 @@ static bool js_decode_serialized(const uint8_t *buffer, std::u16string *out_code
     size_t payload = 0;
     if (!tt::checked_mul((size_t)hdr.char_count, sizeof(WCHAR), &payload) || payload > kMaxBlobBytes) return false;
     if (payload && !tt_mem_readable(buffer + sizeof(hdr), payload)) return false;
-    uint32_t crc = payload ? calc_crc32(buffer + sizeof(hdr), payload) : 0u;
+    uint32_t crc = payload ? tt_crc32(buffer + sizeof(hdr), payload) : 0u;
     if (crc != hdr.crc32) return false;
     out_code->resize(hdr.char_count);
     if (payload) memcpy(out_code->data(), buffer + sizeof(hdr), payload);
@@ -4979,7 +4969,7 @@ static bool npp_serialize_blob_locked(const NppBlobObj *b, std::vector<uint8_t> 
     wire_put_u32(*out, kNppWireMagic);
     wire_put_u32(*out, 1u);
     wire_put_u32(*out, (uint32_t)body.size());
-    wire_put_u32(*out, body.empty() ? 0u : calc_crc32(body.data(), body.size()));
+    wire_put_u32(*out, body.empty() ? 0u : tt_crc32(body.data(), body.size()));
     out->insert(out->end(), body.begin(), body.end());
     return true;
 }
@@ -4993,7 +4983,7 @@ static bool npp_deserialize_blob(const uint8_t *buf, size_t len, NppBlobObj *dst
     if (!wire_get_u32(buf, len, off, &ver) || ver != 1u) return false;
     if (!wire_get_u32(buf, len, off, &body_sz) || body_sz != len - 16u) return false;
     if (!wire_get_u32(buf, len, off, &crc)) return false;
-    uint32_t actual = body_sz ? calc_crc32(buf + 16u, body_sz) : 0u;
+    uint32_t actual = body_sz ? tt_crc32(buf + 16u, body_sz) : 0u;
     if (actual != crc) return false;
 
     uint32_t entry_count = 0;

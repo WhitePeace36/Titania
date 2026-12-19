@@ -39,8 +39,8 @@
  *      InstallApplication, UninstallApplication
  */
 #include "security_internal.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>

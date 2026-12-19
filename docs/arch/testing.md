@@ -1,4 +1,4 @@
-# Testing and verification (detail; the rules are in CLAUDE.md)
+# Testing and verification (detail; the rules are in AGENTS.md)
 
 ## Unit tests per API function
 - At least one successful and one failing case per function, more wherever it has several error

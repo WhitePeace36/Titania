@@ -28,8 +28,8 @@
  */
 #include "p2_web_ifaces.h"
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oaidl.h"

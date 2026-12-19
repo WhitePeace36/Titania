@@ -5,12 +5,13 @@
  */
 #pragma once
 #include "mf.h"
+#include "util/guid.h"
 #include <pthread.h>
 #include <vector>
 
 namespace tt_mfattr {
 inline void *co_alloc(size_t n) { return tt_heap_alloc(n, false); }
-inline bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+inline bool guid_eq(const GUID &a, const GUID &b) { return tt_guid_eq(a, b); }
 
 enum : DWORD { T_UINT32 = VT_UI4, T_UINT64 = VT_UI8, T_DOUBLE = VT_R8, T_GUID = VT_CLSID, T_STRING = VT_LPWSTR,
                T_BLOB = VT_VECTOR | VT_UI1, T_UNKNOWN = VT_UNKNOWN };

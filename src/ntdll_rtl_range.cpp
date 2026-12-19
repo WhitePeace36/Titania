@@ -6,7 +6,8 @@
  * Entries are kept sorted by (Start, End) in RTL_RANGE_LIST::ListHead.
  */
 #include "titania.h"
-#include "crc32_util.h"
+#include "util/crc32.h"
+#include "util/guid.h"
 #include <algorithm>
 #include <memory>
 #include <pthread.h>
@@ -1169,16 +1170,6 @@ static WINAPI ULONG64 tt_RtlUdiv128(ULONG64 high, ULONG64 low, ULONG64 divisor, 
 
 /* ================================================================== Ethernet (4) */
 
-namespace {
-inline int hex_val(unsigned c)
-{
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    return -1;
-}
-} // namespace
-
 static WINAPI char *tt_RtlEthernetAddressToStringA(const BYTE *addr, char *s)
 {
     if (!addr || !s) return s;
@@ -1209,8 +1200,8 @@ static WINAPI NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char 
     BYTE out[6] = {};
     char sep = 0;
     for (int i = 0; i < 6; i++) {
-        int h1 = hex_val((unsigned char)p[0]);
-        int h2 = (h1 >= 0) ? hex_val((unsigned char)p[1]) : -1;
+        int h1 = tt_hex_val((unsigned char)p[0]);
+        int h2 = (h1 >= 0) ? tt_hex_val((unsigned char)p[1]) : -1;
         if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
         out[i] = (BYTE)((h1 << 4) | h2);
         p += 2;
@@ -1233,8 +1224,8 @@ static WINAPI NTSTATUS tt_RtlEthernetStringToAddressW(const WCHAR *s, const WCHA
     BYTE out[6] = {};
     WCHAR sep = 0;
     for (int i = 0; i < 6; i++) {
-        int h1 = hex_val(p[0]);
-        int h2 = (h1 >= 0) ? hex_val(p[1]) : -1;
+        int h1 = tt_hex_val(p[0]);
+        int h2 = (h1 >= 0) ? tt_hex_val(p[1]) : -1;
         if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
         out[i] = (BYTE)((h1 << 4) | h2);
         p += 2;

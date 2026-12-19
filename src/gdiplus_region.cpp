@@ -12,7 +12,7 @@
  * the GpGraphics.
  */
 #include "gdiplus_draw.h"
-#include "crc32_util.h"
+#include "util/crc32.h"
 
 using namespace gp;
 

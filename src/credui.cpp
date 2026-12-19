@@ -3,7 +3,7 @@
  * SSO credential persistence, and SSPI credential prompt APIs.
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include <cstring>
 #include <mutex>
 #include <string>

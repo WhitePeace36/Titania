@@ -23,8 +23,8 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
-#include "crc32_util.h"
-#include "filetime_util.h"
+#include "util/crc32.h"
+#include "util/filetime.h"
 #include "fingerprint.h"
 #include "skeleton.h"
 #include "nls.h"

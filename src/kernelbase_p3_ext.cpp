@@ -16,7 +16,7 @@
  *   - Process / Thread / StdHandle / Timers / Strings / RtlIsEcCode / BaseThreadInitThunk
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "module_lookup.h"

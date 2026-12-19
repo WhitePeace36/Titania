@@ -20,6 +20,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/guid.h"
 #include <pthread.h>
 #include <dlfcn.h>
 #include <deque>
@@ -102,8 +103,6 @@ struct IMFSinkWriterEncoderConfig_ : tt::IUnknown {
     virtual HRESULT WINAPI PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) = 0;
 };
 
-static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
-
 /* the muxer of a container type: the FFmpeg name, nullptr if Windows has no sink for it */
 static const char *container_muxer(const GUID &c)
 {
@@ -113,7 +112,7 @@ static const char *container_muxer(const GUID &c)
         { &MFTranscodeContainerType_WAVE, "wav" }, { &MFTranscodeContainerType_AVI, "avi" }, { &MFTranscodeContainerType_FLAC, "flac" },
         { &MFTranscodeContainerType_AC3, "ac3" },
     };
-    for (auto &m : map) if (guid_eq(*m.g, c)) return m.name;
+    for (auto &m : map) if (tt_guid_eq(*m.g, c)) return m.name;
     return nullptr;
 }
 /* the container type of a file name's extension (Windows' sink class map) */
@@ -186,14 +185,14 @@ const AVCodec *find_encoder(AVCodecID id)
 }
 AVCodecID pcm_codec(const GUID &sub, UINT bits)
 {
-    if (guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_CODEC_ID_PCM_F64LE : AV_CODEC_ID_PCM_F32LE;
-    if (!guid_eq(sub, MFAudioFormat_PCM)) return AV_CODEC_ID_NONE;
+    if (tt_guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_CODEC_ID_PCM_F64LE : AV_CODEC_ID_PCM_F32LE;
+    if (!tt_guid_eq(sub, MFAudioFormat_PCM)) return AV_CODEC_ID_NONE;
     return bits == 8 ? AV_CODEC_ID_PCM_U8 : bits == 24 ? AV_CODEC_ID_PCM_S24LE : bits == 32 ? AV_CODEC_ID_PCM_S32LE : AV_CODEC_ID_PCM_S16LE;
 }
 AVSampleFormat pcm_format(const GUID &sub, UINT bits)
 {
-    if (guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 || !bits ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE;
-    if (!guid_eq(sub, MFAudioFormat_PCM)) return AV_SAMPLE_FMT_NONE;
+    if (tt_guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 || !bits ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE;
+    if (!tt_guid_eq(sub, MFAudioFormat_PCM)) return AV_SAMPLE_FMT_NONE;
     return bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 16 || !bits ? AV_SAMPLE_FMT_S16 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_NONE;
 }
 UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def) { UINT v; return a && a->GetUINT32(k, &v) >= 0 ? v : def; }
@@ -433,7 +432,7 @@ public:
         io_ = av.avio_alloc_context(buf, 65536, 1, bs, nullptr, (decltype(AVIOContext::write_packet))io_write, io_seek);
         fmt_->pb = io_;
         fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-        if (guid_eq(container, MFTranscodeContainerType_FMPEG4)) av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+        if (tt_guid_eq(container, MFTranscodeContainerType_FMPEG4)) av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
         return S_OK;
     }
     HRESULT open_sink(IMFMediaSink_ *sink)
@@ -456,7 +455,7 @@ public:
                 h->Release();
             }
             GUID major;
-            s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && guid_eq(major, MFMediaType_Video);
+            s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && tt_guid_eq(major, MFMediaType_Video);
             streams_.push_back(s);
         }
         return S_OK;
@@ -474,9 +473,9 @@ public:
         GUID tmajor, tsub, imajor, isub;
         if (!s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &tmajor) < 0 || s->target->GetGUID(MF_MT_SUBTYPE, &tsub) < 0) return MF_E_INVALIDMEDIATYPE;
         if (in->GetGUID(MF_MT_MAJOR_TYPE, &imajor) < 0 || in->GetGUID(MF_MT_SUBTYPE, &isub) < 0) return MF_E_INVALIDMEDIATYPE;
-        if (!guid_eq(tmajor, imajor)) return MF_E_INVALIDMEDIATYPE;
-        bool video = guid_eq(tmajor, MFMediaType_Video);
-        if (!video && !guid_eq(tmajor, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        if (!tt_guid_eq(tmajor, imajor)) return MF_E_INVALIDMEDIATYPE;
+        bool video = tt_guid_eq(tmajor, MFMediaType_Video);
+        if (!video && !tt_guid_eq(tmajor, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         s->close_codec();
         s->video = video;
         if (params != s->params) {
@@ -494,7 +493,7 @@ public:
         bool same = video || (get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, 0) == tbits
                               && get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) == get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0)
                               && get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0) == get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0));
-        if (guid_eq(tsub, isub) && same) {
+        if (tt_guid_eq(tsub, isub) && same) {
             s->mode = Stream::PASS;
             if (fmt_ && video && target_raw) return MF_E_TOPO_CODEC_NOT_FOUND;   /* no raw video in the containers Windows writes */
             return S_OK;
@@ -507,7 +506,7 @@ public:
             s->in_w = (int)(fs >> 32); s->in_h = (int)(UINT)fs;
             s->in_stride = (LONG)get_u32(in, MF_MT_DEFAULT_STRIDE, 0);
         } else {
-            UINT bits = get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, guid_eq(isub, MFAudioFormat_Float) ? 32 : 16);
+            UINT bits = get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, tt_guid_eq(isub, MFAudioFormat_Float) ? 32 : 16);
             s->in_sfmt = pcm_format(isub, bits);
             s->in_rate = (int)get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
             s->in_ch = (int)get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0);
@@ -1130,7 +1129,7 @@ public:
     /* ---------------------------------------------------------------- IMFSinkWriter */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && guid_eq(iid, IID_IMFSinkWriterEncoderConfig)) { *out = &config_; AddRef(); return S_OK; }
+        if (out && tt_guid_eq(iid, IID_IMFSinkWriterEncoderConfig)) { *out = &config_; AddRef(); return S_OK; }
         return qi(iid, out, { &IID_IMFSinkWriter, &IID_IMFSinkWriterEx });
     }
     HRESULT WINAPI AddStream(IMFMediaType_ *type, DWORD *index) override
@@ -1141,8 +1140,8 @@ public:
         if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
         GUID major, sub;
         if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-        bool video = guid_eq(major, MFMediaType_Video);
-        if (!video && !guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        bool video = tt_guid_eq(major, MFMediaType_Video);
+        if (!video && !tt_guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         Stream *s = new (std::nothrow) Stream;
         if (!s) return E_OUTOFMEMORY;
         s->video = video;
@@ -1373,7 +1372,7 @@ public:
         if (index == MEDIASINK) {
             if (!sk) {
                 tt::ScopedLock l(lock_);
-                if (fmt_ && state_ >= WRITING && guid_eq(service, GUID_NULL_)) use_file_sink = true;
+                if (fmt_ && state_ >= WRITING && tt_guid_eq(service, GUID_NULL_)) use_file_sink = true;
                 else return MF_E_UNSUPPORTED_SERVICE;
             }
         } else {
@@ -1382,7 +1381,7 @@ public:
         }
         if (use_file_sink) return file_sink_.QueryInterface(iid, out);
         HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
-        if (guid_eq(service, GUID_NULL_)) {
+        if (tt_guid_eq(service, GUID_NULL_)) {
             hr = sk->QueryInterface(iid, out);
         } else {
             IMFGetService_ *gs = nullptr;
@@ -1447,7 +1446,7 @@ public:
             else if (state_ != INITIAL) hr = MF_E_INVALIDREQUEST;
             else {
                 GUID a, b;
-                if (cloned->GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || !s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0 || !guid_eq(a, b)) {
+                if (cloned->GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || !s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0 || !tt_guid_eq(a, b)) {
                     hr = MF_E_INVALIDMEDIATYPE;
                 } else {
                     IMFMediaType_ *old = s->target;
@@ -1531,7 +1530,7 @@ HRESULT WINAPI FileMediaSink::QueryInterface(const GUID &iid, void **out)
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (guid_eq(*piid, IID_IUnknown) || guid_eq(*piid, IID_IMFMediaSink)) {
+    if (tt_guid_eq(*piid, IID_IUnknown) || tt_guid_eq(*piid, IID_IMFMediaSink)) {
         w->AddRef();
         *out = static_cast<IMFMediaSink_ *>(this);
         return S_OK;

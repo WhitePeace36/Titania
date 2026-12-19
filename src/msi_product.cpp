@@ -12,7 +12,7 @@
 #include "msi.h"
 #include "fingerprint.h"
 #include "lnk.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>

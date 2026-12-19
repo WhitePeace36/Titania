@@ -3,7 +3,8 @@
  * Trusted Domain, SAFER, EFS raw backup/restore, WCT, and SHA-1/MD4 APIs.
  */
 #include "security_internal.h"
-#include "str_conv.h"
+#include "util/filetime.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <dirent.h>
@@ -447,9 +448,7 @@ std::map<GUID_EXT_, ULONG, guid_ext_less> g_audit_sys_map;
 
 int64_t lsa_now_filetime()
 {
-    struct timespec ts = {};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return ((int64_t)ts.tv_sec + 11644473600LL) * 10000000LL + (int64_t)(ts.tv_nsec / 100);
+    return static_cast<int64_t>(tt_now_ft100());
 }
 
 struct LSA_TRUST_INFO_ { LSA_US_ Name; void *Sid; };

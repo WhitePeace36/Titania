@@ -13,7 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>

@@ -1,0 +1,34 @@
+# Titania: Project Rules
+
+Wayland-native Windows 11 (`10.0.26100`) compatibility runtime for x86-64/i386 Linux (Wayland + PipeWire only — no X11/XWayland, no wineserver, no wined3d).
+
+Docs: subsystem architecture in `docs/arch/<subsystem>.md` (`grep -n '^#'` lists sections), language subset in `docs/LANGUAGE.md`, benchmarks in `docs/BENCHMARKS.md`, testing in `docs/arch/testing.md`, and canonical shared helpers in `docs/HELPERS.md`.
+
+## Core Priorities
+- **Windows 11 is the target:** Wine is reference-only — never copy its bugs. Real implementations, no fakes; Direct3D via DXVK/VKD3D-Proton or Titania's own code.
+- **Performance & stability:** Keep hot paths lean with zero cost when features are disabled (`TITANIA_DEBUG`: one flag check). Never crash or hang on bad guest input — fail with the Windows error code, no races/lock inversions/leaks.
+- **Serviceability & longevity:** Small focused code, brief "why" comments, no hard-coded third-party versions/patterns/addresses; detect features at runtime.
+- **Unify shared logic:** Before writing a reusable parser, converter, or safety helper, check `docs/HELPERS.md` and reuse it. When you notice duplicated non-trivial logic across files, unify it into a small header under `src/util/` (avoiding `include/titania.h` unless truly global) and document it in `docs/HELPERS.md` so future agents reuse it.
+- **Host Linux scheduling:** Never alter Linux thread priority/scheduling (`setpriority`, `sched_setscheduler`, `SYS_ioprio_set`, `rtkit`) from Windows priority APIs — record/report Windows state only.
+
+## Reading Large Repo Files
+- Never read whole large files (`src/`, `tests/`, `docs/missing/`, `run_tests.sh`, `Makefile`, `README.md`): `grep -n`, then read ~150 lines around hits (`| head -50`). Generated/vendored files (`*.inc`, `src/authroot_*.h`, `third_party/`, `deps/`): grep only.
+
+## Language, ABI & Threading (`docs/LANGUAGE.md`)
+- C++20 with `-fno-exceptions -fno-rtti`; exports are `WINAPI` (`ms_abi`) in `TT_EXPORTS(...)`.
+- Function-local statics: compute in initializer only. Signal handlers: no allocations, locks, STL, or dynamic statics.
+- Never put COM interfaces Titania calls on guest objects in an anonymous namespace (GCC IPA devirtualization).
+- **Alignment & ABI:**
+  - C/C++ builds use `-mincoming-stack-boundary=3` (x64) / `=2` (i386). Hand-written asm (`*.S`, `__asm__`) calling C/host code or using `movaps`/`movdqa`/`fxsave`/`fxrstor` must align `%rsp`/`%esp` to 16 bytes.
+  - Never assume alignment on guest/wire pointers — use `memcpy` or an aligned bounce buffer (except 16B atomics like `SLIST_HEADER`).
+  - Windows i386 aligns 64-bit fields to 8 bytes (Linux SysV uses 4): mark `alignas(8)` (or `#pragma pack`) and pin with dual-arch `static_assert`.
+  - i386 inline-asm guest callback invokers need `[[gnu::noinline, gnu::noipa]]` + `"memory"` clobber.
+- **Threads & locks:** TEB-less threads never call TEB-touching APIs. Mutate waiter-visible kernel object state only under the object lock. Always use `pthread_cond_clockwait(..., CLOCK_MONOTONIC, ...)` (never `pthread_cond_timedwait` with `CLOCK_MONOTONIC`). Unwrap thunks before comparing `WNDPROC` pointers against `tt_def*proc*`.
+
+## Guardrails & Sandbox Safety
+- Run `python3 -I tools/audit_guardrails.py --obj build --strict` (0 new violations) and dual-arch `titania --check-exports` (plus `audit_abi.py`/`audit_exports.py` on ABI/ordinal edits).
+- **Enforced rules:** Accept `const GUID *` (never `REFIID`/`REFGUID` by ref) in `TT_EXPORTS`; use `tt_refiid_ptr(riid)` in custom `QueryInterface`; guard pointer params; pair `GlobalLock` with `GlobalSize`; drop locks before COM `AddRef`/`Release`; no fake-success `*out = nullptr` stubs; no glibc `towlower`/`towupper` outside CRT/NLS; pair `memfd_create`/`shm_open`+`ftruncate` with `tt_fd_fill`/`posix_fallocate`; wrap `extern "C" { ... }` blocks with braces.
+- **Hot `WINAPI` paths (`sync.cpp`, `rtl_sync.cpp`, `user32_*`, `vulkan.cpp`):** Zero SysV calls on fast paths (`noinline` slow-path trampolines, 0 XMM6–15 spills), `TT_NOSP` on leaf fast paths (0 `__stack_chk_fail`), zero-syscall `tt_peek_*`/`tt_probe_*`, no STL/`LoadLibrary`/heap allocs on fast or XAudio2 DSP paths, no ungated futex/cond wakes, lazy `clock_gettime`.
+- **Syscalls (`Nt*`/`Zw*`):** Probe guest pointers, validate handles before optional timeouts, enforce access rights, preserve `STATUS_OBJECT_TYPE_MISMATCH` on pseudo-handles, pair `Nt*`/`Zw*`, no accidental `nullptr` in `TT_EXPORTS`.
+- **Binary parsers:** Checked arithmetic (`tt::checked_mul`/`checked_add`/`tt::ByteReader`), explicit bounds before `memcpy`/`malloc`, never use `sizeof(A) == sizeof(B)` to distinguish structs (`std::is_same_v`).
+- **Sandbox & anti-cheat:** Run Titania inside `bwrap` (`Z:` maps `/`) with `PIPEWIRE_REMOTE=titania-no-such-server`. Never touch `wayland-1`, session D-Bus, default prefix, or real `$HOME`. Never patch, bypass, or fake anti-cheat.

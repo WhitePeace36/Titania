@@ -20,7 +20,7 @@
  *                              RtlAssert, RtlCopyMemoryNonTemporal, RtlNtStatusToDosErrorNoTeb, RtlIsEcCode, WinSqm*
  */
 #include "titania.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "nt_internal.h"
 #include "nls.h"
 #include "codepage.h"

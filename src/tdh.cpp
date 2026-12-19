@@ -2,7 +2,9 @@
  * Enumerates Titania's live ETW providers (src/etw.cpp), decodes string-only events, formats ETW event
  * properties (TdhFormatProperty), manages manifest paths, and creates/aggregates/cleans up payload filters. */
 #include "titania.h"
-#include "str_conv.h"
+#include "util/filetime.h"
+#include "util/guid.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include "etw_int.h"
 #include <errno.h>
@@ -278,16 +280,6 @@ struct alignas(8) tdh_context_param {
 };
 static_assert(sizeof(tdh_context_param) == 16, "TDH_CONTEXT ABI size");
 
-static std::string format_guid(const GUID &g)
-{
-    char buf[64];
-    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return buf;
-}
-
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
 {
     if (!w || !a) return false;
@@ -389,7 +381,7 @@ static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULON
     size_t arr_sz = provs.size() * sizeof(tdh_trace_provider_info);
     size_t str_sz = 0;
     for (const auto &p : provs) {
-        std::u16string wn = tt_utf8_to_u16(p.name.empty() ? format_guid(p.guid) : p.name);
+        std::u16string wn = tt_utf8_to_u16(p.name.empty() ? tt_guid_format_a(p.guid, true, true) : p.name);
         str_sz += (wn.size() + 1) * sizeof(WCHAR);
         names.push_back(std::move(wn));
     }
@@ -484,7 +476,7 @@ static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG 
         tt_etw_provider_info pinfo;
         std::u16string prov_name = tt_utf8_to_u16(
             tdh_find_provider(ev->EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
-                ? pinfo.name : format_guid(ev->EventHeader.ProviderId));
+                ? pinfo.name : tt_guid_format_a(ev->EventHeader.ProviderId, true, true));
         size_t hdr_sz = offsetof(tdh_trace_event_info, EventPropertyInfoArray);
         size_t props_sz = sizeof(tdh_event_property_info);
         size_t p_off = hdr_sz + props_sz;
@@ -754,7 +746,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_GUID: {
         if (user_data_len < 16) return ERROR_EVT_INVALID_EVENT_DATA;
         GUID g; memcpy(&g, user_data, 16);
-        result = tt_utf8_to_u16(format_guid(g));
+        result = tt_utf8_to_u16(tt_guid_format_a(g, true, true));
         used = 16;
         break;
     }
@@ -790,9 +782,9 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_FILETIME: {
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         uint64_t ft; memcpy(&ft, user_data, 8);
-        if (ft >= 116444736000000000ULL) {
+        if (ft >= TT_FT_EPOCH_100NS) {
             /* Pure 64-bit civil-from-days math (no 32-bit time_t / gmtime_r truncation on i386). */
-            uint64_t total_sec = (ft - 116444736000000000ULL) / 10000000ULL;
+            uint64_t total_sec = static_cast<uint64_t>(tt_ft100_to_unix_sec(ft));
             uint64_t rem = total_sec % 86400ULL;
             int hour = (int)(rem / 3600ULL);
             int min = (int)((rem % 3600ULL) / 60ULL);

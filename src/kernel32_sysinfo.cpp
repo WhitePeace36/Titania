@@ -1,6 +1,6 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nt_hook_call.h"
 #include <limits.h>
 

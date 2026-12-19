@@ -1,6 +1,6 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "nt_internal.h"
 
 /* ------------------------------------------------------------------ file mappings */

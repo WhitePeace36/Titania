@@ -26,7 +26,7 @@
  * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_PARAMETER, ...).
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nls.h"
 #include <dlfcn.h>
 #include <fcntl.h>

@@ -11,7 +11,7 @@
  * custom actions the script reached.
  */
 #include "msi.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"

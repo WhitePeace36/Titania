@@ -11,7 +11,7 @@
 #include "nls.h"
 #include "istream.h"
 #include "snap_enum.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>

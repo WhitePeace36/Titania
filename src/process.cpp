@@ -6,7 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "proclist.h"
 #include "module_lookup.h"
 #include <link.h>

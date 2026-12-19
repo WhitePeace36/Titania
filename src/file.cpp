@@ -7,7 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "nt_io.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "file_internal.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"

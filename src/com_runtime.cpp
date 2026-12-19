@@ -18,7 +18,7 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <new>
 #include "com.h"
 #include "orpc.h"

@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -734,40 +735,9 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
     return true;
 }
 /* ---- registration-free COM ---- */
-static bool hex_val(char c, unsigned *v)
-{
-    if (c >= '0' && c <= '9') { *v = (unsigned)(c - '0'); return true; }
-    if (c >= 'a' && c <= 'f') { *v = (unsigned)(c - 'a' + 10); return true; }
-    if (c >= 'A' && c <= 'F') { *v = (unsigned)(c - 'A' + 10); return true; }
-    return false;
-}
-static bool hex_u32(const char *p, int digits, unsigned *out)
-{
-    unsigned r = 0;
-    for (int i = 0; i < digits; i++) {
-        unsigned v = 0;
-        if (!hex_val(p[i], &v)) return false;
-        r = (r << 4) | v;
-    }
-    *out = r;
-    return true;
-}
 static bool guid_of(const std::string &s, GUID *g)
 {
-    if (s.size() != 38 || s[0] != '{' || s[37] != '}' ||
-        s[9] != '-' || s[14] != '-' || s[19] != '-' || s[24] != '-') return false;
-    unsigned a = 0, b = 0, c = 0;
-    if (!hex_u32(s.data() + 1, 8, &a) || !hex_u32(s.data() + 10, 4, &b) || !hex_u32(s.data() + 15, 4, &c)) return false;
-    BYTE d[8];
-    static const int off[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-    for (int i = 0; i < 8; i++) {
-        unsigned v = 0;
-        if (!hex_u32(s.data() + off[i], 2, &v)) return false;
-        d[i] = (BYTE)v;
-    }
-    g->d1 = a; g->d2 = (USHORT)b; g->d3 = (USHORT)c;
-    memcpy(g->d4, d, 8);
-    return true;
+    return tt_guid_parse_a(s.data(), s.size(), g, TT_GUID_BRACED_ONLY);
 }
 /* miscStatus="recomposeonresize,insideout": OLEMISC flags */
 static DWORD olemisc_of(const std::string &list)

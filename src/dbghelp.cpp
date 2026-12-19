@@ -14,8 +14,8 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
-#include "filetime_util.h"
-#include "pe_view.h"
+#include "util/filetime.h"
+#include "util/pe_view.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"

@@ -12,7 +12,7 @@
 #include "com_server.h"
 #include "shell32_ns.h"
 #include "lnk.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>

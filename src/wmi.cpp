@@ -14,7 +14,7 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"

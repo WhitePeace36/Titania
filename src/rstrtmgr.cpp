@@ -7,8 +7,9 @@
  * RmRemoveFilter / RmGetFilterList), and safe shutdown/restart/cancel lifecycle.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/filetime.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -269,7 +270,7 @@ static RM_FILETIME_ ticks_to_filetime(uint64_t start_ticks)
     struct timespec now = {}, boot = {};
     clock_gettime(CLOCK_REALTIME, &now);
     clock_gettime(CLOCK_BOOTTIME, &boot);
-    uint64_t real = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+    uint64_t real = tt_unix_timespec_to_ft100(now);
     uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
     uint64_t ft = (real >= up) ? (real - up + since_boot) : since_boot;
     return u64_to_ft(ft);

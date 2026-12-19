@@ -1,6 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>

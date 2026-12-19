@@ -6,7 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "proclist.h"

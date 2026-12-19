@@ -6,7 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "xwindow.h"
 #include "com.h"
 #include "gdi.h"

@@ -4580,7 +4580,7 @@ src/seh32.cpp             ^wave_1249_bo4_diag_hooks\b
 src/loader.cpp            ^wave_1249_bo4_diag_hooks\b
 # wave_1247_path_url_unify: unified canonical file: URL parsing & urlmon/shlwapi edge cases
 tests/wave_1247_path_url_unify.c ^wave_1247_path_url_unify\b
-src/file_url.h            ^(wave_1247_path_url_unify|wave_1245_sax_file_url)\b
+src/util/file_url.h       ^(wave_1247_path_url_unify|wave_1245_sax_file_url)\b
 src/p2_web_ifaces.cpp     ^wave_1247_path_url_unify\b
 src/mfreader.cpp          ^wave_1247_path_url_unify\b
 src/mfsource.cpp          ^wave_1247_path_url_unify\b
@@ -4665,8 +4665,8 @@ src/gdi_text.cpp          ^wave_1256_misc_tail_fixes\b
 src/kernel32_ext.cpp      ^wave_1256_misc_tail_fixes\b
 # wave_1257_unify_probe_utf: unified guest_probe.h and str_conv.h probing & UTF-8/UTF-16 surrogate pairs
 tests/wave_1257_unify_probe_utf.c ^wave_1257_unify_probe_utf\b
-src/guest_probe.h         ^wave_1257_unify_probe_utf\b
-src/str_conv.h            ^wave_1257_unify_probe_utf\b
+src/util/guest_probe.h    ^wave_1257_unify_probe_utf\b
+src/util/str_conv.h       ^wave_1257_unify_probe_utf\b
 src/wldap32.cpp           ^wave_1257_unify_probe_utf\b
 src/netapi32.cpp          ^wave_1257_unify_probe_utf\b
 src/odbc32.cpp            ^wave_1257_unify_probe_utf\b
@@ -4678,10 +4678,23 @@ src/p3_nobuiltin_c.cpp    ^wave_1257_unify_probe_utf\b
 src/dmusic.cpp            ^wave_1257_unify_probe_utf\b
 # wave_1258_unify_time_crc_pe: unified CRC32, FILETIME, and bounds-checked PE helpers
 tests/wave_1258_unify_time_crc_pe.c ^wave_1258_unify_time_crc_pe\b
-src/crc32_util.h          ^wave_1258_unify_time_crc_pe\b
-src/filetime_util.h       ^wave_1258_unify_time_crc_pe\b
-src/pe_view.h             ^wave_1258_unify_time_crc_pe\b
+src/util/crc32.h          ^wave_1258_unify_time_crc_pe\b
+src/util/filetime.h       ^wave_1258_unify_time_crc_pe\b
+src/util/pe_view.h        ^wave_1258_unify_time_crc_pe\b
 src/dbghelp.cpp           ^wave_1258_unify_time_crc_pe\b
 src/rtl.cpp               ^wave_1258_unify_time_crc_pe\b
 src/ntdll_ldr.cpp         ^wave_1258_unify_time_crc_pe\b
 src/file.cpp              ^wave_1258_unify_time_crc_pe\b
+# wave_1259_unify_guid_b64: unified src/util/guid.h, src/util/base64.h, and Batch-1 leftovers
+tests/wave_1259_unify_guid_b64.c ^wave_1259_unify_guid_b64\b
+src/util/guid.h           ^wave_1259_unify_guid_b64\b
+src/util/base64.h         ^wave_1259_unify_guid_b64\b
+src/webservices_xml.cpp   ^wave_1259_unify_guid_b64\b
+src/msxml.cpp             ^wave_1259_unify_guid_b64\b
+src/winrt_classes_ext.cpp ^wave_1259_unify_guid_b64\b
+src/iphlpapi.cpp          ^wave_1259_unify_guid_b64\b
+src/propsys.cpp           ^wave_1259_unify_guid_b64\b
+src/msdmo.cpp             ^wave_1259_unify_guid_b64\b
+src/p3_nobuiltin_c.cpp    ^wave_1259_unify_guid_b64\b
+src/netapi32.cpp          ^wave_1259_unify_guid_b64\b
+src/tdh.cpp               ^wave_1259_unify_guid_b64\b

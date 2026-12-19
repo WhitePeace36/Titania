@@ -11,7 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "nls.h"

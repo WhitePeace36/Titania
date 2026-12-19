@@ -4,7 +4,8 @@
  * devices, viewports, wraps, animations, and typed object arrays).
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
 #include "com.h"
 #include <math.h>
 #include <ctype.h>
@@ -226,8 +227,6 @@ static constexpr GUID IID_IDirect3DRMLightArray_     = { 0xeb16cb14, 0xd271, 0x1
 static constexpr GUID IID_IDirect3DRMFaceArray_      = { 0xeb16cb17, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
 static constexpr GUID IID_IDirect3DRMAnimationArray_ = { 0xd5f1cae0, 0x4bd7, 0x11d1, { 0xb9, 0x74, 0x00, 0x60, 0x08, 0x3e, 0x45, 0xf3 } };
 
-static bool guid_eq(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) == 0; }
-
 static std::atomic<LONG> g_dll_objects{0};
 static std::atomic<LONG> g_server_locks{0};
 static pthread_mutex_t g_d3drm_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -434,7 +433,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, iid_)) { AddRef(); *out = this; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, iid_)) { AddRef(); *out = this; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -493,8 +492,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMMaterial_) || guid_eq(iid, IID_IDirect3DRMMaterial2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMMaterial_) || tt_guid_eq(iid, IID_IDirect3DRMMaterial2_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -581,7 +580,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMLight_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) || tt_guid_eq(iid, IID_IDirect3DRMLight_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -831,12 +830,12 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMTexture_) ||
-            guid_eq(iid, IID_IDirect3DRMTexture2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMVisual_) || tt_guid_eq(iid, IID_IDirect3DRMTexture_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMTexture2_)) {
             addref(); *out = &i2; return D3DRM_OK_;
         }
-        if (guid_eq(iid, IID_IDirect3DRMTexture3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRMTexture3_)) { addref(); *out = &i3; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     HRESULT init_image(D3DRMIMAGE_ *img)
@@ -1107,8 +1106,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMFace_) || guid_eq(iid, IID_IDirect3DRMFace2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMFace_) || tt_guid_eq(iid, IID_IDirect3DRMFace2_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -1288,8 +1287,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMMesh_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMVisual_) || tt_guid_eq(iid, IID_IDirect3DRMMesh_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -2096,12 +2095,12 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMMeshBuilder_) ||
-            guid_eq(iid, IID_IDirect3DRMMeshBuilder2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMVisual_) || tt_guid_eq(iid, IID_IDirect3DRMMeshBuilder_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMMeshBuilder2_)) {
             addref(); *out = &i2; return D3DRM_OK_;
         }
-        if (guid_eq(iid, IID_IDirect3DRMMeshBuilder3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRMMeshBuilder3_)) { addref(); *out = &i3; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     HRESULT scale_impl(D3DVALUE sx, D3DVALUE sy, D3DVALUE sz)
@@ -3154,12 +3153,12 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMFrame_) ||
-            guid_eq(iid, IID_IDirect3DRMFrame2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMVisual_) || tt_guid_eq(iid, IID_IDirect3DRMFrame_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMFrame2_)) {
             addref(); *out = &i2; return D3DRM_OK_;
         }
-        if (guid_eq(iid, IID_IDirect3DRMFrame3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRMFrame3_)) { addref(); *out = &i3; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
     HRESULT add_child(tt::IUnknown *child_u)
@@ -4088,9 +4087,9 @@ public:
         static constexpr GUID IID_ID3DDevice1_ = { 0x64108800, 0x957d, 0x11d0, { 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29 } };
         static constexpr GUID IID_ID3DDevice2_ = { 0x93281501, 0x8cf8, 0x11d0, { 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29 } };
         static constexpr GUID IID_ID3DDevice3_ = { 0xb0ab3b60, 0x33d7, 0x11d1, { 0xa9, 0x81, 0x00, 0xc0, 0x4f, 0xd7, 0xb1, 0x74 } };
-        if (guid_eq(*piid, IID_IUnknown_) || guid_eq(*piid, IID_ID3DDevice1_)) { grab_ref(); *out = &i1; return S_OK; }
-        if (guid_eq(*piid, IID_ID3DDevice2_)) { grab_ref(); *out = &i2; return S_OK; }
-        if (guid_eq(*piid, IID_ID3DDevice3_)) { grab_ref(); *out = &i3; return S_OK; }
+        if (tt_guid_eq(*piid, IID_IUnknown_) || tt_guid_eq(*piid, IID_ID3DDevice1_)) { grab_ref(); *out = &i1; return S_OK; }
+        if (tt_guid_eq(*piid, IID_ID3DDevice2_)) { grab_ref(); *out = &i2; return S_OK; }
+        if (tt_guid_eq(*piid, IID_ID3DDevice3_)) { grab_ref(); *out = &i3; return S_OK; }
         SurfHolder *h = get_surf_holder();
         HRESULT hr = E_NOINTERFACE;
         if (h && h->ptr) hr = h->ptr->QueryInterface(*piid, out);
@@ -4475,12 +4474,12 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMDevice_) || guid_eq(iid, IID_IDirect3DRMDevice2_) ||
-            guid_eq(iid, IID_IDirect3DRMDevice3_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMDevice_) || tt_guid_eq(iid, IID_IDirect3DRMDevice2_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMDevice3_)) {
             addref(); *out = &i3; return D3DRM_OK_;
         }
-        if (guid_eq(iid, IID_IDirect3DRMWinDevice_)) { addref(); *out = &iwin; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRMWinDevice_)) { addref(); *out = &iwin; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
 };
@@ -4585,7 +4584,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DViewport_) || guid_eq(iid, IID_IDirect3DViewport2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DViewport_) || tt_guid_eq(iid, IID_IDirect3DViewport2_)) {
             AddRef(); *out = this; return S_OK;
         }
         return E_NOINTERFACE;
@@ -4887,10 +4886,10 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMViewport_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) || tt_guid_eq(iid, IID_IDirect3DRMViewport_)) {
             addref(); *out = &i1; return D3DRM_OK_;
         }
-        if (guid_eq(iid, IID_IDirect3DRMViewport2_)) { addref(); *out = &i2; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRMViewport2_)) { addref(); *out = &i2; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
 };
@@ -4956,7 +4955,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMWrap_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) || tt_guid_eq(iid, IID_IDirect3DRMWrap_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -5021,8 +5020,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMAnimation_) || guid_eq(iid, IID_IDirect3DRMAnimation2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMAnimation_) || tt_guid_eq(iid, IID_IDirect3DRMAnimation2_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -5149,8 +5148,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMAnimationSet_) || guid_eq(iid, IID_IDirect3DRMAnimationSet2_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMAnimationSet_) || tt_guid_eq(iid, IID_IDirect3DRMAnimationSet2_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -5227,8 +5226,8 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
-            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMUserVisual_)) {
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRMObject_) ||
+            tt_guid_eq(iid, IID_IDirect3DRMVisual_) || tt_guid_eq(iid, IID_IDirect3DRMUserVisual_)) {
             AddRef(); *out = this; return D3DRM_OK_;
         }
         return CLASS_E_CLASSNOTAVAILABLE_;
@@ -5443,9 +5442,9 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRM_)) { addref_if(ref1_); *out = &i1; return D3DRM_OK_; }
-        if (guid_eq(iid, IID_IDirect3DRM2_)) { addref_if(ref2_); *out = &i2; return D3DRM_OK_; }
-        if (guid_eq(iid, IID_IDirect3DRM3_)) { addref_if(ref3_); *out = &i3; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IDirect3DRM_)) { addref_if(ref1_); *out = &i1; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRM2_)) { addref_if(ref2_); *out = &i2; return D3DRM_OK_; }
+        if (tt_guid_eq(iid, IID_IDirect3DRM3_)) { addref_if(ref3_); *out = &i3; return D3DRM_OK_; }
         return CLASS_E_CLASSNOTAVAILABLE_;
     }
 
@@ -5469,21 +5468,21 @@ public:
         *out = nullptr;
         if (!tt_probe_read_guid(&clsid) || !tt_probe_read_guid(&iid)) return D3DRMERR_BADVALUE_;
         if (outer) return CLASS_E_NOAGGREGATION;
-        if (guid_eq(clsid, CLSID_CDirect3DRMDevice_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMDevice_)) {
             auto *o = new (std::nothrow) D3DRMDevice();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMViewport_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMViewport_)) {
             auto *o = new (std::nothrow) D3DRMViewport();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMFrame_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMFrame_)) {
             auto *o = new_frame(nullptr);
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->st_.d3drm_ref = this;
@@ -5491,7 +5490,7 @@ public:
             o->release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMMesh_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMMesh_)) {
             auto *o = new (std::nothrow) D3DRMMesh();
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->attach_d3drm(this);
@@ -5499,7 +5498,7 @@ public:
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMMeshBuilder_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMMeshBuilder_)) {
             auto *o = new (std::nothrow) D3DRMMeshBuilder();
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->st_.d3drm_ref = this;
@@ -5507,14 +5506,14 @@ public:
             o->release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMFace_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMFace_)) {
             auto *o = new (std::nothrow) D3DRMFace();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMLight_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMLight_)) {
             auto *o = new (std::nothrow) D3DRMLight();
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->attach_d3drm(this);
@@ -5522,23 +5521,23 @@ public:
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMTexture_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMTexture_)) {
             auto *o = new (std::nothrow) D3DRMTexture();
             if (!o) return E_OUTOFMEMORY;
-            if (guid_eq(iid, IID_IDirect3DRMTexture_)) o->flip_y_ = true;
+            if (tt_guid_eq(iid, IID_IDirect3DRMTexture_)) o->flip_y_ = true;
             attach_texture(o);
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMWrap_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMWrap_)) {
             auto *o = new (std::nothrow) D3DRMWrap();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMMaterial_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMMaterial_)) {
             auto *o = new (std::nothrow) D3DRMMaterial();
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->attach_d3drm(this);
@@ -5546,7 +5545,7 @@ public:
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMAnimation_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMAnimation_)) {
             auto *o = new (std::nothrow) D3DRMAnimation();
             if (!o) return E_OUTOFMEMORY;
             addref_if(ref1_); o->attach_d3drm(this);
@@ -5554,14 +5553,14 @@ public:
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMAnimationSet_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMAnimationSet_)) {
             auto *o = new (std::nothrow) D3DRMAnimationSet();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
-        if (guid_eq(clsid, CLSID_CDirect3DRMUserVisual_)) {
+        if (tt_guid_eq(clsid, CLSID_CDirect3DRMUserVisual_)) {
             auto *o = new (std::nothrow) D3DRMUserVisual();
             if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
@@ -5778,7 +5777,7 @@ public:
     {
         if (!tt_probe_read_guid(&guid) || !id || !tt_mem_writable(id, 4)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
-        for (auto &c : clients_) if (guid_eq(c.first, guid)) { *id = c.second; return D3DRM_OK_; }
+        for (auto &c : clients_) if (tt_guid_eq(c.first, guid)) { *id = c.second; return D3DRM_OK_; }
         DWORD cid = next_client_id_++;
         clients_.push_back({ guid, cid });
         *id = cid;
@@ -5789,7 +5788,7 @@ public:
         if (!tt_probe_read_guid(&guid)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         for (auto it = clients_.begin(); it != clients_.end(); ++it)
-            if (guid_eq(it->first, guid)) { clients_.erase(it); return D3DRM_OK_; }
+            if (tt_guid_eq(it->first, guid)) { clients_.erase(it); return D3DRM_OK_; }
         return D3DRMERR_CLIENTNOTREGISTERED_;
     }
 
@@ -5803,9 +5802,9 @@ public:
         for (DWORD i = 0; i < num_iids; i++) {
             if (!tt_probe_read_guid(iids[i])) return E_INVALIDARG;
             const GUID &g = *iids[i];
-            if (!want_mb && (guid_eq(g, IID_IDirect3DRMMeshBuilder_) || guid_eq(g, IID_IDirect3DRMMeshBuilder2_) || guid_eq(g, IID_IDirect3DRMMeshBuilder3_)))
+            if (!want_mb && (tt_guid_eq(g, IID_IDirect3DRMMeshBuilder_) || tt_guid_eq(g, IID_IDirect3DRMMeshBuilder2_) || tt_guid_eq(g, IID_IDirect3DRMMeshBuilder3_)))
                 want_mb = iids[i];
-            if (!want_fr && (guid_eq(g, IID_IDirect3DRMFrame_) || guid_eq(g, IID_IDirect3DRMFrame2_) || guid_eq(g, IID_IDirect3DRMFrame3_)))
+            if (!want_fr && (tt_guid_eq(g, IID_IDirect3DRMFrame_) || tt_guid_eq(g, IID_IDirect3DRMFrame2_) || tt_guid_eq(g, IID_IDirect3DRMFrame3_)))
                 want_fr = iids[i];
         }
         XBuf buf;
@@ -5833,7 +5832,7 @@ public:
                     named.push_back({ node.name, &mb->i2 });
                 }
                 if (want_mb && load_cb) {
-                    tt::IUnknown *obj = guid_eq(*want_mb, IID_IDirect3DRMMeshBuilder3_) ? (tt::IUnknown *)&mb->i3 : (tt::IUnknown *)&mb->i2;
+                    tt::IUnknown *obj = tt_guid_eq(*want_mb, IID_IDirect3DRMMeshBuilder3_) ? (tt::IUnknown *)&mb->i3 : (tt::IUnknown *)&mb->i2;
                     load_cb(obj, want_mb, load_arg);
                 }
                 mb->release();
@@ -5847,7 +5846,7 @@ public:
                     if (pf) { pf->add_child(&fr->i2); pf->release(); }
                 }
                 if (want_fr && load_cb) {
-                    tt::IUnknown *obj = guid_eq(*want_fr, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
+                    tt::IUnknown *obj = tt_guid_eq(*want_fr, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
                     load_cb(obj, want_fr, load_arg);
                 }
                 fr->release();
@@ -6056,7 +6055,7 @@ public:
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_read_guid(&iid)) return E_INVALIDARG;
-        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IClassFactory_)) { *out = this; return S_OK; }
+        if (tt_guid_eq(iid, IID_IUnknown_) || tt_guid_eq(iid, IID_IClassFactory_)) { *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -6371,7 +6370,7 @@ static HRESULT WINAPI tt_DllGetClassObject(const GUID *rclsid, const GUID *riid,
     if (!tt_probe_out_ptr(ppv)) return E_INVALIDARG;
     *ppv = nullptr;
     if (!tt_probe_read_guid(rclsid) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
-    if (guid_eq(*rclsid, CLSID_CDirect3DRM_)) return g_cf.QueryInterface(*riid, ppv);
+    if (tt_guid_eq(*rclsid, CLSID_CDirect3DRM_)) return g_cf.QueryInterface(*riid, ppv);
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 

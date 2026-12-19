@@ -9,6 +9,7 @@
  * AVISaveV / AVISave / AVIMakeFileFromStreams / clipboard helpers.
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "com.h"
 #include "ffmpeg_libs.h"
 #ifdef TT_HAVE_FFMPEG
@@ -518,18 +519,10 @@ static uint64_t muldiv_u64(uint64_t a, uint64_t b, uint64_t d, bool round_up)
     return q;
 }
 
-static int hex_digit(uint8_t c)
-{
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-    return -1;
-}
-
 static bool parse_avi_ckid(DWORD ckid, int *stream_idx, uint16_t *two_cc)
 {
-    int hi = hex_digit((uint8_t)(ckid & 0xFF));
-    int lo = hex_digit((uint8_t)((ckid >> 8) & 0xFF));
+    int hi = tt_hex_val(static_cast<uint8_t>(ckid & 0xFF));
+    int lo = tt_hex_val(static_cast<uint8_t>((ckid >> 8) & 0xFF));
     if (hi < 0 || lo < 0) return false;
     *stream_idx = (hi << 4) | lo;
     *two_cc = (uint16_t)(ckid >> 16);

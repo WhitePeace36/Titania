@@ -19,8 +19,8 @@
  * on these. Strings are UTF-16 inside; the A functions convert with the ANSI code page.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "msi.h"
 #include "cab.h"
 #include "com_server.h"

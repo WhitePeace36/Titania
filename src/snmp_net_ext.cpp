@@ -13,6 +13,7 @@
  *   - traffic.dll : 21/21 Wine .spec (Traffic Control client/interface/flow/filter APIs)
  */
 #include "titania.h"
+#include "util/guid.h"
 #include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
@@ -47,7 +48,7 @@ static_assert(sizeof(GUID_WSD) == 16);
 
 static bool guid_eq(const GUID_WSD *a, const GUID_WSD &b)
 {
-    return a && tt_mem_readable(a, sizeof(GUID_WSD)) && memcmp(a, &b, sizeof(GUID_WSD)) == 0;
+    return a && tt_mem_readable(a, sizeof(GUID_WSD)) && tt_guid_eq(a, &b);
 }
 
 static constexpr GUID_WSD IID_IUnknown_WSD =

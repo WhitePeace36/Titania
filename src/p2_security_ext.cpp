@@ -8,7 +8,7 @@
  *   - msv1_0.dll   : NTLM LSA & User-mode security package dispatch tables (SpLsaModeInitialize, SpUserModeInitialize)
  */
 #include "titania.h"
-#include "str_conv.h"
+#include "util/str_conv.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstdio>

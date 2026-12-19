@@ -8,7 +8,8 @@
  * completing api-ms-win-core-processthreads-l1-1-4 (53 exports total).
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
+#include "util/pe_view.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -1194,31 +1195,13 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
 static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *ord_or_name)
 {
     const BYTE *base = (const BYTE *)((uintptr_t)img_res & ~(uintptr_t)3);
-    if (!base) return false;
-    BYTE dos[64];
-    if (!tt_probe_read(base, sizeof dos)) return false;
-    memcpy(dos, base, sizeof dos);
-    if (dos[0] != 'M' || dos[1] != 'Z') return false;
-    uint32_t e_lfanew = 0;
-    memcpy(&e_lfanew, dos + 60, 4);
-    if (e_lfanew < 64 || e_lfanew > 0x1000000u) return false;
-    const BYTE *nt_p = rva_ptr64(base, e_lfanew);
-    if (!nt_p || !tt_probe_read(nt_p, 26)) return false;
-    BYTE nthdr[26];
-    memcpy(nthdr, nt_p, sizeof nthdr);
-    if (nthdr[0] != 'P' || nthdr[1] != 'E' || nthdr[2] != 0 || nthdr[3] != 0) return false;
+    const uint8_t *nt_p = tt_pe_probe_nt(base);
+    if (!nt_p) return false;
     uint16_t magic = 0;
-    memcpy(&magic, nthdr + 24, 2);
     constexpr uint16_t want_magic = TT_64 ? 0x020Bu : 0x010Bu;
-    if (magic != want_magic) return false;
-    constexpr size_t dd_off = TT_64 ? (24u + 108u) : (24u + 92u);
-    const BYTE *dd_p = rva_ptr64(nt_p, dd_off);
-    if (!dd_p || !tt_probe_read(dd_p, 12)) return false;
-    uint32_t num_dd = 0, exp_rva = 0, exp_sz = 0;
-    memcpy(&num_dd, dd_p, 4);
-    memcpy(&exp_rva, dd_p + 4, 4);
-    memcpy(&exp_sz, dd_p + 8, 4);
-    if (num_dd == 0 || !exp_rva || exp_sz < 40u) return false;
+    if (!tt_peek_u16(nt_p + 24u, &magic) || magic != want_magic) return false;
+    uint32_t exp_rva = 0, exp_sz = 0;
+    if (!tt_pe_probe_dir(nt_p, 0, &exp_rva, &exp_sz) || !exp_rva || exp_sz < 40u) return false;
     const BYTE *ed_p = rva_ptr64(base, exp_rva);
     if (!ed_p || !tt_probe_read(ed_p, 40u)) return false;
     uint32_t ord_base = 0, num_funcs = 0, num_names = 0, addr_funcs = 0, addr_names = 0, addr_ords = 0;

@@ -51,8 +51,8 @@
  * symbols automatically resolve on both kernelbase.dll and kernel32.dll.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "nt_internal.h"
 
 #include <algorithm>

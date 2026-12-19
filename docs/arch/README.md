@@ -10,7 +10,7 @@ It is written in a C++20 subset (no exceptions or RTTI across the Windows ABI); 
 reasoning is in [LANGUAGE.md](../LANGUAGE.md).
 
 ## Files
-Read the file of the subsystem you change (`CLAUDE.md` maps source files to them):
+Read the file of the subsystem you change (see `AGENTS.md` and `docs/arch/`):
 [process.md](process.md) (TEB/PEB, threads, address space, ms_abi/SysV bridging, SEH),
 [loader.md](loader.md), [sync.md](sync.md) (kernel objects, clocks),
 [window.md](window.md) (user32 on Wayland, KDE-specific code), [wayland.md](wayland.md) (protocols),

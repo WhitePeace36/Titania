@@ -25,8 +25,8 @@
  * all guest pointers with tt_mem_readable/tt_mem_writable/tt_safe_cstrnlen/tt_safe_cwcsnlen.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"

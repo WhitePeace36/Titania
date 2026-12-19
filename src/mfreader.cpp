@@ -15,7 +15,8 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
-#include "file_url.h"
+#include "util/file_url.h"
+#include "util/guid.h"
 #include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -63,8 +64,6 @@ template <class R> void async_kick_locked(R *r)
 }
 }   /* namespace */
 
-static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
-
 #ifdef TT_HAVE_FFMPEG
 namespace {
 
@@ -92,12 +91,12 @@ struct Stream {
 
 static const GUID *decoder_mft_clsid(const GUID &sub)
 {
-    if (guid_eq(sub, MFVideoFormat_H264)) return &CLSID_MSH264DecoderMFT;
-    if (guid_eq(sub, MFVideoFormat_HEVC)) return &CLSID_MSH265DecoderMFT;
-    if (guid_eq(sub, MFVideoFormat_WMV3)) return &CLSID_CWMVDecMediaObject;
-    if (guid_eq(sub, MFAudioFormat_AAC)) return &CLSID_MSAACDecMFT;
-    if (guid_eq(sub, MFAudioFormat_MP3)) return &CLSID_CMP3DecMediaObject;
-    if (guid_eq(sub, MFAudioFormat_WMAudioV8)) return &CLSID_CWMADecMediaObject;
+    if (tt_guid_eq(sub, MFVideoFormat_H264)) return &CLSID_MSH264DecoderMFT;
+    if (tt_guid_eq(sub, MFVideoFormat_HEVC)) return &CLSID_MSH265DecoderMFT;
+    if (tt_guid_eq(sub, MFVideoFormat_WMV3)) return &CLSID_CWMVDecMediaObject;
+    if (tt_guid_eq(sub, MFAudioFormat_AAC)) return &CLSID_MSAACDecMFT;
+    if (tt_guid_eq(sub, MFAudioFormat_MP3)) return &CLSID_CMP3DecMediaObject;
+    if (tt_guid_eq(sub, MFAudioFormat_WMAudioV8)) return &CLSID_CWMADecMediaObject;
     return nullptr;
 }
 
@@ -450,11 +449,11 @@ public:
             if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
             s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
-            if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
             UINT bind = 0;
-            if (dxgi_ && guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+            if (dxgi_ && tt_guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
             IMFMediaType_ *t = nullptr;
-            if (guid_eq(sub, nsub)) {   /* the native type */
+            if (tt_guid_eq(sub, nsub)) {   /* the native type */
                 tt_mf_create_media_type(&t);
                 type->CopyAllItems(t);
                 s->decode = false;
@@ -530,7 +529,7 @@ public:
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
         static const GUID null = {};
-        if (!guid_eq(format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        if (!tt_guid_eq(format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         if (pos.vt != VT_I8) return MF_E_INVALIDTYPE;
         tt::ScopedLock l(lock_);
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
@@ -634,7 +633,7 @@ public:
         const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
         if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         static const GUID GUID_NULL_r = {};
-        if (index == MEDIASOURCE && guid_eq(*psvc, GUID_NULL_r)) {
+        if (index == MEDIASOURCE && tt_guid_eq(*psvc, GUID_NULL_r)) {
             ReaderMediaSource *ms = new (std::nothrow) ReaderMediaSource(this);
             if (!ms) return E_OUTOFMEMORY;
             HRESULT hr = ms->QueryInterface(*piid, out);
@@ -647,7 +646,7 @@ public:
                 tt::ScopedLock l(lock_);
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                if (guid_eq(*psvc, GUID_NULL_r)) {
+                if (tt_guid_eq(*psvc, GUID_NULL_r)) {
                     if (s->dec_mft) ref = s->dec_mft;
                     else if (!s->transforms.empty()) ref = s->transforms[0];
                     if (ref) ref->grab();
@@ -667,12 +666,12 @@ public:
         memset(value, 0, sizeof *value);
         tt::ScopedLock l(lock_);
         if (index == MEDIASOURCE) {
-            if (guid_eq(attr, MF_PD_DURATION)) {
+            if (tt_guid_eq(attr, MF_PD_DURATION)) {
                 if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
                 value->vt = VT_UI8; value->uhVal = (ULONGLONG)fmt_->duration * 10;
                 return S_OK;
             }
-            if (guid_eq(attr, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
+            if (tt_guid_eq(attr, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
                 value->vt = VT_UI4;
                 value->ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
                 return S_OK;
@@ -711,7 +710,7 @@ public:
             } else {
                 GUID nmajor = {};
                 s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-                if (!guid_eq(major, nmajor)) {
+                if (!tt_guid_eq(major, nmajor)) {
                     status = MF_E_INVALIDMEDIATYPE;
                 } else {
                     old_native = s->native;
@@ -964,8 +963,8 @@ public:
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         GUID maj = {}, sub = {};
         if (type->GetGUID(MF_MT_MAJOR_TYPE, &maj) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return E_INVALIDARG;
-        if (!guid_eq(maj, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
-        if (!guid_eq(sub, MFAudioFormat_PCM) && !guid_eq(sub, MFAudioFormat_Float)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        if (!tt_guid_eq(maj, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        if (!tt_guid_eq(sub, MFAudioFormat_PCM) && !tt_guid_eq(sub, MFAudioFormat_Float)) return MF_E_TOPO_CODEC_NOT_FOUND;
         IMFMediaType_ *clone = nullptr, *old = nullptr;
         if (tt_mf_create_media_type(&clone) < 0) return E_OUTOFMEMORY;
         native_->CopyAllItems(clone);
@@ -1071,7 +1070,7 @@ public:
         const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
         if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         static const GUID null_guid = {};
-        if (idx == MEDIASOURCE && guid_eq(*psvc, null_guid)) {
+        if (idx == MEDIASOURCE && tt_guid_eq(*psvc, null_guid)) {
             WavMediaSource *ms = new (std::nothrow) WavMediaSource(this);
             if (!ms) return E_OUTOFMEMORY;
             HRESULT hr = ms->QueryInterface(*piid, out);
@@ -1083,7 +1082,7 @@ public:
     HRESULT WINAPI GetPresentationAttribute(DWORD idx, const GUID &attr, PROPVARIANT *out) override
     {
         if (!out) return E_POINTER;
-        if (idx == MEDIASOURCE && guid_eq(attr, MF_PD_DURATION)) {
+        if (idx == MEDIASOURCE && tt_guid_eq(attr, MF_PD_DURATION)) {
             out->vt = VT_UI8;
             out->uhVal = (ULONGLONG)data_.size() * 10000000ull / avg_bps_;
             return S_OK;
@@ -1417,7 +1416,7 @@ public:
             }
             if (si.native) {
                 GUID maj = {};
-                if (si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && guid_eq(maj, MFMediaType_Video))
+                if (si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video))
                     si.video = true;
                 si.native->AddRef();
                 si.current = new (std::nothrow) MtBox(si.native);
@@ -1565,8 +1564,8 @@ public:
                 return E_INVALIDARG;
             nat->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             nat->GetGUID(MF_MT_SUBTYPE, &nsub);
-            if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-            if (guid_eq(sub, nsub)) {
+            if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            if (tt_guid_eq(sub, nsub)) {
                 HRESULT hr = tt_mf_create_media_type(&t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
                 type->CopyAllItems(t);
@@ -1646,7 +1645,7 @@ public:
             auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
             auto pCoFree = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
             if (pEnumEx) {
-                GUID cat = guid_eq(nmajor_saved, MFMediaType_Video) ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
+                GUID cat = tt_guid_eq(nmajor_saved, MFMediaType_Video) ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
                 MFT_RTI_ in_info = { nmajor_saved, nsub_saved };
                 MFT_RTI_ out_info = { major_saved, sub_saved };
                 IMFActivate_ **acts = nullptr;
@@ -1669,7 +1668,7 @@ public:
                     if (pCoFree) pCoFree(acts);
                 }
                 /* If no decoder outputs the requested subtype directly, chain decoder -> VideoProcessorMFT */
-                if (!mft && guid_eq(nmajor_saved, MFMediaType_Video)) {
+                if (!mft && tt_guid_eq(nmajor_saved, MFMediaType_Video)) {
                     acts = nullptr;
                     nacts = 0;
                     if (pEnumEx(cat, 0x10u | 0x01u | 0x40u, &in_info, nullptr, &acts, &nacts) >= 0 && acts) {
@@ -1728,7 +1727,7 @@ public:
                 IMFMediaType_ *actual_out = nullptr;
                 MtBox *updated_cur = nullptr;
                 if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
-                    if (guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
+                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
                     ULONGLONG u64 = 0;
                     UINT32 u32 = 0;
                     if (actual_out->GetUINT64(MF_MT_FRAME_RATE, &u64) < 0 &&

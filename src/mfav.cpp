@@ -2,6 +2,7 @@
  * FFmpeg for Media Foundation: run-time loading and the helpers in src/mf_ffmpeg.h.
  */
 #include "mf_ffmpeg.h"
+#include "util/guid.h"
 #ifdef TT_HAVE_FFMPEG
 #include <dlfcn.h>
 #include <pthread.h>
@@ -9,8 +10,6 @@
 #include <limits.h>
 
 std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own copy next to the runtime, or "" */
-
-static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 
 #define STR_(x) #x
 #define STR(x) STR_(x)
@@ -282,30 +281,30 @@ GUID tt_av_audio_subtype(AVCodecID id, int *bits)
 }
 AVCodecID tt_av_codec_of(const GUID &major, const GUID &sub)
 {
-    if (guid_eq(major, MFMediaType_Video)) { for (auto &c : video_codecs) if (guid_eq(*c.sub, sub)) return c.id; }
-    else if (guid_eq(major, MFMediaType_Audio)) {
-        for (auto &c : audio_codecs) if (guid_eq(*c.sub, sub)) return c.id;
+    if (tt_guid_eq(major, MFMediaType_Video)) { for (auto &c : video_codecs) if (tt_guid_eq(*c.sub, sub)) return c.id; }
+    else if (tt_guid_eq(major, MFMediaType_Audio)) {
+        for (auto &c : audio_codecs) if (tt_guid_eq(*c.sub, sub)) return c.id;
         GUID mp3_mpeg = MFAudioFormat_PCM; mp3_mpeg.d1 = 0x50;   /* MFAudioFormat_MPEG (MPEG-1 layer 1/2) */
-        if (guid_eq(sub, mp3_mpeg)) return AV_CODEC_ID_MP2;
+        if (tt_guid_eq(sub, mp3_mpeg)) return AV_CODEC_ID_MP2;
         GUID raw_aac1 = MFAudioFormat_PCM; raw_aac1.d1 = 0xff;   /* MFAudioFormat_RAW_AAC1 */
-        if (guid_eq(sub, raw_aac1)) return AV_CODEC_ID_AAC;
+        if (tt_guid_eq(sub, raw_aac1)) return AV_CODEC_ID_AAC;
         GUID adts = MFAudioFormat_PCM; adts.d1 = 0x1600;         /* MFAudioFormat_ADTS */
-        if (guid_eq(sub, adts)) return AV_CODEC_ID_AAC;
+        if (tt_guid_eq(sub, adts)) return AV_CODEC_ID_AAC;
         GUID wma9 = MFAudioFormat_PCM; wma9.d1 = 0x162;           /* MFAudioFormat_WMAudioV9 */
-        if (guid_eq(sub, wma9)) return AV_CODEC_ID_WMAPRO;
+        if (tt_guid_eq(sub, wma9)) return AV_CODEC_ID_WMAPRO;
     }
     return AV_CODEC_ID_NONE;
 }
 AVPixelFormat tt_av_pixel_format(const GUID &sub, bool *swap_uv)
 {
     *swap_uv = false;
-    if (guid_eq(sub, MFVideoFormat_RGB32)) return AV_PIX_FMT_BGR0;
-    if (guid_eq(sub, MFVideoFormat_ARGB32)) return AV_PIX_FMT_BGRA;
-    if (guid_eq(sub, MFVideoFormat_RGB24)) return AV_PIX_FMT_BGR24;
-    if (guid_eq(sub, MFVideoFormat_NV12)) return AV_PIX_FMT_NV12;
-    if (guid_eq(sub, MFVideoFormat_YUY2)) return AV_PIX_FMT_YUYV422;
-    if (guid_eq(sub, MFVideoFormat_I420) || guid_eq(sub, MFVideoFormat_IYUV)) return AV_PIX_FMT_YUV420P;
-    if (guid_eq(sub, MFVideoFormat_YV12)) { *swap_uv = true; return AV_PIX_FMT_YUV420P; }
+    if (tt_guid_eq(sub, MFVideoFormat_RGB32)) return AV_PIX_FMT_BGR0;
+    if (tt_guid_eq(sub, MFVideoFormat_ARGB32)) return AV_PIX_FMT_BGRA;
+    if (tt_guid_eq(sub, MFVideoFormat_RGB24)) return AV_PIX_FMT_BGR24;
+    if (tt_guid_eq(sub, MFVideoFormat_NV12)) return AV_PIX_FMT_NV12;
+    if (tt_guid_eq(sub, MFVideoFormat_YUY2)) return AV_PIX_FMT_YUYV422;
+    if (tt_guid_eq(sub, MFVideoFormat_I420) || tt_guid_eq(sub, MFVideoFormat_IYUV)) return AV_PIX_FMT_YUV420P;
+    if (tt_guid_eq(sub, MFVideoFormat_YV12)) { *swap_uv = true; return AV_PIX_FMT_YUV420P; }
     return AV_PIX_FMT_NONE;
 }
 
@@ -515,12 +514,12 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
     *full = nullptr;
     GUID major, sub, nmajor;
     if (want->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || want->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-    if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+    if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
     IMFMediaType_ *t;
     tt_mf_create_media_type(&t);
     want->CopyAllItems(t);
     o->reset();
-    if (guid_eq(major, MFMediaType_Video)) {
+    if (tt_guid_eq(major, MFMediaType_Video)) {
         bool swap;
         AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
         if (pix == AV_PIX_FMT_NONE) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
@@ -538,10 +537,10 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         t->SetUINT32(MF_MT_INTERLACE_MODE, 2);
         o->video = true; o->pix = pix; o->swap_uv = swap; o->w = (int)w; o->h = (int)h;
-    } else if (guid_eq(major, MFMediaType_Audio)) {
+    } else if (tt_guid_eq(major, MFMediaType_Audio)) {
         UINT bits = 0, ch = 0, rate = 0;
-        bool fl = guid_eq(sub, MFAudioFormat_Float);
-        if (!fl && !guid_eq(sub, MFAudioFormat_PCM)) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        bool fl = tt_guid_eq(sub, MFAudioFormat_Float);
+        if (!fl && !tt_guid_eq(sub, MFAudioFormat_PCM)) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
         if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0 || !bits) bits = fl ? 32 : 16;
         AVSampleFormat sfmt = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE)
                                  : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : bits == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_NONE;

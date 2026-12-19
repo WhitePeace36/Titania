@@ -14,8 +14,9 @@
  *    to activeds.dll so allocations and last-error state interoperate)
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
+#include "util/str_conv.h"
 #include "security_internal.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -1240,14 +1241,6 @@ static WINAPI HRESULT tt_GetSyntaxOfAttribute(const WCHAR *szAttrName, DWORD *pd
     return S_OK_;
 }
 
-static int hex_val(char16_t c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static WINAPI HRESULT tt_LdapTypeBinaryToString(const BYTE *pbData, DWORD dwLen, WCHAR **ppszOut)
 {
     if (!ppszOut || !tt_mem_writable(ppszOut, sizeof(*ppszOut))) return E_POINTER_;
@@ -1546,8 +1539,8 @@ static WINAPI HRESULT tt_LdapTypeToAdsTypeDNWithBinary(const LDAPOBJECT_ *pLdapS
     dwb->lpBinaryValue = (BYTE *)tt_AllocADsMem(blen ? blen : 1);
     if (!dwb->lpBinaryValue) { tt_FreeADsMem(dwb); return E_OUTOFMEMORY_; }
     for (DWORD i = 0; i < blen; i++) {
-        int hi = hex_val(s[c2 + 1 + i * 2]);
-        int lo = hex_val(s[c2 + 2 + i * 2]);
+        int hi = tt_hex_val(s[c2 + 1 + i * 2]);
+        int lo = tt_hex_val(s[c2 + 2 + i * 2]);
         if (hi < 0 || lo < 0) {
             tt_FreeADsMem(dwb->lpBinaryValue);
             tt_FreeADsMem(dwb);

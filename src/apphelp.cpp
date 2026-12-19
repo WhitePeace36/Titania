@@ -7,7 +7,8 @@
  * registration, per-application compatibility layers, and SE_* shim hooks).
  */
 #include "titania.h"
-#include "pe_view.h"
+#include "util/guid.h"
+#include "util/pe_view.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -523,52 +524,9 @@ std::u16string normalize_sdb_path(const std::u16string &raw, DWORD path_type)
     return raw;
 }
 
-std::u16string format_guid_u16(const GUID &g)
-{
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    std::u16string out;
-    out.reserve(38);
-    for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    return out;
-}
+std::u16string format_guid_u16(const GUID &g) { return tt_guid_format_w(g, false, true); }
 
-bool parse_guid_u16(const std::u16string &s, GUID *out)
-{
-    if (s.size() != 38 || s[0] != u'{' || s[37] != u'}') return false;
-    if (s[9] != u'-' || s[14] != u'-' || s[19] != u'-' || s[24] != u'-') return false;
-    auto hex = [](char16_t c) -> int {
-        if (c >= u'0' && c <= u'9') return c - u'0';
-        if (c >= u'a' && c <= u'f') return c - u'a' + 10;
-        if (c >= u'A' && c <= u'F') return c - u'A' + 10;
-        return -1;
-    };
-    auto parse_u32 = [&](size_t pos, size_t n, uint32_t &v) -> bool {
-        v = 0;
-        for (size_t i = 0; i < n; i++) {
-            int d = hex(s[pos + i]);
-            if (d < 0) return false;
-            v = (v << 4) | (uint32_t)d;
-        }
-        return true;
-    };
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!parse_u32(1, 8, d1) || !parse_u32(10, 4, d2) || !parse_u32(15, 4, d3)) return false;
-    GUID g{};
-    g.d1 = d1;
-    g.d2 = (WORD)d2;
-    g.d3 = (WORD)d3;
-    const size_t byte_offs[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-    for (int i = 0; i < 8; i++) {
-        if (!parse_u32(byte_offs[i], 2, b)) return false;
-        g.d4[i] = (BYTE)b;
-    }
-    *out = g;
-    return true;
-}
+bool parse_guid_u16(const std::u16string &s, GUID *out) { return tt_guid_parse_w(s.data(), s.size(), out, TT_GUID_BRACED_ONLY); }
 
 ULONGLONG make_index_key_u16(const std::u16string &s)
 {

@@ -12,8 +12,8 @@
  * TT_EXPORTS("kernel32", ...).
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "nls.h"
 #include "codepage.h"
 #include "fingerprint.h"

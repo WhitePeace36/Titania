@@ -21,8 +21,8 @@
  *   9. Resource / Indirect String / MUI Cache Internals (5)
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "codepage.h"
 #include "nls.h"
 #include "timezones.h"

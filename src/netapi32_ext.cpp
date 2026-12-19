@@ -12,7 +12,7 @@
  *     Netlogon/Browser control, Netp* utilities, and exact-ABI NetRepl/NetRpl/I_Net/NlBinding/Rx*
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "netapi32_internal.h"
 #include <algorithm>
 #include <cctype>

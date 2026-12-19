@@ -9,7 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "proclist.h"
 #include <sys/random.h>
 #include <time.h>

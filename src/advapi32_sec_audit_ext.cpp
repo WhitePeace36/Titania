@@ -36,8 +36,8 @@
  * advapi32.dll and kernelbase.dll without leaking into kernel32.dll.
  */
 #include "security_internal.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>

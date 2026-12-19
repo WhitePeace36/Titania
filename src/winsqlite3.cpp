@@ -8,8 +8,8 @@
  * translated to Unix paths while preserving ":memory:", "", and "file:" URIs.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "file_url.h"
+#include "util/guest_probe.h"
+#include "util/file_url.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <inttypes.h>

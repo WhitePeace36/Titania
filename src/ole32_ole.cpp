@@ -15,6 +15,7 @@
  */
 #include "sxs_com.h"
 #include "user.h"
+#include "util/guid.h"
 #include "com.h"
 #include <vector>
 #include <string>
@@ -159,7 +160,6 @@ using namespace tt_oleole;
 
 namespace {
 const GUID CLSID_NULL_ = {};
-bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 WCHAR *co_strdup(const WCHAR *s)
 {
     size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
@@ -321,7 +321,7 @@ static HRESULT set_clsid_value(const GUID &clsid, const char *sub, const GUID *v
     if (open_clsid_key(clsid, nullptr, 0x20019 | 0x20006 /* KEY_READ | KEY_WRITE */, &k)) return REGDB_E_CLASSNOTREG;
     std::u16string s = u16(sub);
     HRESULT hr = S_OK;
-    if (!val || guid_eq(*val, CLSID_NULL_)) {
+    if (!val || tt_guid_eq(*val, CLSID_NULL_)) {
         FN("advapi32", RegDeleteKeyW, LONG (WINAPI *)(HKEY, const WCHAR *));
         RegDeleteKeyW_(k, (const WCHAR *)s.c_str());
     } else {
@@ -345,10 +345,10 @@ static WINAPI HRESULT tt_CoGetTreatAsClass(const GUID *old, GUID *out)
 static WINAPI HRESULT tt_CoTreatAsClass(const GUID *old, const GUID *nw)
 {
     if (!old || !nw) return E_INVALIDARG_;
-    if (guid_eq(*nw, CLSID_NULL_) || guid_eq(*nw, *old)) {
+    if (tt_guid_eq(*nw, CLSID_NULL_) || tt_guid_eq(*nw, *old)) {
         GUID a;
-        if (get_clsid_value(*old, "AutoTreatAs", &a) >= 0 && !guid_eq(a, *old)) return set_clsid_value(*old, "TreatAs", &a);
-        if (guid_eq(*nw, *old) && get_clsid_value(*old, "TreatAs", &a) < 0) return (HRESULT)0x80040151; /* REGDB_E_WRITEREGDB */
+        if (get_clsid_value(*old, "AutoTreatAs", &a) >= 0 && !tt_guid_eq(a, *old)) return set_clsid_value(*old, "TreatAs", &a);
+        if (tt_guid_eq(*nw, *old) && get_clsid_value(*old, "TreatAs", &a) < 0) return (HRESULT)0x80040151; /* REGDB_E_WRITEREGDB */
         return set_clsid_value(*old, "TreatAs", nullptr);
     }
     return set_clsid_value(*old, "TreatAs", nw);
@@ -471,7 +471,7 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
     std::u16string ut = user_type ? std::u16string((const char16_t *)user_type) : std::u16string(), progid;
     WCHAR *pid = nullptr;
     FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
-    if (!guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
+    if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
         progid = (const char16_t *)pid;
         api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(pid);
     }
@@ -973,7 +973,7 @@ static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
     if (hr < 0) return hr;
     return link ? S_OK : S_FALSE;
 }
-static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b) { return a && b && guid_eq(*a, *b); }
+static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b) { return a && b && tt_guid_eq(*a, *b); }
 static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
 {
     if (!iid || !out) return E_INVALIDARG_;

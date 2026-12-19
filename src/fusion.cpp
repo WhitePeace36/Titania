@@ -10,8 +10,9 @@
  * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/pe_view.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include <openssl/evp.h>
 #include <dirent.h>
@@ -2302,38 +2303,6 @@ struct ParsedAssemblyMeta {
     std::vector<std::string> external_files;
 };
 
-static bool pe_rva_to_off(const uint8_t *buf, size_t sz, size_t sec_off, uint16_t nsec, uint32_t rva, uint32_t &out_off)
-{
-    if (nsec == 0) return false;
-    if (sec_off + (size_t)nsec * 40 > sz) return false;
-    uint32_t min_raw = 0xFFFFFFFFu;
-    for (uint16_t i = 0; i < nsec; i++) {
-        const uint8_t *sh = buf + sec_off + (size_t)i * 40;
-        uint32_t rsize = rd_u32(sh + 16);
-        uint32_t rptr  = rd_u32(sh + 20);
-        if (rsize > 0 && rptr > 0 && rptr < min_raw) min_raw = rptr;
-    }
-    if (min_raw != 0xFFFFFFFFu && rva < min_raw && rva < sz) {
-        out_off = rva;
-        return true;
-    }
-    for (uint16_t i = 0; i < nsec; i++) {
-        const uint8_t *sh = buf + sec_off + (size_t)i * 40;
-        uint32_t va    = rd_u32(sh + 12);
-        uint32_t rsize = rd_u32(sh + 16);
-        uint32_t rptr  = rd_u32(sh + 20);
-        /* Skip unbacked sections (e.g. .bss with SizeOfRawData == 0 or PointerToRawData == 0). */
-        if (rsize == 0 || rptr == 0) continue;
-        if (rva >= va && (uint64_t)rva < (uint64_t)va + rsize) {
-            uint64_t foff = (uint64_t)(rva - va) + rptr;
-            if (foff >= sz) return false;
-            out_off = (uint32_t)foff;
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool decode_compressed_uint(const uint8_t *buf, size_t sz, size_t off, uint32_t &val, size_t &next)
 {
     if (off >= sz) return false;
@@ -2443,43 +2412,27 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
     const uint8_t *b = data.data();
     size_t sz = data.size();
 
-    if (rd_u16(b) != 0x5A4D) return COR_E_ASSEMBLYEXPECTED_; /* MZ */
-    uint32_t pe_off = rd_u32(b + 60);
-    if ((uint64_t)pe_off + 24 > sz || rd_u32(b + pe_off) != 0x00004550) return COR_E_ASSEMBLYEXPECTED_; /* PE\0\0 */
+    tt_pe_view pe{};
+    if (!tt_pe_parse(b, sz, &pe) || pe.num_sections == 0) return COR_E_ASSEMBLYEXPECTED_;
+    uint16_t machine = pe.machine;
+    bool is_pe64 = pe.is_pe64;
 
-    uint16_t machine = rd_u16(b + pe_off + 4);
-    uint16_t nsec    = rd_u16(b + pe_off + 6);
-    uint16_t opt_sz  = rd_u16(b + pe_off + 20);
-    size_t opt_off = (size_t)pe_off + 24;
-    size_t sec_off = opt_off + opt_sz;
-    if (opt_sz < 2 || sec_off > sz) return COR_E_ASSEMBLYEXPECTED_;
-
-    uint16_t magic = rd_u16(b + opt_off);
-    bool is_pe64 = (magic == 0x20B);
-    if (!is_pe64 && magic != 0x10B) return COR_E_ASSEMBLYEXPECTED_;
-
-    size_t dd_off = opt_off + (is_pe64 ? 112 : 96);
-    size_t num_rva_off = opt_off + (is_pe64 ? 108 : 92);
-    if (num_rva_off + 4 > sec_off) return COR_E_ASSEMBLYEXPECTED_;
-    uint32_t num_dd = rd_u32(b + num_rva_off);
-    if (num_dd <= 14 || dd_off + 15 * 8 > sec_off) return COR_E_ASSEMBLYEXPECTED_;
-
-    uint32_t clr_rva = rd_u32(b + dd_off + 14 * 8);
-    uint32_t clr_sz  = rd_u32(b + dd_off + 14 * 8 + 4);
-    if (!clr_rva || clr_sz < 72) return COR_E_ASSEMBLYEXPECTED_;
-
-    uint32_t clr_off = 0;
-    if (!pe_rva_to_off(b, sz, sec_off, nsec, clr_rva, clr_off) || (uint64_t)clr_off + 72 > sz)
+    uint32_t clr_rva = 0, clr_sz = 0;
+    if (!tt_pe_dir(&pe, 14, &clr_rva, &clr_sz) || !clr_rva || clr_sz < 72)
         return COR_E_ASSEMBLYEXPECTED_;
+
+    size_t clr_off_sz = tt_pe_rva_to_off(&pe, clr_rva, 72);
+    if (clr_off_sz == TT_PE_NO_OFF) return COR_E_ASSEMBLYEXPECTED_;
+    uint32_t clr_off = static_cast<uint32_t>(clr_off_sz);
 
     uint16_t rt_maj = rd_u16(b + clr_off + 4);
     uint16_t rt_min = rd_u16(b + clr_off + 6);
     uint32_t md_rva = rd_u32(b + clr_off + 8);
     uint32_t clr_flags = rd_u32(b + clr_off + 16);
 
-    uint32_t md_off = 0;
-    if (!md_rva || !pe_rva_to_off(b, sz, sec_off, nsec, md_rva, md_off) || (uint64_t)md_off + 16 > sz)
-        return COR_E_ASSEMBLYEXPECTED_;
+    size_t md_off_sz = md_rva ? tt_pe_rva_to_off(&pe, md_rva, 16) : TT_PE_NO_OFF;
+    if (md_off_sz == TT_PE_NO_OFF) return COR_E_ASSEMBLYEXPECTED_;
+    uint32_t md_off = static_cast<uint32_t>(md_off_sz);
 
     if (rd_u32(b + md_off) != 0x424A5342u) return COR_E_ASSEMBLYEXPECTED_; /* BSJB */
     uint32_t ver_len = rd_u32(b + md_off + 12);

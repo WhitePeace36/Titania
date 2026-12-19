@@ -11,7 +11,7 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"

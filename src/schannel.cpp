@@ -14,7 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */

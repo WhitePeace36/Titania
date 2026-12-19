@@ -13,8 +13,8 @@
  * - odbccu32.dll: All 36 ODBC Cursor Library entrypoints wired to odbc32.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <stdio.h>

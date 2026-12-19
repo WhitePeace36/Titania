@@ -84,7 +84,7 @@ const MftInfo builtin_mfts[] = {
     { &CLSID_CWMAudioAEC_, "AEC", &MFT_CATEGORY_AUDIO_EFFECT, false, false, aec_types, aec_types, true, true },
 };
 #ifdef TT_HAVE_FFMPEG
-bool in_list(const GUID *const *l, const GUID &g) { for (; *l; l++) if (guid_eq(**l, g)) return true; return false; }
+bool in_list(const GUID *const *l, const GUID &g) { for (; *l; l++) if (tt_guid_eq(**l, g)) return true; return false; }
 #endif
 }   /* namespace */
 
@@ -170,15 +170,15 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
     AVPacket *ensure_pkt() { if (!pkt_ && tt_av_load()) pkt_ = av.av_packet_alloc(); return pkt_; }
     bool compressed() const { return info_->decoder; }
-    bool is_mp3dec() const { return guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
-    bool is_wmadec() const { return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
-    bool is_resampler() const { return guid_eq(*info_->clsid, CLSID_CResamplerMediaObject); }
-    bool is_videoproc() const { return guid_eq(*info_->clsid, CLSID_VideoProcessorMFT); }
+    bool is_mp3dec() const { return tt_guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
+    bool is_wmadec() const { return tt_guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
+    bool is_resampler() const { return tt_guid_eq(*info_->clsid, CLSID_CResamplerMediaObject); }
+    bool is_videoproc() const { return tt_guid_eq(*info_->clsid, CLSID_VideoProcessorMFT); }
     bool has_propbag() const
     {
-        return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject) ||
-               guid_eq(*info_->clsid, CLSID_CWMVDecMediaObject) ||
-               guid_eq(*info_->clsid, CLSID_CResamplerMediaObject);
+        return tt_guid_eq(*info_->clsid, CLSID_CWMADecMediaObject) ||
+               tt_guid_eq(*info_->clsid, CLSID_CWMVDecMediaObject) ||
+               tt_guid_eq(*info_->clsid, CLSID_CResamplerMediaObject);
     }
     void reset_stream()
     {
@@ -198,12 +198,12 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         GUID major, sub;
         t->GetGUID(MF_MT_MAJOR_TYPE, &major); t->GetGUID(MF_MT_SUBTYPE, &sub);
         AVCodecID id = tt_av_codec_of(major, sub);
-        if (guid_eq(sub, MFVideoFormat_H264_ES_)) id = AV_CODEC_ID_H264;
-        if (guid_eq(sub, MFVideoFormat_WMV1_)) id = AV_CODEC_ID_WMV1;
-        if (guid_eq(sub, MFVideoFormat_WMV2_)) id = AV_CODEC_ID_WMV2;
-        if (guid_eq(sub, MFVideoFormat_WVC1_)) id = AV_CODEC_ID_VC1;
-        if (guid_eq(sub, MFAudioFormat_WMAudio_Lossless_)) id = AV_CODEC_ID_WMALOSSLESS;
-        if (guid_eq(sub, MFAudioFormat_RAW_AAC1_) || guid_eq(sub, MFAudioFormat_ADTS_)) id = AV_CODEC_ID_AAC;
+        if (tt_guid_eq(sub, MFVideoFormat_H264_ES_)) id = AV_CODEC_ID_H264;
+        if (tt_guid_eq(sub, MFVideoFormat_WMV1_)) id = AV_CODEC_ID_WMV1;
+        if (tt_guid_eq(sub, MFVideoFormat_WMV2_)) id = AV_CODEC_ID_WMV2;
+        if (tt_guid_eq(sub, MFVideoFormat_WVC1_)) id = AV_CODEC_ID_VC1;
+        if (tt_guid_eq(sub, MFAudioFormat_WMAudio_Lossless_)) id = AV_CODEC_ID_WMALOSSLESS;
+        if (tt_guid_eq(sub, MFAudioFormat_RAW_AAC1_) || tt_guid_eq(sub, MFAudioFormat_ADTS_)) id = AV_CODEC_ID_AAC;
         const AVCodec *codec = id != AV_CODEC_ID_NONE ? av.avcodec_find_decoder(id) : nullptr;
         if (!codec) return MF_E_INVALIDMEDIATYPE;
         AVCodecContext *c = av.avcodec_alloc_context3(codec);
@@ -222,7 +222,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (blob) {
             const BYTE *p = blob; UINT len = n;
             /* Only MFAudioFormat_AAC prepends the 12-byte HEAACWAVEINFO header; RAW_AAC1 carries raw AudioSpecificConfig. */
-            if (guid_eq(sub, MFAudioFormat_AAC) && n >= 12 && !p[1] && p[0] <= 3) { p += 12; len -= 12; }
+            if (tt_guid_eq(sub, MFAudioFormat_AAC) && n >= 12 && !p[1] && p[0] <= 3) { p += 12; len -= 12; }
             if (len) {
                 c->extradata = (uint8_t *)av.av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
                 if (!c->extradata) { tt_heap_free(blob); av.avcodec_free_context(&c); return E_OUTOFMEMORY; }
@@ -265,7 +265,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         in_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits); in_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
         in_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
         if (in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align) < 0 || !align) align = bits / 8 * ch;
-        bool fl = guid_eq(sub, MFAudioFormat_Float);
+        bool fl = tt_guid_eq(sub, MFAudioFormat_Float);
         f->format = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : AV_SAMPLE_FMT_FLT) : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_S16;
         f->sample_rate = (int)rate;
         av.av_channel_layout_default(&f->ch_layout, (int)ch);
@@ -425,7 +425,7 @@ public:
     {
         tt_mf_create_attributes(&attrs_);
         if (attrs_) attrs_->SetGUID(MFT_TRANSFORM_CLSID_Attribute, *info->clsid);
-        if (attrs_ && guid_eq(*info->clsid, CLSID_VideoProcessorMFT)) {
+        if (attrs_ && tt_guid_eq(*info->clsid, CLSID_VideoProcessorMFT)) {
             static constexpr GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_ = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
             static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
             attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 1);
@@ -642,7 +642,7 @@ public:
             } else {
                 GUID major, sub;
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-                if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio) || !in_list(info_->in, sub)) return MF_E_INVALIDMEDIATYPE;
+                if (!tt_guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio) || !in_list(info_->in, sub)) return MF_E_INVALIDMEDIATYPE;
                 UINT32 new_in_sz = 0;
                 if (!compressed()) {   /* a converter needs the complete input format */
                     if (is_videoproc()) {
@@ -708,7 +708,7 @@ public:
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
                 GUID major, sub;
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-                if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+                if (!tt_guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
                 bool swap;
                 if (info_->video ? tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE : !in_list(audio_out, sub)) return MF_E_INVALIDMEDIATYPE;
                 if (is_videoproc()) {
@@ -755,7 +755,7 @@ public:
                             stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
                             stored->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
                         }
-                        if (guid_eq(*info_->clsid, CLSID_MSH264DecoderMFT)) {
+                        if (tt_guid_eq(*info_->clsid, CLSID_MSH264DecoderMFT)) {
                             ULONGLONG fr = 0;
                             if (stored->GetUINT64(MF_MT_FRAME_RATE, &fr) < 0)
                                 stored->SetUINT64(MF_MT_FRAME_RATE, ((ULONGLONG)30000 << 32) | 1001);
@@ -1044,7 +1044,7 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
     if (mt->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &v) >= 0) out->bFixedSizeSamples = v ? TRUE : FALSE;
     if (mt->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &v) >= 0) out->bTemporalCompression = v ? FALSE : TRUE;
     if (mt->GetUINT32(MF_MT_SAMPLE_SIZE, &v) >= 0) out->lSampleSize = v;
-    if (guid_eq(out->majortype, MFMediaType_Audio)) {
+    if (tt_guid_eq(out->majortype, MFMediaType_Audio)) {
         UINT32 ch = 0, sr = 0, bps = 0, ba = 0, abps = 0;
         if (mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) >= 0 && mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr) >= 0 && ch && sr) {
             mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
@@ -1058,14 +1058,14 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
             if (pCta) {
                 WFX_ *w = (WFX_ *)pCta(sizeof(WFX_));
                 if (!w) return E_OUTOFMEMORY;
-                w->tag = guid_eq(out->subtype, MFAudioFormat_Float) ? 3 : guid_eq(out->subtype, MFAudioFormat_PCM) ? 1 : (WORD)out->subtype.d1;
+                w->tag = tt_guid_eq(out->subtype, MFAudioFormat_Float) ? 3 : tt_guid_eq(out->subtype, MFAudioFormat_PCM) ? 1 : (WORD)out->subtype.d1;
                 w->ch = (WORD)ch; w->sr = sr; w->abps = abps; w->ba = (WORD)ba; w->bps = (WORD)bps; w->cb = 0;
                 out->formattype = FORMAT_WaveFormatEx_mft;
                 out->cbFormat = sizeof(WFX_);
                 out->pbFormat = (BYTE *)w;
             }
         }
-    } else if (guid_eq(out->majortype, MFMediaType_Video)) {
+    } else if (tt_guid_eq(out->majortype, MFMediaType_Video)) {
         static constexpr GUID FORMAT_MFVideoFormat_mft = { 0xaed4ab2d, 0x7326, 0x43cb, { 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d } };
         typedef HRESULT (WINAPI *init_am_t)(IMFMediaType_ *, GUID, DMO_MEDIA_TYPE_ *);
         if (auto pInitAm = (init_am_t)tt_builtin_lookup("mfplat", "MFInitAMMediaTypeFromMFMediaType")) {
@@ -1081,7 +1081,7 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt, IMFMediaType_ **out)
     *out = nullptr;
     if (!dmt) return S_OK;
     if (!tt_mem_readable(dmt, sizeof(*dmt))) return E_POINTER;
-    if (guid_eq(dmt->majortype, MFMediaType_Video) && dmt->pbFormat && dmt->cbFormat) {
+    if (tt_guid_eq(dmt->majortype, MFMediaType_Video) && dmt->pbFormat && dmt->cbFormat) {
         static constexpr GUID AM_MT_REPR_ = { 0xe2e42ad2, 0x132c, 0x491e, { 0xa2, 0x68, 0x3c, 0x7c, 0x2d, 0xca, 0x18, 0x1f } };
         typedef HRESULT (WINAPI *from_repr_t)(GUID, void *, IMFMediaType_ **);
         if (auto pFromRepr = (from_repr_t)tt_builtin_lookup("mfplat", "MFCreateMediaTypeFromRepresentation")) {
@@ -1095,7 +1095,7 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt, IMFMediaType_ **out)
     mt->SetGUID(MF_MT_SUBTYPE, dmt->subtype);
     mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, dmt->bFixedSizeSamples ? 1 : 0);
     if (dmt->lSampleSize) mt->SetUINT32(MF_MT_SAMPLE_SIZE, dmt->lSampleSize);
-    if (guid_eq(dmt->formattype, FORMAT_WaveFormatEx_mft) && dmt->pbFormat && dmt->cbFormat >= sizeof(WFX_) && tt_mem_readable(dmt->pbFormat, dmt->cbFormat)) {
+    if (tt_guid_eq(dmt->formattype, FORMAT_WaveFormatEx_mft) && dmt->pbFormat && dmt->cbFormat >= sizeof(WFX_) && tt_mem_readable(dmt->pbFormat, dmt->cbFormat)) {
         WFX_ w = {};
         memcpy(&w, dmt->pbFormat, sizeof(w));
         if (w.ch) mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, w.ch);
@@ -1187,7 +1187,7 @@ public:
         if (flags & 2 /* DMO_SET_TYPEF_CLEAR */) return t_->SetInputType(0, nullptr, 0);
         if (!pmt) return E_POINTER;
         if (t_->is_mp3dec() && tt_mem_readable(pmt, sizeof(*pmt))) {
-            if (!guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
+            if (!tt_guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
                 !tt_mem_readable(pmt->pbFormat, sizeof(WFX_)))
                 return (HRESULT)0x80040205;
             WFX_ w = {};
@@ -1207,7 +1207,7 @@ public:
         if (flags & 2 /* DMO_SET_TYPEF_CLEAR */) return t_->SetOutputType(0, nullptr, 0);
         if (!pmt) return E_POINTER;
         if (t_->is_mp3dec() && tt_mem_readable(pmt, sizeof(*pmt))) {
-            if (!guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
+            if (!tt_guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
                 !tt_mem_readable(pmt->pbFormat, sizeof(WFX_)))
                 return (HRESULT)0x80040205;
             WFX_ w = {};
@@ -1476,9 +1476,9 @@ HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out)
     *out = nullptr;
     GUID major, sub;
     if (in->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || in->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-    bool video = guid_eq(major, MFMediaType_Video);
+    bool video = tt_guid_eq(major, MFMediaType_Video);
     for (auto &m : builtin_mfts) {
-        if (guid_eq(*m.clsid, CLSID_CWMAudioAEC_)) continue;
+        if (tt_guid_eq(*m.clsid, CLSID_CWMAudioAEC_)) continue;
         if (m.video != video || !in_list(m.in, sub)) continue;
         IMFTransform_ *t;
         if (create_mft(&m, IID_IMFTransform, (void **)&t) < 0) return MF_E_TOPO_CODEC_NOT_FOUND;
@@ -1708,8 +1708,8 @@ bool type_match(const std::vector<MFT_REGISTER_TYPE_INFO_> &list, const MFT_REGI
     if (!want) return true;
     static const GUID null = {};
     for (auto &t : list)
-        if ((guid_eq(want->guidMajorType, null) || guid_eq(t.guidMajorType, want->guidMajorType)) &&
-            (guid_eq(want->guidSubtype, null) || guid_eq(t.guidSubtype, want->guidSubtype))) return true;
+        if ((tt_guid_eq(want->guidMajorType, null) || tt_guid_eq(t.guidMajorType, want->guidMajorType)) &&
+            (tt_guid_eq(want->guidSubtype, null) || tt_guid_eq(t.guidSubtype, want->guidSubtype))) return true;
     return false;
 }
 
@@ -1721,13 +1721,13 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
     std::vector<Candidate> all, res;
     if (flags & 0x10) {
         tt::ScopedLock l(local_lock);
-        for (auto &c : local_mfts) if (guid_eq(category, null) || guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->pin(); }
+        for (auto &c : local_mfts) if (tt_guid_eq(category, null) || tt_guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->pin(); }
     }
     const size_t locals = all.size();
     for (auto &m : builtin_mfts) {
-        if (!guid_eq(category, null) && !guid_eq(*m.category, category)) continue;
+        if (!tt_guid_eq(category, null) && !tt_guid_eq(*m.category, category)) continue;
         bool dup = false;   /* a local registration of a builtin CLSID replaces it */
-        for (size_t i = 0; i < locals; i++) if (guid_eq(all[i].clsid, *m.clsid)) dup = true;
+        for (size_t i = 0; i < locals; i++) if (tt_guid_eq(all[i].clsid, *m.clsid)) dup = true;
         if (dup) continue;
         Candidate c;
         c.clsid = *m.clsid; c.category = *m.category; c.name = m.name; c.flags = 1;
@@ -1735,15 +1735,15 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
         all.push_back(c);
     }
     std::vector<Candidate> reg;
-    if (!guid_eq(category, null)) registry_mfts(category, &reg);
+    if (!tt_guid_eq(category, null)) registry_mfts(category, &reg);
     for (auto &c : reg) {
         bool dup = false;
-        for (auto &x : all) if (guid_eq(x.clsid, c.clsid)) dup = true;
+        for (auto &x : all) if (tt_guid_eq(x.clsid, c.clsid)) dup = true;
         if (!dup) all.push_back(c);
     }
     for (auto &c : all) {
         bool kind = c.factory ? (flags & 0x10) != 0 : ((c.flags & 0x7) ? (c.flags & 0x7 & flags) != 0 : (flags & 1) != 0);
-        bool blocked = (flags & 0x40) && !guid_eq(c.clsid, null) && tt_mf_plugin_is_disabled(0 /* MF_Plugin_Type_MFT */, c.clsid);
+        bool blocked = (flags & 0x40) && !tt_guid_eq(c.clsid, null) && tt_mf_plugin_is_disabled(0 /* MF_Plugin_Type_MFT */, c.clsid);
         if (kind && !blocked && type_match(c.in, in) && type_match(c.out, out)) res.push_back(c);
         else if (c.factory) c.factory->unpin();
     }
@@ -1857,7 +1857,7 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
     Candidate found; bool have = false;
     for (const GUID *cat : cats) {
         std::vector<Candidate> c = enumerate(*cat, 0x3F, nullptr, nullptr);
-        for (auto &x : c) { if (!have && guid_eq(x.clsid, clsid)) { found = x; have = true; if (found.factory) found.factory->pin(); } if (x.factory) x.factory->unpin(); }
+        for (auto &x : c) { if (!have && tt_guid_eq(x.clsid, clsid)) { found = x; have = true; if (found.factory) found.factory->pin(); } if (x.factory) x.factory->unpin(); }
         if (have) break;
     }
     if (!have) have = registry_mft_by_clsid(clsid, &found);
@@ -1955,7 +1955,7 @@ static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *
     if (!clsid || !category || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(category, sizeof(*category)))
         return E_POINTER;
     static const GUID zero_guid = {};
-    if (guid_eq(*clsid, zero_guid) || guid_eq(*category, zero_guid)) return E_INVALIDARG;
+    if (tt_guid_eq(*clsid, zero_guid) || tt_guid_eq(*category, zero_guid)) return E_INVALIDARG;
     return register_local(nullptr, *clsid, *category, name, flags, nin, in, nout, out);
 }
 /* NULL unregisters every local MFT, by factory and by CLSID */
@@ -1969,7 +1969,7 @@ static WINAPI HRESULT tt_MFClearLocalMFTs(void) { return tt_MFTUnregisterLocal(n
 /* the CLSID is passed by value */
 static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
 {
-    return unregister_local([&clsid](const Candidate &c) { return !c.factory && guid_eq(c.clsid, clsid); });
+    return unregister_local([&clsid](const Candidate &c) { return !c.factory && tt_guid_eq(c.clsid, clsid); });
 }
 
 static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)

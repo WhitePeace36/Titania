@@ -12,7 +12,7 @@
 #include "oleauto.h"
 #include "istream.h"
 #include "ndr.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <unordered_set>
 #include <vector>

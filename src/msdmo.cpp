@@ -17,6 +17,7 @@
  * XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX (matching Windows msdmo.dll).
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "com.h"
 #include <pthread.h>
 #include <algorithm>
@@ -157,60 +158,12 @@ static const WCHAR *wstr_u16(const char16_t *s) { return reinterpret_cast<const 
 
 static void format_dmo_guid(const GUID &g, WCHAR out[37])
 {
-    char ascii[37];
-    snprintf(ascii, sizeof(ascii), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-             g.d1, g.d2, g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    for (int i = 0; i < 37; i++) out[i] = (WCHAR)(unsigned char)ascii[i];
-}
-
-static int hex_val(WCHAR c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-static bool parse_hex_u32(const WCHAR *s, int digits, uint32_t *out)
-{
-    uint32_t v = 0;
-    for (int i = 0; i < digits; i++) {
-        int d = hex_val(s[i]);
-        if (d < 0) return false;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
-    return true;
+    tt_guid_format_w(g, out, 37, true, false);
 }
 
 static bool parse_dmo_guid(const WCHAR *s, GUID *out)
 {
-    if (!s || !out) return false;
-    for (int i = 0; i < 36; i++)
-        if (s[i] == 0) return false;
-    if (s[36] != 0) return false;
-    if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
-
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!parse_hex_u32(s + 0, 8, &d1) ||
-        !parse_hex_u32(s + 9, 4, &d2) ||
-        !parse_hex_u32(s + 14, 4, &d3))
-        return false;
-
-    GUID g{};
-    g.d1 = d1;
-    g.d2 = (WORD)d2;
-    g.d3 = (WORD)d3;
-
-    static const int byte_off[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
-    for (int i = 0; i < 8; i++) {
-        if (!parse_hex_u32(s + byte_off[i], 2, &b)) return false;
-        g.d4[i] = (BYTE)b;
-    }
-    *out = g;
-    return true;
+    return tt_guid_parse_w(s, out, TT_GUID_BARE_ONLY);
 }
 
 static LONG read_reg_blob(HANDLE key, LPCWSTR value_name, DWORD *out_type, std::vector<BYTE> &out)

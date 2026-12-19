@@ -237,8 +237,10 @@ def src_names(text):
 def includers(path):
     base = os.path.basename(path)
     out = []
-    for d in ('src', 'include'):
-        for f in sorted(os.listdir(os.path.join(ROOT, d))):
+    for d in ('src', 'src/util', 'include'):
+        dp = os.path.join(ROOT, d)
+        if not os.path.isdir(dp): continue
+        for f in sorted(os.listdir(dp)):
             p = d + '/' + f
             if p != path and f.endswith(('.cpp', '.h', '.inc')) and \
                     re.search(r'#\s*include\s+"(?:[^"]*/)?' + re.escape(base) + '"', read(p) or ''):

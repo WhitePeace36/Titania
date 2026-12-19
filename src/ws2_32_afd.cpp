@@ -11,7 +11,7 @@
  * A completion runs without either.
  */
 #include "ws2_32_internal.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nt_io.h"
 #include <poll.h>
 

@@ -7,9 +7,9 @@
  * Written from Windows' documented and observed behaviour (tests/rtl.c has the cases).
  */
 #include "titania.h"
-#include "crc32_util.h"
-#include "filetime_util.h"
-#include "pe_view.h"
+#include "util/crc32.h"
+#include "util/filetime.h"
+#include "util/pe_view.h"
 #include "module_lookup.h"
 #include "com.h"
 #include "nls.h"

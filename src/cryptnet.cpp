@@ -7,8 +7,9 @@
  */
 #include "crypt_int.h"
 #include "http.h"
-#include "file_url.h"
-#include "guest_probe.h"
+#include "util/file_url.h"
+#include "util/filetime.h"
+#include "util/guest_probe.h"
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
@@ -284,7 +285,7 @@ bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, std:
     }
     if (resync && (resync->lo || resync->hi)) {
         /* Windows FILETIME of mtime with 100ns precision */
-        uint64_t mft = ((uint64_t)st.st_mtim.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)(st.st_mtim.tv_nsec / 100);
+        uint64_t mft = tt_unix_timespec_to_ft100(st.st_mtim);
         if (mft < ft64(*resync)) {
             close(fd);
             return false;

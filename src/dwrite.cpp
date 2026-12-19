@@ -21,7 +21,7 @@
  * match for them, so programs asking for them get a reasonable font, as Wine's substitutes do.
  */
 #include "dwrite.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H

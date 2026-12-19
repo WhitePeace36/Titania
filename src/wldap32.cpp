@@ -17,8 +17,9 @@
  *    src/ordinals.inc (all using CDECL calling convention, matching Windows LDAPAPI).
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
+#include "util/str_conv.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -1286,21 +1287,14 @@ static ULONG session_recv_ber_deadline_locked(LdapSession *s, int64_t deadline, 
 
 /* ---- RFC 4515 LDAP Search Filter Parser -> RFC 4511 BER Filter ---- */
 
-static int hex_val(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static std::string unescape_filter_val(const std::string &s)
 {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '\\' && i + 2 < s.size()) {
-            int hi = hex_val(s[i + 1]), lo = hex_val(s[i + 2]);
+            int hi = tt_hex_val(static_cast<unsigned char>(s[i + 1]));
+            int lo = tt_hex_val(static_cast<unsigned char>(s[i + 2]));
             if (hi >= 0 && lo >= 0) {
                 out.push_back((char)((hi << 4) | lo));
                 i += 2;

@@ -11,7 +11,7 @@
  *  - ExtractIcon(Ex): the real icons of an executable's icon groups or of a .ico file.
  */
 #include "titania.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "shell32_ns.h"
 #include "nls.h"
 #include <string>

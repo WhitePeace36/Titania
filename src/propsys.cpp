@@ -11,6 +11,7 @@
  * src/mfplat.cpp).
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "com.h"
 #include "com_server.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
@@ -525,72 +526,19 @@ PROPERTYKEY read_pkey(const PROPERTYKEY *p)
 
 /* ---- GUID / PROPERTYKEY string helpers */
 
-void format_guid_w(const GUID &g, WCHAR out[39])
-{
-    char tmp[40];
-    snprintf(tmp, sizeof tmp, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    for (int i = 0; i < 39; i++) out[i] = (WCHAR)(unsigned char)tmp[i];
-}
+void format_guid_w(const GUID &g, WCHAR out[39]) { tt_guid_format_w(g, out, 39, true, true); }
 
-int hex_val(WCHAR c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
+bool parse_hex_u32(const WCHAR *s, int digits, uint32_t *out) { return tt_guid_parse_hex(s, static_cast<size_t>(digits), out); }
 
-bool parse_hex_u32(const WCHAR *s, int digits, uint32_t *out)
-{
-    uint32_t v = 0;
-    for (int i = 0; i < digits; i++) {
-        int h = hex_val(s[i]);
-        if (h < 0) return false;
-        v = (v << 4) | (uint32_t)h;
-    }
-    *out = v;
-    return true;
-}
-
-/* Parse "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" (38 chars). */
+/* Parse "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" (38-char prefix). */
 bool parse_braced_guid(const WCHAR *s, GUID *out)
 {
-    if (!s || s[0] != '{') return false;
-    for (int i = 1; i < 38; i++) if (!s[i]) return false;
-    if (s[9] != '-' || s[14] != '-' || s[19] != '-' || s[24] != '-' || s[37] != '}') return false;
-    uint32_t d1, d2, d3;
-    if (!parse_hex_u32(s + 1, 8, &d1) || !parse_hex_u32(s + 10, 4, &d2) || !parse_hex_u32(s + 15, 4, &d3))
-        return false;
-    GUID g = {};
-    g.d1 = d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
-    static const int pos[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-    for (int i = 0; i < 8; i++) {
-        uint32_t b;
-        if (!parse_hex_u32(s + pos[i], 2, &b)) return false;
-        g.d4[i] = (BYTE)b;
-    }
-    *out = g;
-    return true;
+    if (!s) return false;
+    for (int i = 0; i < 38; i++) if (!s[i]) return false;
+    return tt_guid_parse_w(s, 38u, out, TT_GUID_BRACED_ONLY);
 }
 
-bool parse_guid_any(const WCHAR *s, GUID *out)
-{
-    if (!s) return false;
-    if (s[0] == '{') return parse_braced_guid(s, out) && s[38] == 0;
-    /* Also accept unbraced 36-char GUID */
-    WCHAR buf[39];
-    buf[0] = '{';
-    for (int i = 0; i < 36; i++) {
-        if (!s[i]) return false;
-        buf[i + 1] = s[i];
-    }
-    if (s[36] != 0) return false;
-    buf[37] = '}'; buf[38] = 0;
-    return parse_braced_guid(buf, out);
-}
+bool parse_guid_any(const WCHAR *s, GUID *out) { return tt_guid_parse_w(s, out, TT_GUID_BRACES_OPT); }
 
 int wcsicmp_ascii(const WCHAR *a, const WCHAR *b)
 {

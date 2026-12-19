@@ -13,7 +13,7 @@
  * an EnvironmentVariableDataBlock when the target was given with %VARIABLES%, terminal block.
  */
 #include "lnk.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 
 namespace {
 

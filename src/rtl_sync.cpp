@@ -16,7 +16,7 @@
  *                                  RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "nt_due.h"
 #include <errno.h>
 #include <sys/syscall.h>

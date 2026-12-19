@@ -12,7 +12,7 @@
  * NULL structure, ERROR_FILE_NOT_FOUND for an unknown structure type or encoding.
  */
 #include "crypt_int.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>

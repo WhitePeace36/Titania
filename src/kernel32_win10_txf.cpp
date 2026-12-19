@@ -23,7 +23,7 @@
  *   SetProcessUserModeExceptionPolicy, SetTimerQueueTimer, _DebugOut, _DebugPrintf, dprintf
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "codepage.h"
 
 #include <algorithm>

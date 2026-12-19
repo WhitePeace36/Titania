@@ -13,7 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"

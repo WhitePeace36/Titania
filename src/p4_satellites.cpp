@@ -13,7 +13,7 @@
  * so GCC -O2 never IPA-devirtualizes guest vtable calls.
  */
 #include "titania.h"
-#include "crc32_util.h"
+#include "util/crc32.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"

@@ -18,6 +18,7 @@
  *   - dpwsockx.dll : SPInit (#1)
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "com.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -48,8 +49,6 @@ extern HRESULT tt_p123_create_dp8_threadpool(const GUID &iid, void **out);
 namespace tt_dplay {
 
 /* ================================================================== GUIDs */
-
-static inline bool guid_eq(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) == 0; }
 
 static const GUID IID_IUnknown_      = { 0x00000000, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID IID_IClassFactory_ = { 0x00000001, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
@@ -221,31 +220,6 @@ static std::vector<WCHAR> utf8_to_wvec(const std::string &s)
     return out;
 }
 
-static std::string format_guid(const GUID &g)
-{
-    char buf[64];
-    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return buf;
-}
-
-static bool parse_guid(const std::string &s, GUID &g)
-{
-    unsigned d1 = 0, d2 = 0, d3 = 0, b[8] = {};
-    int n = sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
-                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]);
-    if (n != 11) {
-        n = sscanf(s.c_str(), "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
-                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]);
-    }
-    if (n != 11) return false;
-    g.d1 = d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
-    for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)b[i];
-    return true;
-}
-
 static std::string url_escape(const std::string &s)
 {
     std::string out;
@@ -261,21 +235,14 @@ static std::string url_escape(const std::string &s)
     return out;
 }
 
-static int hex_val(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static std::string url_unescape(const std::string &s)
 {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '%' && i + 2 < s.size()) {
-            int hi = hex_val(s[i + 1]), lo = hex_val(s[i + 2]);
+            int hi = tt_hex_val(static_cast<unsigned char>(s[i + 1]));
+            int lo = tt_hex_val(static_cast<unsigned char>(s[i + 2]));
             if (hi >= 0 && lo >= 0) {
                 out.push_back((char)((hi << 4) | lo));
                 i += 2;
@@ -394,7 +361,7 @@ static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
         } else if (c.type == DPNA_DATATYPE_GUID_ && c.data.size() == sizeof(GUID)) {
             GUID g = {};
             memcpy(&g, c.data.data(), sizeof(GUID));
-            url += url_escape(format_guid(g));
+            url += url_escape(tt_guid_format_a(g, true, true));
         } else if (c.type == DPNA_DATATYPE_STRING_ && c.data.size() >= 2) {
             std::string s;
             size_t wc = c.data.size() / 2;
@@ -450,7 +417,7 @@ static HRESULT dp8addr_parse_url_locked(DP8AddressObj *o, const std::string &url
         std::string val = url_unescape(part.substr(eq + 1));
         if (key == "provider" || key == "device" || key == "applicationinstance" || key == "scope") {
             GUID g = {};
-            if (parse_guid(val, g)) {
+            if (tt_guid_parse_a(val.data(), val.size(), &g, TT_GUID_BRACES_OPT)) {
                 dp8addr_add_comp_locked(o, key, &g, sizeof(GUID), DPNA_DATATYPE_GUID_);
                 continue;
             }
@@ -475,12 +442,12 @@ static HRESULT WINAPI dp8addr_QI(DP8AddressObj *self, const GUID *riid, void **p
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, IID_IDirectPlay8Address_)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, IID_IDirectPlay8Address_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
     }
-    if (guid_eq(*riid, IID_IDirectPlay8AddressIP_)) {
+    if (tt_guid_eq(*riid, IID_IDirectPlay8AddressIP_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = &self->iface_ip;
         return S_OK;
@@ -1047,7 +1014,7 @@ static HRESULT dp8_enum_sp_common(const GUID *pguidSP, DPN_SERVICE_PROVIDER_INFO
 {
     if (!pcb || !pcRet || !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(pcRet, sizeof(DWORD)))
         return E_POINTER;
-    if (pguidSP && tt_mem_readable(pguidSP, sizeof(GUID)) && !guid_eq(*pguidSP, CLSID_DP8SP_TCPIP_)) {
+    if (pguidSP && tt_mem_readable(pguidSP, sizeof(GUID)) && !tt_guid_eq(*pguidSP, CLSID_DP8SP_TCPIP_)) {
         return DPNERR_DOESNOTEXIST_;
     }
     static const char16_t k_name[] = u"DirectPlay8 TCP/IP Service Provider";
@@ -1075,7 +1042,7 @@ static HRESULT WINAPI dp8net_QI(DP8NetObj *self, const GUID *riid, void **ppv)
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     const GUID &want = (self->role == DP8Role::Peer) ? IID_IDirectPlay8Peer_
                      : (self->role == DP8Role::Client) ? IID_IDirectPlay8Client_ : IID_IDirectPlay8Server_;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, want)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, want)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -1245,7 +1212,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     if (desc_sz >= 40 && tt_mem_readable(pAppDesc, 40)) {
         memcpy(&want_app, (const BYTE *)pAppDesc + 24, sizeof(GUID));
         static const GUID kZeroGuid = {};
-        have_app = !guid_eq(want_app, kZeroGuid);
+        have_app = !tt_guid_eq(want_app, kZeroGuid);
     }
     DWORD want_port = dp8addr_extract_port(pHostAddr);
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
@@ -1267,7 +1234,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
         tt::ScopedLock hl(g_dp8_hosts_mtx);
         for (const auto &e : g_dp8_hosts) {
             if (want_port != 0 && e.port != want_port) continue;
-            if (have_app && !guid_eq(e.app_guid, want_app)) continue;
+            if (have_app && !tt_guid_eq(e.app_guid, want_app)) continue;
             match_desc = e.app_desc;
             break;
         }
@@ -1457,7 +1424,7 @@ static HRESULT WINAPI dp8lob_QI(DP8LobbyObj *self, const GUID *riid, void **ppv)
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     const GUID &want = self->is_client ? IID_IDirectPlay8LobbyClient_ : IID_IDirectPlay8LobbiedApplication_;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, want)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, want)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -1617,18 +1584,18 @@ static HRESULT WINAPI dp4_QI(DP4Obj *self, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*riid, IID_IDirectPlay_)) {
+    if (tt_guid_eq(*riid, IID_IDirectPlay_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = &self->iface_dp1;
         return S_OK;
     }
-    if (guid_eq(*riid, IID_IDirectPlay2A_) || guid_eq(*riid, IID_IDirectPlay3A_) || guid_eq(*riid, IID_IDirectPlay4A_)) {
+    if (tt_guid_eq(*riid, IID_IDirectPlay2A_) || tt_guid_eq(*riid, IID_IDirectPlay3A_) || tt_guid_eq(*riid, IID_IDirectPlay4A_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = &self->iface_a;
         return S_OK;
     }
-    if (guid_eq(*riid, IID_IUnknown_) ||
-        guid_eq(*riid, IID_IDirectPlay2_) || guid_eq(*riid, IID_IDirectPlay3_) || guid_eq(*riid, IID_IDirectPlay4_)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) ||
+        tt_guid_eq(*riid, IID_IDirectPlay2_) || tt_guid_eq(*riid, IID_IDirectPlay3_) || tt_guid_eq(*riid, IID_IDirectPlay4_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -2038,7 +2005,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
 
             bool dup = false;
             for (auto &ex : out) {
-                if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+                if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
                     ex = std::move(cs);
                     dup = true;
                     break;
@@ -2129,7 +2096,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
                 for (auto &cs : batch) {
                     bool dup = false;
                     for (auto &ex : s->enum_cache) {
-                        if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+                        if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
                             ex = std::move(cs);
                             dup = true;
                             break;
@@ -2292,7 +2259,7 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
         s->sp_guid = sp;
         s->initialized = true;
     }
-    if (guid_eq(sp, DPSPGUID_TCPIP_)) {
+    if (tt_guid_eq(sp, DPSPGUID_TCPIP_)) {
         auto wsa_startup = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup");
         if (wsa_startup) {
             alignas(8) BYTE wsadata[512] = {};
@@ -2529,11 +2496,11 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if ((flags & 1u /* DPOPEN_JOIN */) && !(flags & 2u /* DPOPEN_CREATE */)) {
             static const GUID kNull = {};
-            bool want_inst = !guid_eq(req.guidInstance, kNull);
-            bool want_app = !guid_eq(req.guidApplication, kNull);
+            bool want_inst = !tt_guid_eq(req.guidInstance, kNull);
+            bool want_app = !tt_guid_eq(req.guidApplication, kNull);
             for (const auto &cs : s->enum_cache) {
-                if ((want_inst && guid_eq(cs.sd.guidInstance, req.guidInstance)) ||
-                    (!want_inst && want_app && guid_eq(cs.sd.guidApplication, req.guidApplication))) {
+                if ((want_inst && tt_guid_eq(cs.sd.guidInstance, req.guidInstance)) ||
+                    (!want_inst && want_app && tt_guid_eq(cs.sd.guidApplication, req.guidApplication))) {
                     match = cs;
                     has_match = true;
                     break;
@@ -2685,7 +2652,7 @@ static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)
     DWORD hdr_sz = 0;
     memcpy(&hdr_type, conn, 16);
     memcpy(&hdr_sz, (const BYTE *)conn + 16, 4);
-    if (guid_eq(hdr_type, DPAID_TotalSize_) && hdr_sz == 4 && tt_mem_readable(conn, 24)) {
+    if (tt_guid_eq(hdr_type, DPAID_TotalSize_) && hdr_sz == 4 && tt_mem_readable(conn, 24)) {
         DWORD total_sz = 0;
         memcpy(&total_sz, (const BYTE *)conn + 20, 4);
         if (total_sz >= 24 && total_sz <= 0x100000u && tt_mem_readable(conn, total_sz)) {
@@ -2699,7 +2666,7 @@ static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)
                 memcpy(&csz, snap.data() + off + 16, 4);
                 off += 20;
                 if (csz > snap.size() - off) break;
-                if (guid_eq(ctype, DPAID_ServiceProvider_) && csz == sizeof(GUID)) {
+                if (tt_guid_eq(ctype, DPAID_ServiceProvider_) && csz == sizeof(GUID)) {
                     memcpy(&sp_guid, snap.data() + off, sizeof(GUID));
                     break;
                 }
@@ -2891,10 +2858,10 @@ static HRESULT WINAPI dpl_QI(DPLobbyObj *self, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*riid, IID_IUnknown_) ||
-        guid_eq(*riid, IID_IDirectPlayLobby_) || guid_eq(*riid, IID_IDirectPlayLobbyA_) ||
-        guid_eq(*riid, IID_IDirectPlayLobby2_) || guid_eq(*riid, IID_IDirectPlayLobby2A_) ||
-        guid_eq(*riid, IID_IDirectPlayLobby3_) || guid_eq(*riid, IID_IDirectPlayLobby3A_)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) ||
+        tt_guid_eq(*riid, IID_IDirectPlayLobby_) || tt_guid_eq(*riid, IID_IDirectPlayLobbyA_) ||
+        tt_guid_eq(*riid, IID_IDirectPlayLobby2_) || tt_guid_eq(*riid, IID_IDirectPlayLobby2A_) ||
+        tt_guid_eq(*riid, IID_IDirectPlayLobby3_) || tt_guid_eq(*riid, IID_IDirectPlayLobby3A_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -3034,7 +3001,7 @@ static HRESULT WINAPI dpnh_QI(NATHelpObj *self, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, IID_IDirectPlayNATHelp_)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, IID_IDirectPlayNATHelp_)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -3175,7 +3142,7 @@ static HRESULT WINAPI dpv_QI(DPVObj *self, const GUID *riid, void **ppv)
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     const GUID &want = (self->kind == DPVKind::Client) ? IID_IDirectPlayVoiceClient_
                      : (self->kind == DPVKind::Server) ? IID_IDirectPlayVoiceServer_ : IID_IDirectPlayVoiceTest_;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, want)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, want)) {
         self->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = self;
         return S_OK;
@@ -3278,7 +3245,7 @@ static HRESULT WINAPI dpcf_QI(DPClassFactory *s, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (guid_eq(*riid, IID_IUnknown_) || guid_eq(*riid, IID_IClassFactory_)) {
+    if (tt_guid_eq(*riid, IID_IUnknown_) || tt_guid_eq(*riid, IID_IClassFactory_)) {
         s->ref.fetch_add(1, std::memory_order_relaxed);
         *ppv = s;
         return S_OK;
@@ -3305,20 +3272,20 @@ static const void *const k_dpcf_vtbl[] = {
 static HRESULT dp_create_by_guid(const GUID &id, const GUID &riid, void **ppv)
 {
     *ppv = nullptr;
-    if (guid_eq(id, CLSID_DirectPlay_) || guid_eq(id, IID_IDirectPlay_) ||
-        guid_eq(id, IID_IDirectPlay2_) || guid_eq(id, IID_IDirectPlay2A_) ||
-        guid_eq(id, IID_IDirectPlay3_) || guid_eq(id, IID_IDirectPlay3A_) ||
-        guid_eq(id, IID_IDirectPlay4_) || guid_eq(id, IID_IDirectPlay4A_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlay_) || tt_guid_eq(id, IID_IDirectPlay_) ||
+        tt_guid_eq(id, IID_IDirectPlay2_) || tt_guid_eq(id, IID_IDirectPlay2A_) ||
+        tt_guid_eq(id, IID_IDirectPlay3_) || tt_guid_eq(id, IID_IDirectPlay3A_) ||
+        tt_guid_eq(id, IID_IDirectPlay4_) || tt_guid_eq(id, IID_IDirectPlay4A_)) {
         DP4Obj *o = dp4_create_obj();
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = dp4_QI(o, &riid, ppv);
         dp4_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlayLobby_) || guid_eq(id, IID_IDirectPlayLobby_) ||
-        guid_eq(id, IID_IDirectPlayLobbyA_) || guid_eq(id, IID_IDirectPlayLobby2_) ||
-        guid_eq(id, IID_IDirectPlayLobby2A_) || guid_eq(id, IID_IDirectPlayLobby3_) ||
-        guid_eq(id, IID_IDirectPlayLobby3A_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlayLobby_) || tt_guid_eq(id, IID_IDirectPlayLobby_) ||
+        tt_guid_eq(id, IID_IDirectPlayLobbyA_) || tt_guid_eq(id, IID_IDirectPlayLobby2_) ||
+        tt_guid_eq(id, IID_IDirectPlayLobby2A_) || tt_guid_eq(id, IID_IDirectPlayLobby3_) ||
+        tt_guid_eq(id, IID_IDirectPlayLobby3A_)) {
         auto *o = new (std::nothrow) DPLobbyObj();
         if (!o) return E_OUTOFMEMORY;
         o->vtbl = k_dpl_vtbl;
@@ -3326,21 +3293,21 @@ static HRESULT dp_create_by_guid(const GUID &id, const GUID &riid, void **ppv)
         dpl_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlay8Address_) || guid_eq(id, IID_IDirectPlay8Address_) || guid_eq(id, IID_IDirectPlay8AddressIP_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlay8Address_) || tt_guid_eq(id, IID_IDirectPlay8Address_) || tt_guid_eq(id, IID_IDirectPlay8AddressIP_)) {
         DP8AddressObj *o = dp8addr_create_obj();
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = dp8addr_QI(o, &riid, ppv);
         dp8addr_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlay8Peer_) || guid_eq(id, IID_IDirectPlay8Peer_) ||
-        guid_eq(id, CLSID_DirectPlay8Client_) || guid_eq(id, IID_IDirectPlay8Client_) ||
-        guid_eq(id, CLSID_DirectPlay8Server_) || guid_eq(id, IID_IDirectPlay8Server_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlay8Peer_) || tt_guid_eq(id, IID_IDirectPlay8Peer_) ||
+        tt_guid_eq(id, CLSID_DirectPlay8Client_) || tt_guid_eq(id, IID_IDirectPlay8Client_) ||
+        tt_guid_eq(id, CLSID_DirectPlay8Server_) || tt_guid_eq(id, IID_IDirectPlay8Server_)) {
         auto *o = new (std::nothrow) DP8NetObj();
         if (!o) return E_OUTOFMEMORY;
-        if (guid_eq(id, CLSID_DirectPlay8Client_) || guid_eq(id, IID_IDirectPlay8Client_)) {
+        if (tt_guid_eq(id, CLSID_DirectPlay8Client_) || tt_guid_eq(id, IID_IDirectPlay8Client_)) {
             o->role = DP8Role::Client; o->vtbl = k_dp8client_vtbl;
-        } else if (guid_eq(id, CLSID_DirectPlay8Server_) || guid_eq(id, IID_IDirectPlay8Server_)) {
+        } else if (tt_guid_eq(id, CLSID_DirectPlay8Server_) || tt_guid_eq(id, IID_IDirectPlay8Server_)) {
             o->role = DP8Role::Server; o->vtbl = k_dp8server_vtbl;
         } else {
             o->role = DP8Role::Peer; o->vtbl = k_dp8peer_vtbl;
@@ -3349,17 +3316,17 @@ static HRESULT dp_create_by_guid(const GUID &id, const GUID &riid, void **ppv)
         dp8net_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlay8LobbiedApplication_) || guid_eq(id, IID_IDirectPlay8LobbiedApplication_) ||
-        guid_eq(id, CLSID_DirectPlay8LobbyClient_) || guid_eq(id, IID_IDirectPlay8LobbyClient_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlay8LobbiedApplication_) || tt_guid_eq(id, IID_IDirectPlay8LobbiedApplication_) ||
+        tt_guid_eq(id, CLSID_DirectPlay8LobbyClient_) || tt_guid_eq(id, IID_IDirectPlay8LobbyClient_)) {
         auto *o = new (std::nothrow) DP8LobbyObj();
         if (!o) return E_OUTOFMEMORY;
-        o->is_client = (guid_eq(id, CLSID_DirectPlay8LobbyClient_) || guid_eq(id, IID_IDirectPlay8LobbyClient_));
+        o->is_client = (tt_guid_eq(id, CLSID_DirectPlay8LobbyClient_) || tt_guid_eq(id, IID_IDirectPlay8LobbyClient_));
         o->vtbl = o->is_client ? k_dp8lobcli_vtbl : k_dp8lobapp_vtbl;
         HRESULT hr = dp8lob_QI(o, &riid, ppv);
         dp8lob_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlayNATHelpPAST_) || guid_eq(id, CLSID_DirectPlayNATHelpUPnP_) || guid_eq(id, IID_IDirectPlayNATHelp_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlayNATHelpPAST_) || tt_guid_eq(id, CLSID_DirectPlayNATHelpUPnP_) || tt_guid_eq(id, IID_IDirectPlayNATHelp_)) {
         auto *o = new (std::nothrow) NATHelpObj();
         if (!o) return E_OUTOFMEMORY;
         o->vtbl = k_dpnh_vtbl;
@@ -3367,14 +3334,14 @@ static HRESULT dp_create_by_guid(const GUID &id, const GUID &riid, void **ppv)
         dpnh_Release(o);
         return hr;
     }
-    if (guid_eq(id, CLSID_DirectPlayVoiceClient_) || guid_eq(id, IID_IDirectPlayVoiceClient_) ||
-        guid_eq(id, CLSID_DirectPlayVoiceServer_) || guid_eq(id, IID_IDirectPlayVoiceServer_) ||
-        guid_eq(id, CLSID_DirectPlayVoiceTest_)   || guid_eq(id, IID_IDirectPlayVoiceTest_)) {
+    if (tt_guid_eq(id, CLSID_DirectPlayVoiceClient_) || tt_guid_eq(id, IID_IDirectPlayVoiceClient_) ||
+        tt_guid_eq(id, CLSID_DirectPlayVoiceServer_) || tt_guid_eq(id, IID_IDirectPlayVoiceServer_) ||
+        tt_guid_eq(id, CLSID_DirectPlayVoiceTest_)   || tt_guid_eq(id, IID_IDirectPlayVoiceTest_)) {
         auto *o = new (std::nothrow) DPVObj();
         if (!o) return E_OUTOFMEMORY;
-        if (guid_eq(id, CLSID_DirectPlayVoiceServer_) || guid_eq(id, IID_IDirectPlayVoiceServer_)) {
+        if (tt_guid_eq(id, CLSID_DirectPlayVoiceServer_) || tt_guid_eq(id, IID_IDirectPlayVoiceServer_)) {
             o->kind = DPVKind::Server; o->vtbl = k_dpvsrv_vtbl;
-        } else if (guid_eq(id, CLSID_DirectPlayVoiceTest_) || guid_eq(id, IID_IDirectPlayVoiceTest_)) {
+        } else if (tt_guid_eq(id, CLSID_DirectPlayVoiceTest_) || tt_guid_eq(id, IID_IDirectPlayVoiceTest_)) {
             o->kind = DPVKind::Test; o->vtbl = k_dpvtest_vtbl;
         } else {
             o->kind = DPVKind::Client; o->vtbl = k_dpvcli_vtbl;
@@ -3392,19 +3359,19 @@ static bool dp_clsid_in_dll(DPDllKind dll, const GUID &clsid)
 {
     switch (dll) {
     case DPDllKind::DPlayX:
-        return guid_eq(clsid, CLSID_DirectPlay_) || guid_eq(clsid, CLSID_DirectPlayLobby_);
+        return tt_guid_eq(clsid, CLSID_DirectPlay_) || tt_guid_eq(clsid, CLSID_DirectPlayLobby_);
     case DPDllKind::DPNet:
-        return guid_eq(clsid, CLSID_DirectPlay8Peer_) || guid_eq(clsid, CLSID_DirectPlay8Client_) ||
-               guid_eq(clsid, CLSID_DirectPlay8Server_) || guid_eq(clsid, CLSID_DirectPlay8Address_) ||
-               guid_eq(clsid, CLSID_DirectPlay8LobbiedApplication_) || guid_eq(clsid, CLSID_DirectPlay8LobbyClient_) ||
-               guid_eq(clsid, CLSID_DirectPlay8ThreadPool_);
+        return tt_guid_eq(clsid, CLSID_DirectPlay8Peer_) || tt_guid_eq(clsid, CLSID_DirectPlay8Client_) ||
+               tt_guid_eq(clsid, CLSID_DirectPlay8Server_) || tt_guid_eq(clsid, CLSID_DirectPlay8Address_) ||
+               tt_guid_eq(clsid, CLSID_DirectPlay8LobbiedApplication_) || tt_guid_eq(clsid, CLSID_DirectPlay8LobbyClient_) ||
+               tt_guid_eq(clsid, CLSID_DirectPlay8ThreadPool_);
     case DPDllKind::DPNhPast:
-        return guid_eq(clsid, CLSID_DirectPlayNATHelpPAST_);
+        return tt_guid_eq(clsid, CLSID_DirectPlayNATHelpPAST_);
     case DPDllKind::DPNhUpnp:
-        return guid_eq(clsid, CLSID_DirectPlayNATHelpUPnP_);
+        return tt_guid_eq(clsid, CLSID_DirectPlayNATHelpUPnP_);
     case DPDllKind::DPVoice:
-        return guid_eq(clsid, CLSID_DirectPlayVoiceClient_) || guid_eq(clsid, CLSID_DirectPlayVoiceServer_) ||
-               guid_eq(clsid, CLSID_DirectPlayVoiceTest_);
+        return tt_guid_eq(clsid, CLSID_DirectPlayVoiceClient_) || tt_guid_eq(clsid, CLSID_DirectPlayVoiceServer_) ||
+               tt_guid_eq(clsid, CLSID_DirectPlayVoiceTest_);
     }
     return false;
 }
@@ -3416,7 +3383,7 @@ static HRESULT dp_get_class_object(DPDllKind dll, const GUID *rclsid, const GUID
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!dp_clsid_in_dll(dll, *rclsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
-    if (dll == DPDllKind::DPNet && guid_eq(*rclsid, CLSID_DirectPlay8ThreadPool_)) {
+    if (dll == DPDllKind::DPNet && tt_guid_eq(*rclsid, CLSID_DirectPlay8ThreadPool_)) {
         return ::tt_com_builtin_class_object(*rclsid, *riid, ppv);
     }
     auto *cf = new (std::nothrow) DPClassFactory();
@@ -3504,7 +3471,7 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
 {
     if (!lpspData || !tt_mem_writable(lpspData, sizeof(SPINITDATA_))) return E_INVALIDARG;
     if (!lpspData->lpGuid || !tt_mem_readable(lpspData->lpGuid, sizeof(GUID))) return E_INVALIDARG;
-    if (!guid_eq(*lpspData->lpGuid, DPSPGUID_TCPIP_)) return DPERR_UNAVAILABLE_;
+    if (!tt_guid_eq(*lpspData->lpGuid, DPSPGUID_TCPIP_)) return DPERR_UNAVAILABLE_;
     if (!lpspData->lpCB || !tt_mem_writable(lpspData->lpCB, sizeof(DWORD) * 2 + sizeof(void *) * 3))
         return E_INVALIDARG;
 
@@ -3621,13 +3588,13 @@ static HRESULT WINAPI tt_DirectPlay8Create(const GUID *pcIID, void **ppvInterfac
     if (!pcIID || !tt_mem_readable(pcIID, sizeof(GUID))) return E_INVALIDARG;
     GUID iid = {};
     memcpy(&iid, pcIID, sizeof(GUID));
-    if (guid_eq(iid, IID_IDirectPlay8ThreadPool_)) {
+    if (tt_guid_eq(iid, IID_IDirectPlay8ThreadPool_)) {
         return ::tt_p123_create_dp8_threadpool(iid, ppvInterface);
     }
-    if (!guid_eq(iid, IID_IDirectPlay8Peer_) && !guid_eq(iid, IID_IDirectPlay8Client_) &&
-        !guid_eq(iid, IID_IDirectPlay8Server_) && !guid_eq(iid, IID_IDirectPlay8Address_) &&
-        !guid_eq(iid, IID_IDirectPlay8AddressIP_) && !guid_eq(iid, IID_IDirectPlay8LobbiedApplication_) &&
-        !guid_eq(iid, IID_IDirectPlay8LobbyClient_))
+    if (!tt_guid_eq(iid, IID_IDirectPlay8Peer_) && !tt_guid_eq(iid, IID_IDirectPlay8Client_) &&
+        !tt_guid_eq(iid, IID_IDirectPlay8Server_) && !tt_guid_eq(iid, IID_IDirectPlay8Address_) &&
+        !tt_guid_eq(iid, IID_IDirectPlay8AddressIP_) && !tt_guid_eq(iid, IID_IDirectPlay8LobbiedApplication_) &&
+        !tt_guid_eq(iid, IID_IDirectPlay8LobbyClient_))
         return E_INVALIDARG;
     return dp_create_by_guid(iid, iid, ppvInterface);
 }
@@ -3639,7 +3606,7 @@ static HRESULT WINAPI tt_DirectPlayNATHelpCreate(const GUID *pIID, void **ppvInt
     if (!pIID || !tt_mem_readable(pIID, sizeof(GUID))) return E_INVALIDARG;
     GUID iid = {};
     memcpy(&iid, pIID, sizeof(GUID));
-    if (!guid_eq(iid, IID_IDirectPlayNATHelp_) && !guid_eq(iid, IID_IUnknown_))
+    if (!tt_guid_eq(iid, IID_IDirectPlayNATHelp_) && !tt_guid_eq(iid, IID_IUnknown_))
         return E_NOINTERFACE;
     return dp_create_by_guid(IID_IDirectPlayNATHelp_, iid, ppvInterface);
 }
@@ -3651,8 +3618,8 @@ static HRESULT WINAPI tt_DirectPlayVoiceCreate(const GUID *pIID, void **ppvInter
     if (!pIID || !tt_mem_readable(pIID, sizeof(GUID))) return E_INVALIDARG;
     GUID iid = {};
     memcpy(&iid, pIID, sizeof(GUID));
-    if (!guid_eq(iid, IID_IDirectPlayVoiceClient_) && !guid_eq(iid, IID_IDirectPlayVoiceServer_) &&
-        !guid_eq(iid, IID_IDirectPlayVoiceTest_))
+    if (!tt_guid_eq(iid, IID_IDirectPlayVoiceClient_) && !tt_guid_eq(iid, IID_IDirectPlayVoiceServer_) &&
+        !tt_guid_eq(iid, IID_IDirectPlayVoiceTest_))
         return E_NOINTERFACE;
     return dp_create_by_guid(iid, iid, ppvInterface);
 }

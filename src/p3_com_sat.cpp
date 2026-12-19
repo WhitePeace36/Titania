@@ -13,7 +13,7 @@
  *   - rometadata(1): MetaDataGetDispenser with real COM IMetaDataDispenserEx / IMetaDataImport
  */
 #include "oleauto.h"
-#include "pe_view.h"
+#include "util/pe_view.h"
 #include "winrt.h"
 #include <dirent.h>
 #include <pthread.h>

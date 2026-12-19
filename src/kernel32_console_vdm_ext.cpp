@@ -37,7 +37,7 @@
  *      WerpNotifyLoadStringResourceEx, WerpStringLookup
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "codepage.h"
 
 #include <limits.h>

@@ -22,7 +22,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "istream.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>

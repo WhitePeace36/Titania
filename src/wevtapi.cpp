@@ -7,8 +7,8 @@
  * EVT_VARIANT/XML rendering, publisher enumeration/metadata, and message formatting.
  */
 #include "titania.h"
-#include "crc32_util.h"
-#include "filetime_util.h"
+#include "util/crc32.h"
+#include "util/filetime.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>

@@ -17,7 +17,7 @@
  * namespace) to avoid GCC IPA devirtualization hazards on guest-visible COM objects.
  */
 #include "mf.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "mf_attr.h"
 #include "com_server.h"
 #include <ctype.h>

@@ -13,10 +13,10 @@
  * (The 10th remaining empty P3 DLL, adsldpc.dll with 175 exports, lives in src/p3_adsldpc.cpp.)
  */
 #include "titania.h"
-#include "crc32_util.h"
+#include "util/crc32.h"
 #include "com.h"
 #include "com_server.h"
-#include "file_url.h"
+#include "util/file_url.h"
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdint.h>

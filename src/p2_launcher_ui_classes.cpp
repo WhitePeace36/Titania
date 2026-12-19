@@ -33,7 +33,7 @@
  *                              Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation)
  */
 #include "titania.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include "com_server.h"
 #include "winrt.h"

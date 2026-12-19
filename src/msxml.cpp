@@ -15,6 +15,7 @@
 #include "istream.h"
 #include "com_server.h"
 #include "p2_web_ifaces.h"
+#include "util/base64.h"
 #include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -3794,7 +3795,6 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
     return S_OK;
 }
 /* typed values: dt:dt="bin.base64" etc. (urn:schemas-microsoft-com:datatypes) */
-static const char b64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 /* ISO 8601 text of the types date, dateTime, time (and their .tz forms) -> a VARIANT date.
  * shortcut: the .tz offset is checked, not applied (the stated wall time is kept); apply it if a program needs UTC. */
 static bool xml_date_value(const std::string &s, const std::string &dt, double *out)
@@ -3871,7 +3871,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
     }
     if (dt == "bin.base64" || dt == "bin.hex") {
         std::vector<unsigned char> bytes;
-        if (dt == "bin.base64") { uint32_t acc = 0; int bits = 0; for (char c : s) { const char *p = strchr(b64c, c); if (!p || !c) continue; acc = (acc << 6) | (uint32_t)(p - b64c); bits += 6; if (bits >= 8) { bits -= 8; bytes.push_back((unsigned char)(acc >> bits)); } } }
+        if (dt == "bin.base64") tt_base64_decode(s.data(), s.size(), bytes, TT_B64_IGNORE_BAD);
         else { int hi = -1; for (char c : s) { int d = isdigit((unsigned char)c) ? c - '0' : isxdigit((unsigned char)c) ? (tolower(c) - 'a' + 10) : -1; if (d < 0) continue; if (hi < 0) hi = d; else { bytes.push_back((unsigned char)(hi << 4 | d)); hi = -1; } } }
         SAFEARRAYBOUND b = { (ULONG)bytes.size(), 0 };
         typedef SAFEARRAY *(WINAPI *create_fn)(VARTYPE, UINT, SAFEARRAYBOUND *);
@@ -3916,10 +3916,8 @@ template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
         if (n && !v.parray->pvData) return E_INVALIDARG;
         const unsigned char *d = (const unsigned char *)v.parray->pvData;
         std::string o;
-        if (dt == "bin.base64") for (size_t i = 0; i < n; i += 3) {
-            uint32_t x = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
-            o += b64c[x >> 18]; o += b64c[(x >> 12) & 63]; o += i + 1 < n ? b64c[(x >> 6) & 63] : '='; o += i + 2 < n ? b64c[x & 63] : '=';
-        } else { char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } }
+        if (dt == "bin.base64") o = tt_base64_encode(d, n);
+        else { char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } }
         LOCK;
         set_content_locked(node, X(o), true);
         return S_OK;

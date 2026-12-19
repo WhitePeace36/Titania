@@ -5,6 +5,8 @@
  * unions, enums, arrays, custom types, EndpointAddress, Fault).
  */
 #include "webservices_internal.h"
+#include "util/base64.h"
+#include "util/guid.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -31,107 +33,11 @@ constexpr size_t kMaxXmlInputBytes    = 64u * 1024u * 1024u;
  * Base64, Hex, GUID, DateTime, TimeSpan, Duration, Decimal Helpers
  * ========================================================================= */
 
-static const char kBase64Table[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static std::string base64_encode(const BYTE *data, size_t len) {
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    size_t i = 0;
-    while (i + 3 <= len) {
-        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
-        out.push_back(kBase64Table[(v >> 18) & 63]);
-        out.push_back(kBase64Table[(v >> 12) & 63]);
-        out.push_back(kBase64Table[(v >> 6) & 63]);
-        out.push_back(kBase64Table[v & 63]);
-        i += 3;
-    }
-    if (i < len) {
-        uint32_t v = (uint32_t)data[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
-        out.push_back(kBase64Table[(v >> 18) & 63]);
-        out.push_back(kBase64Table[(v >> 12) & 63]);
-        out.push_back(i + 1 < len ? kBase64Table[(v >> 6) & 63] : '=');
-        out.push_back('=');
-    }
-    return out;
-}
-
-static int base64_val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-static bool base64_decode(const char *s, size_t len, std::vector<uint8_t> &out) {
-    out.clear();
-    uint32_t buf = 0;
-    int bits = 0;
-    bool padSeen = false;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        if (c == '=') { padSeen = true; continue; }
-        if (padSeen) return false;
-        int v = base64_val(c);
-        if (v < 0) return false;
-        buf = (buf << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t)((buf >> bits) & 0xFFu));
-        }
-    }
-    return true;
-}
-
-static std::string format_guid(const GUID &g) {
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    return std::string(buf);
-}
-
-static int hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static bool parse_hex_u32(const char *s, size_t n, uint32_t *out) {
-    uint32_t v = 0;
-    for (size_t i = 0; i < n; ++i) {
-        int d = hex_digit(s[i]);
-        if (d < 0) return false;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
-    return true;
-}
-
 static bool parse_guid_str(const char *s, size_t len, GUID *g) {
     while (len > 0 && isspace((unsigned char)*s)) { ++s; --len; }
     while (len > 0 && isspace((unsigned char)s[len - 1])) { --len; }
     if (len >= 9 && strncasecmp(s, "urn:uuid:", 9) == 0) { s += 9; len -= 9; }
-    if (len == 38 && s[0] == '{' && s[37] == '}') { ++s; len -= 2; }
-    if (len != 36) return false;
-    if (s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!parse_hex_u32(s, 8, &d1) || !parse_hex_u32(s + 9, 4, &d2) || !parse_hex_u32(s + 14, 4, &d3))
-        return false;
-    g->d1 = d1; g->d2 = (WORD)d2; g->d3 = (WORD)d3;
-    const int pos[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
-    for (int i = 0; i < 8; ++i) {
-        if (!parse_hex_u32(s + pos[i], 2, &b)) return false;
-        g->d4[i] = (BYTE)b;
-    }
-    return true;
+    return tt_guid_parse_a(s, len, g, TT_GUID_BRACES_OPT);
 }
 
 static bool is_leap_year(int y) {
@@ -780,7 +686,7 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
         case WS_XML_TEXT_TYPE_BASE64: {
             const auto *b = (const WS_XML_BASE64_TEXT *)t;
             if (!b->bytes || b->length == 0) return {};
-            return base64_encode(b->bytes, b->length);
+            return tt_base64_encode(b->bytes, b->length);
         }
         case WS_XML_TEXT_TYPE_BOOL:
             return ((const WS_XML_BOOL_TEXT *)t)->value ? "true" : "false";
@@ -820,9 +726,9 @@ static std::string xml_text_to_utf8(const WS_XML_TEXT *t, int depth = 0) {
         case WS_XML_TEXT_TYPE_DECIMAL:
             return format_decimal(((const WS_XML_DECIMAL_TEXT *)t)->value);
         case WS_XML_TEXT_TYPE_GUID:
-            return format_guid(((const WS_XML_GUID_TEXT *)t)->value);
+            return tt_guid_format_a(((const WS_XML_GUID_TEXT *)t)->value, false, false);
         case WS_XML_TEXT_TYPE_UNIQUE_ID:
-            return "urn:uuid:" + format_guid(((const WS_XML_UNIQUE_ID_TEXT *)t)->value);
+            return "urn:uuid:" + tt_guid_format_a(((const WS_XML_UNIQUE_ID_TEXT *)t)->value, false, false);
         case WS_XML_TEXT_TYPE_DATETIME:
             return format_datetime(((const WS_XML_DATETIME_TEXT *)t)->value);
         case WS_XML_TEXT_TYPE_TIMESPAN:
@@ -1082,7 +988,7 @@ static std::string decode_xml_entities(const char *s, size_t len, bool allowInva
             if (ent.size() >= 2 && (ent[1] == 'x' || ent[1] == 'X')) {
                 if (ent.size() < 3) valid = false;
                 for (size_t k = 2; valid && k < ent.size(); ++k) {
-                    int d = hex_digit(ent[k]);
+                    int d = tt_hex_val(static_cast<unsigned char>(ent[k]));
                     if (d < 0) valid = false;
                     else cp = (cp << 4) | (uint32_t)d;
                     if (cp > 0x10FFFFu) valid = false;   /* stop before 32-bit wrap (&#x100000041;) */
@@ -3087,7 +2993,7 @@ HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCoun
                 std::string b64;
                 HRESULT hr = reader_collect_text_utf8(reader, b64, false, error);
                 if (FAILED(hr)) return hr;
-                if (!base64_decode(b64.data(), b64.size(), reader->decodedBytesCache))
+                if (!tt_base64_decode(b64.data(), b64.size(), reader->decodedBytesCache, TT_B64_SKIP_WS | TT_B64_ALLOW_TRUNC))
                     return WS_E_INVALID_FORMAT;
             }
             reader->bytesCacheValid = true;
@@ -3943,7 +3849,7 @@ static HRESULT writer_rebuild_bytes(WS_XML_WRITER *w) {
                     w->outBytes = t->binBytes;
                 } else {
                     std::string s = xml_text_to_utf8(t->pub.text.text);
-                    base64_decode(s.data(), s.size(), w->outBytes);
+                    tt_base64_decode(s.data(), s.size(), w->outBytes, TT_B64_SKIP_WS | TT_B64_ALLOW_TRUNC);
                     if (w->outBytes.size() > maxOut) { w->outBytes.clear(); return WS_E_QUOTA_EXCEEDED; }
                 }
             }

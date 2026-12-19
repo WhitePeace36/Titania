@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include "netlist.h"
@@ -2405,40 +2406,9 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToAlias(const ULONG64 *luid, WCHAR *a
     tt_utf8_to_utf16(i->name.c_str(), -1, alias, need);
     return NO_ERROR_;
 }
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 static bool parse_guid_ascii(const char *s, size_t len, IP_GUID *g)
 {
-    if (len != 38 || s[0] != '{' || s[9] != '-' || s[14] != '-' || s[19] != '-' || s[24] != '-' || s[37] != '}')
-        return false;
-    auto hex_u = [&](size_t off, size_t n, uint32_t *out) -> bool {
-        uint32_t v = 0;
-        for (size_t k = 0; k < n; k++) {
-            int d = hex_nibble(s[off + k]);
-            if (d < 0) return false;
-            v = (v << 4) | (uint32_t)d;
-        }
-        *out = v;
-        return true;
-    };
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!hex_u(1, 8, &d1) || !hex_u(10, 4, &d2) || !hex_u(15, 4, &d3)) return false;
-    IP_GUID tmp = {};
-    tmp.Data1 = d1;
-    tmp.Data2 = (uint16_t)d2;
-    tmp.Data3 = (uint16_t)d3;
-    static const size_t pos[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-    for (int k = 0; k < 8; k++) {
-        if (!hex_u(pos[k], 2, &b)) return false;
-        tmp.Data4[k] = (uint8_t)b;
-    }
-    *g = tmp;
-    return true;
+    return tt_guid_parse_a(s, len, g, TT_GUID_BRACED_ONLY);
 }
 static WINAPI DWORD tt_ConvertGuidToStringA(const IP_GUID *g, char *s, DWORD len)
 {

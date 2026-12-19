@@ -12,7 +12,7 @@
  * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
  */
 #include "proclist.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>

@@ -19,8 +19,8 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include "oleauto.h"
 #include "oaidl.h"

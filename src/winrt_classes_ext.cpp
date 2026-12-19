@@ -10,8 +10,10 @@
  * are never held across guest COM callbacks.
  */
 #include "winrt.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/base64.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
+#include "util/str_conv.h"
 #include "com_server.h"
 #include <algorithm>
 #include <atomic>
@@ -2890,24 +2892,6 @@ struct ICryptographicBufferStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI ConvertBinaryToString(int32_t encoding, IBuffer_ *buffer, HSTRING *value) = 0;
 };
 
-static int hex_nibble(char16_t c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int b64_val(char16_t c)
-{
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
 class CryptographicBufferFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : ICryptographicBufferStatics_ {
@@ -2987,8 +2971,8 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             std::vector<uint8_t> data;
             data.reserve(s.size() / 2);
             for (size_t i = 0; i < s.size(); i += 2) {
-                int hi = hex_nibble(s[i]);
-                int lo = hex_nibble(s[i + 1]);
+                int hi = tt_hex_val(s[i]);
+                int lo = tt_hex_val(s[i + 1]);
                 if (hi < 0 || lo < 0) return E_INVALIDARG;
                 data.push_back((uint8_t)((hi << 4) | lo));
             }
@@ -3019,34 +3003,10 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)buffer)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
-            std::u16string clean;
-            clean.reserve(s.size());
-            for (char16_t c : s) {
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-                clean.push_back(c);
-            }
-            if (clean.empty()) return S_OK;   /* *buffer already NULL (Win26100) */
             constexpr HRESULT NTE_BAD_DATA_ = (HRESULT)0x80090005;
-            if ((clean.size() & 3u) == 1u) return NTE_BAD_DATA_;
             std::vector<uint8_t> data;
-            data.reserve(((clean.size() + 3) / 4) * 3);
-            for (size_t i = 0; i < clean.size(); i += 4) {
-                size_t avail = clean.size() - i;
-                int v0 = b64_val(clean[i]);
-                int v1 = b64_val(clean[i + 1]);
-                if (v0 < 0 || v1 < 0) return NTE_BAD_DATA_;
-                bool p2 = (avail < 3) || (avail == 4 && clean[i + 2] == '=');
-                bool p3 = (avail < 4) || (avail == 4 && clean[i + 3] == '=');
-                if (p2 && !p3) return NTE_BAD_DATA_;
-                if ((p2 || p3) && i + avail != clean.size()) return NTE_BAD_DATA_;
-                int v2 = p2 ? 0 : b64_val(clean[i + 2]);
-                int v3 = p3 ? 0 : b64_val(clean[i + 3]);
-                if (v2 < 0 || v3 < 0) return NTE_BAD_DATA_;
-                uint32_t triple = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
-                data.push_back((uint8_t)((triple >> 16) & 0xFF));
-                if (!p2) data.push_back((uint8_t)((triple >> 8) & 0xFF));
-                if (!p3) data.push_back((uint8_t)(triple & 0xFF));
-            }
+            if (!tt_base64_decode_u16(s.data(), s.size(), data, TT_B64_SKIP_WS)) return NTE_BAD_DATA_;
+            if (data.empty()) return S_OK;   /* *buffer already NULL (Win26100) */
             auto *b = BufferImpl::make(data);
             if (!b) return E_OUTOFMEMORY;
             *buffer = b;
@@ -3060,20 +3020,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             std::vector<uint8_t> data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
-            static const char16_t tbl[] = u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            std::u16string out;
-            out.reserve(((data.size() + 2) / 3) * 4);
-            for (size_t i = 0; i < data.size(); i += 3) {
-                uint32_t a = data[i];
-                uint32_t b = (i + 1 < data.size()) ? data[i + 1] : 0;
-                uint32_t c = (i + 2 < data.size()) ? data[i + 2] : 0;
-                uint32_t triple = (a << 16) | (b << 8) | c;
-                out.push_back(tbl[(triple >> 18) & 0x3F]);
-                out.push_back(tbl[(triple >> 12) & 0x3F]);
-                out.push_back((i + 1 < data.size()) ? tbl[(triple >> 6) & 0x3F] : u'=');
-                out.push_back((i + 2 < data.size()) ? tbl[triple & 0x3F] : u'=');
-            }
-            return make_hstring_u16_out(out, value);
+            return make_hstring_u16_out(tt_base64_encode_u16(data.data(), data.size()), value);
         }
         HRESULT WINAPI ConvertStringToBinary(HSTRING value, int32_t encoding, IBuffer_ **buffer) override
         {
@@ -5517,13 +5464,6 @@ struct JsonU16Parser {
         while (pos < s.size() && (s[pos] == u' ' || s[pos] == u'\t' || s[pos] == u'\r' || s[pos] == u'\n'))
             pos++;
     }
-    static int hex_val(char16_t c)
-    {
-        if (c >= u'0' && c <= u'9') return c - u'0';
-        if (c >= u'a' && c <= u'f') return 10 + (c - u'a');
-        if (c >= u'A' && c <= u'F') return 10 + (c - u'A');
-        return -1;
-    }
     HRESULT parse_string(std::u16string &out)
     {
         out.clear();
@@ -5549,7 +5489,7 @@ struct JsonU16Parser {
                     if (pos + 4 > s.size()) return WEB_E_INVALID_JSON_STRING_;
                     uint16_t code = 0;
                     for (int k = 0; k < 4; ++k) {
-                        int hv = hex_val(s[pos++]);
+                        int hv = tt_hex_val(s[pos++]);
                         if (hv < 0) return WEB_E_INVALID_JSON_STRING_;
                         code = (uint16_t)((code << 4) | hv);
                     }
@@ -10894,13 +10834,6 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
             return S_OK;
         }
     } it_;
-    static int hex_val(char16_t c)
-    {
-        if (c >= u'0' && c <= u'9') return c - u'0';
-        if (c >= u'a' && c <= u'f') return 10 + (c - u'a');
-        if (c >= u'A' && c <= u'F') return 10 + (c - u'A');
-        return -1;
-    }
     static std::u16string form_decode(const std::u16string &s)
     {
         std::string utf8;
@@ -10910,7 +10843,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
             if (c == u'+') {
                 utf8.push_back(' ');
             } else if (c == u'%' && i + 2 < s.size()) {
-                int h1 = hex_val(s[i + 1]), h2 = hex_val(s[i + 2]);
+                int h1 = tt_hex_val(s[i + 1]), h2 = tt_hex_val(s[i + 2]);
                 if (h1 >= 0 && h2 >= 0) {
                     utf8.push_back((char)((h1 << 4) | h2));
                     i += 2;

@@ -17,8 +17,8 @@
  * strict guest pointer probing, and zero raw long/unsigned long in ABI signatures.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"

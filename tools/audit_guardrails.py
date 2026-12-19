@@ -518,6 +518,7 @@ def collect_source_files(root: str) -> List[Tuple[str, str]]:
     patterns = [
         os.path.join(root, "src", "*.cpp"),
         os.path.join(root, "src", "*.h"),
+        os.path.join(root, "src", "util", "*.h"),
         os.path.join(root, "src", "*.inc"),
         os.path.join(root, "include", "*.h"),
     ]

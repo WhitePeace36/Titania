@@ -1488,6 +1488,7 @@ static void *export_target(void *p)
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
     if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
+    if (!memcmp(p, "\x48\x83\xEC\x28\x85\xC9", 6)) return p;       /* kernel32!BaseThreadInitThunk body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\xFC\x48\x8B\x05", 4) && ((BYTE *)p)[0x29] == 0xE8) return p; /* ntdll!KiUserExceptionDispatcher */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&

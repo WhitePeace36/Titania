@@ -3,6 +3,7 @@
  * (WinVerifyTrust), base64/hex strings (CryptBinaryToString, CryptStringToBinary), DPAPI.
  */
 #include "crypt_int.h"
+#include "util/guid.h"
 #include "msi.h"
 #include <algorithm>
 #include <errno.h>
@@ -163,7 +164,7 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
     return TRUE;
 }
 inline bool is_hex_sep(unsigned char c) { return c == '-' || c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-inline int hex_val(unsigned char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
+inline int hex_val(unsigned char c) { return tt_hex_val(c); }
 BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
     if (skip) *skip = 0;

@@ -7,8 +7,8 @@
  * via security_internal.h.
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "fingerprint.h"
 #include "security_internal.h"
 #include <algorithm>

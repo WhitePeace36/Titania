@@ -28,7 +28,7 @@
  * always vtable-probed and NEVER invoked while holding any mutex.
  */
 #include "mf_dxva_ifaces.h"
-#include "guest_probe.h"
+#include "util/guest_probe.h"
 #include "mf_attr.h"
 #include <ctype.h>
 #include <limits.h>

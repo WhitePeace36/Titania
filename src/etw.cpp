@@ -8,7 +8,7 @@
  * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include "com.h"
 #include "etw_int.h"
 #include "security_internal.h"

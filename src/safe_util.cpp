@@ -6,7 +6,7 @@
  *   - tt_nt_timeout_to_rel_ns / tt_nt_timeout_to_ms: overflow-safe single-clock NT timeout conversion
  */
 #include "titania.h"
-#include "filetime_util.h"
+#include "util/filetime.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

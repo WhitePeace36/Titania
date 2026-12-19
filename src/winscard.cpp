@@ -8,8 +8,8 @@
  * SCARD_IO_REQUEST data globals (g_rgSCardT0Pci, g_rgSCardT1Pci, g_rgSCardRawPci).
  */
 #include "titania.h"
-#include "guest_probe.h"
-#include "str_conv.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "com.h"
 
 #include <errno.h>
