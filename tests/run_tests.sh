@@ -2711,15 +2711,20 @@ run "wave_1265_vp_jmp_chain_diag (Wave 1265/1267: TITANIA_DEBUG>=1 trace_vp_exec
     grep -qE "  vp sleep-chain\[0\] hop\[3\] 0x[0-9a-f]+ \(0x[0-9a-f]+, (5|3) B\): (4883c428c3|c20400)$" w1265_1_$$.log || ok=0
     grep -qE "  vp sleep-chain\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 4 B\): 31c07405 -> jcc taken=0x[0-9a-f]+ \(0x[0-9a-f]+\) fall=0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
     grep -qE "  vp sleep-chain\[0\] hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): e9f7ffffff -> jmp 0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
+    grep -qE "  vp sleep-chain\[0\] br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, (5|3) B\): (4883c428c3|c20400)$" w1265_1_$$.log || ok=0
     grep -qE "  vp sleep-chain\[1\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 3 B\): 90eb04 -> jmp 0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
     grep -qE "  vp sleep-chain\[1\] hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, (5|3) B\): (4883c428c3|c20400)$" w1265_1_$$.log || ok=0
     if echo "$o1" | grep -q "^WAVE_1265 OK x64$"; then
         grep -qE "  vp sleep-chain\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 46 B\): 488b05[0-9a-f]+ rip\[0x[0-9a-f]+\]=0x1122334455667788$" w1265_1_$$.log || ok=0
         if grep -q "dead0000beef0001" w1265_1_$$.log; then ok=0; fi
         grep -qE "  vp sleep-chain\[0\] hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 4 B\): ff6424f8$" w1265_1_$$.log || ok=0
-        grep -qE "  vp sleep-chain\[0\] arm\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 3 B\): 90eb04 -> jmp 0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
-        grep -qE "  vp sleep-chain\[0\] arm\[0\] hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 6 B\): 4883c4205dc3$" w1265_1_$$.log || ok=0
-        grep -qE "  vp sleep-chain\[0\] arm\[1\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 8 B\): 90904883c4205dc3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 8 B\): 90904883c4205dc3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[1\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 3 B\): 90eb04 -> jmp 0x[0-9a-f]+ \(0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[1\] d=1 hop\[1\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 6 B\): 4883c4205dc3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 48 B\): 488b05[0-9a-f]+c3 rip\[0x[0-9a-f]+\]=0x[0-9a-f]+\(kernel32\.dll\+0x[0-9a-f]+\)$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[0\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 16 B\): 5048b9[0-9a-f]+48890c24c3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[1\] d=1 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 8 B\): 9090904883c428c3$" w1265_1_$$.log || ok=0
+        grep -qE "  vp sleep-chain\[0\] br\[2\] d=2 hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 6 B\): 904883c428c3$" w1265_1_$$.log || ok=0
     else
         grep -qE "  vp sleep-chain\[0\] hop\[0\] 0x[0-9a-f]+ \(0x[0-9a-f]+, 5 B\): 9090c20400$" w1265_1_$$.log || ok=0
     fi

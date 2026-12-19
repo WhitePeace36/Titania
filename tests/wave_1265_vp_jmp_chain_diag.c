@@ -1,6 +1,6 @@
-/* Wave 1265 + Wave 1267: TITANIA_DEBUG>=1 trace_vp_exec basic-block jump-chain,
- * x64 RIP-relative annotation (PAGE_GUARD-safe), movabs + indirect jmp branch arms,
- * and distinct[1] second-most-recent Sleep chain regression test (x64 + i386):
+/* Wave 1265 + Wave 1267 + diag-vp-ret-bfs: TITANIA_DEBUG>=1 trace_vp_exec basic-block
+ * jump-chain, multi-level BFS across JCC + movabs+(indirect-jmp|ret 0xC3), x64 RIP-relative
+ * annotation (PAGE_GUARD-safe + module symbol resolution), and distinct[1] regression test:
  *  1. Dynamic RX trampoline calls Sleep(0) then follows:
  *       hop0: nop; jmp rel32 hop1
  *       hop1: nop; mov eax, 0x90c3ebe9 (embedded e9/eb/c3 in imm32); mov eax, [rsp/esp]; jmp rel8 hop2
@@ -197,6 +197,79 @@ static DWORD WINAPI worker_rip_branch_and_distinct(LPVOID arg)
     return ok ? 0 : 5;
 }
 
+#ifdef _WIN64
+static DWORD WINAPI worker_ret_bfs_and_rip_sym(LPVOID arg)
+{
+    uintptr_t sleep_addr = (uintptr_t)arg;
+    uint8_t *code_pg = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint8_t *target = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!code_pg || !target) return 1;
+
+    uint8_t *sym_slot = code_pg + 0x800;
+    uint64_t sym_val = (uint64_t)sleep_addr;
+    memcpy(sym_slot, &sym_val, sizeof sym_val);
+
+    uint8_t *armA = code_pg + 0x300;
+    static const uint8_t armA_code[8] = {
+        0x90, 0x90, 0x90,                           /* nop; nop; nop */
+        0x48, 0x83, 0xC4, 0x28, 0xC3                /* add rsp, 0x28; ret */
+    };
+    memcpy(armA, armA_code, sizeof armA_code);
+
+    uint8_t *armB2 = code_pg + 0x380;
+    static const uint8_t armB2_code[6] = {
+        0x90,                                       /* nop */
+        0x48, 0x83, 0xC4, 0x28, 0xC3                /* add rsp, 0x28; ret */
+    };
+    memcpy(armB2, armB2_code, sizeof armB2_code);
+
+    /* armB (d=1): nested 2nd-level movabs + ret -> armB2 (d=2) */
+    uint8_t *armB = code_pg + 0x340;
+    uintptr_t b2_addr = (uintptr_t)armB2;
+    armB[0] = 0x50;                                 /* push rax */
+    armB[1] = 0x48; armB[2] = 0xB9;                 /* movabs rcx, armB2 */
+    memcpy(armB + 3, &b2_addr, 8);
+    armB[11] = 0x48; armB[12] = 0x89; armB[13] = 0x0C; armB[14] = 0x24; /* mov [rsp], rcx */
+    armB[15] = 0xC3;                                /* ret */
+
+    /* site: Sleep(0) -> mov rax, [rip+sym_slot]; push rbp; movabs rbp, armA;
+     * xchg [rsp], rbp; movabs rcx, armB; mov rdx, [rsp]; test rax, rax;
+     * cmovne rdx, rcx; mov [rsp], rdx; ret (48 B) */
+    uint8_t *site = code_pg + 0x100;
+    size_t call_len = write_call_sleep(site, sleep_addr);
+    uint8_t *p = site + call_len;
+    p[0] = 0x48; p[1] = 0x8B; p[2] = 0x05;
+    int32_t d_sym = (int32_t)((intptr_t)sym_slot - (intptr_t)(p + 7));
+    memcpy(p + 3, &d_sym, 4);
+    p += 7;
+    p[0] = 0x55;                                    /* push rbp */
+    p += 1;
+    uintptr_t a_addr = (uintptr_t)armA, b_addr = (uintptr_t)armB;
+    p[0] = 0x48; p[1] = 0xBD; memcpy(p + 2, &a_addr, 8); p += 10; /* movabs rbp, armA */
+    p[0] = 0x48; p[1] = 0x87; p[2] = 0x2C; p[3] = 0x24; p += 4;   /* xchg [rsp], rbp */
+    p[0] = 0x48; p[1] = 0xB9; memcpy(p + 2, &b_addr, 8); p += 10; /* movabs rcx, armB */
+    static const uint8_t tail[16] = {
+        0x48, 0x8B, 0x14, 0x24,                     /* mov rdx, [rsp] */
+        0x48, 0x85, 0xC0,                           /* test rax, rax */
+        0x48, 0x0F, 0x45, 0xD1,                     /* cmovne rdx, rcx */
+        0x48, 0x89, 0x14, 0x24,                     /* mov [rsp], rdx */
+        0xC3                                        /* ret */
+    };
+    memcpy(p, tail, sizeof tail);
+
+    DWORD oldp = 0;
+    if (!VirtualProtect(code_pg, 0x1000, PAGE_EXECUTE_READ, &oldp)) return 2;
+    uint64_t got_val = ((dyn_sleep_u64_t)(void *)site)(0);
+    if (got_val != sym_val) return 3;
+
+    memset(target, 0x90, 0x100);
+    BOOL ok = VirtualProtect(target, 0x1000, PAGE_EXECUTE_READWRITE, &oldp);
+    VirtualFree(target, 0, MEM_RELEASE);
+    VirtualFree(code_pg, 0, MEM_RELEASE);
+    return ok ? 0 : 4;
+}
+#endif
+
 int main(void)
 {
     uintptr_t sleep_addr = (uintptr_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
@@ -274,6 +347,20 @@ int main(void)
     GetExitCodeThread(th2, &ec);
     CloseHandle(th2);
     if (ec != 0) { printf("FAIL: worker 2 ec=%lu\n", (unsigned long)ec); return 1; }
+
+#ifdef _WIN64
+    HANDLE th3 = CreateThread(NULL, 0, worker_ret_bfs_and_rip_sym, (LPVOID)sleep_addr, 0, NULL);
+    if (!th3) { printf("FAIL: CreateThread 3\n"); return 1; }
+    if (WaitForSingleObject(th3, 10000) != WAIT_OBJECT_0) {
+        printf("FAIL: worker 3 timeout\n");
+        CloseHandle(th3);
+        return 1;
+    }
+    ec = 99;
+    GetExitCodeThread(th3, &ec);
+    CloseHandle(th3);
+    if (ec != 0) { printf("FAIL: worker 3 ec=%lu\n", (unsigned long)ec); return 1; }
+#endif
 
 #ifdef _WIN64
     printf("WAVE_1265 OK x64\n");

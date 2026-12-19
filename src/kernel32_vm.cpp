@@ -3187,7 +3187,7 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
 }
 /* Minimal x86/x64 instruction length & branch decoder for TITANIA_DEBUG trace_vp_exec jump chains.
  * shortcut: covers common ALU/MOV/LEA/CMP/TEST/PUSH/POP/NOP/SSE/JMP/JCC/CALL/RET opcodes; stops cleanly on VEX/x87/exotic ops. */
-enum : uint8_t { VP_DEC_NORM = 0, VP_DEC_JMP = 1, VP_DEC_JCC = 2, VP_DEC_TERM = 3, VP_DEC_MORE = 4, VP_DEC_UNK = 5, VP_DEC_IND_JMP = 6 };
+enum : uint8_t { VP_DEC_NORM = 0, VP_DEC_JMP = 1, VP_DEC_JCC = 2, VP_DEC_TERM = 3, VP_DEC_MORE = 4, VP_DEC_UNK = 5, VP_DEC_IND_JMP = 6, VP_DEC_RET = 7 };
 struct vp_dec_info {
     int64_t rel;
 #ifdef __x86_64__
@@ -3335,7 +3335,9 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
 #endif
     } else if (op == 0xC2u || op == 0xCAu) {
         kind = VP_DEC_TERM; imm = 2u;
-    } else if (op == 0xC3u || op == 0xCBu || op == 0xCCu) {
+    } else if (op == 0xC3u) {
+        kind = VP_DEC_RET;
+    } else if (op == 0xCBu || op == 0xCCu) {
         kind = VP_DEC_TERM;
     } else if (op == 0xE8u) {
         if (op16) return VP_DEC_UNK;
@@ -3641,23 +3643,35 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 };
 #endif
                 int total_hops = 0;
-                const int MAX_TOTAL_HOPS = 64;
+                const int MAX_TOTAL_HOPS = 112;
+                const int MAX_DEPTH = 6;
                 for (int s = 0; s < ndist && total_hops < MAX_TOTAL_HOPS; s++) {
-                    uintptr_t visited[64];
+                    uintptr_t visited[128];
                     int nvis = 0;
-                    int s_limit = (s == 0 && ndist > 1) ? 48 : MAX_TOTAL_HOPS;
-                    auto walk_chain = [&](uintptr_t start_pc, int max_hops, int arm,
-                                          uintptr_t *movabs_out, int *nmovabs_out) -> uint8_t {
-#ifndef __x86_64__
-                        (void)movabs_out;
-                        (void)nmovabs_out;
-#endif
+                    int s_limit = total_hops + (s == 0 ? 96 : 16);
+                    if (s_limit > MAX_TOTAL_HOPS) s_limit = MAX_TOTAL_HOPS;
+                    struct wl_item { uintptr_t pc; int depth; };
+                    wl_item wl[32];
+                    int wl_head = 0, wl_tail = 0;
+                    auto is_visited = [&](uintptr_t p) -> bool {
+                        for (int v = 0; v < nvis; v++) if (visited[v] == p) return true;
+                        return false;
+                    };
+                    auto enq = [&](uintptr_t pc, int depth) {
+                        if (!pc || depth > MAX_DEPTH || wl_tail >= 32 || !is_guest_code((const void *)pc)) return;
+                        if (is_visited(pc)) return;
+                        for (int q = wl_head; q < wl_tail; q++) if (wl[q].pc == pc) return;
+                        wl[wl_tail++] = { pc, depth };
+                    };
+                    auto walk_chain = [&](uintptr_t start_pc, int max_hops, int br, int depth) {
                         uintptr_t cur = start_pc;
                         uint8_t last_stop = VP_DEC_NORM;
+#ifdef __x86_64__
+                        uintptr_t movabs_tgts[2] = {};
+                        int nmovabs = 0;
+#endif
                         for (int hop = 0; hop < max_hops && total_hops < s_limit && cur; hop++) {
-                            bool seen = false;
-                            for (int v = 0; v < nvis; v++) if (visited[v] == cur) { seen = true; break; }
-                            if (seen || nvis >= 64 || !is_guest_code((const void *)cur)) break;
+                            if (is_visited(cur) || nvis >= 128 || !is_guest_code((const void *)cur)) break;
                             unsigned char blk[48];
                             uintptr_t bbase = 0;
                             size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
@@ -3667,7 +3681,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                             size_t pos = 0;
                             uint8_t stop_kind = VP_DEC_NORM;
                             uintptr_t next = 0, jcc_taken = 0;
-                            char rip_ann[128];
+                            char rip_ann[256];
                             rip_ann[0] = '\0';
 #ifdef __x86_64__
                             size_t rpos = 0;
@@ -3693,19 +3707,28 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                     uintptr_t raddr = fall + (uintptr_t)(intptr_t)d.rip_disp;
                                     uint64_t rval = 0;
                                     if (safe_read_u64(raddr, &rval)) {
-                                        int w = snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
-                                                         " rip[0x%lx]=0x%lx", (unsigned long)raddr, (unsigned long)rval);
-                                        if (w > 0 && rpos + (size_t)w < sizeof rip_ann) rpos += (size_t)w;
+                                        char sym[96];
+                                        sym[0] = '\0';
+                                        if (rval >= 0x10000u)
+                                            tt_code_name((const void *)(uintptr_t)rval, sym, sizeof sym);
+                                        int w = (sym[0] && strchr(sym, '+'))
+                                            ? snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                       " rip[0x%lx]=0x%lx(%s)", (unsigned long)raddr, (unsigned long)rval, sym)
+                                            : snprintf(rip_ann + rpos, sizeof rip_ann - rpos,
+                                                       " rip[0x%lx]=0x%lx", (unsigned long)raddr, (unsigned long)rval);
+                                        if (w > 0) {
+                                            size_t rem = sizeof rip_ann - rpos;
+                                            rpos += ((size_t)w < rem) ? (size_t)w : (rem - 1);
+                                        }
                                         nrip++;
                                     }
                                 }
-                                if (d.has_movabs && movabs_out && nmovabs_out) {
+                                if (d.has_movabs) {
                                     uintptr_t mv = (uintptr_t)d.movabs_imm;
                                     if (is_guest_code((const void *)mv)) {
-                                        int nm = *nmovabs_out;
-                                        if (nm == 0) { movabs_out[0] = mv; *nmovabs_out = 1; }
-                                        else if (nm == 1) { if (movabs_out[0] != mv) { movabs_out[1] = mv; *nmovabs_out = 2; } }
-                                        else if (movabs_out[1] != mv) { movabs_out[0] = movabs_out[1]; movabs_out[1] = mv; }
+                                        if (nmovabs == 0) { movabs_tgts[0] = mv; nmovabs = 1; }
+                                        else if (nmovabs == 1) { if (movabs_tgts[0] != mv) { movabs_tgts[1] = mv; nmovabs = 2; } }
+                                        else if (movabs_tgts[1] != mv) { movabs_tgts[0] = movabs_tgts[1]; movabs_tgts[1] = mv; }
                                     }
                                 }
 #endif
@@ -3722,9 +3745,9 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                             }
                             if (stop_kind == VP_DEC_NORM && pos == got)
                                 next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
-                            char pfx[48], cnm[96], hex[sizeof blk * 2 + 1];
-                            if (arm < 0) snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] hop[%d]", s, hop);
-                            else snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] arm[%d] hop[%d]", s, arm, hop);
+                            char pfx[64], cnm[96], hex[sizeof blk * 2 + 1];
+                            if (br < 0) snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] hop[%d]", s, hop);
+                            else snprintf(pfx, sizeof pfx, "vp sleep-chain[%d] br[%d] d=%d hop[%d]", s, br, depth, hop);
                             tt_code_name((const void *)cur, cnm, sizeof cnm);
                             for (size_t k = 0; k < pos; k++) {
                                 hex[k * 2] = hx[blk[k] >> 4];
@@ -3742,6 +3765,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                 tt_code_name((const void *)next, fnm, sizeof fnm);
                                 tt_log("  %s %s (0x%lx, %zu B): %s -> jcc taken=%s (0x%lx) fall=%s (0x%lx)%s\n",
                                        pfx, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)jcc_taken, fnm, (unsigned long)next, rip_ann);
+                                enq(jcc_taken, depth + 1);
                             } else {
                                 tt_log("  %s %s (0x%lx, %zu B): %s%s\n",
                                        pfx, cnm, (unsigned long)cur, pos, hex, rip_ann);
@@ -3749,25 +3773,24 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                             last_stop = stop_kind;
                             cur = next;
                         }
-                        return last_stop;
-                    };
-                    uintptr_t movabs_tgts[2] = {};
-                    int nmovabs = 0;
-                    uint8_t end_kind = walk_chain((uintptr_t)distinct[s], s == 0 ? 32 : 16, -1, movabs_tgts, &nmovabs);
 #ifdef __x86_64__
-                    if (end_kind == VP_DEC_IND_JMP && nmovabs > 0) {
-                        for (int a = 0; a < nmovabs && total_hops < s_limit; a++) {
-                            int rem = s_limit - total_hops;
-                            int amax = rem / (nmovabs - a);
-                            if (amax > 16) amax = 16;
-                            if (amax > 0) walk_chain(movabs_tgts[a], amax, a, nullptr, nullptr);
+                        if ((last_stop == VP_DEC_IND_JMP || last_stop == VP_DEC_RET) && nmovabs > 0) {
+                            for (int a = nmovabs; a > 0; a--)
+                                enq(movabs_tgts[a - 1], depth + 1);
                         }
-                    }
 #else
-                    (void)end_kind;
-                    (void)movabs_tgts;
-                    (void)nmovabs;
+                        (void)last_stop;
 #endif
+                    };
+                    walk_chain((uintptr_t)distinct[s], s == 0 ? 32 : 16, -1, 0);
+                    int br = 0;
+                    while (wl_head < wl_tail && total_hops < s_limit) {
+                        wl_item it = wl[wl_head++];
+                        if (is_visited(it.pc)) continue;
+                        int before = total_hops;
+                        walk_chain(it.pc, 16, br, it.depth);
+                        if (total_hops > before) br++;
+                    }
                 }
             }
             uintptr_t gsp = sp;
