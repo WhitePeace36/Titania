@@ -2715,6 +2715,7 @@ run "wave_1265_vp_jmp_chain_diag (Wave 1265: TITANIA_DEBUG>=1 trace_vp_exec basi
     if [ "$ok" = 1 ]; then echo "WAVE_1265_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1265_0_$$.log w1265_1_$$.log 2>/dev/null; fi
     rm -f w1265_0_$$.log w1265_1_$$.log
 '
+run "wave_1266_wmi_storage_dg (Wave 1266: WMI DeviceGuard, Storage MSFT_Partition/MSFT_PhysicalDisk, Win32_PageFileUsage, honest Win32_Tpm)" "WAVE_1266_WMI_STORAGE_DG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1266_wmi_storage_dg.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

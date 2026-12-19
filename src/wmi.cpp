@@ -15,6 +15,7 @@
  */
 #include "wmi_internal.h"
 #include "util/filetime.h"
+#include "util/str_conv.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
@@ -258,6 +259,8 @@ static const char *primary_key_prop(const std::string &cls)
     if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
         ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
         return "InstanceName";
+    if (ieq(cls, "Win32_DeviceGuard")) return "InstanceIdentifier";
+    if (ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return "ObjectId";
     return nullptr;
 }
 
@@ -288,6 +291,8 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
     if (ieq(cls, "Win32_DiskDriveToDiskPartition") || ieq(cls, "Win32_LogicalDiskToPartition"))
         return ieq(name, "Antecedent") || ieq(name, "Dependent");
     if (ieq(cls, "Win32_NetworkAdapterSetting")) return ieq(name, "Element") || ieq(name, "Setting");
+    if (ieq(cls, "Win32_DeviceGuard")) return ieq(name, "InstanceIdentifier");
+    if (ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return ieq(name, "ObjectId");
     return false;
 }
 
@@ -1533,10 +1538,34 @@ static void collect(const std::string &cls, std::vector<object> &out)
                     if (ai && ci && ai->n == ci->n) emit_assoc("Win32_NetworkAdapterSetting", "Element", a, "Setting", c);
                 }
         }
+    } else if (ieq(cls, "Win32_PageFileUsage")) {
+        struct sysinfo si = {};
+        unsigned long long alloc_mb = 256, used_mb = 0;
+        if (sysinfo(&si) == 0 && si.totalswap > 0) {
+            unsigned long long unit = si.mem_unit ? (unsigned long long)si.mem_unit : 1ull;
+            unsigned long long stot = (unsigned long long)si.totalswap * unit;
+            unsigned long long sfree = (unsigned long long)si.freeswap * unit;
+            unsigned long long sused = stot > sfree ? stot - sfree : 0;
+            alloc_mb = stot >> 20;
+            if (!alloc_mb) alloc_mb = 1;
+            if (alloc_mb > 0xFFFFFFFFull) alloc_mb = 0xFFFFFFFFull;
+            used_mb = sused >> 20;
+            if (used_mb > alloc_mb) used_mb = alloc_mb;
+        }
+        object o; o.cls = "Win32_PageFileUsage";
+        add_s(o, "Name", "C:\\pagefile.sys");
+        add_s(o, "Caption", "C:\\pagefile.sys");
+        add_s(o, "Description", "C:\\pagefile.sys");
+        add_i(o, "AllocatedBaseSize", (long long)alloc_mb, CIM_UINT32);
+        add_i(o, "CurrentUsage", (long long)used_mb, CIM_UINT32);
+        add_i(o, "PeakUsage", (long long)used_mb, CIM_UINT32);
+        add_b(o, "TempPageFile", false);
+        add_s(o, "Status", "OK");
+        out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
-               ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||
+               ieq(cls, "Win32_UserAccount") ||
                ieq(cls, "Win32_CacheMemory") || ieq(cls, "Win32_DisplayControllerConfiguration") ||
                ieq(cls, "SoftwareLicensingProduct") ||
                ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory")) {
@@ -1597,6 +1626,202 @@ static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
     }
     if (ieq(cls, "MSAcpi_ThermalZoneTemperature")) return true;
     return false;
+}
+
+static bool collect_deviceguard_ns(const std::string &cls, std::vector<object> &out)
+{
+    if (!ieq(cls, "Win32_DeviceGuard")) return false;
+    object o; o.cls = "Win32_DeviceGuard";
+    add_s(o, "InstanceIdentifier", machine_uuid());
+    add_s(o, "Version", "1.0");
+    add_i(o, "VirtualizationBasedSecurityStatus", 0, CIM_UINT32);
+    add_i32_arr(o, "RequiredSecurityProperties", {}, CIM_UINT32 | CIM_FLAG_ARRAY);
+    add_i32_arr(o, "AvailableSecurityProperties", {}, CIM_UINT32 | CIM_FLAG_ARRAY);
+    add_i32_arr(o, "SecurityServicesConfigured", {}, CIM_UINT32 | CIM_FLAG_ARRAY);
+    add_i32_arr(o, "SecurityServicesRunning", {}, CIM_UINT32 | CIM_FLAG_ARRAY);
+    add_i(o, "UsermodeCodeIntegrityPolicyEnforcementStatus", 0, CIM_UINT32);
+    add_i(o, "CodeIntegrityPolicyEnforcementStatus", 0, CIM_UINT32);
+    out.push_back(std::move(o));
+    return true;
+}
+
+static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
+{
+    if (ieq(cls, "MSFT_PhysicalDisk")) {
+        auto emit_disk = [&](int num, const std::string &model, const std::string &vendor, const std::string &serial,
+                             const std::string &fw, unsigned long long size, unsigned lsec, unsigned psec,
+                             int bus, int media) {
+            std::string id = std::to_string(num);
+            object o; o.cls = "MSFT_PhysicalDisk";
+            add_s(o, "ObjectId", "PD:" + id);
+            add_s(o, "DeviceId", id);
+            add_s(o, "FriendlyName", model);
+            add_s(o, "Model", model);
+            if (!vendor.empty()) add_s(o, "Manufacturer", vendor);
+            else add_null(o, "Manufacturer", CIM_STRING);
+            add_s(o, "SerialNumber", serial);
+            add_s(o, "FirmwareVersion", fw.empty() ? "1.0" : fw);
+            add_s(o, "UniqueId", !serial.empty() ? serial : id);
+            add_u64(o, "Size", size);
+            add_u64(o, "AllocatedSize", size);
+            add_u64(o, "LogicalSectorSize", lsec);
+            add_u64(o, "PhysicalSectorSize", psec);
+            add_i(o, "MediaType", media, CIM_UINT16);
+            add_i(o, "BusType", bus, CIM_UINT16);
+            add_i(o, "HealthStatus", 0, CIM_UINT16);
+            add_u16_arr(o, "OperationalStatus", { 2 });
+            add_i(o, "Usage", 1, CIM_UINT16);
+            add_u16_arr(o, "SupportedUsages", { 1 });
+            add_i(o, "SpindleSpeed", media == 3 ? 7200 : 0, CIM_UINT32);
+            add_b(o, "CanPool", false);
+            add_b(o, "IsPartial", false);
+            add_null(o, "CannotPoolReason", CIM_UINT16 | CIM_FLAG_ARRAY);
+            add_null(o, "Description", CIM_STRING);
+            add_null(o, "EnclosureNumber", CIM_UINT16);
+            add_null(o, "IsIndicationEnabled", CIM_BOOLEAN);
+            add_null(o, "OtherCannotPoolReasonDescription", CIM_STRING);
+            add_null(o, "PartNumber", CIM_STRING);
+            add_null(o, "PhysicalLocation", CIM_STRING);
+            add_null(o, "SlotNumber", CIM_UINT16);
+            add_null(o, "SoftwareVersion", CIM_STRING);
+            out.push_back(std::move(o));
+        };
+        std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
+        if (!disks.empty()) {
+            for (const tt_fp::disk &dk : disks) {
+                std::string base = "/sys/block/" + dk.name;
+                std::string rot = tt_fp::read_line(base + "/queue/rotational");
+                int media = (dk.nvme || rot == "0") ? 4 : (rot == "1" ? 3 : 0);
+                unsigned lsec = dk.sector ? dk.sector : 512u;
+                unsigned psec = (unsigned)atoi(tt_fp::read_line(base + "/queue/physical_block_size").c_str());
+                if (psec < lsec || psec > 65536 || (psec & (psec - 1))) psec = lsec;
+                unsigned long long sz = dk.size;
+                if (!sz) {
+                    struct statvfs stv = {};
+                    if (char *root = tt_win_to_unix("C:\\")) { statvfs(root, &stv); free(root); }
+                    sz = (unsigned long long)stv.f_blocks * stv.f_frsize;
+                }
+                emit_disk(dk.number, dk.model, dk.vendor, dk.serial, dk.firmware, sz, lsec, psec, dk.bus, media);
+            }
+        } else {
+            struct statvfs stv = {};
+            if (char *root = tt_win_to_unix("C:\\")) { statvfs(root, &stv); free(root); }
+            unsigned long long sz = (unsigned long long)stv.f_blocks * stv.f_frsize;
+            emit_disk(0, "Virtual Disk", "", hexs(machine_hash("disk0"), 8), "1.0", sz, 512, 4096, 0, 0);
+        }
+        return true;
+    }
+    if (ieq(cls, "MSFT_Partition")) {
+        typedef DWORD (WINAPI *gld_t)(void);
+        gld_t gld = (gld_t)tt_builtin_lookup("kernel32", "GetLogicalDrives");
+        DWORD mask = gld ? gld() : ((1u << ('C' - 'A')) | (1u << ('Z' - 'A')));
+        std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
+        int fallback_disk = !disks.empty() ? disks[0].number : 0;
+        unsigned next_part = 1;
+        for (int i = 0; i < 26; i++) {
+            if (!(mask & (1u << i))) continue;
+            char letter = (char)('A' + i);
+            char wroot[4] = { letter, ':', '\\', 0 };
+            char *root = tt_win_to_unix(wroot);
+            if (!root) continue;
+            struct statvfs stv = {};
+            statvfs(root, &stv);
+            unsigned long long ext_start = 0, ext_len = 0;
+            unsigned ext_part = 0;
+            int dnum = tt_fp::volume_extent(root, &ext_start, &ext_len, &ext_part);
+            free(root);
+            if (dnum < 0) dnum = fallback_disk;
+            unsigned pnum = ext_part ? ext_part : next_part++;
+            unsigned long long fs_size = (unsigned long long)stv.f_blocks * stv.f_frsize;
+            unsigned long long sz = fs_size ? fs_size : ext_len;
+            unsigned long long off = ext_start ? ext_start : 1048576ull;
+            std::string lstr(1, letter);
+            std::string vguid = tt_fp::volume_guid(letter);
+            std::vector<std::string> apaths;
+            apaths.push_back(lstr + ":\\");
+            if (!vguid.empty()) apaths.push_back("\\\\?\\Volume" + vguid + "\\");
+            object o; o.cls = "MSFT_Partition";
+            add_s(o, "ObjectId", "Part:" + std::to_string(dnum) + ":" + std::to_string(pnum) + ":" + lstr);
+            add_s(o, "DiskId", "\\\\?\\PhysicalDrive" + std::to_string(dnum));
+            add_i(o, "DiskNumber", dnum, CIM_UINT32);
+            add_i(o, "PartitionNumber", pnum, CIM_UINT32);
+            add_i(o, "DriveLetter", (unsigned char)letter, CIM_CHAR16);
+            add_u64(o, "Size", sz);
+            add_u64(o, "Offset", off);
+            add_b(o, "IsActive", letter == 'C');
+            add_b(o, "IsBoot", letter == 'C');
+            add_b(o, "IsSystem", letter == 'C');
+            add_b(o, "IsReadOnly", (stv.f_flag & ST_RDONLY) != 0);
+            add_b(o, "IsOffline", false);
+            add_b(o, "IsHidden", false);
+            add_b(o, "IsShadowCopy", false);
+            add_b(o, "NoDefaultDriveLetter", false);
+            add_s(o, "GptType", "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}");
+            add_null(o, "MbrType", CIM_UINT16);
+            add_s(o, "Guid", !vguid.empty() ? vguid : ("{" + machine_uuid() + "}"));
+            add_s_arr(o, "AccessPaths", std::move(apaths));
+            add_i(o, "OperationalStatus", 1, CIM_UINT16);
+            add_i(o, "TransitionState", 1, CIM_UINT16);
+            add_s(o, "Type", "Basic");
+            out.push_back(std::move(o));
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool collect_tpm_ns(const std::string &cls, std::vector<object> &out)
+{
+    if (!ieq(cls, "Win32_Tpm")) return false;
+    struct stat st = {};
+    if (stat(tt_fp::host_path("/sys/class/tpm/tpm0").c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return true;   /* real host inspection only: 0 rows when no host TPM device exists */
+    std::string ver_maj = tt_fp::read_line("/sys/class/tpm/tpm0/tpm_version_major");
+    int major = atoi(ver_maj.c_str());
+    std::string mfg_ver, mfg_id_str;
+    if (FILE *f = fopen(tt_fp::host_path("/sys/class/tpm/tpm0/caps").c_str(), "re")) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            if (major != 1 && major != 2 && strstr(line, "TCG version:") && strstr(line, "1.2"))
+                major = 1;
+            if (const char *p = strstr(line, "Firmware version:")) {
+                p += 17;
+                while (*p == ' ' || *p == '\t') p++;
+                std::string v(p);
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+                if (!v.empty()) mfg_ver = v;
+            } else if (const char *p = strstr(line, "Manufacturer:")) {
+                p += 13;
+                while (*p == ' ' || *p == '\t') p++;
+                std::string v(p);
+                while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+                if (!v.empty()) mfg_id_str = v;
+            }
+        }
+        fclose(f);
+    }
+    if (major != 1 && major != 2) return true;
+    auto sysfs_bool = [](const char *p, bool def) {
+        std::string v = tt_fp::read_line(p);
+        return v.empty() ? def : v != "0";
+    };
+    std::string ppi = tt_fp::read_line("/sys/class/tpm/tpm0/ppi/version");
+    if (ppi.empty()) ppi = (major == 2) ? "1.3" : "1.2";
+    if (mfg_ver.empty()) mfg_ver = (major == 2) ? "2.0" : "1.2";
+    unsigned long mfg_id = mfg_id_str.empty() ? 0 : strtoul(mfg_id_str.c_str(), nullptr, 0);
+    object o; o.cls = "Win32_Tpm";
+    add_b(o, "IsEnabled_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/enabled", true));
+    add_b(o, "IsActivated_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/active", true));
+    add_b(o, "IsOwned_InitialValue", sysfs_bool("/sys/class/tpm/tpm0/owned", true));
+    add_s(o, "SpecVersion", major == 2 ? "2.0, 0, 1.38" : "1.2, 2, 3");
+    add_s(o, "ManufacturerVersion", mfg_ver);
+    if (major == 2) add_s(o, "ManufacturerVersionFull20", mfg_ver);
+    add_s(o, "ManufacturerVersionInfo", "");
+    add_i(o, "ManufacturerId", (long long)mfg_id, CIM_UINT32);
+    add_s(o, "ManufacturerIdTxt", "");
+    add_s(o, "PhysicalPresenceVersionInfo", ppi);
+    out.push_back(std::move(o));
+    return true;
 }
 
 /* ------------------------------------------------------------------ WQL */
@@ -2110,7 +2335,24 @@ static bool eval_cmp(const object &o, const expr *e)
         if (e->op == "LIKE") return like(p->s, e->value);
         return cmp_op_int(e->op, icmp_str(p->s, e->value));
     }
-    /* remaining integer types (CIM_SINT8/16/32, CIM_UINT8/16/32, CIM_CHAR16) */
+    if (p->cim == CIM_CHAR16) {
+        if (e->is_str || e->op == "LIKE") {
+            std::u16string lhs_u16;
+            if (p->n > 0 && p->n <= 0xFFFF) lhs_u16.push_back((char16_t)p->n);
+            std::string ps = tt_u16_to_utf8(lhs_u16);
+            if (e->op == "LIKE") return like(ps, e->value);
+            std::u16string rhs_u16 = tt_utf8_to_u16(e->value);
+            if (rhs_u16.size() != 1) return e->op == "<>";
+            char16_t lc = (char16_t)p->n, rc = rhs_u16[0];
+            if (lc >= 'A' && lc <= 'Z') lc = (char16_t)(lc + 32);
+            if (rc >= 'A' && rc <= 'Z') rc = (char16_t)(rc + 32);
+            return cmp_op_int(e->op, lc < rc ? -1 : lc > rc ? 1 : 0);
+        }
+        long long rv = 0;
+        if (!wql_parse_i64(e->value, rv)) return e->op == "<>";
+        return cmp_op_int(e->op, p->n < rv ? -1 : p->n > rv ? 1 : 0);
+    }
+    /* remaining integer types (CIM_SINT8/16/32, CIM_UINT8/16/32) */
     if (e->op == "LIKE") return like(std::to_string(p->n), e->value);
     long long rv = 0;
     if (!wql_parse_i64(e->value, rv)) {
@@ -3720,7 +3962,8 @@ static bool valid_namespace(const std::string &ns)
     return ieq(ns, "root") || ieq(ns, "root\\cimv2") || ieq(ns, "root\\default") ||
            ieq(ns, "root\\wmi") || ieq(ns, "root\\SecurityCenter") || ieq(ns, "root\\SecurityCenter2") ||
            ieq(ns, "root\\cimv2\\security\\microsofttpm") || ieq(ns, "root\\standardcimv2") ||
-           ieq(ns, "root\\microsoft\\windows\\defender") || ieq(ns, "root\\microsoft\\windows\\storage");
+           ieq(ns, "root\\microsoft\\windows\\defender") || ieq(ns, "root\\microsoft\\windows\\storage") ||
+           ieq(ns, "root\\microsoft\\windows\\deviceguard");
 }
 
 /* ------------------------------------------------------------------ IWbemServices */
@@ -3853,7 +4096,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
             if (!collect_wmi_ns(q.cls, all))
                 return WBEM_E_INVALID_CLASS;
         } else if (ieq(ns_, "root\\cimv2\\security\\microsofttpm")) {
-            if (!ieq(q.cls, "Win32_Tpm"))
+            if (!collect_tpm_ns(q.cls, all))
                 return WBEM_E_INVALID_CLASS;
         } else if (ieq(ns_, "root\\standardcimv2")) {
             if (!ieq(q.cls, "MSFT_NetAdapter") && !ieq(q.cls, "MSFT_NetIPAddress") &&
@@ -3872,7 +4115,10 @@ class Services final : public tt::Com<Services, IWbemServices> {
                 return WBEM_E_INVALID_CLASS;
             }
         } else if (ieq(ns_, "root\\microsoft\\windows\\storage")) {
-            if (!ieq(q.cls, "MSFT_PhysicalDisk"))
+            if (!collect_storage_ns(q.cls, all))
+                return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\microsoft\\windows\\deviceguard")) {
+            if (!collect_deviceguard_ns(q.cls, all))
                 return WBEM_E_INVALID_CLASS;
         } else {
             return WBEM_E_INVALID_CLASS;
