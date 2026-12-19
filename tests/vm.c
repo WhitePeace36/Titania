@@ -2566,15 +2566,10 @@ static void test_parity_vm_sections_ww(void)
             SetLastError(0); CHECK(!MapViewOfFile(s0, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
             SetLastError(0); CHECK(!MapViewOfFile(s0, 0, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
 
-            /* 2. NtOpenSection with 0 and SECTION_QUERY only */
-            HANDLE o0 = NULL, oq = NULL;
-            CHECK_EQ(pOpenSec(&o0, 0, &oa), 0);
-            if (o0) {
-                CHECK_EQ(p367_granted(o0), 0);
-                v = NULL; vsz = 0;
-                CHECK_EQ((ULONG)pMap(o0, self, &v, 0, 0, NULL, &vsz, 1, 0, PAGE_READONLY), ST_DENIED);
-                CloseHandle(o0);
-            }
+            /* 2. NtOpenSection with 0 (Win11 26100 rejects zero-access open) and SECTION_QUERY only */
+            HANDLE o0 = (HANDLE)(ULONG_PTR)0xdead, oq = NULL;
+            CHECK_EQ((ULONG)pOpenSec(&o0, 0, &oa), ST_DENIED);
+            CHECK(o0 == NULL);
             CHECK_EQ(pOpenSec(&oq, SECTION_QUERY, &oa), 0);
             if (oq) {
                 CHECK_EQ(p367_granted(oq), SECTION_QUERY);

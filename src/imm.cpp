@@ -124,6 +124,7 @@ struct installed_ime {
     int in_use = 0;
 };
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void imm_lock_region(void) { tt_mutex_region(&imm_lock); }
 imc default_imc;
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
 std::unordered_set<imc *> locked_imcs;   /* IMCs with active ImmLockIMC refs (may outlive ImmDestroyContext) */

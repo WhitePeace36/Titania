@@ -16,6 +16,7 @@
  */
 #include "wayland_internal.h"
 struct tt_wl_state tt_wl::wl;
+__attribute__((constructor)) static void wl_lock_region(void) { tt_mutex_region(&wl.lock); }
 void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
 void tt_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
 bool tt_wl_available(void);

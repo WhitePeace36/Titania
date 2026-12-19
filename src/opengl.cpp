@@ -236,6 +236,7 @@ static void *wrap_gl_win32_get(const char *name, void *p)
     return p;
 }
 
+extern "C" void tt_nostop_refresh(void);
 static void gl_init()
 {
     /* (Mesa's allow_glsl_extension_directive_midshader: set by main() before any thread, process.cpp) */
@@ -268,6 +269,7 @@ static void gl_init()
     build_formats();
     if (fmts.empty()) { TT_FIXME("OpenGL: no usable EGL configs\n"); return; }
     void *libgl = dlopen("libOpenGL.so.0", RTLD_NOW | RTLD_LOCAL);
+    tt_nostop_refresh();
     for (const gl_func &f : gl_funcs) {
         void *p = libgl ? dlsym(libgl, f.name) : NULL;
         if (!p) p = (void *)h_eglGetProcAddress(f.name);

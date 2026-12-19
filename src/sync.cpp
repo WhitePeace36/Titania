@@ -994,7 +994,12 @@ static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
         if (__atomic_load_n(l, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(l, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
     uint32_t c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE);
-    while (c != 0) { ms_futex_wait(l, 2, NULL); c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE); }
+    while (c != 0) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        ms_futex_wait(l, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE);
+    }
 }
 static TT_AI void lk(uint32_t *l)
 {

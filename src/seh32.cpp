@@ -82,6 +82,29 @@ static veh veh_list = { &veh_list, &veh_list, NULL, NULL, NULL, 0, 0, 0 };
 static veh vch_list = { &vch_list, &vch_list, NULL, NULL, NULL, 0, 0, 0 };
 static uint64_t veh_next_id;
 static pthread_rwlock_t veh_lock = PTHREAD_RWLOCK_INITIALIZER;
+static inline void veh_rdlock(void)
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_tryrdlock(&veh_lock) != 0, 0)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_rdlock(&veh_lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+}
+static inline void veh_wrlock(void)
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_trywrlock(&veh_lock) != 0, 0)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_wrlock(&veh_lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+}
+static inline void veh_unlock(void)
+{
+    pthread_rwlock_unlock(&veh_lock);
+    tt_nosuspend_leave();
+}
 static veh_fn top_filter;
 
 static void veh_unlink_locked(veh *head, veh *v)
@@ -100,7 +123,7 @@ static void veh_drop_ref(veh *head, veh *target, uint64_t id)
             return;
     }
     veh *to_free = NULL;
-    pthread_rwlock_wrlock(&veh_lock);
+    veh_wrlock();
     for (veh *v = head->flink; v != head; v = v->flink) {
         if (v == target && v->id == id) {
             if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED) && __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -110,7 +133,7 @@ static void veh_drop_ref(veh *head, veh *target, uint64_t id)
             break;
         }
     }
-    pthread_rwlock_unlock(&veh_lock);
+    veh_unlock();
     if (to_free) free(to_free);
 }
 struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; };
@@ -130,7 +153,7 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
     v->count = &v->refs;
     v->func = (veh_fn)tt_encode_pointer((void *)fn);
     v->refs = 1;
-    pthread_rwlock_wrlock(&veh_lock);
+    veh_wrlock();
     v->id = ++veh_next_id;
     if (first) {
         v->flink = head->flink;
@@ -145,18 +168,18 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
         else v->blink->flink = v;
     }
     if (tt_peb) __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH, __ATOMIC_RELEASE);
-    pthread_rwlock_unlock(&veh_lock);
+    veh_unlock();
     return v;
 }
 static ULONG remove_veh(veh *head, void *h)
 {
     if (!h) return 0;
     veh *to_free = NULL;
-    pthread_rwlock_wrlock(&veh_lock);
+    veh_wrlock();
     for (veh *v = head->flink; v != head; v = v->flink)
         if (v == h) {
             if (v->removed) {
-                pthread_rwlock_unlock(&veh_lock);
+                veh_unlock();
                 return 0;
             }
             v->removed = 1;
@@ -164,11 +187,11 @@ static ULONG remove_veh(veh *head, void *h)
                 veh_unlink_locked(head, v);
                 to_free = v;
             }
-            pthread_rwlock_unlock(&veh_lock);
+            veh_unlock();
             if (to_free) free(to_free);
             return 1;
         }
-    pthread_rwlock_unlock(&veh_lock);
+    veh_unlock();
     return 0;
 }
 static __attribute__((noinline, cold)) void trace_veh_pre32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *fn)
@@ -207,7 +230,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
     veh *first_v = NULL;
     veh_fn first_fn = NULL;
     size_t k = 0;
-    pthread_rwlock_rdlock(&veh_lock);
+    veh_rdlock();
     for (veh *v = head->flink; v != head; v = v->flink) {
         if (v->removed) continue;
         if (!first_v) {
@@ -229,7 +252,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
             break;
         }
     }
-    pthread_rwlock_unlock(&veh_lock);
+    veh_unlock();
     if (!first_v) return 0;
     EXCEPTION_POINTERS ep = { rec, ctx };
     LONG r = 0;
@@ -241,7 +264,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
             cur = first_v;
             fn = first_fn;
         } else {
-            pthread_rwlock_rdlock(&veh_lock);
+            veh_rdlock();
             for (veh *v = head->flink; v != head; v = v->flink) {
                 if (v == snap[i].v && v->id == snap[i].id && !v->removed) {
                     cur = v;
@@ -250,7 +273,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
                     break;
                 }
             }
-            pthread_rwlock_unlock(&veh_lock);
+            veh_unlock();
             if (!cur) continue;
         }
         uintptr_t vsp = (uintptr_t)&cur;

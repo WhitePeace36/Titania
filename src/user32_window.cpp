@@ -541,6 +541,7 @@ bool tt_user32::is_descendant(const tt_window *c, HWND root)
  * RDW_ALLCHILDREN) the part over a child goes to the child too: the parent paints over it. BeginPaint
  * clips to the region, so the erase and the paint only touch what was invalidated. */
 pthread_mutex_t tt_user32::upd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void upd_lock_region(void) { tt_mutex_region(&tt_user32::upd_lock); }
 int tt_user32::client_w(const tt_window *w) { return w->client.right - w->client.left; }
 int tt_user32::client_h(const tt_window *w) { return w->client.bottom - w->client.top; }
 /* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */

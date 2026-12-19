@@ -455,7 +455,11 @@ static inline void wl_wake_event_thread(void)
 static inline void flush(void)
 {
     if (!wl.display) return;
-    if (wl_display_flush(wl.display) < 0 && errno == EAGAIN) {
+    tt_nosuspend_enter();
+    int r = wl_display_flush(wl.display);
+    int e = errno;
+    tt_nosuspend_leave();
+    if (r < 0 && e == EAGAIN) {
         wl_mark_flush();
         wl_wake_event_thread();
     }

@@ -49,6 +49,7 @@ namespace {
 struct { PW_FUNCS(PW_DECL) } pw;
 /* nullptr, or why libpipewire is unusable */
 void *pw_lib;
+extern "C" void tt_nostop_refresh(void);
 const char *load_pw()
 {
     void *h = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
@@ -56,6 +57,7 @@ const char *load_pw()
 #define PW_LOAD(n) if (!(pw.p_##n = (decltype(pw.p_##n))dlsym(h, #n))) { dlclose(h); return "libpipewire-0.3.so.0 lacks " #n; }
     PW_FUNCS(PW_LOAD)
     pw_lib = h;
+    tt_nostop_refresh();
     return nullptr;
 }
 

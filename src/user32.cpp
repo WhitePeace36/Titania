@@ -268,6 +268,7 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
 
 tt_window *tt_user32::windows[MAX_WINDOWS];
 pthread_mutex_t tt_user32::win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void win_lock_region(void) { tt_mutex_region(&tt_user32::win_lock); }
 static tt_class *classes;
 int64_t tt_user32::zorder_top, tt_user32::zorder_bottom;   /* window z-order keys handed out so far (under win_lock) */
 HWND tt_user32::focus_hwnd, tt_user32::active_hwnd, tt_user32::capture_hwnd;

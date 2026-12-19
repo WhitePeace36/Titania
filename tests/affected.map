@@ -4612,3 +4612,21 @@ src/ntdll.cpp             ^wave_1248_path_core_win11\b
 src/ntdll_rtl_str_ext.cpp ^wave_1248_path_core_win11\b
 src/process_env.cpp       ^wave_1248_path_core_win11\b
 src/rtl_path.cpp          ^wave_1248_path_core_win11\b
+# wave_1251_bdo_freeze_fixes: core recursive mutex no-suspend regions, dynamic nostop refresh, VEH rwlock, sync lock_slow, Vulkan WSI wait guards
+tests/wave_1251_bdo_freeze_fixes.c ^wave_1251_bdo_freeze_fixes\b
+src/process_suspend.cpp   ^wave_1251_bdo_freeze_fixes\b
+src/wayland_internal.h    ^wave_1251_bdo_freeze_fixes\b
+src/wayland.cpp           ^wave_1251_bdo_freeze_fixes\b
+src/user32.cpp            ^wave_1251_bdo_freeze_fixes\b
+src/user32_window.cpp     ^wave_1251_bdo_freeze_fixes\b
+src/gdi.cpp               ^wave_1251_bdo_freeze_fixes\b
+src/clipboard.cpp         ^wave_1251_bdo_freeze_fixes\b
+src/imm.cpp               ^wave_1251_bdo_freeze_fixes\b
+src/menu.cpp              ^wave_1251_bdo_freeze_fixes\b
+src/dbghelp.cpp           ^wave_1251_bdo_freeze_fixes\b
+src/seh.cpp               ^wave_1251_bdo_freeze_fixes\b
+src/seh32.cpp             ^wave_1251_bdo_freeze_fixes\b
+src/sync.cpp              ^wave_1251_bdo_freeze_fixes\b
+src/vulkan.cpp            ^wave_1251_bdo_freeze_fixes\b
+src/opengl.cpp            ^wave_1251_bdo_freeze_fixes\b
+src/audio_pw.cpp          ^wave_1251_bdo_freeze_fixes\b

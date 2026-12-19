@@ -77,6 +77,7 @@ constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
 struct menu_slot { menu *m = nullptr; uint8_t gen = 0; };
 pthread_mutex_t menu_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void menu_lock_region(void) { tt_mutex_region(&menu_lock); }
 int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard until none is left */
 std::vector<menu *> menu_graveyard;
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */

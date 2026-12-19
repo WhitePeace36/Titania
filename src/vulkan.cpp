@@ -110,24 +110,30 @@ static void phys_dev_record(VkInstance inst, const VkPhysicalDevice *pds, uint32
     for (uint32_t i = 0; i < count; i++)
         if (pds[i]) (*m)[pds[i]] = inst;
 }
+extern "C" void tt_nostop_refresh(void);
 static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *pds)
 {
     PFN_vkEnumeratePhysicalDevices fn = __atomic_load_n(&host_vkEnumeratePhysicalDevices, __ATOMIC_ACQUIRE);
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = fn(instance, count, pds);
-    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && pds && count && *count)
-        phys_dev_record(instance, pds, *count);
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+        tt_nostop_refresh();
+        if (pds && count && *count) phys_dev_record(instance, pds, *count);
+    }
     return r;
 }
 static VkResult tt_wrap_enum_pd_groups_impl(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInstance instance, uint32_t *count, VkPhysicalDeviceGroupProperties *groups)
 {
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = fn(instance, count, groups);
-    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && groups && count && *count) {
-        for (uint32_t g = 0; g < *count; g++) {
-            uint32_t n = groups[g].physicalDeviceCount;
-            if (n > VK_MAX_DEVICE_GROUP_SIZE) n = VK_MAX_DEVICE_GROUP_SIZE;
-            if (n) phys_dev_record(instance, groups[g].physicalDevices, n);
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+        tt_nostop_refresh();
+        if (groups && count && *count) {
+            for (uint32_t g = 0; g < *count; g++) {
+                uint32_t n = groups[g].physicalDeviceCount;
+                if (n > VK_MAX_DEVICE_GROUP_SIZE) n = VK_MAX_DEVICE_GROUP_SIZE;
+                if (n) phys_dev_record(instance, groups[g].physicalDevices, n);
+            }
         }
     }
     return r;
@@ -467,6 +473,7 @@ static void dev_dispatch_reset_all_locked(void)
 static bool vk_load(void)
 {
     if (__atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE)) return true;
+    bool loaded = false;
     pthread_mutex_lock(&vk_lock);
     if (!host_gipa) {
         extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
@@ -480,9 +487,11 @@ static bool vk_load(void)
                 if (tt_vk_funcs[i].level == 0) __atomic_store_n(tt_vk_funcs[i].real, (void *)gipa(NULL, tt_vk_funcs[i].name), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_real_vkGetInstanceProcAddr, gipa, __ATOMIC_RELEASE);
             __atomic_store_n(&host_gipa, gipa, __ATOMIC_RELEASE);
+            loaded = true;
         } else tt_log("vulkan: cannot load host libvulkan.so.1: %s\n", dlerror());
     }
     pthread_mutex_unlock(&vk_lock);
+    if (loaded) tt_nostop_refresh();
     return __atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE) != NULL;
 }
 
@@ -1291,12 +1300,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     VkResult r = __atomic_load_n(&tt_real_vkCreateInstance, __ATOMIC_ACQUIRE)(&c, NULL, out);
     free(exts);
     if (r == VK_SUCCESS) {
-        tt::ScopedLock l(vk_lock);
-        PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
-            (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(*out, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
-        live_instances()->push_back({ *out, wl_sup });
-        if (!ci_wraps.empty()) inst_dbg_wraps()->push_back({ *out, std::move(ci_wraps) });
-        resolve_instance_functions(*out);
+        {
+            tt::ScopedLock l(vk_lock);
+            PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
+                (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(*out, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
+            live_instances()->push_back({ *out, wl_sup });
+            if (!ci_wraps.empty()) inst_dbg_wraps()->push_back({ *out, std::move(ci_wraps) });
+            resolve_instance_functions(*out);
+        }
+        tt_nostop_refresh();
     } else {
         for (cb_wrap *w : ci_wraps) free(w);
     }
@@ -4990,22 +5002,85 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
         }
     }
 }
+static inline HWND wsi_swapchain_hwnd(VkSwapchainKHR sc)
+{
+    if (!sc) return NULL;
+    unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(wsi_ext_cache.sc != sc || wsi_ext_cache.gen != gen, 0))
+        wsi_extent_cache_fill(sc);
+    return wsi_ext_cache.hwnd;
+}
+/* Bounded-slice wait for local Wayland swapchains: Mesa WSI blocks forever in vkWaitForPresentKHR
+ * when the surface is hidden/unmapped (!ww->shown) or destroyed mid-wait. */
+static VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout, const VkPresentWait2InfoKHR *wi)
+{
+    auto call = [&](uint64_t slice) -> VkResult {
+        if (wi) {
+            VkPresentWait2InfoKHR c = *wi;
+            c.timeout = slice;
+            return __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, &c);
+        }
+        return __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, slice);
+    };
+    if (wi) timeout = wi->timeout;
+    HWND hwnd = wsi_swapchain_hwnd(s);
+    if (!hwnd || timeout == 0) return call(timeout);
+    auto check_win = [&]() -> int {   /* 0 mapped, 1 unmapped, -1 destroyed */
+        if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return -1;
+        tt_window *w = tt_window_get(hwnd);
+        if (!w) return -1;
+        return (w->wl && tt_wl_shown_state(w->wl) == 0) ? 1 : 0;
+    };
+    int st = check_win();
+    if (st < 0) return VK_ERROR_SURFACE_LOST_KHR;
+    if (st > 0) {
+        VkResult r = call(0);
+        return r == VK_TIMEOUT ? VK_SUCCESS : r;
+    }
+    const uint64_t slice_max = 50000000ull;   /* 50 ms */
+    uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
+    for (;;) {
+        uint64_t rem = timeout;
+        if (timeout != UINT64_MAX) {
+            uint64_t now = clock_ns(CLOCK_MONOTONIC);
+            uint64_t spent = now >= start ? now - start : 0;
+            if (spent >= timeout) return VK_TIMEOUT;
+            rem = timeout - spent;
+        }
+        uint64_t slice = rem > slice_max ? slice_max : rem;
+        VkResult r = call(slice);
+        if (r != VK_TIMEOUT) return r;
+        st = check_win();
+        if (st < 0) return VK_ERROR_SURFACE_LOST_KHR;
+        if (st > 0) return VK_SUCCESS;
+        if (timeout != UINT64_MAX && slice == rem) return VK_TIMEOUT;
+    }
+}
 /* Real Wayland wp_presentation feedback via XP_PRESENTED */
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s);
-    if (!r) return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
+    if (!r) return wsi_wait_result("vkWaitForPresentKHR", wsi_local_wait_present(dev, s, id, timeout, NULL));
     return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s);
-    if (!r) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
+    if (!r) {
+        if (!wi) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
+        NTSTATUS pst = 0;
+        VkPresentWait2InfoKHR wi_copy = {};
+        if (!tt_probe_read_val(wi, &wi_copy, &pst)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present(dev, s, 0, wi_copy.timeout, &wi_copy));
+    }
     if (!wi) return VK_SUCCESS;
     return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi->presentId, wi->timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s);
     if (!r) {
         VkResult res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s);

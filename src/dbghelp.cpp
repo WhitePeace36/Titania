@@ -182,6 +182,7 @@ struct sym_process {
     ULONG64 func_entry_cb_ctx = 0;
 };
 pthread_mutex_t sym_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void sym_lock_region(void) { tt_mutex_region(&sym_lock); }
 std::vector<sym_process *> procs;
 DWORD global_options = 0x00000002;   /* SYMOPT_UNDNAME: Windows' default before any SymSetOptions */
 bool extended_options[4] = {};         /* SYMOPT_EX_DISABLEACCESSTIMEUPDATE .. SYMOPT_EX_NEVERLOADSYMBOLS */

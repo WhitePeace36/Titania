@@ -23,33 +23,61 @@ extern "C" void tt_ucontext_force_cs64(void *ucv);
  *    munmap, mremap, brk, madvise, mprotect): there it is busy.
  * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
 struct pc_range { uintptr_t lo, hi; };
-static pc_range nostop[48], memcalls[16], libc_text[4], ldso_text[4];
+struct nostop_tab { pc_range r[128]; int n; };
+static nostop_tab nostop_bufs[4];
+static nostop_tab *nostop_cur = &nostop_bufs[0];
+static unsigned nostop_slot;
+static pthread_mutex_t nostop_refresh_lock = PTHREAD_MUTEX_INITIALIZER;
+static pc_range memcalls[16], libc_text[4], ldso_text[4];
 static int nlibc_text, nldso_text;
 static uintptr_t vdso_lo, vdso_hi;
 #ifndef __x86_64__
 static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
 #endif
-static int nnostop, nmemcalls;
-static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
+static int nmemcalls;
+static inline const nostop_tab *nostop_snapshot(void) { return __atomic_load_n(&nostop_cur, __ATOMIC_ACQUIRE); }
+struct nostop_collect_ctx { nostop_tab *tab; bool collect_libc; };
+static int nostop_collect(struct dl_phdr_info *info, size_t, void *arg)
 {
+    nostop_collect_ctx *ctx = (nostop_collect_ctx *)arg;
+    nostop_tab *t = ctx->tab;
     const char *n = info->dlpi_name ? info->dlpi_name : "";
     const char *b = strrchr(n, '/'); b = b ? b + 1 : n;
     static const char *const libs[] = {
         "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so",
-        "libwayland-client.so", "libvulkan.so", "libdrm.so", "libdrm_amdgpu.so", "libEGL.so"
+        "libwayland-client.so", "libwayland-egl.so", "libvulkan.so", "libvulkan_",
+        "libdrm.so", "libdrm_", "libEGL.so", "libEGL_mesa", "libGLX_", "libGLdispatch.so",
+        "libOpenGL.so", "libnvidia-", "libgallium", "libpipewire-0.3"
     };
     bool take = false;
-    for (const char *l : libs) if (!strncmp(b, l, strlen(l))) take = true;
+    for (const char *l : libs) if (!strncmp(b, l, strlen(l))) { take = true; break; }
     if (!take) return 0;
-    for (int i = 0; i < info->dlpi_phnum && nnostop < (int)(sizeof nostop / sizeof nostop[0]); i++) {
+    for (int i = 0; i < info->dlpi_phnum && t->n < (int)(sizeof t->r / sizeof t->r[0]); i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
-        nostop[nnostop].lo = info->dlpi_addr + ph->p_vaddr; nostop[nnostop].hi = nostop[nnostop].lo + ph->p_memsz; nnostop++;
-        if (!strncmp(b, "libc.so", 7) && nlibc_text < (int)(sizeof libc_text / sizeof libc_text[0])) libc_text[nlibc_text++] = nostop[nnostop - 1];
-        if (!strncmp(b, "ld-linux", 8) && nldso_text < (int)(sizeof ldso_text / sizeof ldso_text[0])) ldso_text[nldso_text++] = nostop[nnostop - 1];
+        t->r[t->n].lo = info->dlpi_addr + ph->p_vaddr; t->r[t->n].hi = t->r[t->n].lo + ph->p_memsz; t->n++;
+        if (ctx->collect_libc) {
+            if (!strncmp(b, "libc.so", 7) && nlibc_text < (int)(sizeof libc_text / sizeof libc_text[0])) libc_text[nlibc_text++] = t->r[t->n - 1];
+            if (!strncmp(b, "ld-linux", 8) && nldso_text < (int)(sizeof ldso_text / sizeof ldso_text[0])) ldso_text[nldso_text++] = t->r[t->n - 1];
+        }
     }
     return 0;
 }
+static void nostop_publish(bool collect_libc)
+{
+    pthread_mutex_lock(&nostop_refresh_lock);
+    nostop_tab tmp = {};
+    nostop_collect_ctx ctx = { &tmp, collect_libc };
+    dl_iterate_phdr(nostop_collect, &ctx);
+    const nostop_tab *cur = __atomic_load_n(&nostop_cur, __ATOMIC_RELAXED);
+    if (tmp.n != cur->n || (tmp.n && memcmp(tmp.r, cur->r, (size_t)tmp.n * sizeof(pc_range)) != 0)) {
+        nostop_tab *dst = &nostop_bufs[++nostop_slot & 3u];
+        *dst = tmp;
+        __atomic_store_n(&nostop_cur, dst, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&nostop_refresh_lock);
+}
+extern "C" void tt_nostop_refresh(void) { nostop_publish(false); }
 /* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper) */
 static void *libc_handle;
 static bool sym_range(const char *name, pc_range *r)
@@ -216,7 +244,7 @@ static _Unwind_Reason_Code unwind_first(struct _Unwind_Context *, void *) { retu
 static void nostop_init(void)
 {
     ldso_locks_init();
-    dl_iterate_phdr(nostop_collect, NULL);
+    nostop_publish(true);
     if (const uint8_t *vb = (const uint8_t *)getauxval(AT_SYSINFO_EHDR)) {
         const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)vb;
         const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(vb + eh->e_phoff);
@@ -317,13 +345,14 @@ static inline bool syscall_insn(const uint8_t *p) { return (p[0] == 0x0F && (p[1
  * *caller: the code that made the call (i386 libc calls through the vDSO: the return address on the stack). */
 static bool at_syscall(void *uc, uintptr_t *caller)
 {
+    const nostop_tab *ns = nostop_snapshot();
     const uint8_t *pc = (const uint8_t *)UC_PC(uc);
     /* Only where system calls are made is the code looked at: libc and its companions, and on i386 the vDSO's
      * stub. Anywhere else the thread is not on one. (Bug: the two bytes before any interrupted PC were read:
      * SuspendThread on a thread running at the first byte of a page with an unreadable page below it, JIT code
      * or a trampoline, crashed the process in the signal handler.) */
-    bool lib = in_ranges(nostop, nnostop, (uintptr_t)pc) && in_ranges(nostop, nnostop, (uintptr_t)pc + 1);
-    bool before = lib && in_ranges(nostop, nnostop, (uintptr_t)pc - 2);
+    bool lib = in_ranges(ns->r, ns->n, (uintptr_t)pc) && in_ranges(ns->r, ns->n, (uintptr_t)pc + 1);
+    bool before = lib && in_ranges(ns->r, ns->n, (uintptr_t)pc - 2);
 #ifdef __x86_64__
     if (!lib) return false;
     /* after one: "syscall" leaves its return address in rcx (the bytes alone can be the tail of another instruction) */
@@ -338,7 +367,7 @@ static bool at_syscall(void *uc, uintptr_t *caller)
     *caller = (uintptr_t)pc;
 #ifndef __x86_64__
     /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
-    if (!in_ranges(nostop, nnostop, (uintptr_t)pc)) {
+    if (!in_ranges(ns->r, ns->n, (uintptr_t)pc)) {
         const uint8_t *after = syscall_insn(pc) ? pc + 2 : pc;
         if (syscall_insn(after)) after += 2;   /* sysenter followed by the int $0x80 its restart uses */
         const uintptr_t *sp = (const uintptr_t *)UC_SP(uc);
@@ -348,7 +377,7 @@ static bool at_syscall(void *uc, uintptr_t *caller)
          * *%gs:0x10; pop %ebp; pop %edi; pop %ebx; ret": the code that made the call is one frame up. (Found by
          * the suspend test: a thread stopped in malloc's mmap, arena locked.) */
         const uint8_t *c = (const uint8_t *)*caller;
-        if (in_ranges(nostop, nnostop, *caller) && c[0] == 0x5D && c[1] == 0x5F && c[2] == 0x5B && c[3] == 0xC3 && c[-7] == 0x65 && c[-6] == 0xFF && c[-5] == 0x15)
+        if (in_ranges(ns->r, ns->n, *caller) && c[0] == 0x5D && c[1] == 0x5F && c[2] == 0x5B && c[3] == 0xC3 && c[-7] == 0x65 && c[-6] == 0xFF && c[-5] == 0x15)
             *caller = sp[ret + 4];
     }
 #endif
@@ -359,12 +388,13 @@ static int guard_fault_test, guard_faults __attribute__((unused));   /* test hoo
 static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
 static bool pc_no_stop(void *uc)
 {
+    const nostop_tab *ns = nostop_snapshot();
     uintptr_t pc = UC_PC(uc), caller;
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
      * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
      * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
-    if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
+    if (at_syscall(uc, &caller)) return in_ranges(ns->r, ns->n, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
     /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
      * call itself the same rule for the code that made it (ld.so's); anywhere else in it, a few instructions */
     extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
@@ -374,7 +404,7 @@ static bool pc_no_stop(void *uc)
      * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
     if (pc - vsyscall_stub < 32) return true;
 #endif
-    return in_ranges(nostop, nnostop, pc);
+    return in_ranges(ns->r, ns->n, pc);
 }
 static bool in_waiting_syscall(void *uc) { uintptr_t caller; return at_syscall(uc, &caller); }
 /* A thread that lives inside libc (a loop of large zeroed allocations spends 99 % of its time in calloc's
@@ -603,6 +633,7 @@ static void suspend_at_return(void *uc, bool dl)
             (void)*bad;   /* a fault the guard takes, inside the host entry */
         }
 #endif
+        const nostop_tab *ns = nostop_snapshot();
         if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
         else if (dl) {
             dl_walk d = { pc, 0, NULL, false, false, false, 0, false, false, false, 0 };
@@ -610,7 +641,7 @@ static void suspend_at_return(void *uc, bool dl)
             w.sigframe = d.sigframe; w.slot = d.slot; w.ra = d.ra;
             w.fn = d.libc_only ? d.fn : 1;   /* (1: dlopen's or dl_iterate_phdr's return, no table for these) */
             if (!w.sigframe && w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
-                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
+                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(ns->r, ns->n, w.ra)
                 && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
                 state = 2;
         } else if (pc_inside_libc(pc)) {
@@ -620,7 +651,7 @@ static void suspend_at_return(void *uc, bool dl)
              * had read the address from that very slot. With an inexact table, hand-written assembly, the "slot"
              * is some word of the caller's.) */
             if (!w.sigframe && w.slot && w.fn && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
-                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
+                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(ns->r, ns->n, w.ra)
                 && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
                 state = 2;
         }
@@ -1552,7 +1583,7 @@ void tt_cond_wake(pthread_cond_t *c, bool all)
 }
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
  * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
-static const pthread_mutex_t *named_regions[16] = { &tt_loader_lock };
+static const pthread_mutex_t *named_regions[32] = { &tt_loader_lock };
 /* every bit set until tt_suspend_init has run: a constructor may lock a mutex before the table is complete */
 uint64_t tt_region_filter = ~(uint64_t)0;
 static bool region_filter_ready;

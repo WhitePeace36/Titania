@@ -15,6 +15,7 @@
 /* ------------------------------------------------------------------ handles */
 
 static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void gdi_lock_region(void) { tt_mutex_region(&lock); }
 void gdi_lock(void) { pthread_mutex_lock(&lock); }
 void gdi_unlock(void) { pthread_mutex_unlock(&lock); }
 

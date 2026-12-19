@@ -61,6 +61,7 @@ struct clip_entry {
     std::string mime;     /* someone else's data in this MIME type */
 };
 pthread_mutex_t clip_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void clip_lock_region(void) { tt_mutex_region(&clip_lock); }
 std::vector<clip_entry> clip;
 std::vector<HWND> clip_listeners;
 HWND clip_owner, clip_open_wnd, clip_viewer;
