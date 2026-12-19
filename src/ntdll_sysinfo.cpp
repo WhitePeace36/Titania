@@ -24,8 +24,10 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "builtin_image.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include "util/pe_view.h"
 extern int tt_process_is_32bit(HANDLE h);
 #include <cpuid.h>
 #include <errno.h>
@@ -267,6 +269,30 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
     return ST_SUCCESS;
 }
 
+void kmod_pe_meta(const char *sysroot_path, ULONG &checksum, ULONG &timestamp)
+{
+    checksum = 0;
+    timestamp = TT_BUILTIN_TIMESTAMP;
+    if (!tt_prefix || strncasecmp(sysroot_path, "\\SystemRoot\\", 12) != 0) return;
+    char rel[300];
+    int n = snprintf(rel, sizeof rel, "drive_c/windows/%s", sysroot_path + 12);
+    if (n <= 0 || n >= (int)sizeof rel) return;
+    for (int i = 0; i < n; i++) if (rel[i] == '\\') rel[i] = '/';
+    char upath[4096];
+    if (!*tt_prefix_path(upath, sizeof upath, nullptr, rel)) return;
+    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t hdr[0x400];
+    ssize_t r;
+    do { r = pread(fd, hdr, sizeof hdr, 0); } while (r < 0 && errno == EINTR);
+    close(fd);
+    tt_pe_view pv;
+    if (r > 0 && tt_pe_parse(hdr, (size_t)r, &pv, false)) {
+        checksum = pv.checksum;
+        if (pv.timestamp) timestamp = pv.timestamp;
+    }
+}
+
 NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
 {
     const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
@@ -283,8 +309,7 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
         RTL_PROCESS_MODULE_INFO_EX_ ex = {};
         ex.NextOffset = (USHORT)sizeof(RTL_PROCESS_MODULE_INFO_EX_);
         fill_kmod_entry(ex.BaseInfo, i, base);
-        ex.ImageChecksum = 0;
-        ex.TimeDateStamp = 0x65A00000u + i * 0x100u;
+        kmod_pe_meta(k_sys_modules[i].path, ex.ImageChecksum, ex.TimeDateStamp);
         ex.DefaultBase = (void *)base;
         memcpy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex);
         base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);

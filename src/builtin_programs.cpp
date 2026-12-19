@@ -120,7 +120,8 @@ static int tt_notepad_main(void) { return 0; }
 
 namespace {
 /* A stub carries no marker: it is recognised by its bytes (stub_of), which nothing but Titania writes: the headers
- * stub_pe makes, one .rsrc section with the three-level version resource tree, nothing else (no code). The name
+ * stub_pe makes, a minimal .text section and a .rsrc section with the three-level version resource tree (older
+ * 1-section .rsrc-only stubs are still recognised and upgraded on runtime update). The name
  * comes from the file name. Stubs written before carried a marker: the tag C7 5B 1E A0/A1 and the name in the DOS
  * header's e_res2 (0x28), before that the text "Titania builtin program: <name>" at 0x40 (bug: both are a signature a
  * program can scan system32 for); still recognised, and rewritten (write_file). */
@@ -132,7 +133,9 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
                              'b', 'e', ' ', 'r', 'u', 'n', ' ', 'i', 'n', ' ', 'D', 'O', 'S', ' ', 'm', 'o', 'd', 'e', '.',
                              '\r', '\r', '\n', '$' };
 const uint32_t STUB_NT_OFF_OLD = 0x80;   /* e_lfanew of the stubs written before Topic 578 */
-const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
+const size_t HDR = 0x400;   /* the headers' size in the file; .text (0x200) and .rsrc follow */
+const uint32_t STUB_TEXT_RVA = 0x1000;
+const uint32_t STUB_TEXT_RAW = 0x200;
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
 /* DLLs that are nothing but resources: files as the stubs, loaded as any native DLL */
 const char *const resource_dlls[] = { "tzres" };
@@ -526,12 +529,13 @@ std::vector<std::u16string> tzres_strings()
     return t;
 }
 
-/* the stub of a program (msiexec.exe) or DLL (mscoree.dll): headers as MSVC's link writes them, one .rsrc section with
- * the version resource of the system32 file (review 170 L3: programs had none) and the file's other resources:
- * taskschd.dll's TYPELIB 1 (the Task Scheduler type library, src/typelib/taskschd.idl), so that LoadTypeLib and
- * LoadRegTypeLib find it where Windows has it; tzres.dll's strings. entries/tree: as rsrc_section (for stub_of) */
+/* the stub of a program (msiexec.exe) or DLL (mscoree.dll): headers as MSVC's link writes them, a minimal .text
+ * section (entry point at RVA 0x1000) and a .rsrc section with the version resource of the system32 file (review 170 L3:
+ * programs had none) and the file's other resources: taskschd.dll's TYPELIB 1 (the Task Scheduler type library,
+ * src/typelib/taskschd.idl), so that LoadTypeLib and LoadRegTypeLib find it where Windows has it; tzres.dll's strings.
+ * entries/tree: as rsrc_section (for stub_of). with_text=false reproduces the pre-Wave-1281 1-section stub for stub_of. */
 std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr,
-                             uint32_t nt_off = TT_BUILTIN_NT_OFF)
+                             uint32_t nt_off = TT_BUILTIN_NT_OFF, bool with_text = true)
 {
     std::vector<uint8_t> ver = tt_version_synth(file);
     std::vector<Res> res;
@@ -546,13 +550,15 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
         for (size_t i = 0; i < strings.size(); i++)
             res.push_back({ nullptr, 6 /* RT_STRING */, (const uint8_t *)strings[i].data(), strings[i].size() * 2, (uint16_t)(i + 1) });
     }
-    const uint32_t rsrc_rva = 0x1000;
+    const uint32_t text_raw = with_text ? STUB_TEXT_RAW : 0u;
+    const uint32_t rsrc_rva = with_text ? 0x2000u : 0x1000u;
+    const uint32_t rsrc_off = (uint32_t)HDR + text_raw;
     uint32_t tree_size;
     std::vector<uint8_t> rs = rsrc_section(res, rsrc_rva, entries, &tree_size);
     if (tree) *tree = tree_size;
     uint32_t raw = ((uint32_t)rs.size() + 0x1FF) & ~0x1FFu;
 
-    std::vector<uint8_t> v(HDR + raw);
+    std::vector<uint8_t> v(rsrc_off + raw);
     uint8_t *b = v.data();
     tt_builtin_dos_header(b);
     *(uint32_t *)(b + 0x3C) = nt_off;   /* STUB_NT_OFF_OLD: what a stub of before had, for stub_of */
@@ -560,16 +566,25 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     memcpy(pe, "PE\0\0", 4);
     uint8_t *fh = pe + 4;
     *(uint16_t *)fh = pe64 ? 0x8664 : 0x14C;                       /* Machine */
-    *(uint16_t *)(fh + 2) = 1;                                     /* NumberOfSections */
+    *(uint16_t *)(fh + 2) = with_text ? 2 : 1;                     /* NumberOfSections */
     *(uint32_t *)(fh + 4) = TT_BUILTIN_TIMESTAMP;                  /* TimeDateStamp */
     *(uint16_t *)(fh + 16) = pe64 ? 0xF0 : 0xE0;                   /* SizeOfOptionalHeader */
     /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE / 32BIT_MACHINE (+ DLL) */
     *(uint16_t *)(fh + 18) = (uint16_t)((pe64 ? 0x22 : 0x102) | (dll ? 0x2000 : 0));
     uint8_t *oh = fh + 20;
     *(uint16_t *)oh = pe64 ? 0x20B : 0x10B;
+    if (with_text) {
+        oh[2] = 14; oh[3] = 20;                                    /* Major/MinorLinkerVersion */
+        *(uint32_t *)(oh + 4) = text_raw;                          /* SizeOfCode */
+        *(uint32_t *)(oh + 16) = STUB_TEXT_RVA;                    /* AddressOfEntryPoint */
+        *(uint32_t *)(oh + 20) = STUB_TEXT_RVA;                    /* BaseOfCode */
+    }
     *(uint32_t *)(oh + 8) = raw;                                   /* SizeOfInitializedData */
     if (pe64) *(uint64_t *)(oh + 24) = dll ? 0x180000000ull : 0x140000000ull;   /* ImageBase */
-    else *(uint32_t *)(oh + 28) = dll ? 0x10000000 : 0x400000;
+    else {
+        if (with_text) *(uint32_t *)(oh + 24) = rsrc_rva;          /* BaseOfData */
+        *(uint32_t *)(oh + 28) = dll ? 0x10000000 : 0x400000;
+    }
     *(uint32_t *)(oh + 32) = 0x1000;                               /* SectionAlignment */
     *(uint32_t *)(oh + 36) = 0x200;                                /* FileAlignment */
     *(uint16_t *)(oh + 40) = 10;                                   /* OS version */
@@ -586,13 +601,32 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint32_t *)(dd + 2 * 8) = rsrc_rva;                          /* DataDirectory[RESOURCE] */
     *(uint32_t *)(dd + 2 * 8 + 4) = (uint32_t)rs.size();
     uint8_t *sh = oh + (pe64 ? 0xF0 : 0xE0);
+    if (with_text) {
+        memcpy(sh, ".text", 5);
+        *(uint32_t *)(sh + 8) = text_raw;                          /* VirtualSize */
+        *(uint32_t *)(sh + 12) = STUB_TEXT_RVA;                    /* VirtualAddress */
+        *(uint32_t *)(sh + 16) = text_raw;                         /* SizeOfRawData */
+        *(uint32_t *)(sh + 20) = HDR;                              /* PointerToRawData */
+        *(uint32_t *)(sh + 36) = 0x60000020;                       /* CNT_CODE | MEM_EXECUTE | MEM_READ */
+        memset(b + HDR, 0xCC, text_raw);
+        if (dll) {
+            /* Minimal DllMain returning TRUE (i386 stdcall cleans 3 args; tzres.dll is loaded via LoadLibrary) */
+            static const uint8_t dm64[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+            static const uint8_t dm32[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };
+            memcpy(b + HDR, pe64 ? dm64 : dm32, pe64 ? sizeof dm64 : sizeof dm32);
+        } else {
+            static const uint8_t ep[] = { 0x31, 0xC0, 0xC3 };      /* xor eax, eax; ret */
+            memcpy(b + HDR, ep, sizeof ep);
+        }
+        sh += 40;
+    }
     memcpy(sh, ".rsrc", 5);
     *(uint32_t *)(sh + 8) = (uint32_t)rs.size();                   /* VirtualSize */
     *(uint32_t *)(sh + 12) = rsrc_rva;
     *(uint32_t *)(sh + 16) = raw;                                  /* SizeOfRawData */
-    *(uint32_t *)(sh + 20) = HDR;                                  /* PointerToRawData */
+    *(uint32_t *)(sh + 20) = rsrc_off;                             /* PointerToRawData */
     *(uint32_t *)(sh + 36) = 0x40000040;                           /* INITIALIZED_DATA | MEM_READ */
-    memcpy(b + HDR, rs.data(), rs.size());
+    memcpy(b + rsrc_off, rs.data(), rs.size());
     /* Standard Windows PE CheckSum (CheckSumMappedFile: 16-bit one's complement sum + file length; CheckSum field is 0 here) */
     uint32_t sum = 0;
     for (size_t i = 0; i < v.size(); i += 2) {
@@ -618,18 +652,24 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     const char *old = dll ? OLD_DLL_MARKER : OLD_MARKER;
     if (!memcmp(b + 0x40, old, strlen(old))) return true;
     if (!memcmp(b + 0x28, dll ? OLD_DLL_TAG : OLD_TAG, 4) && !memcmp(b + 0x40, DOS_STUB, sizeof DOS_STUB)) return true;
+    auto u16 = [b](size_t o) { uint16_t v; memcpy(&v, b + o, 2); return v; };
     auto u32 = [b](size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; };
     const uint32_t lf = u32(0x3C);   /* a stub of before (rewritten by write_file) or one of now */
     if (n < HDR + 0x50 || (lf != STUB_NT_OFF_OLD && lf != TT_BUILTIN_NT_OFF)) return false;
+    const uint16_t nsec = u16(lf + 6);
+    if (nsec != 1 && nsec != 2) return false;
+    const bool with_text = (nsec == 2);
+    const uint32_t rsrc_off = (uint32_t)HDR + (with_text ? STUB_TEXT_RAW : 0u);
+    const uint32_t rsrc_rva = with_text ? 0x2000u : 0x1000u;
+    if (n < (size_t)rsrc_off + 0x50) return false;
     bool pe64 = b[lf + 4] == 0x64 && b[lf + 5] == 0x86;
     std::vector<uint32_t> entries;
     uint32_t tree;
-    std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf);
-    auto u16 = [b](size_t o) { uint16_t v; memcpy(&v, b + o, 2); return v; };
-    const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
+    std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf, with_text);
+    const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0) + (with_text ? 40u : 0u);
     if (!dll && want[oh + 68] == 3 && b[oh + 68] == 2) want[oh + 68] = 2;   /* a console program's GUI stub of before */
     uint32_t raw = u32(sh + 16);
-    bool old_hdr = (u32(lf + 8) == 0 && u32(oh + 8) == 0 && u16(oh + 40) == 6 && u16(oh + 44) == 0 && u16(oh + 48) == 6);
+    bool old_hdr = !with_text && (u32(lf + 8) == 0 && u32(oh + 8) == 0 && u16(oh + 40) == 6 && u16(oh + 44) == 0 && u16(oh + 48) == 6);
     if (old_hdr) {
         /* A stub written before OSVersion 10.0 / TimeDateStamp / SizeOfInitializedData / CheckSum were populated. */
         memset(want.data() + lf + 8, 0, 4);
@@ -643,18 +683,18 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     }
     std::vector<size_t> vary = { oh + 8, oh + 56, oh + 64, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes & CheckSum that follow the resources' */
     for (size_t i = 0; i < entries.size(); i++) {
-        if (i) vary.push_back(HDR + entries[i]);              /* OffsetToData: after data of another size */
-        vary.push_back(HDR + entries[i] + 4);                 /* Size */
+        if (i) vary.push_back(rsrc_off + entries[i]);         /* OffsetToData: after data of another size */
+        vary.push_back(rsrc_off + entries[i] + 4);            /* Size */
     }
     std::sort(vary.begin(), vary.end());
-    if (n != HDR + raw || n < HDR + tree) return false;
-    for (size_t i = 0, k = 0; i < HDR + tree; i++) {   /* the headers and the resource tree */
+    if ((uint64_t)rsrc_off + raw != n || n < (uint64_t)rsrc_off + tree) return false;
+    for (size_t i = 0, k = 0; i < (size_t)rsrc_off + tree; i++) {   /* headers, .text (if any), and the resource tree */
         if (k < vary.size() && i == vary[k]) { i += 3; k++; continue; }
         if (b[i] != want[i]) return false;
     }
     for (size_t i = 0; i < entries.size(); i++) {      /* every data within the section */
-        uint32_t rva = u32(HDR + entries[i]), size = u32(HDR + entries[i] + 4);
-        if (rva < 0x1000 + tree || (uint64_t)rva - 0x1000 + size > raw) return false;
+        uint32_t rva = u32(rsrc_off + entries[i]), size = u32(rsrc_off + entries[i] + 4);
+        if (rva < rsrc_rva + tree || (uint64_t)rva - rsrc_rva + size > raw) return false;
     }
     return true;
 }
@@ -1215,7 +1255,8 @@ TT_EXPORTS("kernel32", builtin_images_test, TT_X(TitaniaImageWriteTest))
 /* the builtin entry point of a mapped program image (its file: unix_exe), or null when it is a real program */
 int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
 {
-    /* a stub has one section and no entry point: a real program is told apart without reading its file */
+    /* a stub has our layout (2 sections .text+.rsrc with entry 0x1000, or an older 1/0-section stub with entry 0):
+     * a real program is told apart without reading its file */
     const uint8_t *b = (const uint8_t *)base;
     if (b[0] != 'M' || b[1] != 'Z') return nullptr;
     uint32_t lf, entry;
@@ -1224,8 +1265,8 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
     uint16_t nsec;
     memcpy(&nsec, b + lf + 6, 2);
     memcpy(&entry, b + lf + 24 + 16, 4);   /* AddressOfEntryPoint */
-    bool old = !nsec;   /* stubs from before: no section at all */
-    if (!old && (nsec != 1 || entry)) return nullptr;
+    bool ok_hdr = !nsec || (nsec == 1 && !entry) || (nsec == 2 && entry == STUB_TEXT_RVA);
+    if (!ok_hdr) return nullptr;
     const char *base_name = unix_exe ? strrchr(unix_exe, '/') : nullptr;
     base_name = base_name ? base_name + 1 : unix_exe;
     if (!base_name) return nullptr;

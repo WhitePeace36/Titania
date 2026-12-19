@@ -4828,3 +4828,7 @@ src/nt_io.cpp             ^wave_1279_ws2_conformance\b
 src/nt_io.h               ^wave_1279_ws2_conformance\b
 src/ntdll.cpp             ^wave_1279_ws2_conformance\b
 src/sync.cpp              ^wave_1279_ws2_conformance\b
+# wave_1281_stub_pe_text: synthetic builtin PE .text section + entry point + SystemModuleInformationEx checksum/timestamp parity
+tests/wave_1281_stub_pe_text.c ^wave_1281_stub_pe_text\b
+src/builtin_programs.cpp  ^wave_1281_stub_pe_text\b
+src/ntdll_sysinfo.cpp     ^wave_1281_stub_pe_text\b

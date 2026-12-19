@@ -25,9 +25,10 @@ if [ -f "$TITANIA_PREFIX/.titania-images-32" ]; then
 else
     I=$S
 fi
-for f in schtasks.exe msiexec.exe regsvr32.exe; do
-    [ -f "$S/$f" ] || fail "no stub $f"
-    cp "$S/$f" "$T/$f.new"
+for f in schtasks.exe msiexec.exe regsvr32.exe explorer.exe; do
+    src="$S/$f"; [ "$f" = explorer.exe ] && src="$TITANIA_PREFIX/drive_c/windows/$f"
+    [ -f "$src" ] || fail "no stub $f"
+    cp "$src" "$T/$f.new"
 done
 for f in mscoree.dll ntdll.dll kernel32.dll user32.dll avrt.dll; do
     [ -f "$I/$f" ] || fail "no image $f"
@@ -50,6 +51,30 @@ open(s + '/netsh.exe', 'wb').write(b'MZ' + bytes(range(256)) * 8)
 # Topic 578, a stub of before: the same headers at 0x80, right after the DOS stub
 r = bytearray(open(s + '/regsvr32.exe', 'rb').read()); lf = lfanew(r); assert lf > 0x80, hex(lf)
 r[0x80:0x400] = r[lf:0x400] + bytes(lf - 0x80); r[0x3C:0x40] = (0x80).to_bytes(4, 'little'); open(s + '/regsvr32.exe', 'wb').write(r)
+# Wave 1281, a pre-.text 1-section .rsrc-only stub (explorer.exe in C:\windows): must be recognised and upgraded
+ex_path = s + '/../explorer.exe'
+ex = bytearray(open(ex_path, 'rb').read()); lf = lfanew(ex); oh = lf + 24; sh0 = oh + 0xF0; sh1 = sh0 + 40; dd = oh + 112
+assert int.from_bytes(ex[lf+6:lf+8], 'little') == 2
+rsrc_raw = ex[0x600:]
+# Shift .rsrc data entry RVA from 0x2000 -> 0x1000 (single RT_VERSION entry at offset 0x48 in rsrc tree)
+for off in range(0, min(len(rsrc_raw), 0x80) - 4, 4):
+    val = int.from_bytes(rsrc_raw[off:off+4], 'little')
+    if 0x2000 <= val < 0x3000:
+        rsrc_raw[off:off+4] = (val - 0x1000).to_bytes(4, 'little')
+old_ex = bytearray(ex[:0x400]) + rsrc_raw
+old_ex[lf+6:lf+8] = (1).to_bytes(2, 'little')                      # NumberOfSections = 1
+old_ex[oh+2:oh+4] = b'\0\0'                                        # LinkerVersion = 0.0
+old_ex[oh+4:oh+8] = (0).to_bytes(4, 'little')                      # SizeOfCode = 0
+old_ex[oh+16:oh+20] = (0).to_bytes(4, 'little')                    # AddressOfEntryPoint = 0
+old_ex[oh+20:oh+24] = (0).to_bytes(4, 'little')                    # BaseOfCode = 0
+old_ex[oh+56:oh+60] = (0x1000 + ((len(rsrc_raw) + 0xFFF) & ~0xFFF)).to_bytes(4, 'little')
+old_ex[dd+16:dd+20] = (0x1000).to_bytes(4, 'little')               # DataDirectory[RESOURCE].VA = 0x1000
+sec_rsrc = bytearray(ex[sh1:sh1+40])
+sec_rsrc[12:16] = (0x1000).to_bytes(4, 'little')                   # VirtualAddress = 0x1000
+sec_rsrc[20:24] = (0x400).to_bytes(4, 'little')                    # PointerToRawData = 0x400
+old_ex[sh0:sh0+40] = sec_rsrc
+old_ex[sh1:sh1+40] = bytes(40)
+open(ex_path, 'wb').write(old_ex)
 # images of before: "MZ", e_lfanew 0x40, the NT headers there, nothing else in the DOS header
 for f in ('ntdll.dll', 'kernel32.dll', 'user32.dll'):
     i = bytearray(open(im + '/' + f, 'rb').read()); lf = lfanew(i); assert lf > 0x80, hex(lf)
@@ -65,6 +90,7 @@ rm -f "$TITANIA_PREFIX"/.titania-stubs-*
 if [ "$I" = "$S" ]; then rm -f "$TITANIA_PREFIX"/.titania-images-64; else rm -f "$TITANIA_PREFIX"/.titania-images-32; fi
 "$R" "$B/tests/registry.exe" child-nop x >"$T/o.txt" 2>&1 || { cat "$T/o.txt"; fail "start with old stubs"; }
 for f in schtasks.exe msiexec.exe regsvr32.exe; do cmp -s "$S/$f" "$T/$f.new" || fail "$f: the old stub was not rewritten"; done
+cmp -s "$TITANIA_PREFIX/drive_c/windows/explorer.exe" "$T/explorer.exe.new" || fail "explorer.exe: the old 1-section stub was not upgraded"
 for f in mscoree.dll ntdll.dll kernel32.dll user32.dll; do cmp -s "$I/$f" "$T/$f.new" || fail "$f: the old image was not rewritten"; done
 cmp -s "$S/netsh.exe" "$T/netsh.own" || fail "a program's own netsh.exe was overwritten"
 cmp -s "$I/avrt.dll" "$T/avrt.own" || fail "a linked avrt.dll under a builtin's name was overwritten"
