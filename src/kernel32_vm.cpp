@@ -1,6 +1,7 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "util/pe_view.h"
+#include "util/endian.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>
@@ -3184,6 +3185,165 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     NTSTATUS st = 0;
     if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
 }
+/* Minimal x86/x64 instruction length & branch decoder for TITANIA_DEBUG trace_vp_exec jump chains.
+ * shortcut: covers common ALU/MOV/LEA/CMP/TEST/PUSH/POP/NOP/SSE/JMP/JCC/CALL/RET opcodes; stops cleanly on VEX/x87/exotic ops. */
+enum : uint8_t { VP_DEC_NORM = 0, VP_DEC_JMP = 1, VP_DEC_JCC = 2, VP_DEC_TERM = 3, VP_DEC_MORE = 4, VP_DEC_UNK = 5 };
+static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, size_t avail, size_t *len_out, int64_t *rel_out)
+{
+    size_t i = 0;
+    bool op16 = false, addr_ovr = false, rex_w = false;
+    while (i < avail && i < 15u) {
+        uint8_t b = p[i];
+        if (b == 0x66u) { op16 = true; i++; }
+        else if (b == 0x67u) { addr_ovr = true; i++; }
+        else if (b == 0xF0u || b == 0xF2u || b == 0xF3u ||
+                 b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu || b == 0x64u || b == 0x65u) i++;
+        else break;
+    }
+#ifdef __x86_64__
+    if (i < avail && i < 15u && (p[i] & 0xF0u) == 0x40u) {
+        rex_w = (p[i] & 0x08u) != 0;
+        i++;
+    }
+#else
+    if (addr_ovr) return VP_DEC_UNK;
+#endif
+    if (i >= 15u) return VP_DEC_UNK;
+    if (i >= avail) return VP_DEC_MORE;
+    uint8_t op = p[i++];
+    bool has_modrm = false;
+    uint8_t modrm_reg = 0;
+    size_t imm = 0, rel_sz = 0;
+    uint8_t kind = VP_DEC_NORM;
+    size_t imm_z = (op16 && !rex_w) ? 2u : 4u;
+
+    auto consume_modrm = [&]() -> uint8_t {
+        if (i >= 15u) return VP_DEC_UNK;
+        if (i >= avail) return VP_DEC_MORE;
+        uint8_t m = p[i++];
+        uint8_t mod = m >> 6, rm = m & 7u;
+        modrm_reg = (m >> 3) & 7u;
+        if (mod != 3u) {
+            uint8_t base = rm;
+            if (rm == 4u) {
+                if (i >= 15u) return VP_DEC_UNK;
+                if (i >= avail) return VP_DEC_MORE;
+                base = p[i++] & 7u;
+            }
+            size_t disp = (mod == 1u) ? 1u : ((mod == 2u || (mod == 0u && base == 5u)) ? 4u : 0u);
+            if (i + disp > 15u) return VP_DEC_UNK;
+            if (disp > avail - i) return VP_DEC_MORE;
+            i += disp;
+        }
+        return VP_DEC_NORM;
+    };
+
+    if (op == 0x0Fu) {
+        if (i >= 15u) return VP_DEC_UNK;
+        if (i >= avail) return VP_DEC_MORE;
+        uint8_t op2 = p[i++];
+        if ((op2 & 0xF0u) == 0x80u) {
+            if (op16) return VP_DEC_UNK;
+            kind = VP_DEC_JCC; rel_sz = 4u;
+        } else if (op2 == 0x0Bu) {
+            kind = VP_DEC_TERM;
+        } else if (op2 == 0x05u || op2 == 0x31u || op2 == 0x34u || op2 == 0xA2u ||
+                   op2 == 0xA0u || op2 == 0xA1u || op2 == 0xA8u || op2 == 0xA9u ||
+                   (op2 >= 0xC8u && op2 <= 0xCFu)) {
+            /* syscall, rdtsc, sysenter, cpuid, push/pop fs/gs, bswap */
+        } else if ((op2 >= 0x10u && op2 <= 0x1Fu) || (op2 >= 0x28u && op2 <= 0x2Fu) ||
+                   (op2 >= 0x40u && op2 <= 0x4Fu) || op2 == 0x57u || op2 == 0x6Eu || op2 == 0x6Fu ||
+                   op2 == 0x7Eu || op2 == 0x7Fu || (op2 >= 0x90u && op2 <= 0x9Fu) ||
+                   op2 == 0xA3u || op2 == 0xA5u || op2 == 0xABu || op2 == 0xADu || op2 == 0xAFu ||
+                   op2 == 0xB0u || op2 == 0xB1u || op2 == 0xB3u || op2 == 0xB6u || op2 == 0xB7u ||
+                   op2 == 0xBBu || op2 == 0xBCu || op2 == 0xBDu || op2 == 0xBEu || op2 == 0xBFu ||
+                   op2 == 0xC0u || op2 == 0xC1u || op2 == 0xD6u || op2 == 0xEFu) {
+            has_modrm = true;
+        } else if (op2 == 0xA4u || op2 == 0xACu || op2 == 0xBAu) {
+            has_modrm = true; imm = 1u;
+        } else {
+            return VP_DEC_UNK;
+        }
+    } else if (op < 0x40u && (op & 7u) < 6u) {
+        uint8_t lo3 = op & 7u;
+        if (lo3 < 4u) has_modrm = true;
+        else if (lo3 == 4u) imm = 1u;
+        else imm = imm_z;
+    } else if ((op >= 0x50u && op <= 0x5Fu) ||
+#ifndef __x86_64__
+               (op >= 0x40u && op <= 0x4Fu) ||
+#endif
+               (op >= 0x90u && op <= 0x99u) || (op >= 0x9Cu && op <= 0x9Fu) ||
+               (op >= 0xA4u && op <= 0xA7u) || (op >= 0xAAu && op <= 0xAFu) ||
+               op == 0xC9u || op == 0xF5u || (op >= 0xF8u && op <= 0xFDu)) {
+        /* 1-byte register/flag/string/nop/leave */
+    } else if (op == 0x63u || (op >= 0x84u && op <= 0x8Eu) || (op >= 0xD0u && op <= 0xD3u)) {
+        has_modrm = true;
+    } else if (op == 0x68u || op == 0xA9u) {
+        imm = imm_z;
+    } else if (op == 0x69u || op == 0x81u) {
+        has_modrm = true; imm = imm_z;
+    } else if (op == 0x6Au || op == 0xA8u || (op >= 0xB0u && op <= 0xB7u) || op == 0xCDu) {
+        imm = 1u;
+    } else if (op == 0x6Bu || op == 0x80u || op == 0x83u || op == 0xC0u || op == 0xC1u
+#ifndef __x86_64__
+               || op == 0x82u
+#endif
+              ) {
+        has_modrm = true; imm = 1u;
+    } else if ((op >= 0x70u && op <= 0x7Fu) || (op >= 0xE0u && op <= 0xE3u)) {
+        kind = VP_DEC_JCC; rel_sz = 1u;
+    } else if (op == 0x8Fu || op == 0xC6u || op == 0xC7u || op == 0xF6u || op == 0xF7u || op == 0xFEu || op == 0xFFu) {
+        uint8_t st = consume_modrm();
+        if (st != VP_DEC_NORM) return st;
+        if (op == 0x8Fu) { if (modrm_reg != 0u) return VP_DEC_UNK; }
+        else if (op == 0xC6u) { if (modrm_reg != 0u) return VP_DEC_UNK; imm = 1u; }
+        else if (op == 0xC7u) { if (modrm_reg != 0u) return VP_DEC_UNK; imm = imm_z; }
+        else if (op == 0xF6u) { if (modrm_reg <= 1u) imm = 1u; }
+        else if (op == 0xF7u) { if (modrm_reg <= 1u) imm = imm_z; }
+        else if (op == 0xFEu) { if (modrm_reg > 1u) return VP_DEC_UNK; }
+        else { if (modrm_reg == 7u) return VP_DEC_UNK; if (modrm_reg == 4u || modrm_reg == 5u) kind = VP_DEC_TERM; }
+    } else if (op >= 0xA0u && op <= 0xA3u) {
+#ifdef __x86_64__
+        imm = addr_ovr ? 4u : 8u;
+#else
+        imm = 4u;
+#endif
+    } else if (op >= 0xB8u && op <= 0xBFu) {
+        imm = rex_w ? 8u : (op16 ? 2u : 4u);
+    } else if (op == 0xC2u || op == 0xCAu) {
+        kind = VP_DEC_TERM; imm = 2u;
+    } else if (op == 0xC3u || op == 0xCBu || op == 0xCCu) {
+        kind = VP_DEC_TERM;
+    } else if (op == 0xE8u) {
+        if (op16) return VP_DEC_UNK;
+        imm = 4u;
+    } else if (op == 0xE9u) {
+        if (op16) return VP_DEC_UNK;
+        kind = VP_DEC_JMP; rel_sz = 4u;
+    } else if (op == 0xEBu) {
+        kind = VP_DEC_JMP; rel_sz = 1u;
+    } else {
+        return VP_DEC_UNK;
+    }
+
+    if (has_modrm) {
+        uint8_t st = consume_modrm();
+        if (st != VP_DEC_NORM) return st;
+    }
+    if (rel_sz) {
+        if (i + rel_sz > 15u) return VP_DEC_UNK;
+        if (rel_sz > avail - i) return VP_DEC_MORE;
+        *rel_out = (rel_sz == 1u) ? (int64_t)(int8_t)p[i] : (int64_t)(int32_t)tt_rd32_le(p + i);
+        i += rel_sz;
+    } else if (imm) {
+        if (i + imm > 15u) return VP_DEC_UNK;
+        if (imm > avail - i) return VP_DEC_MORE;
+        i += imm;
+    }
+    *len_out = i;
+    return kind;
+}
 static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private, const void *caller_fp = nullptr)
 {
     static unsigned vp_exec_n;
@@ -3386,11 +3546,8 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 tt_code_name(sleep_pcs[i], snm, sizeof snm);
                 tt_log("  vp recent-sleep[%zu]: %s ms=%u\n", i, snm, (unsigned)sleep_ms[i]);
             }
-            const void *distinct[2] = {};
-            int ndist = 0;
-            for (size_t i = nsleep; i > 0 && ndist < 2; i--) {
-                const void *p = sleep_pcs[i - 1];
-                if ((uintptr_t)p < 0x10000 || tt_code_is_titania(p)) continue;
+            auto is_guest_code = [](const void *p) -> bool {
+                if ((uintptr_t)p < 0x10000 || tt_code_is_titania(p)) return false;
                 bool skip_mod = false;
                 bool in_mod = tt::with_module_by_addr(p, [&](tt_module *m) {
                     if (!m) return false;
@@ -3398,13 +3555,21 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                         skip_mod = true;
                     return true;
                 });
-                if (skip_mod) continue;
+                if (skip_mod) return false;
                 if (!in_mod) {
                     MEMORY_BASIC_INFORMATION mbi = {};
                     DWORD err = 0;
-                    if (!tt_virtual_query(p, &mbi, sizeof mbi, &err) || mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0u))
-                        continue;
+                    if (!tt_virtual_query(p, &mbi, sizeof mbi, &err) || mbi.State != MEM_COMMIT ||
+                        !(mbi.Protect & 0xF0u) || (mbi.Protect & 0x100u))
+                        return false;
                 }
+                return true;
+            };
+            const void *distinct[2] = {};
+            int ndist = 0;
+            for (size_t i = nsleep; i > 0 && ndist < 2; i--) {
+                const void *p = sleep_pcs[i - 1];
+                if (!is_guest_code(p)) continue;
                 if (ndist == 1 && distinct[0] == p) continue;
                 distinct[ndist++] = p;
             }
@@ -3424,6 +3589,69 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     }
                     hex[got * 2] = '\0';
                     tt_log("  vp sleep-code[%d] %s [-0x%zx..+0x%zx]: %s\n", j, snm, pre, post, hex);
+                }
+            }
+            if (ndist > 0) {
+                uintptr_t visited[32];
+                int nvis = 0;
+                uintptr_t cur = (uintptr_t)distinct[0];
+                for (int hop = 0; hop < 32 && cur; hop++) {
+                    bool seen = false;
+                    for (int v = 0; v < nvis; v++) if (visited[v] == cur) { seen = true; break; }
+                    if (seen || !is_guest_code((const void *)cur)) break;
+                    visited[nvis++] = cur;
+                    unsigned char blk[48];
+                    uintptr_t bbase = 0;
+                    size_t got = read_code_window(cur, 0, sizeof blk, blk, sizeof blk, &bbase);
+                    if (!got || bbase != cur) break;
+                    size_t pos = 0;
+                    uint8_t stop_kind = VP_DEC_NORM;
+                    uintptr_t next = 0, jcc_taken = 0;
+                    while (pos < got) {
+                        size_t ilen = 0;
+                        int64_t rel = 0;
+                        uint8_t k = vp_decode_insn(blk + pos, got - pos, &ilen, &rel);
+                        if (k == VP_DEC_NORM) { pos += ilen; continue; }
+                        if (k == VP_DEC_JMP || k == VP_DEC_JCC) {
+                            pos += ilen;
+                            uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+                            uintptr_t target = fall + (uintptr_t)(intptr_t)rel;
+                            stop_kind = k;
+                            if (k == VP_DEC_JMP) next = target;
+                            else { jcc_taken = target; next = fall; }
+                            break;
+                        }
+                        if (k == VP_DEC_TERM) { pos += ilen; stop_kind = k; break; }
+                        if (k == VP_DEC_MORE && pos > 0) { next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0; break; }
+                        pos = got;
+                        stop_kind = VP_DEC_UNK;
+                        break;
+                    }
+                    if (stop_kind == VP_DEC_NORM && pos == got)
+                        next = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+                    char cnm[96], hex[sizeof blk * 2 + 1];
+                    tt_code_name((const void *)cur, cnm, sizeof cnm);
+                    for (size_t k = 0; k < pos; k++) {
+                        hex[k * 2] = hx[blk[k] >> 4];
+                        hex[k * 2 + 1] = hx[blk[k] & 0xF];
+                    }
+                    hex[pos * 2] = '\0';
+                    if (stop_kind == VP_DEC_JMP) {
+                        char tnm[96];
+                        tt_code_name((const void *)next, tnm, sizeof tnm);
+                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s -> jmp %s (0x%lx)\n",
+                               hop, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)next);
+                    } else if (stop_kind == VP_DEC_JCC) {
+                        char tnm[96], fnm[96];
+                        tt_code_name((const void *)jcc_taken, tnm, sizeof tnm);
+                        tt_code_name((const void *)next, fnm, sizeof fnm);
+                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s -> jcc taken=%s (0x%lx) fall=%s (0x%lx)\n",
+                               hop, cnm, (unsigned long)cur, pos, hex, tnm, (unsigned long)jcc_taken, fnm, (unsigned long)next);
+                    } else {
+                        tt_log("  vp sleep-chain[%d] %s (0x%lx, %zu B): %s\n",
+                               hop, cnm, (unsigned long)cur, pos, hex);
+                    }
+                    cur = next;
                 }
             }
             uintptr_t gsp = sp;

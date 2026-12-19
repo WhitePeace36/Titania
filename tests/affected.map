@@ -4738,3 +4738,6 @@ tests/wave_1264_steam_svc_exit.c ^wave_1264_steam_svc_exit\b
 src/steam.cpp             ^wave_1264_steam_svc_exit\b
 src/services.cpp          ^wave_1264_steam_svc_exit\b
 src/wayland_surface.cpp   ^wave_1264_steam_svc_exit\b
+# wave_1265_vp_jmp_chain_diag: TITANIA_DEBUG>=1 trace_vp_exec basic-block jmp/jcc chain walker
+tests/wave_1265_vp_jmp_chain_diag.c ^wave_1265_vp_jmp_chain_diag\b
+src/kernel32_vm.cpp       ^wave_1265_vp_jmp_chain_diag\b
