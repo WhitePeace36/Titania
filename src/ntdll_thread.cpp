@@ -51,6 +51,7 @@ NTSTATUS last_status(void)
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
     case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
     case ERROR_NOT_ENOUGH_MEMORY: case 14 /* ERROR_OUTOFMEMORY */: return ST_NO_MEMORY;
+    case 31 /* ERROR_GEN_FAILURE */: return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
     case 156 /* ERROR_SIGNAL_REFUSED */: return ST_SUSPEND_COUNT_EXCEEDED;
     case 1008 /* ERROR_NO_TOKEN */: return ST_NO_TOKEN;
     case 1347 /* ERROR_CANT_OPEN_ANONYMOUS */: return ST_CANT_OPEN_ANONYMOUS;
@@ -525,10 +526,8 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
 
     std::vector<DWORD> tids;
     if (pid == getpid()) {
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next)
-            if (t->tid) tids.push_back((DWORD)t->tid);
-        pthread_mutex_unlock(&tt_threads_lock);
+        extern void tt_thread_enum_tids(std::vector<DWORD> &out);
+        tt_thread_enum_tids(tids);
     } else {
         uint32_t skip = 0;
         for (;;) {
@@ -716,15 +715,18 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
         if (tt_is_pseudo_handle(reserve)) return ST_OBJECT_TYPE_MISMATCH;
         res = tt::handle(reserve, 0);
         if (!res) return ST_INVALID_HANDLE;
-        if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != 'R' ||
+        if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != 0x52455356 ||
             !res->u.custom.data || *(const ULONG *)res->u.custom.data != 0 /* MemoryReserveObjectTypeUserApc */)
             return ST_OBJECT_TYPE_MISMATCH;
     }
-    if (!fn) return ST_INVALID_PARAMETER;
+    if (r->u.thread.t && __atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
+        return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
+    if (!fn) {
+        if (!r->u.thread.t) return ST_NOT_SUPPORTED;
+        return ST_SUCCESS;
+    }
     if (special) {
         if (!r->u.thread.t) return ST_NOT_SUPPORTED;
-        if (__atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
-            return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
     }
     if (!special && !res && !r->u.thread.t) {   /* a child's primary thread before it starts: an early-bird APC (spawn.cpp) */
         extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);

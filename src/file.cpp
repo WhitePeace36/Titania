@@ -94,6 +94,7 @@ static void pipe_noslash_del(const tt_object *o)
     tt::ScopedLock l(pipe_noslash_lock);
     if (pipe_noslash_set && pipe_noslash_set->erase(o)) pipe_noslash_cnt.fetch_sub(1, std::memory_order_release);
 }
+void tt_pipe_dir_no_slash_add(const tt_object *o) { pipe_noslash_add(o); }
 bool tt_pipe_dir_no_slash_has(const tt_object *o)
 {
     if (!o || !pipe_noslash_cnt.load(std::memory_order_acquire)) return false;
@@ -422,6 +423,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         o->u.file.access = tt_file_access(acc);
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+        o->u.file.waits |= (3u << 3);   /* FILE_SEEK_NULL: /dev/null cached without fstat per read */
         HANDLE h = tt_handle_alloc(o);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         return h;
@@ -432,7 +434,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         const char *pname = wpath[8] ? wpath + 9 : "";
         HANDLE h = tt_pipe_open_client(pname, acc, flags);
         if (h != INVALID_HANDLE_VALUE && no_slash) {
-            if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) pipe_noslash_add(po.get());
+            extern void tt_pipe_mark_dir_dev(tt_object *o);
+            if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {
+                pipe_noslash_add(po.get());
+                tt_pipe_mark_dir_dev(po.get());
+            }
         }
         if (__builtin_expect(h == INVALID_HANDLE_VALUE && tt_debug >= 2, 0)) {
             DWORD e = tt_get_last_error();
@@ -493,7 +499,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                       (!strncasecmp(dn, "unix", 4) && (!dn[4] || dn[4] == '\\' || dn[4] == '/'));
         if (!fs_dev) {
             TT_TRACE("CreateFile on device %s not supported\n", wpath);
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            tt_set_last_error(strpbrk(dn, "\\/") ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
     }
@@ -601,7 +607,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         std::string dev_tgt;
         if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && tt_reparse_dev_target(up, dev_tgt)) {
             if (!strncasecmp(dev_tgt.c_str(), "\\Device\\NamedPipe", 17)) {
-                extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit);
+                extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit, bool dev_only = false);
                 free(up);
                 HANDLE h = tt_pipe_nt_dir(granted, (flags & 0x40000000u) != 0, false);
                 if (!h || h == INVALID_HANDLE_VALUE) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC000009A); return INVALID_HANDLE_VALUE; }
@@ -1233,7 +1239,8 @@ extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n
 extern void tt_ov_wait_sync(void *ovp);
 /* Cached seekability in o->u.file.waits bits 3..4 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 5..6: iocp fd_kind). */
 enum { FILE_SEEK_SHIFT = 3, FILE_SEEK_MASK = 3u << FILE_SEEK_SHIFT,
-       FILE_SEEK_NO = 1u << FILE_SEEK_SHIFT, FILE_SEEK_YES = 2u << FILE_SEEK_SHIFT };
+       FILE_SEEK_NO = 1u << FILE_SEEK_SHIFT, FILE_SEEK_YES = 2u << FILE_SEEK_SHIFT,
+       FILE_SEEK_NULL = 3u << FILE_SEEK_SHIFT };
 static inline bool seekable(tt_object *o, int fd)
 {
     uint8_t s = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & FILE_SEEK_MASK;
@@ -1243,7 +1250,7 @@ static inline bool seekable(tt_object *o, int fd)
         s = (!proc_fs && lseek(fd, 0, SEEK_CUR) >= 0) ? FILE_SEEK_YES : FILE_SEEK_NO;
         __atomic_or_fetch(&o->u.file.waits, s, __ATOMIC_RELAXED);
     }
-    return s == FILE_SEEK_YES;
+    return s == FILE_SEEK_YES || s == FILE_SEEK_NULL;
 }
 /* The terminal speaks UTF-8, a console program its console code pages (the OEM code page unless it
  * calls SetConsole(Output)CP): bytes written to a terminal std handle are converted from the output
@@ -1485,7 +1492,15 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     bool seek = ov && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, false)) { if (nread) *nread = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) { if (nread) *nread = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
-    if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
+    if (ov && o->u.file.overlapped && (__atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & FILE_SEEK_MASK) == FILE_SEEK_NULL) {
+        if (nread) *nread = 0;
+        tt_overlapped_complete(o.get(), ov, 0xC0000011 /* STATUS_END_OF_FILE */, 0, false);
+        set_file_err(38 /* ERROR_HANDLE_EOF */, (NTSTATUS)0xC0000011);
+        return FALSE;
+    }
+    if (ov && !seek && o->u.file.overlapped) {
+        return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
+    }
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
     extern int tt_console_kind(HANDLE h);
     if (n && tt_console_kind(h) == 'i' && (!buf || !tt_mem_writable(buf, n))) {
@@ -1513,7 +1528,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     bool pend = ov && seek && o->u.file.overlapped && o->u.file.unbuffered;
     if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof && !pend);
     if (pend && !eof) { if (nread) *nread = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
-    if (ov && eof) { tt_set_last_error(o->u.file.overlapped ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
+    if (ov && eof) { tt_set_last_error((o->u.file.overlapped && seek) ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
 static __attribute__((noinline, cold)) void trace_rw_nt_ov(bool write, HANDLE h, const OVERLAPPED *ov, HANDLE hEv, uint64_t off, DWORD len, NTSTATUS st)
@@ -2168,6 +2183,10 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
     nt_sync_done(st, eobj.get());
+    if (apc && !fobj->port && ((ULONG)st >> 30) != 3) {
+        extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
+        tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
+    }
     if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || st != 0), 0))
         trace_large_nt_read(rfd, len, (ULONG_PTR)done, st, __builtin_return_address(0));
     return st;

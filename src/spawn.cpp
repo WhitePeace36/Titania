@@ -2911,10 +2911,12 @@ NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
     if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
     if (out->oa.ObjectName) {
         if (!job_probe_read_val((const UNICODE_STRING *)out->oa.ObjectName, &out->us, &st)) return st;
+        if (out->us.Length && ((uintptr_t)out->us.Buffer & 1))
+            return (NTSTATUS)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
+        if (out->us.Length && !tt_probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
         if ((out->us.Length & 1) || out->us.Length > out->us.MaximumLength)
             return J_OBJECT_NAME_INVALID;
         if (out->us.Length) {
-            if (!tt_probe_read_range(out->us.Buffer, out->us.Length, &st)) return st;
             out->buf.resize(out->us.Length / 2);
             memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
             out->us.Buffer = out->buf.data();

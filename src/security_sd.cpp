@@ -862,6 +862,7 @@ const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
     case TT_OBJ_MUTEX: return &mutant;
     case TT_OBJ_SEMAPHORE: return &sem;
     case TT_OBJ_TIMER: return &timer;
+    case TT_OBJ_IOCP: return &event;
     case TT_OBJ_MAPPING: return &section;
     case TT_OBJ_PROCESS: return &process;
     case TT_OBJ_THREAD: return &thread;

@@ -843,7 +843,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     /* Win11 26100 (ntdll:om:604): invalid page protection is rejected before ObjectName length limits,
      * while invalid OA/ObjectName pointers still fault with STATUS_ACCESS_VIOLATION. */
     if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) {
-        if (st == (NTSTATUS)0xC0000033 && !valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+        if ((st == (NTSTATUS)0xC0000033 || st == (NTSTATUS)0x80000002) && !valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
         return st;
     }
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;

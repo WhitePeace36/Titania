@@ -3414,7 +3414,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
      * re-evaluate app_checks() here because find_key() may have just committed init_sd or caught up a cross-process SD */
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
         *g = 0;
-        if (!want && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
+        if (!made && !want && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
         if (!app_checks()) {
             DWORD m = (want & 0x02000000) ? 0xF003Fu : tt_key_map(want);
             *g = m ? m : 0x00800000u;
@@ -3437,7 +3437,6 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
-    if (create && !want && tt_reg_depth > 0 && tt_reg_app) { *out = nullptr; return ERROR_ACCESS_DENIED; }
     Key *k = nullptr;
     bool created = false;
     LONG r;

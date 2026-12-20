@@ -2033,7 +2033,7 @@ struct timer_queue {
 };
 /* deleted (q->lock): claimed by a delete; only the claimer closes it (review 246 M1: DeleteTimerQueueEx closed a timer a
  * DeleteTimerQueueTimer had closed already, freed meanwhile: a use-after-free, or a double free) */
-struct legacy_timer { alignas(8) uint64_t magic; tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; bool deleted; ULONG flags; int refs; };
+struct legacy_timer { alignas(8) uint64_t magic; tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; bool deleted; uint8_t one_shot; ULONG flags; int refs; };
 static timer_queue default_queue;
 static inline void tq_ref(timer_queue *q) { if (q && q != &default_queue) __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); }
 static inline void tq_unref(timer_queue *q) { if (q && q != &default_queue && __atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0) delete q; }
@@ -2070,6 +2070,8 @@ static bool legacy_claim(legacy_timer *l)
 static void WINAPI legacy_timer_cb(instance *in, void *ctx, tp_timer *t)
 {
     (void)t; legacy_timer *l = (legacy_timer *)ctx;
+    uint8_t expect = 1;
+    __atomic_compare_exchange_n(&l->one_shot, &expect, (uint8_t)2, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     if (l->flags & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);
     if (l->cb) l->cb(l->ctx, TRUE);
 }
@@ -2105,7 +2107,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     timer_queue *q = queue ? tp_pin_tqueue(queue) : &default_queue;
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    legacy_timer *l = new (std::nothrow) legacy_timer{ 0, nullptr, cb, ctx, q, false, flags, 1 };
+    legacy_timer *l = new (std::nothrow) legacy_timer{ 0, nullptr, cb, ctx, q, false, (uint8_t)(period == 0 ? 1 : 0), flags, 1 };
     if (!l) { tq_unref(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
     if (!l->tp) { delete l; tq_unref(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -2137,8 +2139,13 @@ static WINAPI BOOL tt_ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG du
     tp_timer *t = nullptr;
     legacy_timer *l = tp_pin_ltimer(timer, &q, &t);
     if (!l) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    int64_t rel = -(int64_t)due * 10000;
-    tt_SetThreadpoolTimer(t, &rel, period, 0);
+    uint8_t cur = __atomic_load_n(&l->one_shot, __ATOMIC_ACQUIRE);
+    uint8_t next = (uint8_t)(period == 0 ? 1 : 0);
+    while (cur != 2 && !__atomic_compare_exchange_n(&l->one_shot, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    if (cur != 2) {
+        int64_t rel = -(int64_t)due * 10000;
+        tt_SetThreadpoolTimer(t, &rel, period, 0);
+    }
     owner_unref(&t->owner);
     tq_unref(q);
     lt_unref(l);

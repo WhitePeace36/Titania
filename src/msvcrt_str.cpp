@@ -721,6 +721,7 @@ CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 }
 CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
+    if (!n) return 0;
     if (__builtin_expect(!a || !b, 0)) return stricmp_null();
     for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(rd16(a + i)), y = (WCHAR)towlower(rd16(b + i)); if (x != y || !x) return (int)x - (int)y; }
     return 0;

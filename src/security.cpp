@@ -710,16 +710,41 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
     set_thread_token(thr, k);
     return TRUE;
 }
-/* the client of a named pipe runs as the same user: its token is the process's, impersonated at the client's
- * SECURITY_QUALITY_OF_SERVICE level; ERROR_CANNOT_IMPERSONATE while the pipe holds no client context. */
+extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
+{
+    token *src = thread_token(tt_current());
+    bool from_thread = src != nullptr;
+    if (!src) src = process_token();
+    token *t = token_copy(src, imp_kind(level) | (src->kind & IMP_ANONYMOUS));
+    if (from_thread) token_unref(src);
+    if (effective_only) {
+        int dst = 0;
+        for (int i = 0; i < t->nprivs; i++)
+            if (t->p[i].attrs & 2u /* SE_PRIVILEGE_ENABLED */)
+                t->p[dst++] = t->p[i];
+        t->nprivs = dst;
+    }
+    return t;
+}
+extern "C++" void tt_sec_ref_pipe_token(void *tok) { if (tok) token_ref((token *)tok); }
+extern "C++" void tt_sec_release_pipe_token(void *tok) { token_unref((token *)tok); }
+/* the client of a named pipe runs as the same user: its token is captured at open (static) or write (dynamic)
+ * with its SECURITY_QUALITY_OF_SERVICE level & EffectiveOnly; ERROR_CANNOT_IMPERSONATE while no client context. */
 static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
 {
     tt::Ref r = tt::handle(pipe, TT_OBJ_FILE);
     if (!r || !r->u.file.pipe) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    extern int tt_pipe_client_imp_level(tt_object *o);
-    int level = tt_pipe_client_imp_level(r.get());
+    extern int tt_pipe_client_imp_level(tt_object *o, void **tok_out);
+    void *ctok = nullptr;
+    int level = tt_pipe_client_imp_level(r.get(), &ctok);
     if (level < 0) { tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */); return FALSE; }
-    set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
+    if (ctok) {
+        token *t = token_copy((token *)ctok, ((token *)ctok)->kind);
+        token_unref((token *)ctok);
+        set_thread_token(tt_current(), t);
+    } else {
+        set_thread_token(tt_current(), token_copy(process_token(), imp_kind(level)));
+    }
     return TRUE;
 }
 /* the default DACL of a token: the user (or its owner) and SYSTEM full access, the logon session read
@@ -1583,7 +1608,6 @@ char *tt_sec::sid_string(const void *s)
     if (tt_sid_format_a(s, buf, sizeof buf) < 0) return nullptr;
     return strdup(buf);
 }
-char *tt_user_sid_string(void) { sid_buf u = user_sid(); return sid_string(u.b); }   /* malloc'd */
 static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

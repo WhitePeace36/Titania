@@ -452,7 +452,6 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     op *x = new op{ o, ov, h, n, write, apc, tt_current() };
     x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;
     {
@@ -502,14 +501,14 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     op *x = new op{ o, ov, h, 0, false, apc, tt_current_or_null() };
     x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->InternalHigh, (ULONG_PTR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;
     {
         tt::ScopedLock l(lock);
         if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
             __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
-            __atomic_store_n(&x->cancel_status, (o->type == TT_OBJ_FILE && o->u.file.pipe) ? ST_PIPE_BROKEN : ST_CANCELLED, __ATOMIC_RELAXED);
+            extern bool tt_pipe_is_shared(const tt_object *o);
+            __atomic_store_n(&x->cancel_status, (o->type == TT_OBJ_FILE && o->u.file.pipe && !tt_pipe_is_shared(o)) ? ST_PIPE_BROKEN : ST_CANCELLED, __ATOMIC_RELAXED);
             sr = SUBMIT_CANCELLED;
             tt_cancel_finishing(true);
         } else {

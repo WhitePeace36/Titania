@@ -87,6 +87,7 @@ static inline bool obj_pseudo_handle(HANDLE h)
 
 typedef DWORD ACCESS_MASK;
 
+extern void tt_object_set_permanent(tt_object *o, bool on);   /* sync.cpp */
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_MORE_ENTRIES = 0x105, ST_ALERTED = 0x101, ST_TIMEOUT = 0x102, ST_USER_APC = 0xC0,
@@ -367,6 +368,9 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         if (!access) { tt_handle_close(h); return ST_ACCESS_DENIED; }
         memcpy(out, &h, sizeof h);
         return ST_OBJECT_NAME_EXISTS;
+    }
+    if (oa && (oa->Attributes & 0x10 /* OBJ_PERMANENT */)) {
+        if (tt::Ref r = tt::handle(h, 0)) tt_object_set_permanent(r.get(), true);
     }
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
@@ -1318,6 +1322,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
         int tmp_dir = start_dir;
         NTSTATUS st = prefix.empty() ? ST_OBJECT_NAME_INVALID : walk_namespace(start_dir, prefix, ci, false, &tmp_dir, nullptr, 0);
         if (st == ST_OBJECT_NAME_NOT_FOUND || st == ST_OBJECT_PATH_NOT_FOUND) return ST_OBJECT_PATH_NOT_FOUND;
+        if (st == ST_OBJECT_TYPE_MISMATCH) return ST_OBJECT_TYPE_MISMATCH;
         return ST_OBJECT_NAME_INVALID;
     }
     int pdir = start_dir;
@@ -1534,6 +1539,8 @@ static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
             tt::ScopedLock l(dyn_ns_lock);
             for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == id) { n.permanent = true; break; }
         }
+    } else {
+        tt_object_set_permanent(r.get(), true);
     }
     return ST_SUCCESS;
 }
@@ -1555,6 +1562,8 @@ static WINAPI NTSTATUS tt_NtMakeTemporaryObject(HANDLE h)
             tt::ScopedLock l(dyn_ns_lock);
             for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == id) { n.permanent = false; break; }
         }
+    } else {
+        tt_object_set_permanent(r.get(), false);
     }
     return ST_SUCCESS;
 }
@@ -1851,6 +1860,8 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(ce, "kernel32", CreateEventExW, HANDLE (WINAPI *CreateEventExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
@@ -1916,6 +1927,8 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(cm, "kernel32", CreateMutexExW, HANDLE (WINAPI *CreateMutexExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
@@ -2008,6 +2021,8 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(cs, "kernel32", CreateSemaphoreExW, HANDLE (WINAPI *CreateSemaphoreExW_t)(void *, LONG, LONG, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
@@ -2074,6 +2089,8 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(ct, "kernel32", CreateWaitableTimerExW, HANDLE (WINAPI *CreateWaitableTimerExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
@@ -2510,6 +2527,8 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
+    if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */

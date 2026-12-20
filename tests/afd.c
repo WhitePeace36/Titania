@@ -270,10 +270,10 @@ static void test_pipe_file(void)
     WriteFile(c, "1", 1, &n, NULL);   /* at once: the APC as well */
     CHECK(pRead(s, NULL, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
     CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 2);
-    /* a synchronous handle: its event, no APC */
+    /* a synchronous handle: its event AND its APC (Win11 26100 ntdll:pipe:1834) */
     WriteFile(s, "1", 1, &n, &(OVERLAPPED){ 0 });
     CHECK(pRead(c, ev, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
-    CHECK(!SleepEx(1, TRUE) && apcs == 2 && !WaitForSingleObject(ev, 0));
+    CHECK(SleepEx(1, TRUE) == WAIT_IO_COMPLETION && apcs == 3 && !WaitForSingleObject(ev, 0));
     /* cancelled by its block, through CancelIoEx too */
     io2.Status = PENDING; io2.Information = 0;
     CHECK(pRead(s, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);

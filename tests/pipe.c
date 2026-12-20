@@ -891,7 +891,7 @@ static void test_flush(void)
     WCHAR name[96]; pname(name, L"flush");
     HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, NULL);
     SetLastError(0);
-    CHECK(!FlushFileBuffers(s) && GetLastError() == ERROR_PIPE_LISTENING);
+    CHECK(FlushFileBuffers(s));   /* Win11 26100: listening server flush succeeds (ntdll:pipe:2408) */
     HANDLE c = client_of(name);
     DWORD n;
     CHECK(WriteFile(s, "data", 4, &n, NULL));
@@ -1215,7 +1215,7 @@ static void test_nt_layer(void)
     CHECK(cnp(&srv, GENERIC_READ | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2 /* FILE_CREATE */,
               0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */, 0, 0, 0, 1, 4096, 4096, &to) == 0 && srv && io.Information == 2);
     oa.RootDirectory = srv;
-    CHECK(nopen(&cli, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ, 0x20) == 0 && cli);
+    CHECK(nopen(&cli, GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ, 0x20) == 0 && cli);
     DWORD n; char b[16] = { 0 };
     CHECK(WriteFile(cli, "unnamed", 7, &n, NULL) && ReadFile(srv, b, sizeof b, &n, NULL) && n == 7 && !memcmp(b, "unnamed", 7));
     struct { ULONG type, config, max, cur, inq, avail, outq, wq, state, end; } local;

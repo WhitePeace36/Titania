@@ -2,7 +2,10 @@
 #include "nt_io.h"
 
 extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+extern void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb);
 extern void tt_ov_wake_if_needed(void *ovp);
+extern void tt_pipe_transfer_pends(tt_object *o);
+extern void tt_pipe_transfer_done(tt_object *o);
 
 tt_nt_req tt_nt_reqs[TT_NT_REQS];   /* .bss: only the slots in use cost memory */
 LONG tt_nt_req_live;                /* requests begun and not done (atomic) */
@@ -55,8 +58,11 @@ tt_nt_req *tt_nt_req_begin(tt_object *o, void *iosb, tt_object *ev, void *apc, v
     r->ov.Offset = (DWORD)off; r->ov.OffsetHigh = (DWORD)((uint64_t)off >> 32);
     r->ov.hEvent = nullptr;         /* the event and the packet are tt_nt_req_complete's */
     r->ev = ev; r->file = nullptr; r->apc = apc; r->ctx = ctx; r->thread = nullptr;
-    if (ev) { __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL); tt_event_reset(ev); }
-    else if (o && o->type == TT_OBJ_FILE && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2)) {
+    if (ev) {
+        __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
+        tt_event_reset(ev);
+        if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_pends(o);
+    } else if (o && o->type == TT_OBJ_FILE && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2)) {
         __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
@@ -120,6 +126,7 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
     tt_ov_wake_if_needed(&r->ov);
     req_clear_busy(r);
+    if (!r->ev && o && o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_done(o);
     if (r->ev) tt_event_set(r->ev);
     if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);
     else if (port) {
@@ -139,7 +146,7 @@ void tt_nt_req_complete_iocp_only(tt_object *o, tt_nt_req *r, DWORD status, ULON
     req_clear_busy(r);
     if (port) {
         if (__builtin_expect(tt_debug >= 1, 0)) trace_nt_io_done(r->iosb, r->ctx, status, bytes, r->ev, port);
-        tt_iocp_post(port, key, r->ctx, status, bytes);
+        tt_iocp_post_deferred(port, key, r->ctx, status, bytes, r->iosb);
     }
     req_unref(r, 1);
 }
@@ -163,6 +170,19 @@ void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin)
         if (rc > 0) { *pin = r; return r; }
     }
     return iosb;
+}
+size_t tt_nt_req_find_pin_all(void *iosb, tt_nt_req **out, size_t max)
+{
+    if (!iosb || !out || !max || !__atomic_load_n(&tt_nt_req_live, __ATOMIC_RELAXED)) return 0;
+    size_t n = 0;
+    tt::ScopedLock l(req_lock);
+    for (tt_nt_req *r = req_buckets[iosb_bucket(iosb)]; r && n < max; r = r->hnext) {
+        if (r->iosb != iosb || __atomic_load_n(&r->completed, __ATOMIC_ACQUIRE)) continue;
+        LONG rc = __atomic_load_n(&r->refs, __ATOMIC_RELAXED);
+        while (rc > 0 && !__atomic_compare_exchange_n(&r->refs, &rc, rc + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        if (rc > 0) out[n++] = r;
+    }
+    return n;
 }
 void tt_nt_req_unpin(tt_nt_req *r)
 {

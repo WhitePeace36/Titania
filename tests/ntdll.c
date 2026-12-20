@@ -5245,7 +5245,7 @@ static void test_topic350_parity(void)
          * Timeout BEFORE validating Handle and SYNCHRONIZE access (matching ARC Raiders probes). */
         CHECK(pNtWaitForSingleObject(NULL, FALSE, NULL) == ST_INVALID_HANDLE);
         CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, NULL) == ST_INVALID_HANDLE);
-        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, NULL) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, NULL) == ST_INVALID_HANDLE);
         CHECK(pNtWaitForSingleObject(NULL, FALSE, bad_neg10000) == ST_AV);
         CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, bad_neg10000) == ST_AV);
         CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, bad_neg10000) == ST_AV);
@@ -5275,7 +5275,7 @@ static void test_topic350_parity(void)
         /* 1b. NtWaitForMultipleObjects */
         HANDLE hs[2] = { ev, ev };
         HANDLE tok_h[1] = { (HANDLE)(LONG_PTR)-4 };
-        CHECK(pNtWaitForMultipleObjects(1, tok_h, 1, FALSE, &zero) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForMultipleObjects(1, tok_h, 1, FALSE, &zero) == ST_INVALID_HANDLE);
         CHECK(pNtWaitForMultipleObjects(0, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
         CHECK(pNtWaitForMultipleObjects(65, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
         CHECK(pNtWaitForMultipleObjects(1, hs, 2, FALSE, &zero) == (NTSTATUS)0xC00000F1);

@@ -735,6 +735,16 @@ tt_object *tt_thread_object_by_id(DWORD tid)
     pthread_mutex_unlock(&tt_threads_lock);
     return obj;
 }
+void tt_thread_enum_tids(std::vector<DWORD> &out)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t->tid) out.push_back((DWORD)t->tid);
+    for (tt_thread *t = ended_threads; t; t = t->next)
+        if (t->tid && t->handle_obj && __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE) > 0)
+            out.push_back((DWORD)t->tid);
+    pthread_mutex_unlock(&tt_threads_lock);
+}
 
 /* A thread's memory is one mapping, [guard][host syscall stack (x64)][signal alt stack][TEB]
  * (an overflowing alt stack runs off into the syscall stack, an overflowing syscall stack hits the guard page,

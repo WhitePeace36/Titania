@@ -457,11 +457,25 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
     if (probe_oa) {
         NTSTATUS pst = 0;
         if (NTSTATUS_ st = oa_misaligned(oa)) return st;
+        OBJECT_ATTRIBUTES_ oa_raw;
+        if (tt_probe_read_val(oa, &oa_raw, &pst) && oa_raw.ObjectName) {
+            UNICODE_STRING raw_us;
+            if (tt_probe_read_val(oa_raw.ObjectName, &raw_us, &pst) && ((raw_us.Length & 1) || raw_us.Length >= 0xFFFE))
+                return ST_OBJECT_NAME_INVALID;
+        }
         if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
     } else {
         if (!read_host_oa(oa, oac)) return ST_INVALID_PARAMETER;
     }
-    if (!oac.has_name) return ST_INVALID_PARAMETER;
+    if (!oac.has_name) return ST_ACCESS_VIOLATION;
+    /* Win11 Cm: registry key component > 256 WCHARs (512 bytes) -> STATUS_INVALID_PARAMETER (ntdll:om:1078..1093). */
+    for (size_t i = 0; i < oac.name.size(); ) {
+        while (i < oac.name.size() && oac.name[i] == u'\\') i++;
+        size_t j = i;
+        while (j < oac.name.size() && oac.name[j] != u'\\') j++;
+        if (j - i > 256) return ST_INVALID_PARAMETER;
+        i = j;
+    }
     if (NTSTATUS_ dst = expand_dir_root(oac)) return dst;
     if (oa_out) *oa_out = oac;
     std::u16string n = oac.name;
@@ -559,20 +573,25 @@ NTSTATUS_ reg_status(LONG e)
 
 /* ---- named pipes in the NT namespace (pipe.cpp): \Device\NamedPipe\<name>, \??\pipe\<name>, names
  * relative to the pipe directory, and "" relative to a server end (its instance: unnamed pipes) */
-extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit);
+extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit, bool dev_only = false);
 extern bool tt_pipe_is_dir(const tt_object *o);
+extern bool tt_pipe_is_dir_dev(const tt_object *o);
+extern bool tt_pipe_client_disconnected(const tt_object *o);
+extern void tt_pipe_std_info(tt_object *o, uint64_t *alloc_out, uint64_t *eof_out);
+extern void tt_pipe_transfer_pends(tt_object *o);
 extern std::string tt_pipe_get_name(const tt_object *o);
 extern void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_inst, void *ctx), void *ctx);
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
 extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
-                                  ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit);
+                                  ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out = nullptr);
 extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
 namespace {
 /* true when oa names a pipe (or the pipe directory: *name empty) */
-bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir)
+bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir, bool *no_slash = nullptr)
 {
+    if (no_slash) *no_slash = false;
     if (!oa_in.has_name) return false;
     tt_oa oa = oa_in;
     if (expand_dir_root(oa)) return false;
@@ -589,6 +608,7 @@ bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir)
     else if (istarts(n, "\\DosDevices\\pipe")) skip = 16;
     else return false;
     if (n.size() > skip && n[skip] != u'\\') return false;   /* \Device\NamedPipeX, \??\pipeX */
+    if (no_slash && n.size() == skip) *no_slash = true;
     std::u16string rest = n.substr(skip);
     if (!rest.empty() && rest[0] == u'\\') rest = rest.substr(1);
     *name = utf8(rest);
@@ -622,16 +642,18 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (oac.RootDirectory) {
         tt::Ref rr;
         if (NTSTATUS_ rst = tt_nt_ref(oac.RootDirectory, 0, rr)) return io->Status = rst;
+        if (tt_pipe_is_dir_dev(rr.get())) return io->Status = ST_OBJECT_NAME_INVALID;
     }
     std::string name; bool dir;
     if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
     if (dir && !oac.RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
     if (!access) return io->Status = ST_ACCESS_DENIED;
     HANDLE h = NULL;
-    NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0);
+    bool existed = false;
+    NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0, &existed);
     if (!st) memcpy(out, &h, sizeof h);
     io->Status = st;
-    io->Information = st ? 0 : 2;   /* FILE_CREATED */
+    io->Information = st ? 0 : (existed ? 1 /* FILE_OPENED */ : 2 /* FILE_CREATED */);
     return st;
 }
 static bool nt_probe_sid(const void *sid, NTSTATUS *st)
@@ -794,12 +816,16 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
     {
-        std::string pipe; bool pdir;
-        if (nt_pipe_name_oa(oac, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
+        std::string pipe; bool pdir, no_slash = false;
+        if (nt_pipe_name_oa(oac, &pipe, &pdir, &no_slash)) {   /* the pipe directory, or the client end of a pipe */
             HANDLE h;
             if (pdir) {
-                h = tt_pipe_nt_dir(access, !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */), (oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
+                h = tt_pipe_nt_dir(access, !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */), (oac.Attributes & 2 /* OBJ_INHERIT */) != 0, no_slash);
                 if (!h || h == (HANDLE)(LONG_PTR)-1) return io->Status = (NTSTATUS_)0xC000009A;
+                if (no_slash) {
+                    extern void tt_pipe_dir_no_slash_add(const tt_object *o);
+                    if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) tt_pipe_dir_no_slash_add(po.get());
+                }
             }
             else {
                 extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);
@@ -817,12 +843,19 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
                 }
             }
-            if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) {
-                if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) tt_file_set_mode_extra(po.get(), 0x10u);
+            if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {
+                DWORD eff = tt_file_access(access);
+                po->u.file.access = eff;
+                tt_handle_set_access(h, eff | 0x00800000u);
+                if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) tt_file_set_mode_extra(po.get(), 0x10u);
             }
             memcpy(out, &h, sizeof h);
             io->Information = 1;   /* FILE_OPENED */
             return io->Status = ST_SUCCESS;
+        }
+        if (oac.RootDirectory) {
+            if (tt::Ref rr = tt::handle(oac.RootDirectory, TT_OBJ_FILE); rr && rr->u.file.pipe)
+                return io->Status = ST_OBJECT_NAME_INVALID;
         }
     }
     {   /* \Device\Afd and anything below it: the socket driver (ws2_32_afd.cpp) */
@@ -1310,7 +1343,12 @@ static inline bool file_access_ok(HANDLE h, DWORD want)
 }
 static NTSTATUS_ file_ref(HANDLE h, tt::Ref &o)
 {
-    return tt_nt_ref(h, TT_OBJ_FILE, o);
+    NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_FILE, o);
+    if (st == ST_INVALID_HANDLE) {
+        bool ud = false; char un[16]; DWORD ua = 0; int ur = 0;
+        if (tt_user_object_name(h, &ud, un, sizeof un, &ua, &ur)) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    return st;
 }
 static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG len, int cls, bool probe_guest)
 {
@@ -1454,6 +1492,10 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     if (is_pipe && cls == 53) return (NTSTATUS_)0xC000000E;   /* STATUS_NO_SUCH_DEVICE */
     io->Information = 0;
     bool pipe_dir = o->u.file.pipe && tt_pipe_is_dir(o.get());
+    if (o->u.file.pipe && (cls == 5 || cls == 9 || cls == 48) && tt_pipe_client_disconnected(o.get()))
+        return io->Status = (NTSTATUS_)0xC00000B0 /* STATUS_PIPE_DISCONNECTED */;
+    if (o->u.file.pipe && (cls == 9 || cls == 48) && tt_pipe_is_dir_dev(o.get()))
+        return io->Status = ST_INVALID_PARAMETER;
     if (cls == 9 && o->u.file.fd < 0 && !is_pipe && ::tt_mailslot_any()) {
         std::u16string ms_name;
         if (::tt_mailslot_object_name(o.get(), ms_name)) {
@@ -1477,7 +1519,18 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         rel = wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
     }
     auto fill_pipe_basic = [&](FBASIC *fb) { memset(fb, 0, sizeof *fb); fb->Attributes = pipe_dir ? 0x10u : 0x80u; };
-    auto fill_pipe_std = [&](FSTANDARD *fs) { memset(fs, 0, sizeof *fs); fs->NumberOfLinks = 1; fs->Directory = pipe_dir ? 1 : 0; };
+    auto fill_pipe_std = [&](FSTANDARD *fs) {
+        memset(fs, 0, sizeof *fs);
+        if (o->u.file.pipe && !pipe_dir) {
+            uint64_t al = 0, ef = 0;
+            tt_pipe_std_info(o.get(), &al, &ef);
+            fs->AllocationSize = (int64_t)al;
+            fs->EndOfFile = (int64_t)ef;
+            fs->DeletePending = 1;
+        }
+        fs->NumberOfLinks = 1;
+        fs->Directory = pipe_dir ? 1 : 0;
+    };
     switch (cls) {
     case 4: if (!need(40)) return io->Status; if (is_pipe) fill_pipe_basic((FBASIC *)b); else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; } break;
     case 5: if (!need(24)) return io->Status; if (is_pipe) fill_pipe_std((FSTANDARD *)b); else fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), (FSTANDARD *)b); break;
@@ -1767,6 +1820,10 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
         uint8_t bits = (uint8_t)((flags & 3u) | ((flags & 4u) ? 0x10u : 0u));
         if (bits) __atomic_or_fetch(&o->port_flags, bits, __ATOMIC_RELEASE);
+        if (bits & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) {
+            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+            if (o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_pends(o.get());
+        }
         io->Information = 0;
         return io->Status = ST_SUCCESS;
     }
@@ -2477,7 +2534,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         ULONG_PTR info = 0;
         NTSTATUS st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info, &q->ov);
         /* what did not go through the OVERLAPPED: success and warnings (BUFFER_OVERFLOW) complete the request */
-        if (((ULONG)st >> 30) != 3 && st != 0x103 && !q->completed) tt_nt_req_complete(o.get(), q, (DWORD)st, info, st == 0);
+        if (((ULONG)st >> 30) != 3 && st != 0x103 && !q->completed) tt_nt_req_complete(o.get(), q, (DWORD)st, info, true);
         NTSTATUS rc = tt_nt_req_end(q, st == 0, st == 0x103 ? 997 : 1, st);
         tt_set_last_error(saved);
         return (NTSTATUS_)rc;
@@ -5351,6 +5408,8 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x50414354) return "ActivityReference";
         if (o->u.custom.kind == 'T') return "TmTx";
         if (o->u.custom.kind == 'M') return "TmTm";
+        if (o->u.custom.kind == 0x52455356 && o->u.custom.data)
+            return *(const ULONG *)o->u.custom.data == 0 ? "UserApcReserve" : "IoCompletionReserve";
         if (o->u.custom.kind == 'R') return "TmRm";
         if (o->u.custom.kind == 'E') return "TmEn";
         if (o->u.custom.kind == 0x52545831) return "RegistryTransaction";
@@ -5675,8 +5734,10 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
          * checks that a "read-only" file handle cannot write) */
         ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
         ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
+        extern bool tt_object_is_permanent(tt_object *o);
         uint8_t hfl = (is_self_proc || is_ptok || is_user) ? 0u : tt_handle_flags(h);
-        ULONG obj_attr = ((hfl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((hfl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u);
+        ULONG obj_attr = ((hfl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((hfl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u) |
+                         ((o && tt_object_is_permanent(o.get())) ? 0x10u /* OBJ_PERMANENT */ : 0u);
         ULONG hcnt = (is_self_proc || is_ptok) ? 1u : is_user ? refs : (ULONG)__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
         if (!hcnt) hcnt = 1u;
         ULONG hdr[4] = { obj_attr, granted, hcnt, refs };
@@ -5695,6 +5756,14 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             s += wide(user_name);
         }
         else if (o && tt_alpc::port_object_name(o.get(), s)) {}
+        else if (o && o->type == TT_OBJ_IOCP && [](const tt_object *io, std::u16string &out) {
+            extern bool tt_iocp_object_name(const tt_object *o, std::u16string &out);
+            return tt_iocp_object_name(io, out);
+        }(o.get(), s)) {}
+        else if (o && o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 0x4E544442 && [](const tt_object *db, std::u16string &out) {
+            extern bool tt_dbg_object_name(const tt_object *o, std::u16string &out);
+            return tt_dbg_object_name(db, out);
+        }(o.get(), s)) {}
         else if (o && tt_nt_dir_path(h, s)) {}
         else if (o && o->type == TT_OBJ_KEY) {
             extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
@@ -5724,6 +5793,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         else if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
             std::string pn; bool pdir = false;
             if (tt_pipe_nt_root(h, "", &pn, &pdir)) {
+                if (pn.compare(0, 10, "<unnamed>\\") == 0) return (NTSTATUS_)0xC0000039 /* STATUS_OBJECT_PATH_INVALID */;
                 if (!pn.empty() && pn[0] == '\\') pn.erase(0, 1);
                 s = (pdir && pn.empty() && ::tt_pipe_dir_no_slash_has(o.get()))
                     ? u"\\Device\\NamedPipe"
@@ -6668,7 +6738,7 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     DWORD d = 0;
     struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, FALSE };
     if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
-    if (probe_out && !access) return ST_ACCESS_DENIED;
+    if (probe_out && !access && !root) return ST_ACCESS_DENIED;
     if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
         extern bool tt_privilege_enabled(DWORD luid);
         if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))

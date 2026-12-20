@@ -15,6 +15,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -234,6 +235,29 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
 static bool handle_count_dec(tt_object *o);
 /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
  * on a completion port return), even while references (pending operations) keep it alive */
+static pthread_mutex_t perm_obj_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<tt_object *> *perm_objs;
+bool tt_object_is_permanent(tt_object *o)
+{
+    if (!o) return false;
+    tt::ScopedLock l(perm_obj_lock);
+    return perm_objs && perm_objs->count(o) != 0;
+}
+void tt_object_set_permanent(tt_object *o, bool on)
+{
+    if (!o) return;
+    bool drop_ref = false;
+    {
+        tt::ScopedLock l(perm_obj_lock);
+        if (on) {
+            if (!perm_objs) perm_objs = new (std::nothrow) std::unordered_set<tt_object *>();
+            if (perm_objs && perm_objs->insert(o).second) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        } else if (perm_objs && perm_objs->erase(o)) {
+            drop_ref = true;
+        }
+    }
+    if (drop_ref) tt_object_release(o);
+}
 static void handle_count_drop(tt_object *o)
 {
     if (!handle_count_dec(o)) return;
@@ -241,7 +265,7 @@ static void handle_count_drop(tt_object *o)
     else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
     else if (o->type == TT_OBJ_EVENT) tt_dirwatch_event_last_close(o);   /* FindFirstChangeNotification closed by CloseHandle */
     else if (o->type == TT_OBJ_CUSTOM && o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
-    if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
+    if ((o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) && !tt_object_is_permanent(o)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
@@ -906,8 +930,10 @@ static bool handle_count_dec(tt_object *o)
     if (!o->name) return __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0;
     tt::ScopedLock l(named_lock);
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL)) return false;
-    auto it = named_index.find(o->name);
-    if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
+    if (!tt_object_is_permanent(o)) {
+        auto it = named_index.find(o->name);
+        if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
+    }
     return true;
 }
 /* reserve: an object of that type (a timer: with that is_ir_timer) also counts the handle the caller makes with
@@ -1254,7 +1280,11 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
-    case TT_OBJ_FILE: return (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o)));   /* event-less NT I/O (nt_io.cpp) or pipe ConnectNamedPipe/transfer (pipe.cpp) */
+    case TT_OBJ_FILE: {
+        uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE);
+        if (o->u.file.pipe && (pf & 2u)) return false;
+        return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o)));
+    }
     case TT_OBJ_CUSTOM: return o->u.custom.kind == 'J' ? tt_job_signaled(o->u.custom.data) : obj_custom_signaled(o);
     default: return true;
     }
@@ -1283,7 +1313,11 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
-    case TT_OBJ_FILE: return (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o)));
+    case TT_OBJ_FILE: {
+        uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_RELAXED);
+        if (o->u.file.pipe && (pf & 2u)) return false;
+        return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o)));
+    }
     case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
     default: return true;
     }
@@ -2137,7 +2171,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     }
     LONG_PTR hv = (LONG_PTR)h;
     if (__builtin_expect(hv == -4 || hv == -5 || hv == -6, 0))
-        return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH (token pseudo-handles) */
+        return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE (Win11 26100: token pseudo-handles not valid for wait) */
     tt_object *o = href(h, 0);
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
@@ -2196,7 +2230,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
         LONG_PTR hv = (LONG_PTR)h;
-        if (hv == -4 || hv == -5 || hv == -6) { drop_all(objs, i); return (NTSTATUS)0xC0000024; }
+        if (hv == -4 || hv == -5 || hv == -6) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
         objs[i] = hv == -2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
@@ -2730,7 +2764,7 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
         return NULL;
     }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
-    DWORD check_mask = (raw_access & 0x02000000u) ? raw_access : (req | (raw_access & 0x01000000u));
+    DWORD check_mask = (raw_access & 0x02000000u) ? raw_access : (req | (raw_access & 0x0DE00000u));
     DWORD granted_sd = 0;
     if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
         if (reserved) handle_count_drop(o);
@@ -5152,7 +5186,7 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
     BOOL pending;
     if (!tt_InitOnceBeginInitialize(c->once, 0, &pending, c->ctx)) return FALSE;
     if (!pending) return TRUE;
-    void *v = NULL;
+    void *v = c->ctx ? *c->ctx : NULL;
     BOOL ok = c->fn(c->once, c->param, &v);
     if (ok) {
         if ((uintptr_t)v & 3) {

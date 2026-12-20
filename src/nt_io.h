@@ -43,6 +43,7 @@ void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
 /* the engine's OVERLAPPED for what NtCancelIoFileEx/CancelIoEx were given (an IO_STATUS_BLOCK of a pending request, or itself).
  * When a request slot is returned, *pin holds an extra reference so it cannot be reused until tt_nt_req_unpin(*pin). */
 void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin);
+size_t tt_nt_req_find_pin_all(void *iosb, tt_nt_req **out, size_t max);
 void tt_nt_req_unpin(tt_nt_req *r);
 
 /* A store the program's memory may refuse: it freed its OVERLAPPED or IO_STATUS_BLOCK with the operation pending. release: in order

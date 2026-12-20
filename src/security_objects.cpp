@@ -218,6 +218,10 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o)
 {
     std::vector<BYTE> st;
     if (!o) return st;
+    if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
+        extern bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out);
+        if (tt_pipe_get_sd(o, &st)) return st;
+    }
     tt_obj_lock(o);
     if (o->sh && o->sh->p) {
         BYTE *slot = (BYTE *)o->sh->p + SHOBJ_SD_OFF_;
@@ -256,6 +260,10 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
 static void kobj_put(tt_object *o, const sd_view &v)
 {
     std::vector<BYTE> b = build_sd(v, 0xF);
+    if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
+        extern void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+        tt_pipe_set_sd(o, b);
+    }
     BYTE *n = (BYTE *)malloc(4 + b.size());   /* the length, then the descriptor */
     if (!n) return;
     DWORD sz = (DWORD)b.size(); memcpy(n, &sz, 4); memcpy(n + 4, b.data(), b.size());
@@ -405,7 +413,23 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
         token_unref(tk);
     }
     std::vector<BYTE> st = kobj_read_sd(o);
-    if (st.empty()) return 0;
+    if (st.empty()) {
+        const GENERIC_MAPPING_ *m = object_mapping(o);
+        if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
+        DWORD eff = desired & 0x001FFFFFu;
+        if (desired & 0x80000000u) eff |= m->GenericRead;
+        if (desired & 0x40000000u) eff |= m->GenericWrite;
+        if (desired & 0x20000000u) eff |= m->GenericExecute;
+        if (desired & 0x10000000u) eff |= m->GenericAll;
+        if (desired & 0x02000000u) {
+            if (eff & ~m->GenericAll) return ERROR_ACCESS_DENIED;
+            if (granted_out) *granted_out = m->GenericAll;
+            return 0;
+        }
+        if (eff & ~m->GenericAll) return ERROR_ACCESS_DENIED;
+        if (granted_out) *granted_out = eff;
+        return 0;
+    }
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return 0;
     DWORD granted = 0;
@@ -644,6 +668,10 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     }
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
+        extern bool tt_pipe_client_disconnected(const tt_object *o);
+        if (tt_pipe_client_disconnected(r.get())) { *err = 233 /* ERROR_PIPE_NOT_CONNECTED */; return {}; }
+    }
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
     if (is_file_object(r)) { tt::Malloc<char> fp(tt_file_path_dup(r.get())); return file_sd(r->u.file.fd, fp, what, err, r->u.file.is_dir); }
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
@@ -717,6 +745,10 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
+    if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
+        extern bool tt_pipe_client_disconnected(const tt_object *o);
+        if (tt_pipe_client_disconnected(r.get())) return 233 /* ERROR_PIPE_NOT_CONNECTED */;
+    }
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, true)) return e;
     if (is_file_object(r)) return store_sd(r->u.file.fd, NULL, what, sd, autoinh);
     if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
@@ -829,6 +861,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case ERROR_INVALID_SECURITY_DESCR: return (NTSTATUS_S)0xC0000079;
     case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
     case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
+    case 233 /* ERROR_PIPE_NOT_CONNECTED */: return (NTSTATUS_S)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
     default: return (NTSTATUS_S)0xC000000D;
     }
 }
