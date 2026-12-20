@@ -21,6 +21,7 @@ VideoDeviceHandles::~VideoDeviceHandles()
     for (auto &s : handles_) if (s.state) s.state->Release();
     if (device_) device_->unpin();
     pthread_cond_destroy(&unlocked_);
+    pthread_mutex_destroy(&lock_);
 }
 VideoDeviceHandles::Slot *VideoDeviceHandles::handle(HANDLE h)
 {
@@ -37,12 +38,18 @@ HRESULT VideoDeviceHandles::open(HANDLE *h)
 {
     if (!h) return E_POINTER;
     *h = nullptr;
-    tt::ScopedLock l(lock_);
-    if (!device_) return E_NOT_INITIALIZED;
-    for (size_t i = 0; i < handles_.size(); i++)
-        if (!handles_[i].flags) { handles_[i] = { H_OPEN, nullptr }; *h = (HANDLE)(uintptr_t)(i + 1); return S_OK; }
-    handles_.push_back({ H_OPEN, nullptr });
-    *h = (HANDLE)(uintptr_t)handles_.size();
+    HANDLE res = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (!device_) return E_NOT_INITIALIZED;
+        for (size_t i = 0; i < handles_.size(); i++)
+            if (!handles_[i].flags) { handles_[i] = { H_OPEN, nullptr, ++next_gen_, 0 }; res = (HANDLE)(uintptr_t)(i + 1); break; }
+        if (!res) {
+            handles_.push_back({ H_OPEN, nullptr, ++next_gen_, 0 });
+            res = (HANDLE)(uintptr_t)handles_.size();
+        }
+    }
+    *h = res;
     return S_OK;
 }
 HRESULT VideoDeviceHandles::close(HANDLE h)
@@ -54,7 +61,7 @@ HRESULT VideoDeviceHandles::close(HANDLE h)
         if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
         unlock_handle(s);   /* closing unlocks */
         state = s->state;
-        *s = { 0, nullptr };
+        *s = { 0, nullptr, 0, 0 };
         while (!handles_.empty() && !handles_.back().flags) handles_.pop_back();
         pthread_cond_broadcast(&unlocked_);
     }
@@ -91,25 +98,62 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **out, tt::IUnknown **state)
 {
     if (state) *state = nullptr;
-    tt::ScopedLock l(lock_);
-    if (!device_) return E_NOT_INITIALIZED;   /* Windows checks the device before the handle */
-    Slot *s = handle(h);
-    if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
+    DevBox *b = nullptr;
+    tt::IUnknown *saved_state = nullptr;
+    bool newly_locked = false;
+    uint64_t saved_gen = 0, saved_lock_gen = 0;
     DWORD tid = current_tid();
-    auto busy = [&] { return locks_ && (per_handle_ || locking_tid_ != tid); };
-    if (busy()) {
-        if (!block) return E_VIDEO_DEVICE_LOCKED;
-        while (busy()) pthread_cond_wait(&unlocked_, &lock_);
-        if (!device_) return E_NOT_INITIALIZED;
-        s = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
+    {
+        tt::ScopedLock l(lock_);
+        if (!device_) return E_NOT_INITIALIZED;   /* Windows checks the device before the handle */
+        Slot *s = handle(h);
         if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
+        auto busy = [&] { return locks_ && (per_handle_ || locking_tid_ != tid); };
+        if (busy()) {
+            if (!block) return E_VIDEO_DEVICE_LOCKED;
+            while (busy()) pthread_cond_wait(&unlocked_, &lock_);
+            if (!device_) return E_NOT_INITIALIZED;
+            s = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
+            if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
+        }
+        if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
+        b = device_;
+        b->pin();
+        saved_gen = s->gen;
+        locking_tid_ = tid;
+        if (!(s->flags & H_LOCKED)) {
+            s->flags |= H_LOCKED;
+            s->lock_gen = ++next_gen_;
+            saved_lock_gen = s->lock_gen;
+            locks_++;
+            newly_locked = true;
+        }
+        if (state) { saved_state = s->state; s->state = nullptr; }
     }
-    if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
-    HRESULT hr = device_->p->QueryInterface(iid, out);
-    if (hr < 0) return hr;
-    locking_tid_ = tid;
-    if (!(s->flags & H_LOCKED)) { s->flags |= H_LOCKED; locks_++; }
-    if (state) { *state = s->state; s->state = nullptr; }
+    /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure */
+    HRESULT hr = b->p->QueryInterface(iid, out);
+    if (hr < 0) {
+        tt::IUnknown *drop_state = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Slot *s = handle(h);
+            if (device_ == b && s && (s->flags & H_OPEN) && s->gen == saved_gen) {
+                if (newly_locked && s->lock_gen == saved_lock_gen) unlock_handle(s);
+                if (saved_state) {
+                    if (!s->state) { s->state = saved_state; saved_state = nullptr; }
+                    else { drop_state = saved_state; saved_state = nullptr; }
+                }
+            } else {
+                drop_state = saved_state;
+                saved_state = nullptr;
+            }
+        }
+        if (drop_state) drop_state->Release();
+        b->unpin();
+        return hr;
+    }
+    b->unpin();
+    if (state) *state = saved_state;
     return S_OK;
 }
 HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)

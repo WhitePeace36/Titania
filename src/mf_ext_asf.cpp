@@ -321,8 +321,9 @@ public:
     HRESULT WINAPI GetPayloadExtensionCount(WORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *n = (WORD)exts_.size();
+        WORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (WORD)exts_.size(); }
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI GetPayloadExtension(WORD i, GUID *id, WORD *data_size, BYTE *info, DWORD *info_size) override
@@ -460,9 +461,23 @@ class MutualExclusion final : public tt::Com<MutualExclusion, IMFASFMutualExclus
 public:
     void grab_ref() { tt::Com<MutualExclusion, IMFASFMutualExclusion_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFMutualExclusion }); }
-    HRESULT WINAPI GetType(GUID *t) override { if (!t) return E_POINTER; tt::ScopedLock l(lock_); *t = type_; return S_OK; }
-    HRESULT WINAPI SetType(const GUID &t) override { tt::ScopedLock l(lock_); type_ = t; return S_OK; }
-    HRESULT WINAPI GetRecordCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)records_.size(); return S_OK; }
+    HRESULT WINAPI GetType(GUID *t) override
+    {
+        if (!t) return E_POINTER;
+        GUID g;
+        { tt::ScopedLock l(lock_); g = type_; }
+        *t = g;
+        return S_OK;
+    }
+    HRESULT WINAPI SetType(const GUID &t) override { GUID g = t; tt::ScopedLock l(lock_); type_ = g; return S_OK; }
+    HRESULT WINAPI GetRecordCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)records_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
     HRESULT WINAPI GetStreamsForRecord(DWORD rec, WORD *nums, DWORD *n) override
     {
         if (!n) return E_POINTER;
@@ -506,9 +521,13 @@ public:
     HRESULT WINAPI AddRecord(DWORD *rec) override
     {
         if (!rec) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        records_.emplace_back();
-        *rec = (DWORD)records_.size() - 1;
+        DWORD idx;
+        {
+            tt::ScopedLock l(lock_);
+            records_.emplace_back();
+            idx = (DWORD)records_.size() - 1;
+        }
+        *rec = idx;
         return S_OK;
     }
     MutualExclusion *clone_me()
@@ -534,14 +553,26 @@ class StreamPrioritization final : public tt::Com<StreamPrioritization, IMFASFSt
 public:
     void grab_ref() { tt::Com<StreamPrioritization, IMFASFStreamPrioritization_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFStreamPrioritization }); }
-    HRESULT WINAPI GetStreamCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)streams_.size(); return S_OK; }
+    HRESULT WINAPI GetStreamCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)streams_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
     HRESULT WINAPI GetStream(DWORD i, WORD *num, WORD *flags) override
     {
         if (!num) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (i >= streams_.size()) return MF_E_INVALIDINDEX;
-        *num = streams_[i].first;
-        if (flags) *flags = streams_[i].second;
+        WORD sn = 0, fl = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+            sn = streams_[i].first;
+            fl = streams_[i].second;
+        }
+        *num = sn;
+        if (flags) *flags = fl;
         return S_OK;
     }
     HRESULT WINAPI AddStream(WORD num, WORD flags) override
@@ -633,24 +664,42 @@ public:
         if (prio_) prio_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFProfile }); }
-    HRESULT WINAPI GetStreamCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)streams_.size(); return S_OK; }
+    HRESULT WINAPI GetStreamCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)streams_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
     HRESULT WINAPI GetStream(DWORD i, WORD *num, IMFASFStreamConfig_ **out) override
     {
         if (!out && !num) return E_POINTER;
         if (out) *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (i >= streams_.size()) return MF_E_INVALIDINDEX;
-        if (num) *num = streams_[i]->GetStreamNumber();
-        if (out) { *out = streams_[i]; streams_[i]->grab_ref(); }
+        WORD sn = 0;
+        StreamConfig *sc = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+            if (num) sn = streams_[i]->GetStreamNumber();
+            if (out) { sc = streams_[i]; sc->grab_ref(); }
+        }
+        if (num) *num = sn;
+        if (out) *out = sc;
         return S_OK;
     }
     HRESULT WINAPI GetStreamByNumber(WORD num, IMFASFStreamConfig_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { *out = s; s->grab_ref(); return S_OK; }
-        return MF_E_INVALIDSTREAMNUMBER;
+        StreamConfig *sc = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { sc = s; sc->grab_ref(); break; }
+        }
+        if (!sc) return MF_E_INVALIDSTREAMNUMBER;
+        *out = sc;
+        return S_OK;
     }
     HRESULT WINAPI SetStream(IMFASFStreamConfig_ *cfg) override
     {
@@ -696,15 +745,26 @@ public:
         *out = c;
         return S_OK;
     }
-    HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)mutexes_.size(); return S_OK; }
+    HRESULT WINAPI GetMutualExclusionCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)mutexes_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
     HRESULT WINAPI GetMutualExclusion(DWORD i, IMFASFMutualExclusion_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
-        mutexes_[i]->grab_ref();
-        *out = mutexes_[i];
+        MutualExclusion *me = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
+            me = mutexes_[i];
+            me->grab_ref();
+        }
+        *out = me;
         return S_OK;
     }
     HRESULT WINAPI AddMutualExclusion(IMFASFMutualExclusion_ *m) override
@@ -739,11 +799,14 @@ public:
     HRESULT WINAPI GetStreamPrioritization(IMFASFStreamPrioritization_ **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *out = prio_;
-        if (!prio_) return MF_E_NOT_FOUND;
-        prio_->grab_ref();
-        return S_OK;
+        StreamPrioritization *p = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            p = prio_;
+            if (p) p->grab_ref();
+        }
+        *out = p;
+        return p ? S_OK : MF_E_NOT_FOUND;
     }
     HRESULT WINAPI AddStreamPrioritization(IMFASFStreamPrioritization_ *p) override
     {
@@ -1868,20 +1931,29 @@ public:
         flags_ = flags;
         return S_OK;
     }
-    HRESULT WINAPI GetFlags(DWORD *flags) override { if (!flags) return E_POINTER; tt::ScopedLock l(lock_); *flags = flags_; return S_OK; }
+    HRESULT WINAPI GetFlags(DWORD *flags) override
+    {
+        if (!flags) return E_POINTER;
+        DWORD fl;
+        { tt::ScopedLock l(lock_); fl = flags_; }
+        *flags = fl;
+        return S_OK;
+    }
     HRESULT WINAPI SelectStreams(WORD *nums, WORD n) override
     {
         if (n && (!nums || !tt_mem_readable(nums, n * sizeof(WORD)))) return E_INVALIDARG;
+        std::vector<WORD> req;
+        if (n) req.assign(nums, nums + n);
         tt::ScopedLock l(lock_);
         if (!init_) return MF_E_NOT_INITIALIZED;
         std::vector<WORD> sel;
         for (WORD i = 0; i < n; i++) {
             bool known = false;
-            for (WORD w : all_) known |= w == nums[i];
+            for (WORD w : all_) known |= w == req[i];
             if (!known) return MF_E_INVALIDSTREAMNUMBER;
-            sel.push_back(nums[i]);
+            sel.push_back(req[i]);
         }
-        selected_ = sel;
+        selected_ = std::move(sel);
         return S_OK;
     }
     HRESULT WINAPI GetSelectedStreams(WORD *nums, WORD *n) override
@@ -1963,7 +2035,14 @@ public:
         pending_.clear(); asm_.clear(); ready_.clear();
         return S_OK;
     }
-    HRESULT WINAPI GetLastSendTime(DWORD *ms) override { if (!ms) return E_POINTER; tt::ScopedLock l(lock_); *ms = last_send_; return S_OK; }
+    HRESULT WINAPI GetLastSendTime(DWORD *ms) override
+    {
+        if (!ms) return E_POINTER;
+        DWORD t;
+        { tt::ScopedLock l(lock_); t = last_send_; }
+        *ms = t;
+        return S_OK;
+    }
 };
 
 /* ================================================================== multiplexer */
@@ -1995,7 +2074,14 @@ public:
         flags_ = flags;
         return S_OK;
     }
-    HRESULT WINAPI GetFlags(DWORD *flags) override { if (!flags) return E_POINTER; tt::ScopedLock l(lock_); *flags = flags_; return S_OK; }
+    HRESULT WINAPI GetFlags(DWORD *flags) override
+    {
+        if (!flags) return E_POINTER;
+        DWORD fl;
+        { tt::ScopedLock l(lock_); fl = flags_; }
+        *flags = fl;
+        return S_OK;
+    }
     HRESULT WINAPI ProcessSample(WORD num, IMFSample_ *sample, LONGLONG adjust) override
     {
         if (!sample) return E_POINTER;
@@ -2065,11 +2151,15 @@ public:
     HRESULT WINAPI GetStatistics(WORD num, ASF_MUX_STATISTICS_ *stats) override
     {
         if (!stats) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!init_) return MF_E_NOT_INITIALIZED;
-        MuxCore::Stream *st = mux_.find(num);
-        if (!st) return MF_E_INVALIDSTREAMNUMBER;
-        stats->cFramesWritten = st->written;
+        DWORD written = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!init_) return MF_E_NOT_INITIALIZED;
+            MuxCore::Stream *st = mux_.find(num);
+            if (!st) return MF_E_INVALIDSTREAMNUMBER;
+            written = st->written;
+        }
+        stats->cFramesWritten = written;
         stats->cFramesDropped = 0;
         return S_OK;
     }
@@ -2114,7 +2204,14 @@ public:
         flags_ = flags;
         return S_OK;
     }
-    HRESULT WINAPI GetFlags(DWORD *flags) override { if (!flags) return E_POINTER; tt::ScopedLock l(lock_); *flags = flags_; return S_OK; }
+    HRESULT WINAPI GetFlags(DWORD *flags) override
+    {
+        if (!flags) return E_POINTER;
+        DWORD fl;
+        { tt::ScopedLock l(lock_); fl = flags_; }
+        *flags = fl;
+        return S_OK;
+    }
     HRESULT WINAPI Initialize(IMFASFContentInfo_ *ci) override
     {
         ContentInfo *c = our_content_info(ci);
@@ -2273,15 +2370,23 @@ public:
         if (hr < 0) return hr;
         if (!value || !offset) return E_POINTER;
         if (!tt_mem_readable(value, sizeof *value) || value->vt != VT_I8 || value->hVal < 0) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (!init_) return MF_E_NOT_INITIALIZED;
-        Index *ix = find(id->wStreamNumber);
-        if (!ix || ix->entries.empty()) return MF_E_ASF_NOINDEX_;
-        QWORD i = (QWORD)value->hVal / ix->interval;
-        if (play_ && (QWORD)value->hVal > play_) return MF_E_ASF_OUTOFRANGE_;
-        if (i >= ix->entries.size()) i = ix->entries.size() - 1;
-        *offset = (QWORD)ix->entries[(size_t)i].first * psize_;
-        if (approx) *approx = (LONGLONG)(i * ix->interval);
+        WORD snum = id->wStreamNumber;
+        QWORD tval = (QWORD)value->hVal;
+        QWORD out_off = 0;
+        LONGLONG out_approx = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!init_) return MF_E_NOT_INITIALIZED;
+            Index *ix = find(snum);
+            if (!ix || ix->entries.empty()) return MF_E_ASF_NOINDEX_;
+            QWORD i = tval / ix->interval;
+            if (play_ && tval > play_) return MF_E_ASF_OUTOFRANGE_;
+            if (i >= ix->entries.size()) i = ix->entries.size() - 1;
+            out_off = (QWORD)ix->entries[(size_t)i].first * psize_;
+            out_approx = (LONGLONG)(i * ix->interval);
+        }
+        *offset = out_off;
+        if (approx) *approx = out_approx;
         if (payload) *payload = 0;
         return S_OK;
     }
@@ -2353,9 +2458,13 @@ public:
     HRESULT WINAPI GetIndexWriteSpace(QWORD *cb) override
     {
         if (!cb) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!init_) return MF_E_NOT_INITIALIZED;
-        *cb = completed_.size();
+        QWORD sz = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!init_) return MF_E_NOT_INITIALIZED;
+            sz = completed_.size();
+        }
+        *cb = sz;
         return S_OK;
     }
     HRESULT WINAPI GetCompletedIndex(IMFMediaBuffer_ *buf, QWORD offset) override
@@ -2437,9 +2546,13 @@ public:
     HRESULT WINAPI GetOutputOverride(DWORD out, int *sel) override
     {
         if (!sel) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (out >= overrides_.size()) return MF_E_INVALIDINDEX;
-        *sel = overrides_[out];
+        int val = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (out >= overrides_.size()) return MF_E_INVALIDINDEX;
+            val = overrides_[out];
+        }
+        *sel = val;
         return S_OK;
     }
     HRESULT WINAPI SetOutputOverride(DWORD out, int sel) override
@@ -2527,7 +2640,14 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetLength(QWORD) override { return E_ACCESSDENIED_; }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_POINTER; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
+    {
+        if (!pos) return E_POINTER;
+        QWORD p;
+        { tt::ScopedLock l(lock_); p = pos_; }
+        *pos = p;
+        return S_OK;
+    }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override
     {
         if (pos > ~0ull - base_) return E_INVALIDARG;
@@ -2541,8 +2661,9 @@ public:
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
-        *eos = pos_ >= len;
+        BOOL e;
+        { tt::ScopedLock l(lock_); e = pos_ >= len; }
+        *eos = e;
         return S_OK;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
@@ -2553,12 +2674,14 @@ public:
         { tt::ScopedLock l(lock_); p = pos_; }
         uint64_t abs_pos = 0;
         if (!tt::checked_add(base_, p, &abs_pos)) return E_INVALIDARG;
+        ULONG read_n = 0;
         HRESULT hr = inner_->SetCurrentPosition(abs_pos);   /* the underlying stream, unlocked */
-        if (hr >= 0) hr = inner_->Read(buf, n, got);
+        if (hr >= 0) hr = inner_->Read(buf, n, &read_n);
         if (hr < 0) return hr;
+        *got = read_n;
         tt::ScopedLock l(lock_);
         uint64_t next = 0;
-        if (tt::checked_add(p, (uint64_t)*got, &next) && next <= ~0ull - base_) pos_ = next;
+        if (tt::checked_add(p, (uint64_t)read_n, &next) && next <= ~0ull - base_) pos_ = next;
         else pos_ = ~0ull - base_;
         return S_OK;
     }
@@ -2595,13 +2718,17 @@ public:
     HRESULT WINAPI Seek(int origin, LONGLONG offset, DWORD flags, QWORD *pos) override
     {
         (void)flags;
-        tt::ScopedLock l(lock_);
-        QWORD from = origin == 0 ? 0 : pos_;   /* pos_ <= ~0ull - base_ always */
-        if ((origin != 0 && origin != 1)
-            || (offset < 0 && (QWORD)-(offset + 1) >= from)
-            || (offset > 0 && (QWORD)offset > ~0ull - base_ - from)) return E_INVALIDARG;
-        pos_ = from + (QWORD)offset;
-        if (pos) *pos = pos_;
+        QWORD np = 0;
+        {
+            tt::ScopedLock l(lock_);
+            QWORD from = origin == 0 ? 0 : pos_;   /* pos_ <= ~0ull - base_ always */
+            if ((origin != 0 && origin != 1)
+                || (offset < 0 && (QWORD)-(offset + 1) >= from)
+                || (offset > 0 && (QWORD)offset > ~0ull - base_ - from)) return E_INVALIDARG;
+            pos_ = from + (QWORD)offset;
+            np = pos_;
+        }
+        if (pos) *pos = np;
         return S_OK;
     }
     HRESULT WINAPI Flush() override { return S_OK; }
@@ -2852,8 +2979,10 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shut_) return MF_E_SHUTDOWN;
+        {
+            tt::ScopedLock l(lock_);
+            if (shut_) return MF_E_SHUTDOWN;
+        }
         *caps = MEDIASINK_FIXED_STREAMS_ | MEDIASINK_RATELESS_;
         return S_OK;
     }
@@ -2867,40 +2996,53 @@ public:
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shut_) return MF_E_SHUTDOWN;
-        HRESULT hr = ensure_locked();
-        if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
-        *n = (DWORD)streams_.size();
+        DWORD cnt = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shut_) return MF_E_SHUTDOWN;
+            HRESULT hr = ensure_locked();
+            if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
+            cnt = (DWORD)streams_.size();
+        }
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shut_) return MF_E_SHUTDOWN;
-        HRESULT hr = ensure_locked();
-        if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
-        if (i >= streams_.size()) return MF_E_INVALIDINDEX;
-        AddRef();   /* AsfStreamSink shares refcount with AsfSink (this) */
-        *out = streams_[i];
+        AsfStreamSink *ss = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shut_) return MF_E_SHUTDOWN;
+            HRESULT hr = ensure_locked();
+            if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
+            if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+            AddRef();   /* AsfStreamSink shares refcount with AsfSink (this) */
+            ss = streams_[i];
+        }
+        *out = ss;
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shut_) return MF_E_SHUTDOWN;
-        HRESULT hr = ensure_locked();
-        if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
-        for (AsfStreamSink *s : streams_) {
-            DWORD sid = 0;
-            s->GetIdentifier(&sid);
-            if (sid == id) { AddRef(); *out = s; return S_OK; }
+        AsfStreamSink *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shut_) return MF_E_SHUTDOWN;
+            HRESULT hr = ensure_locked();
+            if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
+            for (AsfStreamSink *s : streams_) {
+                DWORD sid = 0;
+                s->GetIdentifier(&sid);
+                if (sid == id) { AddRef(); found = s; break; }
+            }
         }
-        return MF_E_INVALIDSTREAMNUMBER;
+        if (!found) return MF_E_INVALIDSTREAMNUMBER;
+        *out = found;
+        return S_OK;
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {

@@ -681,12 +681,12 @@ static void test_directplay(void)
     HMODULE h_dpv = LoadLibraryA("dpvoice.dll");
     CHECK(h_dpv != NULL, "LoadLibrary(dpvoice.dll)");
     if (h_dpv) {
-        typedef HRESULT (WINAPI *PFN_VC)(const GUID *, void **);
+        typedef HRESULT (WINAPI *PFN_VC)(const GUID *, void **, void *);
         PFN_VC vc = (PFN_VC)GetProcAddress(h_dpv, "DirectPlayVoiceCreate");
         void *cli = NULL, *tst = NULL, *cross = NULL;
-        CHECK(vc && vc(&k_IID_IDirectPlayVoiceCl, &cli) == S_OK && cli != NULL, "DirectPlayVoiceCreate Client");
-        CHECK(vc && vc(&k_IID_IDirectPlayVoiceTs, &tst) == S_OK && tst != NULL, "DirectPlayVoiceCreate Test");
-        CHECK(vc && vc(&k_IID_IDirectPlay8Addr, &cross) == E_NOINTERFACE && cross == NULL, "DirectPlayVoiceCreate rejects cross-DLL DP8Address IID");
+        CHECK(vc && vc(&k_IID_IDirectPlayVoiceCl, &cli, NULL) == S_OK && cli != NULL, "DirectPlayVoiceCreate Client");
+        CHECK(vc && vc(&k_IID_IDirectPlayVoiceTs, &tst, NULL) == S_OK && tst != NULL, "DirectPlayVoiceCreate Test");
+        CHECK(vc && vc(&k_IID_IDirectPlay8Addr, &cross, NULL) == E_NOINTERFACE && cross == NULL, "DirectPlayVoiceCreate rejects cross-DLL DP8Address IID");
         if (cli) {
             void **v = *(void ***)cli;
             typedef HRESULT (WINAPI *PFN_Comp)(void *, void *, DWORD *, DWORD *, DWORD);

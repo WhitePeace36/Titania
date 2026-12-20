@@ -105,6 +105,7 @@ struct Synth {
     std::atomic<bool> quit{false};
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     bool ready = false;
+    bool stopping = false;
     HRESULT init_hr = S_OK;
 };
 Synth g;
@@ -528,6 +529,7 @@ DWORD WINAPI render_thread(void *)
 MMRESULT synth_acquire()
 {
     tt::ScopedLock l(g.life);
+    while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
     bool first = false;
     { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
     if (first) {
@@ -538,41 +540,64 @@ MMRESULT synth_acquire()
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
     while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
-    if (g.init_hr == S_OK) return MMSYSERR_NOERROR;
+    HRESULT hr = g.init_hr;
+    if (hr == S_OK) return MMSYSERR_NOERROR;
     bool last = false;
     { tt::ScopedLock gl(g.lock); last = (--g.users == 0); }
     if (last) {
-        tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)g.init_hr);
+        tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)hr);
+        HANDLE th = g.thread;
+        g.thread = nullptr;
+        g.ready = false;
+        g.stopping = true;
+        l.unlock();
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (g.thread) { api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(g.thread, 0xFFFFFFFF); close_h(g.thread); }
+        if (th) { api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF); close_h(th); }
         HANDLE ev;
         { tt::ScopedLock gl(g.lock); ev = g.event; g.event = nullptr; }
         if (ev) close_h(ev);
-        g.thread = nullptr;
-        g.ready = false;
+        {
+            tt::ScopedLock l2(g.life);
+            g.stopping = false;
+        }
+        pthread_cond_broadcast(&g.cv);
     }
-    return g.init_hr == E_OUTOFMEMORY ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
+    return hr == E_OUTOFMEMORY ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
 }
 void synth_release()
 {
-    tt::ScopedLock l(g.life);
+    HANDLE th = nullptr, ev = nullptr;
     {
-        tt::ScopedLock gl(g.lock);
-        if (--g.users) return;
+        tt::ScopedLock l(g.life);
+        while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
+        {
+            tt::ScopedLock gl(g.lock);
+            if (--g.users) return;
+            ev = g.event;
+        }
+        g.quit = true;
+        th = g.thread;
+        g.thread = nullptr;
+        g.ready = false;
+        g.stopping = true;
     }
-    g.quit = true;
-    HANDLE ev = g.event;
     if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
-    api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(g.thread, 0xFFFFFFFF);   /* no timeout: never free under it */
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (th) {
+        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+        close_h(th);
+    }
     {
         tt::ScopedLock gl(g.lock);
+        ev = g.event;
         g.event = nullptr;
     }
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    close_h(g.thread);
     if (ev) close_h(ev);
-    g.thread = nullptr;
-    g.ready = false;
+    {
+        tt::ScopedLock l(g.life);
+        g.stopping = false;
+    }
+    pthread_cond_broadcast(&g.cv);
 }
 
 /* ================================================================ handles */

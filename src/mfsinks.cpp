@@ -518,10 +518,14 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *caps = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u) |
+        DWORD c = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            c = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u) |
                 (r_->time_source() ? (DWORD)MEDIASINK_CAN_PREROLL : 0u);
+        }
+        *caps = c;
         return S_OK;
     }
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
@@ -534,8 +538,10 @@ public:
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
         *n = 1;
         return S_OK;
     }
@@ -543,20 +549,26 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (i) return MF_E_INVALIDINDEX;
-        *out = &stream_; AddRef();
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (i) return MF_E_INVALIDINDEX;
+            AddRef();
+        }
+        *out = &stream_;
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (id) return MF_E_INVALIDSTREAMNUMBER;
-        *out = &stream_; AddRef();
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (id) return MF_E_INVALIDSTREAMNUMBER;
+            AddRef();
+        }
+        *out = &stream_;
         return S_OK;
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
@@ -664,65 +676,87 @@ HRESULT WINAPI TypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaTy
 HRESULT WINAPI TypeHandler::GetMediaTypeCount(DWORD *n)
 {
     if (!n) return E_POINTER;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
-    *n = sink->r_->type_count();
+    DWORD cnt = 0;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+        cnt = sink->r_->type_count();
+    }
+    *n = cnt;
     return S_OK;
 }
 HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
 {
     if (!type) return E_POINTER;
     *type = nullptr;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
-    if (i >= sink->r_->type_count()) return MF_E_NO_MORE_TYPES;
-    tt_mf_create_media_type(type);
-    sink->r_->type_at(i, *type);
+    IMFMediaType_ *t = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (i >= sink->r_->type_count()) return MF_E_NO_MORE_TYPES;
+        tt_mf_create_media_type(&t);
+        if (t) sink->r_->type_at(i, t);
+    }
+    *type = t;
     return S_OK;
 }
 HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
     if (!type) return E_POINTER;
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+    hr = type->CopyAllItems(t);
+    if (hr < 0) { t->Release(); return hr; }
     IMFMediaType_ *old = nullptr;
     {
         tt::ScopedLock l(sink->lock_);
-        if (sink->shutdown_) return MF_E_SHUTDOWN;
-        if (!sink->r_->supports(type)) return MF_E_INVALIDMEDIATYPE;
-        IMFMediaType_ *t;
-        tt_mf_create_media_type(&t);
-        type->CopyAllItems(t);
-        old = sink->current_;
-        sink->current_ = t;
-        sink->r_->set_type(t);
+        if (sink->shutdown_) { old = t; hr = MF_E_SHUTDOWN; }
+        else if (!sink->r_->supports(t)) { old = t; hr = MF_E_INVALIDMEDIATYPE; }
+        else {
+            old = sink->current_;
+            sink->current_ = t;
+            sink->r_->set_type(t);
+            hr = S_OK;
+        }
     }
     if (old) old->Release();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 {
     if (!type) return E_POINTER;
     *type = nullptr;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
-    if (!sink->current_) return MF_E_NOT_INITIALIZED;
-    tt_mf_create_media_type(type);
-    sink->current_->CopyAllItems(*type);
+    IMFMediaType_ *t = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (!sink->current_) return MF_E_NOT_INITIALIZED;
+        tt_mf_create_media_type(&t);
+        if (t) sink->current_->CopyAllItems(t);
+    }
+    *type = t;
     return S_OK;
 }
 HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
 {
     if (!major) return E_POINTER;
     IMFMediaType_ *t = nullptr;
-    HRESULT hr;
+    GUID g = {};
+    HRESULT hr = S_OK;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
-        if (sink->current_) return sink->current_->GetGUID(MF_MT_MAJOR_TYPE, major);
-        tt_mf_create_media_type(&t);
-        sink->r_->type_at(0, t);
-        hr = t->GetGUID(MF_MT_MAJOR_TYPE, major);
+        if (sink->current_) {
+            hr = sink->current_->GetGUID(MF_MT_MAJOR_TYPE, &g);
+        } else {
+            tt_mf_create_media_type(&t);
+            sink->r_->type_at(0, t);
+            hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
+        }
     }
     if (t) t->Release();
+    if (hr >= 0) *major = g;
     return hr;
 }
 
@@ -747,9 +781,11 @@ HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    sink->grab_ref();
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        sink->grab_ref();
+    }
     *out = sink;
     return S_OK;
 }
@@ -757,8 +793,10 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    }
     TypeHandler *h = new (std::nothrow) TypeHandler(sink);
     if (!h) return E_OUTOFMEMORY;
     *out = h;
@@ -1583,9 +1621,23 @@ public:
     ~AudioVolume() { sink->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSimpleAudioVolume }); }
     HRESULT WINAPI SetMasterVolume(float v) override { if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG; tt::ScopedLock l(r->lock_); r->master_ = v; return S_OK; }
-    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return E_POINTER; tt::ScopedLock l(r->lock_); *v = r->master_; return S_OK; }
+    HRESULT WINAPI GetMasterVolume(float *v) override
+    {
+        if (!v) return E_POINTER;
+        float val;
+        { tt::ScopedLock l(r->lock_); val = r->master_; }
+        *v = val;
+        return S_OK;
+    }
     HRESULT WINAPI SetMute(BOOL m) override { tt::ScopedLock l(r->lock_); r->mute_ = m; return S_OK; }
-    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; tt::ScopedLock l(r->lock_); *m = r->mute_; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override
+    {
+        if (!m) return E_POINTER;
+        BOOL val;
+        { tt::ScopedLock l(r->lock_); val = r->mute_; }
+        *m = val;
+        return S_OK;
+    }
 };
 class StreamVolume final : public tt::Com<StreamVolume, IMFAudioStreamVolume_> {
 public:
@@ -1605,25 +1657,34 @@ public:
     {
         if (!v) return E_POINTER;
         if (i >= r->channels_) return E_INVALIDARG;
-        tt::ScopedLock l(r->lock_);
-        *v = r->chan_[i];
+        float val;
+        { tt::ScopedLock l(r->lock_); val = r->chan_[i]; }
+        *v = val;
         return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT n, const float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != r->channels_) return E_INVALIDARG;
-        for (UINT i = 0; i < n; i++) if (!(v[i] >= 0.0f && v[i] <= 1.0f)) return E_INVALIDARG;
+        if (n != r->channels_ || n > 32) return E_INVALIDARG;
+        float tmp[32];
+        for (UINT i = 0; i < n; i++) {
+            tmp[i] = v[i];
+            if (!(tmp[i] >= 0.0f && tmp[i] <= 1.0f)) return E_INVALIDARG;
+        }
         tt::ScopedLock l(r->lock_);
-        for (UINT i = 0; i < n; i++) r->chan_[i] = v[i];
+        for (UINT i = 0; i < n; i++) r->chan_[i] = tmp[i];
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT n, float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != r->channels_) return E_INVALIDARG;
-        tt::ScopedLock l(r->lock_);
-        for (UINT i = 0; i < n; i++) v[i] = r->chan_[i];
+        if (n != r->channels_ || n > 32) return E_INVALIDARG;
+        float tmp[32];
+        {
+            tt::ScopedLock l(r->lock_);
+            for (UINT i = 0; i < n; i++) tmp[i] = r->chan_[i];
+        }
+        for (UINT i = 0; i < n; i++) v[i] = tmp[i];
         return S_OK;
     }
 };
@@ -1804,28 +1865,38 @@ public:
     HRESULT WINAPI GetNativeVideoSize(SIZE *video, SIZE *ar) override
     {
         if (!video && !ar) return E_POINTER;
-        tt::ScopedLock l(r->lock_);
-        if (video) { video->cx = (LONG)r->w_; video->cy = (LONG)r->h_; }
-        if (ar) { ar->cx = (LONG)(r->w_ * r->par_n_); ar->cy = (LONG)(r->h_ * r->par_d_); }
+        UINT w = 0, h = 0, pn = 1, pd = 1;
+        { tt::ScopedLock l(r->lock_); w = r->w_; h = r->h_; pn = r->par_n_; pd = r->par_d_; }
+        if (video) { video->cx = (LONG)w; video->cy = (LONG)h; }
+        if (ar) { ar->cx = (LONG)(w * pn); ar->cy = (LONG)(h * pd); }
         return S_OK;
     }
     HRESULT WINAPI GetIdealVideoSize(SIZE *min, SIZE *max) override
     {
         if (!min && !max) return E_POINTER;
-        tt::ScopedLock l(r->lock_);
+        UINT w = 0, h = 0;
+        { tt::ScopedLock l(r->lock_); w = r->w_; h = r->h_; }
         if (min) { min->cx = 1; min->cy = 1; }
-        if (max) { max->cx = (LONG)r->w_; max->cy = (LONG)r->h_; }
+        if (max) { max->cx = (LONG)w; max->cy = (LONG)h; }
         return S_OK;
     }
     HRESULT WINAPI SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst) override
     {
         if (!src && !dst) return E_POINTER;
-        if (src && (src->left < 0 || src->top < 0 || src->right > 1 || src->bottom > 1 || src->left >= src->right || src->top >= src->bottom)) return E_INVALIDARG;
-        if (dst && (dst->left > dst->right || dst->top > dst->bottom)) return E_INVALIDARG;
+        MFVideoNormalizedRect_ sl = {};
+        RECT dl = {};
+        if (src) {
+            sl = *src;
+            if (sl.left < 0 || sl.top < 0 || sl.right > 1 || sl.bottom > 1 || sl.left >= sl.right || sl.top >= sl.bottom) return E_INVALIDARG;
+        }
+        if (dst) {
+            dl = *dst;
+            if (dl.left > dl.right || dl.top > dl.bottom) return E_INVALIDARG;
+        }
         {
             tt::ScopedLock l(r->lock_);
-            if (src) r->src_ = *src;
-            if (dst) { r->dst_ = *dst; r->dst_set_ = true; }
+            if (src) r->src_ = sl;
+            if (dst) { r->dst_ = dl; r->dst_set_ = true; }
         }
         r->paint();
         return S_OK;
@@ -1833,9 +1904,11 @@ public:
     HRESULT WINAPI GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst) override
     {
         if (!src || !dst) return E_POINTER;
-        tt::ScopedLock l(r->lock_);
-        *src = r->src_;
-        *dst = r->dst_;
+        MFVideoNormalizedRect_ sl = {};
+        RECT dl = {};
+        { tt::ScopedLock l(r->lock_); sl = r->src_; dl = r->dst_; }
+        *src = sl;
+        *dst = dl;
         return S_OK;
     }
     HRESULT WINAPI SetAspectRatioMode(DWORD mode) override { if (mode & ~0xFu) return E_INVALIDARG; r->ar_mode_ = mode; return S_OK; }
@@ -2716,8 +2789,10 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
         *caps = MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS;
         return S_OK;
     }
@@ -2735,32 +2810,45 @@ public:
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *n = (DWORD)streams_.size();
+        DWORD cnt = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            cnt = (DWORD)streams_.size();
+        }
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (i >= streams_.size()) return MF_E_INVALIDINDEX;
-        *out = streams_[i];
-        AddRef();
+        ArchiveStreamSink *s = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+            s = streams_[i];
+            AddRef();
+        }
+        *out = s;
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        for (auto *s : streams_) {
-            if (s->id_ == id) { *out = s; AddRef(); return S_OK; }
+        ArchiveStreamSink *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            for (auto *s : streams_) {
+                if (s->id_ == id) { found = s; AddRef(); break; }
+            }
         }
-        return MF_E_INVALIDSTREAMNUMBER;
+        if (!found) return MF_E_INVALIDSTREAMNUMBER;
+        *out = found;
+        return S_OK;
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
@@ -2932,8 +3020,10 @@ HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMF
 HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeCount(DWORD *n)
 {
     if (!n) return E_POINTER;
-    tt::ScopedLock l(stream_->sink_->lock_);
-    if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+    {
+        tt::ScopedLock l(stream_->sink_->lock_);
+        if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+    }
     *n = 1;
     return S_OK;
 }
@@ -3003,9 +3093,13 @@ HRESULT WINAPI ArchiveTypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
 {
     if (!major) return E_POINTER;
-    tt::ScopedLock l(stream_->sink_->lock_);
-    if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
-    *major = stream_->major_;
+    GUID g;
+    {
+        tt::ScopedLock l(stream_->sink_->lock_);
+        if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        g = stream_->major_;
+    }
+    *major = g;
     return S_OK;
 }
 
@@ -3028,28 +3122,36 @@ HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(sink_->lock_);
-    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    sink_->grab_ref();
+    {
+        tt::ScopedLock l(sink_->lock_);
+        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        sink_->grab_ref();
+    }
     *out = sink_;
     return S_OK;
 }
 HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
 {
     if (!id) return E_POINTER;
-    tt::ScopedLock l(sink_->lock_);
-    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    *id = id_;
+    DWORD v;
+    {
+        tt::ScopedLock l(sink_->lock_);
+        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        v = id_;
+    }
+    *id = v;
     return S_OK;
 }
 HRESULT WINAPI ArchiveStreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(sink_->lock_);
-    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    {
+        tt::ScopedLock l(sink_->lock_);
+        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        AddRef();
+    }
     *out = static_cast<IMFMediaTypeHandler_ *>(&type_handler_);
-    AddRef();
     return S_OK;
 }
 HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)

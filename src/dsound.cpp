@@ -807,9 +807,13 @@ HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
 HRESULT WINAPI Buffer::GetCaps(DSBCAPS *caps)
 {
     if (!caps || caps->dwSize < sizeof(DSBCAPS)) return DSERR_INVALIDPARAM;
+    DWORD buf_bytes = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        buf_bytes = data ? data->len : 0;
+    }
     caps->dwFlags = flags | DSBCAPS_LOCSOFTWARE;
-    tt::ScopedLock l(dev->lock);
-    caps->dwBufferBytes = data ? data->len : 0;
+    caps->dwBufferBytes = buf_bytes;
     caps->dwUnlockTransferRate = 0;
     caps->dwPlayCpuOverhead = 0;
     return DS_OK_;
@@ -817,36 +821,47 @@ HRESULT WINAPI Buffer::GetCaps(DSBCAPS *caps)
 
 HRESULT WINAPI Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
 {
-    tt::ScopedLock l(dev->lock);
-    if (primary && dev->level != DSSCL_WRITEPRIMARY) {
-        /* the primary buffer as the device plays it: a ring of the primary format's size */
-        DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
-        UINT32 pad = 0;
-        if (dev->client && !dev->dead) dev->client->GetCurrentPadding(&pad);
-        uint64_t played = dev->mixed > pad ? dev->mixed - pad : 0;
-        DWORD p = (DWORD)((played * fmt.rate / dev->rate) * blk % len);
-        if (play) *play = p;
-        if (write) *write = (DWORD)(((uint64_t)p + (uint64_t)pad * fmt.rate / dev->rate * blk) % len) / blk * blk;
-        return DS_OK_;
+    DWORD pc = 0, wc = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (primary && dev->level != DSSCL_WRITEPRIMARY) {
+            /* the primary buffer as the device plays it: a ring of the primary format's size */
+            DWORD len = data ? data->len : 4096, blk = fmt.block ? fmt.block : 1;
+            UINT32 pad = 0;
+            if (dev->client && !dev->dead) dev->client->GetCurrentPadding(&pad);
+            uint64_t played = dev->mixed > pad ? dev->mixed - pad : 0;
+            pc = (DWORD)((played * fmt.rate / dev->rate) * blk % len);
+            wc = (DWORD)(((uint64_t)pc + (uint64_t)pad * fmt.rate / dev->rate * blk) % len) / blk * blk;
+        } else {
+            wc = (DWORD)(pos >> 32) * fmt.block;
+            pc = play_cursor_locked() * fmt.block;
+        }
     }
-    DWORD w = (DWORD)(pos >> 32) * fmt.block, pc = play_cursor_locked() * fmt.block;
     if (play) *play = pc;
-    if (write) *write = w;
+    if (write) *write = wc;
     return DS_OK_;
 }
 
 HRESULT WINAPI Buffer::GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written)
 {
-    tt::ScopedLock l(dev->lock);
-    return get_format(primary ? dev->primary_fmt : wfx, f, size, written);
+    std::vector<BYTE> snap;
+    {
+        tt::ScopedLock l(dev->lock);
+        snap = primary ? dev->primary_fmt : wfx;
+    }
+    return get_format(snap, f, size, written);
 }
 
 HRESULT WINAPI Buffer::GetVolume(LONG *v)
 {
     if (!(flags & DSBCAPS_CTRLVOLUME)) return DSERR_CONTROLUNAVAIL;
     if (!v) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
-    *v = primary ? dev->master_vol : vol;
+    LONG val = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        val = primary ? dev->master_vol : vol;
+    }
+    *v = val;
     return DS_OK_;
 }
 
@@ -854,8 +869,12 @@ HRESULT WINAPI Buffer::GetPan(LONG *p)
 {
     if (!(flags & DSBCAPS_CTRLPAN)) return DSERR_CONTROLUNAVAIL;
     if (!p) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
-    *p = primary ? dev->master_pan : pan;
+    LONG val = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        val = primary ? dev->master_pan : pan;
+    }
+    *p = val;
     return DS_OK_;
 }
 
@@ -867,31 +886,38 @@ HRESULT WINAPI Buffer::GetFrequency(DWORD *f)
         *f = dev->rate;
         return DS_OK_;
     }
-    tt::ScopedLock l(dev->lock);
-    *f = freq;
+    DWORD val = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        val = freq;
+    }
+    *f = val;
     return DS_OK_;
 }
 
 HRESULT WINAPI Buffer::GetStatus(DWORD *s)
 {
     if (!s) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(dev->lock);
-    *s = 0;
-    if (lost) *s |= DSBSTATUS_BUFFERLOST;
-    if (primary) {
-        if (playing || (dev->level != DSSCL_WRITEPRIMARY && !dev->dead)) {
-            for (Buffer *b : dev->buffers) if (b->playing) { *s |= DSBSTATUS_PLAYING | DSBSTATUS_LOOPING; break; }
-            if (playing) *s |= DSBSTATUS_PLAYING | DSBSTATUS_LOOPING;
+    DWORD st = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (lost) st |= DSBSTATUS_BUFFERLOST;
+        if (primary) {
+            if (playing || (dev->level != DSSCL_WRITEPRIMARY && !dev->dead)) {
+                for (Buffer *b : dev->buffers) if (b->playing) { st |= DSBSTATUS_PLAYING | DSBSTATUS_LOOPING; break; }
+                if (playing) st |= DSBSTATUS_PLAYING | DSBSTATUS_LOOPING;
+            }
+        } else {
+            if (playing) {
+                st |= DSBSTATUS_PLAYING;
+                if (looping) st |= DSBSTATUS_LOOPING;
+            }
+            /* a deferred buffer reports where it lives once it has resources (bug: a stopped buffer whose
+             * AcquireResources succeeded said 0, Wine's Windows-verified dsound8.c test_AcquireResources) */
+            if ((flags & DSBCAPS_LOCDEFER) && (playing || acquired)) st |= DSBSTATUS_LOCSOFTWARE;
         }
-        return DS_OK_;
     }
-    if (playing) {
-        *s |= DSBSTATUS_PLAYING;
-        if (looping) *s |= DSBSTATUS_LOOPING;
-    }
-    /* a deferred buffer reports where it lives once it has resources (bug: a stopped buffer whose
-     * AcquireResources succeeded said 0, Wine's Windows-verified dsound8.c test_AcquireResources) */
-    if ((flags & DSBCAPS_LOCDEFER) && (playing || acquired)) *s |= DSBSTATUS_LOCSOFTWARE;
+    *s = st;
     return DS_OK_;
 }
 
@@ -904,29 +930,39 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
     *p1 = nullptr; *n1 = 0;   /* every output given is cleared on the other errors */
     if (p2) *p2 = nullptr;
     if (n2) *n2 = 0;
-    tt::ScopedLock l(dev->lock);
-    if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
-    if (lost) return DSERR_BUFFERLOST;
-    DWORD len = data->len;
-    if (lflags & DSBLOCK_FROMWRITECURSOR) offset = (DWORD)(pos >> 32) * fmt.block;
-    if (lflags & DSBLOCK_ENTIREBUFFER) bytes = len;
-    if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
-    DWORD a = bytes, b = 0;
-    if (bytes > len - offset) { a = len - offset; b = p2 || n2 ? bytes - a : 0; }   /* without either second output the wrapped part is not locked: the caller could never unlock it */
-    auto overlaps = [&](DWORD o, DWORD n) {
-        for (auto &r : data->regions) if ((uint64_t)o < (uint64_t)r.first + r.second && (uint64_t)r.first < (uint64_t)o + n) return true;
-        return false;
-    };
-    if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */
-    data->regions.push_back({ offset, a });
-    *p1 = data->mem + offset;
-    *n1 = a;
-    if (b) {
-        data->regions.push_back({ 0, b });
-        if (p2) *p2 = data->mem;
-        if (n2) *n2 = b;
+    void *rp1 = nullptr, *rp2 = nullptr;
+    DWORD rn1 = 0, rn2 = 0;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (primary && dev->level != DSSCL_WRITEPRIMARY) return DSERR_PRIOLEVELNEEDED;
+        if (lost) return DSERR_BUFFERLOST;
+        DWORD len = data->len;
+        if (lflags & DSBLOCK_FROMWRITECURSOR) offset = (DWORD)(pos >> 32) * fmt.block;
+        if (lflags & DSBLOCK_ENTIREBUFFER) bytes = len;
+        if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
+        DWORD a = bytes, b = 0;
+        if (bytes > len - offset) { a = len - offset; b = p2 || n2 ? bytes - a : 0; }   /* without either second output the wrapped part is not locked: the caller could never unlock it */
+        auto overlaps = [&](DWORD o, DWORD n) {
+            for (auto &r : data->regions) if ((uint64_t)o < (uint64_t)r.first + r.second && (uint64_t)r.first < (uint64_t)o + n) return true;
+            return false;
+        };
+        if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */
+        data->regions.push_back({ offset, a });
+        rp1 = data->mem + offset;
+        rn1 = a;
+        if (b) {
+            data->regions.push_back({ 0, b });
+            rp2 = data->mem;
+            rn2 = b;
+        }
+        data->locked += (LONG)(a + b);
     }
-    data->locked += (LONG)(a + b);
+    *p1 = rp1;
+    *n1 = rn1;
+    if (rn2) {
+        if (p2) *p2 = rp2;
+        if (n2) *n2 = rn2;
+    }
     return DS_OK_;
 }
 
@@ -1011,22 +1047,29 @@ HRESULT WINAPI Buffer::SetCurrentPosition(DWORD p)
 HRESULT WINAPI Buffer::SetFormat(const WAVEFORMATEX *f)
 {
     if (!primary) return DSERR_INVALIDCALL;
-    tt::ScopedLock l(dev->lock);
-    if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
+    }
     if (!f || !basic_format_ok(f)) return DSERR_INVALIDPARAM;
     if (f->wFormatTag == 0xFFFE && (f->cbSize < 22 || ((const WAVEFORMATEXTENSIBLE *)f)->wValidBitsPerSample > f->wBitsPerSample))
         return DSERR_INVALIDPARAM;
     if (f->nChannels > 2 && f->wFormatTag != 0xFFFE) return DSERR_ALLOCATED;
+    /* Copy guest format off-lock so bad pointers fault cleanly without holding dev->lock. */
+    std::vector<BYTE> wf_copy = copy_format(f);
+    const WAVEFORMATEX *lf = (const WAVEFORMATEX *)wf_copy.data();
+    Fmt nf;
+    bool mixable = parse_format(lf, &nf) == DS_OK_;
+    tt::ScopedLock l(dev->lock);
+    if (dev->level == DSSCL_NORMAL) return DSERR_PRIOLEVELNEEDED;
     /* the primary buffer (written by DSSCL_WRITEPRIMARY applications) is re-created in the format;
      * other levels only record it (since Vista the engine mixes in the endpoint's format) */
-    Fmt nf;
-    bool mixable = parse_format(f, &nf) == DS_OK_;
     if (dev->level == DSSCL_WRITEPRIMARY && !mixable) return DSERR_BADFORMAT;
     if (mixable) {
         HRESULT hr = alloc_primary(nf);
         if (hr != DS_OK_) return hr;
-    } else fmt.rate = f->nSamplesPerSec, fmt.block = f->nBlockAlign;
-    dev->primary_fmt = copy_format(f);
+    } else fmt.rate = lf->nSamplesPerSec, fmt.block = lf->nBlockAlign;
+    dev->primary_fmt = std::move(wf_copy);
     recalc();
     return DS_OK_;
 }
@@ -1159,10 +1202,12 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
 {
     (void)aflags;
     if (primary || !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDCALL;
-    tt::ScopedLock l(dev->lock);
-    if (count != fx.size() || (count && !results)) return DSERR_INVALIDPARAM;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (count != fx.size() || (count && !results)) return DSERR_INVALIDPARAM;
+        acquired = true;
+    }
     for (DWORD i = 0; i < count; i++) results[i] = DSFXR_LOCSOFTWARE;
-    acquired = true;
     return DS_OK_;
 }
 
@@ -1318,37 +1363,42 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     HRESULT WINAPI GetSizeMax(uint64_t *size) override
     {
         if (!size) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *size = data.size();
+        uint64_t sz = 0;
+        { tt::ScopedLock l(lock); sz = data.size(); }
+        *size = sz;
         return S_OK;
     }
     HRESULT get_desc(DMUS_OBJECTDESC_ds *out)
     {
         if (!out) return E_POINTER;
         if (out->dwSize < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *out = desc;
-        out->dwSize = sizeof(DMUS_OBJECTDESC_ds);
-        out->guidClass = CLSID_DirectSoundBufferConfig;
-        out->dwValidData |= DMUS_OBJ_CLASS_;
+        DMUS_OBJECTDESC_ds snap;
+        { tt::ScopedLock l(lock); snap = desc; }
+        snap.dwSize = sizeof(DMUS_OBJECTDESC_ds);
+        snap.guidClass = CLSID_DirectSoundBufferConfig;
+        snap.dwValidData |= DMUS_OBJ_CLASS_;
+        *out = snap;
         return S_OK;
     }
     HRESULT set_desc(DMUS_OBJECTDESC_ds *in)
     {
         if (!in) return E_POINTER;
         if (in->dwSize < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
+        DMUS_OBJECTDESC_ds loc = *in;
         constexpr DWORD SUPPORTED = DMUS_OBJ_OBJECT_ | DMUS_OBJ_NAME_ | DMUS_OBJ_CATEGORY_ | DMUS_OBJ_FILENAME_ | DMUS_OBJ_VERSION_ | DMUS_OBJ_DATE_;
-        DWORD keep = in->dwValidData & SUPPORTED;
-        bool stripped = (in->dwValidData & ~SUPPORTED) != 0;
-        tt::ScopedLock l(lock);
-        if (keep & DMUS_OBJ_OBJECT_)   desc.guidObject = in->guidObject;
-        if (keep & DMUS_OBJ_NAME_)     { memcpy(desc.wszName, in->wszName, sizeof(desc.wszName)); desc.wszName[63] = 0; }
-        if (keep & DMUS_OBJ_CATEGORY_) { memcpy(desc.wszCategory, in->wszCategory, sizeof(desc.wszCategory)); desc.wszCategory[63] = 0; }
-        if (keep & DMUS_OBJ_FILENAME_) { memcpy(desc.wszFileName, in->wszFileName, sizeof(desc.wszFileName)); desc.wszFileName[259] = 0; }
-        if (keep & DMUS_OBJ_VERSION_)  desc.vVersion = in->vVersion;
-        if (keep & DMUS_OBJ_DATE_)     desc.ftDate = in->ftDate;
-        desc.dwValidData |= keep;
-        dirty = true;
+        DWORD keep = loc.dwValidData & SUPPORTED;
+        bool stripped = (loc.dwValidData & ~SUPPORTED) != 0;
+        {
+            tt::ScopedLock l(lock);
+            if (keep & DMUS_OBJ_OBJECT_)   desc.guidObject = loc.guidObject;
+            if (keep & DMUS_OBJ_NAME_)     { memcpy(desc.wszName, loc.wszName, sizeof(desc.wszName)); desc.wszName[63] = 0; }
+            if (keep & DMUS_OBJ_CATEGORY_) { memcpy(desc.wszCategory, loc.wszCategory, sizeof(desc.wszCategory)); desc.wszCategory[63] = 0; }
+            if (keep & DMUS_OBJ_FILENAME_) { memcpy(desc.wszFileName, loc.wszFileName, sizeof(desc.wszFileName)); desc.wszFileName[259] = 0; }
+            if (keep & DMUS_OBJ_VERSION_)  desc.vVersion = loc.vVersion;
+            if (keep & DMUS_OBJ_DATE_)     desc.ftDate = loc.ftDate;
+            desc.dwValidData |= keep;
+            dirty = true;
+        }
         if (stripped) in->dwValidData = keep;
         return stripped ? S_FALSE : S_OK;
     }

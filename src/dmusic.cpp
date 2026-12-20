@@ -3118,8 +3118,12 @@ public:
     void adjust_active_ports(int delta) { active_ports_.fetch_add(delta, std::memory_order_acq_rel); }
     ComRef<DMUnknown> get_dsound_ref()
     {
-        tt::ScopedLock l(mtx_);
-        return dsound_;
+        ComRef<DMUnknown> ref;
+        {
+            tt::ScopedLock l(mtx_);
+            ref = dsound_;   /* ComRef copies shared_ptr<ComBox>, never calls guest AddRef under mtx_ */
+        }
+        return ref;
     }
     DMUnknown *replace_dsound_from_port(ComRef<DMUnknown> next, ComRef<DMUnknown> &out_old)
     {

@@ -422,31 +422,37 @@ public:
          * actual is zeroed before any check fails */
         if (!actual) return E_POINTER;
         if (!req) return null_arg_fault(0);
-        tt::ScopedLock l(lock_);
         memset(actual, 0, sizeof(*actual));
-        if (committed_) return VFW_E_ALREADY_COMMITTED;
-        if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
-        /* the alignment's mask must miss the 64 KiB allocation granularity (quartz), so 3 can pass: Win11 26100 takes
-         * { 1, 4096, 3, 8 } (4104 is a multiple of 3 with bit 1 clear) and refuses { 2, 100, 3, 0 } (102 has it set) */
-        if (req->cbAlign <= 0 || ((req->cbAlign - 1) & 0x10000)) return VFW_E_BADALIGN;
-        if (req->cbBuffer < 0 || req->cbPrefix < 0) return E_INVALIDARG;
-        uint64_t a = (uint64_t)req->cbAlign;
-        uint64_t total = (uint64_t)req->cbBuffer + (uint64_t)req->cbPrefix;
-        uint64_t aligned = ((total + a - 1) / a) * a;
-        if (aligned & (a - 1)) return VFW_E_BADALIGN;   /* the rounded size checked with the mask (see above) */
-        if (aligned < total || aligned - (uint64_t)req->cbPrefix > (uint64_t)INT32_MAX) return E_INVALIDARG;
-        uint64_t alloc_sz = aligned + a + GUARD;
-        if (alloc_sz < aligned || alloc_sz > SIZE_MAX) return E_INVALIDARG;
-        props_ = *req;
-        props_.cbBuffer = (LONG)(aligned - (uint64_t)req->cbPrefix);   /* the prefix + buffer is aligned */
-        *actual = props_;
+        ALLOCATOR_PROPERTIES rv = *req;
+        ALLOCATOR_PROPERTIES out = {};
+        {
+            tt::ScopedLock l(lock_);
+            if (committed_) return VFW_E_ALREADY_COMMITTED;
+            if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
+            /* the alignment's mask must miss the 64 KiB allocation granularity (quartz), so 3 can pass: Win11 26100 takes
+             * { 1, 4096, 3, 8 } (4104 is a multiple of 3 with bit 1 clear) and refuses { 2, 100, 3, 0 } (102 has it set) */
+            if (rv.cbAlign <= 0 || ((rv.cbAlign - 1) & 0x10000)) return VFW_E_BADALIGN;
+            if (rv.cbBuffer < 0 || rv.cbPrefix < 0) return E_INVALIDARG;
+            uint64_t a = (uint64_t)rv.cbAlign;
+            uint64_t total = (uint64_t)rv.cbBuffer + (uint64_t)rv.cbPrefix;
+            uint64_t aligned = ((total + a - 1) / a) * a;
+            if (aligned & (a - 1)) return VFW_E_BADALIGN;   /* the rounded size checked with the mask (see above) */
+            if (aligned < total || aligned - (uint64_t)rv.cbPrefix > (uint64_t)INT32_MAX) return E_INVALIDARG;
+            uint64_t alloc_sz = aligned + a + GUARD;
+            if (alloc_sz < aligned || alloc_sz > SIZE_MAX) return E_INVALIDARG;
+            props_ = rv;
+            props_.cbBuffer = (LONG)(aligned - (uint64_t)rv.cbPrefix);   /* the prefix + buffer is aligned */
+            out = props_;
+        }
+        *actual = out;
         return S_OK;
     }
     HRESULT WINAPI GetProperties(ALLOCATOR_PROPERTIES *p) override
     {
         if (!p) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *p = props_;
+        ALLOCATOR_PROPERTIES snap = {};
+        { tt::ScopedLock l(lock_); snap = props_; }
+        *p = snap;
         return S_OK;
     }
     HRESULT WINAPI Commit() override
@@ -1693,11 +1699,15 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
     }
     HRESULT add(REFERENCE_TIME due, REFERENCE_TIME period, HANDLE h, DWORD_PTR *cookie)
     {
-        tt::ScopedLock l(lock_);
-        if (!thread_) { thread_ = thread_start(timer, this); if (!thread_) return E_OUTOFMEMORY; }
-        *cookie = next_id_++;
-        advises_.push_back({ *cookie, due, period, h });
-        pthread_cond_broadcast(&cond_);
+        DWORD_PTR id = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!thread_) { thread_ = thread_start(timer, this); if (!thread_) return E_OUTOFMEMORY; }
+            id = next_id_++;
+            advises_.push_back({ id, due, period, h });
+            pthread_cond_broadcast(&cond_);
+        }
+        *cookie = id;
         return S_OK;
     }
 public:
@@ -1726,11 +1736,15 @@ public:
     HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
     {
         if (!t) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        REFERENCE_TIME n = clock_now_locked();
-        HRESULT hr = n > last_ ? S_OK : S_FALSE;
-        if (n < last_) n = last_;
-        last_ = n;
+        REFERENCE_TIME n = 0;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            n = clock_now_locked();
+            hr = n > last_ ? S_OK : S_FALSE;
+            if (n < last_) n = last_;
+            last_ = n;
+        }
         *t = n;
         return hr;
     }

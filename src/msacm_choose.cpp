@@ -112,15 +112,17 @@ MMRESULT list_formats(State &s)
     std::vector<BYTE> buf(max);
     if ((s.c->fdwEnum & (FE_CONVERT | FE_SUGGEST)) == (FE_CONVERT | FE_SUGGEST)) return INVALFLAG;
     if (s.c->fdwEnum & FE_NEEDS_REF) {
-        if (!s.c->pwfxEnum) return INVALPARAM;
+        if (!s.c->pwfxEnum || !tt_mem_readable(s.c->pwfxEnum, 16)) return INVALPARAM;
         /* WFORMATTAG..WBITSPERSAMPLE only read PCMWAVEFORMAT's 16 bytes; only CONVERT/SUGGEST inspect cbSize */
         size_t n = 16;
         if (s.c->fdwEnum & (FE_CONVERT | FE_SUGGEST)) {
-            WORD tag, cb = 0;
+            WORD tag = 0, cb = 0;
             memcpy(&tag, s.c->pwfxEnum, 2);
             if (tag != 1 /* PCM: no cbSize */) {
+                if (!tt_mem_readable(s.c->pwfxEnum, 18)) return INVALPARAM;
                 memcpy(&cb, (BYTE *)s.c->pwfxEnum + 16, 2);
                 n = 18 + (size_t)cb;
+                if (!tt_mem_readable(s.c->pwfxEnum, n)) return INVALPARAM;
             }
         }
         memcpy(buf.data(), s.c->pwfxEnum, n < max ? n : max);
@@ -296,13 +298,15 @@ struct Tpl {
 /* checks shared by both choosers: the structure, the flags, the owner, the hook and the template */
 MMRESULT check(const void *p, DWORD size)
 {
-    if (!p) return INVALPARAM;
+    if (!p || !tt_mem_readable(p, sizeof(DWORD))) return INVALPARAM;
     DWORD cb = 0;
     memcpy(&cb, p, sizeof cb);   /* check cbStruct before reading further fields */
     if (cb < size) return INVALPARAM;
+    if (!tt_mem_writable((void *)p, size)) return INVALPARAM;
     CHOOSE<char> c;   /* the A form: the fields read here sit before the strings in both */
     memcpy(&c, p, offsetof(CHOOSE<char>, szTag));
     if (!c.pwfx) return INVALPARAM;
+    if (c.cbwfx && !tt_mem_writable(c.pwfx, c.cbwfx)) return INVALPARAM;
     if (c.fdwStyle & ~(S_SHOWHELP | S_HOOK | S_TEMPLATE | S_TEMPLATEHANDLE | S_INIT | S_CONTEXTHELP)) return INVALFLAG;
     if (c.hwndOwner) {
         UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
@@ -312,7 +316,7 @@ MMRESULT check(const void *p, DWORD size)
 }
 template <class C> MMRESULT check_tail(const CHOOSE<C> *c)
 {
-    if ((c->fdwStyle & S_HOOK) && !c->pfnHook) return INVALPARAM;
+    if ((c->fdwStyle & S_HOOK) && (!c->pfnHook || !tt_mem_readable((const void *)c->pfnHook, 1))) return INVALPARAM;
     if ((c->fdwStyle & S_TEMPLATEHANDLE) && !c->hInstance) return INVALHANDLE;
     if ((c->fdwStyle & S_TEMPLATE) && !(c->fdwStyle & S_TEMPLATEHANDLE) && (!c->hInstance || !c->pszTemplateName)) return INVALHANDLE;
     return NOERROR_;

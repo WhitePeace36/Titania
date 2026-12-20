@@ -213,17 +213,25 @@ public:
     HRESULT WINAPI GetStart(DWORD i, double *t) override
     {
         if (!t) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (i >= r_.size()) return E_INVALIDARG;
-        *t = r_[i].first;
+        double v;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= r_.size()) return E_INVALIDARG;
+            v = r_[i].first;
+        }
+        *t = v;
         return S_OK;
     }
     HRESULT WINAPI GetEnd(DWORD i, double *t) override
     {
         if (!t) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (i >= r_.size()) return E_INVALIDARG;
-        *t = r_[i].second;
+        double v;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= r_.size()) return E_INVALIDARG;
+            v = r_[i].second;
+        }
+        *t = v;
         return S_OK;
     }
     BOOL WINAPI ContainsTime(double t) override
@@ -1127,10 +1135,16 @@ public:
     {
         if (!error) return E_POINTER;
         *error = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (err_code_ != ERR_NOERROR) {
-            MediaError *e = new (std::nothrow) MediaError(err_code_, err_ext_);
+        USHORT code = ERR_NOERROR;
+        HRESULT ext = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            code = err_code_;
+            ext = err_ext_;
+        }
+        if (code != ERR_NOERROR) {
+            MediaError *e = new (std::nothrow) MediaError(code, ext);
             if (!e) return E_OUTOFMEMORY;
             *error = e;
         }
@@ -1173,6 +1187,7 @@ public:
             next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
             if (!next) { bs->Release(); return E_OUTOFMEMORY; }
         }
+        std::u16string url_copy = url ? std::u16string((const char16_t *)url) : std::u16string();
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;
         {
@@ -1182,7 +1197,7 @@ public:
                 drop = bytes_;
                 bytes_ = next;
                 have_url_ = url || bs;
-                url_ = url ? std::u16string((const char16_t *)url) : std::u16string();
+                url_ = std::move(url_copy);
                 net_ = have_url_ ? NET_LOADING : NET_EMPTY;
                 if (have_url_) cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
                 else cmds_.push_back({ C_UNLOAD, ++gen_, 0, nullptr });   /* SetSource(NULL): the element empties */
@@ -1213,12 +1228,15 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        TimeRange *r = new TimeRange;
-        if (loaded_ && !isnan(duration_)) {
-            if (which == 0 || (which == 2 && seekable_)) r->AddRange(0, duration_);
-            else if (which == 1) { double end = fmax((double)played_end_ / 1e7, current_time_locked()); if (end > 0) r->AddRange(0, end); }
+        TimeRange *r = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            r = new TimeRange;
+            if (loaded_ && !isnan(duration_)) {
+                if (which == 0 || (which == 2 && seekable_)) r->AddRange(0, duration_);
+                else if (which == 1) { double end = fmax((double)played_end_ / 1e7, current_time_locked()); if (end > 0) r->AddRange(0, end); }
+            }
         }
         *out = r;
         return S_OK;
@@ -1405,24 +1423,33 @@ public:
     BOOL WINAPI HasAudio() override { tt::ScopedLock l(lock_); return !shutdown_ && has_audio_; }
     HRESULT WINAPI GetNativeVideoSize(DWORD *cx, DWORD *cy) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (!cx && !cy) return E_INVALIDARG;
-        if (!has_video_ || !vw_) return E_FAIL;
-        if (cx) *cx = vw_;
-        if (cy) *cy = vh_;
+        DWORD w = 0, h = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!cx && !cy) return E_INVALIDARG;
+            if (!has_video_ || !vw_) return E_FAIL;
+            w = vw_; h = vh_;
+        }
+        if (cx) *cx = w;
+        if (cy) *cy = h;
         return S_OK;
     }
     HRESULT WINAPI GetVideoAspectRatio(DWORD *cx, DWORD *cy) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (!cx && !cy) return E_INVALIDARG;
-        if (!has_video_ || !vw_) return E_FAIL;
-        ULONGLONG a = (ULONGLONG)vw_ * par_n_, b = (ULONGLONG)vh_ * par_d_, x = a, y = b;
-        while (y) { ULONGLONG t = x % y; x = y; y = t; }
-        if (cx) *cx = (DWORD)(a / x);
-        if (cy) *cy = (DWORD)(b / x);
+        DWORD rx = 0, ry = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!cx && !cy) return E_INVALIDARG;
+            if (!has_video_ || !vw_) return E_FAIL;
+            ULONGLONG a = (ULONGLONG)vw_ * par_n_, b = (ULONGLONG)vh_ * par_d_, x = a, y = b;
+            while (y) { ULONGLONG t = x % y; x = y; y = t; }
+            rx = (DWORD)(a / x);
+            ry = (DWORD)(b / x);
+        }
+        if (cx) *cx = rx;
+        if (cy) *cy = ry;
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -1475,12 +1502,16 @@ public:
     {
         { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!pts) return E_POINTER;
-        tt::ScopedLock l(frame_lock_);
-        *pts = frame_pts_;
-        if (!frame_serial_) { *pts = NO_PTS; return S_FALSE; }
-        if (frame_serial_ == ticked_serial_) return S_FALSE;   /* nothing new since the last tick */
-        ticked_serial_ = frame_serial_;
-        return S_OK;
+        LONGLONG out_pts = NO_PTS;
+        HRESULT hr = S_FALSE;
+        {
+            tt::ScopedLock l(frame_lock_);
+            if (!frame_serial_) { out_pts = NO_PTS; hr = S_FALSE; }
+            else if (frame_serial_ == ticked_serial_) { out_pts = frame_pts_; hr = S_FALSE; }
+            else { ticked_serial_ = frame_serial_; out_pts = frame_pts_; hr = S_OK; }
+        }
+        *pts = out_pts;
+        return hr;
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -1886,17 +1917,22 @@ public:
     {
         if (!v) return E_POINTER;
         memset(v, 0, sizeof *v);
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        switch (id) {
-        case 0: v->vt = VT_UI4; v->ulVal = __atomic_load_n(&frames_, __ATOMIC_RELAXED); return S_OK;   /* FRAMES_RENDERED */
-        case 1: case 6: v->vt = VT_UI4; v->ulVal = 0; return S_OK;                                     /* FRAMES_DROPPED, CORRUPTED */
-        case 2: v->vt = VT_UI8; v->uhVal = 0; return S_OK;                                             /* BYTES_DOWNLOADED */
-        case 3: v->vt = VT_I4; v->lVal = loaded_ ? 100 : 0; return S_OK;                               /* BUFFER_PROGRESS */
-        case 4: v->vt = VT_R4; v->fltVal = frame_dur_ ? (float)(1e7 / frame_dur_) : 0.f; return S_OK;  /* FRAMES_PER_SECOND */
-        case 5: case 7: v->vt = VT_R8; v->dblVal = 0; return S_OK;                                     /* PLAYBACK_JITTER, TOTAL_FRAME_DELAY */
+        PROPVARIANT pv = {};
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            switch (id) {
+            case 0: pv.vt = VT_UI4; pv.ulVal = __atomic_load_n(&frames_, __ATOMIC_RELAXED); break;   /* FRAMES_RENDERED */
+            case 1: case 6: pv.vt = VT_UI4; pv.ulVal = 0; break;                                     /* FRAMES_DROPPED, CORRUPTED */
+            case 2: pv.vt = VT_UI8; pv.uhVal = 0; break;                                             /* BYTES_DOWNLOADED */
+            case 3: pv.vt = VT_I4; pv.lVal = loaded_ ? 100 : 0; break;                               /* BUFFER_PROGRESS */
+            case 4: pv.vt = VT_R4; pv.fltVal = frame_dur_ ? (float)(1e7 / frame_dur_) : 0.f; break;  /* FRAMES_PER_SECOND */
+            case 5: case 7: pv.vt = VT_R8; pv.dblVal = 0; break;                                     /* PLAYBACK_JITTER, TOTAL_FRAME_DELAY */
+            default: return E_INVALIDARG;
+            }
         }
-        return E_INVALIDARG;
+        *v = pv;
+        return S_OK;
     }
     HRESULT WINAPI UpdateVideoStream(const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *) override
     {
@@ -1943,28 +1979,46 @@ public:
     bool not_loaded() { return !loaded_ || !pd_; }
     HRESULT WINAPI GetResourceCharacteristics(DWORD *flags) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (not_loaded()) return E_FAIL;
-        if (!flags) return E_POINTER;
-        *flags = characteristics_;
+        DWORD ch = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (not_loaded()) return E_FAIL;
+            if (!flags) return E_POINTER;
+            ch = characteristics_;
+        }
+        *flags = ch;
         return S_OK;
     }
     HRESULT WINAPI GetPresentationAttribute(const GUID &key, PROPVARIANT *v) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (not_loaded()) return E_FAIL;
-        if (!v) return E_POINTER;
-        return pd_->ptr->GetItem(key, v);
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (not_loaded()) return E_FAIL;
+            if (!v) return E_POINTER;
+            pd = pd_;
+            pd->grab();
+        }
+        HRESULT hr = pd->ptr->GetItem(key, v);
+        pd->drop();
+        return hr;
     }
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (not_loaded()) return E_FAIL;
-        if (!n) return E_POINTER;
-        return pd_->ptr->GetStreamDescriptorCount(n);
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (not_loaded()) return E_FAIL;
+            if (!n) return E_POINTER;
+            pd = pd_;
+            pd->grab();
+        }
+        HRESULT hr = pd->ptr->GetStreamDescriptorCount(n);
+        pd->drop();
+        return hr;
     }
     HRESULT stream(DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel)
     {
@@ -1985,8 +2039,8 @@ public:
         {
             tt::ScopedLock l(lock_);
             hr = stream(i, &sd, nullptr);
-            if (hr >= 0) hr = v ? sd->GetItem(key, v) : E_POINTER;
         }
+        if (hr >= 0) hr = v ? sd->GetItem(key, v) : E_POINTER;
         if (sd) sd->Release();
         return hr;
     }
@@ -2029,8 +2083,7 @@ public:
     HRESULT WINAPI IsProtected(BOOL *prot) override
     {
         if (!prot) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         *prot = FALSE;
         return S_OK;
     }
@@ -2047,25 +2100,57 @@ public:
     HRESULT WINAPI GetTimelineMarkerTimer(double *t) override
     {
         if (!t) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *t = marker_;
+        double v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = marker_; }
+        *t = v;
         return S_OK;
     }
     HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; return S_OK; }
     BOOL WINAPI IsStereo3D() override { return FALSE; }
-    HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *m) override { if (!m) return E_POINTER; tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; *m = packing_; return S_OK; }
+    HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *m) override
+    {
+        if (!m) return E_POINTER;
+        DWORD v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = packing_; }
+        *m = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetStereo3DFramePackingMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; packing_ = m; return S_OK; }
-    HRESULT WINAPI GetStereo3DRenderMode(DWORD *m) override { if (!m) return E_POINTER; tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; *m = render3d_; return S_OK; }
+    HRESULT WINAPI GetStereo3DRenderMode(DWORD *m) override
+    {
+        if (!m) return E_POINTER;
+        DWORD v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; v = render3d_; }
+        *m = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetStereo3DRenderMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; render3d_ = m; return S_OK; }
     HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL) override { TT_FIXME("IMFMediaEngineEx::EnableWindowlessSwapchainMode\n"); return E_NOTIMPL; }
     HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override { if (h) *h = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI EnableHorizontalMirrorMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; mirror_ = e != 0; return S_OK; }
-    HRESULT WINAPI GetAudioStreamCategory(UINT *c) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!c) return E_POINTER; *c = category_; return S_OK; }
+    HRESULT WINAPI GetAudioStreamCategory(UINT *c) override
+    {
+        UINT v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!c) return E_POINTER; v = category_; }
+        *c = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetAudioStreamCategory(UINT c) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; category_ = c; return S_OK; }
-    HRESULT WINAPI GetAudioEndpointRole(UINT *r) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!r) return E_POINTER; *r = role_; return S_OK; }
+    HRESULT WINAPI GetAudioEndpointRole(UINT *r) override
+    {
+        UINT v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!r) return E_POINTER; v = role_; }
+        *r = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetAudioEndpointRole(UINT r) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; role_ = r; return S_OK; }
-    HRESULT WINAPI GetRealTimeMode(BOOL *e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!e) return E_POINTER; *e = real_time_; return S_OK; }
+    HRESULT WINAPI GetRealTimeMode(BOOL *e) override
+    {
+        BOOL v;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!e) return E_POINTER; v = real_time_; }
+        *e = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetRealTimeMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; real_time_ = e != 0; return S_OK; }
     HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) override { if (mode > 1) return E_INVALIDARG; return seek(t, false); }
     HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; return S_OK; }

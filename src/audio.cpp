@@ -1059,26 +1059,38 @@ public:
     HRESULT WINAPI GetBufferSize(UINT32 *frames) override
     {
         if (!frames) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        *frames = bufsize_;
+        UINT32 sz = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+            sz = bufsize_;
+        }
+        *frames = sz;
         return S_OK;
     }
     HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) override
     {
         if (!lat) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        *lat = latency_;   /* bug: recomputed on every call, it changed once the stream ran; Windows reports one value */
+        REFERENCE_TIME v = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+            v = latency_;   /* bug: recomputed on every call, it changed once the stream ran; Windows reports one value */
+        }
+        *lat = v;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
     {
         if (!frames) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
-        *frames = held_;   /* render: queued for playback; capture: recorded, not yet read */
+        UINT32 h = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+            if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
+            h = held_;   /* render: queued for playback; capture: recorded, not yet read */
+        }
+        *frames = h;
         return S_OK;
     }
     HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *wf, WAVEFORMATEX **closest) override
@@ -2309,14 +2321,28 @@ public:
         session_volume_changed(s_, ctx);
         return S_OK;
     }
-    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return NULL_REF_; tt::ScopedLock l(sess_lock); *v = s_->master; return S_OK; }
+    HRESULT WINAPI GetMasterVolume(float *v) override
+    {
+        if (!v) return NULL_REF_;
+        float val;
+        { tt::ScopedLock l(sess_lock); val = s_->master; }
+        *v = val;
+        return S_OK;
+    }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
     {
         { tt::ScopedLock l(sess_lock); s_->mute = m; }
         session_volume_changed(s_, ctx);
         return S_OK;
     }
-    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return NULL_REF_; tt::ScopedLock l(sess_lock); *m = s_->mute; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override
+    {
+        if (!m) return NULL_REF_;
+        BOOL val;
+        { tt::ScopedLock l(sess_lock); val = s_->mute; }
+        *m = val;
+        return S_OK;
+    }
 };
 
 class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
@@ -2359,19 +2385,28 @@ public:
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
-        tt::ScopedLock l(sess_lock);
-        if (i >= ch_count_locked()) return E_INVALIDARG;
-        *v = s_->chvol[i];
+        float val = 0.0f;
+        {
+            tt::ScopedLock l(sess_lock);
+            if (i >= ch_count_locked()) return E_INVALIDARG;
+            val = s_->chvol[i];
+        }
+        *v = val;
         return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
         if (!v) return NULL_REF_;
+        if (n != ch_count() || n > 32) return E_INVALIDARG;
+        float tmp[32];
+        for (UINT32 i = 0; i < n; i++) {
+            tmp[i] = v[i];
+            if (!vol_ok(tmp[i])) return E_INVALIDARG;
+        }
         {
             tt::ScopedLock l(sess_lock);
             if (n != ch_count_locked()) return E_INVALIDARG;
-            for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
-            memcpy(s_->chvol, v, n * sizeof(float));
+            memcpy(s_->chvol, tmp, n * sizeof(float));
         }
         changed((DWORD)-1, ctx);
         return S_OK;
@@ -2379,9 +2414,13 @@ public:
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return NULL_REF_;
-        tt::ScopedLock l(sess_lock);
-        if (n != ch_count_locked()) return E_INVALIDARG;
-        memcpy(v, s_->chvol, n * sizeof(float));
+        float tmp[32];
+        {
+            tt::ScopedLock l(sess_lock);
+            if (n != ch_count_locked()) return E_INVALIDARG;
+            memcpy(tmp, s_->chvol, n * sizeof(float));
+        }
+        memcpy(v, tmp, n * sizeof(float));
         return S_OK;
     }
 };
@@ -2400,20 +2439,32 @@ public:
     {
         if (!v) return E_POINTER;
         if (i >= c_->channels()) return E_INVALIDARG;
-        tt::ScopedLock l(c_->lock_); *v = c_->chvol_[i]; return S_OK;
+        float val;
+        { tt::ScopedLock l(c_->lock_); val = c_->chvol_[i]; }
+        *v = val;
+        return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != c_->channels()) return E_INVALIDARG;
-        for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
-        tt::ScopedLock l(c_->lock_); memcpy(c_->chvol_, v, n * sizeof(float)); return S_OK;
+        if (n != c_->channels() || n > 32) return E_INVALIDARG;
+        float tmp[32];
+        for (UINT32 i = 0; i < n; i++) {
+            tmp[i] = v[i];
+            if (!vol_ok(tmp[i])) return E_INVALIDARG;
+        }
+        tt::ScopedLock l(c_->lock_);
+        memcpy(c_->chvol_, tmp, n * sizeof(float));
+        return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return E_POINTER;
-        if (n != c_->channels()) return E_INVALIDARG;
-        tt::ScopedLock l(c_->lock_); memcpy(v, c_->chvol_, n * sizeof(float)); return S_OK;
+        if (n != c_->channels() || n > 32) return E_INVALIDARG;
+        float tmp[32];
+        { tt::ScopedLock l(c_->lock_); memcpy(tmp, c_->chvol_, n * sizeof(float)); }
+        memcpy(v, tmp, n * sizeof(float));
+        return S_OK;
     }
 };
 
@@ -2542,8 +2593,22 @@ public:
         }
         return qi(*piid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
-    HRESULT WINAPI GetState(int *st) override { if (!st) return NULL_REF_; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
-    HRESULT WINAPI GetDisplayName(LPWSTR *n) override { if (!n) return E_POINTER; tt::ScopedLock l(sess_lock); *n = co_u16dup(s_->display); return S_OK; }
+    HRESULT WINAPI GetState(int *st) override
+    {
+        if (!st) return NULL_REF_;
+        int v;
+        { tt::ScopedLock l(sess_lock); v = s_->state; }
+        *st = v;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDisplayName(LPWSTR *n) override
+    {
+        if (!n) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(sess_lock); s = s_->display; }
+        *n = co_u16dup(s);
+        return S_OK;
+    }
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
     {
         if (!n) return NULL_REF_;
@@ -2553,7 +2618,14 @@ public:
         session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnDisplayNameChanged((LPCWSTR)v.c_str(), &g); });
         return S_OK;
     }
-    HRESULT WINAPI GetIconPath(LPWSTR *p) override { if (!p) return E_POINTER; tt::ScopedLock l(sess_lock); *p = co_u16dup(s_->icon); return S_OK; }
+    HRESULT WINAPI GetIconPath(LPWSTR *p) override
+    {
+        if (!p) return E_POINTER;
+        std::u16string s;
+        { tt::ScopedLock l(sess_lock); s = s_->icon; }
+        *p = co_u16dup(s);
+        return S_OK;
+    }
     HRESULT WINAPI SetIconPath(LPCWSTR p, const GUID *ctx) override
     {
         if (!p) return NULL_REF_;
@@ -2563,7 +2635,14 @@ public:
         session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnIconPathChanged((LPCWSTR)v.c_str(), &g); });
         return S_OK;
     }
-    HRESULT WINAPI GetGroupingParam(GUID *g) override { if (!g) return NULL_REF_; tt::ScopedLock l(sess_lock); *g = s_->grouping; return S_OK; }
+    HRESULT WINAPI GetGroupingParam(GUID *g) override
+    {
+        if (!g) return NULL_REF_;
+        GUID v;
+        { tt::ScopedLock l(sess_lock); v = s_->grouping; }
+        *g = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetGroupingParam(const GUID *gp, const GUID *ctx) override
     {
         if (!gp) return NULL_REF_;
@@ -2640,28 +2719,31 @@ public:
     {
         struct P { UINT32 size, version, type, ordering, normalization, order, channels; UINT32 *map; };
         if (!params) return E_POINTER;
-        const P *p = (const P *)params;
-        if (size != sizeof(P) || p->size != sizeof(P) || p->version != 1 /* AMBISONICS_PARAM_VERSION_1 */) return E_INVALIDARG;
-        if (p->type != 0 /* FULL3D */ || p->ordering != 0 /* ACN */ || p->normalization > 1 /* SN3D, N3D */) return E_INVALIDARG;
-        if (p->order < 1 || p->order > 3 || p->channels != (p->order + 1) * (p->order + 1)) return E_INVALIDARG;
-        tt::ScopedLock l(c_->lock_);
-        if (p->channels != c_->channels()) return E_INVALIDARG;   /* the stream's channels are the field's */
+        P pv = {};
+        if (size != sizeof(P)) return E_INVALIDARG;
+        memcpy(&pv, params, sizeof(P));
+        if (pv.size != sizeof(P) || pv.version != 1 /* AMBISONICS_PARAM_VERSION_1 */) return E_INVALIDARG;
+        if (pv.type != 0 /* FULL3D */ || pv.ordering != 0 /* ACN */ || pv.normalization > 1 /* SN3D, N3D */) return E_INVALIDARG;
+        if (pv.order < 1 || pv.order > 3 || pv.channels != (pv.order + 1) * (pv.order + 1)) return E_INVALIDARG;
         UINT32 map[16];
-        for (UINT32 i = 0; i < p->channels; i++) {
-            map[i] = p->map ? p->map[i] : i;
-            if (map[i] >= p->channels) return E_INVALIDARG;
+        for (UINT32 i = 0; i < pv.channels; i++) {
+            map[i] = pv.map ? pv.map[i] : i;
+            if (map[i] >= pv.channels) return E_INVALIDARG;
             for (UINT32 j = 0; j < i; j++) if (map[j] == map[i]) return E_INVALIDARG;   /* each ACN index once */
         }
-        memcpy(c_->amb_map_, map, p->channels * sizeof *map);
-        c_->amb_n3d_ = p->normalization == 1;
+        tt::ScopedLock l(c_->lock_);
+        if (pv.channels != c_->channels()) return E_INVALIDARG;   /* the stream's channels are the field's */
+        memcpy(c_->amb_map_, map, pv.channels * sizeof *map);
+        c_->amb_n3d_ = pv.normalization == 1;
         return S_OK;
     }
     HRESULT WINAPI SetHeadTracking(BOOL on) override { tt::ScopedLock l(c_->lock_); c_->amb_head_ = on ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI GetHeadTracking(BOOL *on) override
     {
         if (!on) return E_POINTER;
-        tt::ScopedLock l(c_->lock_);
-        *on = c_->amb_head_;
+        BOOL val;
+        { tt::ScopedLock l(c_->lock_); val = c_->amb_head_; }
+        *on = val;
         return S_OK;
     }
     /* a quaternion (x, y, z, w); normalized here, one of length zero or not finite is refused */
@@ -2704,13 +2786,17 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         s = new (std::nothrow) AmbisonicsControl(this);
     }
     else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
-        tt::ScopedLock l(lock_);
-        if (session_ctl_) session_ctl_->addref_internal();
-        else {
-            session_ctl_ = new (std::nothrow) SessionControl(session_, this);
-            if (!session_ctl_) return E_OUTOFMEMORY;
+        IAudioSessionControl2 *ctl = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (session_ctl_) session_ctl_->addref_internal();
+            else {
+                session_ctl_ = new (std::nothrow) SessionControl(session_, this);
+                if (!session_ctl_) return E_OUTOFMEMORY;
+            }
+            ctl = static_cast<IAudioSessionControl2 *>(session_ctl_);
         }
-        *out = static_cast<IAudioSessionControl2 *>(session_ctl_);
+        *out = ctl;
         return S_OK;
     }
     else {
@@ -2861,7 +2947,14 @@ public:
         found->unpin();
         return S_OK;
     }
-    HRESULT WINAPI GetChannelCount(UINT *n) override { if (!n) return E_POINTER; tt::ScopedLock l(be.vlock); *n = d_->vol.channels; return S_OK; }
+    HRESULT WINAPI GetChannelCount(UINT *n) override
+    {
+        if (!n) return E_POINTER;
+        UINT v;
+        { tt::ScopedLock l(be.vlock); v = d_->vol.channels; }
+        *n = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetMasterVolumeLevel(float db, const GUID *ctx) override
     {
         if (!(db >= VOL_MIN_DB && db <= VOL_MAX_DB)) return E_INVALIDARG;
@@ -2872,8 +2965,24 @@ public:
         if (!vol_ok(v)) return E_INVALIDARG;
         return set_master(from_scalar(v), ctx);
     }
-    HRESULT WINAPI GetMasterVolumeLevel(float *db) override { sync(); if (!db) return E_POINTER; tt::ScopedLock l(be.vlock); *db = db_of(vol_max(d_->vol)); return S_OK; }
-    HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) override { sync(); if (!v) return E_POINTER; tt::ScopedLock l(be.vlock); *v = scalar_of(vol_max(d_->vol)); return S_OK; }
+    HRESULT WINAPI GetMasterVolumeLevel(float *db) override
+    {
+        sync();
+        if (!db) return E_POINTER;
+        float v;
+        { tt::ScopedLock l(be.vlock); v = db_of(vol_max(d_->vol)); }
+        *db = v;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) override
+    {
+        sync();
+        if (!v) return E_POINTER;
+        float val;
+        { tt::ScopedLock l(be.vlock); val = scalar_of(vol_max(d_->vol)); }
+        *v = val;
+        return S_OK;
+    }
     HRESULT WINAPI SetChannelVolumeLevel(UINT ch, float db, const GUID *ctx) override
     {
         if (!(db >= VOL_MIN_DB && db <= VOL_MAX_DB)) return E_INVALIDARG;
@@ -2885,19 +2994,29 @@ public:
         return set_channel(ch, from_scalar(v), ctx);
     }
     HRESULT WINAPI GetChannelVolumeLevel(UINT ch, float *db) override
-    { sync();
+    {
+        sync();
         if (!db) return E_POINTER;
-        tt::ScopedLock l(be.vlock);
-        if (ch >= d_->vol.channels) return E_INVALIDARG;
-        *db = db_of(d_->vol.v[ch]);
+        float val;
+        {
+            tt::ScopedLock l(be.vlock);
+            if (ch >= d_->vol.channels) return E_INVALIDARG;
+            val = db_of(d_->vol.v[ch]);
+        }
+        *db = val;
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolumeLevelScalar(UINT ch, float *v) override
-    { sync();
+    {
+        sync();
         if (!v) return E_POINTER;
-        tt::ScopedLock l(be.vlock);
-        if (ch >= d_->vol.channels) return E_INVALIDARG;
-        *v = scalar_of(d_->vol.v[ch]);
+        float val;
+        {
+            tt::ScopedLock l(be.vlock);
+            if (ch >= d_->vol.channels) return E_INVALIDARG;
+            val = scalar_of(d_->vol.v[ch]);
+        }
+        *v = val;
         return S_OK;
     }
     HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
@@ -2908,12 +3027,24 @@ public:
             return CHANGED;
         });
     }
-    HRESULT WINAPI GetMute(BOOL *m) override { sync(); if (!m) return E_POINTER; tt::ScopedLock l(be.vlock); *m = d_->mute; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override
+    {
+        sync();
+        if (!m) return E_POINTER;
+        BOOL val;
+        { tt::ScopedLock l(be.vlock); val = d_->mute; }
+        *m = val;
+        return S_OK;
+    }
     HRESULT WINAPI GetVolumeStepInfo(UINT *step, UINT *count) override
     {
         if (!step && !count) return E_POINTER;
-        tt::ScopedLock l(be.vlock);
-        if (step) *step = (UINT)lrintf(scalar_of(vol_max(d_->vol)) * (VOL_STEPS - 1));
+        UINT st = 0;
+        if (step) {
+            tt::ScopedLock l(be.vlock);
+            st = (UINT)lrintf(scalar_of(vol_max(d_->vol)) * (VOL_STEPS - 1));
+        }
+        if (step) *step = st;
         if (count) *count = VOL_STEPS;
         return S_OK;
     }
@@ -3219,7 +3350,14 @@ public:
         *id = co_u8dup(d_->id.c_str());
         return *id ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetState(DWORD *s) override { if (!s) return E_POINTER; tt::ScopedLock l(be.lock); *s = d_->state; return S_OK; }
+    HRESULT WINAPI GetState(DWORD *s) override
+    {
+        if (!s) return E_POINTER;
+        DWORD v;
+        { tt::ScopedLock l(be.lock); v = d_->state; }
+        *s = v;
+        return S_OK;
+    }
 };
 
 class DeviceCollection final : public tt::Com<DeviceCollection, IMMDeviceCollection> {
@@ -3395,10 +3533,17 @@ public:
         *out = nullptr;
         if (be.impl) be.impl->ensure_connected();
         tt::U8 s(id);
-        tt::ScopedLock lk(be.lock);
-        for (int f = 0; f < 2; f++)
-            for (Device *d : be.devs[f])
-                if (!strcasecmp(d->id.c_str(), s.c_str())) { *out = new (std::nothrow) MMDevice(d, false); return *out ? S_OK : E_OUTOFMEMORY; }
+        Device *found = nullptr;
+        {
+            tt::ScopedLock lk(be.lock);
+            for (int f = 0; f < 2 && !found; f++)
+                for (Device *d : be.devs[f])
+                    if (!strcasecmp(d->id.c_str(), s.c_str())) { found = d; break; }
+        }
+        if (found) {
+            *out = new (std::nothrow) MMDevice(found, false);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
         /* an endpoint ID ("{0.0.F.00000000}.{GUID}") that is not here: not found; anything else is not
          * an ID at all: E_INVALIDARG (Windows; Wine's mmdevenum.c; bug: E_NOTFOUND for both) */
         const char *p = s.c_str();

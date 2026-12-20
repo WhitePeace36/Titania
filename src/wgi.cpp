@@ -448,10 +448,10 @@ struct Dev {
     GamepadVibration vib = {};
     WgiBox<IInspectable> *motor = nullptr;
     IInspectable *paired_user = nullptr;   /* not paired to a Windows user */
-    HeadsetObj *headset = nullptr;   /* null when no controller headset is attached */
+    WgiBox<HeadsetObj> *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
-    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->Release(); }
+    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->release(); }
     bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
     void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
@@ -541,9 +541,13 @@ HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
     if (!fn || !t) return E_INVALIDARG;
     WgiBox<tt::IUnknown> *box = WgiBox<tt::IUnknown>::make(fn);
     if (!box) return E_OUTOFMEMORY;
-    tt::ScopedLock l(g_lock);
-    t->value = next_token++;
-    h.list.push_back({ t->value, box });
+    int64_t tok = 0;
+    {
+        tt::ScopedLock l(g_lock);
+        tok = next_token++;
+        h.list.push_back({ tok, box });
+    }
+    t->value = tok;
     return S_OK;
 }
 HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
@@ -572,10 +576,16 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
     HRESULT WINAPI get_Headset(IHeadset **v) override
     {
         if (!v) return E_POINTER;
-        if (!__atomic_load_n(&this->o_->dev->headset, __ATOMIC_ACQUIRE)) { *v = nullptr; return S_OK; }
-        tt::ScopedLock l(this->o_->dev->lock);
-        *v = this->o_->dev->headset;
-        if (*v) (*v)->AddRef();
+        WgiBox<HeadsetObj> *box = nullptr;
+        if (__atomic_load_n(&this->o_->dev->headset, __ATOMIC_ACQUIRE)) {
+            tt::ScopedLock l(this->o_->dev->lock);
+            box = this->o_->dev->headset;
+            if (box) box->retain();
+        }
+        IHeadset *h = box ? box->p : nullptr;
+        if (h) h->AddRef();
+        if (box) box->release();
+        *v = h;
         return S_OK;
     }
     HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
@@ -756,8 +766,9 @@ public:
     HRESULT WINAPI get_Vibration(GamepadVibration *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(dev->lock);
-        *v = dev->vib;
+        GamepadVibration snap = {};
+        { tt::ScopedLock l(dev->lock); snap = dev->vib; }
+        *v = snap;
         return S_OK;
     }
     HRESULT WINAPI put_Vibration(GamepadVibration v) override

@@ -31,8 +31,9 @@ class VideoDeviceHandles {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t unlocked_ = PTHREAD_COND_INITIALIZER;
     DevBox *device_ = nullptr;
-    struct Slot { unsigned flags; tt::IUnknown *state; };   /* flags: H_*, 0 = free; state: saved by unlock */
+    struct Slot { unsigned flags; tt::IUnknown *state; uint64_t gen; uint64_t lock_gen; };   /* flags: H_*, 0 = free; state: saved by unlock */
     std::vector<Slot> handles_;        /* handle i+1 */
+    uint64_t next_gen_ = 0;
     unsigned locks_ = 0;               /* handles locked by locking_tid_ (at most 1 per handle) */
     DWORD locking_tid_ = 0;
     const bool per_handle_;

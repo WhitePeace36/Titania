@@ -1575,11 +1575,13 @@ struct DP4Obj {
     std::vector<int>   peer_fds;
     /* Background session receiver thread + REQUESTPLAYERREPLY rendezvous (lock order: recv_mtx -> send_mtx -> mtx) */
     pthread_mutex_t    recv_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t     recv_cv = PTHREAD_COND_INITIALIZER;
     int                wake_pipe[2] = { -1, -1 };
     std::atomic<bool>  recv_stop{ false };
     std::atomic<bool>  recv_active{ false };
     pthread_t          recv_thread = {};
     bool               recv_thread_valid = false;
+    bool               recv_joining = false;
     pthread_mutex_t    id_mtx = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t     id_cv = PTHREAD_COND_INITIALIZER;
     bool               id_reply_ready = false;
@@ -1587,34 +1589,69 @@ struct DP4Obj {
     HRESULT            id_reply_hr = E_FAIL;
     /* Async EnumSessions worker */
     pthread_mutex_t    enum_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t     enum_cv = PTHREAD_COND_INITIALIZER;
     std::atomic<bool>  enum_stop{ false };
     std::atomic<bool>  enum_running{ false };
     pthread_t          enum_thread = {};
     bool               enum_thread_valid = false;
+    bool               enum_joining = false;
     void stop_async_enum() {
-        tt::ScopedLock el(enum_mtx);
-        enum_stop.store(true, std::memory_order_release);
-        if (enum_thread_valid) {
-            pthread_join(enum_thread, nullptr);
-            enum_thread_valid = false;
+        pthread_t th = {};
+        bool join = false;
+        {
+            tt::ScopedLock el(enum_mtx);
+            enum_stop.store(true, std::memory_order_release);
+            while (enum_joining) pthread_cond_wait(&enum_cv, &enum_mtx);
+            if (enum_thread_valid) {
+                th = enum_thread;
+                enum_thread_valid = false;
+                enum_joining = true;
+                join = true;
+            }
         }
-        enum_running.store(false, std::memory_order_release);
+        if (join) pthread_join(th, nullptr);
+        {
+            tt::ScopedLock el(enum_mtx);
+            if (join) {
+                enum_joining = false;
+                pthread_cond_broadcast(&enum_cv);
+            }
+            if (!enum_thread_valid && !enum_joining)
+                enum_running.store(false, std::memory_order_release);
+        }
     }
     void stop_recv_thread() {
-        tt::ScopedLock rl(recv_mtx);
-        recv_stop.store(true, std::memory_order_release);
-        if (wake_pipe[1] >= 0) {
-            char b = 1;
-            ssize_t r = write(wake_pipe[1], &b, 1);
-            (void)r;
+        pthread_t th = {};
+        bool join = false;
+        {
+            tt::ScopedLock rl(recv_mtx);
+            recv_stop.store(true, std::memory_order_release);
+            if (wake_pipe[1] >= 0) {
+                char b = 1;
+                ssize_t r = write(wake_pipe[1], &b, 1);
+                (void)r;
+            }
+            while (recv_joining) pthread_cond_wait(&recv_cv, &recv_mtx);
+            if (recv_thread_valid) {
+                th = recv_thread;
+                recv_thread_valid = false;
+                recv_joining = true;
+                join = true;
+            }
         }
-        if (recv_thread_valid) {
-            pthread_join(recv_thread, nullptr);
-            recv_thread_valid = false;
+        if (join) pthread_join(th, nullptr);
+        {
+            tt::ScopedLock rl(recv_mtx);
+            if (join) {
+                recv_joining = false;
+                pthread_cond_broadcast(&recv_cv);
+            }
+            if (!recv_thread_valid && !recv_joining) {
+                recv_active.store(false, std::memory_order_release);
+                if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
+                if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
+            }
         }
-        recv_active.store(false, std::memory_order_release);
-        if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
-        if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
     }
     void close_session_sockets() {
         stop_recv_thread();
@@ -1641,8 +1678,10 @@ struct DP4Obj {
         }
         pthread_cond_destroy(&id_cv);
         pthread_mutex_destroy(&id_mtx);
+        pthread_cond_destroy(&recv_cv);
         pthread_mutex_destroy(&recv_mtx);
         pthread_mutex_destroy(&send_mtx);
+        pthread_cond_destroy(&enum_cv);
         pthread_mutex_destroy(&enum_mtx);
         pthread_mutex_destroy(&mtx);
     }
@@ -2385,13 +2424,28 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     };
 
     if (flags & 0x10u /* DPENUMSESSIONS_ASYNC */) {
+        pthread_t old_th = {};
+        bool join_old = false;
         {
             tt::ScopedLock el(s->enum_mtx);
-            if (!s->enum_running.load(std::memory_order_acquire)) {
-                if (s->enum_thread_valid) {
-                    pthread_join(s->enum_thread, nullptr);
-                    s->enum_thread_valid = false;
-                }
+            while (s->enum_joining) pthread_cond_wait(&s->enum_cv, &s->enum_mtx);
+            if (!s->enum_running.load(std::memory_order_acquire) && s->enum_thread_valid) {
+                old_th = s->enum_thread;
+                s->enum_thread_valid = false;
+                s->enum_joining = true;
+                join_old = true;
+            }
+        }
+        if (join_old) {
+            pthread_join(old_th, nullptr);
+            tt::ScopedLock el(s->enum_mtx);
+            s->enum_joining = false;
+            pthread_cond_broadcast(&s->enum_cv);
+        }
+        {
+            tt::ScopedLock el(s->enum_mtx);
+            while (s->enum_joining) pthread_cond_wait(&s->enum_cv, &s->enum_mtx);
+            if (!s->enum_running.load(std::memory_order_acquire) && !s->enum_thread_valid) {
                 s->enum_stop.store(false, std::memory_order_release);
                 DWORD period_ms = (timeout && timeout >= 50 && timeout <= 200) ? timeout : 80;
                 auto *args = new (std::nothrow) AsyncEnumArgs{ s, req_sd.guidApplication, pw_u16, flags, period_ms };
@@ -3412,6 +3466,7 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
     dp4_parse_super_enum_players(s, reply.data() + sizeof(DP_SpHeader_), reply.size() - sizeof(DP_SpHeader_));
     {
         tt::ScopedLock rl(s->recv_mtx);
+        while (s->recv_joining) pthread_cond_wait(&s->recv_cv, &s->recv_mtx);
         {
             tt::ScopedLock sl(s->send_mtx);
             if (s->host_fd >= 0) close(s->host_fd);
@@ -4801,13 +4856,14 @@ static HRESULT WINAPI tt_DirectPlayNATHelpCreate(const GUID *pIID, void **ppvInt
     return dp_create_by_guid(IID_IDirectPlayNATHelp_, iid, ppvInterface);
 }
 
-static HRESULT WINAPI tt_DirectPlayVoiceCreate(const GUID *pIID, void **ppvInterface)
+static HRESULT WINAPI tt_DirectPlayVoiceCreate(const GUID *pcIID, void **ppvInterface, void *pUnknown)
 {
     if (!ppvInterface || !tt_mem_writable(ppvInterface, sizeof(void *))) return E_POINTER;
     *ppvInterface = nullptr;
-    if (!pIID || !tt_mem_readable(pIID, sizeof(GUID))) return E_INVALIDARG;
+    if (pUnknown) return CLASS_E_NOAGGREGATION;
+    if (!pcIID || !tt_mem_readable(pcIID, sizeof(GUID))) return E_INVALIDARG;
     GUID iid = {};
-    memcpy(&iid, pIID, sizeof(GUID));
+    memcpy(&iid, pcIID, sizeof(GUID));
     if (!tt_guid_eq(iid, IID_IDirectPlayVoiceClient_) && !tt_guid_eq(iid, IID_IDirectPlayVoiceServer_) &&
         !tt_guid_eq(iid, IID_IDirectPlayVoiceTest_))
         return E_NOINTERFACE;
