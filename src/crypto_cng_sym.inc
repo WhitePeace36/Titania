@@ -695,6 +695,7 @@ static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BY
     if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_NOT_SUPPORTED;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     if (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret))) return ST_INVALID_PARAMETER;
+    if (obj && cbobj && !tt_mem_writable(obj, cbobj)) return ST_INVALID_PARAMETER;
     (void)flags;   /* reserved */
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;
     if (NTSTATUS_ st = check_secret(a->d, &cbsecret)) return st;

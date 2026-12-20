@@ -1075,7 +1075,9 @@ static void test_static(void)
     CHECK((r = RasGetAutodialParamW(RASADP_LoginSessionDisable, &v, &vcb)) == ERROR_BUFFER_TOO_SMALL && vcb == 4, "param, small buffer: %lu cb %lu", r, vcb);
     vcb = 4;
     CHECK((r = RasGetAutodialParamW(99, &v, &vcb)) == ERROR_INVALID_PARAMETER, "param, unknown key: %lu", r);
-    CHECK((r = RasGetAutodialParamW(RASADP_LoginSessionDisable, NULL, &vcb)) == ERROR_INVALID_PARAMETER, "param, NULL value: %lu", r);
+    vcb = 0;
+    CHECK((r = RasGetAutodialParamW(RASADP_LoginSessionDisable, NULL, &vcb)) == ERROR_BUFFER_TOO_SMALL && vcb == 4, "param, NULL value size query: %lu cb %lu", r, vcb);
+    CHECK((r = RasGetAutodialParamW(RASADP_LoginSessionDisable, &v, NULL)) == ERROR_INVALID_PARAMETER, "param, NULL cb: %lu", r);
     CHECK((r = RasSetAutodialParamW(RASADP_LoginSessionDisable, &v, 2)) == ERROR_INVALID_SIZE, "set param, bad size: %lu", r);
     CHECK((r = RasSetAutodialParamW(99, &v, 4)) == ERROR_INVALID_PARAMETER, "set param, unknown key: %lu", r);
     RASAUTODIALENTRYW ade = { sizeof ade };

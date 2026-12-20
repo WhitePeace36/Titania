@@ -1566,7 +1566,7 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
             if (!r) verdict_remember(key);
         }
     }
-    if (!r && signer && tt_debug) {
+    if (!r && signer && __builtin_expect(tt_debug, 0)) {
         X509_STORE *trust = X509_STORE_new();
         void *root = system_store_open("Root");
         for (const CERT_CONTEXT *c : store_certs(root)) { if (X509 *x = cert_x509(c)) X509_STORE_add_cert(trust, x); cert_free(c); }
@@ -1702,7 +1702,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             return FALSE;
         }
         if (!map_file_w((const WCHAR *)o, data)) {
-            if (tt_debug) {
+            if (__builtin_expect(tt_debug, 0)) {
                 char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
                 TT_TRACE("CryptQueryObject(FILE, '%s') failed: cannot read file\n", u ? u : "(null)");
                 free(u);
@@ -1725,7 +1725,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         data.borrow(Bytes(b->pbData, b->cbData));
     }
     else {
-        if (tt_debug) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);
         tt_set_last_error(E_INVALIDARG_);
         return FALSE;
     }
@@ -1835,7 +1835,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             return TRUE;
         }
     }
-    if (tt_debug) {
+    if (__builtin_expect(tt_debug, 0)) {
         if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
             char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
             TT_TRACE("CryptQueryObject(type=1, file='%s', ect=%#x, size=%zu): no matching content\n",
@@ -2232,7 +2232,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data);
 static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
 {
     LONG r = win_verify_trust(h, action, data);
-    if (tt_debug) {
+    if (__builtin_expect(tt_debug, 0)) {
         const WINTRUST_DATA_ *d = (const WINTRUST_DATA_ *)data;
         std::string subj = "?";
         if (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) {

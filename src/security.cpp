@@ -672,13 +672,13 @@ std::vector<BYTE> tt_sec::token_default_dacl(token *t)
     std::vector<BYTE> acl(8, 0);
     auto add = [&](const sid_buf &s, DWORD mask) {
         DWORD l = sid_len(s.b); size_t at = acl.size(); acl.resize(at + 8 + l);
-        acl[at] = 0; acl[at + 1] = 0; *(WORD *)&acl[at + 2] = (WORD)(8 + l); memcpy(&acl[at + 4], &mask, 4); memcpy(&acl[at + 8], s.b, l);
-        (*(WORD *)&acl[4])++;
+        acl[at] = 0; acl[at + 1] = 0; tt_wr16_le(&acl[at + 2], (WORD)(8 + l)); tt_wr32_le(&acl[at + 4], mask); memcpy(&acl[at + 8], s.b, l);
+        tt_wr16_le(&acl[4], (WORD)(tt_rd16_le(&acl[4]) + 1u));
     };
     add(owner, 0x10000000 /* GENERIC_ALL */);
     add(sys, 0x10000000);
     if (logon) add(*logon, 0xA0000000 /* GENERIC_READ | GENERIC_EXECUTE */);
-    acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size();
+    acl[0] = 2; tt_wr16_le(&acl[2], (WORD)acl.size());
     return acl;
 }
 /* one information class into o (o.p NULL: only measure) */
@@ -745,9 +745,9 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             group_def g[MAX_GROUPS];
             memset(s, 0, 56);
             tt::ScopedLock l(tk->lock);
-            memcpy(s, &tk->id, 8); *(DWORD *)(s + 8) = 0x3e7 + 0x1000; *(int64_t *)(s + 16) = INT64_MAX;
-            *(DWORD *)(s + 24) = kind >> 8 & 0xFF; *(DWORD *)(s + 28) = kind & 0xFF;
-            *(DWORD *)(s + 40) = (DWORD)token_groups(tk, g); *(DWORD *)(s + 44) = (DWORD)tk->nprivs; memcpy(s + 48, &tk->modified, 8);
+            memcpy(s, &tk->id, 8); tt_wr32_le(s + 8, 0x3e7u + 0x1000u); tt_wr64_le(s + 16, (uint64_t)INT64_MAX);
+            tt_wr32_le(s + 24, (kind >> 8) & 0xFFu); tt_wr32_le(s + 28, kind & 0xFFu);
+            tt_wr32_le(s + 40, (DWORD)token_groups(tk, g)); tt_wr32_le(s + 44, (DWORD)tk->nprivs); memcpy(s + 48, &tk->modified, 8);
         }
         return TRUE;
     }
@@ -937,7 +937,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     }
     if (cls == 20) {
         if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        *(DWORD *)info = tk->elevated;
+        tt_wr32_le(info, tk->elevated);
         return TRUE;
     }
     if (cls == 19 /* TokenLinkedToken */) {
@@ -953,7 +953,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 8 ? (tk->kind >> 8 & 0xFF) : token_session(tk.t);
         *ret = 4;
         if (!info || len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        *(DWORD *)info = v;
+        tt_wr32_le(info, v);
         return TRUE;
     }
     if (cls == 1 && !(tk->kind & IMP_ANONYMOUS)) {   /* TokenUser, the other common one */
@@ -961,10 +961,12 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         DWORD need = 2 * sizeof(void *) + sid_len(u.b);
         *ret = need;
         if (!info || len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        void **hdr = (void **)info;
-        memcpy(hdr + 2, u.b, sid_len(u.b));
-        hdr[0] = hdr + 2; hdr[1] = 0;
-        if (tk->deny_only & 0x80000000u) *(DWORD *)&hdr[1] = 0x10;
+        BYTE *b = (BYTE *)info;
+        void *sidp = b + 2 * sizeof(void *);
+        memcpy(sidp, u.b, sid_len(u.b));
+        memcpy(b, &sidp, sizeof(void *));
+        memset(b + sizeof(void *), 0, sizeof(void *));
+        if (tk->deny_only & 0x80000000u) tt_wr32_le(b + sizeof(void *), 0x10u);
         return TRUE;
     }
     /* a buffer too small stays untouched: the classes with a header and trailing SIDs are measured

@@ -3,6 +3,7 @@
 
 #include "titania.h"
 #include "fingerprint.h"
+#include "util/endian.h"
 #include <string>
 #include <sys/stat.h>
 #include <sys/xattr.h>

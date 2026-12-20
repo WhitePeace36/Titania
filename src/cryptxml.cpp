@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/base64.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -1914,19 +1915,7 @@ bool read_wstr_u8(const WCHAR *ws, std::string &out, size_t max_chars = 8192)
 
 std::string encode_base64(const BYTE *data, size_t len)
 {
-    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t v = (uint32_t)data[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
-        if (i + 2 < len) v |= (uint32_t)data[i + 2];
-        out.push_back(b64[(v >> 18) & 0x3F]);
-        out.push_back(b64[(v >> 12) & 0x3F]);
-        out.push_back(i + 1 < len ? b64[(v >> 6) & 0x3F] : '=');
-        out.push_back(i + 2 < len ? b64[v & 0x3F] : '=');
-    }
-    return out;
+    return tt_base64_encode(data, len);
 }
 
 std::string xml_escape_attr(const std::string &s)

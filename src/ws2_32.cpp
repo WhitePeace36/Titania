@@ -19,15 +19,19 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
+static WINAPI __attribute__((noinline, cold)) void wsa_trace_err(int e)
+{
+    static unsigned wsa_err_n;
+    if (tt_trace_budget(&wsa_err_n, "winsock WSAGetLastError"))
+        tt_log("winsock: WSAGetLastError = %d\n", e);
+}
+
 void tt_ws2::set_wsa(int e)
 {
     wsa_error = e; tt_set_last_error((DWORD)e);
     /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block", "pending", and "already", the normal non-blocking answers) */
-    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING && e != WSAEALREADY))) {
-        static unsigned wsa_err_n;
-        if (tt_trace_budget(&wsa_err_n, "winsock WSAGetLastError"))
-            tt_log("winsock: WSAGetLastError = %d\n", e);
-    }
+    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING && e != WSAEALREADY)))
+        wsa_trace_err(e);
 }
 
 int tt_ws2::errno_to_wsa(int e)

@@ -676,9 +676,14 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
 {
     if (!v) return E_POINTER;
     *v = nullptr;
-    tt::ScopedLock l(lock_);
-    if (i_ >= v_->items.size()) return E_BOUNDS;
-    (*v = v_->items[i_])->AddRef();
+    IInspectable *item = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ >= v_->items.size()) return E_BOUNDS;
+        item = v_->items[i_];
+    }
+    item->AddRef();
+    *v = item;
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
@@ -701,9 +706,13 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
     if (!n) return E_POINTER;
     *n = 0;
     if (cap && !out) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    UINT32 k = 0;
-    for (; k < cap && i_ < v_->items.size(); k++, i_++) (out[k] = v_->items[i_])->AddRef();
+    UINT32 start = 0, k = 0;
+    {
+        tt::ScopedLock l(lock_);
+        start = i_;
+        while (k < cap && i_ < v_->items.size()) { k++; i_++; }
+    }
+    for (UINT32 j = 0; j < k; j++) (out[j] = v_->items[start + j])->AddRef();
     *n = k;
     return S_OK;
 }

@@ -486,6 +486,7 @@ static WINAPI LONG tt_NCryptIsAlgSupported(ULONG_PTR prov, const WCHAR *alg, DWO
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!alg) return RPC_NULL_REF;
+    if (!tt_safe_cwcsnlen(alg, 256, nullptr)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     return nc_alg_find(alg) ? 0 : NTE_NOT_SUPPORTED__;
 }
@@ -551,6 +552,9 @@ static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR 
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !name) return RPC_NULL_REF;
+    if (!tt_mem_writable(out, sizeof *out)) return NTE_INVALID_PARAMETER__;
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 513, &nlen) || nlen > 512) return NTE_INVALID_PARAMETER__;
     *out = 0;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
     if (p->is_pcp) return NTE_BAD_KEYSET___;   /* PCP stub: no persisted hardware TPM keys */
@@ -883,6 +887,20 @@ namespace {
 struct nc_buffer { DWORD cbBuffer, BufferType; void *pvBuffer; };
 struct nc_buffer_desc { DWORD ulVersion, cBuffers; nc_buffer *pBuffers; };
 constexpr DWORD NCB_PKCS_ALG_OID = 41, NCB_PKCS_ALG_PARAM = 42, NCB_PKCS_KEY_NAME = 45, NCB_PKCS_SECRET = 46, NCB_ECC_CURVE_NAME = 60;
+bool nc_params_readable(const nc_buffer_desc *d)
+{
+    if (!d) return true;
+    if (!tt_mem_readable(d, sizeof *d)) return false;
+    if (!d->cBuffers) return true;
+    if (!d->pBuffers) return false;
+    size_t n = d->cBuffers < 64u ? (size_t)d->cBuffers : 64u;
+    if (!tt_mem_readable(d->pBuffers, n * sizeof(nc_buffer))) return false;
+    for (size_t i = 0; i < n; i++) {
+        const nc_buffer &b = d->pBuffers[i];
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
+    }
+    return true;
+}
 const nc_buffer *param_find(const nc_buffer_desc *d, DWORD type)
 {
     if (!d || !d->pBuffers) return nullptr;
@@ -1038,12 +1056,13 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !type) return RPC_NULL_REF;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_safe_cwcsnlen(type, 256, nullptr)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE | NCRYPT_DO_NOT_FINALIZE | NCRYPT_NO_KEY_VALIDATION | 0x1 /* legacy */)) return NTE_BAD_FLAGS__;
     if (impkey) { nc_ref<nc_key> ik(as_nckey(impkey)); return ik ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }   /* encrypted (wrapped) import */
-    if (!data || !n) return NTE_INVALID_PARAMETER__;
-    if (params && params->cBuffers && !params->pBuffers) return NTE_INVALID_PARAMETER__;
+    if (!data || !n || !tt_mem_readable(data, n)) return NTE_INVALID_PARAMETER__;
+    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
     if (p->is_pcp) {
-        if (tt_mem_writable(out, sizeof *out)) { ULONG_PTR z = 0; memcpy(out, &z, sizeof z); }
+        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
         return NTE_NOT_SUPPORTED__;
     }
     EVP_PKEY *pk = nullptr;
@@ -1097,7 +1116,8 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
         cng_alg ca; asym_alg_init(&ca, a);
         if (ca.d->asym == AK_ECDH || ca.d->asym == AK_ECDSA) {
             if (const nc_buffer *cn = param_find(params, NCB_ECC_CURVE_NAME)) {   /* generic ECC blob: the curve from the parameters */
-                if (!cn->pvBuffer || ca.d->curve) return NTE_INVALID_PARAMETER__;
+                if (!cn->pvBuffer || ca.d->curve || (!cn->cbBuffer && !tt_safe_cwcsnlen((const WCHAR *)cn->pvBuffer, 256, nullptr)))
+                    return NTE_INVALID_PARAMETER__;
                 int c = curve_by_win((const WCHAR *)cn->pvBuffer, cn->cbBuffer);
                 if (c < 0) return NTE_NOT_SUPPORTED__;
                 ca.curve.store(c + 1);
@@ -1133,10 +1153,12 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!type || !res) return RPC_NULL_REF;
+    if (!tt_safe_cwcsnlen(type, 256, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | 0x800 /* NCRYPT_EXPORT_LEGACY_FLAG */)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (expkey) { nc_ref<nc_key> ek(as_nckey(expkey)); return ek ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
-    if (params && params->cBuffers && !params->pBuffers) return NTE_INVALID_PARAMETER__;
+    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
     cng_akey *a = k->k;
     bool pkcs8 = wieq(type, "PKCS8_PRIVATEKEY");
     const nc_buffer *sec = pkcs8 ? param_find(params, NCB_PKCS_SECRET) : nullptr;
@@ -1215,12 +1237,15 @@ static WINAPI LONG tt_NCryptSignHash(ULONG_PTR h, void *pad, BYTE *hash, DWORD c
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!res) return RPC_NULL_REF;
+    if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
     if (!pad_flags_ok(flags, NC_PAD_PKCS1 | NC_PAD_PSS)) return NTE_BAD_FLAGS__;
     if (k->k->kind != AK_RSA && (flags & (NC_PAD_PKCS1 | NC_PAD_PSS))) return NTE_INVALID_PARAMETER__;   /* before the state (Win11 26100) */
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (k->k->kind == AK_ECDH || k->k->kind == AK_DH) return NTE_NOT_SUPPORTED__;
     if (!(k->usage & NC_USAGE_SIGNING)) return NTE_PERM___;
     if (sig && !hash) return RPC_NULL_REF;
+    if (hash && cbhash && !tt_mem_readable(hash, cbhash)) return NTE_INVALID_PARAMETER__;
+    if (sig && cbsig && !tt_mem_writable(sig, cbsig)) return NTE_INVALID_PARAMETER__;
     ULONG r = 0;
     LONG e = nt2nte(tt_BCryptSignHash(k->k, pad, hash, cbhash, sig, cbsig, &r, flags & ~NCRYPT_SILENT));
     *res = !e || e == NTE_BUFFER_TOO_SMALL__ ? r : 0;   /* a bad hash length reports 0 bytes (Win11 26100) */
@@ -1231,6 +1256,8 @@ static WINAPI LONG tt_NCryptVerifySignature(ULONG_PTR h, void *pad, BYTE *hash, 
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!hash || !sig) return RPC_NULL_REF;
+    if ((cbhash && !tt_mem_readable(hash, cbhash)) || (cbsig && !tt_mem_readable(sig, cbsig)))
+        return NTE_INVALID_PARAMETER__;
     if (!pad_flags_ok(flags, NC_PAD_PKCS1 | NC_PAD_PSS)) return NTE_BAD_FLAGS__;
     if (k->k->kind != AK_RSA && (flags & (NC_PAD_PKCS1 | NC_PAD_PSS))) return NTE_INVALID_PARAMETER__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
@@ -1245,11 +1272,14 @@ static WINAPI LONG tt_NCryptEncrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!res) return RPC_NULL_REF;
+    if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
     if (!pad_flags_ok(flags, NC_PAD_NONE | NC_PAD_PKCS1 | NC_PAD_OAEP)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (k->k->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
     if (!out) { *res = ec_bytes(k->k->bits); return 0; }   /* the size, whatever the input (Windows) */
     if (cbin && !in) return RPC_NULL_REF;
+    if (cbin && !tt_mem_readable(in, cbin)) return NTE_INVALID_PARAMETER__;
+    if (cbout && !tt_mem_writable(out, cbout)) return NTE_INVALID_PARAMETER__;
     ULONG r = 0;
     NTSTATUS_ st = tt_BCryptEncrypt(k->k, in, cbin, pad, nullptr, 0, out, cbout, &r, flags & ~NCRYPT_SILENT);
     *res = r;
@@ -1260,11 +1290,14 @@ static WINAPI LONG tt_NCryptDecrypt(ULONG_PTR h, BYTE *in, DWORD cbin, void *pad
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!res) return RPC_NULL_REF;
+    if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
     if (!pad_flags_ok(flags, NC_PAD_NONE | NC_PAD_PKCS1 | NC_PAD_OAEP)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
     if (k->k->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
     if (!(k->usage & NC_USAGE_DECRYPT)) return NTE_PERM___;
     if (!in) return RPC_NULL_REF;
+    if (cbin && !tt_mem_readable(in, cbin)) return NTE_INVALID_PARAMETER__;
+    if (out && cbout && !tt_mem_writable(out, cbout)) return NTE_INVALID_PARAMETER__;
     ULONG r = 0;
     NTSTATUS_ st = tt_BCryptDecrypt(k->k, in, cbin, pad, nullptr, 0, out, cbout, &r, flags & ~NCRYPT_SILENT);
     *res = r;
@@ -1276,6 +1309,7 @@ static WINAPI LONG tt_NCryptSecretAgreement(ULONG_PTR priv, ULONG_PTR pub, ULONG
     nc_ref<nc_key> a(as_nckey(priv)), b(as_nckey(pub));
     if (!a || !b) return NTE_INVALID_HANDLE__;
     if (!out) return RPC_NULL_REF;
+    if (!tt_mem_writable(out, sizeof *out)) return NTE_INVALID_PARAMETER__;
     *out = 0;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     if (!a->finalized || !b->finalized) return NTE_BAD_KEY_STATE___;
@@ -1284,7 +1318,8 @@ static WINAPI LONG tt_NCryptSecretAgreement(ULONG_PTR priv, ULONG_PTR pub, ULONG
     void *s = nullptr;
     NTSTATUS_ st = tt_BCryptSecretAgreement(a->k, b->k, &s, 0);
     if (st) return nt2nte(st);
-    nc_secret *o = new nc_secret();
+    nc_secret *o = new (std::nothrow) nc_secret();
+    if (!o) { tt_BCryptDestroySecret(s); return NTE_NO_MEMORY__; }
     o->s = s;
     nc_register(o);
     *out = (ULONG_PTR)o;
@@ -1295,6 +1330,9 @@ static WINAPI LONG tt_NCryptDeriveKey(ULONG_PTR secret, const WCHAR *kdf, nc_buf
     nc_ref<nc_secret> s(nc_get<nc_secret>(secret, NC_SECRET_MAGIC));
     if (!s) return NTE_INVALID_HANDLE__;
     if (!kdf || !res) return RPC_NULL_REF;
+    if (!tt_safe_cwcsnlen(kdf, 128, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
+    if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     ULONG r = 0;
     NTSTATUS_ st = tt_BCryptDeriveKey(s->s, kdf, params, out, cb, &r, flags & ~NCRYPT_SILENT);
     *res = r;
@@ -1302,17 +1340,23 @@ static WINAPI LONG tt_NCryptDeriveKey(ULONG_PTR secret, const WCHAR *kdf, nc_buf
 }
 static WINAPI LONG tt_NCryptKeyDerivation(ULONG_PTR h, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
-    (void)params; (void)out; (void)cb; (void)flags;
+    (void)flags;
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!res) return RPC_NULL_REF;
+    if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
+    if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     *res = 0;
     return NTE_NOT_SUPPORTED__;   /* KDF keys are symmetric: this KSP stores asymmetric keys only */
 }
 static WINAPI LONG tt_NCryptCreateClaim(ULONG_PTR subj, ULONG_PTR auth, DWORD type, void *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
     (void)type; (void)params; (void)out; (void)cb; (void)flags;
-    if (res) *res = 0;
+    if (res) {
+        if (!tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+        *res = 0;
+    }
     nc_ref<nc_key> s(as_nckey(subj)), a(auth ? as_nckey(auth) : nullptr);
     if (!s || (auth && !a)) return NTE_INVALID_HANDLE__;
     return NTE_NOT_SUPPORTED__;   /* claims are TPM attestations: no TPM */
@@ -1343,6 +1387,7 @@ static WINAPI LONG tt_NCryptEnumAlgorithms(ULONG_PTR prov, DWORD ops, DWORD *cou
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!count || !list) return RPC_NULL_REF;
+    if (!tt_mem_writable(count, sizeof *count) || !tt_mem_writable(list, sizeof *list)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     if (ops & ~0x1Fu) return NTE_BAD_FLAGS__;
     std::vector<const nc_alg *> pick;
@@ -1395,10 +1440,12 @@ std::vector<std::pair<std::string, std::string>> list_keys(bool machine)
 }
 static WINAPI LONG tt_NCryptEnumKeys(ULONG_PTR prov, const WCHAR *scope, NC_KEY_NAME **out, void **state, DWORD flags)
 {
-    (void)scope;
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !state) return RPC_NULL_REF;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_mem_writable(state, sizeof *state)) return NTE_INVALID_PARAMETER__;
+    if (scope && !tt_safe_cwcsnlen(scope, 513, nullptr)) return NTE_INVALID_PARAMETER__;
+    if (*state && !tt_mem_writable(*state, sizeof(size_t))) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY)) return NTE_BAD_FLAGS__;
     if (p->is_pcp) return NTE_NO_MORE_ITEMS__;   /* PCP stub: no hardware TPM keys */
     /* the state is a buffer of ours (freed with NCryptFreeBuffer) holding the position */
@@ -1420,6 +1467,7 @@ static WINAPI LONG tt_NCryptEnumKeys(ULONG_PTR prov, const WCHAR *scope, NC_KEY_
 static WINAPI LONG tt_NCryptEnumStorageProviders(DWORD *count, NC_PROV_NAME **list, DWORD flags)
 {
     if (!count || !list) return RPC_NULL_REF;
+    if (!tt_mem_writable(count, sizeof *count) || !tt_mem_writable(list, sizeof *list)) return NTE_INVALID_PARAMETER__;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     std::vector<WCHAR> n0 = cr::u2w(KSP), n1 = cr::u2w(PCP);
     BYTE *b = (BYTE *)tt_local_alloc(2 * sizeof(NC_PROV_NAME) + (n0.size() * 2 + n1.size() * 2) * 2, true);
@@ -1439,6 +1487,8 @@ static WINAPI LONG tt_NCryptEnumStorageProviders(DWORD *count, NC_PROV_NAME **li
 static WINAPI LONG tt_NCryptTranslateHandle(ULONG_PTR *prov, ULONG_PTR *key, ULONG_PTR legacy_prov, ULONG_PTR legacy_key, DWORD spec, DWORD flags)
 {
     if (!key) return RPC_NULL_REF;
+    if (!tt_mem_writable(key, sizeof *key)) return NTE_INVALID_PARAMETER__;
+    if (prov && !tt_mem_writable(prov, sizeof *prov)) return NTE_INVALID_PARAMETER__;
     *key = 0;
     if (prov) *prov = 0;
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;

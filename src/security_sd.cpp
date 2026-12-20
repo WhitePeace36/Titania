@@ -173,7 +173,7 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
         if (at + l > 0xFFFF) return ERROR_INVALID_ACL;
         acl.resize(at + l);
         BYTE *a = &acl[at];
-        a[0] = (BYTE)t; a[1] = flags; *(WORD *)(a + 2) = (WORD)l; memcpy(a + 4, &mask, 4);
+        a[0] = (BYTE)t; a[1] = flags; tt_wr16_le(a + 2, (WORD)l); tt_wr32_le(a + 4, mask);
         BYTE *q = a + 8;
         if (is_object_ace_type((BYTE)t)) {
             DWORD of = (has[0] ? 1 : 0) | (has[1] ? 2 : 0);   /* ACE_OBJECT_TYPE_PRESENT, ACE_INHERITED_OBJECT_TYPE_PRESENT */
@@ -187,7 +187,7 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
         skip_sp(p, e);
     }
     if (p != e || (*null_acl && count)) return ERROR_INVALID_ACL;
-    acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = count;
+    acl[0] = rev; tt_wr16_le(&acl[2], (WORD)acl.size()); tt_wr16_le(&acl[4], count);
     return 0;
 }
 /* the whole descriptor: "O:sid", "G:sid", "D:acl", "S:acl" in any order, each at most once.
@@ -240,7 +240,7 @@ static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
         }
         s = e;
     }
-    *(WORD *)&sd[2] = ctrl;
+    tt_wr16_le(&sd[2], ctrl);
     memcpy(&sd[4], off, sizeof off);
     return 0;
 }
@@ -667,16 +667,16 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
             const ace_def &a = aces[i];
             DWORD l = 8 + sid_len(a.sid->b);
             size_t at = acl.size(); acl.resize(at + l);
-            acl[at] = 0; acl[at + 1] = 2 /* CONTAINER_INHERIT_ACE */; *(WORD *)&acl[at + 2] = (WORD)l; *(DWORD *)&acl[at + 4] = a.mask;
+            acl[at] = 0; acl[at + 1] = 2 /* CONTAINER_INHERIT_ACE */; tt_wr16_le(&acl[at + 2], (WORD)l); tt_wr32_le(&acl[at + 4], a.mask);
             memcpy(&acl[at + 8], a.sid->b, sid_len(a.sid->b));
         }
-        acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = (WORD)n;
+        acl[0] = 2; tt_wr16_le(&acl[2], (WORD)acl.size()); tt_wr16_le(&acl[4], (WORD)n);
     }
     std::vector<BYTE> sd(20, 0);
     sd[0] = 1;
     WORD control = 0x8000 | ((what & 4) ? 0x4 : 0);   /* SE_SELF_RELATIVE, SE_DACL_PRESENT */
-    *(WORD *)&sd[2] = control;
-    auto put = [&](int slot, const BYTE *p, size_t n) { *(DWORD *)&sd[4 + 4 * slot] = (DWORD)sd.size(); sd.insert(sd.end(), p, p + n); };
+    tt_wr16_le(&sd[2], control);
+    auto put = [&](int slot, const BYTE *p, size_t n) { tt_wr32_le(&sd[4 + 4 * slot], (DWORD)sd.size()); sd.insert(sd.end(), p, p + n); };
     if (what & 1) {
         sid_buf o = admins;
         if (user) {
@@ -781,10 +781,10 @@ std::vector<BYTE> tt_sec::build_sd(const sd_view &v, DWORD what)
         const BYTE *p = v.part[i];
         if (!p) continue;
         size_t l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
-        *(DWORD *)&sd[4 + 4 * i] = (DWORD)sd.size();
+        tt_wr32_le(&sd[4 + 4 * i], (DWORD)sd.size());
         sd.insert(sd.end(), p, p + l);
     }
-    *(WORD *)&sd[2] = ctrl;
+    tt_wr16_le(&sd[2], ctrl);
     return sd;
 }
 /* Wine's "user.wine.sd" (server/file.c set_xattr_sd/get_xattr_sd): the bytes { 1, 0 }, then
@@ -888,9 +888,9 @@ size_t tt_sec::ace_sid_at(const BYTE *ace)
 __thread bool tt_sec::acl_overflow;
 void tt_sec::ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid)
 {
-    WORD len = *(const WORD *)(ace + 2);
+    WORD len = tt_rd16_le(ace + 2);
     size_t at = ace_sid_at(ace);
-    if (!at || !sid) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; memcpy(&out[o + 4], &mask, 4); n++; return; }
+    if (!at || !sid) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; tt_wr32_le(&out[o + 4], mask); n++; return; }
     const BYTE *old = ace + at;
     if (at + sid_len(old) > len) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; n++; return; }   /* acl_ok keeps this out */
     size_t tail = len - at - sid_len(old);   /* callback ACEs: application data after the SID */
@@ -899,7 +899,7 @@ void tt_sec::ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flag
     size_t o = out.size();
     out.resize(o + nl, 0);
     memcpy(&out[o], ace, at);
-    out[o + 1] = flags; *(WORD *)&out[o + 2] = (WORD)nl; memcpy(&out[o + 4], &mask, 4);
+    out[o + 1] = flags; tt_wr16_le(&out[o + 2], (WORD)nl); tt_wr32_le(&out[o + 4], mask);
     memcpy(&out[o + at], sid, sid_len(sid));
     if (tail) memcpy(out.data() + o + at + sid_len(sid), old + sid_len(old), tail);
     n++;
@@ -909,7 +909,7 @@ std::vector<BYTE> tt_sec::make_acl(const std::vector<BYTE> &aces, WORD n, BYTE r
     if (aces.size() > 0xFFFF - 8) { acl_overflow = true; return std::vector<BYTE>(8, 0); }   /* an empty ACL, never used: the caller fails */
     std::vector<BYTE> acl(8, 0);
     acl.insert(acl.end(), aces.begin(), aces.end());
-    acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = n;
+    acl[0] = rev; tt_wr16_le(&acl[2], (WORD)acl.size()); tt_wr16_le(&acl[4], n);
     return acl;
 }
 BYTE tt_sec::acl_rev(const ACL_ *a) { return a && a->AclRevision > 2 ? a->AclRevision : 2; }
@@ -920,11 +920,11 @@ std::vector<BYTE> tt_sec::mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *ma
 {
     std::vector<BYTE> aces; WORD n = 0;
     const BYTE *p = (const BYTE *)(acl + 1);
-    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
+    for (WORD i = 0; i < acl->AceCount; i++, p += tt_rd16_le(p + 2)) {
         BYTE f = p[1];
         if ((f & 0x10) && drop_inherited) continue;
         if (clear_inherited) f &= ~0x10;
-        DWORD m = *(const DWORD *)(p + 4);
+        DWORD m = tt_rd32_le(p + 4);
         if (!(f & 0x08) && ace_sid_at(p) && p[0] != 0x11) m = map_generic(m, map) | (m & 0x0FFFFFFF);
         ace_put(aces, n, p, f, m, nullptr);
     }
@@ -936,7 +936,7 @@ void tt_sec::inherit_aces(const ACL_ *parent, bool container, const BYTE *owner,
 {
     sid_buf co = make_sid(3, { 0 }), cg = make_sid(3, { 1 });
     const BYTE *p = (const BYTE *)(parent + 1);
-    for (WORD i = 0; i < parent->AceCount; i++, p += *(const WORD *)(p + 2)) {
+    for (WORD i = 0; i < parent->AceCount; i++, p += tt_rd16_le(p + 2)) {
         BYTE f = p[1];
         size_t at = ace_sid_at(p);
         if (!(f & 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */) || !at) continue;
@@ -945,7 +945,7 @@ void tt_sec::inherit_aces(const ACL_ *parent, bool container, const BYTE *owner,
         bool creator = sid_eq(sid, co.b) || sid_eq(sid, cg.b);
         const BYTE *sub = sid_eq(sid, co.b) ? owner : sid_eq(sid, cg.b) ? group : sid;
         if (!sub) sub = sid;
-        DWORD mask = *(const DWORD *)(p + 4), mapped = p[0] == 0x11 ? mask : map_generic(mask, map) | (mask & 0x0FFFFFFF);
+        DWORD mask = tt_rd32_le(p + 4), mapped = p[0] == 0x11 ? mask : map_generic(mask, map) | (mask & 0x0FFFFFFF);
         if (!container) {
             if (f & 0x01) ace_put(out, n, p, keep | 0x10, mapped, sub);
             continue;
@@ -985,7 +985,7 @@ eff_dacl tt_sec::compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dy
     std::vector<BYTE> aces; WORD n = 0;
     if (present) {   /* the explicit part of a DACL set with SetSecurityInfo */
         const ACL_ *a = (const ACL_ *)dacl; const BYTE *p = (const BYTE *)(a + 1);
-        for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2)) if (!(p[1] & 0x10)) ace_put(aces, n, p, p[1], *(const DWORD *)(p + 4), nullptr);
+        for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (!(p[1] & 0x10)) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
     }
     WORD explicit_n = n;
     if (parent && !parent->null && !parent->acl.empty()) inherit_aces((const ACL_ *)parent->acl.data(), container, owner, group, map, aces, n);
@@ -1002,7 +1002,7 @@ eff_dacl tt_sec::profile_root(void)
     for (const sid_buf &s : sids) {
         BYTE ace[8 + 68] = { 0, 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */ };
         DWORD l = sid_len(s.b), m = 0x1F01FF;
-        *(WORD *)(ace + 2) = (WORD)(8 + l); memcpy(ace + 4, &m, 4); memcpy(ace + 8, s.b, l);
+        tt_wr16_le(ace + 2, (WORD)(8 + l)); tt_wr32_le(ace + 4, m); memcpy(ace + 8, s.b, l);
         ace_put(aces, n, ace, 0x03, m, nullptr);
     }
     eff_dacl e; e.acl = make_acl(aces, n); e.ctrl = 0x1000;
@@ -1072,13 +1072,13 @@ std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label,
         if (label) {
             BYTE ace[8 + 68] = { 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */, 0 };
             DWORD sl = sid_len(label->b), mask = 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
-            *(WORD *)(ace + 2) = (WORD)(8 + sl); memcpy(ace + 4, &mask, 4); memcpy(ace + 8, label->b, sl);
+            tt_wr16_le(ace + 2, (WORD)(8 + sl)); tt_wr32_le(ace + 4, mask); memcpy(ace + 8, label->b, sl);
             add(ace, 8 + sl);
         } else if (const ACL_ *sacl = (const ACL_ *)v.part[2]) {
             const BYTE *p = (const BYTE *)(sacl + 1);
-            for (WORD i = 0; i < sacl->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[0] == 0x11) add(p, *(const WORD *)(p + 2));
+            for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] == 0x11) add(p, tt_rd16_le(p + 2));
         }
-        lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
+        lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; tt_wr16_le(&lab[2], (WORD)lab.size()); tt_wr16_le(&lab[4], n);
         v.ctrl &= (WORD)~part_ctrl[2];
         if (n || had) { v.part[2] = lab.data(); v.ctrl |= (label && sacl_autoinh) ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
         what |= 8;

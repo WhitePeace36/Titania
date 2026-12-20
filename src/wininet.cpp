@@ -7472,7 +7472,21 @@ bool inet_safe_wstr(const WCHAR *s, std::string &out, size_t max_chars)
 }
 
 /* ---- AppCache (in-memory refcounted store) ---- */
-struct AppCacheGroupInfo_ { WCHAR *manifest_url; uint64_t last_access_ft; uint64_t size; };
+struct AppCacheGroupInfo_ {
+    WCHAR *manifest_url;
+    DWORD last_access_lo;
+    DWORD last_access_hi;
+    ULONGLONG size;
+};
+#if defined(__i386__)
+static_assert(sizeof(AppCacheGroupInfo_) == 24 && offsetof(AppCacheGroupInfo_, last_access_lo) == 4 &&
+              offsetof(AppCacheGroupInfo_, last_access_hi) == 8 && offsetof(AppCacheGroupInfo_, size) == 16,
+              "i386 APP_CACHE_GROUP_INFO ABI");
+#else
+static_assert(sizeof(AppCacheGroupInfo_) == 24 && offsetof(AppCacheGroupInfo_, last_access_lo) == 8 &&
+              offsetof(AppCacheGroupInfo_, last_access_hi) == 12 && offsetof(AppCacheGroupInfo_, size) == 16,
+              "x64 APP_CACHE_GROUP_INFO ABI");
+#endif
 struct AppCacheGroupList_ { DWORD count; AppCacheGroupInfo_ *groups; };
 struct AppCacheDownloadEntry_ { WCHAR *url; DWORD type; };
 struct AppCacheDownloadList_ { DWORD count; AppCacheDownloadEntry_ *entries; };
@@ -7823,7 +7837,8 @@ static WINAPI DWORD tt_AppCacheGetInfo(void *h, AppCacheGroupInfo_ *info)
     if (!obj) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&g_ac_mu);
     std::string man = obj->manifest_url;
-    info->last_access_ft = obj->last_access;
+    info->last_access_lo = (DWORD)(obj->last_access & 0xFFFFFFFFu);
+    info->last_access_hi = (DWORD)(obj->last_access >> 32);
     info->size = obj->size;
     pthread_mutex_unlock(&g_ac_mu);
     info->manifest_url = inet_wdup(man);
@@ -7869,7 +7884,9 @@ static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < snap.size(); i++) {
         arr[i].manifest_url = inet_wdup(std::get<0>(snap[i]));
-        arr[i].last_access_ft = std::get<1>(snap[i]);
+        uint64_t ft = std::get<1>(snap[i]);
+        arr[i].last_access_lo = (DWORD)(ft & 0xFFFFFFFFu);
+        arr[i].last_access_hi = (DWORD)(ft >> 32);
         arr[i].size = std::get<2>(snap[i]);
     }
     list->count = (DWORD)snap.size(); list->groups = arr;

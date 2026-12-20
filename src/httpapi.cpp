@@ -1021,6 +1021,19 @@ struct HttpConn {
     size_t trailer_bytes = 0;
     size_t trailer_count = 0;
     std::string decoded_body;
+    size_t decoded_off = 0;
+    size_t decoded_avail() const { return decoded_body.size() - decoded_off; }
+    const char *decoded_data() const { return decoded_body.data() + decoded_off; }
+    void decoded_consume(size_t n) {
+        decoded_off += n;
+        if (decoded_off >= decoded_body.size()) {
+            decoded_body.clear();
+            decoded_off = 0;
+        } else if (decoded_off * 2 >= decoded_body.size()) {
+            decoded_body.erase(0, decoded_off);
+            decoded_off = 0;
+        }
+    }
     bool body_eof = false;
     bool body_error = false;
     std::deque<PendingOp *> body_ops;
@@ -1068,6 +1081,7 @@ struct HttpConn {
         trailer_bytes = 0;
         trailer_count = 0;
         decoded_body.clear();
+        decoded_off = 0;
         body_eof = false;
         body_error = false;
         disconnect_after_tx = false;
@@ -1558,18 +1572,18 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
     }
 
     size_t total_written = base_needed;
-    if ((flags & (HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) && !conn->decoded_body.empty()) {
+    if ((flags & (HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) && conn->decoded_avail() > 0) {
         size_t chunk_off = align_up(base_needed, alignof(HTTP_DATA_CHUNK_));
         size_t data_off = chunk_off + sizeof(HTTP_DATA_CHUNK_);
         if (out_len > data_off) {
-            size_t take = std::min<size_t>(conn->decoded_body.size(), out_len - data_off);
+            size_t take = std::min<size_t>(conn->decoded_avail(), out_len - data_off);
             HTTP_DATA_CHUNK_ ch = {};
             ch.DataChunkType = ChunkFromMemory;
             ch.FromMemory.pBuffer = base + data_off;
             ch.FromMemory.BufferLength = (ULONG)take;
             memcpy(base + chunk_off, &ch, sizeof ch);
-            memcpy(base + data_off, conn->decoded_body.data(), take);
-            conn->decoded_body.erase(0, take);
+            memcpy(base + data_off, conn->decoded_data(), take);
+            conn->decoded_consume(take);
             req.v1.EntityChunkCount = 1;
             req.v1.pEntityChunks = (HTTP_DATA_CHUNK_ *)(base + chunk_off);
             total_written = data_off + take;
@@ -1580,7 +1594,7 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
         }
     }
 
-    if (conn->has_entity_body && (!conn->body_eof || !conn->decoded_body.empty()))
+    if (conn->has_entity_body && (!conn->body_eof || conn->decoded_avail() > 0))
         req.v1.Flags |= HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
 
     req.v1.BytesReceived = conn->req_bytes_received;
@@ -1669,7 +1683,7 @@ void decode_body_step_locked(HttpConn *conn)
     if (conn->body_mode == BodyMode::None) {
         conn->body_eof = true;
     } else if (conn->body_mode == BodyMode::ContentLength) {
-        size_t cap = conn->decoded_body.size() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_body.size() : 0;
+        size_t cap = conn->decoded_avail() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_avail() : 0;
         size_t take = std::min<size_t>(conn->rx_avail(), (size_t)std::min<uint64_t>(conn->body_remaining, cap));
         if (take > 0) {
             conn->decoded_body.append(conn->rx_data(), take);
@@ -1724,7 +1738,7 @@ void decode_body_step_locked(HttpConn *conn)
                     conn->chunk_state = ChunkState::Data;
                 }
             } else if (conn->chunk_state == ChunkState::Data) {
-                size_t cap = conn->decoded_body.size() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_body.size() : 0;
+                size_t cap = conn->decoded_avail() < MAX_READ_BUF ? MAX_READ_BUF - conn->decoded_avail() : 0;
                 if (cap == 0) break;
                 size_t take = std::min<size_t>(conn->rx_avail(), (size_t)std::min<uint64_t>(conn->chunk_remaining, cap));
                 if (take == 0) break;
@@ -1796,7 +1810,7 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 {
     for (;;) {
         size_t prev_rx = conn->rx_avail();
-        size_t prev_dec = conn->decoded_body.size();
+        size_t prev_dec = conn->decoded_avail();
         bool prev_eof = conn->body_eof;
 
         decode_body_step_locked(conn);
@@ -1810,10 +1824,10 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
                 continue;
             }
             bool fill = (op->flags & HTTP_RECV_BODY_FILL_BUFFER) != 0;
-            if (!conn->decoded_body.empty() && op->buf_written < op->buf_len) {
-                size_t take = std::min<size_t>(conn->decoded_body.size(), op->buf_len - op->buf_written);
-                memcpy((BYTE *)op->buf + op->buf_written, conn->decoded_body.data(), take);
-                conn->decoded_body.erase(0, take);
+            if (conn->decoded_avail() > 0 && op->buf_written < op->buf_len) {
+                size_t take = std::min<size_t>(conn->decoded_avail(), op->buf_len - op->buf_written);
+                memcpy((BYTE *)op->buf + op->buf_written, conn->decoded_data(), take);
+                conn->decoded_consume(take);
                 op->buf_written += take;
                 if (!fill || op->buf_written == op->buf_len || conn->body_eof) {
                     conn->body_ops.pop_front();
@@ -1834,11 +1848,11 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             break;
         }
 
-        if (conn->rx_avail() != prev_rx || conn->decoded_body.size() != prev_dec || conn->body_eof != prev_eof)
+        if (conn->rx_avail() != prev_rx || conn->decoded_avail() != prev_dec || conn->body_eof != prev_eof)
             continue;
 
         /* Only declare premature EOF when no progress can be made AND decoded_body is not backpressured (H2) */
-        if (conn->peer_eof && !conn->body_eof && !conn->body_error && conn->decoded_body.size() < MAX_READ_BUF) {
+        if (conn->peer_eof && !conn->body_eof && !conn->body_error && conn->decoded_avail() < MAX_READ_BUF) {
             conn->body_error = true;
             continue;
         }
@@ -2356,7 +2370,7 @@ void *io_thread_main(void *)
             HttpConn *c = kv.second;
             if (!c->closing && c->req_state != ReqState::ReadingHeaders &&
                 !c->body_eof && !c->body_error && c->rx_avail() > 0 &&
-                c->decoded_body.size() < MAX_READ_BUF) {
+                c->decoded_avail() < MAX_READ_BUF) {
                 feed_body_from_rx_locked(c, done);
             }
         }
@@ -2390,7 +2404,7 @@ void *io_thread_main(void *)
                 if (c->req_state == ReqState::ReadingHeaders) {
                     want_in = c->rx_avail() < MAX_HEADER_BYTES + 16;
                 } else if (!c->body_eof && !c->body_error) {
-                    want_in = (c->decoded_body.size() < MAX_READ_BUF) && (c->rx_avail() < MAX_READ_BUF);
+                    want_in = (c->decoded_avail() < MAX_READ_BUF) && (c->rx_avail() < MAX_READ_BUF);
                 } else {
                     /* Keep watching for peer close on idle/active connection without over-buffering */
                     want_in = (c->rx_avail() < MAX_READ_BUF);
@@ -2466,7 +2480,7 @@ void *io_thread_main(void *)
                             c->rx_buf.append(tmp, (size_t)r);
                             process_conn_rx_locked(c, done);
                             if (!find_conn_by_id_fd_locked(cid, cfd)) break;
-                            if (c->rx_avail() >= MAX_READ_BUF || c->decoded_body.size() >= MAX_READ_BUF) break;
+                            if (c->rx_avail() >= MAX_READ_BUF || c->decoded_avail() >= MAX_READ_BUF) break;
                         } else if (r == 0) {
                             c->peer_eof = true;
                             if (c->req_state == ReqState::ReadingHeaders) {
@@ -3968,10 +3982,10 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Only consume directly when no earlier body_ops are queued (preserves FIFO ordering, M4) */
     if (conn->body_ops.empty()) {
-        while (!conn->decoded_body.empty() && pre_written < buf_len) {
-            size_t take = std::min<size_t>(conn->decoded_body.size(), buf_len - pre_written);
-            memcpy((BYTE *)buf + pre_written, conn->decoded_body.data(), take);
-            conn->decoded_body.erase(0, take);
+        while (conn->decoded_avail() > 0 && pre_written < buf_len) {
+            size_t take = std::min<size_t>(conn->decoded_avail(), buf_len - pre_written);
+            memcpy((BYTE *)buf + pre_written, conn->decoded_data(), take);
+            conn->decoded_consume(take);
             pre_written += take;
             /* Immediately pull more from rx_buf into decoded_body so keep-alive >256KB never stalls (H2) */
             feed_body_from_rx_locked(conn, done);

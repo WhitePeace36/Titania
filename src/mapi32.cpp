@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -1612,14 +1613,13 @@ struct MapiMemoryStream final : IStream_ {
     std::string path_;
     bool delete_on_close_ = false;
     bool writable_ = true;
-    IStream_ *rtf_backing_ = nullptr; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
+    std::shared_ptr<IStream_> rtf_backing_; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
     bool rtf_dirty_ = false;
 
     HRESULT flush_rtf_locked() {
         if (!rtf_backing_ || !rtf_dirty_) return S_OK;
         std::vector<uint8_t> copy = data_;
-        IStream_ *back = rtf_backing_;
-        back->AddRef();
+        std::shared_ptr<IStream_> back = rtf_backing_;
         rtf_dirty_ = false;
         pthread_mutex_unlock(&mu_);
         HRESULT hr = S_OK;
@@ -1633,19 +1633,20 @@ struct MapiMemoryStream final : IStream_ {
             if (SUCCEEDED(hr) && raw_sz) hr = back->Write(copy.data(), raw_sz, &wr);
             if (SUCCEEDED(hr)) back->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
         }
-        back->Release();
+        back.reset();
         pthread_mutex_lock(&mu_);
         return hr;
     }
 
     ~MapiMemoryStream() {
+        std::shared_ptr<IStream_> drop_back;
+        pthread_mutex_lock(&mu_);
         if (rtf_backing_) {
-            pthread_mutex_lock(&mu_);
             (void)flush_rtf_locked();
-            pthread_mutex_unlock(&mu_);
-            rtf_backing_->Release();
-            rtf_backing_ = nullptr;
+            drop_back = std::move(rtf_backing_);
         }
+        pthread_mutex_unlock(&mu_);
+        drop_back.reset();
         if (fd_ >= 0) close(fd_);
         if (delete_on_close_ && !path_.empty()) unlink(path_.c_str());
         pthread_mutex_destroy(&mu_);
@@ -2204,7 +2205,7 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     if (!out) return MAPI_E_NOT_ENOUGH_MEMORY;
     if (modify) {
         src->AddRef();
-        out->rtf_backing_ = src;
+        out->rtf_backing_ = std::shared_ptr<IStream_>(src, [](IStream_ *s) { if (s) s->Release(); });
     } else if (!raw.empty()) {
         if (!decompress_lzfu(raw.data(), raw.size(), out->data_)) {
             delete out;

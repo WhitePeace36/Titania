@@ -5037,3 +5037,27 @@ src/user32_input.cpp      ^wave_1301_ui_hardening\b
 src/user32_misc.cpp       ^wave_1301_ui_hardening\b
 src/user32_msg.cpp        ^wave_1301_ui_hardening\b
 src/user32_window.cpp     ^wave_1301_ui_hardening\b
+# wave_1303_track3_safety_perf: Track 3 P0 safety, crypto/net/ABI/lock, perf & dead-code sweep
+tests/wave_1303_track3_safety_perf.c ^wave_1303_track3_safety_perf\b
+src/wininet.cpp           ^wave_1303_track3_safety_perf\b
+src/crypto_ncrypt.inc     ^wave_1303_track3_safety_perf\b
+src/crypto_cng_sym.inc    ^wave_1303_track3_safety_perf\b
+src/crypto_cng_asym.inc   ^wave_1303_track3_safety_perf\b
+src/security_internal.h   ^wave_1303_track3_safety_perf\b
+src/security.cpp          ^wave_1303_track3_safety_perf\b
+src/security_sd.cpp       ^wave_1303_track3_safety_perf\b
+src/security_objects.cpp  ^wave_1303_track3_safety_perf\b
+src/security_aclapi.cpp   ^wave_1303_track3_safety_perf\b
+src/dnsapi.cpp            ^wave_1303_track3_safety_perf\b
+src/winrt_net.cpp         ^wave_1303_track3_safety_perf\b
+src/mapi32.cpp            ^wave_1303_track3_safety_perf\b
+src/rasapi32.cpp          ^wave_1303_track3_safety_perf\b
+src/ws2_32.cpp            ^wave_1303_track3_safety_perf\b
+src/httpapi.cpp           ^wave_1303_track3_safety_perf\b
+src/crypt32.cpp           ^wave_1303_track3_safety_perf\b
+src/crypt_chain.cpp       ^wave_1303_track3_safety_perf\b
+src/crypt_msg.cpp         ^wave_1303_track3_safety_perf\b
+src/crypt_cert.cpp        ^wave_1303_track3_safety_perf\b
+src/cryptxml.cpp          ^wave_1303_track3_safety_perf\b
+src/p2_web_ext.cpp        ^wave_1303_track3_safety_perf\b
+src/p2_web_ifaces.cpp     ^wave_1303_track3_safety_perf\b

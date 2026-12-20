@@ -73,9 +73,9 @@ static BYTE *make_self_relative(const sd_view &v, DWORD *size)
     *size = total;
     BYTE *b = (BYTE *)tt_local_alloc(total, true);
     if (!b) return NULL;
-    b[0] = 1; *(WORD *)(b + 2) = (WORD)(v.ctrl | 0x8000);
+    b[0] = 1; tt_wr16_le(b + 2, (WORD)(v.ctrl | 0x8000));
     DWORD at = 20;
-    for (int i = 0; i < 4; i++) if (p[i]) { ((DWORD *)(b + 4))[i] = at; memcpy(b + at, p[i], len[i]); at += len[i]; }
+    for (int i = 0; i < 4; i++) if (p[i]) { tt_wr32_le(b + 4 + 4 * i, at); memcpy(b + at, p[i], len[i]); at += len[i]; }
     return b;
 }
 /* MakeSelfRelativeSD / MakeAbsoluteSD copy the owner and group unchecked, 8 + 4 * SubAuthorityCount bytes each (Win11
@@ -151,7 +151,7 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
     if (cls == 1) {
         if (len < 4 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(info, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        *(DWORD *)info = acl->AclRevision;
+        tt_wr32_le(info, acl->AclRevision);
         return TRUE;
     }
     if (cls == 2) {
@@ -160,7 +160,8 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
         BYTE *end = acl_end(acl);
         if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD used = (DWORD)(end - (BYTE *)acl);
-        DWORD *o = (DWORD *)info; o[0] = acl->AceCount; o[1] = used; o[2] = acl->AclSize > used ? acl->AclSize - used : 0;
+        DWORD o[3] = { acl->AceCount, used, acl->AclSize > used ? acl->AclSize - used : 0 };
+        memcpy(info, o, sizeof o);
         return TRUE;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -421,7 +422,7 @@ static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctr
     const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
     for (WORD i = 0; i < acl->AceCount; i++) {
         if (end - p < 4) return false;
-        WORD size = *(const WORD *)(p + 2);
+        WORD size = tt_rd16_le(p + 2);
         BYTE type = p[0], flags = p[1];
         if (size < 16 || size > end - p) return false;
         bool callback = is_callback_ace_type(type);

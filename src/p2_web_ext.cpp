@@ -1197,11 +1197,13 @@ TT_EXPORTS("npmshtml", npmshtml,
 static WINAPI HRESULT tt_GetFontFallbackLanguageList(const WCHAR *lang, SIZE_T buffer_length,
                                                      WCHAR *buffer, SIZE_T *required_buffer_length)
 {
-    if (!buffer_length || !buffer || !required_buffer_length) return E_INVALIDARG_;
+    if (!required_buffer_length || ((buffer == nullptr) != (buffer_length == 0))) return E_INVALIDARG_;
     if (!tt_mem_writable(required_buffer_length, sizeof(SIZE_T))) return E_POINTER;
-    size_t buf_bytes = 0;
-    if (!tt::checked_mul((size_t)buffer_length, sizeof(WCHAR), &buf_bytes) || !tt_mem_writable(buffer, buf_bytes))
-        return E_POINTER;
+    if (buffer_length > 0) {
+        size_t buf_bytes = 0;
+        if (!tt::checked_mul((size_t)buffer_length, sizeof(WCHAR), &buf_bytes) || !tt_mem_writable(buffer, buf_bytes))
+            return E_POINTER;
+    }
 
     std::u16string tag, norm;
     if (!lang) {

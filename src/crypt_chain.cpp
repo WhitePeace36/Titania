@@ -1141,12 +1141,12 @@ again:
 static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void **out)
 {
     if (!cfg || !out) {
-        if (tt_debug) TT_TRACE("CertCreateCertificateChainEngine: invalid arg (cfg=%p out=%p)\n", (void *)cfg, (void *)out);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: invalid arg (cfg=%p out=%p)\n", (void *)cfg, (void *)out);
         return fail(E_INVALIDARG_);
     }
     /* the pre-Windows 7, Windows 7 (up to hExclusiveTrustedPeople) and Windows 8 sizes (bug: the Windows 7 size was rejected) */
     if (cfg->cbSize != ENGINE_CONFIG_V1 && cfg->cbSize != offsetof(ENGINE_CONFIG, dwExclusiveFlags) && cfg->cbSize != sizeof(ENGINE_CONFIG)) {
-        if (tt_debug) TT_TRACE("CertCreateCertificateChainEngine: unsupported cbSize=%u (expected %zu/%zu/%zu)\n",
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: unsupported cbSize=%u (expected %zu/%zu/%zu)\n",
                                (unsigned)cfg->cbSize, (size_t)ENGINE_CONFIG_V1,
                                (size_t)offsetof(ENGINE_CONFIG, dwExclusiveFlags), sizeof(ENGINE_CONFIG));
         *out = nullptr;
@@ -1169,7 +1169,7 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
     engine *e = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
     engine_register(e);
     *out = e;
-    if (tt_debug >= 2) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
+    if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
                                 *out, (unsigned)cfg->cbSize, (unsigned)cfg->dwFlags);
     return TRUE;
 }
@@ -1195,7 +1195,7 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
 {
     if (out) *out = nullptr;
     if (!leaf || !out || !para || res) {
-        if (tt_debug) TT_TRACE("CertGetCertificateChain: invalid arg (leaf=%p out=%p para=%p res=%p)\n",
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: invalid arg (leaf=%p out=%p para=%p res=%p)\n",
                                (const void *)leaf, (void *)out, (const void *)para, res);
         return fail(E_INVALIDARG_);
     }
@@ -1209,19 +1209,19 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     /* cbSize is not validated on Windows: a zeroed CHAIN_PARA (cbSize 0) asks for no usage (bug: it was
      * E_INVALIDARG, and the VC++ 2010 setup engine, which passes one, refused its own signed cabinet);
      * build_chain reads only the members cbSize covers */
-    if (tt_debug >= 2) TT_TRACE("CertGetCertificateChain: enter eng=%p leaf=%p flags=%#x para.cbSize=%u\n",
+    if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertGetCertificateChain: enter eng=%p leaf=%p flags=%#x para.cbSize=%u\n",
                                 eng, (const void *)leaf, (unsigned)flags, (unsigned)para->cbSize);
     DWORD err = 0;
     engine *e = get_engine(eng, flags & 8, &err);
     if (!e) {
-        if (tt_debug) TT_TRACE("CertGetCertificateChain: get_engine(%p) failed err=%#x\n", eng, (unsigned)err);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: get_engine(%p) failed err=%#x\n", eng, (unsigned)err);
         return fail(err);
     }
     uint64_t when = time ? ft64(*time) : now_ft();
     chain_holder *h = build_chain(e, leaf, when, additional, para, flags);
     engine_release(e);
     *out = &h->ctx;
-    if (tt_debug) TT_TRACE("CertGetCertificateChain: %u elements, error %#x info %#x\n", h->simple.cElement, h->ctx.TrustStatus.dwErrorStatus, h->ctx.TrustStatus.dwInfoStatus);
+    if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: %u elements, error %#x info %#x\n", h->simple.cElement, h->ctx.TrustStatus.dwErrorStatus, h->ctx.TrustStatus.dwInfoStatus);
     return TRUE;
 }
 static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
@@ -1414,7 +1414,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     if (id >> 16) {
         static const struct { const char *oid; uintptr_t id; } named[] = { { "1.3.6.1.4.1.311.10.3.1", 0 } };
         (void)named;
-        if (tt_debug) {
+        if (__builtin_expect(tt_debug, 0)) {
             char oid[128];
             if (tt_seh_safe_cstr((uintptr_t)policy, oid, sizeof oid) && oid[0])
                 tt_log("CertVerifyCertificateChainPolicy: unsupported policy OID %s\n", oid);
@@ -1509,7 +1509,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         break;
     }
     }
-    if (tt_debug && st->dwError) {
+    if (__builtin_expect(tt_debug, 0) && st->dwError) {
         char host[256] = "";
         SSL_EXTRA x = {};
         if ((id == 4 || id == 9) && read_ssl_extra(para, &x) && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName)

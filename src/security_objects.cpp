@@ -134,7 +134,7 @@ static bool sacl_needs_privilege(const ACL_ *sacl)
 {
     if (!sacl) return false;
     const BYTE *p = (const BYTE *)(sacl + 1);
-    for (WORD i = 0; i < sacl->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[0] != 0x11) return true;
+    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] != 0x11) return true;
     return false;
 }
 /* checks a descriptor a program sets; 0 or the error */
@@ -174,8 +174,8 @@ static std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given)
         const ACL_ *a = pass ? stored : given;
         if (!a) continue;
         const BYTE *p = (const BYTE *)(a + 1);
-        for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2))
-            if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], *(const DWORD *)(p + 4), nullptr);
+        for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
+            if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
     }
     return make_acl(aces, n, given ? acl_rev(given) : stored ? acl_rev(stored) : 2);
 }
@@ -354,7 +354,7 @@ static bool inherits_any(const eff_dacl &d, bool container)
 {
     if (d.null || d.acl.empty()) return false;
     const ACL_ *a = (const ACL_ *)d.acl.data(); const BYTE *p = (const BYTE *)(a + 1);
-    for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[1] & (container ? 0x03 : 0x01)) return true;
+    for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[1] & (container ? 0x03 : 0x01)) return true;
     return false;
 }
 static void file_created(int fd, const std::string &path, bool dir, const void *sa)
@@ -475,22 +475,22 @@ static std::vector<BYTE> key_sd_of(const std::vector<std::vector<BYTE>> &chain, 
             if (chain[i].empty() || !view_sd((const SD_ *)chain[i].data(), chain[i].size(), s) || !(s.ctrl & 0x10) || !s.part[2]) continue;
             const ACL_ *sacl = (const ACL_ *)s.part[2];
             const BYTE *p = (const BYTE *)(sacl + 1);
-            for (WORD j = 0; j < sacl->AceCount; j++, p += *(const WORD *)(p + 2))
+            for (WORD j = 0; j < sacl->AceCount; j++, p += tt_rd16_le(p + 2))
                 if (p[0] == 0x11 && (p[1] & 2 /* CONTAINER_INHERIT_ACE */)) { ace = p; break; }
         }
         sid_buf low = make_sid(16, { 4096 });
         BYTE mine[8 + 12];
         if (!ace && kind >= 2) {
-            mine[0] = 0x11; mine[1] = 3; *(WORD *)(mine + 2) = (WORD)sizeof mine; *(DWORD *)(mine + 4) = 1 /* NO_WRITE_UP */;
+            mine[0] = 0x11; mine[1] = 3; tt_wr16_le(mine + 2, (WORD)sizeof mine); tt_wr32_le(mine + 4, 1u /* NO_WRITE_UP */);
             memcpy(mine + 8, low.b, 12);
             ace = mine;
         }
         if (ace) {
-            WORD l = *(const WORD *)(ace + 2);
+            WORD l = tt_rd16_le(ace + 2);
             lab.assign(8, 0);
             lab.insert(lab.end(), ace, ace + l);
             lab[8 + 1] = (BYTE)((ace[1] & 3) | (kind == 2 && ace == mine ? 0 : 0x10 /* INHERITED_ACE */));
-            lab[0] = 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = 1;
+            lab[0] = 2; tt_wr16_le(&lab[2], (WORD)lab.size()); tt_wr16_le(&lab[4], 1);
             v.part[2] = lab.data(); v.ctrl |= 0x10;
         }
     }

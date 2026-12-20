@@ -6,6 +6,7 @@
  */
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/ascii.h"
 #include <openssl/rsa.h>
 #include <openssl/ec.h>
 #include <openssl/core_names.h>
@@ -219,7 +220,7 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
                 bool eq = true;
                 for (size_t b = 0; b < wn && eq; b++) {
                     BYTE x = want.Value.pbData[b], y = have.Value.pbData[b];
-                    eq = nocase ? tolower(x) == tolower(y) : x == y;
+                    eq = nocase ? tt_ascii_tolower(x) == tt_ascii_tolower(y) : x == y;
                 }
                 found = eq;
             }

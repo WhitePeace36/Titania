@@ -6804,9 +6804,10 @@ static WINAPI BYTE *tt_Dns_SkipPacketName(const BYTE *p, const BYTE *end)
         if (!tt_mem_readable(p, 1)) return nullptr;
         BYTE len = *p;
         if (len == 0) return (BYTE *)(p + 1);
-        if ((len & 0xC0u) == 0xC0u) return (p + 2 <= end) ? (BYTE *)(p + 2) : nullptr;
-        if (p + 1 + len > end) return nullptr;
-        p += 1 + len;
+        if ((len & 0xC0u) == 0xC0u) return ((size_t)(end - p) >= 2u && tt_mem_readable(p, 2)) ? (BYTE *)(p + 2) : nullptr;
+        if (len & 0xC0u) return nullptr; /* reject reserved label types 0x40..0xBF */
+        if ((size_t)(end - p) < 1u + (size_t)len) return nullptr;
+        p += 1u + (size_t)len;
     }
     return nullptr;
 }
@@ -6816,26 +6817,29 @@ static WINAPI BYTE *tt_Dns_ReadPacketName(char *out, WORD *out_len, const BYTE *
     std::string name;
     const BYTE *cur = pos;
     const BYTE *ret = nullptr;
+    bool done = false;
     int jumps = 0;
-    while (cur < end && jumps++ < 32) {
+    while (cur < end) {
         if (!tt_mem_readable(cur, 1)) return nullptr;
         BYTE len = *cur;
-        if (len == 0) { if (!ret) ret = cur + 1; break; }
+        if (len == 0) { if (!ret) ret = cur + 1; done = true; break; }
         if ((len & 0xC0u) == 0xC0u) {
-            if (cur + 2 > end || !tt_mem_readable(cur, 2)) return nullptr;
+            if (++jumps > 32) return nullptr;
+            if ((size_t)(end - cur) < 2u || !tt_mem_readable(cur, 2)) return nullptr;
             if (!ret) ret = cur + 2;
             WORD off = (WORD)(((len & 0x3Fu) << 8) | cur[1]);
-            if (hdr + off >= end) return nullptr;
+            if ((size_t)off >= (size_t)(end - hdr)) return nullptr;
             cur = hdr + off;
             continue;
         }
-        if (cur + 1 + len > end || !tt_mem_readable(cur + 1, len)) return nullptr;
-        if (name.size() + 1 + len > 255) return nullptr;
+        if (len & 0xC0u) return nullptr; /* reject reserved label types 0x40..0xBF */
+        if ((size_t)(end - cur) < 1u + (size_t)len || !tt_mem_readable(cur + 1, len)) return nullptr;
+        if (name.size() + 1u + (size_t)len > 255u) return nullptr;
         if (!name.empty()) name.push_back('.');
         name.append((const char *)(cur + 1), len);
-        cur += 1 + len;
+        cur += 1u + (size_t)len;
     }
-    if (!ret) return nullptr;
+    if (!done || !ret) return nullptr;
     if (out_len && tt_mem_writable(out_len, sizeof *out_len)) {
         WORD cap = *out_len;
         *out_len = (WORD)name.size();

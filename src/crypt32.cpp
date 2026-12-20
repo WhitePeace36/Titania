@@ -1347,7 +1347,7 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
 {
     DWORD err = 0;
     store *s = open_store(provider, enc, prov, flags, para, &err);
-    if (!s) { tt_set_last_error(err); if (tt_debug) TT_TRACE("CertOpenStore(%p, %#x) failed: %#x\n", provider, flags, err); }
+    if (!s) { tt_set_last_error(err); if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertOpenStore(%p, %#x) failed: %#x\n", provider, flags, err); }
     return store_grant_handle(s);
 }
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name)
@@ -1546,20 +1546,20 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
 /* ================================================================== context creation, add, enum, delete */
 static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
 {
-    if (tt_debug >= 2) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u)\n", (int)t, (unsigned)enc, (unsigned)n);
+    if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u)\n", (int)t, (unsigned)enc, (unsigned)n);
     if (n > 0 && (!der || !tt_mem_readable(der, n))) {
         return (void *)(intptr_t)fail(0xC0000005u);
     }
     if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
         DWORD e = (t != CT_CTL && enc != 0) ? (DWORD)ERROR_FILE_NOT_FOUND : (t == CT_CTL && enc != 0) ? (DWORD)ERROR_INVALID_DATA : (DWORD)E_INVALIDARG_;
-        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
         return (void *)(intptr_t)fail(e);
     }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
     if (!d) {
         DWORD e = err ? err : E_ASN1_CORRUPT;
-        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
         return (void *)(intptr_t)fail(e);
     }
     context *c = ctx_new(d, new cprops(), nullptr);
@@ -1590,25 +1590,25 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
     store_ref s = h ? as_store(h) : store_ref{};
     if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
         DWORD e = (t != CT_CTL && enc != 0) ? (DWORD)ERROR_FILE_NOT_FOUND : (t == CT_CTL && enc != 0) ? (DWORD)ERROR_INVALID_DATA : (DWORD)E_INVALIDARG_;
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
         return fail(e);
     }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
     if (!d) {
         DWORD e = (t == CT_CTL) ? (DWORD)ERROR_INVALID_DATA : (err ? err : (DWORD)E_ASN1_CORRUPT);
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
         return fail(e);
     }
     if (h && !s) {
         data_release(d);
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
         return fail(E_INVALIDARG_);
     }
     if (!s) {   /* a NULL store: a detached context outside any store (Windows allows it) */
         if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) {
             data_release(d);
-            if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
+            if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
             return fail(E_INVALIDARG_);
         }
         if (out) *out = &ctx_new(d, new cprops(), nullptr)->pub;
@@ -1619,7 +1619,7 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
     BOOL r = store_add(s.get(), d, nullptr, nullptr, disp, out ? &c : nullptr);
     data_release(d);
     if (!r) {
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)tt_get_last_error());
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)tt_get_last_error());
     } else if (out) {
         *out = &c->pub;
     }
@@ -1643,7 +1643,7 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
         return fail(enc ? (DWORD)E_ASN1_EOD : 0xC0000005u);
     }
     if ((h && !s) || (!s && link) || !c || c->d->type != t) {
-        if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
         return fail(E_INVALIDARG_);
     }
     context *tgt = ctx_target(c);
@@ -1652,7 +1652,7 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     }
     if (!s) {   /* a NULL store: a copy outside any store (Windows allows it) */
         if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) {
-            if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
+            if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
             return fail(E_INVALIDARG_);
         }
         if (out) {
@@ -1672,7 +1672,7 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     BOOL r = store_add(s.get(), d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
     if (!link) data_release(d);
     if (!r) {
-        if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
     } else if (out) {
         *out = &res->pub;
     }

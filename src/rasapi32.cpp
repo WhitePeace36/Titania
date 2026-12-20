@@ -1674,12 +1674,21 @@ static WINAPI DWORD tt_RasSetAutodialEnableW(DWORD loc, BOOL enabled)
 static WINAPI DWORD tt_RasSetAutodialEnableA(DWORD loc, BOOL enabled) { return tt_RasSetAutodialEnableW(loc, enabled); }
 static WINAPI DWORD tt_RasGetAutodialParamW(DWORD key, void *value, DWORD *cb)
 {
-    if (!value || !cb || key >= sizeof ad_params / sizeof *ad_params) return ERROR_INVALID_PARAMETER;
-    if (*cb < sizeof(DWORD)) { *cb = sizeof(DWORD); return ERROR_BUFFER_TOO_SMALL; }
+    if (!cb || !tt_mem_writable(cb, sizeof *cb) || key >= sizeof ad_params / sizeof *ad_params)
+        return ERROR_INVALID_PARAMETER;
+    DWORD cap = 0;
+    memcpy(&cap, cb, sizeof cap);
+    if (!value || cap < sizeof(DWORD)) {
+        DWORD need = sizeof(DWORD);
+        memcpy(cb, &need, sizeof need);
+        return ERROR_BUFFER_TOO_SMALL;
+    }
+    if (!tt_mem_writable(value, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD v = ad_params[key].def;
     reg_get(ad_control, (const WCHAR *)ad_params[key].name, &v);
     memcpy(value, &v, sizeof v);
-    *cb = sizeof v;
+    DWORD wrote = sizeof v;
+    memcpy(cb, &wrote, sizeof wrote);
     return 0;
 }
 static WINAPI DWORD tt_RasGetAutodialParamA(DWORD key, void *value, DWORD *cb) { return tt_RasGetAutodialParamW(key, value, cb); }
@@ -1687,6 +1696,7 @@ static WINAPI DWORD tt_RasSetAutodialParamW(DWORD key, void *value, DWORD cb)
 {
     if (!value || key >= sizeof ad_params / sizeof *ad_params) return ERROR_INVALID_PARAMETER;
     if (cb != sizeof(DWORD)) return ERROR_INVALID_SIZE;
+    if (!tt_mem_readable(value, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD v;
     memcpy(&v, value, sizeof v);
     return reg_set(ad_control, (const WCHAR *)ad_params[key].name, v);
