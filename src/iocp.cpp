@@ -209,6 +209,16 @@ WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v
 WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
 WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 WINAPI __attribute__((noinline, cold)) void ms_clock_mono(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC QPC (0 XMM spills) */
+WINAPI __attribute__((noinline, cold)) void ms_iocp_rearm_qpc(struct timespec *deadline, struct timespec *rel, uint64_t rem_100ns)
+{
+    rel->tv_sec = (time_t)(rem_100ns / 10000000ull);
+    rel->tv_nsec = (long)((rem_100ns % 10000000ull) * 100ull);
+    ms_clock_mono(deadline);
+    deadline->tv_sec += rel->tv_sec;
+    deadline->tv_nsec += rel->tv_nsec;
+    if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
+}
 WINAPI __attribute__((noinline, cold)) int ms_wait_spin_budget(void) { return tt_wait_spin_budget(); }
 WINAPI __attribute__((noinline, cold)) void ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes) { p->sink(key, ov, status, bytes); }
 WINAPI __attribute__((noinline, cold)) void ms_obj_wake_port(tt_object *o) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }
@@ -291,6 +301,8 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
 
     struct timespec deadline = {};
     bool have_deadline = false;
+    uint64_t qpc_target = 0;
+    bool have_qpc = false;
     bool spun = false;
     int r = PR_OK;
     for (;;) {
@@ -318,6 +330,9 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
         bool expired = false;
         if (!cancelled && !alerted && ms != INFINITE) {
             if (!have_deadline) {
+                uint64_t q0 = tt_qpc_fast_100ns();
+                qpc_target = q0 + (uint64_t)ms * 10000ull;
+                have_qpc = qpc_target >= q0;
                 rel.tv_sec = ms / 1000;
                 rel.tv_nsec = (long)(ms % 1000) * 1000000L;
                 ms_clock_mono(&deadline);
@@ -330,7 +345,17 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                 struct timespec now; ms_clock_mono(&now);
                 rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
                 if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
-                expired = rel.tv_sec < 0;
+                if (rel.tv_sec < 0) {
+                    if (have_qpc) {
+                        uint64_t qnow = tt_qpc_fast_100ns();
+                        if (__builtin_expect(qnow < qpc_target, 0))
+                            ms_iocp_rearm_qpc(&deadline, &rel, qpc_target - qnow);
+                        else
+                            expired = true;
+                    } else {
+                        expired = true;
+                    }
+                }
                 prel = &rel;
             }
         }
@@ -1550,12 +1575,25 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
 {
     tt_thread *me = tt_current();
     uint32_t *slot = ov_wait_slot(ov);
-    const uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
-    const int64_t end_ts[2] = { (int64_t)(end / 10000000), (int64_t)(end % 10000000) * 100 };   /* __kernel_timespec, 32-bit processes too */
+    uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
+    int64_t end_ts[2] = { (int64_t)(end / 10000000), (int64_t)(end % 10000000) * 100 };   /* __kernel_timespec, 32-bit processes too */
+    uint64_t qpc_target = 0;
+    bool have_qpc = false;
+    if (ms != 0xFFFFFFFF) {
+        uint64_t q0 = tt_qpc_fast_100ns();
+        qpc_target = q0 + (uint64_t)ms * 10000ull;
+        have_qpc = qpc_target >= q0;
+    }
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (tt_wait_single((HANDLE)(LONG_PTR)-2 /* this thread */, 0, true) == WAIT_IO_COMPLETION) return true;
-        if (ms != 0xFFFFFFFF && tt_monotonic_100ns() >= end) { *timed_out = true; break; }
+        if (ms != 0xFFFFFFFF && tt_monotonic_100ns() >= end) {
+            uint64_t qnow = have_qpc ? tt_qpc_fast_100ns() : 0;
+            if (!have_qpc || qnow >= qpc_target) { *timed_out = true; break; }
+            end = tt_monotonic_100ns() + (qpc_target - qnow);
+            end_ts[0] = (int64_t)(end / 10000000);
+            end_ts[1] = (int64_t)(end % 10000000) * 100;
+        }
         struct { uint64_t val, uaddr; uint32_t flags, reserved; } w[2] = {
             { seq, (uintptr_t)&me->wake_seq, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
             { ST_PENDING, (uintptr_t)&ov->Internal, 2 | FUTEX_PRIVATE_FLAG, 0 } };
@@ -1580,10 +1618,15 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
     struct timespec end = {};
     bool have_end = false;
+    uint64_t qpc_target = 0;
+    bool have_qpc = false;
     while (!timed_out && __atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING) {
         struct timespec ts = { 0, 0 }, *tp = NULL;
         if (ms != 0xFFFFFFFF) {
             if (!have_end) {
+                uint64_t q0 = tt_qpc_fast_100ns();
+                qpc_target = q0 + (uint64_t)ms * 10000ull;
+                have_qpc = qpc_target >= q0;
                 ts.tv_sec = ms / 1000;
                 ts.tv_nsec = (long)(ms % 1000) * 1000000L;
                 clock_gettime(CLOCK_MONOTONIC, &end);
@@ -1595,9 +1638,14 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
             } else {
                 struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                 int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
-                if (left <= 0) { timed_out = true; break; }
-                ts.tv_sec = (time_t)(left / 1000000000LL);
-                ts.tv_nsec = (long)(left % 1000000000LL);
+                if (left <= 0) {
+                    uint64_t qnow = have_qpc ? tt_qpc_fast_100ns() : 0;
+                    if (!have_qpc || qnow >= qpc_target) { timed_out = true; break; }
+                    ms_iocp_rearm_qpc(&end, &ts, qpc_target - qnow);
+                } else {
+                    ts.tv_sec = (time_t)(left / 1000000000LL);
+                    ts.tv_nsec = (long)(left % 1000000000LL);
+                }
                 tp = &ts;
             }
         }

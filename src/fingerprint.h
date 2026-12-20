@@ -55,6 +55,8 @@ std::string disk_instance(const std::string &block); /* the PnP instance part of
 void adapter_guid(const std::string &ifname, void *guid16);   /* a network adapter's GUID (iphlpapi, WMI) */
 std::string guid_string(const void *guid16);         /* {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
 uint32_t sid_part(int i);                            /* the machine part of the user SID: S-1-5-21-a-b-c */
+void user_sid_bytes(uint8_t out[28]);                /* binary S-1-5-21-a-b-c-1000 (28 bytes) */
+std::string user_sid_string();                       /* "S-1-5-21-a-b-c-1000" */
 std::string product_id();                            /* Windows ProductId, 00330-80000-NNNNN-AANNN */
 std::string host_computer_name();                    /* NetBIOS form of the host name: seeds the prefix's name */
 std::string host_dns_name();                         /* the host's DNS label: seeds the prefix's DNS host name */

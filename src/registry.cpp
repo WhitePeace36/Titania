@@ -115,6 +115,28 @@ u16 lower(std::u16string_view s)
     for (auto &c : r) c = c < 0x80 ? (char16_t)((unsigned)(c - u'A') < 26u ? c + 32 : c) : c == NAME_NUL ? u'\0' : (char16_t)tt_upcase16((WCHAR)c);
     return r;
 }
+/* Stack-buffered case-folded lookup key (0 heap allocs for names <= 128 UTF-16 chars under reg.lock). */
+struct LowerBuf {
+    char16_t buf[128];
+    u16 heap;
+    std::u16string_view sv;
+    explicit LowerBuf(std::u16string_view s)
+    {
+        char16_t *dst;
+        if (s.size() <= 128) {
+            dst = buf;
+        } else {
+            heap.resize(s.size());
+            dst = heap.data();
+        }
+        for (size_t i = 0; i < s.size(); i++) {
+            char16_t c = s[i];
+            dst[i] = c < 0x80 ? (char16_t)((unsigned)(c - u'A') < 26u ? c + 32 : c)
+                              : c == NAME_NUL ? u'\0' : (char16_t)tt_upcase16((WCHAR)c);
+        }
+        sv = std::u16string_view(dst, s.size());
+    }
+};
 
 struct Value {
     u16 name;
@@ -132,7 +154,7 @@ uint64_t next_tracked_map_id()
 /* std::map wrapper whose mutation counter advances on every change (for O(1) enumeration caches) */
 template <class T>
 struct TrackedMap {
-    using Map = std::map<u16, T>;
+    using Map = std::map<u16, T, std::less<>>;
     Map m;
     const uint64_t id = next_tracked_map_id();
     uint64_t gen = 0;
@@ -140,10 +162,10 @@ struct TrackedMap {
 
     bool empty() const { return m.empty(); }
     size_t size() const { return m.size(); }
-    size_t count(const u16 &k) const { return m.count(k); }
+    size_t count(std::u16string_view k) const { return m.find(k) != m.end() ? 1 : 0; }
     auto begin() const { return m.cbegin(); }
     auto end() const { return m.cend(); }
-    auto find(const u16 &k) const { return m.find(k); }
+    auto find(std::u16string_view k) const { return m.find(k); }
 
     /* RegQueryInfoKey's longest name / data (value) or class (subkey) are high-water marks: an entry that goes, or
      * a value overwritten with less data, leaves its lengths behind until the last entry goes (Windows' key node) */
@@ -356,8 +378,8 @@ void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watche
 
 Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr, bool vol = false, bool live = true, bool mounted = false)
 {
-    u16 l = lower(sub);
-    auto it = k->children.find(l);
+    LowerBuf l(sub);
+    auto it = k->children.find(l.sv);
     if (it != k->children.end()) return it->second;
     /* the cap keeps every recursive tree walker (compaction's write_key, free_tree, clone, ...) off a stack overflow,
      * also for an over-deep chain in an older log being replayed */
@@ -366,7 +388,7 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
     c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft();
     c->mounted = mounted || (k->mounted && !vol);
     c->vol = vol || k->vol || c->mounted;
-    k->children.set(l, c);
+    k->children.set(u16(l.sv), c);
     if (live) {
         record(OP_CREATE, c);
         notify(k, NOTIFY_NAME);
@@ -1188,10 +1210,11 @@ void set_binary(Key *k, const char16_t *name, const void *data, size_t n)
     record(OP_SET, k, &v);
     k->values.set(lower(name), std::move(v));
 }
-bool has(Key *k, const char16_t *name) { return k->values.count(lower(name)) != 0; }
+bool has(Key *k, const char16_t *name) { LowerBuf l(name); return k->values.count(l.sv) != 0; }
 bool get_dword(Key *k, const char16_t *name, uint32_t *out)
 {
-    auto it = k->values.find(lower(name));
+    LowerBuf l(name);
+    auto it = k->values.find(l.sv);
     if (it == k->values.end() || it->second.type != REG_DWORD || it->second.data.size() != 4) return false;
     memcpy(out, it->second.data.data(), 4);
     return true;
@@ -1199,7 +1222,8 @@ bool get_dword(Key *k, const char16_t *name, uint32_t *out)
 /* a string value as UTF-8; false when missing or not REG_SZ/REG_EXPAND_SZ */
 bool get_sz(Key *k, const char16_t *name, std::string *out, DWORD *type = nullptr)
 {
-    auto it = k->values.find(lower(name));
+    LowerBuf l(name);
+    auto it = k->values.find(l.sv);
     if (it == k->values.end() || (it->second.type != REG_SZ && it->second.type != REG_EXPAND_SZ)) return false;
     const std::vector<uint8_t> &d = it->second.data;
     size_t n = d.size() / 2;
@@ -3255,7 +3279,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         if (!*s) break;
         const char16_t *e = s;
         while (*e && *e != u'\\') e++;
-        Key *c = child(a, u16(s, e - s), false);
+        Key *c = child(a, std::u16string_view(s, (size_t)(e - s)), false);
         if (!c) break;
         a = c; s = e;
         rest = s;
@@ -3331,7 +3355,7 @@ int existing_depth(Key *p, const char16_t *sub, int view)
         if (!*s) break;
         const char16_t *e = s;
         while (*e && *e != u'\\') e++;
-        Key *c = child(a, u16(s, e - s), false);
+        Key *c = child(a, std::u16string_view(s, (size_t)(e - s)), false);
         if (!c) break;
         a = c; s = e;
     }
@@ -3684,11 +3708,11 @@ LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn
 /* a value of k, or of the HKLM half of an HKCR key (the user's half wins) */
 const Value *find_value(Key *k, const Cr &cr, const char16_t *name)
 {
-    u16 l = lower(name ? name : u"");
-    auto it = k->values.find(l);
+    LowerBuf l(name ? std::u16string_view(name) : std::u16string_view{});
+    auto it = k->values.find(l.sv);
     if (it != k->values.end()) return &it->second;
     if (cr.on && cr.mach && cr.mach != k) {
-        it = cr.mach->values.find(l);
+        it = cr.mach->values.find(l.sv);
         if (it != cr.mach->values.end()) return &it->second;
     }
     return nullptr;

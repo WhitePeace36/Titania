@@ -2323,10 +2323,10 @@ static WINAPI void tt_RtlCopyMemoryNonTemporal(void *dst, const void *src, SIZE_
     if (len && dst && src) memmove(dst, src, len);
 }
 
-extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
-static WINAPI ULONG tt_RtlNtStatusToDosErrorNoTeb(NTSTATUS status)
+extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlNtStatusToDosErrorNoTeb(NTSTATUS status)
 {
-    return tt_ntstatus_to_dos_error(status);
+    return tt_ntstatus_to_dos_error_ms(status);
 }
 
 static WINAPI BOOLEAN tt_RtlIsEcCode(ULONG_PTR addr)

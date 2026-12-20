@@ -448,13 +448,27 @@ static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR 
  * tells them apart (two vDSO clock reads, ~40 ns; counting context switches with getrusage was
  * exact but doubled the cost of the spin-yield loops runtimes like ConcRT run while idle). A yield
  * that was only delayed by an interrupt past the threshold reports TRUE, the harmless direction. */
-bool tt_yield(void)
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_thread_has_teb_ms(void)
+{
+    return tt_process::bound_thread != NULL;
+}
+static WINAPI __attribute__((noinline, cold)) bool yield_slow_ms(void)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    sched_yield();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    return ns >= 1500;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_yield_ms(void)
 {
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) != 0, 1)) {
         uint32_t lo0, hi0, lo1, hi1;
         __asm__ volatile("rdtsc" : "=a"(lo0), "=d"(hi0));
-        sched_yield();
+        long r;
+        __asm__ volatile("syscall" : "=a"(r) : "0"((long)SYS_sched_yield) : "rcx", "r11", "memory");
         __asm__ volatile("rdtsc" : "=a"(lo1), "=d"(hi1));
         uint64_t t0 = ((uint64_t)hi0 << 32) | lo0;
         uint64_t t1 = ((uint64_t)hi1 << 32) | lo1;
@@ -465,14 +479,10 @@ bool tt_yield(void)
         }
     }
 #endif
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    sched_yield();
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-    return ns >= 1500;
+    return yield_slow_ms();
 }
-static WINAPI BOOL tt_SwitchToThread(void) { return tt_yield(); }
+bool tt_yield(void) { return tt_yield_ms(); }
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_SwitchToThread(void) { return tt_yield_ms(); }
 static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */
@@ -495,7 +505,7 @@ static __attribute__((noinline, cold)) void trace_thread_name(tt_thread *t, cons
     TT_TRACE("thread name tid=%u: %s\n", t ? (unsigned)tt_thread_id(t) : 0u, u8.c_str());
 }
 /* a NULL description clears it (Windows) */
-static LONG set_thread_description_impl(HANDLE h, LPCWSTR d, bool trace)
+LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
 {
     tt::Ref o; LONG hr = 0;
     tt_thread *t = desc_thread(h, o, &hr);
@@ -506,7 +516,7 @@ static LONG set_thread_description_impl(HANDLE h, LPCWSTR d, bool trace)
     WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
     if (!copy) return (LONG)0xD0000017;   /* HRESULT_FROM_NT(STATUS_NO_MEMORY) */
     memcpy(copy, d, (n + 1) * 2);
-    if (trace && __builtin_expect(tt_debug, 0))
+    if (__builtin_expect(tt_debug, 0))
         trace_thread_name(t, copy, n);
     pthread_mutex_lock(&desc_lock);
     WCHAR *old = t->description; t->description = copy;
@@ -538,11 +548,6 @@ static LONG set_thread_description_impl(HANDLE h, LPCWSTR d, bool trace)
     }
     return S_OK_NT;
 }
-/* External entry point for ntdll.cpp NtSetInformationThread(ThreadNameInformation), which logs trace_thread_name itself. */
-LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
-{
-    return set_thread_description_impl(h, d, false);
-}
 static __attribute__((noinline)) LONG set_thread_desc_via_nt(void *fn, HANDLE h, LPCWSTR d)
 {
     tt::GuestScratch<UNICODE_STRING> sc;
@@ -564,7 +569,7 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
 {
     static void *s_sit;
     if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_desc_via_nt(fn, h, d);
-    return set_thread_description_impl(h, d, true);
+    return tt_set_thread_description_local(h, d);
 }
 static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h, WCHAR **out)
 {

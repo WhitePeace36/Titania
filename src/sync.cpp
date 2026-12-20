@@ -242,6 +242,7 @@ bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
 NTSTATUS tt_handle_close_nt(HANDLE h) { return handle_close_impl(h, nullptr); }
+extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDLE h) { return handle_close_impl(h, nullptr); }
 
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
@@ -351,16 +352,20 @@ static WINAPI __attribute__((noinline, cold)) BOOL close_std_handle(int i)
     tt_std_handle_adopt(i, NULL);
     return tt_CloseHandle(h);
 }
-static WINAPI BOOL tt_CloseHandle(HANDLE h)
+static WINAPI __attribute__((noinline)) BOOL close_handle_local_ms(HANDLE h)
+{
+    if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_CloseHandle(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
     int si = std_index(h);
-    if (si >= 0) return close_std_handle(si);
+    if (__builtin_expect(si >= 0, 0)) return close_std_handle(si);
     static void *s_ntclose;
     if (void *fn = tt_ntdll_hooked(&s_ntclose, "NtClose")) return close_handle_via_nt(fn, h);
-    if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    return TRUE;
+    return close_handle_local_ms(h);
 }
 
 void tt_handle_set_access(HANDLE h, DWORD access)
@@ -1000,10 +1005,9 @@ struct tt_wait_deadline {
 };
 static WINAPI __attribute__((noinline, cold)) void deadline_rearm_qpc(struct timespec *mono, uint64_t rem_100ns)
 {
-    uint64_t rem_ns = rem_100ns * 100ull;
     ms_now(mono);
-    mono->tv_sec += (time_t)(rem_ns / 1000000000ull);
-    mono->tv_nsec += (long)(rem_ns % 1000000000ull);
+    mono->tv_sec += (time_t)(rem_100ns / 10000000ull);
+    mono->tv_nsec += (long)((rem_100ns % 10000000ull) * 100ull);
     if (mono->tv_nsec >= 1000000000L) { mono->tv_sec++; mono->tv_nsec -= 1000000000L; }
 }
 /* Anchor a relative wait deadline on BOTH CLOCK_MONOTONIC (for FUTEX_WAIT_BITSET) and QPC/GetTickCount64

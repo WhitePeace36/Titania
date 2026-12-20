@@ -13,6 +13,7 @@
  * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 
@@ -651,9 +652,14 @@ static bool pack_enum_items(const std::vector<std::tuple<DWORD, DWORD, UINT32, s
 
 /* --- 1A. State Open / Close / Reset / Version / Folders / Roaming (17) --- */
 
+static std::u16string default_user_sid_u16()
+{
+    return tt_ascii_to_u16(tt_fp::user_sid_string());
+}
+
 static WINAPI HANDLE tt_OpenState(void)
 {
-    return open_state_impl(u"S-1-5-21-0-0-0-1000", u"DefaultPackage_0000000000000");
+    return open_state_impl(default_user_sid_u16(), u"DefaultPackage_0000000000000");
 }
 
 static WINAPI HANDLE tt_OpenStateExplicit(HANDLE user_token, const WCHAR *pkg_family_name)
@@ -665,12 +671,12 @@ static WINAPI HANDLE tt_OpenStateExplicit(HANDLE user_token, const WCHAR *pkg_fa
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    return open_state_impl(u"S-1-5-21-0-0-0-1000", pfn);
+    return open_state_impl(default_user_sid_u16(), pfn);
 }
 
 static WINAPI HANDLE tt_OpenStateExplicitForUserSid(void *user_sid, const WCHAR *pkg_family_name)
 {
-    std::u16string sid_str = u"S-1-5-21-0-0-0-1000";
+    std::u16string sid_str = default_user_sid_u16();
     DWORD err = 0;
     if (user_sid) {
         if (!probe_sid_to_u16(user_sid, sid_str, &err)) {
@@ -688,7 +694,7 @@ static WINAPI HANDLE tt_OpenStateExplicitForUserSid(void *user_sid, const WCHAR 
 
 static WINAPI HANDLE tt_OpenStateExplicitForUserSidString(const WCHAR *user_sid_str, const WCHAR *pkg_family_name)
 {
-    std::u16string sid_str = u"S-1-5-21-0-0-0-1000";
+    std::u16string sid_str = default_user_sid_u16();
     DWORD err = 0;
     if (user_sid_str) {
         if (!tt_probe_copy_wstr_err(user_sid_str, sid_str, MAX_NAME_CHARS_KB3 + 1, &err) || sid_str.empty()) {

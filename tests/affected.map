@@ -4921,3 +4921,23 @@ src/p4_com_classes.cpp    ^wave_1294_display_guid_tname\b
 src/process_thread.cpp    ^wave_1294_display_guid_tname\b
 tests/wave_1294_sleep_monotonic.c ^wave_1294_sleep_monotonic\b
 src/sync.cpp              ^wave_1294_sleep_monotonic\b
+# wave_1298: user SID unification, dosdevices cache, zero-alloc registry map, 0-spill hot paths, IOCP/KeyedEvent QPC deadlines
+tests/wave_1298_sid_dosdev_reg.c ^wave_1298_sid_dosdev_reg\b
+src/fingerprint.h         ^wave_1298_sid_dosdev_reg\b
+src/fingerprint.cpp       ^wave_1298_sid_dosdev_reg\b
+src/p3_kernel_sat.cpp     ^wave_1298_sid_dosdev_reg\b
+src/eat_grouped_sat.cpp   ^wave_1298_sid_dosdev_reg\b
+src/ntdll_alpc_ext.cpp    ^wave_1298_sid_dosdev_reg\b
+src/kernelbase_state_ext.cpp ^wave_1298_sid_dosdev_reg\b
+src/process_env.cpp       ^wave_1298_sid_dosdev_reg\b
+src/registry.cpp          ^wave_1298_sid_dosdev_reg\b
+src/kernel32.cpp          ^wave_1298_sid_dosdev_reg\b
+src/kernel32_sysinfo.cpp  ^wave_1298_sid_dosdev_reg\b
+src/kuser.cpp             ^wave_1298_sid_dosdev_reg\b
+src/ntdll.cpp             ^wave_1298_sid_dosdev_reg\b
+src/ntdll_rtl_ext.cpp     ^wave_1298_sid_dosdev_reg\b
+src/process_thread.cpp    ^wave_1298_sid_dosdev_reg\b
+src/loader.cpp            ^wave_1298_sid_dosdev_reg\b
+tests/wave_1298_wait_monotonic.c ^wave_1298_wait_monotonic\b
+src/iocp.cpp              ^wave_1298_wait_monotonic\b
+src/ntdll_obj.cpp         ^wave_1298_wait_monotonic\b

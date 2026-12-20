@@ -161,15 +161,10 @@ bool astr_ieq_ascii(const char *s, const char *asc)
 
 const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };   /* LocalSystem, S-1-5-18 */
 
-/* Build a standard S-1-5-21-... user SID (28 bytes) */
+/* Build the canonical S-1-5-21-...-1000 user SID (28 bytes) */
 void build_default_user_sid(BYTE sid[28])
 {
-    memset(sid, 0, 28);
-    sid[0] = 1; /* Revision */
-    sid[1] = 5; /* SubAuthorityCount */
-    sid[7] = 5; /* SECURITY_NT_AUTHORITY */
-    DWORD sub[5] = { 21, 0x12345678u, 0x23456789u, 0x3456789Au, 1000 };
-    memcpy(sid + 8, sub, sizeof(sub));
+    tt_fp::user_sid_bytes(sid);
 }
 
 /* The processes a program can see (proclist.h) as a chain of TS_SYS_PROCESS_INFORMATION, each with its image's name

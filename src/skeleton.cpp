@@ -42,19 +42,12 @@ const tt_skel_entry *tt_skeleton_entries(size_t *n)
     return tt_skel_table;
 }
 
-static std::string user_sid_string(void)
-{
-    char b[64];
-    snprintf(b, sizeof b, "S-1-5-21-%u-%u-%u-1000", tt_fp::sid_part(0), tt_fp::sid_part(1), tt_fp::sid_part(2));
-    return b;
-}
-
 std::string tt_skeleton_expand(const char *s)
 {
     std::string r;
     for (const char *p = s; *p; ) {
         if (!strncmp(p, "{USER}", 6)) { r += tt_user_name(); p += 6; }
-        else if (!strncmp(p, "{SID}", 5)) { r += user_sid_string(); p += 5; }
+        else if (!strncmp(p, "{SID}", 5)) { r += tt_fp::user_sid_string(); p += 5; }
         else r += *p++;
     }
     return r;
@@ -63,10 +56,9 @@ std::string tt_skeleton_expand(const char *s)
 /* {SIDBIN}: the user's SID as a binary SID (ProfileList\<sid> "Sid") */
 std::string tt_skeleton_sid_binary(void)
 {
-    uint32_t sub[5] = { 21, tt_fp::sid_part(0), tt_fp::sid_part(1), tt_fp::sid_part(2), 1000 };
-    std::string b("\x01\x05\0\0\0\0\0\x05", 8);   /* revision 1, 5 sub-authorities, SECURITY_NT_AUTHORITY */
-    for (uint32_t v : sub) for (int i = 0; i < 4; i++) b += (char)(v >> (8 * i));
-    return b;
+    uint8_t b[28];
+    tt_fp::user_sid_bytes(b);
+    return std::string((const char *)b, sizeof b);
 }
 
 std::string tt_skeleton_stamp(void)
@@ -77,7 +69,7 @@ std::string tt_skeleton_stamp(void)
      * Titania's list (tests/skeleton.sh: the upgrade of an existing prefix) */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_SKELETON_VERSION");
     if (hooks && !strcmp(hooks, "1") && v && *v && strlen(v) < 20) snprintf(h, sizeof h, "%s", v);
-    return std::string(h) + ":" + tt_user_name() + ":" + user_sid_string();
+    return std::string(h) + ":" + tt_user_name() + ":" + tt_fp::user_sid_string();
 }
 
 namespace {

@@ -43,7 +43,7 @@ This is a living snapshot of Titania's Windows compatibility status anchored at 
 ## Honest Gap Inventory (`d262220d0`)
 
 - **Remaining Wine conformance `BUG-P0` (11 units) & `BUG` hotspots (11,617 lines):** `11` `BUG-P0` units remain (`d3d9` ×3, `ws2_32`, `crypt32`, `wininet`, `winhttp`, `d3d10core`, `d3d11`, `dxgi`, `vulkan-1` — several in external DXVK/VKD3D/headless graphics paths), plus `11,617` classified `BUG` lines led by `user32`, `kernel32`, `comctl32`, `ntdll`, `msi`, `urlmon`, `ddraw`, and `msxml3`. `expected-i386.tsv` also needs a full i386 capture.
-- **Stub / `E_NOTIMPL` surface:** `src/` holds **2,395** `E_NOTIMPL` / `STATUS_NOT_IMPLEMENTED` / `ERROR_CALL_NOT_IMPLEMENTED` occurrences across **181** files (a mix of genuine Windows `E_NOTIMPL` contracts and unimplemented satellite methods), plus **575** fallback entries in `src/stub_returns.inc` (down from 669 at Wave 1000). Intentional lightweight stubs are tracked in [docs/KNOWN_STUBS.md](KNOWN_STUBS.md). See [docs/missing/COVERAGE.md](missing/COVERAGE.md) for per-DLL numbers (`084ee226d`).
+- **Stub / `E_NOTIMPL` surface:** `src/` holds **2,395** `E_NOTIMPL` / `STATUS_NOT_IMPLEMENTED` / `ERROR_CALL_NOT_IMPLEMENTED` occurrences across **181** files (a mix of genuine Windows `E_NOTIMPL` contracts and unimplemented satellite methods), plus **569** fallback entries in `src/stub_returns.inc` (down from 669 at Wave 1000). Intentional lightweight stubs are tracked in [docs/KNOWN_STUBS.md](KNOWN_STUBS.md). See [docs/missing/COVERAGE.md](missing/COVERAGE.md) for per-DLL numbers (`084ee226d`).
 - **Remaining Win11 oracle & sweep diffs:** Across the 47,602 foundational probes and extended sweeps 97–110, remaining diffs are primarily intentional NULL-crash safety guards, host/CI environment differences, external DXVK/VKD3D-Proton rows, and 32-bit hosts lacking 32-bit `libvkd3d-utils`.
 - **Unimplemented platform features:** kernel-mode `.sys` drivers (cannot run in user space), full WPF verification, hardware `/dev/tpmrm0` TPM 2.0 command transport (intentional lightweight stubs in `MS_PLATFORM_CRYPTO_PROVIDER` and `tbs.dll`), and host-frame DWARF unwinding.
 
@@ -53,7 +53,7 @@ This is a living snapshot of Titania's Windows compatibility status anchored at 
 
 1. **Close remaining `BUG-P0` conformance units & burn down top `BUG` hotspots:** Drive the 11 `BUG-P0` units (`ws2_32`, `crypt32`, `wininet`, `winhttp`, graphics/headless) to 0 Titania defects, continue combined crash+timeout+behavioral passes across `user32`, `kernel32`, `comctl32`, `ntdll`, `msi`, `urlmon`, `ddraw`, `msxml3`, and capture the full `tests/conformance/expected-i386.tsv` baseline.
 2. **Real-world game & launcher validation:** Continue verifying live titles (THE FINALS, AION 2, BO4, BDO, ARC Raiders, POE2, Steamworks via bundled `lsteamclient`, Chromium/Electron/WebView2 launchers) and fix every exposed root cause with whole-codebase sibling scans and dual-arch regression tests.
-3. **Refresh `docs/missing/COVERAGE.md` periodically** via `gen/missing/update.sh` as remaining P3 missing exports (2,112) and `stub_returns.inc` entries (575) are burned down.
+3. **Refresh `docs/missing/COVERAGE.md` periodically** via `gen/missing/update.sh` as remaining P3 missing exports (2,112) and `stub_returns.inc` entries (569) are burned down.
 4. **Upstream & platform gaps:** WPF DirectWrite/D2D1 verification and upstreaming verified Win11 `10.0.26100` parity fixes to DXVK and VKD3D-Proton.
 
 ## Future Strategy — Stateful Behavioral Probing Beyond Single-Call Fuzzing

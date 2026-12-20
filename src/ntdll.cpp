@@ -428,27 +428,9 @@ bool wild_match(const std::u16string &mask, const std::string &name)
 }
 
 /* ---- registry paths ---- */
-static std::string compute_user_sid(void)
-{
-    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
-    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
-    typedef BOOL (WINAPI *cs_t)(void *, char **);
-    std::string sid;
-    opt_t opt = k32<opt_t>("advapi32", "OpenProcessToken"); gti_t gti = k32<gti_t>("advapi32", "GetTokenInformation");
-    cs_t cs = k32<cs_t>("advapi32", "ConvertSidToStringSidA");
-    HANDLE t = NULL; BYTE buf[256]; DWORD l; char *s = NULL;
-    DWORD saved = tt_get_last_error();   /* a registry call's lookup: the APIs' own errors are not its */
-    if (opt && gti && cs && opt((HANDLE)(LONG_PTR)-1, 8, &t) && gti(t, 1, buf, sizeof buf, &l) && cs(*(void **)buf, &s)) { sid = s; tt_heap_free(s); }
-    else sid = "S-1-5-21-0-0-0-1000";
-    if (t) tt_handle_close(t);   /* (the token handle was leaked) */
-    tt_set_last_error(saved);
-    return sid;
-}
-/* computed once (a thread-safe static: racing first calls neither assign nor destroy it twice) */
 std::string user_sid_string(void)
 {
-    static const std::string sid = compute_user_sid();
-    return sid;
+    return tt_fp::user_sid_string();
 }
 bool is_predefined_hkey(HANDLE k)
 {
@@ -982,12 +964,12 @@ static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUT
         trace_file_open(true, oa, access, 1, opts, st, __builtin_return_address(0));
     return st;
 }
-extern NTSTATUS tt_handle_close_nt(HANDLE h);   /* sync.cpp */
-static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
+extern "C" WINAPI NTSTATUS tt_handle_close_nt_ms(HANDLE h);   /* sync.cpp: 0-spill ms_abi close */
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtClose(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return ST_SUCCESS;
-    return (NTSTATUS_)tt_handle_close_nt(h);
+    return (NTSTATUS_)tt_handle_close_nt_ms(h);
 }
 void tt_nt_dir_object_destroyed(tt_object *o)
 {
@@ -4929,11 +4911,6 @@ static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool pr
     if (st || ok) return st;
     return e == ERROR_BAD_LENGTH ? ST_INFO_LENGTH_MISMATCH : win32_to_status(e);
 }
-static __attribute__((noinline, cold)) void trace_thread_name(tt_thread *t, const std::u16string &n)
-{
-    std::string u8 = tt_u16_to_utf8(n);
-    TT_TRACE("thread name tid=%u: %s\n", t ? (unsigned)tt_thread_id(t) : 0u, u8.c_str());
-}
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
     /* Win11 10.0.26100 PsThreadInfoClass set table (cls 0..80).
@@ -5109,8 +5086,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         }
         extern LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d);
         tt_set_thread_description_local(h, (const WCHAR *)n.c_str());
-        if (__builtin_expect(tt_debug, 0))
-            trace_thread_name(t, n);
         return ST_SUCCESS;
     }
     /* the settings kernel32 keeps per thread (process_thread.cpp; never the host's scheduling): set through it, so
@@ -5182,7 +5157,8 @@ static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, 
     return st;
 }
 /* STATUS_SUCCESS when another thread got the processor, STATUS_NO_YIELD_PERFORMED when none was ready */
-static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { extern bool tt_yield(void); return tt_yield() ? ST_SUCCESS : 0x40000024; }
+extern "C" WINAPI bool tt_yield_ms(void);   /* process_thread.cpp: 0-spill ms_abi yield */
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtYieldExecution(void) { return tt_yield_ms() ? ST_SUCCESS : 0x40000024; }
 static WINAPI NTSTATUS_ tt_NtAlertThread(HANDLE h)
 {
     tt::Ref r;
@@ -8547,10 +8523,10 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
 
 /* ------------------------------------------------------------------ Process/Thread/Debug Rtl & Ldr internals */
 
-static WINAPI BOOLEAN tt_RtlIsProcessorFeaturePresent(UINT feature)
+extern "C" WINAPI BOOL tt_processor_feature_ms(DWORD f);   /* kernel32_sysinfo.cpp: 0-spill ms_abi leaf */
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlIsProcessorFeaturePresent(UINT feature)
 {
-    extern BOOL tt_processor_feature(DWORD f);
-    return tt_processor_feature(feature) ? 1 : 0;
+    return tt_processor_feature_ms(feature) ? 1 : 0;
 }
 
 /* RtlGetThreadErrorMode / RtlSetThreadErrorMode: share per-thread error mode with kernel32's

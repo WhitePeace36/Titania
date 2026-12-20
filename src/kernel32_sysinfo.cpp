@@ -93,14 +93,19 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     __atomic_store_n(&proc_feature_mask, m, __ATOMIC_RELEASE);
     return m;
 }
-BOOL tt_processor_feature(DWORD f)
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_compute_processor_features(void)
+{
+    return compute_processor_features();
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) BOOL tt_processor_feature_ms(DWORD f)
 {
     if (f >= 63) return 0;
     uint64_t m = __atomic_load_n(&proc_feature_mask, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!m, 0)) m = compute_processor_features();
+    if (__builtin_expect(!m, 0)) m = ms_compute_processor_features();
     return (BOOL)((m >> f) & 1);
 }
-static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature(f); }
+BOOL tt_processor_feature(DWORD f) { return tt_processor_feature_ms(f); }
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature_ms(f); }
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;

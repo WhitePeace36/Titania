@@ -398,11 +398,9 @@ bool tt_kuser_page(void) { return rw != nullptr; }
 void tt_kuser_put32(size_t off, uint32_t v) { if (rw && off + 4 <= 4096) __atomic_store_n((uint32_t *)(rw + off), v, __ATOMIC_RELEASE); }
 
 /* process start, before the image is loaded */
-extern "C" uint32_t tt_system_cookie(void)
+static uint32_t g_system_cookie;
+static WINAPI __attribute__((noinline, cold)) uint32_t system_cookie_init_ms(void)
 {
-    static uint32_t cached;
-    uint32_t c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
-    if (c) return c;
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
     char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
     if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
@@ -411,9 +409,15 @@ extern "C" uint32_t tt_system_cookie(void)
     if (!gen && getrandom(&gen, sizeof gen, 0) != sizeof gen) gen = 0x5A5A1235u;
     gen |= 1u;
     uint32_t zero = 0;
-    if (__atomic_compare_exchange_n(&cached, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
+    if (__atomic_compare_exchange_n(&g_system_cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
     return zero;
 }
+extern "C" WINAPI __attribute__((no_stack_protector)) uint32_t tt_system_cookie_ms(void)
+{
+    uint32_t c = __atomic_load_n(&g_system_cookie, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != 0, 1) ? c : system_cookie_init_ms();
+}
+extern "C" uint32_t tt_system_cookie(void) { return tt_system_cookie_ms(); }
 void tt_kuser_init(void)
 {
     suspend_test_init();

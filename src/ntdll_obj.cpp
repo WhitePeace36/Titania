@@ -474,24 +474,49 @@ DWORD timeout_val_ms(int64_t v)
     uint64_t ms = (d + 9999) / 10000;
     return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
 }
-/* ... -> an absolute CLOCK_MONOTONIC deadline in ns (-1: none) */
-int64_t deadline_val_ns(int64_t v)
+/* ... -> dual-anchored deadline (CLOCK_MONOTONIC + QPC/GetTickCount64) so negative-ppm TSC slew
+ * cannot let NtWaitForKeyedEvent / NtWaitForAlertByThreadId time out while GetTickCount64() - t0 < ms. */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+struct obj_deadline {
+    int64_t mono_ns;    /* < 0: infinite */
+    uint64_t qpc_target;
+    bool has_qpc;
+};
+obj_deadline obj_deadline_make(int64_t v)
 {
     uint64_t d = nt_timeout_rel_100ns(v);
-    if (!d) return mono_ns();
+    if (!d) return { mono_ns(), 0, false };
     /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
      * overflowed before that): no deadline */
-    if (d / 10000000 >= 0x40000000) return -1;
-    return mono_ns() + (int64_t)(d * 100);
+    if (d / 10000000 >= 0x40000000) return { -1, 0, false };
+    uint64_t q0 = tt_qpc_fast_100ns();
+    uint64_t qt = q0 + d;
+    int64_t add_ns = (int64_t)(d / 10000000ull) * 1000000000LL + (int64_t)(d % 10000000ull) * 100LL;
+    return { mono_ns() + add_ns, qt, qt >= q0 };
 }
-/* futex wait on *word while it equals val, up to an absolute monotonic deadline; false: timed out */
-bool futex_wait_until(uint32_t *word, uint32_t val, int64_t deadline)
+bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
 {
-    if (deadline < 0) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
-    if (mono_ns() >= deadline) return false;
-    struct timespec abs = { (time_t)(deadline / 1000000000), (long)(deadline % 1000000000) };
+    if (dl.mono_ns < 0) return false;
+    if (!mono_expired && mono_ns() < dl.mono_ns) return false;
+    if (!dl.has_qpc) return true;
+    uint64_t qnow = tt_qpc_fast_100ns();
+    if (qnow >= dl.qpc_target) return true;
+    uint64_t rem = dl.qpc_target - qnow;
+    int64_t add_ns = rem / 10000000ull >= 0x40000000ull
+        ? (int64_t)0x3FFFFFFFull * 1000000000LL
+        : (int64_t)(rem / 10000000ull) * 1000000000LL + (int64_t)(rem % 10000000ull) * 100LL;
+    dl.mono_ns = mono_ns() + add_ns;
+    return false;
+}
+/* futex wait on *word while it equals val, up to an absolute monotonic+QPC deadline; false: timed out */
+bool futex_wait_until(uint32_t *word, uint32_t val, obj_deadline &dl)
+{
+    if (dl.mono_ns < 0) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
+    if (obj_deadline_expired(dl, false)) return false;
+    struct timespec abs = { (time_t)(dl.mono_ns / 1000000000), (long)(dl.mono_ns % 1000000000) };
     long r = syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, val, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
-    return !(r < 0 && errno == ETIMEDOUT);
+    if (r < 0 && errno == ETIMEDOUT) return !obj_deadline_expired(dl, true);
+    return true;
 }
 void futex_wake(uint32_t *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
 /* Nt calls leave the thread's last error alone; the kernel32 calls underneath set it */
@@ -2426,7 +2451,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
     if (b->tail) b->tail->next = &me; else b->head = &me;
     b->tail = &me;   /* O(1) FIFO append */
     pthread_mutex_unlock(&b->lock);
-    int64_t deadline = timeout ? deadline_val_ns(tv) : -1;
+    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false };
     while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
         bool ok;
         if (me_t) {
@@ -2613,7 +2638,7 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
     if (w == 1 && __atomic_compare_exchange_n(&me->alert_word, &w, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return ST_ALERTED;
     if (timeout && tv == 0) return ST_TIMEOUT;
-    int64_t deadline = timeout ? deadline_val_ns(tv) : -1;
+    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false };
     for (;;) {
         w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
         if (w == 1) {
@@ -2621,7 +2646,7 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
                 return ST_ALERTED;
             continue;
         }
-        if (deadline >= 0 && mono_ns() >= deadline) {
+        if (obj_deadline_expired(deadline, false)) {
             if (w == 2) return __atomic_exchange_n(&me->alert_word, 0, __ATOMIC_ACQ_REL) == 1 ? ST_ALERTED : ST_TIMEOUT;
             return ST_TIMEOUT;
         }

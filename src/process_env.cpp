@@ -927,33 +927,97 @@ char *tt_unix_to_win(const char *up)
         abs = up;
     }
     if (tt_prefix && *tt_prefix) {
-        std::string dc = std::string(tt_prefix) + "/drive_c";
-        if (abs.size() >= dc.size() && !abs.compare(0, dc.size(), dc) &&
-            (abs.size() == dc.size() || abs[dc.size()] == '/')) {
-            std::string out = "C:" + (abs.size() > dc.size() ? abs.substr(dc.size()) : std::string("/"));
+        size_t plen = strlen(tt_prefix);
+        if (abs.size() >= plen + 8 && !abs.compare(0, plen, tt_prefix) &&
+            !abs.compare(plen, 8, "/drive_c") &&
+            (abs.size() == plen + 8 || abs[plen + 8] == '/')) {
+            std::string out = "C:" + (abs.size() > plen + 8 ? abs.substr(plen + 8) : std::string("/"));
             for (char &c : out) if (c == '/') c = '\\';
             return strdup(out.c_str());
         }
-        /* Match dosdevices/<d>: (both direct symlink path and resolved symlink target, longest prefix wins). */
+        /* Match dosdevices/<d>: (direct symlink path in O(1) + cached resolved targets refreshed when
+         * <prefix>/dosdevices changes, avoiding 24 lstat+realpath syscalls per non-drive_c path). */
         char best_drv = 0;
         size_t best_len = 0;
-        for (char d = 'a'; d <= 'y'; d++) {
-            if (d == 'c') continue;
-            std::string link = std::string(tt_prefix) + "/dosdevices/" + d + ":";
-            if (abs.size() >= link.size() && !abs.compare(0, link.size(), link) &&
-                (abs.size() == link.size() || abs[link.size()] == '/')) {
-                if (link.size() > best_len) { best_len = link.size(); best_drv = (char)toupper((unsigned char)d); }
-                continue;
+        if (abs.size() >= plen + 14 && !abs.compare(0, plen, tt_prefix) &&
+            !abs.compare(plen, 12, "/dosdevices/")) {
+            char d = abs[plen + 12];
+            if (d >= 'a' && d <= 'y' && d != 'c' && abs[plen + 13] == ':' &&
+                (abs.size() == plen + 14 || abs[plen + 14] == '/')) {
+                best_drv = (char)(d - 'a' + 'A');
+                best_len = plen + 14;
             }
-            struct stat lst;
-            if (lstat(link.c_str(), &lst) != 0) continue;
-            char tgt[PATH_MAX];
-            if (!realpath(link.c_str(), tgt)) continue;
-            size_t tl = strlen(tgt);
-            while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
-            if (tl > 1 && abs.size() >= tl && !abs.compare(0, tl, tgt) &&
-                (abs.size() == tl || abs[tl] == '/')) {
-                if (tl > best_len) { best_len = tl; best_drv = (char)toupper((unsigned char)d); }
+        }
+        struct dosdev_target { char drv; std::string target; };
+        struct dosdev_cache {
+            pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+            std::string prefix;
+            struct timespec mtim = { -1, -1 };
+            struct timespec ctim = { -1, -1 };
+            dev_t dev = 0;
+            ino_t ino = 0;
+            off_t size = -1;
+            bool valid = false;
+            bool have_dir = false;
+            std::vector<dosdev_target> targets;
+        };
+        static dosdev_cache &cache = *new dosdev_cache;
+        char dd_dir[PATH_MAX];
+        if ((size_t)snprintf(dd_dir, sizeof dd_dir, "%s/dosdevices", tt_prefix) < sizeof dd_dir) {
+            struct stat dst = {};
+            bool have_dir = (stat(dd_dir, &dst) == 0 && S_ISDIR(dst.st_mode));
+            tt::ScopedLock lk(cache.mu);
+            bool fresh = cache.valid && cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
+                         cache.have_dir == have_dir &&
+                         (!have_dir || (dst.st_mtim.tv_sec == cache.mtim.tv_sec &&
+                                        dst.st_mtim.tv_nsec == cache.mtim.tv_nsec &&
+                                        dst.st_ctim.tv_sec == cache.ctim.tv_sec &&
+                                        dst.st_ctim.tv_nsec == cache.ctim.tv_nsec &&
+                                        dst.st_dev == cache.dev && dst.st_ino == cache.ino && dst.st_size == cache.size));
+            if (!fresh) {
+                cache.targets.clear();
+                cache.prefix.assign(tt_prefix, plen);
+                cache.have_dir = have_dir;
+                bool cacheable = !have_dir;
+                if (have_dir) {
+                    struct timespec now_ts;
+                    clock_gettime(CLOCK_REALTIME, &now_ts);
+                    time_t dsec = now_ts.tv_sec - dst.st_ctim.tv_sec;
+                    long dnsec = now_ts.tv_nsec - dst.st_ctim.tv_nsec;
+                    if (dst.st_ctim.tv_nsec == 0) {
+                        cacheable = (now_ts.tv_sec > dst.st_ctim.tv_sec) &&
+                                    (dsec > 3 || (dsec == 3 && dnsec >= 0));
+                    } else {
+                        cacheable = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
+                                    (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
+                    }
+                    cache.mtim = dst.st_mtim;
+                    cache.ctim = dst.st_ctim;
+                    cache.dev = dst.st_dev;
+                    cache.ino = dst.st_ino;
+                    cache.size = dst.st_size;
+                    for (char d = 'a'; d <= 'y'; d++) {
+                        if (d == 'c') continue;
+                        char link[PATH_MAX];
+                        if ((size_t)snprintf(link, sizeof link, "%s/%c:", dd_dir, d) >= sizeof link) continue;
+                        struct stat lst;
+                        if (lstat(link, &lst) != 0) continue;
+                        char tgt[PATH_MAX];
+                        if (!realpath(link, tgt)) continue;
+                        size_t tl = strlen(tgt);
+                        while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
+                        if (tl > 1) cache.targets.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
+                    }
+                }
+                cache.valid = cacheable;
+            }
+            for (const auto &e : cache.targets) {
+                size_t tl = e.target.size();
+                if (tl > best_len && abs.size() >= tl && !abs.compare(0, tl, e.target) &&
+                    (abs.size() == tl || abs[tl] == '/')) {
+                    best_len = tl;
+                    best_drv = e.drv;
+                }
             }
         }
         if (best_drv) {

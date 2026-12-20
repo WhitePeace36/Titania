@@ -11,6 +11,7 @@
  * Operates on the shared tt_alpc::PortChannel objects from src/ntdll_syscalls_ext.cpp.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
 #include <algorithm>
@@ -690,11 +691,8 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformationMessage(HANDLE port_h, PORT_MESS
 
     switch (msg_info_class) {
     case ALPC_MSG_SID_INFO: {
-        /* Return standard local user SID S-1-5-21-0-0-0-1000 (28 bytes) */
-        static const BYTE user_sid[28] = {
-            1, 5, 0, 0, 0, 0, 0, 5,
-            21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xE8, 0x03, 0, 0
-        };
+        BYTE user_sid[28];
+        tt_fp::user_sid_bytes(user_sid);
         ULONG need = sizeof user_sid;
         if (ret_len) memcpy(ret_len, &need, sizeof need);
         if (len < need) return ST_BUFFER_TOO_SMALL;

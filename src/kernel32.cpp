@@ -75,7 +75,8 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 }
 /* NTSTATUS -> Win32 error with Windows' table; ERROR_MR_MID_NOT_FOUND (317) for unmapped codes */
 #include "ntstatus_map.inc"
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: leaf ms_abi TLS check */
+extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s)
 {
     uint32_t u = (uint32_t)s;
     if (!u || (u & 0x20000000)) return u;                     /* customer codes pass through */
@@ -92,10 +93,11 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
     }
     return 317;   /* ERROR_MR_MID_NOT_FOUND */
 }
-static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s) { return tt_ntstatus_to_dos_error_ms(s); }
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 {
-    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
-    return tt_ntstatus_to_dos_error(s);
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
+    return tt_ntstatus_to_dos_error_ms(s);
 }
 /* BaseSetLastNTError: record NTSTATUS in TEB.LastStatusValue and its mapped Win32 error in TEB.LastErrorValue */
 DWORD tt_set_last_nt_error(NTSTATUS s)
@@ -1148,38 +1150,44 @@ static WINAPI BOOL tt_GetConsoleSelectionInfo(void *info)
 /* ------------------------------------------------------------------ misc */
 
 extern "C" uint32_t tt_system_cookie(void);
-extern "C" uint32_t tt_process_cookie(void)
+extern "C" WINAPI uint32_t tt_system_cookie_ms(void);   /* kuser.cpp: 0-spill ms_abi leaf */
+static uint32_t g_proc_cookie;
+static WINAPI __attribute__((noinline, cold)) uint32_t proc_cookie_init_ms(void)
 {
-    static uint32_t cookie;
-    uint32_t c = __atomic_load_n(&cookie, __ATOMIC_ACQUIRE);
-    if (c) return c;
     uint32_t gen = 0;
     if (getrandom(&gen, sizeof gen, 0) != sizeof gen) gen = (uint32_t)getpid() * 2654435761u;
     gen |= 1u;
     uint32_t zero = 0;
-    if (__atomic_compare_exchange_n(&cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
+    if (__atomic_compare_exchange_n(&g_proc_cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
     return zero;
 }
-extern "C" void *tt_encode_pointer_with(void *p, uint32_t c)
+static TT_K32_AI uint32_t proc_cookie_fast(void)
+{
+    uint32_t c = __atomic_load_n(&g_proc_cookie, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != 0, 1) ? c : proc_cookie_init_ms();
+}
+extern "C" uint32_t tt_process_cookie(void) { return proc_cookie_fast(); }
+static TT_K32_AI void *encode_ptr_inline(void *p, uint32_t c)
 {
     constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
     unsigned s = c & (bits - 1u);
     uintptr_t v = (uintptr_t)p ^ (uintptr_t)c;
     return (void *)(s ? ((v >> s) | (v << (bits - s))) : v);
 }
-extern "C" void *tt_decode_pointer_with(void *p, uint32_t c)
+static TT_K32_AI void *decode_ptr_inline(void *p, uint32_t c)
 {
     constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
     unsigned s = c & (bits - 1u);
     uintptr_t v = (uintptr_t)p;
     return (void *)((s ? ((v << s) | (v >> (bits - s))) : v) ^ (uintptr_t)c);
 }
-extern "C" void *tt_encode_pointer(void *p) { return tt_encode_pointer_with(p, tt_process_cookie()); }
-extern "C" void *tt_decode_pointer(void *p) { return tt_decode_pointer_with(p, tt_process_cookie()); }
-static void maybe_query_hooked_cookie(void)
+extern "C" void *tt_encode_pointer_with(void *p, uint32_t c) { return encode_ptr_inline(p, c); }
+extern "C" void *tt_decode_pointer_with(void *p, uint32_t c) { return decode_ptr_inline(p, c); }
+extern "C" void *tt_encode_pointer(void *p) { return encode_ptr_inline(p, proc_cookie_fast()); }
+extern "C" void *tt_decode_pointer(void *p) { return decode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI __attribute__((noinline, cold)) void maybe_query_hooked_cookie_slow(void)
 {
     static int queried;
-    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 1)) return;
     static void *s_qip;
     if (!tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
         if (__atomic_load_n(&queried, __ATOMIC_RELAXED))
@@ -1194,12 +1202,17 @@ static void maybe_query_hooked_cookie(void)
             __atomic_store_n(&queried, 0, __ATOMIC_RELEASE);
     }
 }
-static WINAPI void *tt_EncodePointer(void *p) { maybe_query_hooked_cookie(); return tt_encode_pointer(p); }
-static WINAPI void *tt_DecodePointer(void *p) { maybe_query_hooked_cookie(); return tt_decode_pointer(p); }
-static WINAPI void *tt_EncodeSystemPointer(void *p) { return tt_encode_pointer_with(p, tt_system_cookie()); }
-static WINAPI void *tt_DecodeSystemPointer(void *p) { return tt_decode_pointer_with(p, tt_system_cookie()); }
-static WINAPI void *tt_RtlEncodePointer(void *p) { maybe_query_hooked_cookie(); return tt_encode_pointer(p); }
-static WINAPI void *tt_RtlDecodePointer(void *p) { maybe_query_hooked_cookie(); return tt_decode_pointer(p); }
+static TT_K32_AI void maybe_query_hooked_cookie(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 0))
+        maybe_query_hooked_cookie_slow();
+}
+static WINAPI TT_K32_NOSP void *tt_EncodePointer(void *p) { maybe_query_hooked_cookie(); return encode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI TT_K32_NOSP void *tt_DecodePointer(void *p) { maybe_query_hooked_cookie(); return decode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI TT_K32_NOSP void *tt_EncodeSystemPointer(void *p) { return encode_ptr_inline(p, tt_system_cookie_ms()); }
+static WINAPI TT_K32_NOSP void *tt_DecodeSystemPointer(void *p) { return decode_ptr_inline(p, tt_system_cookie_ms()); }
+static WINAPI TT_K32_NOSP void *tt_RtlEncodePointer(void *p) { maybe_query_hooked_cookie(); return encode_ptr_inline(p, proc_cookie_fast()); }
+static WINAPI TT_K32_NOSP void *tt_RtlDecodePointer(void *p) { maybe_query_hooked_cookie(); return decode_ptr_inline(p, proc_cookie_fast()); }
 __thread tt_exc_bt_stack tt_exc_bt = {};
 
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds

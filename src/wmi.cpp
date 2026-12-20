@@ -4994,35 +4994,7 @@ public:
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
-            using opt_t = BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *);
-            using gti_t = BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *);
-            using cs2s_t = BOOL (WINAPI *)(void *, WCHAR **);
-            using lfree_t = HANDLE (WINAPI *)(HANDLE);
-            using close_t = BOOL (WINAPI *)(HANDLE);
-            auto opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
-            auto gti = (gti_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
-            auto cs2s = (cs2s_t)tt_builtin_lookup("advapi32", "ConvertSidToStringSidW");
-            auto lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-            auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
-            std::string sid_str = "S-1-5-21-0-0-0-1000";
-            HANDLE tok = nullptr;
-            if (opt && gti && cs2s && opt((HANDLE)(intptr_t)-1, 0x0008 /* TOKEN_QUERY */, &tok) && tok) {
-                DWORD need = 0;
-                gti(tok, 1 /* TokenUser */, nullptr, 0, &need);
-                if (need > sizeof(void *) && need < 65536) {
-                    std::vector<BYTE> buf(need);
-                    if (gti(tok, 1, buf.data(), need, &need)) {
-                        void *sid = nullptr;
-                        memcpy(&sid, buf.data(), sizeof(void *));
-                        WCHAR *s = nullptr;
-                        if (sid && cs2s(sid, &s) && s) {
-                            sid_str = u8(s);
-                            if (lfree) lfree(s);
-                        }
-                    }
-                }
-                if (close_h) close_h(tok);
-            }
+            std::string sid_str = tt_fp::user_sid_string();
             add_i(out, "ReturnValue", 0, CIM_UINT32);
             add_s(out, "Sid", sid_str, CIM_STRING); add_id_qual(out.props.back(), 0);
             target->Release();

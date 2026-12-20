@@ -1119,11 +1119,8 @@ static WINAPI NTSTATUS tt_GetSecurityUserInfo(const sat_luid *logon_id, ULONG fl
     }
     size_t uc = tt_wcslen(user), cc = tt_wcslen(comp);
 
-    /* Minimal standard local user SID S-1-5-21-1000-1000-1000-1000 (28 bytes) */
-    static const uint8_t kSid[28] = {
-        1, 5, 0, 0, 0, 0, 0, 5,
-        21, 0, 0, 0, 0xE8, 0x03, 0, 0, 0xE8, 0x03, 0, 0, 0xE8, 0x03, 0, 0, 0xE8, 0x03, 0, 0
-    };
+    uint8_t kSid[28];
+    tt_fp::user_sid_bytes(kSid);
     size_t u_bytes = (uc + 1) * sizeof(WCHAR);
     size_t c_bytes = (cc + 1) * sizeof(WCHAR);
     size_t off_u = (sizeof(sat_sec_user_data) + 7u) & ~(size_t)7u;

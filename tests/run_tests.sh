@@ -2908,6 +2908,14 @@ run "wave_1294_display_guid_tname (Wave 1294: unified Control\\Video display GUI
     if [ "$ok" = 1 ]; then echo "WAVE_1294_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1294_0_$$.log w1294_1_$$.log 2>/dev/null; fi
 '
 run_serial "wave_1294_sleep_monotonic (Wave 1294: BO4 Sleep(1000) GetTickCount64 monotonicity, short sleeps, alertable APC wakeup, NtDelayExecution, WaitForSingleObject/WaitOnAddress/SleepConditionVariableSRW)" "WAVE_1294_SLEEP_MONOTONIC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_sleep_monotonic.exe
+run "wave_1298_sid_dosdev_reg (Wave 1298: unified user SID across token/winsta/secur32/ALPC/OpenState/HKU, dosdevices cache invalidation, zero-alloc registry lookups, 0-spill hot-path exports)" "WAVE_1298_SID_DOSDEV_REG OK" sh -c '
+    td=$(mktemp -d)
+    trap "rm -rf \"$td\"" EXIT
+    mkdir -p "$td/pfx/drive_c" "$td/pfx/dosdevices" "$td/ext"
+    printf "ok\n" > "$td/ext/probe.txt"
+    env TITANIA_PREFIX="$td/pfx" WAVE_1298_PREFIX="$td/pfx" WAVE_1298_EXT="$td/ext" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1298_sid_dosdev_reg.exe
+'
+run_serial "wave_1298_wait_monotonic (Wave 1298: QPC-anchored GetTickCount64 timeout monotonicity for GQCS, NtRemoveIoCompletion, NtWaitForKeyedEvent, NtWaitForAlertByThreadId)" "WAVE_1298_WAIT_MONOTONIC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1298_wait_monotonic.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

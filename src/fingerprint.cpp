@@ -427,6 +427,22 @@ uint32_t sid_part(int i)
     }();
     return p.v[i];
 }
+void user_sid_bytes(uint8_t out[28])
+{
+    static const uint8_t hdr[8] = { 1, 5, 0, 0, 0, 0, 0, 5 };   /* rev 1, 5 subauths, SECURITY_NT_AUTHORITY */
+    uint32_t sub[5] = { 21u, sid_part(0), sid_part(1), sid_part(2), 1000u };
+    memcpy(out, hdr, 8);
+    memcpy(out + 8, sub, sizeof sub);
+}
+std::string user_sid_string()
+{
+    static const std::string s = [] {
+        char b[64];
+        snprintf(b, sizeof b, "S-1-5-21-%u-%u-%u-1000", sid_part(0), sid_part(1), sid_part(2));
+        return std::string(b);
+    }();
+    return s;
+}
 /* (WMI's Win32_OperatingSystem SerialNumber formula since its start) */
 std::string product_id()
 {

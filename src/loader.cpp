@@ -1109,7 +1109,7 @@ __attribute__((noinline)) WINAPI void *tt_ntdll_export_in_image(void **slot, con
 /* TITANIA_DEBUG: the first Win32 call of each call site that goes through a program's hook on an ntdll export, with the
  * hook's first bytes and where its jmp goes (ARC Raiders crashed on a jump to a hooking module's base right after
  * a CreateFile, the export unknown). Once per slot (each site has its own), 64 sites. */
-static __attribute__((noinline)) void trace_hooked_route(void **slot, const char *name, const uint8_t *at)
+static WINAPI __attribute__((noinline, cold)) void trace_hooked_route(void **slot, const char *name, const uint8_t *at)
 {
     static void **seen[64];
     for (void **&s : seen) {
@@ -1135,18 +1135,31 @@ static __attribute__((noinline)) void trace_hooked_route(void **slot, const char
            "through it\n", name, (const void *)at, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
            b[13], (void *)to);
 }
-__attribute__((noinline)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name)
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
+#ifdef __x86_64__
+/* Returns 0 if fn is not inside ntdll syscall stubs, 1 if stub is unchanged, 2 if stub is hooked. */
+static WINAPI __attribute__((noinline, cold)) int check_ntdll_stub_ms(const void *fn, const char *name)
 {
-    if (!tt_thread_has_teb()) return nullptr;
+    extern bool tt_syscall_stub_unchanged(const void *fn, const char *name);
+    uint8_t *st = tt_ntdll_stubs();
+    if (!st || (const uint8_t *)fn < st || (const uint8_t *)fn >= st + tt_syscall_stub_span(TT_STUBS_NTDLL))
+        return 0;
+    return tt_syscall_stub_unchanged(fn, name) ? 1 : 2;
+}
+#endif
+__attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name)
+{
+    if (!tt_thread_has_teb_ms()) return nullptr;
     void *fn = tt_ntdll_export_in_image(slot, name);
     if (!fn) return nullptr;
 #ifdef __x86_64__
-    extern bool tt_syscall_stub_unchanged(const void *fn, const char *name);
-    uint8_t *st = tt_ntdll_stubs();
-    if (st && (const uint8_t *)fn >= st && (const uint8_t *)fn < st + tt_syscall_stub_span(TT_STUBS_NTDLL)) {
-        if (tt_syscall_stub_unchanged(fn, name)) return nullptr;
-        if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, (const uint8_t *)fn);
-        return fn;
+    if (__builtin_expect(tt_ntdll_stubs() != nullptr, 0)) {
+        int sr = check_ntdll_stub_ms(fn, name);
+        if (sr == 1) return nullptr;
+        if (sr == 2) {
+            if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, (const uint8_t *)fn);
+            return fn;
+        }
     }
     const uint8_t *b = (const uint8_t *)fn;
     if (is_builtin_thunk_head(b) && (b[NT_BODY_JMP] == 0xE8 || (b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)))
