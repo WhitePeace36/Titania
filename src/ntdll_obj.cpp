@@ -28,6 +28,7 @@
 #include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
+extern __thread bool tt_nt_create_no_openif;
 #include <memory>
 #include <string>
 #include <tuple>
@@ -346,11 +347,17 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     if (ci) ci_resolve_named(out, from);
     return ST_SUCCESS;
 }
+struct NoOpenIfGuard {
+    bool prev;
+    explicit NoOpenIfGuard(const OA *oa) : prev(tt_nt_create_no_openif) { tt_nt_create_no_openif = !(oa && (oa->Attributes & OBJ_OPENIF)); }
+    ~NoOpenIfGuard() { tt_nt_create_no_openif = prev; }
+};
 /* a kernel32 Create* result: name exists -> OBJECT_NAME_EXISTS with OBJ_OPENIF, else a collision */
 NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
 {
     if (!h) {
         switch (tt_get_last_error()) {
+        case ERROR_ALREADY_EXISTS: return ST_OBJECT_NAME_COLLISION;
         case ERROR_INVALID_HANDLE: return ST_OBJECT_TYPE_MISMATCH;   /* the name belongs to another type */
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
@@ -792,7 +799,23 @@ struct dyn_ns_node {
     std::u16string target;
     bool permanent;
     int open_handles;
+    std::vector<BYTE> sd;
 };
+extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
+static NTSTATUS ntobj_sec_err_to_nt(DWORD e)
+{
+    switch (e) {
+    case 0: return 0;
+    case 1305: return (NTSTATUS)0xC0000058;
+    case 1307: return (NTSTATUS)0xC000005A;
+    case 1314: return (NTSTATUS)0xC0000061;
+    case 1336: return (NTSTATUS)0xC0000077;
+    case 1338: return (NTSTATUS)0xC0000079;
+    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    default: return ST_INVALID_PARAMETER;
+    }
+}
 static pthread_mutex_t dyn_ns_lock = PTHREAD_MUTEX_INITIALIZER;
 static int dyn_next_id = 100;
 static std::vector<dyn_ns_node> &dyn_ns_nodes()
@@ -1369,8 +1392,15 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    std::vector<BYTE> init_sd;
+    if (oa_copy.SecurityDescriptor) {
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
+        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, &sa_, &init_sd);
+    }
     int dir_id = -1;
     NTSTATUS ret_st = ST_SUCCESS;
+    DWORD granted_acc = map_dir_access(access) | (access & 0x01000000u);
     if (named) {
         /* Check static entries first */
         auto existing = dir_entries(parent_dir);
@@ -1388,22 +1418,36 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
             }
         }
         if (dir_id < 0) {
-            tt::ScopedLock l(dyn_ns_lock);
-            auto &v = dyn_ns_nodes();
-            for (auto &n : v) {
-                if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
-                    if (!open_if) return ST_OBJECT_NAME_COLLISION;
-                    if (!n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
-                    if (!access) return ST_ACCESS_DENIED;
-                    dir_id = n.id;
-                    n.open_handles++;
-                    ret_st = ST_OBJECT_NAME_EXISTS;
-                    break;
+            std::vector<BYTE> ex_sd;
+            bool need_check = false;
+            {
+                tt::ScopedLock l(dyn_ns_lock);
+                auto &v = dyn_ns_nodes();
+                for (auto &n : v) {
+                    if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
+                        if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                        if (!n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
+                        if (!access) return ST_ACCESS_DENIED;
+                        dir_id = n.id;
+                        n.open_handles++;
+                        ex_sd = n.sd;
+                        need_check = true;
+                        ret_st = ST_OBJECT_NAME_EXISTS;
+                        break;
+                    }
+                }
+                if (dir_id < 0) {
+                    dir_id = dyn_next_id++;
+                    v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1, init_sd });
                 }
             }
-            if (dir_id < 0) {
-                dir_id = dyn_next_id++;
-                v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1 });
+            if (need_check) {
+                DWORD gsd = 0;
+                if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd)) {
+                    dyn_ns_release_handle(dir_id, true);
+                    return ntobj_sec_err_to_nt(ae);
+                }
+                if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
             }
         }
     } else {
@@ -1412,7 +1456,11 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     }
     tt_object *o = dir_object_new(dir_id);
     if (!o) { dyn_ns_release_handle(dir_id, true); return ST_NO_MEMORY; }
-    HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
+    if (!named && !init_sd.empty()) {
+        extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+        tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
+    }
+    HANDLE h = tt_handle_alloc_access(o, granted_acc);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -1472,9 +1520,16 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
+    std::vector<BYTE> init_sd;
+    if (oa_copy.SecurityDescriptor) {
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
+        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, &sa_, &init_sd);
+    }
     bool existed = false;
     std::u16string final_target = target;
     int dyn_link_id = -1;
+    DWORD granted_acc = map_symlink_access(access) | (access & 0x01000000u);
     if (named) {
         auto existing = dir_entries(parent_dir);
         for (const auto &e : existing) {
@@ -1490,23 +1545,37 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
             }
         }
         if (!existed) {
-            tt::ScopedLock l(dyn_ns_lock);
-            auto &v = dyn_ns_nodes();
-            for (auto &n : v) {
-                if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
-                    if (!open_if) return ST_OBJECT_NAME_COLLISION;
-                    if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
-                    if (!access) return ST_ACCESS_DENIED;
-                    final_target = n.target;
-                    dyn_link_id = n.id;
-                    n.open_handles++;
-                    existed = true;
-                    break;
+            std::vector<BYTE> ex_sd;
+            bool need_check = false;
+            {
+                tt::ScopedLock l(dyn_ns_lock);
+                auto &v = dyn_ns_nodes();
+                for (auto &n : v) {
+                    if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
+                        if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                        if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
+                        if (!access) return ST_ACCESS_DENIED;
+                        final_target = n.target;
+                        dyn_link_id = n.id;
+                        n.open_handles++;
+                        ex_sd = n.sd;
+                        need_check = true;
+                        existed = true;
+                        break;
+                    }
+                }
+                if (!existed) {
+                    dyn_link_id = dyn_next_id++;
+                    v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1, init_sd });
                 }
             }
-            if (!existed) {
-                dyn_link_id = dyn_next_id++;
-                v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1 });
+            if (need_check) {
+                DWORD gsd = 0;
+                if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd)) {
+                    dyn_ns_release_handle(dyn_link_id, false);
+                    return ntobj_sec_err_to_nt(ae);
+                }
+                if ((access & 0x02000000u) && gsd) granted_acc = gsd | 0x00800000u;
             }
         }
     }
@@ -1515,7 +1584,11 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(final_target), dyn_link_id };
     if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
+    if (!named && !init_sd.empty()) {
+        extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+        tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
+    }
+    HANDLE h = tt_handle_alloc_access(o, granted_acc);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -1580,20 +1653,29 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr, nullptr, &reopen_root)) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
-    ACCESS_MASK mapped = map_dir_access(access);
+    ACCESS_MASK mapped = map_dir_access(access) | (access & 0x01000000u);
     if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F000Fu)) return ST_ACCESS_DENIED;
+    std::vector<BYTE> ex_sd;
     if (dir >= 100) {
         tt::ScopedLock l(dyn_ns_lock);
         bool found = false;
-        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == dir) { n.open_handles++; found = true; break; }
+        for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == dir) { n.open_handles++; ex_sd = n.sd; found = true; break; }
         /* An anonymous directory (created without a name) isn't in dyn_ns_nodes(),
          * so reopening it via RootDirectory + empty ObjectName must still succeed. */
         if (!found && !reopen_root)
             return ST_OBJECT_NAME_NOT_FOUND;
     }
+    if (!ex_sd.empty()) {
+        DWORD gsd = 0;
+        if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, DIR_KIND, access, &gsd)) {
+            dyn_ns_release_handle(dir, true);
+            return ntobj_sec_err_to_nt(ae);
+        }
+        if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
+    }
     tt_object *o = dir_object_new(dir);
     if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }
-    HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -1749,20 +1831,29 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
     if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target, &dyn_link_id)) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
-    ACCESS_MASK mapped = map_symlink_access(access);
+    ACCESS_MASK mapped = map_symlink_access(access) | (access & 0x01000000u);
     if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    std::vector<BYTE> ex_sd;
     if (dyn_link_id >= 100) {
         tt::ScopedLock l(dyn_ns_lock);
         bool found = false;
-        for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == dyn_link_id) { n.open_handles++; found = true; break; }
+        for (auto &n : dyn_ns_nodes()) if (!n.is_dir && n.id == dyn_link_id) { n.open_handles++; ex_sd = n.sd; found = true; break; }
         if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+    }
+    if (!ex_sd.empty()) {
+        DWORD gsd = 0;
+        if (DWORD ae = tt_sd_buf_access_check(ex_sd, TT_OBJ_CUSTOM, SYMLINK_KIND, access, &gsd)) {
+            dyn_ns_release_handle(dyn_link_id, false);
+            return ntobj_sec_err_to_nt(ae);
+        }
+        if ((access & 0x02000000u) && gsd) mapped = gsd | 0x00800000u;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(target), dyn_link_id };
     if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -1871,7 +1962,8 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(ce, "kernel32", CreateEventExW, HANDLE (WINAPI *CreateEventExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
-    return created(ce(&sa, wname(n), (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), access), oa ? &oa_copy : nullptr, out, access);
+    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = ce(&sa, wname(n), (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), access); }
+    return created(h, oa ? &oa_copy : nullptr, out, access);
 }
 static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
@@ -1938,7 +2030,8 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(cm, "kernel32", CreateMutexExW, HANDLE (WINAPI *CreateMutexExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
-    return created(cm(&sa, wname(n), owner ? 1 : 0, access), oa ? &oa_copy : nullptr, out, access);
+    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = cm(&sa, wname(n), owner ? 1 : 0, access); }
+    return created(h, oa ? &oa_copy : nullptr, out, access);
 }
 static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
@@ -2032,7 +2125,8 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(cs, "kernel32", CreateSemaphoreExW, HANDLE (WINAPI *CreateSemaphoreExW_t)(void *, LONG, LONG, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
-    return created(cs(&sa, init, max, wname(n), 0, access), oa ? &oa_copy : nullptr, out, access);
+    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = cs(&sa, init, max, wname(n), 0, access); }
+    return created(h, oa ? &oa_copy : nullptr, out, access);
 }
 static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
@@ -2100,7 +2194,8 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     API(ct, "kernel32", CreateWaitableTimerExW, HANDLE (WINAPI *CreateWaitableTimerExW_t)(void *, const WCHAR *, DWORD, DWORD));
     SA sa = sa_of(oa ? &oa_copy : nullptr);
-    return created(ct(&sa, wname(n), type == 0 ? 1 : 0, access), oa ? &oa_copy : nullptr, out, access);
+    HANDLE h; { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = ct(&sa, wname(n), type == 0 ? 1 : 0, access); }
+    return created(h, oa ? &oa_copy : nullptr, out, access);
 }
 static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
@@ -2565,7 +2660,11 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (oa && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    if (oa && oa_copy.SecurityDescriptor) {
+        if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
+        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+    }
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 u(wname(n));
@@ -2582,7 +2681,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SecurityDescriptor, FALSE };
         tt_object_created(o, &sa_);
     }
-    DWORD rights = keyed_rights(access);
+    DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
         if (tt_object *ex = tt_named_insert(o)) {
@@ -2591,7 +2690,16 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
             if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }
             if (!(oa_copy.Attributes & OBJ_OPENIF)) { tt_object_release(ex); return ST_OBJECT_NAME_COLLISION; }
             if (!access) { tt_object_release(ex); return ST_ACCESS_DENIED; }
-            HANDLE h = tt_handle_alloc_access(ex, rights);
+            extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+            DWORD req = keyed_rights(access) & ~0x00800000u;
+            DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F0003u & 0x00FFFFFFu));
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(ex, check_mask, false, &granted_sd)) {
+                tt_object_release(ex);
+                return ntobj_sec_err_to_nt(se);
+            }
+            DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : rights;
+            HANDLE h = tt_handle_alloc_access(ex, ex_rights);
             if (!h) { tt_object_release(ex); return ST_NO_MEMORY; }
             if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
             memcpy(out, &h, sizeof h);
@@ -2631,7 +2739,8 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
         tt_object_release(o);
         return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
     }
-    if ((access & 0x02000000u) && granted_sd) mapped = granted_sd;
+    if ((access & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
+    else if (access & 0x01000000u) mapped |= 0x01000000u;
     HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
@@ -2805,6 +2914,34 @@ NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_
     return ST_SUCCESS;
 }
 
+bool tt_ntobj_get_sd(const tt_object *o, std::vector<BYTE> *out)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || !o->u.custom.data || !out) return false;
+    bool is_dir = o->u.custom.kind == DIR_KIND;
+    if (!is_dir && o->u.custom.kind != SYMLINK_KIND) return false;
+    int id = is_dir ? dir_of(o) : ((const symlink_obj *)o->u.custom.data)->dyn_id;
+    if (id < 100) return false;
+    tt::ScopedLock l(dyn_ns_lock);
+    for (const auto &n : dyn_ns_nodes()) {
+        if (n.is_dir == is_dir && n.id == id) {
+            if (n.sd.size() >= 20) { *out = n.sd; return true; }
+            return false;
+        }
+    }
+    return false;
+}
+void tt_ntobj_set_sd(tt_object *o, const std::vector<BYTE> &sd)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || !o->u.custom.data) return;
+    bool is_dir = o->u.custom.kind == DIR_KIND;
+    if (!is_dir && o->u.custom.kind != SYMLINK_KIND) return;
+    int id = is_dir ? dir_of(o) : ((const symlink_obj *)o->u.custom.data)->dyn_id;
+    if (id < 100) return;
+    tt::ScopedLock l(dyn_ns_lock);
+    for (auto &n : dyn_ns_nodes()) {
+        if (n.is_dir == is_dir && n.id == id) { n.sd = sd; return; }
+    }
+}
 bool tt_nt_dir_path(HANDLE h, std::u16string &out)
 {
     if (!h || tt_is_pseudo_handle(h)) return false;
@@ -2843,7 +2980,14 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
         if (n[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
         n = (root_path == u"\\" ? root_path : root_path + u'\\') + n;
     } else if (n[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
-    if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    if (oa_copy.SecurityDescriptor) {
+        if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
+        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+    }
+    if ((access & 0x01000000u) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    if (!access || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
@@ -2852,7 +2996,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     o->u.custom.kind = SESSION_KIND;
     o->u.custom.data = so;
     o->u.custom.destroy = session_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_session_access(access));
+    HANDLE h = tt_handle_alloc_access(o, map_session_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);

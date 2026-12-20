@@ -3044,6 +3044,7 @@ run "wave_1369_arc_dual_clock (Wave 1369: ARC Raiders ARAV2010 dual-clock jitter
     if [ "$ok" = 1 ]; then echo "WAVE_1369_ALL OK"; else printf "o0:\n%s\no1:\n%s\no2:\n%s\no3:\n%s\no4:\n%s\n" "$o0" "$o1" "$o2" "$o3" "$o4"; fi
 '
 run "wave_1371_conf_msvcirt_com (Wave 1371: Win11 conformance burn-down for msvcirt, dinput, wintypes)" "WAVE_1371_CONF_MSVCIRT_COM OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1371_conf_msvcirt_com.exe
+run "wave_1365_sd_dacl_ipc_sibs (Wave 1365: cross-process SD persistence, DupAccess/DACL, SACL, IPC/FD/pipe/job/console/TLS/FLS/PEB siblings)" "WAVE_1365_SD_DACL_IPC_SIBS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ../titania wave_1365_sd_dacl_ipc_sibs.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

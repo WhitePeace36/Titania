@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <linux/futex.h>
 #include <time.h>
 #include <dirent.h>
@@ -2482,16 +2483,17 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         if (rc == 0) { action = 1; out_st = 0; out_bytes = 0; pushed_to_sock = true; }
                         else if (rc == EAGAIN && (transact_write || (ov && o->u.file.overlapped))) {
                             NTSTATUS ast = 0;
-                            tt_thread *ath = apc ? tt_current() : nullptr;
-                            if (ath) tt_thread_pin(ath);
-                            pipe_pw *pw = pipe_pw_alloc(dq, (ov && o->u.file.overlapped && !transact_write) ? o : nullptr,
-                                                        (ov && o->u.file.overlapped && !transact_write) ? ov : nullptr,
+                            bool is_async = (ov && o->u.file.overlapped && !transact_write);
+                            tt_thread *ath = (is_async && apc) ? tt_current() : nullptr;
+                            pipe_pw *pw = pipe_pw_alloc(dq, is_async ? o : nullptr,
+                                                        is_async ? ov : nullptr,
                                                         tt_current() ? tt_current()->serial : 0, "", 0, 0, true, &ast,
-                                                        (ov && o->u.file.overlapped && !transact_write) ? apc : nullptr,
-                                                        (ov && o->u.file.overlapped && !transact_write) ? ath : nullptr);
+                                                        is_async ? apc : nullptr,
+                                                        ath);
                             if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
                             else if (transact_write) { dq.writes.push_back(pw); conn_wake_flush(dq); action = 1; out_st = 0; out_bytes = 0; }
                             else {
+                                if (ath) tt_thread_pin(ath);
                                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                                 __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
                                 tt_pipe_transfer_pends(o);
@@ -2920,7 +2922,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     got = 0;
                     NTSTATUS st;
                     { tt::ScopedLock rl(p->rl); st = recv_locked(p, fd, (char *)buf, n, &got); }
-                    if (st != ST_PENDING) {
+                    if (st != ST_PENDING && !(st == ST_PIPE_BROKEN && !dq.writes.empty())) {
                         if (st == 0 || st == ST_BUFFER_OVERFLOW) { conn_drain_writes_locked(c, d, sl, done); conn_wake_flush(dq); }
                         if (st == ST_PIPE_BROKEN && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) st = ST_PIPE_DISCONNECTED;
                         rst = st;
@@ -2983,8 +2985,8 @@ static void release_instance(tt_pipe *p)
     if (__atomic_exchange_n(&p->released, true, __ATOMIC_ACQ_REL)) { unguard(p->n); return; }
     if (p->slot >= 0) slot_accept_drop_locked(p, UINT32_MAX);   /* its pending connects no longer count (they complete or are cancelled later) */
     if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }   /* drops this process' hold on the slot */
-    if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
+        if (p->listen_fd >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
         ns_slot *s = &p->n->pg->slots[p->slot];
         __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
@@ -3023,11 +3025,11 @@ void tt_pipe_last_close(tt_object *o)
                 tt::ScopedLock l(c->mu);
                 if (c->ends[wr_dir] == o) c->ends[wr_dir] = nullptr;
                 NTSTATUS self_st = sh ? ST_CANCELLED : ST_PIPE_BROKEN;
-                /* Cancel this end's own pending ops */
+                /* Cancel this end's own pending ops (including synchronous queued writes where writer_obj == nullptr) */
                 auto &wqs = c->dir[wr_dir].writes;
                 for (auto it = wqs.begin(); it != wqs.end(); ) {
                     pipe_pw *w = *it;
-                    if (w->writer_obj == o) {
+                    if (w->writer_obj == o || w->sync_efd >= 0) {
                         pipe_pw_dec_bytes(c->dir[wr_dir], w->len - w->off);
                         it = wqs.erase(it);
                         pipe_pw_finish_locked(w, self_st, done);
@@ -3120,6 +3122,36 @@ static inline bool pipe_dbg_budget(void)
     errno = se;
     return ok;
 }
+static constexpr const char *PIPE_SD_XATTR_ = "user.titania.sd";
+static constexpr size_t PIPE_SD_MAX_ = 16384;
+extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
+static void ns_read_sd_locked(ns *n, std::vector<BYTE> *out)
+{
+    out->clear();
+    if (!n) return;
+    if (n->fd >= 0) {
+        std::vector<BYTE> buf(PIPE_SD_MAX_);
+        ssize_t r = fgetxattr(n->fd, PIPE_SD_XATTR_, buf.data(), buf.size());
+        if (r >= 20 && (size_t)r <= PIPE_SD_MAX_) {
+            buf.resize((size_t)r);
+            *out = std::move(buf);
+            return;
+        }
+    }
+    *out = n->sd;
+}
+static void ns_write_sd_locked(ns *n, const std::vector<BYTE> &sd)
+{
+    if (!n) return;
+    n->sd = sd;
+    if (n->fd >= 0) {
+        if (sd.size() >= 20 && sd.size() <= PIPE_SD_MAX_)
+            fsetxattr(n->fd, PIPE_SD_XATTR_, sd.data(), sd.size(), 0);
+        else
+            fremovexattr(n->fd, PIPE_SD_XATTR_);
+    }
+}
 static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa, bool must_exist)
 {
     DWORD access = open_mode & 3;
@@ -3133,6 +3165,9 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     if (DWORD e = tt_sa_check(sa)) {
         if (pipe_dbg_budget()) { int se = errno; TT_TRACE("CreateNamedPipeW bad sa -> err=%u\n", (unsigned)e); errno = se; }
         tt_set_last_error(e); return INVALID_HANDLE_VALUE;
+    }
+    if ((open_mode & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return INVALID_HANDLE_VALUE;
     }
     tt::U8 u(wname);
     const char *name = strip_prefix(u);
@@ -3153,6 +3188,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     ns_page *pg = n->pg;
     int live = live_count(n);
     DWORD err = 0;
+    std::vector<BYTE> init_sd;
     if (!live) {   /* the first instance (or what a dead process left): the pipe's parameters */
         if (must_exist) err = ERROR_FILE_NOT_FOUND;
         else {
@@ -3161,11 +3197,21 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
             pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 4;
             pg->timeout = timeout ? timeout : 50;
             snprintf(pg->name, sizeof pg->name, "%s", name);
+            if (sa) tt_sa_build_sd_for_type(TT_OBJ_FILE, 0, sa, &init_sd);
         }
     } else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
     else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
     else {
         for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i) && pg->slots[i].open_mode != access) { err = ERROR_ACCESS_DENIED; break; }
+        if (!err) {
+            std::vector<BYTE> cur_sd;
+            ns_read_sd_locked(n, &cur_sd);
+            if (!cur_sd.empty()) {
+                DWORD req = 0x00000004u /* FILE_CREATE_PIPE_INSTANCE */
+                          | (open_mode & (0x00040000u | 0x00080000u | 0x01000000u));
+                if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, req, nullptr)) err = se;
+            }
+        }
     }
     int slot = -1;
     if (!err) { for (int i = 0; i < NSLOTS && slot < 0; i++) if (!slot_used(n, i)) slot = i; if (slot < 0) err = ERROR_PIPE_BUSY_; }
@@ -3220,6 +3266,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     __atomic_store_n(&s->s_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
+    /* Persist first instance's SD before releasing the guard so racing clients never see a default SD. */
+    if (!live) ns_write_sd_locked(n, init_sd);
     bump(n);
     unguard(n);
     o->u.file.fd = -1;
@@ -3231,8 +3279,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     DWORD granted = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0)
                   | (open_mode & (0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */));
     o->u.file.access = granted;
-    tt_object_created(o, sa);
-    HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
+    HANDLE h = tt_handle_alloc_access(o, granted | (open_mode & 0x01000000u) | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -3552,12 +3599,27 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             unguard(n);
             break;
         }
+        {
+            std::vector<BYTE> cur_sd;
+            ns_read_sd_locked(n, &cur_sd);
+            if (!cur_sd.empty() || (access & 0x01000000u)) {
+                DWORD granted_sd = 0;
+                DWORD check_acc = access ? access : 0x00000080u;
+                if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
+                    err = se;
+                    unguard(n);
+                    break;
+                }
+                if (max_allowed && granted_sd) granted = granted_sd & 0x001F01FFu;
+            }
+        }
         if (max_allowed && (om & 3u) != 3u) {
             /* One-way pipe with MAXIMUM_ALLOWED: grant only the supported client direction rights. */
             DWORD base_acc = tt_file_access(access & ~0x02000000u) | 0x00100080u;
-            if (om & 2u) granted = (base_acc | 0x00120089u /* FILE_GENERIC_READ */ | 0x00000100u /* FILE_WRITE_ATTRIBUTES */) & ~0x00000006u;
-            else if (om & 1u) granted = (base_acc | 0x00120116u /* FILE_GENERIC_WRITE */) & ~0x00000001u;
-            else granted = base_acc & ~0x00000007u;
+            DWORD dir_cap = (om & 2u) ? ((base_acc | 0x00120089u | 0x00000100u) & ~0x00000006u)
+                          : (om & 1u) ? ((base_acc | 0x00120116u) & ~0x00000001u)
+                          : (base_acc & ~0x00000007u);
+            granted &= dir_cap;
         }
         ns_slot *sl = &pg->slots[slot];
         message = (pg->pipe_mode & 4) != 0;
@@ -3590,7 +3652,11 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         __atomic_store_n(&sl->state, (uint32_t)S_CONNECTED, __ATOMIC_RELEASE);
         sockaddr_un a;
         s = socket(AF_UNIX, (message ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (s < 0 || !fill_addr(a, sock_path(n, slot, sl->sock_id)) || connect(s, (sockaddr *)&a, sizeof a)) {
+        int crc = -1;
+        if (s >= 0 && fill_addr(a, sock_path(n, slot, sl->sock_id))) {
+            do { crc = connect(s, (sockaddr *)&a, sizeof a); } while (crc < 0 && errno == EINTR);
+        }
+        if (crc != 0) {
             int cerr = errno;
             if (s >= 0) { close(s); s = -1; }
             sl->c_sqos = prev_sqos;
@@ -3645,7 +3711,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     p->conn = stashed_conn;
     o->u.file.pipe = p;
     if (stashed_conn) { tt::ScopedLock cl(stashed_conn->mu); stashed_conn->ends[1] = o; }
-    HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
+    HANDLE h = tt_handle_alloc_access(o, granted | (access & 0x01000000u) | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -4286,7 +4352,9 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
      * (bug: ERROR_BAD_PIPE for a write-only end in byte read mode) */
-    if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
+    DWORD hacc = tt_handle_access(h);
+    DWORD eff_acc = hacc ? (hacc & ~0x00800000u) : ref->u.file.access;
+    if ((hacc || eff_acc) && (eff_acc & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
     /* What the pipe refuses (not connected, then byte read mode, then unread data) an overlapped call learns from its
      * completion: Win11 returns FALSE/ERROR_IO_PENDING and completes the OVERLAPPED with the error (event, port packet) */
     OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
@@ -4588,7 +4656,7 @@ bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out)
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p || p->dir || !p->n || !out) return false;
     tt::ScopedLock l(p->n->lock);
-    *out = p->n->sd;
+    ns_read_sd_locked(p->n, out);
     return true;
 }
 void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd)
@@ -4596,7 +4664,7 @@ void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd)
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p || p->dir || !p->n) return;
     tt::ScopedLock l(p->n->lock);
-    p->n->sd = sd;
+    ns_write_sd_locked(p->n, sd);
 }
 void tt_pipe_mark_dir_dev(tt_object *o)
 {
@@ -4634,20 +4702,29 @@ static int pipe_inh_bundle(int conn_fd, const std::string &ns_path, int slot)
 static bool pipe_inh_unbundle(int sock, int *conn_fd, int *inst_fd)
 {
     int fds[2] = { -1, -1 };
-    char cbuf[CMSG_SPACE(sizeof fds)] = {}, b = 0;
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    char b = 0;
     struct iovec iov = { &b, 1 };
     struct msghdr m = {};
     m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
-    ssize_t r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    struct cmsghdr *c = r == 1 ? CMSG_FIRSTHDR(&m) : NULL;
-    if (!c || c->cmsg_type != SCM_RIGHTS || c->cmsg_len != CMSG_LEN(sizeof fds)) {
-        if (c && c->cmsg_type == SCM_RIGHTS) {
-            int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-            for (int i = 0; i < n && i < 2; i++) { int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x); close(x); }
+    ssize_t r;
+    do { r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
+    int got = 0;
+    bool bad = (r != 1) || ((m.msg_flags & MSG_CTRUNC) != 0);
+    for (struct cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
+        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < n; i++) {
+            int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x);
+            if (!bad && got < 2) fds[got++] = x;
+            else { bad = true; close(x); }
         }
+    }
+    if (bad || got != 2) {
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
         return false;
     }
-    memcpy(fds, CMSG_DATA(c), sizeof fds);
     close(sock);
     *conn_fd = fds[0];
     *inst_fd = fds[1];
@@ -4657,11 +4734,19 @@ bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *fl
 {
     tt_pipe *p = o->u.file.pipe;
     if (!p || p->dir) return false;
-    *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0);
+    *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0) | (p->nowait ? 128 : 0) | (p->alertable ? 256 : 0);
     tt_pipe_shared(o);
     if (p->server && o->u.file.fd < 0) server_fd(o, p);   /* accept an already-connected client before passing to child (Go TestStdinOverlappedPipe) */
-    if (p->server && o->u.file.fd < 0) { *fd = p->inst_fd; *flags |= 4; }
-    else {
+    if (p->server && o->u.file.fd < 0) {
+        *flags |= 4;
+        if (p->listen_fd >= 0 && p->n && p->slot >= 0) {
+            int b = pipe_inh_bundle(p->listen_fd, p->n->base + ".ns", p->slot);
+            if (b >= 0) { *fd = b; *flags |= 64; }
+            else *fd = p->inst_fd;
+        } else {
+            *fd = p->inst_fd;
+        }
+    } else {
         int cfd = o->u.file.fd;
         if (p->server && cfd >= 0 && p->n && p->slot >= 0) {
             int b = pipe_inh_bundle(cfd, p->n->base + ".ns", p->slot);
@@ -4671,28 +4756,38 @@ bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *fl
             *fd = cfd;
         }
     }
+    uint64_t rgen = __atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE);
     *path = (p->n ? p->n->base : std::string()) + "\n" + std::to_string(p->slot) + "\n" + std::to_string(p->gen) + "\n" +
-            std::to_string(p->read_mode) + "\n" + p->name;
+            std::to_string(p->read_mode) + "\n" + p->name + "\n" + std::to_string(p->sock_id) + "\n" + std::to_string(rgen);
     return *fd >= 0;
 }
 tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool overlapped)
 {
-    std::string s = packed ? packed : "", f[5];
-    for (int i = 0; i < 4; i++) { size_t nl = s.find('\n'); f[i] = s.substr(0, nl); s = nl == std::string::npos ? "" : s.substr(nl + 1); }
-    f[4] = s;
+    if (fd < 0) return NULL;
+    std::string s = packed ? packed : "", f[7];
+    for (int i = 0; i < 6; i++) {
+        size_t nl = s.find('\n');
+        if (nl == std::string::npos) { f[i] = s; s.clear(); break; }
+        f[i] = s.substr(0, nl);
+        s = s.substr(nl + 1);
+    }
+    f[6] = s;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) return NULL;   /* (tt_object_import closes fd) */
     int conn_fd = fd, bundled_inst_fd = -1;
-    if ((flags & 64) && !(flags & 4)) {
+    if (flags & 64) {
         if (!pipe_inh_unbundle(fd, &conn_fd, &bundled_inst_fd)) { tt_object_release(o); return NULL; }
     }
     o->u.file.overlapped = overlapped;
     tt_pipe *p = new tt_pipe();
-    p->message = flags & 8; p->server = flags & 32; p->name = f[4];
+    p->message = (flags & 8) != 0; p->server = (flags & 32) != 0; p->name = f[4];
+    p->nowait = (flags & 128) != 0; p->alertable = (flags & 256) != 0;
     p->shared = true;   /* (the sender holds it too) */
     p->slot = f[1].empty() ? -1 : atoi(f[1].c_str());
     p->gen = strtoull(f[2].c_str(), NULL, 10);
     p->read_mode = (DWORD)atoi(f[3].c_str()) & (p->message ? 2 : 0);
+    if (!f[5].empty()) p->sock_id = (uint32_t)strtoul(f[5].c_str(), NULL, 10);
+    if (!f[6].empty()) __atomic_store_n(&p->read_gen, strtoull(f[6].c_str(), NULL, 10), __ATOMIC_RELEASE);
     if (!f[0].empty() && p->slot >= 0 && p->slot < NSLOTS) p->n = ns_open(f[0], false);
     if (!p->n) p->slot = -1;
     if (p->n && p->slot >= 0) {
@@ -4701,12 +4796,19 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
         bool can_wr = p->server ? ((om & 2u) != 0) : ((om & 1u) != 0);
         o->u.file.access = 0x00100080u | (can_rd ? 0x00120089u : 0u) | (can_wr ? 0x00120116u : 0u);
     }
-    if (flags & 4) {   /* a waiting instance: its hold on the slot came along; listen here now */
-        p->inst_fd = conn_fd; o->u.file.fd = -1;
-        if (p->n) {
-            guard(p->n);
-            server_bind_listen_locked(p);
-            unguard(p->n);
+    if (flags & 4) {   /* a waiting instance: share the parent's listen_fd/sock_id instead of clobbering slots[slot].sock_id */
+        o->u.file.fd = -1;
+        if (flags & 64) {
+            p->listen_fd = conn_fd;
+            p->inst_fd = bundled_inst_fd;
+            if (!p->sock_id && p->n && p->slot >= 0) p->sock_id = p->n->pg->slots[p->slot].sock_id;
+        } else {
+            p->inst_fd = conn_fd;
+            if (p->n) {
+                guard(p->n);
+                server_bind_listen_locked(p);
+                unguard(p->n);
+            }
         }
     } else {
         o->u.file.fd = conn_fd;
@@ -4827,7 +4929,14 @@ bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_d
 /* NtCreateNamedPipeFile: an instance of "name" ("" makes an unnamed pipe); share and options give
  * the direction and overlapped mode, the disposition FILE_CREATE is FILE_FLAG_FIRST_PIPE_INSTANCE */
 NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+                           ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out, void *sd);
+NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                            ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out)
+{
+    return tt_pipe_nt_create(out, access, share, name, disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout, inherit, existed_out, nullptr);
+}
+NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+                           ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out, void *sd)
 {
     if (existed_out) *existed_out = false;
     static uint32_t unnamed;
@@ -4840,6 +4949,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     /* what the client may do with it says which way it goes: FILE_SHARE_WRITE inbound, FILE_SHARE_READ outbound */
     DWORD open_mode = ((share & 2) ? 1u : 0u) | ((share & 1) ? 2u : 0u);
     if (!open_mode) return ST_INVALID_PARAMETER;
+    open_mode |= (access & (0x00040000u /* WRITE_DAC */ | 0x01000000u /* ACCESS_SYSTEM_SECURITY */));
     if (!(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */)) open_mode |= 0x40000000;   /* FILE_FLAG_OVERLAPPED */
     if (disp == 2 /* FILE_CREATE */) open_mode |= 0x00080000;
     else if (disp != 1 /* FILE_OPEN */ && disp != 3 /* FILE_OPEN_IF */) return ST_INVALID_PARAMETER;
@@ -4849,7 +4959,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     if (timeout && *timeout < 0) ms = (DWORD)(-*timeout / 10000);
     std::string full = "\\\\.\\pipe\\" + n;
     tt::U16 w(full.c_str());
-    SECURITY_ATTRIBUTES_ sa = { sizeof sa, NULL, inherit };
+    SECURITY_ATTRIBUTES_ sa = { sizeof sa, sd, inherit };
     DWORD saved_err = tt_get_last_error();
     HANDLE h = create_named_pipe_impl(w, open_mode, mode, max_inst == 0xFFFFFFFF ? 255 : max_inst, out_quota, in_quota, ms, &sa, disp == 1 /* FILE_OPEN */);
     DWORD ce = tt_get_last_error();
@@ -4858,6 +4968,11 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
         switch (ce) {
         case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND */
         case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
+        case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
+        case 1305: return (NTSTATUS)0xC0000058;
+        case 1307: return (NTSTATUS)0xC000005A;
+        case 1336: return (NTSTATUS)0xC0000077;
+        case 1338: return (NTSTATUS)0xC0000079;
         case ERROR_PIPE_BUSY_: return (NTSTATUS)0xC00000AB;   /* STATUS_INSTANCE_NOT_AVAILABLE */
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_INVALID_NAME_: return (NTSTATUS)0xC0000033;
@@ -4869,7 +4984,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     if (pipe_of(h, ref)) {
         DWORD eff = tt_file_access(access);
         ref->u.file.access = eff;
-        tt_handle_set_access(h, eff | 0x00800000u);
+        tt_handle_set_access(h, eff | (access & 0x01000000u) | 0x00800000u);
         ref->u.file.pipe->alertable = (opts & 0x10 /* FILE_SYNCHRONOUS_IO_ALERT */) != 0;
         if (!(eff & 3u /* FILE_READ_DATA | FILE_WRITE_DATA */) && ref->u.file.pipe->n) {
             /* Win10/11 (ntdll:pipe:403,877,954): server handle without data access is not auto-listening until FSCTL_PIPE_LISTEN */

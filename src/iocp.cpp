@@ -31,6 +31,7 @@ extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 #include "hid.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/eventfd.h>
@@ -694,6 +695,13 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     if (existing) {
         p = tt_handle_get(existing, TT_OBJ_IOCP);   /* the association keeps this reference */
         if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        DWORD iocp_acc = tt_handle_access(existing);
+        if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */)) {
+            pthread_mutex_unlock(&bind_lock);
+            tt_object_release(p);
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return NULL;
+        }
     } else {
         p = tt_object_new(TT_OBJ_IOCP);
         if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -1506,7 +1514,28 @@ void tt_sio_drop(tt_thread *t)
 }
 int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
 {
-    if (!begin()) return ::poll(p, n, ms);
+    if (!begin()) {
+        if (ms <= 0) {
+            int r;
+            do { r = ::poll(p, n, ms); } while (r < 0 && errno == EINTR);
+            return r;
+        }
+        timespec end;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        int64_t ns_add = (int64_t)ms * 1000000LL;
+        end.tv_sec += (time_t)(ns_add / 1000000000LL);
+        end.tv_nsec += (long)(ns_add % 1000000000LL);
+        if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
+        for (;;) {
+            timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t left_ms = ((int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec) + 999999LL) / 1000000LL;
+            if (left_ms < 0) left_ms = 0;
+            int r = ::poll(p, n, left_ms > INT_MAX ? INT_MAX : (int)left_ms);
+            if (r >= 0 || errno != EINTR) return r;
+            if (left_ms == 0) return 0;
+        }
+    }
     timespec end = {}, ts, *tp = nullptr;
     bool have_end = false;
     for (;;) {
@@ -1817,8 +1846,8 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     }
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
     if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
-    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     if (st == ST_PENDING) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return TRUE; }   /* the marked handle's timeout */
     if ((int32_t)st < 0) return ov_fail_status(st);
     tt_set_last_error(0);

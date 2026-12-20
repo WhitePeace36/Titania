@@ -28,6 +28,8 @@
 #include <spawn.h>
 #include <limits.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -297,10 +299,94 @@ static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
 void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
-static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
-static tt_object *job_import_state(uint64_t a, uint64_t b);
+static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
+static tt_object *job_import_state(uint64_t a, uint64_t b, int fd);
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
 extern void tt_object_sd_import(tt_object *o, const char *b64);
+extern void tt_object_sd_discard(const char *s);
+extern void tt_file_map_track(tt_object *o, int fd, DWORD prot);
+extern uint64_t tt_console_obj_export_meta(const tt_object *o);
+extern tt_object *tt_console_obj_import_meta(uint32_t kind, int fd, uint64_t meta);
+
+struct proc_shfd_ent { const tt_object *o; int fd; };
+static std::vector<proc_shfd_ent> proc_shared_fds;   /* under process_objects_lock */
+static int proc_shared_fd_get(const tt_object *o)
+{
+    tt::ScopedLock l(process_objects_lock);
+    for (const auto &e : proc_shared_fds) if (e.o == o) return e.fd;
+    return -1;
+}
+static void proc_shared_fd_put(const tt_object *o, int fd)
+{
+    if (!o || fd < 0) return;
+    tt::ScopedLock l(process_objects_lock);
+    proc_shared_fds.push_back({ o, fd });
+}
+static void proc_shared_fd_drop(const tt_object *o)
+{
+    int fd = -1;
+    {
+        tt::ScopedLock l(process_objects_lock);
+        for (size_t i = 0; i < proc_shared_fds.size(); i++) {
+            if (proc_shared_fds[i].o == o) {
+                fd = proc_shared_fds[i].fd;
+                proc_shared_fds[i] = proc_shared_fds.back();
+                proc_shared_fds.pop_back();
+                break;
+            }
+        }
+    }
+    if (fd >= 0) close(fd);
+}
+static int fd2_bundle(int fd0, int fd1)
+{
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) return -1;
+    int fds[2] = { fd0, fd1 };
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    char b = '2';
+    struct iovec iov = { &b, 1 };
+    struct msghdr m = {};
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    ssize_t r;
+    do { r = sendmsg(sv[0], &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+    close(sv[0]);
+    if (r != 1) { close(sv[1]); return -1; }
+    return sv[1];
+}
+static bool fd2_unbundle(int sock, int *fd0, int *fd1)
+{
+    int fds[2] = { -1, -1 };
+    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    char b = 0;
+    struct iovec iov = { &b, 1 };
+    struct msghdr m = {};
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    ssize_t r;
+    do { r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
+    close(sock);
+    int got = 0;
+    bool bad = (r != 1) || ((m.msg_flags & MSG_CTRUNC) != 0);
+    for (struct cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
+        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < n; i++) {
+            int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x);
+            if (!bad && got < 2) fds[got++] = x;
+            else { bad = true; close(x); }
+        }
+    }
+    if (bad || got != 2) {
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        return false;
+    }
+    *fd0 = fds[0]; *fd1 = fds[1];
+    return true;
+}
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -310,7 +396,8 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     int src = -1;
     switch (o->type) {
     case TT_OBJ_FILE: {
-        e->flags = (o->u.file.overlapped ? 1 : 0) | (o->u.file.append ? 2 : 0);
+        uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u;
+        e->flags = (o->u.file.overlapped ? 1 : 0) | (o->u.file.append ? 2 : 0) | ((uint32_t)pf << 22);
         e->a = o->u.file.access;
         extern bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags);
         if (o->u.file.pipe) {   /* named pipe end: a waiting server instance passes its listening socket */
@@ -327,6 +414,11 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         if (o->u.file.delete_on_close) e->flags |= (1u << 20);
         if (o->u.file.posix_delete) e->flags |= (1u << 21);
         { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
+        if (path->empty() && src >= 0) {
+            struct stat fst;
+            if (!fstat(src, &fst) && S_ISFIFO(fst.st_mode) && tt_object_sd_export(o, path))
+                e->flags |= (1u << 24);
+        }
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
         if (tt_share_info(o, &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
@@ -339,7 +431,10 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
             int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
-            if (b >= 0) { e->flags |= 0x20u; *fd_out = export_dup(b); close(b); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
+            if (b < 0) { *fd_out = -2; return false; }
+            e->flags |= 0x20u; *fd_out = export_dup(b); close(b);
+            if (*fd_out < 0) *fd_out = -2;
+            return *fd_out >= 0;
         }
         src = o->u.mapping.fd;
         break;
@@ -355,7 +450,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         break;
     }
     case TT_OBJ_PROCESS: {
-        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && pidfd_readable(o->u.process.pidfd, 0))
             process_finish(o, false);
         tt_obj_lock(o);
         bool exited = o->u.process.exited;
@@ -366,15 +461,45 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         bool host = o->u.process.host;
         if (o->u.process.image) *path = o->u.process.image;
         tt_obj_unlock(o);
-        /* a running process crosses as its pidfd (flag 16; bug: as its pid alone, another process's by the time the
-         * receiver opened it) */
+        uint32_t extra_flags = 0;
+        /* a running process crosses as its pidfd (flag 16), bundled with shared_fd (flag 32) when it's our child */
         if (!exited) {
-            *fd_out = export_dup(o->u.process.pidfd);
+            int pfd = o->u.process.pidfd;
+            int tmp_pfd = -1;
+            if (pfd < 0) {
+                tmp_pfd = pidfd_open(pid);
+                if (tmp_pfd < 0) { *fd_out = -2; return false; }
+                pfd = tmp_pfd;
+            }
+            int shfd = proc_shared_fd_get(o);
+            if (shfd >= 0) {
+                int b = fd2_bundle(pfd, shfd);
+                if (b >= 0) {
+                    *fd_out = export_dup(b);
+                    close(b);
+                    extra_flags |= 32u;
+                } else {
+                    *fd_out = export_dup(pfd);
+                }
+            } else {
+                *fd_out = export_dup(pfd);
+            }
+            if (tmp_pfd >= 0) close(tmp_pfd);
             if (*fd_out < 0) { *fd_out = -2; return false; }
+        }
+        std::string sd_b64;
+        if (tt_object_sd_export(o, &sd_b64)) {
+            if (path->size() + 4 + sd_b64.size() < 1020) {
+                *path += "\nSD:";
+                *path += sd_b64;
+                extra_flags |= 64u;
+            } else {
+                tt_object_sd_discard(sd_b64.c_str());
+            }
         }
         e->a = (uint64_t)(uint32_t)pid;
         e->b = ((uint64_t)(uint32_t)status << 32) | (uint64_t)(uint32_t)ppid;
-        e->flags = (exited ? 1u : 16u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u) | (host ? 8u : 0u);
+        e->flags = (exited ? 1u : 16u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u) | (host ? 8u : 0u) | extra_flags;
         return true;
     }
     case TT_OBJ_THREAD: {
@@ -421,9 +546,10 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         } else {
             return false;
         }
+        uint32_t sd_flag = tt_object_sd_export(o, path) ? 64u : 0u;
         e->a = ((uint64_t)tid << 32) | (uint64_t)(uint32_t)pid;
         e->b = ((uint64_t)code << 32) | (uint64_t)machine;
-        e->flags = (ended ? 1u : 0u) | (*fd_out >= 0 ? 16u : 0u);
+        e->flags = (ended ? 1u : 0u) | (*fd_out >= 0 ? 16u : 0u) | sd_flag;
         return true;
     }
     case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
@@ -441,17 +567,23 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     }
     case TT_OBJ_CUSTOM:
         if (o->u.custom.kind == 'J') {
-            /* shortcut: cross-process Job handle export/import carries limits and id;
-             * upgrade to shared state if cross-process AssignProcessToJobObject tracking is needed */
-            e->flags = (uint32_t)'J';
-            job_export_state(o->u.custom.data, &e->a, &e->b);
+            int jfd = -1;
+            job_export_state(o->u.custom.data, &e->a, &e->b, &jfd);
+            if (jfd >= 0) {
+                *fd_out = export_dup(jfd);
+                close(jfd);
+                if (*fd_out < 0) { *fd_out = -2; return false; }
+                e->flags = (uint32_t)'J' | 0x80000000u;
+            } else {
+                e->flags = (uint32_t)'J';
+            }
             tt_object_sd_export(o, path);
             return true;
         }
         if (o->u.custom.kind == 'K') {
-            extern int tt_token_export_fd(void *tok_ptr, uint32_t *size_out);
+            extern int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj);
             uint32_t sz = 0;
-            int tfd = tt_token_export_fd(o->u.custom.data, &sz);
+            int tfd = tt_token_export_fd(o->u.custom.data, &sz, o);
             if (tfd < 0) { if (tfd == -2) *fd_out = -2; return false; }
             int dfd = export_dup(tfd);
             close(tfd);
@@ -473,24 +605,33 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
             if (dfd < 0) { *fd_out = -2; return false; }
             e->flags = (uint32_t)TT_KMT_NT_KIND;
             e->a = (uint64_t)bflags;
+            if (tt_object_sd_export(o, path)) e->b = 1;
             *fd_out = dfd;
             return true;
         }
         if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
-            o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND) {
-            int cfd = tt_console_obj_export_fd(o);
-            if (cfd < 0) return false;
-            int dfd = export_dup(cfd);
-            close(cfd);
-            if (dfd < 0) { *fd_out = -2; return false; }
+            o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND ||
+            o->u.custom.kind == TT_CONDRV_SRV_KIND) {
             e->flags = (uint32_t)o->u.custom.kind;
-            *fd_out = dfd;
+            e->a = o->u.custom.kind == TT_CSB_KIND ? tt_console_obj_export_meta(o) : 0;
+            if (o->u.custom.kind != TT_CONDRV_SRV_KIND) {
+                int cfd = tt_console_obj_export_fd(o);
+                if (cfd < 0) return false;
+                int dfd = export_dup(cfd);
+                close(cfd);
+                if (dfd < 0) { *fd_out = -2; return false; }
+                *fd_out = dfd;
+            }
+            if (tt_object_sd_export(o, path)) e->b = 1;
             return true;
         }
         return false;
     default: return false;
     }
-    if (src < 0) return false;
+    if (src < 0) {
+        if (!path->empty()) { tt_object_sd_discard(path->c_str()); path->clear(); }
+        return false;
+    }
     /* a named object or section: the receiver's own hold on the name (shobj.cpp) */
     bool named = o->type == TT_OBJ_MAPPING ? o->name && !o->name_released && !o->u.mapping.held
                                            : o->sh && __atomic_load_n(&o->sh->path, __ATOMIC_ACQUIRE);
@@ -498,7 +639,10 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     if (named) { extern int tt_ns_hold(int fd); held = tt_ns_hold(src); }
     *fd_out = export_dup(held >= 0 ? held : src);   /* our own copy: the object may go away meanwhile */
     if (held >= 0) close(held);
-    if (*fd_out < 0) *fd_out = -2;
+    if (*fd_out < 0) {
+        if (!path->empty()) { tt_object_sd_discard(path->c_str()); path->clear(); }
+        *fd_out = -2;
+    }
     return *fd_out >= 0;
 }
 bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path, tt_object **out_obj)
@@ -521,26 +665,34 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
     tt_object *o = NULL;
     switch (e->type) {
     case TT_OBJ_FILE:
+        if (fd < 0) break;
         if (e->flags & 16) {   /* named pipe end */
             extern tt_object *tt_pipe_inherited(int fd, const char *path, uint32_t flags, bool overlapped);
             o = tt_pipe_inherited(fd, path, e->flags, e->flags & 1);
-            if (o) o->u.file.access = (DWORD)e->a ? (DWORD)e->a : (e->pad & ~0x00800000u);
+            if (o) {
+                o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
+                uint8_t pf = (uint8_t)((e->flags >> 22) & 3u);
+                if (pf) __atomic_or_fetch(&o->port_flags, pf, __ATOMIC_RELEASE);
+            }
             break;
         }
         o = tt_object_new(TT_OBJ_FILE);
         if (!o) break;   /* (the fd closes below) */
         o->u.file.fd = fd;
-        o->u.file.access = (DWORD)e->a ? (DWORD)e->a : (e->pad & ~0x00800000u);
+        o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
+        { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); if (pf) __atomic_or_fetch(&o->port_flags, pf, __ATOMIC_RELEASE); }
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
         o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
         o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;
         o->u.file.posix_delete = (e->flags & (1u << 21)) != 0;
-        if (path) o->u.file.path = strdup(path);
+        if ((e->flags & (1u << 24)) && path && *path) tt_object_sd_import(o, path);
+        else if (path) o->u.file.path = strdup(path);
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
         break;
     case TT_OBJ_MAPPING:
+        if (fd < 0) break;
         if (e->flags & 0x20u) {   /* a file-backed named section: the file and our hold (tt_named_section_bundle) */
             int data, hold, slot;
             if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) return NULL;   /* (took the fd) */
@@ -548,10 +700,13 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             if (!o) { tt_named_section_unhold(hold, slot, NULL); close(hold); close(data); return NULL; }   /* as the object's destroy */
             o->u.mapping.fd = data; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
             o->u.mapping.hold = hold; o->u.mapping.slot = slot; o->u.mapping.held = true;
+            tt_file_map_track(o, data, o->u.mapping.prot);
         } else {
             o = tt_object_new(TT_OBJ_MAPPING);
             if (!o) break;
             o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
+            if (o->u.mapping.prot & (0x800000u /* SEC_FILE */ | 0x1000000u /* SEC_IMAGE */))
+                tt_file_map_track(o, fd, o->u.mapping.prot);
         }
         if ((e->flags & 0x40u) && path && *path)
             tt_object_sd_import(o, path);
@@ -569,8 +724,25 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         pid_t ppid = (pid_t)(uint32_t)e->b;
         DWORD status = (DWORD)(e->b >> 32);
         uint8_t wow64 = (e->flags & 2u) ? 2 : (e->flags & 4u) ? 1 : 0;
+        std::string img_str, sd_str;
+        if (path && *path) {
+            if (e->flags & 64u) {
+                const char *sep = strstr(path, "\nSD:");
+                if (sep) { img_str.assign(path, (size_t)(sep - path)); sd_str = sep + 4; }
+                else img_str = path;
+            } else img_str = path;
+        }
+        int shfd = -1;
+        if ((e->flags & 32u) && fd >= 0) {
+            int pfd_u = -1, sfd_u = -1;
+            bool uok = fd2_unbundle(fd, &pfd_u, &sfd_u);
+            fd = -1;
+            if (!uok) break;
+            fd = pfd_u; shfd = sfd_u;
+        }
         if (pid == getpid() && !(e->flags & 1u) && !((e->flags & 16u) && fd >= 0 && pidfd_readable(fd, 0))) {   /* (not one that had our pid and has ended meanwhile) */
             if (fd >= 0) { close(fd); fd = -1; }
+            if (shfd >= 0) { close(shfd); shfd = -1; }
             o = tt_object_new(TT_OBJ_PROCESS);
             if (!o) break;
             o->u.process.pid = getpid();
@@ -578,9 +750,12 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.pidfd = pidfd_open(getpid());
             o->u.process.status = STILL_ACTIVE_;
             o->u.process.wow64 = TT_64 ? 1 : 2;
+            if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
             break;
         }
         if (e->flags & 1u) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            if (shfd >= 0) { close(shfd); shfd = -1; }
             /* Already-exited process handle: preserve signaled state, exit code, ppid, host, image, and WOW64 bit */
             o = process_object(pid);
             if (!o) break;
@@ -590,24 +765,53 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.exited = true;
             o->u.process.wow64 = wow64;
             o->u.process.host = (e->flags & 8u) != 0;
-            if (path && *path) o->u.process.image = strdup(path);
+            if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
+            if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
             process_object_list(o);
             break;
         }
-        if (!(e->flags & 16u) || fd < 0) { if (fd >= 0) close(fd); break; }   /* (no pidfd with it: it names nobody for sure) */
+        if (!(e->flags & 16u) || fd < 0) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            if (shfd >= 0) { close(shfd); shfd = -1; }
+            break;
+        }
         int pfd = fd;
-        if (!pidfd_readable(pfd, 0) && (o = find_process((DWORD)pid, false))) { close(pfd); break; }
+        fd = -1;
+        if (!pidfd_readable(pfd, 0) && (o = find_process((DWORD)pid, false))) {
+            close(pfd);
+            if (shfd >= 0) close(shfd);
+            if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
+            break;
+        }
         o = process_object(pid);
-        if (!o) break;   /* (pfd is fd: it closes below) */
+        if (!o) { close(pfd); if (shfd >= 0) close(shfd); break; }
         o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
         o->u.process.ppid = ppid;
         o->u.process.host = (e->flags & 8u) != 0;
-        if (path) o->u.process.image = strdup(path);
+        if (!img_str.empty()) o->u.process.image = strdup(img_str.c_str());
+        if (shfd >= 0) {
+            struct stat sst;
+            if (!fstat(shfd, &sst) && sst.st_size >= (off_t)sizeof(tt_spawn_shared) && (size_t)sst.st_size <= (64u << 20)) {
+                void *sm = mmap(NULL, (size_t)sst.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0);
+                if (sm != MAP_FAILED) {
+                    auto *sh = (tt_spawn_shared *)sm;
+                    if (sh->magic == SPAWN_MAGIC && sh->size <= (uint32_t)sst.st_size) {
+                        o->u.process.shared = sh;
+                        proc_shared_fd_put(o, shfd);
+                        shfd = -1;
+                    } else {
+                        munmap(sm, (size_t)sst.st_size);
+                    }
+                }
+            }
+            if (shfd >= 0) close(shfd);
+        }
         if (!wow64 && !pidfd_readable(pfd, 0)) {
             uint8_t w = probe_pid_wow64(pid);
             if (w && !pidfd_readable(pfd, 0)) wow64 = w;
         }
         o->u.process.wow64 = wow64;
+        if (!sd_str.empty()) tt_object_sd_import(o, sd_str.c_str());
         process_object_list(o);
         monitor_add(o);
         break;
@@ -623,83 +827,99 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (!pid) break;
         if (pid == getpid() && !ended && !(has_fd && pidfd_readable(fd, 0))) {
             if (fd >= 0) { close(fd); fd = -1; }
-            if ((o = tt_thread_object_by_id(tid))) break;
-            ended = true;
+            o = tt_thread_object_by_id(tid);
+            if (!o) ended = true;
         }
-        if (ended) {
+        if (!o && ended) {
             if (fd >= 0) { close(fd); fd = -1; }
             tt_object *po = pid != getpid() ? find_process((DWORD)pid, false) : nullptr;
             if (!po) {
                 po = process_object(pid);
-                if (!po) break;
-                po->u.process.exited = pid != getpid();
-                po->u.process.status = code;
-                po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
+                if (po) {
+                    po->u.process.exited = pid != getpid();
+                    po->u.process.status = code;
+                    po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
+                }
             }
-            o = tt_object_new(TT_OBJ_THREAD);
-            if (!o) { tt_object_release(po); break; }
-            o->u.thread.proc = po;
-            o->u.thread.tid = tid;
-            o->u.thread.byid = true;
-            o->u.thread.machine = machine;
-            o->u.thread.ended = true;
-            o->u.thread.exit_code = code;
-            o->u.thread.end_fd = -1;
-            break;
-        }
-        if (!has_fd) break;
-        int pfd = fd;
-        fd = -1;
-        if (pidfd_readable(pfd, 0)) {
-            close(pfd);
-            tt_object *po = process_object(pid);
-            if (!po) break;
-            po->u.process.exited = true;
-            po->u.process.status = code;
-            po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
-            o = tt_object_new(TT_OBJ_THREAD);
-            if (!o) { tt_object_release(po); break; }
-            o->u.thread.proc = po;
-            o->u.thread.tid = tid;
-            o->u.thread.byid = true;
-            o->u.thread.machine = machine;
-            o->u.thread.ended = true;
-            o->u.thread.exit_code = code;
-            o->u.thread.end_fd = -1;
-            break;
-        }
-        tt_object *po = find_process((DWORD)pid, false);
-        if (po) {
-            close(pfd);
-        } else {
-            po = process_object(pid);
-            if (!po) { close(pfd); break; }
-            po->u.process.pidfd = pfd;
-            po->u.process.status = STILL_ACTIVE_;
-            po->u.process.wow64 = machine == 0x14Cu ? 2 : machine == 0x8664u ? 1 : 0;
-            process_object_list(po);
-            monitor_add(po);
-        }
-        o = tt_object_new(TT_OBJ_THREAD);
-        if (!o) { tt_object_release(po); break; }
-        o->u.thread.proc = po;
-        o->u.thread.tid = tid;
-        o->u.thread.byid = true;
-        o->u.thread.machine = machine;
-        o->u.thread.end_fd = -1;
-        if (tid) {
-            int tfd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);
-            if (tfd >= 0) {
-                int fl = fcntl(tfd, F_GETFD);
-                if (fl >= 0) fcntl(tfd, F_SETFD, fl | FD_CLOEXEC);
-                o->u.thread.end_fd = tfd;
-                monitor_start();
-                monitor_add_thread(o);
-            } else if (errno == ESRCH) {
-                o->u.thread.ended = true;
-                o->u.thread.exit_code = code;
+            if (po) {
+                o = tt_object_new(TT_OBJ_THREAD);
+                if (!o) tt_object_release(po);
+                else {
+                    o->u.thread.proc = po;
+                    o->u.thread.tid = tid;
+                    o->u.thread.byid = true;
+                    o->u.thread.machine = machine;
+                    o->u.thread.ended = true;
+                    o->u.thread.exit_code = code;
+                    o->u.thread.end_fd = -1;
+                }
+            }
+        } else if (!o && has_fd) {
+            int pfd = fd;
+            fd = -1;
+            if (pidfd_readable(pfd, 0)) {
+                close(pfd);
+                tt_object *po = process_object(pid);
+                if (po) {
+                    po->u.process.exited = true;
+                    po->u.process.status = code;
+                    po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
+                    o = tt_object_new(TT_OBJ_THREAD);
+                    if (!o) tt_object_release(po);
+                    else {
+                        o->u.thread.proc = po;
+                        o->u.thread.tid = tid;
+                        o->u.thread.byid = true;
+                        o->u.thread.machine = machine;
+                        o->u.thread.ended = true;
+                        o->u.thread.exit_code = code;
+                        o->u.thread.end_fd = -1;
+                    }
+                }
+            } else {
+                tt_object *po = find_process((DWORD)pid, false);
+                if (po) {
+                    close(pfd);
+                } else {
+                    po = process_object(pid);
+                    if (!po) {
+                        close(pfd);
+                    } else {
+                        po->u.process.pidfd = pfd;
+                        po->u.process.status = STILL_ACTIVE_;
+                        po->u.process.wow64 = machine == 0x14Cu ? 2 : machine == 0x8664u ? 1 : 0;
+                        process_object_list(po);
+                        monitor_add(po);
+                    }
+                }
+                if (po) {
+                    o = tt_object_new(TT_OBJ_THREAD);
+                    if (!o) tt_object_release(po);
+                    else {
+                        o->u.thread.proc = po;
+                        o->u.thread.tid = tid;
+                        o->u.thread.byid = true;
+                        o->u.thread.machine = machine;
+                        o->u.thread.end_fd = -1;
+                        if (tid) {
+                            int tfd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);
+                            if (tfd >= 0) {
+                                int fl = fcntl(tfd, F_GETFD);
+                                if (fl >= 0) fcntl(tfd, F_SETFD, fl | FD_CLOEXEC);
+                                o->u.thread.end_fd = tfd;
+                                monitor_start();
+                                monitor_add_thread(o);
+                            } else if (errno == ESRCH) {
+                                o->u.thread.ended = true;
+                                o->u.thread.exit_code = code;
+                            }
+                        }
+                    }
+                }
             }
         }
+        if (o && (e->flags & 64u) && path && *path)
+            tt_object_sd_import(o, path);
         break;
     }
     case TT_OBJ_IOCP: {
@@ -711,9 +931,11 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         break;
     }
     case TT_OBJ_CUSTOM:
-        if (e->flags == (uint32_t)'J') {
-            if (fd >= 0) { close(fd); fd = -1; }
-            o = job_import_state(e->a, e->b);
+        if (e->flags == (uint32_t)'J' || e->flags == ((uint32_t)'J' | 0x80000000u)) {
+            int jfd = (e->flags & 0x80000000u) ? fd : -1;
+            if (jfd < 0 && fd >= 0) close(fd);
+            fd = -1;
+            o = job_import_state(e->a, e->b, jfd);
             if (o && path && *path)
                 tt_object_sd_import(o, path);
         } else if (e->flags == (uint32_t)'K') {
@@ -723,14 +945,18 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         } else if (e->flags == (uint32_t)TT_KMT_NT_KIND) {
             o = tt_kmt_nt_bundle_import(fd, (uint32_t)e->a);
             fd = -1;
+            if (o && e->b && path && *path) tt_object_sd_import(o, path);
         } else if (e->flags == (uint32_t)TT_CSB_KIND || e->flags == (uint32_t)TT_CIB_KIND ||
-                   e->flags == (uint32_t)TT_CONDRV_IN_KIND || e->flags == (uint32_t)TT_CONDRV_OUT_KIND) {
-            o = tt_console_obj_import(e->flags, fd);
+                   e->flags == (uint32_t)TT_CONDRV_IN_KIND || e->flags == (uint32_t)TT_CONDRV_OUT_KIND ||
+                   e->flags == (uint32_t)TT_CONDRV_SRV_KIND) {
+            o = tt_console_obj_import_meta(e->flags, fd, e->a);
             fd = -1;
+            if (o && e->b && path && *path) tt_object_sd_import(o, path);
         }
         break;
     }
     if (!o && fd >= 0) close(fd);
+    if (!o && path && *path) tt_object_sd_discard(path);
     return o;
 }
 
@@ -842,7 +1068,7 @@ void tt_spawn_child_init(void)
         tt_inherit_entry ec = *e;
         ec.type &= ~(TT_INH_HFLAGS_PRESENT | (3u << 24));
         int ifd = ec.type == TT_OBJ_KEY || ec.type == TT_OBJ_IOCP ||
-                  (ec.type == TT_OBJ_CUSTOM && ec.flags == (uint32_t)'J') ||
+                  (ec.type == TT_OBJ_CUSTOM && (ec.flags == (uint32_t)'J' || ec.flags == (uint32_t)TT_CONDRV_SRV_KIND)) ||
                   ((ec.type == TT_OBJ_PROCESS || ec.type == TT_OBJ_THREAD) && !(ec.flags & 16u))
                   ? -1 : 4 + (int)ec.fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
@@ -1254,6 +1480,7 @@ void tt_process_object_destroy(tt_object *o)
         tt::ScopedLock lk(proc_times_lock);
         proc_times_map.erase(o);
     }
+    proc_shared_fd_drop(o);
     free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
     if (o->u.process.pidfd >= 0) close(o->u.process.pidfd);
@@ -1491,6 +1718,8 @@ struct spawn_opts {
     DWORD thread_access = 0;
     bool proc_inherit = false;
     bool thread_inherit = false;
+    const void *proc_sa = nullptr;
+    const void *thread_sa = nullptr;
     bool has_startup = false;
     DWORD si_x = 0, si_y = 0, si_xsize = 0, si_ysize = 0;
     DWORD si_xchars = 0, si_ychars = 0, si_fill = 0, si_flags = 0;
@@ -1645,7 +1874,16 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     uint32_t std_inherit[3] = {};   /* the inherited entries that are the child's std handles */
     std::vector<int> inh_fds;        /* temporary high copies, one per fd_slot */
     std::string inh_paths;           /* NUL-separated, offsets relative to the table end */
+    auto discard_inh_sds = [&inh_paths]() {
+        for (size_t i = 0; i < inh_paths.size(); ) {
+            const char *s = inh_paths.c_str() + i;
+            tt_object_sd_discard(s);
+            i += strlen(s) + 1;
+        }
+        inh_paths.clear();
+    };
     auto close_inh_fds = [&inh_fds]() { for (int f : inh_fds) close(f); inh_fds.clear(); };
+    auto abort_inh = [&close_inh_fds, &discard_inh_sds]() { close_inh_fds(); discard_inh_sds(); };
     auto resolve_std = [](HANDLE sv) -> HANDLE {
         if (sv == (HANDLE)(LONG_PTR)-10 || sv == (HANDLE)(LONG_PTR)-11 || sv == (HANDLE)(LONG_PTR)-12)
             return tt_std_handle(-(int)(LONG_PTR)sv - 10);
@@ -1680,7 +1918,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
             if (!tt_object_export_ref(h, &e, &fd, &path, &exp_raw)) {
                 if (fd != -2) continue;   /* a kind that cannot cross (threads...) */
                 TT_TRACE("CreateProcess: handle %p not inherited: no descriptor free for it\n", h);
-                close_inh_fds();
+                abort_inh();
                 return ERROR_TOO_MANY_OPEN_FILES;
             }
             tt::Ref exp_ref(exp_raw);
@@ -1755,7 +1993,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     if (is_cui && !opt.has_handle_list) {
                         DWORD eerr = 0;
                         export_cui_std(usv, hv, &eerr);
-                        if (eerr) { close_inh_fds(); return eerr; }
+                        if (eerr) { abort_inh(); return eerr; }
                     }
                     std_inherit[i] = hv;
                     if (in_inh(hv)) std_fd[i] = fd_of(usv);
@@ -1770,7 +2008,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     uint32_t hv = (uint32_t)(uintptr_t)usv;
                     DWORD eerr = 0;
                     if (!export_cui_std(usv, hv, &eerr)) {
-                        if (eerr) { close_inh_fds(); return eerr; }
+                        if (eerr) { abort_inh(); return eerr; }
                         continue;
                     }
                     std_inherit[i] = hv;
@@ -1782,7 +2020,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
     for (int &f : inh_fds)
         if (!fd_at_least(f, 5 + (int)inh_fds.size())) {
-            close_inh_fds();
+            abort_inh();
             return ERROR_TOO_MANY_OPEN_FILES;
         }
 
@@ -1802,13 +2040,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         uint32_t n = tt_spawn_token_blob(NULL, 0);
         tok_blob.resize(n);
         if (!n || tt_spawn_token_blob(tok_blob.data(), n) == n) break;
-        if (tries == 8) { close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }   /* (changing all the time) */
+        if (tries == 8) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }   /* (changing all the time) */
     }
     uint32_t tok_size = (uint32_t)tok_blob.size(), tok_off = (size + 7) & ~7u;
     if (tok_size) size = tok_off + tok_size;
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
-    if (size > 0x70000000u) { close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (size > 0x70000000u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     extern bool tt_console_attached(void);
     bool is_cui_child = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
     bool parent_has_con = tt_console_attached();
@@ -1839,9 +2077,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
-    if (mfd < 0 || !fd_at_least(mfd, 5 + (int)inh_fds.size()) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (mfd < 0 || !fd_at_least(mfd, 5 + (int)inh_fds.size()) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-    if (sh == MAP_FAILED) { close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (sh == MAP_FAILED) { close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;
     sh->suspended = (opt.suspended ? 1u : 0u) | (opt.proc_suspended ? 2u : 0u);
     sh->cmdline_off = hdr; sh->cmdline_chars = (uint32_t)opt.cmd.size();
@@ -1969,7 +2207,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     envp.push_back(spawn_fd); envp.push_back(NULL);
     char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
     auto close_end_pipe = [&end_pipe]() { for (int &f : end_pipe) if (f >= 0) { close(f); f = -1; } };
-    if (sl <= 0) { posix_spawn_file_actions_destroy(&fa); close_std_tmp(); close_end_pipe(); close_inh_fds(); munmap(sh, size); close(mfd); return ERROR_FILE_NOT_FOUND; }
+    if (sl <= 0) { posix_spawn_file_actions_destroy(&fa); close_std_tmp(); close_end_pipe(); abort_inh(); munmap(sh, size); close(mfd); return ERROR_FILE_NOT_FOUND; }
     self[sl] = 0;
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)opt.exe.c_str(), NULL };
@@ -1985,16 +2223,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     pthread_mutex_unlock(&child_il_lock);
     posix_spawn_file_actions_destroy(&fa);
     close_std_tmp();
-    close(mfd);
     close_inh_fds();
     if (end_pipe[1] >= 0) { close(end_pipe[1]); end_pipe[1] = -1; }   /* only the child holds it */
-    if (r) { close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
+    if (r) { discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
     int pfd = pidfd_open(pid);
     if (pfd < 0) {   /* out of descriptors: no way to wait for it, and a pid alone may be another's later */
         kill(pid, SIGKILL);   /* (our own child, not reaped: the pid is still its) */
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-        close_end_pipe(); munmap(sh, size);
+        close(mfd); close_end_pipe(); munmap(sh, size);
         return ERROR_TOO_MANY_OPEN_FILES;
     }
 
@@ -2004,10 +2241,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         if (o) tt_object_release(o);
         kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-        close(pfd); close_end_pipe(); munmap(sh, size);
+        close(pfd); close(mfd); close_end_pipe(); munmap(sh, size);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
+    proc_shared_fd_put(o, mfd);
+    if (opt.proc_sa) tt_object_created(o, opt.proc_sa);
+    if (opt.thread_sa) tt_object_created(t, opt.thread_sa);
     o->u.process.image = tt_unix_to_win(opt.exe.c_str());
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
@@ -2078,11 +2318,19 @@ static DWORD spawn_job_error(NTSTATUS st);
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
-    (void)pattr; (void)tattr;
     if (!app && !cmdline) { tt_set_last_nt_error((NTSTATUS)0xC0000030 /* STATUS_INVALID_PARAMETER_MIX */); return FALSE; }
     if (!pi) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     memset(pi, 0, sizeof *pi);
+    struct sa_probe_ { DWORD n; void *sd; BOOL inh; };
+    if (pattr) {
+        if (!tt_mem_readable(pattr, sizeof(sa_probe_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (DWORD se = tt_sa_check(pattr)) { tt_set_last_error(se); return FALSE; }
+    }
+    if (tattr) {
+        if (!tt_mem_readable(tattr, sizeof(sa_probe_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (DWORD se = tt_sa_check(tattr)) { tt_set_last_error(se); return FALSE; }
+    }
     if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
@@ -2243,6 +2491,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             opt.reserved2_size = si->cbReserved2;
         }
     }
+    opt.proc_sa = pattr;
+    opt.thread_sa = tattr;
+    opt.proc_inherit = pattr && tt_sa_inherit(pattr);
+    opt.thread_inherit = tattr && tt_sa_inherit(tattr);
     DWORD err = spawn_child(opt, pi);
     if (err) { tt_set_last_error(err); return FALSE; }
     if (NTSTATUS jst = spawn_assign_jobs(pi->hProcess, job_list, breakaway)) {
@@ -2867,6 +3119,20 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max)
     if (o->u.process.host) {
         if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
         else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
+    } else {
+        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        DWORD raw_req = max ? 0x02000000u : (access & TT_PROCESS_ACCESS_TRACKED) ? (access & 0x011FFFFFu) : (access ? (access & 0x011FFFFFu) : 0x001FFFFFu);
+        if (access & 0x01000000u) raw_req |= 0x01000000u;
+        DWORD granted_sd = 0;
+        if (DWORD se = tt_object_access_check(o, raw_req, false, &granted_sd)) {
+            tt_object_release(o);
+            tt_set_last_nt_error(se == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
+            return NULL;
+        }
+        if (max && granted_sd) {
+            access = ((granted_sd & 0x001FFFFFu) == 0x001FFFFFu && !(raw_req & 0x01000000u))
+                   ? 0u : ((granted_sd & 0x001FFFFFu) | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED);
+        }
     }
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
@@ -2925,7 +3191,17 @@ struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; boo
              LONGLONG proc_time = 0, job_time = 0;
              std::vector<tt_object *> term_kill;   /* members TerminateJobObject ended: their end posts no EXIT_PROCESS */
              pid_t owner = 0; uint32_t owner_id = 0;   /* an inherited or duplicated handle's job: the process that holds it, its id there */
-             bool signaled = false;   /* waits see it: set by TerminateJobObject (Windows), under the object lock */ };
+             bool signaled = false;   /* waits see it: set by TerminateJobObject (Windows), under the object lock */
+             int hold_fd = -1;        /* shared memfd with LOCK_SH across cross-process job handles (prevents premature KILL_ON_JOB_CLOSE) */ };
+struct job_wire_state {
+    uint32_t magic, limit_flags, active_process_limit, ui, end_of_job_action;
+    uint32_t priority_class, sched_class, cpu_flags, cpu_rate;
+    uint32_t owner, owner_id, signaled;
+    uint64_t proc_mem, job_mem, ws0, ws1;
+    int64_t proc_time, job_time;
+};
+static_assert(sizeof(job_wire_state) == 96, "fixed 32/64 job wire state");
+constexpr uint32_t JOB_WIRE_MAGIC = 0x31424F4Au;   /* "JOB1" */
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2946,8 +3222,16 @@ void job_destroy(void *p)
         for (size_t i = 0; i < self_jobs.size(); i++) if (self_jobs[i] == j) { self_jobs.erase(self_jobs.begin() + (ptrdiff_t)i); break; }
     }
     if (j->port) tt_object_release(j->port);
+    bool last_holder = true;
+    if (j->hold_fd >= 0) {
+        /* If another process still holds LOCK_SH on hold_fd, do not prematurely fire KILL_ON_JOB_CLOSE. */
+        if (flock(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN))
+            last_holder = false;
+        close(j->hold_fd);
+        j->hold_fd = -1;
+    }
     for (tt_object *o : j->procs) {
-        if ((j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
+        if (last_holder && (j->limit_flags & 0x2000 /* KILL_ON_JOB_CLOSE */) && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE))
             if ((!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, 0)) && o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
         tt_object_release(o);
     }
@@ -2956,25 +3240,93 @@ void job_destroy(void *p)
     delete j;
 }
 }
-static void job_export_state(const void *data, uint64_t *a, uint64_t *b)
+static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out)
 {
-    const job *j = (const job *)data;
-    tt::ScopedLock l(job_lock);
-    *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
-    /* ui (JOB_OBJECT_UILIMIT_*, 10 bits on Win11 26100), the job's identity: who holds it and its id there (22 bits) */
-    uint32_t owner = j->owner ? (uint32_t)j->owner : (uint32_t)getpid(), id = j->owner ? j->owner_id : j->id;
-    *b = (uint64_t)(j->ui & 0x3FFu) << 54 | (uint64_t)(id & 0x3FFFFFu) << 32 | owner;
+    job *j = const_cast<job *>((const job *)data);
+    *fd_out = -1;
+    job_wire_state ws = {};
+    int hfd = -1;
+    {
+        tt::ScopedLock l(job_lock);
+        *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
+        uint32_t owner = j->owner ? (uint32_t)j->owner : (uint32_t)getpid(), id = j->owner ? j->owner_id : j->id;
+        *b = (uint64_t)(j->ui & 0x3FFu) << 54 | (uint64_t)(id & 0x3FFFFFu) << 32 | owner;
+        ws.magic = JOB_WIRE_MAGIC;
+        ws.limit_flags = j->limit_flags;
+        ws.active_process_limit = j->active_process_limit;
+        ws.ui = j->ui;
+        ws.end_of_job_action = j->end_of_job_action;
+        ws.priority_class = j->priority_class;
+        ws.sched_class = j->sched_class;
+        ws.cpu_flags = j->cpu_flags;
+        ws.cpu_rate = j->cpu_rate;
+        ws.owner = owner;
+        ws.owner_id = id;
+        ws.signaled = j->signaled ? 1u : 0u;
+        ws.proc_mem = (uint64_t)j->proc_mem;
+        ws.job_mem = (uint64_t)j->job_mem;
+        ws.ws0 = (uint64_t)j->ws[0];
+        ws.ws1 = (uint64_t)j->ws[1];
+        ws.proc_time = j->proc_time;
+        ws.job_time = j->job_time;
+        if (j->hold_fd < 0) {
+            int m = memfd_create("titania-job", MFD_CLOEXEC);
+            if (m >= 0) {
+                if (flock(m, LOCK_SH) == 0) j->hold_fd = m;
+                else close(m);
+            }
+        }
+        hfd = j->hold_fd;
+    }
+    if (hfd >= 0) {
+        ssize_t pw;
+        do { pw = pwrite(hfd, &ws, sizeof ws, 0); } while (pw < 0 && errno == EINTR);
+        if (pw == (ssize_t)sizeof ws) {
+            char p[40];
+            snprintf(p, sizeof p, "/proc/self/fd/%d", hfd);
+            int nh = open(p, O_RDWR | O_CLOEXEC);
+            if (nh >= 0) {
+                if (flock(nh, LOCK_SH | LOCK_NB) == 0) *fd_out = nh;
+                else close(nh);
+            }
+        }
+    }
 }
-static tt_object *job_import_state(uint64_t a, uint64_t b)
+static tt_object *job_import_state(uint64_t a, uint64_t b, int fd)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return NULL;
+    if (!o) { if (fd >= 0) close(fd); return NULL; }
     job *j = new (std::nothrow) job();
-    if (!j) { tt_object_release(o); return NULL; }
+    if (!j) { if (fd >= 0) close(fd); tt_object_release(o); return NULL; }
     j->limit_flags = (DWORD)(a >> 32);
     j->active_process_limit = (DWORD)a;
     j->ui = (DWORD)(b >> 54);
     j->owner = (pid_t)(uint32_t)b; j->owner_id = (uint32_t)(b >> 32) & 0x3FFFFFu;
+    if (fd >= 0) {
+        job_wire_state ws = {};
+        ssize_t pr;
+        do { pr = pread(fd, &ws, sizeof ws, 0); } while (pr < 0 && errno == EINTR);
+        if (pr == (ssize_t)sizeof ws && ws.magic == JOB_WIRE_MAGIC) {
+            j->limit_flags = ws.limit_flags;
+            j->active_process_limit = ws.active_process_limit;
+            j->ui = ws.ui;
+            j->end_of_job_action = ws.end_of_job_action;
+            j->priority_class = ws.priority_class;
+            j->sched_class = ws.sched_class;
+            j->cpu_flags = ws.cpu_flags;
+            j->cpu_rate = ws.cpu_rate;
+            j->owner = (pid_t)ws.owner;
+            j->owner_id = ws.owner_id;
+            j->signaled = ws.signaled != 0;
+            j->proc_mem = (ULONG_PTR)ws.proc_mem;
+            j->job_mem = (ULONG_PTR)ws.job_mem;
+            j->ws[0] = (ULONG_PTR)ws.ws0;
+            j->ws[1] = (ULONG_PTR)ws.ws1;
+            j->proc_time = ws.proc_time;
+            j->job_time = ws.job_time;
+        }
+        j->hold_fd = fd;
+    }
     {
         tt::ScopedLock l(job_lock);
         j->id = ++job_serial;
@@ -4669,6 +5021,10 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (NTSTATUS st = probe_job_oa(ThreadObjectAttributes, &thr_oa, true)) return st;
     bool proc_inherit = proc_oa.present && (proc_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
+    struct { DWORD n; void *sd; BOOL inh; } proc_sa_box = { sizeof proc_sa_box, proc_oa.present ? proc_oa.local_oa.SecurityDescriptor : nullptr, proc_inherit },
+                                             thr_sa_box  = { sizeof thr_sa_box,  thr_oa.present  ? thr_oa.local_oa.SecurityDescriptor  : nullptr, thread_inherit };
+    if (proc_sa_box.sd) { if (DWORD se = tt_sa_check(&proc_sa_box)) return job_sec_err_nt(se); }
+    if (thr_sa_box.sd)  { if (DWORD se = tt_sa_check(&thr_sa_box))  return job_sec_err_nt(se); }
 
     /* 3. Validate and read RTL_USER_PROCESS_PARAMETERS (probe MIN_RUPP first so PAGE_GUARD is never swallowed) */
     if (!ProcessParameters) return UP_INVALID_PARAMETER;
@@ -4854,6 +5210,15 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         if (NTSTATUS st = tt_dbg_validate_port(debug_handle)) return st;
     }
     if (has_token && !token_handle) return UP_INVALID_HANDLE;
+    if (has_handle_list) {
+        for (HANDLE lh : handle_list) {
+            HANDLE uh = tt_handle_untag(lh);
+            if (!uh || (intptr_t)uh < 0) return UP_INVALID_HANDLE;
+            tt::Ref hr = tt::handle(uh, 0);
+            if (!hr) return UP_INVALID_HANDLE;
+            if (!(tt_handle_flags(uh) & 1u /* HANDLE_FLAG_INHERIT */)) return UP_INVALID_PARAMETER;
+        }
+    }
     for (HANDLE jh : job_list) {
         tt::Ref jr; job *j;
         if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
@@ -4969,6 +5334,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         opt.std_handles[2] = pp.StandardError;
     }
     opt.from_ntcup = true;
+    opt.proc_sa = proc_sa_box.sd ? &proc_sa_box : nullptr;
+    opt.thread_sa = thr_sa_box.sd ? &thr_sa_box : nullptr;
     opt.inherit_std_handles = std_handle_state != 0;
     if (!pp_runtime.empty()) {
         opt.reserved2 = pp_runtime.data();

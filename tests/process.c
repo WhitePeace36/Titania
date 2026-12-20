@@ -892,7 +892,8 @@ static void test_nt_threads(void)
     CHECK(pNtQueueApcThread(GetCurrentThread(), apc3, 1, 2, 3) == 0 && apc_ran == 0);
     CHECK(pNtTestAlert() == 0 && apc_ran == 1 && apc_args[0] == 1 && apc_args[1] == 2 && apc_args[2] == 3);
     CHECK(pNtQueueApcThreadEx(GetCurrentThread(), NULL, apc3, 4, 5, 6) == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[2] == 6);
-    CHECK(pNtQueueApcThread(GetCurrentThread(), NULL, 0, 0, 0) == (NTSTATUS_)0xC000000D);
+    /* Win11 26100: NtQueueApcThread(self, NULL, ...) succeeds (STATUS_SUCCESS, no-op) */
+    CHECK(pNtQueueApcThread(GetCurrentThread(), NULL, 0, 0, 0) == 0);
 #ifdef _WIN64
     CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 10, 11, 12) == 0 && apc_args[2] == 12 && SleepEx(0, TRUE) == 0);   /* special APC runs immediately on self */
     CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 0) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[0] == 9);

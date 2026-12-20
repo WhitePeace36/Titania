@@ -1201,6 +1201,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if (access & 0x10000000u /* GENERIC_ALL */) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
+    if (DWORD se = tt_sa_check(sa)) { tt_set_last_error(se); return INVALID_HANDLE_VALUE; }
     bool inh = sa && tt_sa_inherit(sa);
     int w = 80, hgt = 25;
     WORD init_attr = 0x07;
@@ -1246,6 +1247,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { destroy(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.custom.data = b; o->u.custom.destroy = destroy; o->u.custom.kind = CSB_KIND;
+    tt_object_created(o, sa);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
@@ -1675,10 +1677,21 @@ HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access)
     if (access) tt_handle_set_access(h, access);
     return h;
 }
+uint64_t tt_console_obj_export_meta(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_CSB_KIND || !o->u.custom.data) return 0;
+    const Buffer *b = (const Buffer *)o->u.custom.data;
+    tt::ScopedLock l(lock);
+    uint64_t m = b->primary ? 1ull : 0ull;
+    m |= ((uint64_t)(uint16_t)b->w << 1) | ((uint64_t)(uint16_t)b->h << 17) |
+         ((uint64_t)(uint16_t)b->attr << 33) | ((uint64_t)(b->mode & 0x7FFFu) << 49);
+    return m;
+}
 int tt_console_obj_export_fd(const tt_object *o)
 {
     if (!o || o->type != TT_OBJ_CUSTOM) return -1;
     int k = o->u.custom.kind;
+    if (k == TT_CONDRV_SRV_KIND) return -1;
     tt_console_sess *s = nullptr;
     if (k == TT_CSB_KIND) {
         const Buffer *b = (const Buffer *)o->u.custom.data;
@@ -1689,13 +1702,42 @@ int tt_console_obj_export_fd(const tt_object *o)
     if (!s || s->fd < 0) return -1;
     return fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
 }
-tt_object *tt_console_obj_import(uint32_t kind, int fd)
+tt_object *tt_console_obj_import_meta(uint32_t kind, int fd, uint64_t meta)
 {
+    if ((int)kind == TT_CONDRV_SRV_KIND) {
+        if (fd >= 0) close(fd);
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        if (!o) return nullptr;
+        o->u.custom.kind = TT_CONDRV_SRV_KIND;
+        o->u.custom.data = nullptr;
+        o->u.custom.destroy = nullptr;
+        return o;
+    }
     tt_console_sess *s = sess_from_fd(fd);
     if (!s) return nullptr;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { tt_console_sess_release(s); return nullptr; }
     if ((int)kind == TT_CSB_KIND) {
+        bool is_primary = (meta == 0) || ((meta & 1ull) != 0);
+        if (!is_primary) {
+            int bw = (int)((meta >> 1) & 0xFFFFu);
+            int bh = (int)((meta >> 17) & 0xFFFFu);
+            if (bw <= 0 || bh <= 0 || (uint64_t)bw * (uint64_t)bh > MAX_CONSOLE_CELLS) { bw = 80; bh = 25; }
+            Buffer *b = new_buffer(bw, bh);
+            if (!b) { tt_object_release(o); tt_console_sess_release(s); return nullptr; }
+            b->primary = false;
+            b->shm_backed = false;
+            b->sess = s;
+            b->attr = (WORD)((meta >> 33) & 0xFFFFu);
+            if (!b->attr) b->attr = 0x07;
+            b->popup = b->attr;
+            b->mode = (DWORD)((meta >> 49) & 0x7FFFu);
+            if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
+            o->u.custom.kind = TT_CSB_KIND;
+            o->u.custom.data = b;
+            o->u.custom.destroy = destroy;
+            return o;
+        }
         Buffer *b = new (std::nothrow) Buffer;
         if (!b) { tt_object_release(o); tt_console_sess_release(s); return nullptr; }
         b->primary = true;
@@ -1714,6 +1756,7 @@ tt_object *tt_console_obj_import(uint32_t kind, int fd)
     o->u.custom.destroy = sess_destroy_cb;
     return o;
 }
+tt_object *tt_console_obj_import(uint32_t kind, int fd) { return tt_console_obj_import_meta(kind, fd, 1ull); }
 extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o)
 {
     if (!o || o->type != TT_OBJ_CUSTOM) return true;

@@ -42,6 +42,7 @@ extern int tt_console_current_shm_fd(void);
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
+extern void tt_object_sd_discard(const char *s);
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
 extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
@@ -163,7 +164,7 @@ bool recv_msg(int s, hb_msg *m, int *fd, pid_t *sender = NULL, uid_t *sender_uid
     int pfd = -1;
     for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
         if (c->cmsg_level != SOL_SOCKET) continue;
-        if (c->cmsg_type == SCM_RIGHTS) {
+        if (c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
             size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
             for (size_t k = 0; k < n; k++) {
                 int f; memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f);
@@ -179,7 +180,7 @@ bool recv_msg(int s, hb_msg *m, int *fd, pid_t *sender = NULL, uid_t *sender_uid
             pfd = f;
         }
     }
-    if (r < (ssize_t)sizeof *m) { if (*fd >= 0) close(*fd); *fd = -1; if (pfd >= 0) close(pfd); return false; }
+    if (r < (ssize_t)sizeof *m || (h.msg_flags & MSG_CTRUNC)) { if (*fd >= 0) close(*fd); *fd = -1; if (pfd >= 0) close(pfd); return false; }
     if (sender_pidfd) *sender_pidfd = pfd; else if (pfd >= 0) close(pfd);
     if (extra_got) *extra_got = (size_t)r - sizeof *m;
     m->path[sizeof m->path - 1] = 0;
@@ -769,7 +770,8 @@ bool serve(int c, bool need_pidfd)
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
-    send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
+    bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
+    if (!sent && m.op == HB_GET && r.path[0]) tt_object_sd_discard(r.path);
     if (out_fd >= 0) close(out_fd);
     return false;
 }
@@ -1144,6 +1146,7 @@ uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags,
     tt_hb_peer_dead = dead;
     if (dead) *err = ERROR_ACCESS_DENIED;
     int saved_errno = errno;
+    if (*err && !path.empty()) tt_object_sd_discard(path.c_str());
     if (fd >= 0) close(fd);
     if (rfd >= 0) close(rfd);
     if (__builtin_expect(*err != 0 && tt_debug >= 2, 0)) {
@@ -1221,6 +1224,10 @@ int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
         if (err_out) *err_out = (DWORD)r.status;
         return -1;
     }
+    if (fd < 0) {
+        if (err_out) *err_out = ERROR_INVALID_HANDLE;
+        return -1;
+    }
     if (err_out) *err_out = 0;
     return fd;
 }
@@ -1270,7 +1277,9 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     /* (the child listens before its main thread starts). A suspension may wait 5 s for a thread stuck in libc. */
     set_timeouts(s, 10000);
     /* a child that cannot be reached is ending (or gone): its thread is, as Windows says, ERROR_ACCESS_DENIED (review 106 R4) */
-    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_ACCESS_DENIED; }
+    int crc = -1;
+    if (al) { do { crc = connect(s, (sockaddr *)&a, al); } while (crc < 0 && errno == EINTR); }
+    if (crc) { close(s); return ERROR_ACCESS_DENIED; }
     alignas(16) CONTEXT tmp;
     if (has_ctx) memcpy(&tmp, c, sizeof tmp);
     hb_msg r; int fd = -1;
@@ -1326,7 +1335,9 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
     sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
     set_timeouts(s, brief ? 200 : 10000);   /* (a suspension may wait 5 s for a thread stuck in libc) */
-    if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
+    int crc = -1;
+    if (al) { do { crc = connect(s, (sockaddr *)&a, al); } while (crc < 0 && errno == EINTR); }
+    if (crc) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
     alignas(16) uint8_t tmp[2048];
     if (has_ctx) memcpy(tmp, ctx, ctx_size);
     iovec v[2] = { { &m, sizeof m }, { tmp, ctx_size } };

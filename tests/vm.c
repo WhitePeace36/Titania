@@ -2580,15 +2580,12 @@ static void test_parity_vm_sections_ww(void)
                 CloseHandle(oq);
             }
 
-            /* 3. OpenFileMappingW with 0, FILE_MAP_COPY, and FILE_MAP_EXECUTE|FILE_MAP_READ */
+            /* 3. OpenFileMappingW with 0 (Win11 26100 rejects zero-access open -> ERROR_ACCESS_DENIED),
+             * FILE_MAP_COPY, and FILE_MAP_EXECUTE|FILE_MAP_READ */
+            SetLastError(0);
             HANDLE m0 = OpenFileMappingW(0, FALSE, L"Global\\tt_p367_sec_b7");
-            CHECK(m0 != NULL);
-            if (m0) {
-                CHECK_EQ(p367_granted(m0), 0);
-                SetLastError(0); CHECK(!MapViewOfFile(m0, FILE_MAP_READ, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
-                SetLastError(0); CHECK(!MapViewOfFile(m0, FILE_MAP_COPY, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
-                CloseHandle(m0);
-            }
+            CHECK(m0 == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+            if (m0) CloseHandle(m0);
             HANDLE mc = OpenFileMappingW(FILE_MAP_COPY, FALSE, L"Global\\tt_p367_sec_b7");
             CHECK(mc != NULL);
             if (mc) {

@@ -6016,3 +6016,16 @@ src/msvcirt.cpp                ^(p3_msvcirt_462|wave_1371_conf_msvcirt_com)\b
 src/dinput.cpp                 ^(dinput|wave_1371_conf_msvcirt_com)\b
 src/p3_com_sat.cpp             ^(p3_com_oleaut_451|stub_burn_476|wave_1371_conf_msvcirt_com)\b
 src/winrt_classes_ext.cpp      ^(winrt_classes_closure_488|wave_1371_conf_msvcirt_com)\b
+tests/wave_1365_sd_dacl_ipc_sibs.c ^wave_1365_sd_dacl_ipc_sibs\b
+src/security_objects.cpp       ^wave_1365_sd_dacl_ipc_sibs\b
+src/security_access.cpp        ^wave_1365_sd_dacl_ipc_sibs\b
+src/security.cpp               ^wave_1365_sd_dacl_ipc_sibs\b
+src/spawn.cpp                  ^wave_1365_sd_dacl_ipc_sibs\b
+src/hbroker.cpp                ^wave_1365_sd_dacl_ipc_sibs\b
+src/shobj.cpp                  ^wave_1365_sd_dacl_ipc_sibs\b
+src/pipe.cpp                   ^wave_1365_sd_dacl_ipc_sibs\b
+src/file_map.cpp               ^wave_1365_sd_dacl_ipc_sibs\b
+src/sync.cpp                   ^wave_1365_sd_dacl_ipc_sibs\b
+src/iocp.cpp                   ^wave_1365_sd_dacl_ipc_sibs\b
+src/console_output.cpp         ^wave_1365_sd_dacl_ipc_sibs\b
+src/ntdll_obj.cpp              ^wave_1365_sd_dacl_ipc_sibs\b

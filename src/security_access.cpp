@@ -777,27 +777,37 @@ struct tok_blob {
     uint32_t magic, size, kind, flags, deny_only, nprivs, nrestrict, dacl_len;
     int32_t il;
     sid_buf group;
+    uint32_t id_lo, mod_lo, sd_len;
+    int32_t id_hi, mod_hi;
 };
 constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
-static_assert(sizeof(tok_blob) == 104 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8 };
-uint32_t token_blob(token *t, uint8_t *buf, uint32_t cap)
+static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
+              offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
+              offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32 };
+static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
     uint32_t dl = t->dacl ? (uint32_t)t->dacl->size() : 0;
-    uint32_t size = (uint32_t)sizeof(tok_blob) + (uint32_t)t->nprivs * 8 + (uint32_t)t->nrestrict * (uint32_t)sizeof(sid_buf) + dl;
+    uint32_t sl = sd ? (uint32_t)sd->size() : 0;
+    uint32_t size = (uint32_t)sizeof(tok_blob) + (uint32_t)t->nprivs * 8 + (uint32_t)t->nrestrict * (uint32_t)sizeof(sid_buf) + dl + sl;
     if (!buf || cap < size) return size;
     tok_blob b = {};
     b.magic = TOK_BLOB_MAGIC; b.size = size; b.kind = t->kind; b.deny_only = t->deny_only;
-    b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) | (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0);
+    b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
+              (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
+              (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
+    b.id_lo = t->id.lo; b.id_hi = t->id.hi; b.mod_lo = t->modified.lo; b.mod_hi = t->modified.hi; b.sd_len = sl;
     uint8_t *p = buf;
     memcpy(p, &b, sizeof b); p += sizeof b;
     for (int i = 0; i < t->nprivs; i++) { memcpy(p, &t->p[i].luid, 4); memcpy(p + 4, &t->p[i].attrs, 4); p += 8; }
     for (int i = 0; i < t->nrestrict; i++) { memcpy(p, &t->restrict_sids[i], sizeof(sid_buf)); p += sizeof(sid_buf); }
-    if (dl) memcpy(p, t->dacl->data(), dl);
+    if (dl) { memcpy(p, t->dacl->data(), dl); p += dl; }
+    if (sl) memcpy(p, sd->data(), sl);
     return size;
 }
+uint32_t token_blob(token *t, uint8_t *buf, uint32_t cap) { return token_blob_sd(t, nullptr, buf, cap); }
 /* the blob's state into t (false: not a valid blob; t unchanged) */
 bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
 {
@@ -805,7 +815,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     if (!buf || size < sizeof b) return false;
     memcpy(&b, buf, sizeof b);
     if (b.magic != TOK_BLOB_MAGIC || b.size != size || b.nprivs > (uint32_t)MAX_PRIVS || b.nrestrict > 4096 ||
-        sizeof b + (uint64_t)b.nprivs * 8 + (uint64_t)b.nrestrict * sizeof(sid_buf) + b.dacl_len != size) return false;
+        sizeof b + (uint64_t)b.nprivs * 8 + (uint64_t)b.nrestrict * sizeof(sid_buf) + b.dacl_len + b.sd_len != size) return false;
     const uint8_t *p = buf + sizeof b;
     tt::ScopedLock l(t->lock);
     t->nprivs = (int)b.nprivs;
@@ -814,7 +824,11 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     for (uint32_t i = 0; i < b.nrestrict; i++) { memcpy(&t->restrict_sids[i], p, sizeof(sid_buf)); p += sizeof(sid_buf); }
     t->nrestrict = (int)b.nrestrict;
     t->deny_only = b.deny_only; t->il = b.il; t->group = b.group;
-    t->elevated = b.flags & TB_ELEVATED; t->filtered = b.flags & TB_FILTERED; t->owner_admins = b.flags & TB_OWNER_ADMINS;
+    t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
+    t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
+    t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
+    if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
+    if (b.mod_lo || b.mod_hi) t->modified = { b.mod_lo, b.mod_hi };
     delete t->dacl; t->dacl = (b.flags & TB_DACL) ? new std::vector<BYTE>(p, p + b.dacl_len) : nullptr;
     return true;
 }
@@ -881,25 +895,29 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
     }
     token *t = token_new(imp_kind(2));
     if (!token_unblob(t, blob, size)) { TT_TRACE("spawn: the impersonation token blob is not valid\n"); token_unref(t); return; }
-    DWORD k = ((const tok_blob *)blob)->kind;
-    if ((k >> 8 & 0xFF) == 2) t->kind = imp_kind((int)(k & 0xFF));   /* its impersonation level */
+    tok_blob hdr;
+    memcpy(&hdr, blob, sizeof hdr);
+    if ((hdr.kind >> 8 & 0xFF) == 2) t->kind = (hdr.kind & 0x10000u /* IMP_ANONYMOUS */) | imp_kind((int)(hdr.kind & 0xFF));   /* its impersonation level */
     set_thread_token(tt_current(), t);
 }
 void tt_token_release(void *t) { token_unref((token *)t); }
 /* cross-process token handle export/import (spawn.cpp tt_object_export / tt_object_import):
- * serializes the token blob into an anonymous memfd so both hbroker (DuplicateHandle) and
- * CreateProcess handle inheritance carry the full token state cleanly across 32/64-bit processes */
-int tt_token_export_fd(void *tok_ptr, uint32_t *size_out)
+ * serializes the token blob + optional object SD into an anonymous memfd so both hbroker
+ * (DuplicateHandle) and CreateProcess handle inheritance carry the full token state cleanly */
+int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullptr)
 {
     if (!tok_ptr || !size_out) return -1;
     token *t = (token *)tok_ptr;
+    extern bool tt_object_sd_get_raw(tt_object *o, std::vector<BYTE> *out);
+    std::vector<BYTE> sd_raw;
+    bool have_sd = obj && tt_object_sd_get_raw(obj, &sd_raw);
     std::vector<uint8_t> buf;
     uint32_t n = 0;
     for (int tries = 0; tries < 8; tries++) {
-        n = token_blob(t, NULL, 0);
+        n = token_blob_sd(t, have_sd ? &sd_raw : nullptr, NULL, 0);
         if (!n || n > 256u * 1024u) return -1;
         buf.resize(n);
-        if (token_blob(t, buf.data(), n) == n) break;
+        if (token_blob_sd(t, have_sd ? &sd_raw : nullptr, buf.data(), n) == n) break;
         if (tries == 7) return -1;
     }
     int fd = memfd_create("titania-tok", MFD_CLOEXEC);
@@ -941,6 +959,10 @@ tt_object *tt_token_import_fd(int fd, uint32_t size)
     o->u.custom.kind = 'K';
     o->u.custom.destroy = tt_token_release;
     o->u.custom.data = t;
+    if (hdr.sd_len >= 20 && hdr.sd_len <= size - sizeof(tok_blob)) {
+        extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+        tt_object_sd_set_raw(o, buf.data() + (size - hdr.sd_len), hdr.sd_len);
+    }
     return o;
 }
 
@@ -1416,6 +1438,26 @@ bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16s
 typedef LONG NTSTATUS_S;
 /* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: the source's, else anonymous) */
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
+static NTSTATUS_S tok_sa_err_to_nt(DWORD e)
+{
+    switch (e) {
+    case 0: return 0;
+    case 1305: return (NTSTATUS_S)0xC0000058;
+    case 1307: return (NTSTATUS_S)0xC000005A;
+    case 1314: return (NTSTATUS_S)0xC0000061;
+    case 1336: return (NTSTATUS_S)0xC0000077;
+    case 1338: return (NTSTATUS_S)0xC0000079;
+    default: return (NTSTATUS_S)0xC000000D;
+    }
+}
+static void tok_apply_oa_sd(HANDLE h, void *sd)
+{
+    if (!h || !sd) return;
+    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!r || r->u.custom.kind != 'K') return;
+    struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, sd, FALSE };
+    tt_object_created(r.get(), &sa);
+}
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
     NTSTATUS pst = 0;
@@ -1446,10 +1488,15 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
     }
     /* the new token is an object created with these attributes (ObCreateObject), after the source handle */
     if (has_oa && !tt_oa_header_ok(local_oa.Length, local_oa.attrs)) return (NTSTATUS_S)0xC000000D;
+    if (has_oa && local_oa.sd) {
+        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, local_oa.sd, FALSE };
+        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
+    }
     if (type == 1 && !(has_oa && local_oa.qos)) level = 2;   /* a primary token: the level does not apply */
     HANDLE h_out = NULL;
     DWORD e = duplicate_token(src, access, level, type, effective, &h_out);
     if (!e) {
+        if (has_oa && local_oa.sd) tok_apply_oa_sd(h_out, local_oa.sd);
         if (has_oa && (local_oa.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h_out, 1, 1);
         memcpy(out, &h_out, sizeof h_out);
         return 0;
@@ -1756,6 +1803,7 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     if (oa) {
         if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
     }
     if (pkg_sid && !probe_sid_read(pkg_sid, &pst)) return (NTSTATUS_S)pst;
     struct SID_ATTR_LB_ { void *Sid; DWORD Attributes; };
@@ -1776,6 +1824,10 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
     if (!sid_valid(pkg_sid)) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
+    if (oa && oa_copy.sd) {
+        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.sd, FALSE };
+        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
+    }
 
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
@@ -1787,6 +1839,7 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     HANDLE h = token_handle(n, access ? access : (have & 0x00FFFFFF) ? have : 0xF01FF);
     token_unref(n);
     if (!h) return (NTSTATUS_S)0xC000009A;
+    if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
     if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return 0;
@@ -1837,6 +1890,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (oa) {
         if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
         if (oa_copy.qos) {
             if (!tt_probe_read_range(oa_copy.qos, 12, &pst)) return (NTSTATUS_S)pst;
             DWORD qos[3];
@@ -1856,6 +1910,10 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (!probe_sid_read(pg_sid_p, &pst)) return (NTSTATUS_S)pst;
     if (!sid_valid(pg_sid_p)) return (NTSTATUS_S)0xC0000078;
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
+    if (oa && oa_copy.sd) {
+        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.sd, FALSE };
+        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
+    }
 
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;
@@ -1877,6 +1935,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     HANDLE h = token_handle(n, access ? access : 0xF01FF);
     token_unref(n);
     if (!h) return (NTSTATUS_S)0xC000009A;
+    if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
     if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return 0;
