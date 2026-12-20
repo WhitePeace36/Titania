@@ -2808,6 +2808,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 bool progressed = false;
                 {
                     tt::ScopedLock l(c->mu);
+                    struct DoneMark { ConnDone &d; ~DoneMark() { d.mark_locked(); } } mark{ done };
                     if (__atomic_load_n(&c->shared, __ATOMIC_ACQUIRE)) { fell_shared = true; break; }
                     pipe_dir_q &dq = c->dir[d];
                     if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
@@ -2865,7 +2866,6 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         }
                     }
                     fseq = __atomic_load_n(&dq.flush_seq, __ATOMIC_ACQUIRE);
-                    done.mark_locked();
                 }
                 done.flush();
                 if (woff >= n) break;

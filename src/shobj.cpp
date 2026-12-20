@@ -956,7 +956,8 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         bd_head *h = (bd_head *)cur;
         uintptr_t h_key = (uintptr_t)h;
         if (!g_bds.count(h_key) || !tt_mem_readable(h, sizeof(bd_head))) return false;
-        if (h->magic != BD_MAGIC || h->total < sizeof(bd_head) || h->total > BD_MAX_TOTAL) return false;
+        if (h->magic != BD_MAGIC || h->total < sizeof(bd_head) || h->total > BD_MAX_TOTAL ||
+            !tt_mem_readable(h, h->total)) return false;
         if ((uint64_t)h->total + add > BD_MAX_TOTAL) return false;
         if (reject_dup_label) {
             const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
