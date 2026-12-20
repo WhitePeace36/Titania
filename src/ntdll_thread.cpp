@@ -699,7 +699,13 @@ __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_nt_set_context_entry(HA
 }
 #else
 static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx) { return nt_get_context_thread_impl(h, ctx, true); }
-static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx) { return nt_set_context_thread_impl(h, ctx, true); }
+static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+{
+    extern bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out);
+    NTSTATUS st = 0;
+    if (tt_i386_set_self_context(h, (const CONTEXT *)ctx, &st)) return st;
+    return nt_set_context_thread_impl(h, ctx, true);
+}
 #endif
 NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
@@ -863,7 +869,10 @@ static WINAPI BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
     tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
     return r && r->u.thread.t == tt_current();
 }
-static WINAPI void *tt_RtlGetCurrentPeb(void) { return tt_peb; }
+static WINAPI void *tt_RtlGetCurrentPeb(void)
+{
+    return tt_thread_has_teb() ? *(void *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+}
 static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number; BYTE Reserved; };
 static_assert(sizeof(PROCESSOR_NUMBER_) == 4, "PROCESSOR_NUMBER size");

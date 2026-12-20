@@ -620,19 +620,13 @@ public:
 
 class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
-    pthread_mutex_t mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IWSDUdpAddressObj> local_;
     std::shared_ptr<IWSDUdpAddressObj> remote_;
     WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 450 };
     static void release_addr(IWSDUdpAddressObj *p) { if (p) p->Release(); }
 public:
-    WsdUdpMsgParamsImpl() {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&mu_, &a);
-        pthread_mutexattr_destroy(&a);
-    }
+    WsdUdpMsgParamsImpl() = default;
     ~WsdUdpMsgParamsImpl() {
         local_.reset();
         remote_.reset();
@@ -834,7 +828,7 @@ public:
 
 class WsdHttpMsgParamsImpl final : public IWSDHttpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
-    pthread_mutex_t mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IWSDUnknown> local_;
     std::shared_ptr<IWSDUnknown> remote_;
     std::shared_ptr<IWSDUnknown> ctx_;
@@ -844,13 +838,7 @@ class WsdHttpMsgParamsImpl final : public IWSDHttpMessageParametersObj {
     static void addref_unk(IWSDUnknown *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
     static void release_unk(IWSDUnknown *p) { if (p) { tt::AppCall ac; p->Release(); } }
 public:
-    WsdHttpMsgParamsImpl() {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&mu_, &a);
-        pthread_mutexattr_destroy(&a);
-    }
+    WsdHttpMsgParamsImpl() = default;
     ~WsdHttpMsgParamsImpl() {
         local_.reset();
         remote_.reset();
@@ -3184,13 +3172,15 @@ static WINAPI HANDLE tt_SnmpStrToContext(HANDLE sess, const smiOCTETS_ *str)
         auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
         return nullptr;
     }
+    smiOCTETS_ snap{};
+    memcpy(&snap, str, sizeof snap);
     std::vector<BYTE> data;
-    if (str->len > 0) {
-        if (!str->ptr || str->len > (1u << 16) || !tt_mem_readable(str->ptr, str->len)) {
+    if (snap.len > 0) {
+        if (!snap.ptr || snap.len > (1u << 16) || !tt_mem_readable(snap.ptr, snap.len)) {
             auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
             return nullptr;
         }
-        data.assign(str->ptr, str->ptr + str->len);
+        data.assign(snap.ptr, snap.ptr + snap.len);
     }
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
@@ -7034,11 +7024,12 @@ static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, 
 {
     if (dwLevel != 0u && dwLevel != 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
-    const auto *c = (const MPR_CREDENTIALSEX_0_ *)pBuf;
-    if (c->dwSize > (1u << 16) || (c->dwSize > 0 && (!c->lpbCredentialsInfo || !tt_mem_readable(c->lpbCredentialsInfo, c->dwSize))))
+    MPR_CREDENTIALSEX_0_ snap{};
+    memcpy(&snap, pBuf, sizeof snap);
+    if (snap.dwSize > (1u << 16) || (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize))))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (c->dwSize > 0) v.assign(c->lpbCredentialsInfo, c->lpbCredentialsInfo + c->dwSize);
+    if (snap.dwSize > 0) v.assign(snap.lpbCredentialsInfo, snap.lpbCredentialsInfo + snap.dwSize);
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto it = st.servers.find(hSrv);
     if (it == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -7667,11 +7658,12 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentialsEx(HANDLE hSrv, HANDLE hIf
 {
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     if (!pBuf || !tt_mem_readable(pBuf, sizeof(MPR_CREDENTIALSEX_0_))) return ERROR_INVALID_PARAMETER;
-    const auto *c = (const MPR_CREDENTIALSEX_0_ *)pBuf;
-    if (c->dwSize > (1u << 16) || (c->dwSize > 0 && (!c->lpbCredentialsInfo || !tt_mem_readable(c->lpbCredentialsInfo, c->dwSize))))
+    MPR_CREDENTIALSEX_0_ snap{};
+    memcpy(&snap, pBuf, sizeof snap);
+    if (snap.dwSize > (1u << 16) || (snap.dwSize > 0 && (!snap.lpbCredentialsInfo || !tt_mem_readable(snap.lpbCredentialsInfo, snap.dwSize))))
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> v;
-    if (c->dwSize) v.assign(c->lpbCredentialsInfo, c->lpbCredentialsInfo + c->dwSize);
+    if (snap.dwSize) v.assign(snap.lpbCredentialsInfo, snap.lpbCredentialsInfo + snap.dwSize);
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
@@ -8739,17 +8731,21 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
 {
     if (!pFlt || !tt_mem_writable(pFlt, sizeof(*pFlt))) return ERROR_INVALID_PARAMETER;
     *pFlt = nullptr;
-    if (!flt || !tt_mem_readable(flt, sizeof(*flt)) || flt->PatternSize > (1u << 16))
+    if (!flt || !tt_mem_readable(flt, sizeof(*flt)))
+        return ERROR_INVALID_PARAMETER;
+    TcGenFilter_ snap{};
+    memcpy(&snap, flt, sizeof snap);
+    if (snap.PatternSize > (1u << 16))
         return ERROR_INVALID_PARAMETER;
     TcFilterRec rec;
     rec.flow = flow;
-    rec.addr_type = flt->AddressType;
-    if (flt->PatternSize > 0) {
-        if (!flt->Pattern || !flt->Mask ||
-            !tt_mem_readable(flt->Pattern, flt->PatternSize) || !tt_mem_readable(flt->Mask, flt->PatternSize))
+    rec.addr_type = snap.AddressType;
+    if (snap.PatternSize > 0) {
+        if (!snap.Pattern || !snap.Mask ||
+            !tt_mem_readable(snap.Pattern, snap.PatternSize) || !tt_mem_readable(snap.Mask, snap.PatternSize))
             return ERROR_INVALID_PARAMETER;
-        rec.pattern.assign((const BYTE *)flt->Pattern, (const BYTE *)flt->Pattern + flt->PatternSize);
-        rec.mask.assign((const BYTE *)flt->Mask, (const BYTE *)flt->Mask + flt->PatternSize);
+        rec.pattern.assign((const BYTE *)snap.Pattern, (const BYTE *)snap.Pattern + snap.PatternSize);
+        rec.mask.assign((const BYTE *)snap.Mask, (const BYTE *)snap.Mask + snap.PatternSize);
     }
     HANDLE h = nullptr;
     {

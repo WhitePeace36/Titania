@@ -7091,15 +7091,16 @@ int main(int argc, char **argv)
         SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);   /* released already */
     }
 
-    /* section handles keep their access: a read-only duplicate cannot gain write access (Chromium's
-     * read-only shared memory relies on this) */
+    /* section handles keep their access: a read-only handle and its DUPLICATE_SAME_ACCESS copy cannot
+     * map writable views, while Win11 26100 allows DuplicateHandle widening against the default SD */
     {
         HANDLE rw = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), ro = NULL, w2 = NULL, same = NULL;
         CHECK(rw && DuplicateHandle(GetCurrentProcess(), rw, GetCurrentProcess(), &ro, FILE_MAP_READ | SECTION_QUERY, FALSE, 0));
-        CHECK(!DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED);
         CHECK(DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &same, 0, FALSE, DUPLICATE_SAME_ACCESS));
-        CHECK(!DuplicateHandle(GetCurrentProcess(), same, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0));
         CHECK(!MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(!MapViewOfFile(same, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &w2, FILE_MAP_WRITE, FALSE, 0) && w2);
+        if (w2) { CloseHandle(w2); w2 = NULL; }
         char *rv = (char *)MapViewOfFile(ro, FILE_MAP_READ, 0, 0, 0), *wv = (char *)MapViewOfFile(rw, FILE_MAP_WRITE, 0, 0, 0);
         CHECK(rv && wv && !((ULONG_PTR)rv & 0xFFFF) && !((ULONG_PTR)wv & 0xFFFF));   /* 64 KiB allocation granularity */
         if (rv && wv) { wv[10] = 42; CHECK(rv[10] == 42); UnmapViewOfFile(rv); UnmapViewOfFile(wv); }

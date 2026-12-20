@@ -380,8 +380,8 @@ static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, 
 }
 static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
 {
-    /* a module's base only, as DisableThreadLibraryCalls */
-    if (!tt::with_module_by_addr(m, [m](tt_module *mod) { return mod && mod->base == (uint8_t *)m; }))
+    /* a loaded module's exact base only, as DisableThreadLibraryCalls */
+    if (!tt::with_module_by_addr(m, [m](tt_module *mod) { return mod && mod->base == (uint8_t *)m && (mod->refcount > 0 || mod->pinned); }))
         return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
     api<BOOL (WINAPI *)(HMODULE)>("kernel32", "DisableThreadLibraryCalls")(m);
     return 0;
@@ -393,7 +393,7 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
     bool found = false;
     if (m) {
         found = tt::with_module_by_addr(m, [&](tt_module *mod) {
-            if (!mod || !mod->win_path) return false;
+            if (!mod || mod->base != (uint8_t *)m || (mod->refcount <= 0 && !mod->pinned) || !mod->win_path) return false;
             path.assign((const char16_t *)mod->win_path);
             return true;
         });
@@ -452,11 +452,13 @@ static void dbgprint_raise_call(void *p)
     tt_RaiseException(0x40010006 /* DBG_PRINTEXCEPTION_C */, 0, 2, args);
 }
 static bool dbgprint_filter(const EXCEPTION_RECORD *rec, void *) { return rec->ExceptionCode == 0x40010006u; }
-static __thread bool in_dbgprint;   /* TEB.InDbgPrint: a DbgPrint from a handler of its own exception prints nothing */
+static __thread bool in_dbgprint;   /* fallback for TEB-less threads; TEB.SameTebFlags.InDbgPrint is authoritative */
 static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, const char *fmt, const void *args)
 {
-    if (in_dbgprint) return 0;
-    bool debugger = tt_peb && *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged);
+    uint16_t *sf = tt_thread_has_teb() ? (uint16_t *)(tt_teb() + TEB_SameTebFlags) : nullptr;
+    if (sf ? (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & TEB_STF_IN_DEBUG_PRINT) : in_dbgprint) return 0;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    bool debugger = peb && tt_mem_readable(peb + PEB_BeingDebugged, 1) && *(const volatile uint8_t *)(peb + PEB_BeingDebugged);
     /* DbgPrint (component == ~0u) filters on DPFLTR_DEFAULT_ID / DPFLTR_INFO_LEVEL unless a debugger is attached;
      * DbgPrintEx/vDbgPrintEx raise DBG_PRINTEXCEPTION_C whenever the filter passes, even with BeingDebugged == 0. */
     bool pass = component == ~0u ? (debugger || tt_NtQueryDebugFilterState(DPFLTR_DEFAULT_ID_, 3) == 1)
@@ -480,8 +482,6 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     buf[n] = 0;
     dbgprint_raise dr = { buf, (ULONG)n };
     DWORD code;
-    tt_thread *cur = tt_current();
-    uint16_t *sf = (cur && cur->teb) ? (uint16_t *)(cur->teb + TEB_SameTebFlags) : nullptr;
     in_dbgprint = true;
     if (sf) __atomic_fetch_or(sf, (uint16_t)TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
     bool handled = tt_seh_guard(dbgprint_raise_call, &dr, dbgprint_filter, nullptr, &code);
@@ -588,7 +588,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
-    if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(0); return (DWORD)need - 1; }
+    if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need - 1; }
     if (!tt_mem_writable(buf, (size_t)need)) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
     free(w);

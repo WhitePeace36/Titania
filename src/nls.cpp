@@ -1651,7 +1651,12 @@ static WINAPI DWORD tt_GetUserDefaultLCID(void) { return tt_nls_user()->lcid; }
 static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return tt_nls_user()->lcid; }
 static WINAPI WORD tt_GetUserDefaultLangID(void) { return (WORD)tt_nls_user()->lcid; }
 static WINAPI WORD tt_GetSystemDefaultLangID(void) { return (WORD)tt_nls_user()->lcid; }
-static WINAPI DWORD tt_GetThreadLocale(void) { return thread_lcid ? thread_lcid : tt_nls_user()->lcid; }
+static WINAPI DWORD tt_GetThreadLocale(void)
+{
+    if (tt_thread_has_teb())
+        return *(const volatile ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4));
+    return thread_lcid ? thread_lcid : tt_nls_user()->lcid;
+}
 static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
 {
     const tt_nls_locale *l = tt_nls_from_lcid(lcid);
@@ -1678,11 +1683,14 @@ static WINAPI __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
     const tt_nls_locale *L = tt_nls_from_lcid(lcid);
     return thread_acp_cache = L ? locale_acp(L, 0) : tt_acp;
 }
+static __thread DWORD thread_acp_lcid;
 WINAPI __attribute__((noinline)) unsigned tt_thread_acp(void)
 {
-    if (!thread_lcid) return tt_acp;
-    if (thread_acp_cache) return thread_acp_cache;
-    return compute_thread_acp(thread_lcid);
+    DWORD lcid = tt_GetThreadLocale();
+    if (!lcid || lcid == tt_nls_user()->lcid) return tt_acp;
+    if (thread_acp_cache && thread_acp_lcid == lcid) return thread_acp_cache;
+    thread_acp_lcid = lcid;
+    return compute_thread_acp(lcid);
 }
 static int give_name(const tt_nls_locale *l, WCHAR *b, int n)
 {
@@ -1917,7 +1925,8 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
 static int lstrcmp_w(const WCHAR *a, const WCHAR *b, DWORD flags)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
-    const tt_nls_locale *l = tt_nls_from_lcid(thread_lcid ? thread_lcid : 0x400);
+    DWORD lcid = tt_GetThreadLocale();
+    const tt_nls_locale *l = tt_nls_from_lcid(lcid ? lcid : 0x400);
     if (!l) l = tt_nls_user();
     int r = tt_nls_compare(l, flags, a, -1, b, -1);
     return r ? r - 2 : 0;
@@ -1927,7 +1936,8 @@ static int lstrcmp_a(const char *a, const char *b, DWORD flags)
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     wide_tmp wa, wb;
     if (!wa.set(a, -1, tt_acp) || !wb.set(b, -1, tt_acp)) return 0;   /* lstrcmpA: LOCALE_USE_CP_ACP */
-    const tt_nls_locale *l = tt_nls_from_lcid(thread_lcid ? thread_lcid : 0x400);
+    DWORD lcid = tt_GetThreadLocale();
+    const tt_nls_locale *l = tt_nls_from_lcid(lcid ? lcid : 0x400);
     if (!l) l = tt_nls_user();
     int r = tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n);
     return r ? r - 2 : 0;

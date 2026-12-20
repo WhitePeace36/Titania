@@ -1537,11 +1537,43 @@ static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileHandle(HANDLE h, BOOLEAN *i
 { (void)h; if (!is_partial) return ST_INVALID_PARAMETER; *is_partial = FALSE; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileInfo(const void *info, ULONG cls, BOOLEAN *is_partial)
 { (void)info; (void)cls; if (!is_partial) return ST_INVALID_PARAMETER; *is_partial = FALSE; return ST_SUCCESS; }
-static WINAPI char tt_RtlQueryThreadPlaceholderCompatibilityMode(void) { return g_thr_placeholder_mode; }
+static constexpr size_t TEB_PHCM_OFF        = TT_64 ? 0x0280 : 0x0174;
+static constexpr size_t PEB_PHCM_OFF        = TT_64 ? 0x07B0 : 0x0468;
+static constexpr size_t TEB_PROXIED_PID_OFF = TT_64 ? 0x028C : 0x0180;
+static constexpr size_t TEB_SUBPROC_TAG_OFF = TT_64 ? 0x1720 : 0x0F60;
+static WINAPI char tt_RtlQueryThreadPlaceholderCompatibilityMode(void)
+{
+    if (tt_thread_has_teb()) return *(const volatile char *)(tt_teb() + TEB_PHCM_OFF);
+    return g_thr_placeholder_mode;
+}
 static WINAPI char tt_RtlSetThreadPlaceholderCompatibilityMode(char mode)
-{ char prev = g_thr_placeholder_mode; g_thr_placeholder_mode = mode; return prev; }
+{
+    if ((unsigned char)mode > 2u) return (char)-2 /* PHCM_ERROR_INVALID_PARAMETER */;
+    if (tt_thread_has_teb()) {
+        volatile char *p = (volatile char *)(tt_teb() + TEB_PHCM_OFF);
+        char prev = *p;
+        *p = mode;
+        return prev;
+    }
+    char prev = g_thr_placeholder_mode;
+    g_thr_placeholder_mode = mode;
+    return prev;
+}
 static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
-{ tt::ScopedLock l(g_proc_rtl_ext_mu); char prev = g_proc_placeholder_mode; g_proc_placeholder_mode = mode; return prev; }
+{
+    if ((unsigned char)mode > 2u) return (char)-2 /* PHCM_ERROR_INVALID_PARAMETER */;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (peb && tt_mem_writable(peb + PEB_PHCM_OFF, 1)) {
+        volatile char *p = (volatile char *)(peb + PEB_PHCM_OFF);
+        char prev = *p;
+        *p = mode;
+        return prev;
+    }
+    tt::ScopedLock l(g_proc_rtl_ext_mu);
+    char prev = g_proc_placeholder_mode;
+    g_proc_placeholder_mode = mode;
+    return prev;
+}
 
 static WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thr, ULONG flags, ULONG64 hw_mask, HANDLE *out)
 {
@@ -1602,7 +1634,12 @@ static WINAPI BOOLEAN tt_RtlIsApiSetImplemented(const char *contract)
     return tt_loader::apiset_resolve_host(s.c_str()) != nullptr ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsCurrentThreadAttachExempt(void) { return FALSE; }
+static WINAPI BOOLEAN tt_RtlIsCurrentThreadAttachExempt(void)
+{
+    if (!tt_thread_has_teb()) return FALSE;
+    USHORT stf = *(const volatile USHORT *)(tt_teb() + TEB_SameTebFlags);
+    return (stf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_RAN_PROCESS_INIT)) == TEB_STF_SKIP_THREAD_ATTACH ? TRUE : FALSE;
+}
 static WINAPI BOOLEAN tt_RtlIsMultiSessionSku(void) { return FALSE; }
 static WINAPI BOOLEAN tt_RtlIsMultiUsersInSessionSku(void) { return FALSE; }
 static WINAPI BOOLEAN tt_RtlIsNonEmptyDirectoryReparsePointAllowed(const UNICODE_STRING *path) { (void)path; return TRUE; }
@@ -1840,8 +1877,16 @@ static WINAPI NTSTATUS tt_RtlUnlockCurrentThread(void) { return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlLockModuleSection(void *addr) { return addr ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlUnlockModuleSection(void *addr) { return addr ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI NTSTATUS tt_RtlSetProxiedProcessId(ULONG pid)
-{ tt::ScopedLock l(g_proc_rtl_ext_mu); g_proxied_pid = pid; return ST_SUCCESS; }
-static WINAPI void tt_RtlSetThreadSubProcessTag(void *tag) { g_thr_subproc_tag = tag; }
+{
+    if (tt_thread_has_teb()) *(volatile ULONG *)(tt_teb() + TEB_PROXIED_PID_OFF) = pid;
+    else { tt::ScopedLock l(g_proc_rtl_ext_mu); g_proxied_pid = pid; }
+    return ST_SUCCESS;
+}
+static WINAPI void tt_RtlSetThreadSubProcessTag(void *tag)
+{
+    if (tt_thread_has_teb()) *(void *volatile *)(tt_teb() + TEB_SUBPROC_TAG_OFF) = tag;
+    else g_thr_subproc_tag = tag;
+}
 static WINAPI NTSTATUS tt_RtlGetThreadWorkOnBehalfTicket(ULONG64 *ticket, ULONG *flags)
 {
     NTSTATUS pst = 0;

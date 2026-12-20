@@ -680,7 +680,7 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     for (size_t i = 0; i < n; i++) if (dir[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     char *u = n ? w2unix(dir) : nullptr;
-    tt_dll_dir_set(u);
+    tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
     free(u);
     if (n) memcpy(set_dll_dir, dir, (n + 1) * 2);
     else set_dll_dir[0] = 0;
@@ -3770,8 +3770,11 @@ void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags)
     DWORD eff = flags & s->ContextFlags & (TT_64 ? 0x1Fu : 0x3Fu);
     copy_context_fields(d, s, eff);
 #ifdef __x86_64__
-    /* Zero FXSAVE bytes 464..511 (FltSave.Reserved4) so Set/GetThreadContext never stores or exposes Linux _fpx_sw_bytes / caller poison. */
-    if (eff & 8) memset((uint8_t *)&d->FltSave + 464, 0, 48);
+    /* Sync FltSave.MxCsr with CONTEXT::MxCsr (Win11 x64 Set/GetThreadContext) and zero FXSAVE Reserved4 (464..511). */
+    if (eff & 8) {
+        memcpy((uint8_t *)&d->FltSave + 24, &d->MxCsr, 4);
+        memset((uint8_t *)&d->FltSave + 464, 0, 48);
+    }
 #else
     if (eff & 0x20) memset(d->ExtendedRegisters + 464, 0, 48);
 #endif

@@ -2759,16 +2759,11 @@ static WINAPI BOOL tt_CreateProcessInternalA(HANDLE user_token, const char *app,
 static WINAPI DWORD tt_GetProcessVersion(DWORD pid)
 {
     if (pid == 0 || pid == (DWORD)getpid()) {
-        static void *s_gmh;
-        auto pGMH = k32_fn<HMODULE (WINAPI *)(const WCHAR *)>(&s_gmh, "GetModuleHandleW");
-        const uint8_t *base = pGMH ? (const uint8_t *)pGMH(nullptr) : nullptr;
-        if (base && tt_probe_read(base, 0x40) && base[0] == 'M' && base[1] == 'Z') {
-            uint32_t pe_off = rd32(base + 0x3C);
-            if (pe_off < 0x10000 && tt_probe_read(base + pe_off, 96) && memcmp(base + pe_off, "PE\0\0", 4) == 0) {
-                uint16_t maj = rd16(base + pe_off + 24 + 48);
-                uint16_t min = rd16(base + pe_off + 24 + 50);
-                return ((DWORD)maj << 16) | (DWORD)min;
-            }
+        uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+        if (peb && tt_mem_readable(peb + PEB_OSMajorVersion + 0x14, 8)) {
+            ULONG maj = *(const volatile ULONG *)(peb + PEB_OSMajorVersion + 0x14);
+            ULONG min = *(const volatile ULONG *)(peb + PEB_OSMajorVersion + 0x18);
+            return (maj << 16) | (min & 0xFFFFu);
         }
         return (6u << 16) | 0u;
     }

@@ -4871,6 +4871,13 @@ static bool kmt_canon_win32_name_host(const WCHAR *name, std::string *canon_out)
     return kmt_canon_win32_name_buf(name, wlen, canon_out);
 }
 
+static bool kmt_same_fd_inode(int a, int b)
+{
+    if (a < 0 || b < 0) return false;
+    struct stat sa{}, sb{};
+    return !fstat(a, &sa) && !fstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
 static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle)
 {
     std::string canon;
@@ -4884,13 +4891,35 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
     o->u.custom.kind = KMT_NT_KIND;
     o->u.custom.data = bundle;
     o->u.custom.destroy = kmt_nt_bundle_destroy;
+    DWORD eff_access = access ? access : 0x10000000u /* GENERIC_ALL */;
     if (has_name) {
-        if (kmt_insert_named_bundle(o, bundle, canon) != KMT_STATUS_SUCCESS) {
+        NTSTATUS ins = kmt_insert_named_bundle(o, bundle, canon);
+        if (ins == KMT_STATUS_OBJECT_NAME_COLLISION) {
+            /* Re-exporting an already-named Vulkan object with the same name duplicates the existing named object. */
+            tt_object *ex = kmt_lookup_named_bundle_ci(canon);
+            if (ex && ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KMT_NT_KIND && ex->u.custom.data) {
+                const kmt_nt_bundle *eb = (const kmt_nt_bundle *)ex->u.custom.data;
+                bool same = (bundle->resource && eb->resource && kmt_same_fd_inode(bundle->resource->opaque_fd, eb->resource->opaque_fd)) ||
+                            (bundle->sync && eb->sync && kmt_same_fd_inode(bundle->sync->sem_fd, eb->sync->sem_fd)) ||
+                            (bundle->fence && eb->fence && kmt_same_fd_inode(bundle->fence->fence_fd, eb->fence->fence_fd));
+                if (same) {
+                    tt_object_release(o);
+                    HANDLE h = tt_handle_alloc_access(ex, map_kmt_nt_access(eff_access));
+                    if (!h) { tt_object_release(ex); return false; }
+                    if (inherit) tt_handle_set_flags(h, 1, 1);
+                    *out_handle = h;
+                    return true;
+                }
+            }
+            if (ex) tt_object_release(ex);
+            tt_object_release(o);
+            return false;
+        }
+        if (ins != KMT_STATUS_SUCCESS) {
             tt_object_release(o);
             return false;
         }
     }
-    DWORD eff_access = access ? access : 0x10000000u /* GENERIC_ALL */;
     HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(eff_access));
     if (!h) { tt_object_release(o); return false; }
     if (inherit) tt_handle_set_flags(h, 1, 1);
@@ -4917,7 +4946,7 @@ int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint
         KmtShmGuard g(km->shm);
         if (km->shm->held && km->shm->owner_pid == my_pid &&
             km->shm->owner_start == my_start && km->shm->owner_local == 0)
-            return -1;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
+            return -2;   /* Win11: double-acquiring a Vulkan-owned keyed mutex fails with VK_ERROR_UNKNOWN */
     }
     bool immediate = (timeout_ms == 0);
     bool timed = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
@@ -5796,9 +5825,30 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters3(void *p)
 }
 static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner1(void *p) { return tt_D3DKMTSetVidPnSourceOwner(p); }
 static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner2(void *p) { return tt_D3DKMTSetVidPnSourceOwner(p); }
-static WINAPI BOOLEAN  tt_D3DKMTCheckExclusiveOwnership(void) { return FALSE; }
+static WINAPI BOOLEAN  tt_D3DKMTCheckExclusiveOwnership(void)
+{
+    kmt_state *st = kmt();
+    tt::ScopedLock l(st->lock);
+    for (const auto &o : st->vidpn_owners)
+        if (o.type == VIDPN_EXCLUSIVE || o.type == VIDPN_EMULATED) return TRUE;
+    return FALSE;
+}
 static WINAPI NTSTATUS tt_D3DKMTReleaseProcessVidPnSourceOwners(HANDLE hProc)
-{ (void)hProc; return KMT_STATUS_SUCCESS; }
+{
+    bool is_self = (hProc == (HANDLE)(LONG_PTR)-1);
+    if (!is_self) {
+        extern DWORD tt_spawn_pid(HANDLE h);
+        DWORD pid = tt_spawn_pid(hProc);
+        if (!pid) return (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */;
+        is_self = (pid == (DWORD)getpid());
+    }
+    if (is_self) {
+        kmt_state *st = kmt();
+        tt::ScopedLock l(st->lock);
+        st->vidpn_owners.clear();
+    }
+    return KMT_STATUS_SUCCESS;
+}
 static WINAPI NTSTATUS tt_D3DKMTSetStereoEnabled(BOOL bEnabled)
 { __atomic_store_n(&g_kmt_stereo_enabled, bEnabled ? TRUE : FALSE, __ATOMIC_RELEASE); return KMT_STATUS_SUCCESS; }
 static WINAPI NTSTATUS tt_D3DKMTGetProcessSchedulingPriorityClass(HANDLE hProc, int *pClass)

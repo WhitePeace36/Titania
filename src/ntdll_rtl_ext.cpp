@@ -2253,8 +2253,18 @@ static WINAPI NTSTATUS tt_RtlResetNtUserPfn(void)
     return ST_SUCCESS;
 }
 
-static WINAPI HANDLE tt_RtlGetCurrentTransaction(void) { return g_current_tx; }
-static WINAPI BOOL tt_RtlSetCurrentTransaction(HANDLE tx) { g_current_tx = tx; return TRUE; }
+static constexpr size_t TEB_CURRENT_TX_OFF = TT_64 ? 0x17B8 : 0x0FAC;
+static WINAPI HANDLE tt_RtlGetCurrentTransaction(void)
+{
+    return tt_thread_has_teb() ? *(HANDLE volatile *)(tt_teb() + TEB_CURRENT_TX_OFF) : g_current_tx;
+}
+static WINAPI BOOL tt_RtlSetCurrentTransaction(HANDLE tx)
+{
+    if (tx == (HANDLE)(LONG_PTR)-1) return FALSE;
+    if (tt_thread_has_teb()) *(HANDLE volatile *)(tt_teb() + TEB_CURRENT_TX_OFF) = tx;
+    else g_current_tx = tx;
+    return TRUE;
+}
 
 static WINAPI DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWORD *form_sz, WCHAR *family, WCHAR *form)
 {
@@ -2310,8 +2320,9 @@ static WINAPI BOOLEAN tt_RtlGetProductInfo(DWORD maj, DWORD min, DWORD sp_maj, D
 
 static WINAPI ULONG tt_RtlGetNtGlobalFlags(void)
 {
-    if (!tt_peb) return 0;
-    return *(const ULONG *)(tt_peb + PEB_NtGlobalFlag);
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (!peb || !tt_mem_readable(peb + PEB_NtGlobalFlag, sizeof(ULONG))) return 0;
+    return *(const volatile ULONG *)(peb + PEB_NtGlobalFlag);
 }
 
 static WINAPI void tt_RtlAssert(void *failed_assertion, void *file_name, ULONG line_number, const char *message)

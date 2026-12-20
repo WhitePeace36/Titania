@@ -15,6 +15,7 @@
 #include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <sys/vfs.h>
+#include <sys/xattr.h>
 #include <linux/fs.h>
 #ifndef PROC_SUPER_MAGIC
 #define PROC_SUPER_MAGIC 0x9fa0
@@ -190,6 +191,17 @@ static tt_object *file_obj(int fd, const char *path)
     return o;
 }
 
+static inline HANDLE *peb_std_slot(int i, bool write = false)
+{
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return nullptr;
+    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
+    if (!pp) return nullptr;
+    HANDLE *slot = i == 0 ? &pp->StdInput : i == 1 ? &pp->StdOutput : &pp->StdError;
+    if (!(write ? tt_mem_writable(slot, sizeof(HANDLE)) : tt_mem_readable(slot, sizeof(HANDLE)))) return nullptr;
+    return slot;
+}
+
 HANDLE tt_std_handle(int fd)
 {
     if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
@@ -203,9 +215,12 @@ HANDLE tt_std_handle(int fd)
          * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
         tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
         __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
+        if (HANDLE *wslot = peb_std_slot(fd, true)) __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
         __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
+        return h;
     }
-    return __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
+    HANDLE *rslot = peb_std_slot(fd, false);
+    return rslot ? __atomic_load_n(rslot, __ATOMIC_RELAXED) : __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
 }
 
 /* a child's std handle is the handle it inherited at the parent's value (spawn.cpp), as on Windows */
@@ -215,6 +230,7 @@ void tt_std_handle_adopt(int i, HANDLE h)
     {
         tt::ScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
+        if (HANDLE *slot = peb_std_slot(i, true)) __atomic_store_n(slot, h, __ATOMIC_RELAXED);
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
@@ -238,8 +254,11 @@ static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_slow_ms(DWOR
 static WINAPI __attribute__((no_stack_protector)) HANDLE tt_GetStdHandle(DWORD n)
 {
     unsigned idx = (unsigned)((DWORD)-10 - n);
-    if (__builtin_expect(idx < 3u && __atomic_load_n(&std_handles_set[idx], __ATOMIC_ACQUIRE), 1))
+    if (__builtin_expect(idx < 3u && __atomic_load_n(&std_handles_set[idx], __ATOMIC_ACQUIRE), 1)) {
+        if (HANDLE *slot = peb_std_slot((int)idx, false))
+            return __atomic_load_n(slot, __ATOMIC_RELAXED);
         return __atomic_load_n(&std_handles[idx], __ATOMIC_RELAXED);
+    }
     return get_std_handle_slow_ms(n);
 }
 static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
@@ -248,6 +267,7 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
     if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(std_handles_lock);
     __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
+    if (HANDLE *slot = peb_std_slot(i, true)) __atomic_store_n(slot, h, __ATOMIC_RELAXED);
     __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     return TRUE;
 }
@@ -698,6 +718,115 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000056 /* STATUS_DELETE_PENDING */);
         return INVALID_HANDLE_VALUE;
     }
+    if (!existed && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
+        size_t ulen = strlen(up);
+        while (ulen > 1 && up[ulen - 1] == '/') ulen--;
+        std::string trimmed(up, ulen);
+        size_t sl = trimmed.rfind('/');
+        if (sl != std::string::npos) {
+            std::string par(trimmed, 0, sl == 0 ? 1 : sl);
+            struct stat pst{};
+            if (!stat(par.c_str(), &pst) && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
+                free(up);
+                set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000056 /* STATUS_DELETE_PENDING */);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    /* SIB-SD-11: enforce explicit user.wine.sd xattr DACL on existing file/dir opens (zero cost when xattr absent). */
+    auto file_xattr_sd_check = [](const char *path, DWORD desired, DWORD *granted_out) -> DWORD {
+        if (granted_out) *granted_out = 0;
+        if (!path || !desired) return 0;
+        uint8_t stack_buf[512];
+        const uint8_t *raw = stack_buf;
+        std::vector<uint8_t> heap_buf;
+        ssize_t r = getxattr(path, "user.wine.sd", stack_buf, sizeof stack_buf);
+        if (r < 0 && errno == ERANGE) {
+            ssize_t sz = getxattr(path, "user.wine.sd", nullptr, 0);
+            if (sz >= 22 && sz <= 65536) {
+                heap_buf.resize((size_t)sz);
+                r = getxattr(path, "user.wine.sd", heap_buf.data(), heap_buf.size());
+                raw = heap_buf.data();
+            }
+        }
+        if (r < 22 || raw[0] != 1 || raw[1] != 0) return 0;
+        DWORD hdr[5];
+        memcpy(hdr, raw + 2, sizeof hdr);
+        /* TT_SD_DYNAMIC (0x10000) relies on parent DACL inheritance; allow inline (full inheritance wired in Wave 1374). */
+        if (hdr[0] & 0x10000u) return 0;
+        uint64_t total = 22;
+        for (int i = 1; i < 5; i++) total += hdr[i];
+        if (total > (uint64_t)r) return 0;
+        WORD ctrl = (WORD)((hdr[0] & 0x7FFFu) | 0x8000u /* SE_SELF_RELATIVE */);
+        if (!(ctrl & 0x0004u) && !(desired & 0x01000000u)) return 0;
+        auto sid_ok = [](const uint8_t *q, DWORD l) -> bool {
+            return l >= 8 && q[0] == 1 && q[1] <= 15 && (DWORD)(8u + 4u * q[1]) <= l;
+        };
+        auto acl_ok = [](const uint8_t *q, DWORD l) -> bool {
+            if (l < 8 || (q[0] != 2 && q[0] != 4)) return false;
+            WORD asz = tt_rd16_le(q + 2);
+            if (asz < 8 || asz > l) return false;
+            WORD cnt = tt_rd16_le(q + 4);
+            size_t pos = 8;
+            for (WORD i = 0; i < cnt; i++) {
+                if (pos + 4 > asz) return false;
+                WORD esz = tt_rd16_le(q + pos + 2);
+                if (esz < 4 || pos + esz > asz) return false;
+                pos += esz;
+            }
+            return true;
+        };
+        static const uint8_t def_sid[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0 };
+        const uint8_t *p = raw + 22;
+        if (hdr[1] && !sid_ok(p, hdr[1])) return 0;
+        const uint8_t *own = hdr[1] ? p : def_sid; DWORD own_l = hdr[1] ? hdr[1] : (DWORD)sizeof def_sid; p += hdr[1];
+        if (hdr[2] && !sid_ok(p, hdr[2])) return 0;
+        const uint8_t *grp = hdr[2] ? p : def_sid; DWORD grp_l = hdr[2] ? hdr[2] : (DWORD)sizeof def_sid; p += hdr[2];
+        if ((ctrl & 0x0010u) && hdr[3] && !acl_ok(p, hdr[3])) return 0;
+        const uint8_t *sacl = (ctrl & 0x0010u) && hdr[3] ? p : nullptr; DWORD sacl_l = sacl ? hdr[3] : 0; p += hdr[3];
+        if ((ctrl & 0x0004u) && hdr[4] && !acl_ok(p, hdr[4])) return 0;
+        const uint8_t *dacl = (ctrl & 0x0004u) && hdr[4] ? p : nullptr; DWORD dacl_l = dacl ? hdr[4] : 0;
+        auto a4 = [](DWORD v) -> DWORD { return (v + 3u) & ~3u; };
+        DWORD off_own = 20u;
+        DWORD off_grp = off_own + a4(own_l);
+        DWORD off_sacl = sacl ? off_grp + a4(grp_l) : 0u;
+        DWORD cur_off = sacl ? off_sacl + a4(sacl_l) : off_grp + a4(grp_l);
+        DWORD off_dacl = dacl ? cur_off : 0u;
+        DWORD sd_sz = dacl ? off_dacl + a4(dacl_l) : cur_off;
+        std::vector<uint8_t> sd(sd_sz, 0);
+        sd[0] = 1; sd[1] = 0;
+        tt_wr16_le(&sd[2], ctrl);
+        tt_wr32_le(&sd[4], off_own);
+        tt_wr32_le(&sd[8], off_grp);
+        tt_wr32_le(&sd[12], off_sacl);
+        tt_wr32_le(&sd[16], off_dacl);
+        memcpy(&sd[off_own], own, own_l);
+        memcpy(&sd[off_grp], grp, grp_l);
+        if (sacl) memcpy(&sd[off_sacl], sacl, sacl_l);
+        if (dacl) memcpy(&sd[off_dacl], dacl, dacl_l);
+        static const DWORD file_map[4] = { 0x00120089u, 0x00120116u, 0x001200A0u, 0x001F01FFu };
+        extern DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted);
+        DWORD g = 0;
+        DWORD err = tt_access_check_host(sd.data(), desired, file_map, &g);
+        if (err == 1338 /* ERROR_INVALID_SECURITY_DESCR */) return 0;
+        if (!err && granted_out) *granted_out = g;
+        return err;
+    };
+    if (existed && !created_dir && acc) {
+        DWORD sd_g = 0;
+        if (DWORD se = file_xattr_sd_check(up, acc, &sd_g)) {
+            free(up);
+            set_file_err(se, se == 1314 ? (NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */ : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (max_allow && sd_g) {
+            rights = sd_g;
+            granted = sd_g | (acc & 0x01000000u) | 0x00800000u;
+            if (!(sd_g & (2u | FILE_APPEND_DATA)) && !wr) {
+                of = (of & ~O_ACCMODE) | O_RDONLY;
+            }
+        }
+    }
     if (existed && S_ISREG(st.st_mode)) {
         extern DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DWORD disp, DWORD flags);
         if (DWORD me = tt_file_map_check_open(st.st_dev, st.st_ino, rights, share, disp, flags)) {
@@ -775,7 +904,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow && !truncate) || S_ISSOCK(st.st_mode));
     int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
-    if (fd < 0 && (errno == EACCES || errno == EROFS) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
+    if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
         fd = open(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
         if (fd >= 0) {
@@ -1037,7 +1166,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | (max_allow && !append ? O_RDWR : (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
-    if (fd < 0 && (errno == EACCES || errno == EROFS) && max_allow && !wr) {
+    if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr) {
         fd = open(up, (of & ~O_ACCMODE) | O_RDONLY, 0644);
         if (fd >= 0) { rights &= ~0x00000116u; granted &= ~0x00000116u; }
     }
@@ -2259,7 +2388,16 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
         NTSTATUS mst = 0;
-        if (::tt_mailslot_any() && ::tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) return mst;
+        if (::tt_mailslot_any()) {
+            if (eobj) tt_event_reset(eobj.get());
+            if (::tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) {
+                if (apc && !fobj->port && mst != (NTSTATUS)0x103 && ((ULONG)mst >> 30) != 3) {
+                    extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
+                    tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
+                }
+                return mst;
+            }
+        }
     }
     if (has_off && off_val < 0 && off_val != -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     int rfd = (fobj->type == TT_OBJ_FILE) ? fobj->u.file.fd : -1;
@@ -2914,7 +3052,9 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     (void)c;
     tt::Ref o = file_handle(h);
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!(o->u.file.access & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    DWORD ha = tt_handle_access(h);
+    DWORD eff_acc = ha ? ha : o->u.file.access;
+    if (!(eff_acc & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     struct timespec ts[2];
     bool any = ft_to_timespec(a, &ts[0]) | ft_to_timespec(w, &ts[1]);
     if (any && futimens(o->u.file.fd, ts)) {
@@ -3040,7 +3180,11 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
-        char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
+        extern bool tt_fd_path(int fd, std::string *out);
+        std::string cur;
+        const char *use_p = fp;
+        if (!o->u.file.link && tt_fd_path(fd, &cur)) use_p = cur.c_str();
+        char *wp = use_p ? tt_unix_to_win(use_p) : strdup("\\");
         WCHAR *w = wp ? tt_u2w(wp[0] && wp[1] == ':' ? wp + 2 : wp, -1) : NULL;
         if (!w) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* (bug: a NULL name was dereferenced) */
         else {
@@ -3122,6 +3266,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         if (size < 2 * P + 4) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         DWORD nl = tt_rd32_le((const uint8_t *)buf + 2 * P);
         if (nl > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        if (nl & 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::u16string name(nl / 2, u'\0');
         if (nl / 2) memcpy(&name[0], (const uint8_t *)buf + 2 * P + 4, (nl / 2) * 2);
         HANDLE root = nullptr;
@@ -3135,7 +3280,10 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
             static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
             DWORD l = gfp((const WCHAR *)dos.c_str(), 4096, full, NULL);
             if (!l || l >= 4096) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-            name = u"\\??\\" + std::u16string((const char16_t *)full, l);
+            if (l >= 2 && full[0] == '\\' && full[1] == '\\')
+                name = u"\\??\\UNC\\" + std::u16string((const char16_t *)full + 2, l - 2);
+            else
+                name = u"\\??\\" + std::u16string((const char16_t *)full, l);
         }
         size_t rsz = 2 * P + 4 + name.size() * 2 + 2;
         if (nt_sif) {

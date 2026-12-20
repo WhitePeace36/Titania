@@ -966,31 +966,34 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
     li->T2Time = now + 75600u;
     li->LeaseExpires = now + 86400u;
 
-    if (opt_out && opt_list && tt_mem_readable(opt_list, sizeof *opt_list) &&
-        opt_list->NumOptions > 0 && opt_list->NumOptions <= 256 &&
-        opt_list->OptionIDArray && tt_mem_readable(opt_list->OptionIDArray, opt_list->NumOptions)) {
-        resolv_info res = parse_resolv_conf();
-        std::vector<BYTE> tlv;
-        for (DWORD k = 0; k < opt_list->NumOptions; k++) {
-            BYTE id = opt_list->OptionIDArray[k];
-            std::vector<BYTE> v = resolve_dhcp4_option(*ifc, res, id, false);
-            if (!v.empty() && v.size() <= 255) {
-                tlv.push_back(id);
-                tlv.push_back((BYTE)v.size());
-                tlv.insert(tlv.end(), v.begin(), v.end());
-            }
-        }
-        size_t osz = 0;
-        if (tt::checked_add(sizeof(DHCP_OPTION_INFO_), tlv.size(), &osz)) {
-            BYTE *oblk = (BYTE *)dhcp_tracked_alloc(osz);
-            if (oblk) {
-                DHCP_OPTION_INFO_ *oi = (DHCP_OPTION_INFO_ *)oblk;
-                if (!tlv.empty()) {
-                    memcpy(oblk + sizeof(DHCP_OPTION_INFO_), tlv.data(), tlv.size());
-                    oi->OptionBuffer = oblk + sizeof(DHCP_OPTION_INFO_);
-                    oi->OptionBufferSize = (DWORD)tlv.size();
+    if (opt_out && opt_list && tt_mem_readable(opt_list, sizeof *opt_list)) {
+        DHCP_OPTION_LIST_ olist_snap;
+        memcpy(&olist_snap, opt_list, sizeof olist_snap);
+        if (olist_snap.NumOptions > 0 && olist_snap.NumOptions <= 256 &&
+            olist_snap.OptionIDArray && tt_mem_readable(olist_snap.OptionIDArray, olist_snap.NumOptions)) {
+            std::vector<BYTE> opt_ids(olist_snap.OptionIDArray, olist_snap.OptionIDArray + olist_snap.NumOptions);
+            resolv_info res = parse_resolv_conf();
+            std::vector<BYTE> tlv;
+            for (BYTE id : opt_ids) {
+                std::vector<BYTE> v = resolve_dhcp4_option(*ifc, res, id, false);
+                if (!v.empty() && v.size() <= 255) {
+                    tlv.push_back(id);
+                    tlv.push_back((BYTE)v.size());
+                    tlv.insert(tlv.end(), v.begin(), v.end());
                 }
-                *opt_out = oi;
+            }
+            size_t osz = 0;
+            if (tt::checked_add(sizeof(DHCP_OPTION_INFO_), tlv.size(), &osz)) {
+                BYTE *oblk = (BYTE *)dhcp_tracked_alloc(osz);
+                if (oblk) {
+                    DHCP_OPTION_INFO_ *oi = (DHCP_OPTION_INFO_ *)oblk;
+                    if (!tlv.empty()) {
+                        memcpy(oblk + sizeof(DHCP_OPTION_INFO_), tlv.data(), tlv.size());
+                        oi->OptionBuffer = oblk + sizeof(DHCP_OPTION_INFO_);
+                        oi->OptionBufferSize = (DWORD)tlv.size();
+                    }
+                    *opt_out = oi;
+                }
             }
         }
     }

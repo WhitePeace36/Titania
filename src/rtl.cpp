@@ -614,11 +614,25 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
             if (!tt_probe_read_range(as.Buffer, as.Length, &pst)) return pst;
             n.assign(as.Buffer, as.Length);
             has_name = true;
-        } else if (as.Buffer) {
-            has_name = true;
         }
     }
     if (!m) return ST_DLL_NOT_FOUND;
+    bool mod_ok = tt::with_module_by_addr(m, [m](tt_module *tm) {
+        return tm && tm->base == (uint8_t *)m && (tm->refcount > 0 || tm->pinned);
+    });
+    if (!mod_ok) {
+        /* Allow manually mapped PE images (base with valid MZ + PE signature) while rejecting invalid HMODULEs. */
+        uint8_t dos[0x40];
+        if (!tt_probe_read_range(m, sizeof dos, &pst)) return ST_DLL_NOT_FOUND;
+        memcpy(dos, m, sizeof dos);
+        if (dos[0] != 'M' || dos[1] != 'Z') return ST_DLL_NOT_FOUND;
+        uint32_t pe_off = 0;
+        memcpy(&pe_off, dos + 0x3C, 4);
+        if (pe_off < 0x40 || pe_off > 0x100000 || !tt_probe_read_range((const uint8_t *)m + pe_off, 4, &pst)) return ST_DLL_NOT_FOUND;
+        uint8_t sig[4];
+        memcpy(sig, (const uint8_t *)m + pe_off, 4);
+        if (memcmp(sig, "PE\0\0", 4) != 0) return ST_DLL_NOT_FOUND;
+    }
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
@@ -640,9 +654,10 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
             }
         }
         *out = gpa(m, n.c_str());
+        DWORD gerr = *out ? 0 : tt_get_last_error();
         tt_set_last_error(saved);
         ldr_set_lsv(saved_lsv);
-        return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
+        return *out ? ST_SUCCESS : (gerr == ERROR_MOD_NOT_FOUND || gerr == ERROR_INVALID_HANDLE) ? ST_DLL_NOT_FOUND : ST_PROCEDURE_NOT_FOUND;
     }
     if (!ord || ord > 0xFFFFu) {
         tt_set_last_error(saved);
@@ -650,9 +665,10 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
         return ST_ORDINAL_NOT_FOUND;
     }
     *out = gpa(m, (const char *)(ULONG_PTR)ord);
+    DWORD gerr = *out ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
-    return *out ? ST_SUCCESS : ST_ORDINAL_NOT_FOUND;
+    return *out ? ST_SUCCESS : (gerr == ERROR_MOD_NOT_FOUND || gerr == ERROR_INVALID_HANDLE) ? ST_DLL_NOT_FOUND : ST_ORDINAL_NOT_FOUND;
 }
 static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
 {

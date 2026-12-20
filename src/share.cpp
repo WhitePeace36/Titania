@@ -580,8 +580,11 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     NTSTATUS st = 0;
     if (!o && es) st = delete_open_status(es);   /* MoveFile opens the source for DELETE */
     if (!st && ed) {
-        bool open_now = held(ed, B_OPEN) || pending(ed);
-        if (open_now && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
+        if (held(ed, B_IMAGE)) st = ST_ACCESS_DENIED;
+        else {
+            bool open_now = held(ed, B_OPEN) || pending(ed);
+            if (open_now && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
+        }
     }
     if (!st) {
         /* replacing another hard link of the file: rename(2) does nothing there, the source name goes */
@@ -657,7 +660,7 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *c
     Locked l;
     entry *ed = target ? attach(ds.st_dev, ds.st_ino) : NULL;
     NTSTATUS st = 0;
-    if (ed && (held(ed, B_OPEN) || pending(ed)) && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
+    if (ed && (held(ed, B_IMAGE) || ((held(ed, B_OPEN) || pending(ed)) && (!(flags & 2) || held(ed, B_DENY + 2))))) st = ST_ACCESS_DENIED;
     auto map_err = [](int e) -> NTSTATUS {
         return e == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : e == EEXIST ? ST_NAME_COLLISION
              : e == EACCES || e == EPERM || e == EROFS ? ST_ACCESS_DENIED : e == EMLINK ? (NTSTATUS)0xC0000265 /* TOO_MANY_LINKS */

@@ -2003,14 +2003,15 @@ int64_t tt_sparse_allocated(int fd)
 }
 /* File-system FSCTLs shared by DeviceIoControl and NtFsControlFile (when NtFsControlFile is hooked and chains).
  * Returns true if the code was handled (setting *st_out and *info_out), false to fall through. */
-bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out)
+bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out, DWORD handle_access)
 {
     auto ret = [&](NTSTATUS st, ULONG n = 0) { *st_out = st; *info_out = n; return true; };
+    DWORD eff_acc = handle_access ? handle_access : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
         int fl = 0;
         bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
         if (c == 0x9C040) {
-            if (f->u.file.access && (f->u.file.access & 3) != 3) return ret((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            if (eff_acc && (eff_acc & 3) != 3) return ret((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
             if (!i || in < 2) return ret((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
             if (!tt_mem_readable(i, 2)) return ret((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
             USHORT fmt; memcpy(&fmt, i, 2);
@@ -2027,7 +2028,7 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
     }
     bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
     if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
-        if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */)))
+        if (eff_acc && !(eff_acc & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */)))
             return ret((NTSTATUS)0xC0000022);
         if (i && in && !tt_mem_readable(i, 1)) return ret((NTSTATUS)0xC0000005);
         bool set = !i || !in || *(const BYTE *)i;
@@ -2039,7 +2040,7 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
         return ret(0, 0);
     }
     if (plain && c == 0x980C8) {   /* FSCTL_SET_ZERO_DATA: FILE_ZERO_DATA_INFORMATION { FileOffset, BeyondFinalZero } */
-        if (f->u.file.access && !(f->u.file.access & 0x2 /* FILE_WRITE_DATA */)) return ret((NTSTATUS)0xC0000022);
+        if (eff_acc && !(eff_acc & 0x2 /* FILE_WRITE_DATA */)) return ret((NTSTATUS)0xC0000022);
         LONGLONG z[2];
         if (!i || in < sizeof z) return ret((NTSTATUS)0xC000000D);
         if (!tt_mem_readable(i, sizeof z)) return ret((NTSTATUS)0xC0000005);
@@ -2094,10 +2095,29 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
     if (plain && c == 0x90064 /* FSCTL_GET_NTFS_VOLUME_DATA */) {
         if (!o || on < 96 /* sizeof(NTFS_VOLUME_DATA_BUFFER) */) return ret((NTSTATUS)0xC0000023);
     }
+    if (plain && c == 0x900C0 /* FSCTL_CREATE_OR_GET_OBJECT_ID */) {
+        if (!o || on < 64 /* sizeof(FILE_OBJECTID_BUFFER) */) return ret((NTSTATUS)0xC0000023);
+        if (!tt_mem_writable(o, 64)) return ret((NTSTATUS)0xC0000005);
+        struct stat st;
+        if (fstat(f->u.file.fd, &st)) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(errno)));
+        uint64_t buf8[8] = {
+            (uint64_t)st.st_dev, (uint64_t)st.st_ino,
+            (uint64_t)st.st_dev, 0x544954414E494101ULL,
+            (uint64_t)st.st_dev, (uint64_t)st.st_ino,
+            0ULL, 0ULL
+        };
+        memcpy(o, buf8, 64);
+        return ret(0, 64);
+    }
     if (plain && c == 0x900F4 /* FSCTL_QUERY_USN_JOURNAL */) {
         if (!o || on < 56 /* sizeof(USN_JOURNAL_DATA_V0) */) return ret((NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */);
     }
     return false;
+}
+/* Overload keeping existing 8-arg callers (ntdll.cpp) ABI-compatible. */
+bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out)
+{
+    return tt_file_fsctl(f, c, i, in, o, on, st_out, info_out, 0);
 }
 static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
 {
@@ -2143,10 +2163,12 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
+    DWORD h_acc = tt_handle_access(h);
+    DWORD eff_acc = h_acc ? h_acc : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
     if (f->type == TT_OBJ_FILE && f->u.file.nsi) {
         extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
         NTSTATUS st = 0; DWORD werr = 0; ULONG info = 0;
-        tt_nsi_ioctl(c, f->u.file.access, i, in, o, on, &st, &werr, &info);
+        tt_nsi_ioctl(c, eff_acc, i, in, o, on, &st, &werr, &info);
         if (!werr) {
             if (r) *r = info;
             if (ov) tt_overlapped_complete(f.get(), ov, 0, info, true);
@@ -2160,7 +2182,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         return FALSE;
     }
     if (f->type == TT_OBJ_FILE && f->u.file.ksecdd) {
-        DWORD ctl_acc = (c >> 14) & 3u, acc = f->u.file.access;
+        DWORD ctl_acc = (c >> 14) & 3u, acc = eff_acc;
         tt_set_last_error((((ctl_acc & 1u) && !(acc & 0x0001u)) || ((ctl_acc & 2u) && !(acc & 0x0002u)))
                               ? ERROR_ACCESS_DENIED : ERROR_INVALID_FUNCTION);
         return FALSE;
@@ -2177,7 +2199,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     {
         NTSTATUS fst = 0; ULONG fn = 0;
-        if (tt_file_fsctl(f.get(), c, i, in, o, on, &fst, &fn)) {
+        if (tt_file_fsctl(f.get(), c, i, in, o, on, &fst, &fn, eff_acc)) {
             if (!fst) { if (c == 0x90028) tt_set_last_error(0); return done(fn); }
             if (((ULONG)fst >> 30) == 2) {
                 if (r) *r = fn;
@@ -2209,7 +2231,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     }
     if (plain && (c >> 16) != 9 /* FILE_DEVICE_FILE_SYSTEM */) {
         DWORD req_acc = (c >> 14) & 3u;
-        if (f->u.file.access && (((req_acc & 1u) && !(f->u.file.access & 1u)) || ((req_acc & 2u) && !(f->u.file.access & 2u)))) {
+        if (eff_acc && (((req_acc & 1u) && !(eff_acc & 1u)) || ((req_acc & 2u) && !(eff_acc & 2u)))) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -2224,6 +2246,14 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 /* TITANIA_DEBUG=2: a context call, with the debug registers it read or set (anti-tamper code checks for hardware breakpoints) */
 static __attribute__((noinline, cold)) void trace_thread_context(const char *what, HANDLE h, const CONTEXT *c, BOOL ok)
 {
+    static __thread unsigned gtc_n;
+    if (ok && !strcmp(what, "GetThreadContext")) {
+        unsigned n = ++gtc_n;
+        if (n > 64) {
+            if (n == 65) tt_log("GetThreadContext: further ok traces suppressed on this thread\n");
+            return;
+        }
+    }
     tt_log("%s(%p, flags=%#x) -> %d err=%u\n", what, h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     if (ok && (c->ContextFlags & 0x10 /* CONTEXT_DEBUG_REGISTERS */))
         tt_log("  Dr0-3 %#llx %#llx %#llx %#llx Dr6 %#llx Dr7 %#llx\n", (unsigned long long)c->Dr0, (unsigned long long)c->Dr1,
@@ -2281,8 +2311,83 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
 }
 }
 #else
+[[gnu::noinline]] bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out)
+{
+    bool is_self = (h == (HANDLE)(LONG_PTR)-2);
+    if (!is_self) {
+        tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
+        if (r && r->u.thread.t == tt_current()) is_self = true;
+    }
+    if (!is_self) return false;
+    NTSTATUS pst = 0;
+    if (!c || !tt_probe_read_aligned(c, sizeof *c, 4, &pst)) {
+        if (nt_st_out) *nt_st_out = pst ? pst : (NTSTATUS)0xC0000005;
+        else tt_set_last_error(ERROR_NOACCESS);
+        return true;
+    }
+    if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) {
+        if (nt_st_out) *nt_st_out = (NTSTATUS)0xC0000022;
+        else tt_set_last_error(ERROR_ACCESS_DENIED);
+        return true;
+    }
+    DWORD f = c->ContextFlags;
+    if ((f & CONTEXT_ARCH) == CONTEXT_ARCH && (f & ~0xF801007Fu)) {
+        if (nt_st_out) *nt_st_out = (NTSTATUS)0xC000000D;
+        else tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return true;
+    }
+    DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)CONTEXT_ARCH) : 0;
+    DWORD regs = parts & 0x2Bu;
+    if (!regs) return false;
+    tt_ymm y;
+    NTSTATUS xst = 0;
+    y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
+    if (xst) {
+        if (nt_st_out) *nt_st_out = xst;
+        else tt_set_last_error(tt_ntstatus_to_dos_error(xst));
+        return true;
+    }
+    if (parts & 0x10) tt_dr_set(tt_current(), c);
+    if ((parts & 0x40) && y.state) tt_ymmh_load(y.h);
+    /* Without CONTEXT_CONTROL, NtContinue returns into this frame; skip CONTEXT_INTEGER so PIC %ebx/%esi/%edi are never clobbered. */
+    DWORD eff_regs = (regs & 1u) ? regs : (regs & ~2u);
+    if (!eff_regs) {
+        if (nt_st_out) *nt_st_out = 0;
+        return true;
+    }
+    volatile int applied = 0;
+    CONTEXT cur{};
+    tt_capture_context_self(&cur);
+    if (applied) {
+        if (nt_st_out) *nt_st_out = 0;
+        return true;
+    }
+    applied = 1;
+    extern void tt_capture_fp_context32(CONTEXT *ctx);
+    tt_capture_fp_context32(&cur);
+    cur.ContextFlags = CONTEXT_ARCH | 0x2Fu;
+    extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+    tt_context_copy(&cur, c, eff_regs | (parts & 4u) | CONTEXT_ARCH);
+    cur.ContextFlags = CONTEXT_ARCH | 0x2Fu;
+    typedef NTSTATUS (WINAPI *nt_cont_t)(CONTEXT *, BOOLEAN);
+    static void *s_ntc;
+    if (auto pNtContinue = (nt_cont_t)tt_cached_builtin(&s_ntc, "ntdll", "NtContinue"))
+        pNtContinue(&cur, FALSE);
+    if (nt_st_out) *nt_st_out = 0;
+    return true;
+}
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c) { return get_thread_context(h, c, NULL); }
-static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { return set_thread_context(h, c, NULL); }
+static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
+{
+    NTSTATUS st = 0;
+    if (tt_i386_set_self_context(h, c, &st)) {
+        BOOL ok = st == 0;
+        if (!ok) tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        if (__builtin_expect(tt_debug >= 2, 0) && ok) trace_thread_context("SetThreadContext", h, c, ok);
+        return ok;
+    }
+    return set_thread_context(h, c, NULL);
+}
 #endif
 /* The rights asked for (bug: every handle could do everything). None at all: ERROR_ACCESS_DENIED (SeAccessCheck grants
  * nothing for an empty mask; bug: OpenProcess(0) gave a handle). Mandatory integrity as Windows labels processes

@@ -219,13 +219,22 @@ void mt_free(AM_MEDIA_TYPE *mt)
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 {
-    *dst = *src;
-    if (src->cbFormat && src->pbFormat) {
+    if (!dst || !src || !tt_mem_writable(dst, sizeof *dst) || !tt_mem_readable(src, sizeof *src))
+        return E_POINTER;
+    AM_MEDIA_TYPE snap;
+    memcpy(&snap, src, sizeof snap);
+    if (snap.cbFormat && snap.pbFormat) {
+        if (!tt_mem_readable(snap.pbFormat, snap.cbFormat)) {
+            memset(dst, 0, sizeof *dst);
+            return E_POINTER;
+        }
         /* cbFormat comes from the program: out of memory leaves dst empty (CopyMediaType: E_OUTOFMEMORY) */
-        dst->pbFormat = (BYTE *)co_alloc(src->cbFormat);
-        if (!dst->pbFormat) { dst->cbFormat = 0; dst->pUnk = nullptr; return E_OUTOFMEMORY; }
-        memcpy(dst->pbFormat, src->pbFormat, src->cbFormat);
-    } else { dst->pbFormat = nullptr; dst->cbFormat = 0; }
+        BYTE *fmt = (BYTE *)co_alloc(snap.cbFormat);
+        if (!fmt) { *dst = snap; dst->pbFormat = nullptr; dst->cbFormat = 0; dst->pUnk = nullptr; return E_OUTOFMEMORY; }
+        memcpy(fmt, snap.pbFormat, snap.cbFormat);
+        snap.pbFormat = fmt;
+    } else { snap.pbFormat = nullptr; snap.cbFormat = 0; }
+    *dst = snap;
     if (dst->pUnk) dst->pUnk->AddRef();
     return S_OK;
 }

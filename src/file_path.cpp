@@ -453,8 +453,35 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     bool explicit_default_stream = plen > 7 && strcasecmp(p + plen - 7, "::$DATA") == 0;
     if (is_ads || explicit_default_stream) { free(u); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    {
+        extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+        size_t ulen = strlen(u);
+        while (ulen > 1 && u[ulen - 1] == '/') ulen--;
+        std::string trimmed(u, ulen);
+        size_t sl = trimmed.rfind('/');
+        if (sl != std::string::npos) {
+            std::string par(trimmed, 0, sl == 0 ? 1 : sl);
+            struct stat pst{};
+            if (!stat(par.c_str(), &pst) && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
+                free(u);
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
     BOOL r = mkdir(u, 0755) == 0;
-    if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
+    if (!r) {
+        if (errno == EEXIST) {
+            extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);
+            struct stat est{};
+            if (!lstat(u, &est) && tt_share_path_delete_pending(est.st_dev, est.st_ino))
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+            else
+                tt_set_last_error(ERROR_ALREADY_EXISTS);
+        } else {
+            tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
+        }
+    }
     else {
         struct stat nst{};
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
@@ -831,9 +858,29 @@ static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMET
 
 /* ------------------------------------------------------------------ directories */
 
+static bool peb_cwd_w(std::u16string &out)
+{
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return false;
+    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
+    if (!pp || !tt_mem_readable(&pp->CurrentDirectoryPath, sizeof(pp->CurrentDirectoryPath))) return false;
+    const WCHAR *p = *(const WCHAR *const volatile *)&pp->CurrentDirectoryPath.Buffer;
+    USHORT bytes = *(const volatile USHORT *)&pp->CurrentDirectoryPath.Length;
+    size_t len = bytes / sizeof(WCHAR);
+    if (!p || !len || !tt_mem_readable(p, len * sizeof(WCHAR))) return false;
+    out.resize(len);
+    memcpy(out.data(), p, len * sizeof(WCHAR));
+    while (!out.empty() && out.back() == 0) out.pop_back();
+    if (out.empty()) return false;
+    if (out.size() > 3 && out.back() == u'\\') out.pop_back();
+    return true;
+}
+
 static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
 {
-    char *w = tt_cwd_get(); if (!w) return 0;
+    std::u16string ws;
+    char *w = peb_cwd_w(ws) ? tt_w2u((const WCHAR *)ws.c_str(), (int)ws.size()) : tt_cwd_get();
+    if (!w) return 0;
     DWORD l = (DWORD)strlen(w);
     if (l >= n) { free(w); return l + 1; }
     memcpy(buf, w, l + 1); free(w);
@@ -841,6 +888,15 @@ static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
 }
 static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
 {
+    std::u16string ws;
+    if (peb_cwd_w(ws)) {
+        DWORD l = (DWORD)ws.size();
+        if (l >= n) return l + 1;
+        if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
+        memcpy(buf, ws.data(), (size_t)l * 2);
+        buf[l] = 0;
+        return l;
+    }
     char tmp[PATH_MAX + 8]; DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
     if (!l) return 0;
     WCHAR *w = tt_u2w(tmp, -1);

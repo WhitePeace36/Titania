@@ -532,7 +532,7 @@ static void test_directplay(void)
                 typedef HRESULT (WINAPI *PFN_DP1GetCaps)(void *, void *);
                 typedef ULONG   (WINAPI *PFN_Rel)(void *);
                 DWORD caps[10] = { sizeof(caps) };
-                CHECK(((PFN_DP1GetCaps)v[15])(dp, caps) == S_OK && caps[2] == 65536, "DP1 GetCaps");
+                CHECK(((PFN_DP1GetCaps)v[15])(dp, caps) == S_OK && caps[2] == 65479, "DP1 GetCaps");
                 static const GUID k_IID_DP4A = { 0x0ab1c531, 0x4745, 0x11d1, { 0xa7,0xa1,0x00,0x00,0xf8,0x03,0xab,0xfc } };
                 void *dp4a = NULL;
                 CHECK(((PFN_QI)v[0])(dp, &k_IID_DP4A, &dp4a) == S_OK && dp4a != NULL, "DP1 QI->DP4A");
@@ -734,7 +734,7 @@ static void test_directplay(void)
                 typedef HRESULT (WINAPI *PFN_SPGetCaps)(void *);
                 DWORD caps[10] = { sizeof(caps), 0 };
                 struct { DWORD idPlayer; void *lpCaps; DWORD dwFlags; void *lpISP; } gcd = { 0, caps, 0, NULL };
-                CHECK(((PFN_SPGetCaps)cbs.fns[10])(&gcd) == S_OK && caps[2] == 65536, "dpwsockx GetCaps callback ok");
+                CHECK(((PFN_SPGetCaps)cbs.fns[10])(&gcd) == S_OK && caps[2] == 65479, "dpwsockx GetCaps callback ok");
             }
 
             GUID bad = { 1, 2, 3, { 4 } };

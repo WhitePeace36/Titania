@@ -1151,6 +1151,7 @@ bool g_io_running = false;
 bool g_io_stopping = false;
 bool g_io_stop = false;
 bool g_wake_pending = false;
+uint32_t g_flushing = 0;   /* active flush_async_done calls writing guest OVERLAPPED (CancelIoEx/CloseHandle barrier) */
 int64_t g_accept_resume_ms = 0;   /* out of fds: listeners leave the poll set until then (they stay readable) */
 int64_t mono_ms()
 {
@@ -1229,6 +1230,28 @@ void flush_async_done(std::vector<AsyncDone> &done)
         tt_object_release(d.queue_obj);
     }
     done.clear();
+}
+
+void unlock_and_flush_done(std::vector<AsyncDone> &done)
+{
+    if (done.empty()) {
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    g_flushing++;
+    pthread_mutex_unlock(&g_mu);
+    flush_async_done(done);
+    pthread_mutex_lock(&g_mu);
+    if (--g_flushing == 0) pthread_cond_broadcast(&g_io_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+void wait_flush_barrier_locked()
+{
+    if (!g_io_running || !pthread_equal(pthread_self(), g_io_thread)) {
+        while (g_flushing > 0)
+            pthread_cond_wait(&g_io_cv, &g_mu);
+    }
 }
 
 void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG bytes, std::vector<AsyncDone> &done)
@@ -2432,8 +2455,7 @@ void *io_thread_main(void *)
             }
         }
         if (!done.empty()) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
+            unlock_and_flush_done(done);
             continue;
         }
 
@@ -2444,7 +2466,7 @@ void *io_thread_main(void *)
         int poll_ms = -1;
         if (g_accept_resume_ms) {
             int64_t left = g_accept_resume_ms - mono_ms();
-            if (left > 0) poll_ms = (int)left;
+            if (left > 0) poll_ms = left > INT_MAX ? INT_MAX : (int)left;
             else g_accept_resume_ms = 0;
         }
         for (HttpListener *l : g_listeners) {
@@ -2557,8 +2579,7 @@ void *io_thread_main(void *)
                 }
             }
         }
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
     }
 
     /* Final drain in case g_fds_to_close received entries while stopping (H4) */
@@ -2568,8 +2589,7 @@ void *io_thread_main(void *)
         g_fds_to_close.clear();
         pthread_cond_broadcast(&g_io_cv);
     }
-    pthread_mutex_unlock(&g_mu);
-    flush_async_done(done);
+    unlock_and_flush_done(done);
     return nullptr;
 }
 
@@ -2723,9 +2743,8 @@ void http_queue_last_close(void *data)
     g_queues.erase(std::remove(g_queues.begin(), g_queues.end(), q), g_queues.end());
     close_fds_sync_locked(fds_to_close);
     maybe_stop_io_thread_locked();
-    pthread_mutex_unlock(&g_mu);
-
-    flush_async_done(done);
+    wait_flush_barrier_locked();
+    unlock_and_flush_done(done);
 }
 
 void http_queue_destroy(void *data)
@@ -2855,9 +2874,21 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
     uint64_t only_issuer = only ? only->serial : 0;
     pthread_mutex_lock(&g_mu);
     cancel_queue_ops_locked(q, ov, only_issuer, done, any);
-    pthread_mutex_unlock(&g_mu);
-    flush_async_done(done);
+    wait_flush_barrier_locked();
+    unlock_and_flush_done(done);
     return any;
+}
+
+void tt_http_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial) return;
+    std::vector<AsyncDone> done;
+    bool any = false;
+    pthread_mutex_lock(&g_mu);
+    for (HttpQueue *q : g_queues)
+        cancel_queue_ops_locked(q, nullptr, t->serial, done, any);
+    if (any || g_flushing > 0) wait_flush_barrier_locked();
+    unlock_and_flush_done(done);
 }
 
 /* ================================================================== Exported Win32 APIs */
@@ -3713,8 +3744,8 @@ static WINAPI ULONG tt_HttpShutdownRequestQueue(HANDLE queue)
     q->shutdown = true;
     bool any = false;
     cancel_queue_ops_locked(q, nullptr, 0, done, any);
-    pthread_mutex_unlock(&g_mu);
-    flush_async_done(done);
+    wait_flush_barrier_locked();
+    unlock_and_flush_done(done);
     return NO_ERROR;
 }
 
@@ -3849,8 +3880,8 @@ static WINAPI ULONG tt_HttpCancelHttpRequest(HANDLE queue, uint64_t req_id, void
     }
     if (conn->fd >= 0) shutdown(conn->fd, SHUT_RDWR);
     destroy_conn_locked(conn, done);
-    pthread_mutex_unlock(&g_mu);
-    flush_async_done(done);
+    wait_flush_barrier_locked();
+    unlock_and_flush_done(done);
 
     if (ov) {
         tt_overlapped_start(ov);
@@ -4031,8 +4062,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     feed_body_from_rx_locked(conn, done);
 
     if (conn->body_error && conn->body_ops.empty()) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_NETNAME_DELETED;
     }
 
@@ -4053,8 +4083,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
         if (pre_written > 0 && (!fill || pre_written == buf_len || conn->body_eof)) {
             wake_io_locked();
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
+            unlock_and_flush_done(done);
             ULONG got = (ULONG)pre_written;
             if (bytes_returned) memcpy(bytes_returned, &got, sizeof got);
             if (ov) {
@@ -4065,14 +4094,12 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
         }
 
         if (conn->body_error) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
+            unlock_and_flush_done(done);
             return ERR_NETNAME_DELETED;
         }
 
         if (conn->body_eof) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
+            unlock_and_flush_done(done);
             if (bytes_returned) {
                 ULONG z = 0;
                 memcpy(bytes_returned, &z, sizeof z);
@@ -4101,8 +4128,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
         op->ov = ov;
         conn->body_ops.push_back(op);
         wake_io_locked();
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_IO_PENDING;
     }
 
@@ -4120,8 +4146,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     conn->body_ops.push_back(&op);
     wake_io_locked();
     if (!done.empty()) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         pthread_mutex_lock(&g_mu);
     }
     if (op.sync_done) pthread_mutex_unlock(&g_mu);
@@ -4297,14 +4322,12 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     FlushRes fr = flush_tx_locked(conn, done);
 
     if (fr == FlushRes::DestroyedErr) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_NETNAME_DELETED;
     }
 
     if (fr == FlushRes::DestroyedOk || fr == FlushRes::Drained || conn->tx_flushed >= end_seq) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         if (bytes_sent) memcpy(bytes_sent, &total_wire, sizeof total_wire);
         if (ov) {
             tt_overlapped_start(ov);
@@ -4331,8 +4354,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         op->ov = ov;
         conn->tx_ops.push_back(op);
         wake_io_locked();
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_IO_PENDING;
     }
 
@@ -4349,8 +4371,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     wake_io_locked();
     /* Flush any prior async completions BEFORE blocking (M2) */
     if (!done.empty()) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         pthread_mutex_lock(&g_mu);
     }
     if (op.sync_done) pthread_mutex_unlock(&g_mu);
@@ -4426,14 +4447,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     FlushRes fr = flush_tx_locked(conn, done);
 
     if (fr == FlushRes::DestroyedErr) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_NETNAME_DELETED;
     }
 
     if (fr == FlushRes::DestroyedOk || fr == FlushRes::Drained || conn->tx_flushed >= end_seq) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         if (bytes_sent) memcpy(bytes_sent, &total_body, sizeof total_body);
         if (ov) {
             tt_overlapped_start(ov);
@@ -4459,8 +4478,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
         op->ov = ov;
         conn->tx_ops.push_back(op);
         wake_io_locked();
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         return ERR_IO_PENDING;
     }
 
@@ -4476,8 +4494,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     conn->tx_ops.push_back(&op);
     wake_io_locked();
     if (!done.empty()) {
-        pthread_mutex_unlock(&g_mu);
-        flush_async_done(done);
+        unlock_and_flush_done(done);
         pthread_mutex_lock(&g_mu);
     }
     if (op.sync_done) pthread_mutex_unlock(&g_mu);

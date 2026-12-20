@@ -425,7 +425,10 @@ void sync_nodes(bool force = false)
         for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
     }
     /* Ensure virtual HID, mouse, and keyboard nodes exist when headless/sandboxed or when hidraw
-     * nodes for mouse/keyboard are root-only; drop each fallback's registered flag if real devices arrive. */
+     * nodes for mouse/keyboard are root-only (unless TITANIA_HID_ROOT explicitly supplies a synthetic
+     * HID tree); drop each fallback's registered flag if real devices arrive. */
+    const char *hid_root = getenv("TITANIA_HID_ROOT");
+    bool synthetic_hid_root = hid_root && *hid_root;
     bool has_hid = false, has_mouse = false, has_kbd = false;
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].kind != K_HID || !nodes[i].present || nodes[i].dev < 0) continue;
@@ -438,7 +441,7 @@ void sync_nodes(bool force = false)
             }
         }
     }
-    if (!has_hid || !has_mouse || !has_kbd) {
+    if (!synthetic_hid_root && (!has_hid || !has_mouse || !has_kbd)) {
         int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
         nodes[bus].registered = true;
         if (!has_hid) {
@@ -457,9 +460,9 @@ void sync_nodes(bool force = false)
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].dev != -1) continue;
         if (nodes[i].kind == K_HID) {
-            if ((nodes[i].coll == 0 && has_hid) || (nodes[i].coll == 1 && has_mouse) || (nodes[i].coll == 2 && has_kbd))
+            if (synthetic_hid_root || (nodes[i].coll == 0 && has_hid) || (nodes[i].coll == 1 && has_mouse) || (nodes[i].coll == 2 && has_kbd))
                 nodes[i].registered = false;
-        } else if (nodes[i].kind == K_BUS && has_hid && has_mouse && has_kbd) {
+        } else if (nodes[i].kind == K_BUS && (synthetic_hid_root || (has_hid && has_mouse && has_kbd))) {
             nodes[i].registered = false;
         }
     }
