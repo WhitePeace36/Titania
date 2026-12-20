@@ -873,12 +873,12 @@ static void test_misc_behaviors(void)
         dk->lpVtbl->Release(dk);
     }
 
-    /* CWMAudioAEC (2 in, 1 out) & CColorControlDmo (1 in, 1 out) */
+    /* CWMAudioAEC (Win11 10.0.26100: 0 in, 1 out source DMO) & CColorControlDmo (1 in, 1 out) */
     T_IMediaObject *aec = NULL;
     CHECK(CoCreateInstance(&CLSID_CWMAudioAEC_, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject_, (void **)&aec) == S_OK);
     if (aec) {
         DWORD nin = 0, nout = 0;
-        CHECK(aec->lpVtbl->GetStreamCount(aec, &nin, &nout) == S_OK && nin == 2 && nout == 1);
+        CHECK(aec->lpVtbl->GetStreamCount(aec, &nin, &nout) == S_OK && nin == 0 && nout == 1);
         aec->lpVtbl->Release(aec);
     }
     T_IMediaObject *ccd = NULL;
@@ -1197,9 +1197,9 @@ static void test_r2_regressions(void)
         CHECK(src->lpVtbl->CopyTo(src, (T_ADOStream *)(uintptr_t)0x1234, 3) < 0);
         LONG_PTR pos = -1;
         CHECK(src->lpVtbl->get_Position(src, &pos) == S_OK && pos == 0);
-        /* Copy 3 characters -> 6 UTF-16LE bytes ("ABC"), pos becomes 6 */
+        /* Copy 3 characters -> 2-byte UTF-16LE BOM + 6 UTF-16LE bytes ("ABC"), pos becomes 8 */
         CHECK(src->lpVtbl->CopyTo(src, dst, 3) == S_OK);
-        CHECK(src->lpVtbl->get_Position(src, &pos) == S_OK && pos == 6);
+        CHECK(src->lpVtbl->get_Position(src, &pos) == S_OK && pos == 8);
         CHECK(dst->lpVtbl->put_Position(dst, 0) == S_OK);
         BSTR got = NULL;
         CHECK(dst->lpVtbl->ReadText(dst, -1, &got) == S_OK && got && wcscmp(got, L"ABC") == 0);

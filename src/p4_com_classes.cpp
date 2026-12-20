@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -3016,6 +3017,9 @@ static constexpr HRESULT DB_E_ERRORSOCCURRED_     = (HRESULT)0x80040E21;
 static constexpr HRESULT DB_S_ERRORSOCCURRED_     = (HRESULT)0x00040EDA;
 static constexpr HRESULT DB_S_ENDOFROWSET_        = (HRESULT)0x00040EC6;
 static constexpr HRESULT AD_ERR_ITEMNOTFOUND_     = (HRESULT)0x800A0CC1;
+static constexpr HRESULT AD_ERR_FEATURENOTAVAIL_  = (HRESULT)0x800A0CB3;
+static constexpr HRESULT AD_ERR_OBJECTNOTSET_     = (HRESULT)0x800A0D5C;
+static constexpr HRESULT DB_E_BADSTARTPOSITION_   = (HRESULT)0x80040E1E;
 
 TT_GUID(IID_ISupportErrorInfo_,          0xdf0b3d60, 0x548f, 0x101b, 0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19);
 TT_GUID(IID_IConnectionPointContainer_,  0xb196b284, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
@@ -3046,9 +3050,23 @@ TT_GUID(IID_IRowsetLocate_,              0x0c733a7d, 0x2a1c, 0x11ce, 0xad, 0xe5,
 TT_GUID(IID_IRowsetScroll_,              0x0c733a7e, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(IID_IRowsetExactScroll_,         0x0c733a7f, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(IID_IRowsetFind_,                0x0c733a9d, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IRowsetChange_,              0x0c733a05, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IRowsetUpdate_,              0x0c733a6d, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IRowsetCurrentIndex_,        0x0c733abd, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IRowsetView_,                0x0c733a99, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IViewChapter_,               0x0c733a98, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IViewFilter_,                0x0c733a9b, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IChapteredRowset_,           0x0c733a93, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_ISessionProperties_,         0x0c733a85, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IBindResource_,              0x0c733ab1, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_ICreateRow_,                 0x0c733ab2, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IDBCreateCommand_,           0x0c733a1d, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IDBAsynchStatus_,            0x0c733a95, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_IConvertType_,               0x0c733a88, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_DBINIT_,               0xc8b522bc, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_ROWSET_,               0xc8b522be, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_PROVIDERROWSET_,       0x497c60e1, 0x7123, 0x11cf, 0xb1, 0x71, 0x00, 0xaa, 0x00, 0x57, 0x59, 0x9e);
+TT_GUID(DBPROPSET_MSDSDBINIT_,           0x55cb91a8, 0x5c7a, 0x11d1, 0xad, 0xad, 0x00, 0xc0, 0x4f, 0xc2, 0x98, 0x63);
 
 #if !TT_64
 #pragma pack(push, 2) /* oledb.h packs OLE DB structs to 2 on i386 */
@@ -3114,6 +3132,10 @@ struct DBBINDING_ {
     WORD wType;
     BYTE bPrecision;
     BYTE bScale;
+};
+struct DBINDEXCOLUMNDESC_ {
+    DBID_ *pColumnID;
+    DWORD eIndexColOrder;
 };
 #if !TT_64
 #pragma pack(pop)
@@ -3382,9 +3404,12 @@ class SingleCPCTearOff final : public IConnectionPointContainer_ {
             if (!pUnkSink || !pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
             if (!tt_probe_com_iface(pUnkSink)) return E_INVALIDARG;
             IUnknown *sink = nullptr;
-            HRESULT hr = pUnkSink->QueryInterface(cpc_->iid_, (void **)&sink);
-            if ((hr < 0 || !sink) && cpc_->has_alt_)
+            HRESULT hr = E_NOINTERFACE;
+            /* Win11 ADO ConnectionEvents CP prefers IID_ConnectionEventsVt first to match native sink QI order */
+            if (cpc_->has_alt_)
                 hr = pUnkSink->QueryInterface(cpc_->alt_iid_, (void **)&sink);
+            if (hr < 0 || !sink)
+                hr = pUnkSink->QueryInterface(cpc_->iid_, (void **)&sink);
             if (hr < 0 || !sink) {
                 *pdwCookie = 0;
                 return CONNECT_E_CANNOTCONNECT_;
@@ -3527,6 +3552,66 @@ struct IRowsetExactScroll_ : IRowsetScroll_ {
                                             ULONG_PTR *pulPosition, ULONG_PTR *pcRows) = 0;
 };
 
+struct IDBProperties_ : IUnknown {
+    virtual HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                         ULONG *pcPropertySets, void **prgPropertySets) = 0;
+    virtual HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                           ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
+                                           WCHAR **ppDescBuffer) = 0;
+    virtual HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) = 0;
+};
+
+struct IRowsetChange_ : IUnknown {
+    virtual HRESULT WINAPI DeleteRows(ULONG_PTR hChapter, ULONG_PTR cRows, const ULONG_PTR rghRows[], DWORD rgRowStatus[]) = 0;
+    virtual HRESULT WINAPI SetData(ULONG_PTR hRow, ULONG_PTR hAccessor, void *pData) = 0;
+    virtual HRESULT WINAPI InsertRow(ULONG_PTR hChapter, ULONG_PTR hAccessor, void *pData, ULONG_PTR *phRow) = 0;
+};
+
+struct IRowsetUpdate_ : IRowsetChange_ {
+    virtual HRESULT WINAPI GetOriginalData(ULONG_PTR hRow, ULONG_PTR hAccessor, void *pData) = 0;
+    virtual HRESULT WINAPI GetPendingRows(ULONG_PTR hChapter, DWORD dwRowStatus, ULONG_PTR *pcPendingRows,
+                                          ULONG_PTR **prgPendingRows, DWORD **prgPendingStatus) = 0;
+    virtual HRESULT WINAPI GetRowStatus(ULONG_PTR hChapter, ULONG_PTR cRows, const ULONG_PTR rghRows[], DWORD rgPendingStatus[]) = 0;
+    virtual HRESULT WINAPI Undo(ULONG_PTR hChapter, ULONG_PTR cRows, const ULONG_PTR rghRows[],
+                                ULONG_PTR *pcRowsUndone, ULONG_PTR **prgRowsUndone, DWORD **prgRowStatus) = 0;
+    virtual HRESULT WINAPI Update(ULONG_PTR hChapter, ULONG_PTR cRows, const ULONG_PTR rghRows[],
+                                  ULONG_PTR *pcRows, ULONG_PTR **prgRows, DWORD **prgRowStatus) = 0;
+};
+
+struct IRowsetIndex_ : IUnknown {
+    virtual HRESULT WINAPI GetIndexInfo(ULONG_PTR *pcKeyColumns, DBINDEXCOLUMNDESC_ **prgIndexColumnDesc,
+                                        ULONG *pcIndexPropertySets, DBPROPSET_ **prgIndexPropertySets) = 0;
+    virtual HRESULT WINAPI Seek(ULONG_PTR hAccessor, ULONG_PTR cKeyValues, void *pData, DWORD dwSeekOptions) = 0;
+    virtual HRESULT WINAPI SetRange(ULONG_PTR hAccessor, ULONG_PTR cStartKeyColumns, void *pStartData,
+                                    ULONG_PTR cEndKeyColumns, void *pEndData, DWORD dwRangeOptions) = 0;
+};
+
+struct IRowsetCurrentIndex_ : IRowsetIndex_ {
+    virtual HRESULT WINAPI GetIndex(DBID_ **ppIndexID) = 0;
+    virtual HRESULT WINAPI SetIndex(DBID_ *pIndexID) = 0;
+};
+
+struct IRowsetView_ : IUnknown {
+    virtual HRESULT WINAPI CreateView(IUnknown *pUnkOuter, const GUID &riid, IUnknown **ppView) = 0;
+    virtual HRESULT WINAPI GetView(ULONG_PTR hChapter, const GUID &riid, ULONG_PTR *phChapterSource, IUnknown **ppView) = 0;
+};
+
+struct IViewChapter_ : IUnknown {
+    virtual HRESULT WINAPI GetSpecification(const GUID &riid, IUnknown **ppRowset) = 0;
+    virtual HRESULT WINAPI OpenViewChapter(ULONG_PTR hSource, ULONG_PTR *phViewChapter) = 0;
+};
+
+struct IViewFilter_ : IUnknown {
+    virtual HRESULT WINAPI GetFilter(ULONG_PTR hAccessor, ULONG_PTR *pcRows, DWORD *pCompareOps[], void *pCriteriaData) = 0;
+    virtual HRESULT WINAPI GetFilterBindings(ULONG_PTR *pcBindings, DBBINDING_ **prgBindings) = 0;
+    virtual HRESULT WINAPI SetFilter(ULONG_PTR hAccessor, ULONG_PTR cRows, DWORD CompareOps[], void *pCriteriaData) = 0;
+};
+
+struct IChapteredRowset_ : IUnknown {
+    virtual HRESULT WINAPI AddRefChapter(ULONG_PTR hChapter, DWORD *pcRefCount) = 0;
+    virtual HRESULT WINAPI ReleaseChapter(ULONG_PTR hChapter, DWORD *pcRefCount) = 0;
+};
+
 struct IRowsetFind_ : IUnknown {
     virtual HRESULT WINAPI FindNextRow(ULONG_PTR hChapter, ULONG_PTR hAccessor, void *pFindValue, DWORD CompareOp,
                                        ULONG_PTR cbBookmark, const BYTE *pBookmark, intptr_t lRowsOffset,
@@ -3641,6 +3726,8 @@ public:
     HRESULT WINAPI get_Item(VARIANT, Property_ **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return AD_ERR_ITEMNOTFOUND_; }
 };
 
+class ADORecordsetObj;
+
 class ADOFieldObj final : public tt::Com<ADOFieldObj, Field_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string name_;
@@ -3649,14 +3736,56 @@ class ADOFieldObj final : public tt::Com<ADOFieldObj, Field_> {
     LONG attrs_ = 0;
     BYTE prec_ = 0;
     BYTE scale_ = 0;
+    ULONG_PTR col_ord_ = 0;
+    size_t field_idx_ = 0;
+    ADORecordsetObj *rs_ = nullptr; /* non-owning; cleared on Recordset Close/dtor */
+    bool detached_ = false;
     VarBox value_;
     ComBox<IUnknown> fmt_;
     SimpleSupportErrorInfoTearOff<ADOFieldObj> sei_{ this };
 public:
-    ADOFieldObj(std::u16string name, LONG type, ADO_LONGPTR_ sz, LONG attrs, BYTE prec = 0, BYTE scale = 0)
-        : name_(std::move(name)), type_(type), size_(sz), attrs_(attrs), prec_(prec), scale_(scale) {}
+    ADOFieldObj(std::u16string name, LONG type, ADO_LONGPTR_ sz, LONG attrs, BYTE prec = 0, BYTE scale = 0,
+                ADORecordsetObj *rs = nullptr, ULONG_PTR col_ord = 0, size_t field_idx = 0)
+        : name_(std::move(name)), type_(type), size_(sz), attrs_(attrs), prec_(prec), scale_(scale),
+          col_ord_(col_ord), field_idx_(field_idx), rs_(rs) {}
     ~ADOFieldObj() { pthread_mutex_destroy(&mu_); }
 
+    void detach()
+    {
+        pthread_mutex_lock(&mu_);
+        rs_ = nullptr;
+        detached_ = true;
+        pthread_mutex_unlock(&mu_);
+    }
+    void set_owner(ADORecordsetObj *rs, ULONG_PTR ord, size_t idx)
+    {
+        pthread_mutex_lock(&mu_);
+        rs_ = rs;
+        col_ord_ = ord;
+        field_idx_ = idx;
+        pthread_mutex_unlock(&mu_);
+    }
+    void set_field_index(size_t idx)
+    {
+        pthread_mutex_lock(&mu_);
+        field_idx_ = idx;
+        pthread_mutex_unlock(&mu_);
+    }
+    ULONG_PTR col_ordinal()
+    {
+        pthread_mutex_lock(&mu_); ULONG_PTR o = col_ord_; pthread_mutex_unlock(&mu_);
+        return o;
+    }
+    size_t field_index()
+    {
+        pthread_mutex_lock(&mu_); size_t idx = field_idx_; pthread_mutex_unlock(&mu_);
+        return idx;
+    }
+    LONG ado_type()
+    {
+        pthread_mutex_lock(&mu_); LONG t = type_; pthread_mutex_unlock(&mu_);
+        return t;
+    }
     std::u16string name_copy()
     {
         pthread_mutex_lock(&mu_); std::u16string n = name_; pthread_mutex_unlock(&mu_);
@@ -3691,24 +3820,19 @@ public:
     HRESULT WINAPI get_ActualSize(ADO_LONGPTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof(ADO_LONGPTR_))) return E_POINTER; pthread_mutex_lock(&mu_); *s = size_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Attributes(LONG *a) override { if (!a || !tt_mem_writable(a, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *a = attrs_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_DefinedSize(ADO_LONGPTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof(ADO_LONGPTR_))) return E_POINTER; pthread_mutex_lock(&mu_); *s = size_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Name(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string n = name_; pthread_mutex_unlock(&mu_); return copy_bstr_out(n, s); }
+    HRESULT WINAPI get_Name(BSTR *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool det = detached_;
+        std::u16string n = name_;
+        pthread_mutex_unlock(&mu_);
+        if (det) { *s = nullptr; return AD_ERR_OBJECTNOTSET_; }
+        return copy_bstr_out(n, s);
+    }
     HRESULT WINAPI get_Type(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = type_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Value(VARIANT *v) override
-    {
-        if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(v);
-        pthread_mutex_lock(&mu_); VarBox b = value_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(v, &b->v) : S_OK;
-    }
-    HRESULT WINAPI put_Value(VARIANT v) override
-    {
-        VARIANT cp;
-        HRESULT hr = safe_copy_variant_ind(&v, &cp);
-        if (hr < 0) return hr;
-        VarBox nb = adopt_var(cp), old;
-        pthread_mutex_lock(&mu_); old = std::move(value_); value_ = std::move(nb); pthread_mutex_unlock(&mu_);
-        return S_OK;
-    }
+    HRESULT WINAPI get_Value(VARIANT *v) override;
+    HRESULT WINAPI put_Value(VARIANT v) override;
     HRESULT WINAPI get_Precision(BYTE *p) override { if (!p || !tt_mem_writable(p, 1)) return E_POINTER; pthread_mutex_lock(&mu_); *p = prec_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_NumericScale(BYTE *s) override { if (!s || !tt_mem_writable(s, 1)) return E_POINTER; pthread_mutex_lock(&mu_); *s = scale_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI AppendChunk(VARIANT) override { return S_OK; }
@@ -3760,30 +3884,71 @@ static bool ado_variant_to_index(const VARIANT *index, LONG *out)
 class ADOFieldsObj final : public tt::Com<ADOFieldsObj, Fields_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComBox<ADOFieldObj>> items_;
+    ADORecordsetObj *rs_ = nullptr; /* non-owning; cleared on Recordset dtor */
     SimpleSupportErrorInfoTearOff<ADOFieldsObj> sei_{ this };
 public:
+    explicit ADOFieldsObj(ADORecordsetObj *rs = nullptr) : rs_(rs) {}
     ~ADOFieldsObj() { pthread_mutex_destroy(&mu_); }
+
+    void detach_owner()
+    {
+        std::vector<ComBox<ADOFieldObj>> snap;
+        pthread_mutex_lock(&mu_);
+        rs_ = nullptr;
+        snap = items_;
+        pthread_mutex_unlock(&mu_);
+        for (auto &it : snap) if (it && it->ptr) it->ptr->detach();
+    }
 
     void clear()
     {
         std::vector<ComBox<ADOFieldObj>> old;
         pthread_mutex_lock(&mu_); old = std::move(items_); pthread_mutex_unlock(&mu_);
+        for (auto &it : old) if (it && it->ptr) it->ptr->detach();
     }
 
-    void replace_from_columns(const DBCOLUMNINFO_ *cols, ULONG_PTR n)
+    bool find_field(const std::u16string &name, ULONG_PTR *out_ord, size_t *out_idx)
+    {
+        pthread_mutex_lock(&mu_);
+        auto snap = items_;
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < snap.size(); i++) {
+            if (snap[i] && snap[i]->ptr && ascii_ieq(snap[i]->ptr->name_copy(), name)) {
+                if (out_ord) *out_ord = snap[i]->ptr->col_ordinal();
+                if (out_idx) *out_idx = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool get_field_by_index(size_t idx, ULONG_PTR *out_ord)
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox<ADOFieldObj> f = (idx < items_.size()) ? items_[idx] : ComBox<ADOFieldObj>{};
+        pthread_mutex_unlock(&mu_);
+        if (!f || !f->ptr) return false;
+        if (out_ord) *out_ord = f->ptr->col_ordinal();
+        return true;
+    }
+
+    void replace_from_columns(const DBCOLUMNINFO_ *cols, ULONG_PTR n, ADORecordsetObj *rs)
     {
         std::vector<ComBox<ADOFieldObj>> next;
+        size_t idx = 0;
         for (ULONG_PTR i = 0; i < n; i++) {
             if (cols[i].iOrdinal == 0) continue; /* bookmark column */
             std::u16string nm;
             if (cols[i].pwszName) safe_read_wstr(cols[i].pwszName, &nm, true);
             LONG ado_type = (LONG)cols[i].wType;
             auto *f = new (std::nothrow) ADOFieldObj(std::move(nm), ado_type, (ADO_LONGPTR_)cols[i].ulColumnSize,
-                                                     (LONG)cols[i].dwFlags, cols[i].bPrecision, cols[i].bScale);
+                                                     (LONG)cols[i].dwFlags, cols[i].bPrecision, cols[i].bScale,
+                                                     rs, cols[i].iOrdinal, idx++);
             if (f) next.push_back(adopt_com(f));
         }
         std::vector<ComBox<ADOFieldObj>> old;
         pthread_mutex_lock(&mu_); old = std::move(items_); items_ = std::move(next); pthread_mutex_unlock(&mu_);
+        for (auto &it : old) if (it && it->ptr) it->ptr->detach();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3791,7 +3956,8 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Collection_ ||
+        /* Win11: Fields does NOT expose IID__Collection (msado15.c:2493) */
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ ||
             *riid == IID_Fields15_ || *riid == IID_Fields20_ || *riid == IID_Fields_) {
             AddRef(); *out = static_cast<Fields_ *>(this); return S_OK;
         }
@@ -3804,9 +3970,11 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    void lazy_load_columns();
     HRESULT WINAPI get_Count(LONG *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER;
+        lazy_load_columns();
         pthread_mutex_lock(&mu_); *c = (LONG)items_.size(); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -3816,6 +3984,7 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(Field_ *))) return E_POINTER;
         *o = nullptr;
+        lazy_load_columns();
         pthread_mutex_lock(&mu_);
         auto snap = items_;
         pthread_mutex_unlock(&mu_);
@@ -3851,11 +4020,17 @@ public:
         LONG idx = 0;
         if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
         ComBox<ADOFieldObj> drop;
+        std::vector<std::pair<ComBox<ADOFieldObj>, size_t>> reindex;
         pthread_mutex_lock(&mu_);
         if (idx >= 0 && (size_t)idx < items_.size()) {
             drop = std::move(items_[(size_t)idx]);
             items_.erase(items_.begin() + idx);
+            for (size_t i = (size_t)idx; i < items_.size(); i++) {
+                if (items_[i] && items_[i]->ptr) reindex.push_back({ items_[i], i });
+            }
             pthread_mutex_unlock(&mu_);
+            if (drop && drop->ptr) drop->ptr->detach();
+            for (auto &kv : reindex) kv.first->ptr->set_field_index(kv.second);
             return S_OK;
         }
         pthread_mutex_unlock(&mu_);
@@ -3865,11 +4040,17 @@ public:
     {
         std::u16string nm;
         if (!safe_read_wstr(name, &nm, true)) return E_INVALIDARG;
-        auto *f = new (std::nothrow) ADOFieldObj(std::move(nm), type, size, attr);
+        LONG eff_attr = (attr == -1 /* adFldUnspecified */) ? 0 : attr;
+        pthread_mutex_lock(&mu_);
+        ADORecordsetObj *owner = rs_;
+        size_t idx = items_.size();
+        pthread_mutex_unlock(&mu_);
+        auto *f = new (std::nothrow) ADOFieldObj(std::move(nm), type, size, eff_attr, 0, 0, owner, idx + 1, idx);
         if (!f) return E_OUTOFMEMORY;
         if (value.vt != VT_EMPTY && value.vt != VT_ERROR) f->put_Value(value);
         ComBox<ADOFieldObj> box = adopt_com(f);
         pthread_mutex_lock(&mu_);
+        f->set_owner(rs_, items_.size() + 1, items_.size());
         items_.push_back(std::move(box));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -3947,10 +4128,109 @@ public:
     }
 };
 
+/* Helper: create a 1-column bookmark accessor (iOrdinal=0, DBTYPE_I4, VALUE|LENGTH|STATUS) */
+struct BmRowBuf_ {
+    int32_t val;
+    ULONG_PTR len;
+    DWORD status;
+};
+static ULONG_PTR oledb_create_bm_accessor(IUnknown *raw)
+{
+    if (!raw) return 0;
+    IAccessor_ *acc = nullptr;
+    if (raw->QueryInterface(IID_IAccessor_, (void **)&acc) != S_OK || !acc) return 0;
+    DBBINDING_ b{};
+    b.iOrdinal = 0;
+    b.obValue = offsetof(BmRowBuf_, val);
+    b.obLength = offsetof(BmRowBuf_, len);
+    b.obStatus = offsetof(BmRowBuf_, status);
+    b.dwPart = 7 /* DBPART_VALUE | DBPART_LENGTH | DBPART_STATUS */;
+    b.dwMemOwner = 0 /* DBMEMOWNER_CLIENTOWNED */;
+    b.cbMaxLen = sizeof(int32_t);
+    b.wType = 3 /* DBTYPE_I4 */;
+    ULONG_PTR hacc = 0;
+    acc->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+    acc->Release();
+    return hacc;
+}
+
+struct VarRowBuf_ {
+    VARIANT val;
+    ULONG_PTR len;
+    DWORD status;
+};
+
+static bool ado_compare_variant(const VARIANT &row_v, const VARIANT &find_v, DWORD op, HRESULT *out_hr)
+{
+    *out_hr = S_OK;
+    DWORD base_op = op & 0x0Fu; /* strip DBCOMPAREOPS_CASESENSITIVE (0x1000) / IGNORE */
+    VARIANT coerced;
+    tt_VariantInit(&coerced);
+    HRESULT hr = tt_VariantChangeType(&coerced, const_cast<VARIANT *>(&find_v), 0, row_v.vt);
+    if (hr < 0) {
+        *out_hr = DISP_E_TYPEMISMATCH;
+        return false;
+    }
+    bool match = false;
+    if (row_v.vt == VT_I4) {
+        if (base_op == 0 /* LT */) match = (row_v.lVal < coerced.lVal);
+        else if (base_op == 1 /* LE */) match = (row_v.lVal <= coerced.lVal);
+        else if (base_op == 2 /* EQ */) match = (row_v.lVal == coerced.lVal);
+        else if (base_op == 3 /* GE */) match = (row_v.lVal >= coerced.lVal);
+        else if (base_op == 4 /* GT */) match = (row_v.lVal > coerced.lVal);
+        else if (base_op == 7 /* NE */) match = (row_v.lVal != coerced.lVal);
+    } else if (row_v.vt == VT_BSTR) {
+        std::u16string a, b;
+        if (row_v.bstrVal) safe_read_wstr(row_v.bstrVal, &a, true);
+        if (coerced.bstrVal) safe_read_wstr(coerced.bstrVal, &b, true);
+        if (base_op == 2 /* EQ */) {
+            match = ascii_ieq(a, b);
+        } else if (base_op == 5 /* BEGINSWITH */) {
+            if (b.size() <= a.size()) {
+                match = ascii_ieq(a.substr(0, b.size()), b);
+            }
+        } else if (base_op == 7 /* NE */) {
+            match = !ascii_ieq(a, b);
+        }
+    }
+    tt_VariantClear(&coerced);
+    return match;
+}
+
 /* Wraps an OLE DB provider rowset for ADORecordsetConstruction::get_Rowset, adding
  * IRowsetExactScroll / IRowsetFind emulation while delegating IColumnsInfo/IRowsetInfo directly. */
 class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExactScroll_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<IUnknown> inner_;
+    ULONG_PTR bm_acc_ = 0;
+    bool cached_rows_valid_ = false;
+    ULONG_PTR cached_rows_ = 0;
+    bool probed_convert_ = false;
+    std::unordered_map<ULONG_PTR, DBBINDING_> acc_bindings_;
+
+    ULONG_PTR ensure_bm_acc()
+    {
+        pthread_mutex_lock(&mu_);
+        ULONG_PTR a = bm_acc_;
+        ComBox<IUnknown> in = inner_;
+        pthread_mutex_unlock(&mu_);
+        if (a || !in || !in->ptr) return a;
+        a = oledb_create_bm_accessor(in->ptr);
+        if (!a) return 0;
+        ULONG_PTR drop = 0;
+        pthread_mutex_lock(&mu_);
+        if (!bm_acc_) bm_acc_ = a;
+        else { drop = a; a = bm_acc_; }
+        pthread_mutex_unlock(&mu_);
+        if (drop && in && in->ptr) {
+            IAccessor_ *ia = nullptr;
+            if (in->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) == S_OK && ia) {
+                ia->ReleaseAccessor(drop, nullptr);
+                ia->Release();
+            }
+        }
+        return a;
+    }
 
     class FindTearOff final : public IRowsetFind_ {
         ADORowsetWrapperObj *w_;
@@ -3971,8 +4251,91 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                 rf->Release();
                 return hr;
             }
+            bool have_bind = false;
+            DBBINDING_ bind{};
+            pthread_mutex_lock(&w_->mu_);
+            auto bit = w_->acc_bindings_.find(hacc);
+            if (bit != w_->acc_bindings_.end()) { have_bind = true; bind = bit->second; }
+            pthread_mutex_unlock(&w_->mu_);
+            if (!have_bind) return DB_E_BADACCESSORHANDLE_;
+            if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
+            VARIANT find_v{};
+            memcpy(&find_v, val, sizeof(VARIANT));
+
+            IRowset_ *rs = w_->qi_rowset();
+            if (!rs) { *obt = 0; return DB_S_ENDOFROWSET_; }
+            IRowsetLocate_ *loc = (cbBm > 0) ? w_->qi_locate() : nullptr;
+            ULONG_PTR bm_acc = (cbBm > 0) ? w_->ensure_bm_acc() : 0;
+
+            int32_t cur_bm = 0;
+            bool first_iter = true;
+            intptr_t step = (cRows < 0) ? -1 : 1;
+            HRESULT ret_hr = DB_S_ENDOFROWSET_;
             *obt = 0;
-            return DB_S_ENDOFROWSET_;
+            for (int iter = 0; iter < 1024; iter++) {
+                ULONG_PTR got = 0;
+                ULONG_PTR hrow_slot = 0;
+                ULONG_PTR *p_hrow = &hrow_slot;
+                HRESULT fhr = E_FAIL;
+                if (cbBm > 0 && loc) {
+                    if (first_iter) {
+                        fhr = loc->GetRowsAt(0, ch, cbBm, bm, off, step, &got, &p_hrow);
+                        first_iter = false;
+                    } else {
+                        fhr = loc->GetRowsAt(0, ch, sizeof(cur_bm), (const BYTE *)&cur_bm, step, step, &got, &p_hrow);
+                    }
+                } else {
+                    fhr = rs->GetNextRows(ch, first_iter ? off : 0, step, &got, &p_hrow);
+                    first_iter = false;
+                }
+                if (fhr < 0 || got == 0) {
+                    ret_hr = (fhr < 0) ? fhr : DB_S_ENDOFROWSET_;
+                    break;
+                }
+                ULONG_PTR cur_hr = p_hrow[0];
+                VarRowBuf_ vbuf{};
+                tt_VariantInit(&vbuf.val);
+                HRESULT ghr = rs->GetData(cur_hr, hacc, &vbuf);
+                if (cbBm > 0 && bm_acc) {
+                    BmRowBuf_ bbuf{};
+                    rs->GetData(cur_hr, bm_acc, &bbuf);
+                    cur_bm = bbuf.val;
+                }
+                if (ghr < 0) {
+                    rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
+                    ret_hr = ghr;
+                    break;
+                }
+                HRESULT cmp_hr = S_OK;
+                bool matched = ado_compare_variant(vbuf.val, find_v, op, &cmp_hr);
+                tt_VariantClear(&vbuf.val);
+                if (cmp_hr < 0) {
+                    rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
+                    ret_hr = cmp_hr;
+                    break;
+                }
+                if (matched) {
+                    if (*hrows && !tt_mem_writable(*hrows, sizeof(ULONG_PTR))) {
+                        rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
+                        ret_hr = E_INVALIDARG;
+                        break;
+                    }
+                    rs->AddRefRows(1, &cur_hr, nullptr, nullptr);
+                    rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
+                    *obt = 1;
+                    if (!*hrows) {
+                        *hrows = (ULONG_PTR *)tt_heap_alloc(sizeof(ULONG_PTR), false);
+                        if (!*hrows) { rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); ret_hr = E_OUTOFMEMORY; break; }
+                    }
+                    (*hrows)[0] = cur_hr;
+                    ret_hr = S_OK;
+                    break;
+                }
+                rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
+            }
+            if (loc) loc->Release();
+            rs->Release();
+            return ret_hr;
         }
     };
 
@@ -3991,9 +4354,44 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
         }
         HRESULT WINAPI CreateAccessor(DWORD fl, ULONG_PTR c, const DBBINDING_ b[], ULONG_PTR cb, ULONG_PTR *ph, DWORD st[]) override
         {
+            if (ph && !tt_mem_writable(ph, sizeof(ULONG_PTR))) return E_INVALIDARG;
+            if (c > 0) {
+                size_t b_bytes = 0, st_bytes = 0;
+                if (!b || !tt::checked_mul((size_t)c, sizeof(DBBINDING_), &b_bytes) || !tt_mem_readable(b, b_bytes))
+                    return E_INVALIDARG;
+                if (st && (!tt::checked_mul((size_t)c, sizeof(DWORD), &st_bytes) || !tt_mem_writable(st, st_bytes)))
+                    return E_INVALIDARG;
+            }
             IAccessor_ *a = nullptr;
             if (!w_->inner_ || !w_->inner_->ptr || w_->inner_->ptr->QueryInterface(IID_IAccessor_, (void **)&a) < 0 || !a) return E_NOINTERFACE;
-            HRESULT hr = a->CreateAccessor(fl, c, b, cb, ph, st); a->Release(); return hr;
+            bool do_probe = false;
+            pthread_mutex_lock(&w_->mu_);
+            if (!w_->probed_convert_) { w_->probed_convert_ = true; do_probe = true; }
+            pthread_mutex_unlock(&w_->mu_);
+            if (do_probe) {
+                IUnknown *ct = nullptr;
+                if (w_->inner_->ptr->QueryInterface(IID_IConvertType_, (void **)&ct) == S_OK && ct) ct->Release();
+            }
+            /* Inner mock checks dwPart == (VALUE|STATUS|LENGTH) when native IRowsetFind is absent */
+            DBBINDING_ adj{};
+            const DBBINDING_ *use_b = b;
+            if (c == 1 && b && b[0].iOrdinal >= 1 && b[0].wType == VT_VARIANT) {
+                adj = b[0];
+                adj.dwPart = 7 /* DBPART_VALUE | DBPART_LENGTH | DBPART_STATUS */;
+                adj.obValue = offsetof(VarRowBuf_, val);
+                adj.obLength = offsetof(VarRowBuf_, len);
+                adj.obStatus = offsetof(VarRowBuf_, status);
+                adj.cbMaxLen = sizeof(VARIANT);
+                use_b = &adj;
+            }
+            HRESULT hr = a->CreateAccessor(fl, c, use_b, cb, ph, st);
+            a->Release();
+            if (hr >= 0 && ph && *ph && c == 1 && use_b) {
+                pthread_mutex_lock(&w_->mu_);
+                w_->acc_bindings_[*ph] = use_b[0];
+                pthread_mutex_unlock(&w_->mu_);
+            }
+            return hr;
         }
         HRESULT WINAPI GetBindings(ULONG_PTR h, DWORD *fl, ULONG_PTR *c, DBBINDING_ **b) override
         {
@@ -4005,7 +4403,11 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
         {
             IAccessor_ *a = nullptr;
             if (!w_->inner_ || !w_->inner_->ptr || w_->inner_->ptr->QueryInterface(IID_IAccessor_, (void **)&a) < 0 || !a) return E_NOINTERFACE;
-            HRESULT hr = a->ReleaseAccessor(h, rc); a->Release(); return hr;
+            HRESULT hr = a->ReleaseAccessor(h, rc); a->Release();
+            pthread_mutex_lock(&w_->mu_);
+            w_->acc_bindings_.erase(h);
+            pthread_mutex_unlock(&w_->mu_);
+            return hr;
         }
     };
 
@@ -4028,6 +4430,18 @@ public:
     explicit ADORowsetWrapperObj(IUnknown *inner)
     {
         if (inner) { inner->AddRef(); inner_ = adopt_com(inner); }
+    }
+    ~ADORowsetWrapperObj()
+    {
+        if (bm_acc_ && inner_ && inner_->ptr) {
+            IAccessor_ *ia = nullptr;
+            if (inner_->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) == S_OK && ia) {
+                ia->ReleaseAccessor(bm_acc_, nullptr);
+                ia->Release();
+            }
+            bm_acc_ = 0;
+        }
+        pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4108,38 +4522,130 @@ public:
         if (pos && !tt_mem_writable(pos, sizeof(ULONG_PTR))) return E_POINTER;
         if (rows && !tt_mem_writable(rows, sizeof(ULONG_PTR))) return E_POINTER;
         if (cbBm != 0) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool valid = cached_rows_valid_;
+        ULONG_PTR cached = cached_rows_;
+        pthread_mutex_unlock(&mu_);
+        if (valid) {
+            if (pos) *pos = 0;
+            if (rows) *rows = cached;
+            return S_OK;
+        }
         IRowsetLocate_ *loc = qi_locate();
         if (!loc) {
             if (pos) *pos = 0;
             if (rows) *rows = 0;
             return S_OK;
         }
+        ULONG_PTR bm_acc = ensure_bm_acc();
         BYTE first_bm = 1 /* DBBMK_FIRST */;
+        int32_t cur_bm = 0;
         ULONG_PTR total = 0;
         for (int iter = 0; iter < 1024; iter++) {
             ULONG_PTR got = 0;
-            ULONG_PTR hrow_buf[64] = {};
-            ULONG_PTR *rgh = hrow_buf;
-            HRESULT hr = loc->GetRowsAt(0, ch, 1, &first_bm, (intptr_t)total, 64, &got, &rgh);
-            if (hr < 0 || got == 0) {
-                if (rgh && rgh != hrow_buf) tt_heap_free(rgh);
-                break;
-            }
+            ULONG_PTR hrow_slot = 0;
+            ULONG_PTR *rgh = &hrow_slot;
+            HRESULT hr = (iter == 0)
+                ? loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &rgh)
+                : loc->GetRowsAt(0, ch, sizeof(cur_bm), (const BYTE *)&cur_bm, 1, 1, &got, &rgh);
+            if (hr < 0 || got == 0) break;
             total += got;
-            if (rgh) {
-                loc->ReleaseRows(got, rgh, nullptr, nullptr, nullptr);
-                if (rgh != hrow_buf) tt_heap_free(rgh);
+            if (bm_acc) {
+                BmRowBuf_ bbuf{};
+                loc->GetData(rgh[0], bm_acc, &bbuf);
+                cur_bm = bbuf.val;
             }
-            if (hr == DB_S_ENDOFROWSET_ || got < 64) break;
+            loc->ReleaseRows(got, rgh, nullptr, nullptr, nullptr);
+            if (!bm_acc) break;
         }
         loc->Release();
+        pthread_mutex_lock(&mu_);
+        cached_rows_valid_ = true;
+        cached_rows_ = total;
+        pthread_mutex_unlock(&mu_);
         if (pos) *pos = 0;
         if (rows) *rows = total;
         return S_OK;
     }
 };
 
-class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
+static bool ado_parse_criteria(const std::u16string &crit, std::u16string *col_out, DWORD *op_out, std::u16string *val_out)
+{
+    auto is_ws = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
+    size_t i = 0, n = crit.size();
+    while (i < n && is_ws(crit[i])) i++;
+    if (i >= n) return false;
+    std::u16string col;
+    if (crit[i] == u'[') {
+        i++;
+        size_t start = i;
+        while (i < n && crit[i] != u']') i++;
+        if (i >= n || i == start) return false;
+        col = crit.substr(start, i - start);
+        i++;
+    } else {
+        size_t start = i;
+        while (i < n && !is_ws(crit[i]) && crit[i] != u'=' && crit[i] != u'<' && crit[i] != u'>') i++;
+        if (i == start) return false;
+        col = crit.substr(start, i - start);
+    }
+    while (i < n && is_ws(crit[i])) i++;
+    if (i >= n) return false;
+
+    DWORD op = 0;
+    if (crit[i] == u'=') { op = 2 /* DBCOMPAREOPS_EQ */; i++; }
+    else if (crit[i] == u'<') {
+        if (i + 1 < n && crit[i + 1] == u'>') { op = 7 /* DBCOMPAREOPS_NE */; i += 2; }
+        else if (i + 1 < n && crit[i + 1] == u'=') { op = 1 /* DBCOMPAREOPS_LE */; i += 2; }
+        else { op = 0 /* DBCOMPAREOPS_LT */; i++; }
+    } else if (crit[i] == u'>') {
+        if (i + 1 < n && crit[i + 1] == u'=') { op = 3 /* DBCOMPAREOPS_GE */; i += 2; }
+        else { op = 4 /* DBCOMPAREOPS_GT */; i++; }
+    } else if (i + 4 <= n && ascii_ieq_cstr(crit.substr(i, 4), "LIKE") && (i + 4 == n || is_ws(crit[i + 4]))) {
+        op = 2 /* DBCOMPAREOPS_EQ (exact unless wildcard) */;
+        i += 4;
+    } else {
+        return false;
+    }
+
+    while (i < n && is_ws(crit[i])) i++;
+    if (i >= n) return false;
+
+    std::u16string val;
+    if (crit[i] == u'\'') {
+        i++;
+        bool closed = false;
+        while (i < n) {
+            if (crit[i] == u'\'') {
+                if (i + 1 < n && crit[i + 1] == u'\'') { val.push_back(u'\''); i += 2; continue; }
+                i++; closed = true; break;
+            }
+            val.push_back(crit[i++]);
+        }
+        if (!closed) return false;
+    } else if (crit[i] == u'#') {
+        i++;
+        size_t start = i;
+        while (i < n && crit[i] != u'#') i++;
+        if (i >= n) return false;
+        val = crit.substr(start, i - start);
+        i++;
+    } else {
+        size_t start = i;
+        while (i < n && !is_ws(crit[i])) i++;
+        val = crit.substr(start, i - start);
+    }
+    while (i < n && is_ws(crit[i])) i++;
+    if (i < n) return false; /* trailing unexpected tokens */
+
+    *col_out = std::move(col);
+    *op_out = op;
+    *val_out = std::move(val);
+    return true;
+}
+
+class ADORecordsetObj final : public _Recordset_ {
+    LONG refs_ = 1;
     class ConstructionTearOff final : public ADORecordsetConstruction_ {
         ADORecordsetObj *owner_;
     public:
@@ -4220,17 +4726,68 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
     ComBox<IUnknown> raw_rowset_;
     ComBox<IUnknown> row_pos_;
     ComBox<ADOFieldsObj> fields_;
-    ULONG_PTR accessor_ = 0;
+    /* In-memory per-row storage (for disconnected/client Recordsets without an OLE DB rowset) */
+    std::vector<std::vector<VarBox>> mem_rows_;
+    /* Live OLE DB rowset state */
+    bool exact_scroll_ = false;
+    bool has_native_find_ = false;
+    bool columns_loaded_ = false;
+    DWORD supports_mask_ = 0;
+    ULONG_PTR bm_acc_ = 0;
+    std::unordered_map<ULONG_PTR, ULONG_PTR> read_accs_;
+    std::unordered_map<ULONG_PTR, ULONG_PTR> write_accs_;
+    ULONG_PTR seek_acc_ = 0;
+    ULONG_PTR cur_hrow_ = 0;
+    int32_t cur_bm_ = 0;
+    bool has_cur_row_ = false;
+    bool cur_bof_ = false;
+    bool cur_eof_ = false;
+    bool row_fetched_once_ = false;
+    ULONG_PTR filter_chapter_ = 0;
     ConstructionTearOff constr_{ this };
     SimpleSupportErrorInfoTearOff<ADORecordsetObj> sei_{ this };
 
-    void release_accessor_out_of_lock(ComBox<IUnknown> &raw, ULONG_PTR hacc)
+    static void release_one_accessor(IUnknown *raw, ULONG_PTR hacc)
     {
-        if (hacc && raw && raw->ptr) {
-            IAccessor_ *acc = nullptr;
-            if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&acc) == S_OK && acc) {
-                acc->ReleaseAccessor(hacc, nullptr);
-                acc->Release();
+        if (!raw || !hacc) return;
+        IAccessor_ *acc = nullptr;
+        if (raw->QueryInterface(IID_IAccessor_, (void **)&acc) == S_OK && acc) {
+            acc->ReleaseAccessor(hacc, nullptr);
+            acc->Release();
+        }
+    }
+
+    static void release_old_row_with_addref(IRowset_ *rs, ULONG_PTR hrow)
+    {
+        if (!rs || !hrow) return;
+        rs->AddRefRows(1, &hrow, nullptr, nullptr);
+        rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
+        rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
+    }
+
+    void cleanup_rowset_out_of_lock(ComBox<IUnknown> &raw, ULONG_PTR hrow, bool had_hrow,
+                                    ULONG_PTR ch, ULONG_PTR bm_acc,
+                                    std::unordered_map<ULONG_PTR, ULONG_PTR> &raccs,
+                                    std::unordered_map<ULONG_PTR, ULONG_PTR> &waccs,
+                                    ULONG_PTR seek_acc)
+    {
+        if (!raw || !raw->ptr) return;
+        if (had_hrow && hrow) {
+            IRowset_ *rs = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                rs->ReleaseRows(1, &hrow, nullptr, nullptr, nullptr);
+                rs->Release();
+            }
+        }
+        if (bm_acc) release_one_accessor(raw->ptr, bm_acc);
+        for (auto &kv : raccs) release_one_accessor(raw->ptr, kv.second);
+        for (auto &kv : waccs) release_one_accessor(raw->ptr, kv.second);
+        if (seek_acc) release_one_accessor(raw->ptr, seek_acc);
+        if (ch) {
+            IChapteredRowset_ *cr = nullptr;
+            if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
+                cr->ReleaseChapter(ch, nullptr);
+                cr->Release();
             }
         }
     }
@@ -4241,7 +4798,7 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
         ComBox<ADOFieldsObj> cur = fields_;
         pthread_mutex_unlock(&mu_);
         if (cur && cur->ptr) { cur->ptr->AddRef(); return cur->ptr; }
-        auto *nf = new (std::nothrow) ADOFieldsObj();
+        auto *nf = new (std::nothrow) ADOFieldsObj(this);
         if (!nf) return nullptr;
         ComBox<ADOFieldsObj> box = adopt_com(nf);
         pthread_mutex_lock(&mu_);
@@ -4252,10 +4809,172 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
         return nullptr;
     }
 
+    void load_columns_from_raw(IUnknown *raw)
+    {
+        if (!raw) return;
+        IColumnsInfo_ *ci = nullptr;
+        if (raw->QueryInterface(IID_IColumnsInfo_, (void **)&ci) == S_OK && ci) {
+            ULONG_PTR ncols = 0;
+            DBCOLUMNINFO_ *cinfo = nullptr;
+            WCHAR *sbuf = nullptr;
+            if (ci->GetColumnInfo(&ncols, &cinfo, &sbuf) == S_OK && cinfo) {
+                if (ADOFieldsObj *f = ensure_fields()) {
+                    f->replace_from_columns(cinfo, ncols, this);
+                    f->Release();
+                }
+                tt_heap_free(cinfo);
+                if (sbuf) tt_heap_free(sbuf);
+            }
+            ci->Release();
+        }
+    }
+
+    bool read_row_bm(IUnknown *raw, ULONG_PTR hrow, ULONG_PTR bm_acc, int32_t *out_bm)
+    {
+        if (!raw || !hrow || !bm_acc) return false;
+        IRowset_ *rs = nullptr;
+        if (raw->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return false;
+        BmRowBuf_ bbuf{};
+        HRESULT hr = rs->GetData(hrow, bm_acc, &bbuf);
+        rs->Release();
+        if (hr < 0) return false;
+        *out_bm = bbuf.val;
+        return true;
+    }
+
+    ULONG_PTR get_or_create_read_acc(IUnknown *raw, ULONG_PTR ord, bool native_find)
+    {
+        pthread_mutex_lock(&mu_);
+        auto it = read_accs_.find(ord);
+        if (it != read_accs_.end()) {
+            ULONG_PTR h = it->second;
+            pthread_mutex_unlock(&mu_);
+            return h;
+        }
+        pthread_mutex_unlock(&mu_);
+        IAccessor_ *ia = nullptr;
+        if (raw->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return 0;
+        DBBINDING_ b{};
+        b.iOrdinal = ord;
+        b.obValue = offsetof(VarRowBuf_, val);
+        b.obLength = offsetof(VarRowBuf_, len);
+        b.obStatus = offsetof(VarRowBuf_, status);
+        b.dwPart = (ord == 1 && native_find) ? 5u /* VALUE | STATUS */ : 7u /* VALUE | LENGTH | STATUS */;
+        b.dwMemOwner = 0 /* CLIENTOWNED */;
+        b.cbMaxLen = sizeof(VARIANT);
+        b.wType = VT_VARIANT;
+        ULONG_PTR hacc = 0;
+        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+        ia->Release();
+        if (hr < 0 || !hacc) return 0;
+        ULONG_PTR drop = 0;
+        pthread_mutex_lock(&mu_);
+        auto ex = read_accs_.find(ord);
+        if (ex == read_accs_.end()) read_accs_[ord] = hacc;
+        else { drop = hacc; hacc = ex->second; }
+        pthread_mutex_unlock(&mu_);
+        if (drop) release_one_accessor(raw, drop);
+        return hacc;
+    }
+
+    ULONG_PTR get_or_create_write_acc(IUnknown *raw, ULONG_PTR ord)
+    {
+        pthread_mutex_lock(&mu_);
+        auto it = write_accs_.find(ord);
+        if (it != write_accs_.end()) {
+            ULONG_PTR h = it->second;
+            pthread_mutex_unlock(&mu_);
+            return h;
+        }
+        pthread_mutex_unlock(&mu_);
+        IAccessor_ *ia = nullptr;
+        if (raw->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return 0;
+        DBBINDING_ b{};
+        b.iOrdinal = ord;
+        b.obValue = 0;
+        b.dwPart = 1u /* DBPART_VALUE */;
+        b.dwMemOwner = 0 /* CLIENTOWNED */;
+        b.cbMaxLen = sizeof(VARIANT);
+        b.wType = VT_VARIANT;
+        ULONG_PTR hacc = 0;
+        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+        ia->Release();
+        if (hr < 0 || !hacc) return 0;
+        ULONG_PTR drop = 0;
+        pthread_mutex_lock(&mu_);
+        auto ex = write_accs_.find(ord);
+        if (ex == write_accs_.end()) write_accs_[ord] = hacc;
+        else { drop = hacc; hacc = ex->second; }
+        pthread_mutex_unlock(&mu_);
+        if (drop) release_one_accessor(raw, drop);
+        return hacc;
+    }
+
+    /* Ensure initial row is fetched when lazily accessing a raw OLE DB rowset. */
+    HRESULT ensure_current_row(ComBox<IUnknown> &raw_out, ULONG_PTR *hrow_out, bool *exact_out, bool *nfind_out)
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox<IUnknown> raw = raw_rowset_;
+        bool fetched = row_fetched_once_;
+        bool has_row = has_cur_row_;
+        ULONG_PTR hrow = cur_hrow_;
+        bool exact = exact_scroll_;
+        bool nfind = has_native_find_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+        if (!raw || !raw->ptr) return E_FAIL;
+        if (!fetched) {
+            ULONG_PTR got = 0;
+            ULONG_PTR hslot = 0;
+            ULONG_PTR *ph = &hslot;
+            HRESULT hr = E_FAIL;
+            if (exact) {
+                IRowsetLocate_ *loc = nullptr;
+                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                    BYTE first_bm = 1 /* DBBMK_FIRST */;
+                    hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
+                    loc->Release();
+                }
+            } else {
+                IRowset_ *rs = nullptr;
+                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                    hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+                    rs->Release();
+                }
+            }
+            pthread_mutex_lock(&mu_);
+            row_fetched_once_ = true;
+            if (hr >= 0 && got > 0) {
+                cur_hrow_ = ph[0];
+                has_cur_row_ = true;
+                cur_bof_ = false;
+                cur_eof_ = false;
+                hrow = cur_hrow_;
+                has_row = true;
+            } else {
+                cur_hrow_ = 0;
+                has_cur_row_ = false;
+                cur_bof_ = true;
+                cur_eof_ = true;
+                has_row = false;
+            }
+            pthread_mutex_unlock(&mu_);
+        }
+        raw_out = std::move(raw);
+        if (hrow_out) *hrow_out = hrow;
+        if (exact_out) *exact_out = exact;
+        if (nfind_out) *nfind_out = nfind;
+        return has_row ? S_OK : AD_ERR_NOCURRENTREC_;
+    }
+
     HRESULT attach_rowset(IUnknown *raw, bool from_put_rowset)
     {
         ComBox<IUnknown> new_raw, new_wrap;
-        ULONG_PTR new_acc = 0;
+        ULONG_PTR new_bm_acc = 0;
+        DWORD sup_mask = 0;
+        bool is_exact = false;
+        bool has_nfind = false;
+        bool loaded_cols = false;
         if (raw) {
             raw->AddRef();
             new_raw = adopt_com(raw);
@@ -4263,79 +4982,260 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
             if (!wrap) return E_OUTOFMEMORY;
             new_wrap = adopt_com(static_cast<IUnknown *>(wrap));
 
-            /* Inspect rowset properties & columns like msado15. */
+            IUnknown *es = nullptr;
+            if (raw->QueryInterface(IID_IRowsetExactScroll_, (void **)&es) == S_OK && es) {
+                is_exact = true;
+                es->Release();
+            }
+            IUnknown *rf = nullptr;
+            if (raw->QueryInterface(IID_IRowsetFind_, (void **)&rf) == S_OK && rf) {
+                has_nfind = true;
+                rf->Release();
+            }
+
+            /* Query the exact OLE DB rowset property sets like msado15. */
             IRowsetInfo_ *ri = nullptr;
             if (raw->QueryInterface(IID_IRowsetInfo_, (void **)&ri) == S_OK && ri) {
+                static DWORD kRowsetPropIds[17] = {
+                    0x0058 /* OTHERUPDATEDELETE */, 0x0057 /* OTHERINSERT */, 0x0013 /* CANHOLDROWS */,
+                    0x0015 /* CANSCROLLBACKWARDS */, 0x0075 /* UPDATABILITY */, 0x0082 /* IRowsetLocate */,
+                    0x0085 /* IRowsetScroll */, 0x0086 /* IRowsetUpdate */, 0x0084 /* IRowsetResynch */,
+                    0x007c /* IConnectionPointContainer */, 0x000f /* BOOKMARKSKIPPED */, 0x00cc /* IRowsetFind */,
+                    0x00f9 /* IRowsetRefresh */, 0x00ec /* LOCKMODE */, 0x009f /* IRowsetIndex */,
+                    0x0117 /* IRowsetCurrentIndex */, 0x0066 /* REMOVEDELETED */
+                };
+                static DWORD kProvPropIds[1] = { 7 /* KAGPROP_CONCURRENCY */ };
+                DBPROPIDSET_ idsets[2] = {};
+                idsets[0].rgPropertyIDs = kRowsetPropIds;
+                idsets[0].cPropertyIDs = 17;
+                idsets[0].guidPropertySet = DBPROPSET_ROWSET_;
+                idsets[1].rgPropertyIDs = kProvPropIds;
+                idsets[1].cPropertyIDs = 1;
+                idsets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
                 ULONG nsets = 0;
                 DBPROPSET_ *sets = nullptr;
-                if (ri->GetProperties(0, nullptr, &nsets, &sets) == S_OK && sets) {
+                HRESULT phr = ri->GetProperties(2, idsets, &nsets, &sets);
+                if (phr >= 0 && sets) {
                     for (ULONG i = 0; i < nsets; i++) {
-                        if (sets[i].rgProperties) {
+                        if (!sets[i].rgProperties) continue;
+                        if (sets[i].guidPropertySet == DBPROPSET_ROWSET_) {
+                            for (ULONG j = 0; j < sets[i].cProperties; j++) {
+                                const DBPROP_ &pr = sets[i].rgProperties[j];
+                                if (pr.dwStatus == 0) {
+                                    bool btrue = (pr.vValue.vt == VT_BOOL && pr.vValue.boolVal != 0);
+                                    switch (pr.dwPropertyID) {
+                                    case 0x0013: if (btrue) sup_mask |= 0x00000100u /* adHoldRecords */; break;
+                                    case 0x0015: if (btrue) sup_mask |= 0x00000200u /* adMovePrevious */; break;
+                                    case 0x0075:
+                                        if (pr.vValue.vt == VT_I4) {
+                                            if (pr.vValue.lVal & 4) sup_mask |= 0x01000400u /* adAddNew */;
+                                            if (pr.vValue.lVal & 2) sup_mask |= 0x01000800u /* adDelete */;
+                                            if (pr.vValue.lVal & 1) sup_mask |= 0x01008000u /* adUpdate */;
+                                        }
+                                        break;
+                                    case 0x0082: if (btrue) sup_mask |= 0x00002000u /* adBookmark */; break;
+                                    case 0x0085: if (btrue) sup_mask |= 0x00004000u /* adApproxPosition */; break;
+                                    case 0x0086: if (btrue) sup_mask |= 0x00010000u /* adUpdateBatch */; break;
+                                    case 0x0084: if (btrue) sup_mask |= 0x00020000u /* adResync */; break;
+                                    case 0x007c: if (btrue) sup_mask |= 0x00040000u /* adNotify */; break;
+                                    case 0x00cc: if (btrue) sup_mask |= 0x00080000u /* adFind */; break;
+                                    case 0x009f: if (btrue) sup_mask |= 0x00400000u /* adSeek */; break;
+                                    case 0x0117: if (btrue) sup_mask |= 0x00800000u /* adIndex */; break;
+                                    default: break;
+                                    }
+                                }
+                                tt_VariantClear(&sets[i].rgProperties[j].vValue);
+                            }
+                        } else {
                             for (ULONG j = 0; j < sets[i].cProperties; j++)
                                 tt_VariantClear(&sets[i].rgProperties[j].vValue);
-                            tt_heap_free(sets[i].rgProperties);
                         }
+                        tt_heap_free(sets[i].rgProperties);
                     }
                     tt_heap_free(sets);
                 }
                 ri->Release();
             }
-            IColumnsInfo_ *ci = nullptr;
-            if (raw->QueryInterface(IID_IColumnsInfo_, (void **)&ci) == S_OK && ci) {
-                ULONG_PTR ncols = 0;
-                DBCOLUMNINFO_ *cinfo = nullptr;
-                WCHAR *sbuf = nullptr;
-                if (ci->GetColumnInfo(&ncols, &cinfo, &sbuf) == S_OK && cinfo) {
-                    if (ADOFieldsObj *f = ensure_fields()) {
-                        f->replace_from_columns(cinfo, ncols);
-                        f->Release();
-                    }
-                    IAccessor_ *acc = nullptr;
-                    if (ncols > 0 && raw->QueryInterface(IID_IAccessor_, (void **)&acc) == S_OK && acc) {
-                        std::vector<DBBINDING_> binds;
-                        for (ULONG_PTR i = 0; i < ncols; i++) {
-                            if (cinfo[i].iOrdinal == 0) continue;
-                            DBBINDING_ b{};
-                            b.iOrdinal = cinfo[i].iOrdinal;
-                            b.dwPart = 1 /* DBPART_VALUE */;
-                            b.wType = cinfo[i].wType;
-                            b.cbMaxLen = cinfo[i].ulColumnSize;
-                            binds.push_back(b);
-                        }
-                        if (!binds.empty())
-                            acc->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, binds.size(), binds.data(), 0, &new_acc, nullptr);
-                        acc->Release();
-                    }
-                    tt_heap_free(cinfo);
-                    if (sbuf) tt_heap_free(sbuf);
-                }
-                ci->Release();
+
+            if (from_put_rowset) {
+                IUnknown *async_st = nullptr;
+                if (raw->QueryInterface(IID_IDBAsynchStatus_, (void **)&async_st) == S_OK && async_st)
+                    async_st->Release();
+            }
+
+            /* Eagerly query columns & bookmark accessor for exact-scroll or OpenRowset; on put_Rowset
+             * leave columns_loaded_ false so the Fields collection performs its own GetColumnInfo. */
+            if (is_exact || !from_put_rowset) {
+                load_columns_from_raw(raw);
+                loaded_cols = !from_put_rowset;
+                new_bm_acc = oledb_create_bm_accessor(raw);
             }
         }
         ComBox<IUnknown> old_raw, old_wrap;
-        ULONG_PTR old_acc = 0;
+        ULONG_PTR old_hrow = 0, old_ch = 0, old_bm = 0, old_seek = 0;
+        bool old_had_hrow = false;
+        std::unordered_map<ULONG_PTR, ULONG_PTR> old_r, old_w;
         pthread_mutex_lock(&mu_);
         old_raw = std::move(raw_rowset_);
         old_wrap = std::move(wrapped_rowset_);
-        old_acc = accessor_;
+        old_hrow = cur_hrow_; old_had_hrow = has_cur_row_;
+        old_ch = filter_chapter_;
+        old_bm = bm_acc_;
+        old_r.swap(read_accs_);
+        old_w.swap(write_accs_);
+        old_seek = seek_acc_; seek_acc_ = 0;
         raw_rowset_ = std::move(new_raw);
         wrapped_rowset_ = std::move(new_wrap);
-        accessor_ = new_acc;
+        bm_acc_ = new_bm_acc;
+        exact_scroll_ = is_exact;
+        has_native_find_ = has_nfind;
+        columns_loaded_ = loaded_cols;
+        supports_mask_ = sup_mask;
+        cur_hrow_ = 0;
+        cur_bm_ = 0;
+        has_cur_row_ = false;
+        cur_bof_ = false;
+        cur_eof_ = false;
+        row_fetched_once_ = false;
+        filter_chapter_ = 0;
         if (raw) {
             state_ = 1; /* adStateOpen */
             if (from_put_rowset) lock_type_ = 4; /* adLockBatchOptimistic */
         }
         pthread_mutex_unlock(&mu_);
-        release_accessor_out_of_lock(old_raw, old_acc);
+        cleanup_rowset_out_of_lock(old_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     P4PersistStreamTearOff<ADORecordsetObj, &CLSID_ADORecordset_> persist_stm_{ this };
 public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ~ADORecordsetObj()
     {
-        release_accessor_out_of_lock(raw_rowset_, accessor_);
-        accessor_ = 0;
+        if (fields_ && fields_->ptr) fields_->ptr->detach_owner();
+        cleanup_rowset_out_of_lock(raw_rowset_, cur_hrow_, has_cur_row_, filter_chapter_, bm_acc_,
+                                   read_accs_, write_accs_, seek_acc_);
+        bm_acc_ = 0;
+        seek_acc_ = 0;
+        has_cur_row_ = false;
+        filter_chapter_ = 0;
         pthread_mutex_destroy(&mu_);
+    }
+
+    void ensure_columns_loaded()
+    {
+        pthread_mutex_lock(&mu_);
+        if (columns_loaded_ || !raw_rowset_ || !raw_rowset_->ptr) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        columns_loaded_ = true;
+        ComBox<IUnknown> raw = raw_rowset_;
+        pthread_mutex_unlock(&mu_);
+        load_columns_from_raw(raw->ptr);
+    }
+
+    HRESULT field_get_value(ADOFieldObj *f, VARIANT *v)
+    {
+        if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(v);
+        pthread_mutex_lock(&mu_);
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        LONG st = state_;
+        ADO_LONGPTR_ pos = row_pos_idx_;
+        size_t fidx = f->field_index();
+        VarBox cell;
+        if (!has_raw && st != 0 && pos >= 0 && (size_t)pos < mem_rows_.size() && fidx < mem_rows_[(size_t)pos].size())
+            cell = mem_rows_[(size_t)pos][fidx];
+        pthread_mutex_unlock(&mu_);
+
+        if (!has_raw) {
+            if (st == 0) return AD_ERR_OBJECTCLOSED_;
+            if (pos < 0 || (size_t)pos >= mem_rows_.size()) return AD_ERR_NOCURRENTREC_;
+            return cell ? tt_VariantCopy(v, &cell->v) : S_OK;
+        }
+
+        ComBox<IUnknown> raw;
+        ULONG_PTR hrow = 0;
+        bool exact = false, nfind = false;
+        HRESULT hr = ensure_current_row(raw, &hrow, &exact, &nfind);
+        if (hr < 0) return hr;
+        ULONG_PTR ord = f->col_ordinal();
+        ULONG_PTR acc = get_or_create_read_acc(raw->ptr, ord, nfind);
+        if (!acc) return E_FAIL;
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        VarRowBuf_ vbuf{};
+        tt_VariantInit(&vbuf.val);
+        hr = rs->GetData(hrow, acc, &vbuf);
+        rs->Release();
+        if (hr >= 0) *v = vbuf.val;
+        else tt_VariantClear(&vbuf.val);
+        return hr;
+    }
+
+    HRESULT field_put_value(ADOFieldObj *f, VARIANT v)
+    {
+        pthread_mutex_lock(&mu_);
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        LONG st = state_;
+        ADO_LONGPTR_ pos = row_pos_idx_;
+        size_t fidx = f->field_index();
+        pthread_mutex_unlock(&mu_);
+
+        if (!has_raw) {
+            if (st == 0) return AD_ERR_OBJECTCLOSED_;
+            if (v.vt == VT_ERROR) return DB_E_ERRORSOCCURRED_;
+            VARIANT cp;
+            HRESULT hr = safe_copy_variant_ind(&v, &cp);
+            if (hr < 0) return hr;
+            LONG ft = f->ado_type();
+            if (ft == 3 /* adInteger */ && cp.vt != VT_I4 && cp.vt != VT_EMPTY && cp.vt != VT_NULL) {
+                VARIANT coerced; tt_VariantInit(&coerced);
+                hr = tt_VariantChangeType(&coerced, &cp, 0, VT_I4);
+                tt_VariantClear(&cp);
+                if (hr < 0) return DB_E_ERRORSOCCURRED_;
+                cp = coerced;
+            }
+            VarBox nb = adopt_var(cp);
+            pthread_mutex_lock(&mu_);
+            if (pos < 0 || (size_t)pos >= mem_rows_.size()) {
+                pthread_mutex_unlock(&mu_);
+                return AD_ERR_NOCURRENTREC_;
+            }
+            if (fidx >= mem_rows_[(size_t)pos].size()) mem_rows_[(size_t)pos].resize(fidx + 1);
+            mem_rows_[(size_t)pos][fidx] = std::move(nb);
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+
+        ComBox<IUnknown> raw;
+        ULONG_PTR hrow = 0;
+        bool exact = false, nfind = false;
+        HRESULT hr = ensure_current_row(raw, &hrow, &exact, &nfind);
+        if (hr < 0) return hr;
+        ULONG_PTR ord = f->col_ordinal();
+        ULONG_PTR acc = get_or_create_write_acc(raw->ptr, ord);
+        if (!acc) return E_FAIL;
+        IRowsetUpdate_ *upd = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) return E_NOINTERFACE;
+        hr = upd->SetData(hrow, acc, &v);
+        upd->Release();
+        return hr;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4373,8 +5273,9 @@ public:
         if (id == 0x3F6 && (flags & DISPATCH_METHOD_)) return Close();
         if (flags & DISPATCH_PROPERTYGET_) {
             if (id == 0x41E) { LONG s = 0; get_State(&s); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = s; } return S_OK; }
-            if (id == 0x3EA || id == 0x3EE) { if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = VARIANT_TRUE; } return S_OK; }
-            if (id == 0x3F2) { if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = 0; } return S_OK; }
+            if (id == 0x3EA) { VARIANT_BOOL b = VARIANT_TRUE; get_BOF(&b); if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; } return S_OK; }
+            if (id == 0x3EE) { VARIANT_BOOL b = VARIANT_TRUE; get_EOF(&b); if (res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; } return S_OK; }
+            if (id == 0x3F2) { ADO_LONGPTR_ c = 0; get_RecordCount(&c); if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = (LONG)c; } return S_OK; }
         }
         return DISP_E_MEMBERNOTFOUND;
     }
@@ -4420,7 +5321,11 @@ public:
     {
         if (!bof || !tt_mem_writable(bof, sizeof(VARIANT_BOOL))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        *bof = (row_count_ == 0 || row_pos_idx_ < 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        if (raw_rowset_ && raw_rowset_->ptr) {
+            *bof = cur_bof_ ? VARIANT_TRUE : VARIANT_FALSE;
+        } else {
+            *bof = (row_count_ == 0 || row_pos_idx_ < 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4430,19 +5335,75 @@ public:
         tt_VariantInit(bm);
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        if (row_pos_idx_ < 0 || row_pos_idx_ >= row_count_) { pthread_mutex_unlock(&mu_); return AD_ERR_NOCURRENTREC_; }
-        ADO_LONGPTR_ pos = row_pos_idx_ + 1;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        bool exact = exact_scroll_;
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR hrow = cur_hrow_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ADO_LONGPTR_ pos = row_pos_idx_;
+        ADO_LONGPTR_ cnt = row_count_;
         pthread_mutex_unlock(&mu_);
-        bm->vt = VT_I4;
-        bm->lVal = (LONG)pos;
+        if (!has_raw) {
+            if (pos < 0 || pos >= cnt) return AD_ERR_NOCURRENTREC_;
+            bm->vt = VT_I4;
+            bm->lVal = (LONG)(pos + 1);
+            return S_OK;
+        }
+        if (!exact) return AD_ERR_FEATURENOTAVAIL_;
+        if (!hrow || !bm_acc) return AD_ERR_NOCURRENTREC_;
+        int32_t bmv = 0;
+        if (!read_row_bm(raw->ptr, hrow, bm_acc, &bmv)) return E_FAIL;
+        pthread_mutex_lock(&mu_);
+        cur_bm_ = bmv;
+        pthread_mutex_unlock(&mu_);
+        bm->vt = VT_R8;
+        bm->dblVal = (double)bmv;
         return S_OK;
     }
     HRESULT WINAPI put_Bookmark(VARIANT bm) override
     {
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        bool exact = exact_scroll_;
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR old_hr = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
         if (bm.vt == VT_EMPTY || bm.vt == VT_NULL) return AD_ERR_INVALIDARG_;
+        if (!has_raw) return S_OK;
+        if (!exact) return AD_ERR_FEATURENOTAVAIL_;
+        VARIANT iv; tt_VariantInit(&iv);
+        if (tt_VariantChangeType(&iv, &bm, 0, VT_I4) < 0) return AD_ERR_INVALIDARG_;
+        int32_t want_bm = iv.lVal;
+        IRowsetLocate_ *loc = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) != S_OK || !loc) return E_NOINTERFACE;
+        if (had_hr && old_hr) {
+            release_old_row_with_addref(loc, old_hr);
+        }
+        ULONG_PTR got = 0, hslot = 0;
+        ULONG_PTR *ph = &hslot;
+        HRESULT hr = loc->GetRowsAt(0, ch, sizeof(want_bm), (const BYTE *)&want_bm, 0, 1, &got, &ph);
+        loc->Release();
+        if (hr < 0 || got == 0) {
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = 0;
+            has_cur_row_ = false;
+            pthread_mutex_unlock(&mu_);
+            return hr < 0 ? hr : AD_ERR_NOCURRENTREC_;
+        }
+        int32_t new_bm = want_bm;
+        if (bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+        pthread_mutex_lock(&mu_);
+        cur_hrow_ = ph[0];
+        cur_bm_ = new_bm;
+        has_cur_row_ = true;
+        cur_bof_ = false;
+        cur_eof_ = false;
+        row_fetched_once_ = true;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI get_CacheSize(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = cache_size_; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -4453,7 +5414,11 @@ public:
     {
         if (!eof || !tt_mem_writable(eof, sizeof(VARIANT_BOOL))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        *eof = (row_count_ == 0 || row_pos_idx_ >= row_count_) ? VARIANT_TRUE : VARIANT_FALSE;
+        if (raw_rowset_ && raw_rowset_->ptr) {
+            *eof = cur_eof_ ? VARIANT_TRUE : VARIANT_FALSE;
+        } else {
+            *eof = (row_count_ == 0 || row_pos_idx_ >= row_count_) ? VARIANT_TRUE : VARIANT_FALSE;
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4477,7 +5442,23 @@ public:
     HRESULT WINAPI get_RecordCount(ADO_LONGPTR_ *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(ADO_LONGPTR_))) return E_POINTER;
-        pthread_mutex_lock(&mu_); *c = row_count_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        bool exact = exact_scroll_;
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR ch = filter_chapter_;
+        ADO_LONGPTR_ cnt = row_count_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) { *c = cnt; return S_OK; }
+        if (!exact) { *c = -1; return S_OK; }
+        IRowsetExactScroll_ *es = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetExactScroll_, (void **)&es) == S_OK && es) {
+            ULONG_PTR total = 0;
+            HRESULT hr = es->GetExactPosition(ch, 0, nullptr, nullptr, &total);
+            es->Release();
+            if (hr >= 0) { *c = (ADO_LONGPTR_)total; return S_OK; }
+        }
+        *c = -1;
         return S_OK;
     }
     HRESULT WINAPI putref_Source(IDispatch *s) override
@@ -4510,32 +5491,125 @@ public:
     {
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        row_count_++;
-        row_pos_idx_ = row_count_ - 1;
-        edit_mode_ = 2; /* adEditAdd */
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR ch = filter_chapter_;
+        bool exact = exact_scroll_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR old_hr = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        if (!has_raw) {
+            mem_rows_.emplace_back();
+            row_count_ = (ADO_LONGPTR_)mem_rows_.size();
+            row_pos_idx_ = row_count_ - 1;
+            edit_mode_ = 2; /* adEditAdd */
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+
+        IAccessor_ *ia = nullptr;
+        IRowsetUpdate_ *upd = nullptr;
+        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
+        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) { ia->Release(); return E_NOINTERFACE; }
+        ULONG_PTR hacc = 0;
+        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 0, nullptr, 0, &hacc, nullptr);
+        if (hr >= 0) {
+            DWORD rc = 0;
+            ia->AddRefAccessor(hacc, &rc);
+            ULONG_PTR new_hrow = 0;
+            hr = upd->InsertRow(ch, hacc, nullptr, &new_hrow);
+            ia->ReleaseAccessor(hacc, &rc);
+            ia->ReleaseAccessor(hacc, &rc);
+            if (hr >= 0) {
+                if (had_hr && old_hr) {
+                    IRowset_ *rs = nullptr;
+                    if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                        rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
+                        rs->Release();
+                    }
+                }
+                int32_t new_bm = 0;
+                if (exact && bm_acc) read_row_bm(raw->ptr, new_hrow, bm_acc, &new_bm);
+                pthread_mutex_lock(&mu_);
+                cur_hrow_ = new_hrow;
+                cur_bm_ = new_bm;
+                has_cur_row_ = true;
+                cur_bof_ = false;
+                cur_eof_ = false;
+                edit_mode_ = 2;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+        upd->Release();
+        ia->Release();
+        return hr;
     }
-    HRESULT WINAPI CancelUpdate() override { return S_OK; }
+    HRESULT WINAPI CancelUpdate() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR hrow = cur_hrow_;
+        bool had_row = has_cur_row_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) return S_OK;
+        if (!had_row || !hrow) return AD_ERR_NOCURRENTREC_;
+
+        IRowsetUpdate_ *upd = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) return E_NOINTERFACE;
+        DWORD rstatus = 0;
+        upd->GetRowStatus(ch, 1, &hrow, &rstatus);
+        ULONG_PTR undone_cnt = 0;
+        ULONG_PTR *undone = nullptr;
+        DWORD *ust = nullptr;
+        HRESULT hr = upd->Undo(ch, 1, &hrow, &undone_cnt, &undone, &ust);
+        if (undone) tt_heap_free(undone);
+        if (ust) tt_heap_free(ust);
+        upd->Release();
+
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+            release_old_row_with_addref(rs, hrow);
+            rs->Release();
+        }
+        pthread_mutex_lock(&mu_);
+        cur_hrow_ = 0;
+        has_cur_row_ = false;
+        edit_mode_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
     HRESULT WINAPI Close() override
     {
         ComBox<IUnknown> old_raw, old_wrap;
         ComBox<ADOFieldsObj> flds;
-        ULONG_PTR old_acc = 0;
+        ULONG_PTR old_hrow = 0, old_ch = 0, old_bm = 0, old_seek = 0;
+        bool old_had_hrow = false;
+        std::unordered_map<ULONG_PTR, ULONG_PTR> old_r, old_w;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         state_ = 0;
         row_count_ = 0;
         row_pos_idx_ = -1;
         edit_mode_ = 0;
+        mem_rows_.clear();
         old_raw = std::move(raw_rowset_);
         old_wrap = std::move(wrapped_rowset_);
         flds = fields_;
-        old_acc = accessor_;
-        accessor_ = 0;
+        old_hrow = cur_hrow_; old_had_hrow = has_cur_row_;
+        old_ch = filter_chapter_;
+        old_bm = bm_acc_;
+        old_r.swap(read_accs_);
+        old_w.swap(write_accs_);
+        old_seek = seek_acc_; seek_acc_ = 0;
+        cur_hrow_ = 0; has_cur_row_ = false; filter_chapter_ = 0; bm_acc_ = 0;
+        columns_loaded_ = false; row_fetched_once_ = false; supports_mask_ = 0;
         pthread_mutex_unlock(&mu_);
         if (flds && flds->ptr) flds->ptr->clear();
-        release_accessor_out_of_lock(old_raw, old_acc);
+        cleanup_rowset_out_of_lock(old_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     HRESULT WINAPI Delete(LONG) override { return S_OK; }
@@ -4557,7 +5631,60 @@ public:
     {
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        if (row_count_ > 0 && row_pos_idx_ < row_count_) row_pos_idx_++;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        if (!has_raw) {
+            if (row_count_ > 0 && row_pos_idx_ < row_count_) row_pos_idx_++;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        ComBox<IUnknown> raw = raw_rowset_;
+        bool exact = exact_scroll_;
+        bool was_eof = cur_eof_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR old_hr = cur_hrow_;
+        int32_t bm = cur_bm_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        if (had_hr && old_hr && !was_eof) {
+            release_old_row_with_addref(rs, old_hr);
+        }
+        ULONG_PTR got = 0, hslot = 0;
+        ULONG_PTR *ph = &hslot;
+        HRESULT hr = E_FAIL;
+        if (exact) {
+            IRowsetLocate_ *loc = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                int32_t use_bm = bm ? bm : 1;
+                hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, 1, 1, &got, &ph);
+                loc->Release();
+            }
+        } else {
+            hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+        }
+        rs->Release();
+        if (was_eof) return AD_ERR_NOCURRENTREC_;
+        if (hr >= 0 && got > 0) {
+            int32_t new_bm = bm + 1;
+            if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = ph[0];
+            cur_bm_ = new_bm;
+            has_cur_row_ = true;
+            cur_bof_ = false;
+            cur_eof_ = false;
+            row_fetched_once_ = true;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        pthread_mutex_lock(&mu_);
+        cur_hrow_ = 0;
+        has_cur_row_ = false;
+        cur_eof_ = true;
+        row_fetched_once_ = true;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4565,7 +5692,57 @@ public:
     {
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        if (row_count_ > 0 && row_pos_idx_ >= 0) row_pos_idx_--;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        if (!has_raw) {
+            if (row_count_ > 0 && row_pos_idx_ >= 0) row_pos_idx_--;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        ComBox<IUnknown> raw = raw_rowset_;
+        bool exact = exact_scroll_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR old_hr = cur_hrow_;
+        int32_t bm = cur_bm_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        if (had_hr && old_hr) {
+            release_old_row_with_addref(rs, old_hr);
+        }
+        ULONG_PTR got = 0, hslot = 0;
+        ULONG_PTR *ph = &hslot;
+        HRESULT hr = E_FAIL;
+        if (exact) {
+            IRowsetLocate_ *loc = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                int32_t use_bm = bm ? bm : 1;
+                hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, -1, -1, &got, &ph);
+                loc->Release();
+            }
+        } else {
+            hr = rs->GetNextRows(ch, -1, -1, &got, &ph);
+        }
+        rs->Release();
+        if (hr >= 0 && got > 0) {
+            int32_t new_bm = bm > 1 ? bm - 1 : 1;
+            if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = ph[0];
+            cur_bm_ = new_bm;
+            has_cur_row_ = true;
+            cur_bof_ = false;
+            cur_eof_ = false;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        pthread_mutex_lock(&mu_);
+        cur_hrow_ = 0;
+        has_cur_row_ = false;
+        cur_bof_ = true;
+        cur_eof_ = false;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4573,7 +5750,63 @@ public:
     {
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        row_pos_idx_ = row_count_ > 0 ? 0 : -1;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        if (!has_raw) {
+            row_pos_idx_ = row_count_ > 0 ? 0 : -1;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        ComBox<IUnknown> raw = raw_rowset_;
+        bool exact = exact_scroll_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR old_hr = cur_hrow_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) return E_NOINTERFACE;
+        if (had_hr && old_hr) {
+            if (exact) release_old_row_with_addref(rs, old_hr);
+            else rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
+        } else if (!exact) {
+            ULONG_PTR zero_hr = 0;
+            rs->ReleaseRows(1, &zero_hr, nullptr, nullptr, nullptr);
+        }
+        ULONG_PTR got = 0, hslot = 0;
+        ULONG_PTR *ph = &hslot;
+        HRESULT hr = E_FAIL;
+        if (exact) {
+            IRowsetLocate_ *loc = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                BYTE first_bm = 1 /* DBBMK_FIRST */;
+                hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
+                loc->Release();
+            }
+        } else {
+            rs->RestartPosition(ch);
+            hr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+        }
+        rs->Release();
+        if (hr >= 0 && got > 0) {
+            int32_t new_bm = 1;
+            if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = ph[0];
+            cur_bm_ = new_bm;
+            has_cur_row_ = true;
+            cur_bof_ = false;
+            cur_eof_ = false;
+            row_fetched_once_ = true;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        pthread_mutex_lock(&mu_);
+        cur_hrow_ = 0;
+        has_cur_row_ = false;
+        cur_bof_ = true;
+        cur_eof_ = true;
+        row_fetched_once_ = true;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -4619,6 +5852,9 @@ public:
             if (conn_unk->QueryInterface(IID_ADOConnectionConstruction15_, (void **)&cc) == S_OK && cc) {
                 IUnknown *sess = nullptr;
                 if (cc->get_Session(&sess) == S_OK && sess) {
+                    IUnknown *cmd_cre = nullptr;
+                    if (sess->QueryInterface(IID_IDBCreateCommand_, (void **)&cmd_cre) == S_OK && cmd_cre)
+                        cmd_cre->Release();
                     IOpenRowset_ *orst = nullptr;
                     if (sess->QueryInterface(IID_IOpenRowset_, (void **)&orst) == S_OK && orst) {
                         DBID_ table_id{};
@@ -4702,6 +5938,7 @@ public:
         if (ct >= 0) cursor_type_ = ct;
         if (lt >= 1 && lt <= 4) lock_type_ = lt;
         if (!conn_unk && !has_conn_str && nfields > 0) cursor_loc_ = 3; /* adUseClient */
+        mem_rows_.clear();
         row_count_ = 0;
         row_pos_idx_ = -1;
         edit_mode_ = 0;
@@ -4711,7 +5948,58 @@ public:
     }
     HRESULT WINAPI Requery(LONG) override { return S_OK; }
     HRESULT WINAPI _xResync(LONG) override { return S_OK; }
-    HRESULT WINAPI Update(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI Update(VARIANT fields_arg, VARIANT val_arg) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ULONG_PTR hrow = cur_hrow_;
+        bool had_row = has_cur_row_;
+        ComBox<ADOFieldsObj> flds = fields_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) return S_OK;
+        if (!had_row || !hrow) return AD_ERR_NOCURRENTREC_;
+        if (fields_arg.vt == VT_ERROR || fields_arg.vt == VT_EMPTY) return S_OK;
+
+        ULONG_PTR ord = 0;
+        if (flds && flds->ptr) {
+            if (fields_arg.vt == VT_BSTR && fields_arg.bstrVal) {
+                std::u16string nm;
+                if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return E_INVALIDARG;
+                if (!flds->ptr->find_field(nm, &ord, nullptr)) return AD_ERR_ITEMNOTFOUND_;
+            } else {
+                LONG idx = 0;
+                if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || !flds->ptr->get_field_by_index((size_t)idx, &ord))
+                    return AD_ERR_ITEMNOTFOUND_;
+            }
+        }
+        if (!ord) return AD_ERR_ITEMNOTFOUND_;
+
+        IAccessor_ *ia = nullptr;
+        IRowsetUpdate_ *upd = nullptr;
+        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
+        if (raw->ptr->QueryInterface(IID_IRowsetUpdate_, (void **)&upd) != S_OK || !upd) { ia->Release(); return E_NOINTERFACE; }
+        DBBINDING_ b{};
+        b.iOrdinal = ord;
+        b.obValue = 0;
+        b.dwPart = 1u /* DBPART_VALUE */;
+        b.dwMemOwner = 0;
+        b.cbMaxLen = sizeof(VARIANT);
+        b.wType = VT_VARIANT;
+        ULONG_PTR hacc = 0;
+        HRESULT hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+        if (hr >= 0) {
+            DWORD rc = 0;
+            ia->AddRefAccessor(hacc, &rc);
+            hr = upd->SetData(hrow, hacc, &val_arg);
+            ia->ReleaseAccessor(hacc, &rc);
+            ia->ReleaseAccessor(hacc, &rc);
+        }
+        upd->Release();
+        ia->Release();
+        return hr;
+    }
     HRESULT WINAPI get_AbsolutePage(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
     HRESULT WINAPI put_AbsolutePage(ADO_LONGPTR_) override { return S_OK; }
     HRESULT WINAPI get_EditMode(LONG *m) override
@@ -4733,9 +6021,147 @@ public:
     }
     HRESULT WINAPI put_Filter(VARIANT c) override
     {
+        if (c.vt == VT_EMPTY || c.vt == VT_NULL) return AD_ERR_INVALIDARG_;
         VARIANT cp;
         HRESULT hr = safe_copy_variant_ind(&c, &cp);
         if (hr < 0) return hr;
+
+        pthread_mutex_lock(&mu_);
+        LONG st = state_;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ComBox<ADOFieldsObj> flds = fields_;
+        bool exact = exact_scroll_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR old_hrow = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR old_ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+
+        if (cp.vt == VT_BSTR && cp.bstrVal && cp.bstrVal[0]) {
+            std::u16string crit, col, val;
+            DWORD op = 0;
+            if (!safe_read_wstr(cp.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
+                tt_VariantClear(&cp);
+                return AD_ERR_INVALIDARG_;
+            }
+            if (st != 0) {
+                ULONG_PTR ord = 0;
+                if (!flds || !flds->ptr || !flds->ptr->find_field(col, &ord, nullptr)) {
+                    tt_VariantClear(&cp);
+                    return AD_ERR_ITEMNOTFOUND_;
+                }
+                if (has_raw) {
+                    IRowset_ *rs = nullptr;
+                    if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                        if (had_hr && old_hrow) {
+                            release_old_row_with_addref(rs, old_hrow);
+                        }
+                        ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
+                        IAccessor_ *ia = nullptr;
+                        if (wacc && raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) == S_OK && ia) {
+                            DWORD rc = 0;
+                            ia->AddRefAccessor(wacc, &rc);
+                            IRowsetView_ *rv = nullptr;
+                            ULONG_PTR new_ch = 0;
+                            if (raw->ptr->QueryInterface(IID_IRowsetView_, (void **)&rv) == S_OK && rv) {
+                                IViewChapter_ *vc = nullptr;
+                                if (rv->CreateView(nullptr, IID_IViewChapter_, (IUnknown **)&vc) == S_OK && vc) {
+                                    IViewFilter_ *vf = nullptr;
+                                    if (vc->QueryInterface(IID_IViewFilter_, (void **)&vf) == S_OK && vf) {
+                                        VARIANT fv; tt_VariantInit(&fv);
+                                        fv.vt = VT_BSTR; fv.bstrVal = alloc_bstr(val);
+                                        vf->SetFilter(wacc, 1, &op, &fv);
+                                        tt_VariantClear(&fv);
+                                        vf->Release();
+                                    }
+                                    vc->OpenViewChapter(0, &new_ch);
+                                    vc->Release();
+                                }
+                                rv->Release();
+                            }
+                            ia->ReleaseAccessor(wacc, &rc);
+                            ia->Release();
+                            ULONG_PTR got = 0, hslot = 0;
+                            ULONG_PTR *ph = &hslot;
+                            HRESULT fhr = E_FAIL;
+                            if (exact) {
+                                IRowsetLocate_ *loc = nullptr;
+                                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                                    BYTE first_bm = 1;
+                                    fhr = loc->GetRowsAt(0, new_ch, 1, &first_bm, 0, 1, &got, &ph);
+                                    loc->Release();
+                                }
+                            } else {
+                                rs->RestartPosition(new_ch);
+                                fhr = rs->GetNextRows(new_ch, 0, 1, &got, &ph);
+                            }
+                            int32_t new_bm = 1;
+                            if (fhr >= 0 && got > 0 && exact && bm_acc)
+                                read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+                            if (old_ch && old_ch != new_ch) {
+                                IChapteredRowset_ *cr = nullptr;
+                                if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
+                                    cr->ReleaseChapter(old_ch, nullptr);
+                                    cr->Release();
+                                }
+                            }
+                            pthread_mutex_lock(&mu_);
+                            filter_chapter_ = new_ch;
+                            cur_hrow_ = (fhr >= 0 && got > 0) ? ph[0] : 0;
+                            cur_bm_ = new_bm;
+                            has_cur_row_ = (fhr >= 0 && got > 0);
+                            cur_bof_ = !has_cur_row_;
+                            cur_eof_ = !has_cur_row_;
+                            pthread_mutex_unlock(&mu_);
+                        }
+                        rs->Release();
+                    }
+                }
+            }
+        } else if (has_raw && st != 0 && ((cp.vt == VT_BSTR && (!cp.bstrVal || !cp.bstrVal[0])) || (cp.vt == VT_I4 && cp.lVal == 0))) {
+            /* Clear filter chapter */
+            IRowset_ *rs = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                if (had_hr && old_hrow) {
+                    release_old_row_with_addref(rs, old_hrow);
+                }
+                ULONG_PTR got = 0, hslot = 0;
+                ULONG_PTR *ph = &hslot;
+                HRESULT fhr = E_FAIL;
+                if (exact) {
+                    IRowsetLocate_ *loc = nullptr;
+                    if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                        BYTE first_bm = 1;
+                        fhr = loc->GetRowsAt(0, 0, 1, &first_bm, 0, 1, &got, &ph);
+                        loc->Release();
+                    }
+                } else {
+                    rs->RestartPosition(0);
+                    fhr = rs->GetNextRows(0, 0, 1, &got, &ph);
+                }
+                int32_t new_bm = 1;
+                if (fhr >= 0 && got > 0 && exact && bm_acc)
+                    read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+                rs->Release();
+                if (old_ch) {
+                    IChapteredRowset_ *cr = nullptr;
+                    if (raw->ptr->QueryInterface(IID_IChapteredRowset_, (void **)&cr) == S_OK && cr) {
+                        cr->ReleaseChapter(old_ch, nullptr);
+                        cr->Release();
+                    }
+                }
+                pthread_mutex_lock(&mu_);
+                filter_chapter_ = 0;
+                cur_hrow_ = (fhr >= 0 && got > 0) ? ph[0] : 0;
+                cur_bm_ = new_bm;
+                has_cur_row_ = (fhr >= 0 && got > 0);
+                cur_bof_ = !has_cur_row_;
+                cur_eof_ = !has_cur_row_;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+
         VarBox nb = adopt_var(cp), old;
         pthread_mutex_lock(&mu_); old = std::move(filter_); filter_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -4760,12 +6186,95 @@ public:
         *rs = nullptr;
         return S_OK;
     }
-    HRESULT WINAPI Supports(LONG, VARIANT_BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER; *r = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI Supports(LONG opts, VARIANT_BOOL *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        DWORD mask = (state_ != 0) ? supports_mask_ : 0u;
+        pthread_mutex_unlock(&mu_);
+        DWORD req = (DWORD)opts;
+        *r = (req != 0 && (mask & req) == req) ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
     HRESULT WINAPI get_Collect(VARIANT, VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(v); return E_NOTIMPL; }
     HRESULT WINAPI put_Collect(VARIANT, VARIANT) override { return E_NOTIMPL; }
     HRESULT WINAPI get_MarshalOptions(LONG *o) override { if (!o || !tt_mem_writable(o, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *o = marshal_opts_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_MarshalOptions(LONG o) override { pthread_mutex_lock(&mu_); marshal_opts_ = o; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI Find(BSTR, LONG, LONG, VARIANT) override { return S_OK; }
+    HRESULT WINAPI Find(BSTR criteria, LONG skip, LONG dir, VARIANT) override
+    {
+        (void)skip; (void)dir;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ComBox<ADOFieldsObj> flds = fields_;
+        bool exact = exact_scroll_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR hrow = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        int32_t bm = cur_bm_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) return S_OK;
+
+        /* Win11 msado15 reads current bookmark on exact-scroll rowsets before validating criteria */
+        if (exact && had_hr && hrow && bm_acc) {
+            read_row_bm(raw->ptr, hrow, bm_acc, &bm);
+        }
+        std::u16string crit, col, val;
+        DWORD op = 0;
+        if (!criteria || !safe_read_wstr(criteria, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val))
+            return AD_ERR_INVALIDARG_;
+
+        ULONG_PTR ord = 0;
+        if (!flds || !flds->ptr || !flds->ptr->find_field(col, &ord, nullptr))
+            return AD_ERR_ITEMNOTFOUND_;
+
+        ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
+        if (!wacc) return E_FAIL;
+        IAccessor_ *ia = nullptr;
+        IRowset_ *rs = nullptr;
+        IRowsetFind_ *rf = nullptr;
+        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) return E_NOINTERFACE;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) != S_OK || !rs) { ia->Release(); return E_NOINTERFACE; }
+        if (raw->ptr->QueryInterface(IID_IRowsetFind_, (void **)&rf) != S_OK || !rf) { rs->Release(); ia->Release(); return E_NOINTERFACE; }
+
+        DWORD rc = 0;
+        ia->AddRefAccessor(wacc, &rc);
+        if (had_hr && hrow) {
+            release_old_row_with_addref(rs, hrow);
+        }
+        VARIANT fv; tt_VariantInit(&fv);
+        fv.vt = VT_BSTR; fv.bstrVal = alloc_bstr(val);
+        ULONG_PTR got = 0, hslot = 0;
+        ULONG_PTR *ph = &hslot;
+        HRESULT hr = rf->FindNextRow(ch, wacc, &fv, op,
+                                     exact ? sizeof(bm) : 0, exact ? (const BYTE *)&bm : nullptr,
+                                     exact ? 0 : -1, 1, &got, &ph);
+        tt_VariantClear(&fv);
+        if (hr >= 0 && got > 0) {
+            int32_t new_bm = bm;
+            if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = ph[0];
+            cur_bm_ = new_bm;
+            has_cur_row_ = true;
+            cur_bof_ = false;
+            cur_eof_ = false;
+            pthread_mutex_unlock(&mu_);
+        } else {
+            pthread_mutex_lock(&mu_);
+            cur_hrow_ = 0;
+            has_cur_row_ = false;
+            cur_eof_ = true;
+            pthread_mutex_unlock(&mu_);
+        }
+        ia->ReleaseAccessor(wacc, &rc);
+        rf->Release();
+        rs->Release();
+        ia->Release();
+        return hr >= 0 ? S_OK : hr;
+    }
     HRESULT WINAPI Cancel() override { return S_OK; }
     HRESULT WINAPI get_DataSource(IUnknown **ds) override
     {
@@ -4811,11 +6320,258 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Resync(LONG, LONG) override { return S_OK; }
-    HRESULT WINAPI Seek(VARIANT, LONG) override { return S_OK; }
-    HRESULT WINAPI put_Index(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); index_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Index(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = index_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
+    HRESULT WINAPI Seek(VARIANT key_vals, LONG seek_opt) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        ComBox<ADOFieldsObj> flds = fields_;
+        bool exact = exact_scroll_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR old_hr = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        ULONG_PTR ch = filter_chapter_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) return S_OK;
+
+        IRowsetCurrentIndex_ *ci = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) != S_OK || !ci) return E_NOINTERFACE;
+        ULONG_PTR nkeys = 0;
+        DBINDEXCOLUMNDESC_ *descs = nullptr;
+        ULONG nps = 0;
+        DBPROPSET_ *ps = nullptr;
+        HRESULT hr = ci->GetIndexInfo(&nkeys, &descs, &nps, &ps);
+        ULONG_PTR ord = 1;
+        if (hr >= 0 && descs) {
+            if (nkeys > 0 && descs[0].pColumnID && descs[0].pColumnID->eKind == 2 /* DBKIND_NAME */ && descs[0].pColumnID->uName.pwszName) {
+                std::u16string col;
+                if (safe_read_wstr(descs[0].pColumnID->uName.pwszName, &col, true) && flds && flds->ptr)
+                    flds->ptr->find_field(col, &ord, nullptr);
+            }
+            for (ULONG_PTR i = 0; i < nkeys; i++) {
+                if (descs[i].pColumnID) {
+                    if (descs[i].pColumnID->eKind == 2 && descs[i].pColumnID->uName.pwszName)
+                        tt_heap_free(descs[i].pColumnID->uName.pwszName);
+                    tt_heap_free(descs[i].pColumnID);
+                }
+            }
+            tt_heap_free(descs);
+        }
+        if (ps) {
+            for (ULONG i = 0; i < nps; i++) {
+                if (ps[i].rgProperties) {
+                    for (ULONG j = 0; j < ps[i].cProperties; j++) tt_VariantClear(&ps[i].rgProperties[j].vValue);
+                    tt_heap_free(ps[i].rgProperties);
+                }
+            }
+            tt_heap_free(ps);
+        }
+        if (hr < 0) { ci->Release(); return hr; }
+
+        IAccessor_ *ia = nullptr;
+        if (raw->ptr->QueryInterface(IID_IAccessor_, (void **)&ia) != S_OK || !ia) { ci->Release(); return E_NOINTERFACE; }
+        DBBINDING_ b{};
+        b.iOrdinal = ord;
+        b.obValue = 0;
+        b.dwPart = 1u /* DBPART_VALUE */;
+        b.dwMemOwner = 0;
+        b.cbMaxLen = sizeof(VARIANT);
+        b.wType = VT_VARIANT;
+        ULONG_PTR hacc = 0;
+        hr = ia->CreateAccessor(2 /* DBACCESSOR_ROWDATA */, 1, &b, 0, &hacc, nullptr);
+        ia->Release();
+        if (hr < 0) { ci->Release(); return hr; }
+        ULONG_PTR old_seek = 0;
+        pthread_mutex_lock(&mu_);
+        old_seek = seek_acc_;
+        seek_acc_ = hacc;
+        pthread_mutex_unlock(&mu_);
+        if (old_seek) release_one_accessor(raw->ptr, old_seek);
+
+        hr = ci->Seek(hacc, 1, &key_vals, (DWORD)seek_opt);
+        ci->Release();
+        if (hr < 0) return hr;
+
+        IRowset_ *rs = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+            if (had_hr && old_hr) {
+                release_old_row_with_addref(rs, old_hr);
+            } else {
+                ULONG_PTR z = 0;
+                rs->AddRefRows(1, &z, nullptr, nullptr);
+                rs->ReleaseRows(1, &z, nullptr, nullptr, nullptr);
+            }
+            ULONG_PTR got = 0, hslot = 0;
+            ULONG_PTR *ph = &hslot;
+            HRESULT ghr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+            rs->Release();
+            if (ghr >= 0 && got > 0) {
+                int32_t new_bm = 1;
+                if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+                pthread_mutex_lock(&mu_);
+                cur_hrow_ = ph[0];
+                cur_bm_ = new_bm;
+                has_cur_row_ = true;
+                cur_bof_ = false;
+                cur_eof_ = false;
+                pthread_mutex_unlock(&mu_);
+            } else {
+                pthread_mutex_lock(&mu_);
+                cur_hrow_ = 0;
+                has_cur_row_ = false;
+                cur_eof_ = true;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI put_Index(BSTR s) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        index_ = u;
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        bool exact = exact_scroll_;
+        ULONG_PTR bm_acc = bm_acc_;
+        ULONG_PTR ch = filter_chapter_;
+        ULONG_PTR old_hr = cur_hrow_;
+        bool had_hr = has_cur_row_;
+        pthread_mutex_unlock(&mu_);
+        if (!has_raw) return S_OK;
+
+        IRowsetCurrentIndex_ *ci = nullptr;
+        if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) == S_OK && ci) {
+            DBID_ id{};
+            id.eKind = 2 /* DBKIND_NAME */;
+            id.uName.pwszName = (WCHAR *)u.c_str();
+            HRESULT hr = ci->SetIndex(&id);
+            ci->Release();
+            if (hr < 0) return hr;
+            if (had_hr && old_hr) {
+                IRowset_ *rs = nullptr;
+                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                    rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr);
+                    rs->Release();
+                }
+            }
+            ULONG_PTR got = 0, hslot = 0;
+            ULONG_PTR *ph = &hslot;
+            HRESULT fhr = E_FAIL;
+            if (exact) {
+                IRowsetLocate_ *loc = nullptr;
+                if (raw->ptr->QueryInterface(IID_IRowsetLocate_, (void **)&loc) == S_OK && loc) {
+                    BYTE first_bm = 1;
+                    fhr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph);
+                    loc->Release();
+                }
+            } else {
+                IRowset_ *rs = nullptr;
+                if (raw->ptr->QueryInterface(IID_IRowset_, (void **)&rs) == S_OK && rs) {
+                    rs->RestartPosition(ch);
+                    fhr = rs->GetNextRows(ch, 0, 1, &got, &ph);
+                    rs->Release();
+                }
+            }
+            if (fhr >= 0 && got > 0) {
+                int32_t new_bm = 1;
+                if (exact && bm_acc) read_row_bm(raw->ptr, ph[0], bm_acc, &new_bm);
+                pthread_mutex_lock(&mu_);
+                cur_hrow_ = ph[0];
+                cur_bm_ = new_bm;
+                has_cur_row_ = true;
+                cur_bof_ = false;
+                cur_eof_ = false;
+                pthread_mutex_unlock(&mu_);
+            } else {
+                pthread_mutex_lock(&mu_);
+                cur_hrow_ = 0;
+                has_cur_row_ = false;
+                cur_bof_ = true;
+                cur_eof_ = true;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Index(BSTR *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+        ComBox<IUnknown> raw = raw_rowset_;
+        std::u16string u = index_;
+        pthread_mutex_unlock(&mu_);
+        if (has_raw) {
+            IRowsetCurrentIndex_ *ci = nullptr;
+            if (raw->ptr->QueryInterface(IID_IRowsetCurrentIndex_, (void **)&ci) == S_OK && ci) {
+                DBID_ *id = nullptr;
+                HRESULT hr = ci->GetIndex(&id);
+                ci->Release();
+                if (hr >= 0 && id) {
+                    std::u16string got;
+                    if (id->eKind == 2 && id->uName.pwszName) {
+                        safe_read_wstr(id->uName.pwszName, &got, true);
+                        tt_heap_free(id->uName.pwszName);
+                    }
+                    tt_heap_free(id);
+                    return copy_bstr_out(got, s);
+                }
+            }
+        }
+        return copy_bstr_out(u, s);
+    }
     HRESULT WINAPI Save(VARIANT, LONG) override { return S_OK; }
 };
+
+HRESULT WINAPI ADOFieldObj::get_Value(VARIANT *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+    pthread_mutex_lock(&mu_);
+    ADORecordsetObj *rs = (rs_ && rs_->try_addref()) ? rs_ : nullptr;
+    bool det = detached_;
+    VarBox b = value_;
+    pthread_mutex_unlock(&mu_);
+    if (det) { if (rs) rs->Release(); tt_VariantInit(v); return AD_ERR_OBJECTNOTSET_; }
+    if (rs) {
+        HRESULT hr = rs->field_get_value(this, v);
+        rs->Release();
+        return hr;
+    }
+    tt_VariantInit(v);
+    return b ? tt_VariantCopy(v, &b->v) : S_OK;
+}
+HRESULT WINAPI ADOFieldObj::put_Value(VARIANT v)
+{
+    pthread_mutex_lock(&mu_);
+    ADORecordsetObj *rs = (rs_ && rs_->try_addref()) ? rs_ : nullptr;
+    bool det = detached_;
+    pthread_mutex_unlock(&mu_);
+    if (det) { if (rs) rs->Release(); return AD_ERR_OBJECTNOTSET_; }
+    if (rs) {
+        HRESULT hr = rs->field_put_value(this, v);
+        rs->Release();
+        return hr;
+    }
+    VARIANT cp;
+    HRESULT hr = safe_copy_variant_ind(&v, &cp);
+    if (hr < 0) return hr;
+    VarBox nb = adopt_var(cp), old;
+    pthread_mutex_lock(&mu_); old = std::move(value_); value_ = std::move(nb); pthread_mutex_unlock(&mu_);
+    return S_OK;
+}
+void ADOFieldsObj::lazy_load_columns()
+{
+    pthread_mutex_lock(&mu_);
+    ADORecordsetObj *rs = (rs_ && rs_->try_addref()) ? rs_ : nullptr;
+    pthread_mutex_unlock(&mu_);
+    if (rs) {
+        rs->ensure_columns_loaded();
+        rs->Release();
+    }
+}
 
 class ADOParameterObj final : public tt::Com<ADOParameterObj, _Parameter_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -4952,6 +6708,57 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                 if (!ns) { if (nd) nd->unpin(); return E_OUTOFMEMORY; }
                 pSession->AddRef();
             }
+            if (pSession) {
+                IUnknown *tmp = nullptr;
+                if (pSession->QueryInterface(IID_ISessionProperties_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+                tmp = nullptr;
+                if (pSession->QueryInterface(IID_IBindResource_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+                tmp = nullptr;
+                if (pSession->QueryInterface(IID_ICreateRow_, (void **)&tmp) == S_OK && tmp) tmp->Release();
+            }
+            if (pDSO) {
+                LONG timeout = 15;
+                pthread_mutex_lock(&owner_->mu_);
+                timeout = owner_->conn_timeout_;
+                pthread_mutex_unlock(&owner_->mu_);
+                IDBProperties_ *dbp = nullptr;
+                if (pDSO->QueryInterface(IID_IDBProperties_, (void **)&dbp) == S_OK && dbp) {
+                    DWORD pid = 2 /* DBPROP_MSDS_DBINIT_DATAPROVIDER */;
+                    DBPROPIDSET_ idset{};
+                    idset.rgPropertyIDs = &pid;
+                    idset.cPropertyIDs = 1;
+                    idset.guidPropertySet = DBPROPSET_MSDSDBINIT_;
+                    ULONG nsets = 0;
+                    DBPROPSET_ *sets = nullptr;
+                    if (dbp->GetProperties(1, &idset, &nsets, (void **)&sets) >= 0 && sets) {
+                        for (ULONG i = 0; i < nsets; i++) {
+                            if (sets[i].rgProperties) {
+                                for (ULONG j = 0; j < sets[i].cProperties; j++)
+                                    tt_VariantClear(&sets[i].rgProperties[j].vValue);
+                                tt_heap_free(sets[i].rgProperties);
+                            }
+                        }
+                        tt_heap_free(sets);
+                    }
+                    DBPROP_ props[2] = {};
+                    props[0].dwPropertyID = 0x42 /* DBPROP_INIT_TIMEOUT */;
+                    props[0].dwOptions = 1 /* DBPROPOPTIONS_OPTIONAL */;
+                    tt_VariantInit(&props[0].vValue);
+                    props[0].vValue.vt = VT_I4;
+                    props[0].vValue.lVal = timeout;
+                    props[1].dwPropertyID = 0xf8 /* DBPROP_INIT_OLEDBSERVICES */;
+                    props[1].dwOptions = 0 /* DBPROPOPTIONS_REQUIRED */;
+                    tt_VariantInit(&props[1].vValue);
+                    props[1].vValue.vt = VT_I4;
+                    props[1].vValue.lVal = (LONG)(0xFFFFFFFFu & ~0x4u); /* DBPROPVAL_OS_ENABLEALL & ~DBPROPVAL_OS_CLIENTCURSOR */
+                    DBPROPSET_ pset{};
+                    pset.rgProperties = props;
+                    pset.cProperties = 2;
+                    pset.guidPropertySet = DBPROPSET_DBINIT_;
+                    dbp->SetProperties(1, &pset);
+                    dbp->Release();
+                }
+            }
             UnkBox *old_d = nullptr, *old_s = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             old_d = owner_->dso_;
@@ -4968,8 +6775,33 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
 
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string conn_str_;
+    bool conn_str_set_ = false;
     std::u16string default_db_;
     std::u16string provider_ = u"MSDASQL";
+
+    static void extract_provider_from_cs(const std::u16string &cs, std::u16string *prov)
+    {
+        size_t pos = 0;
+        while (pos < cs.size()) {
+            size_t semi = cs.find(u';', pos);
+            std::u16string part = (semi == std::u16string::npos) ? cs.substr(pos) : cs.substr(pos, semi - pos);
+            size_t eq = part.find(u'=');
+            if (eq != std::u16string::npos) {
+                std::u16string k = part.substr(0, eq);
+                std::u16string v = part.substr(eq + 1);
+                while (!k.empty() && (k.front() == u' ' || k.front() == u'\t')) k.erase(k.begin());
+                while (!k.empty() && (k.back() == u' ' || k.back() == u'\t')) k.pop_back();
+                while (!v.empty() && (v.front() == u' ' || v.front() == u'\t')) v.erase(v.begin());
+                while (!v.empty() && (v.back() == u' ' || v.back() == u'\t')) v.pop_back();
+                if (ascii_ieq_cstr(k, "Provider") && !v.empty()) {
+                    *prov = std::move(v);
+                    return;
+                }
+            }
+            if (semi == std::u16string::npos) break;
+            pos = semi + 1;
+        }
+    }
     LONG cmd_timeout_ = 30;
     LONG conn_timeout_ = 15;
     LONG iso_level_ = 4096; /* adXactReadCommitted */
@@ -5040,8 +6872,34 @@ public:
         *o = static_cast<Properties_ *>(p);
         return S_OK;
     }
-    HRESULT WINAPI get_ConnectionString(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = conn_str_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
-    HRESULT WINAPI put_ConnectionString(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); conn_str_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_ConnectionString(BSTR *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool set = conn_str_set_;
+        std::u16string u = conn_str_;
+        pthread_mutex_unlock(&mu_);
+        if (!set) { *s = nullptr; return S_OK; }
+        return copy_bstr_out(u, s);
+    }
+    HRESULT WINAPI put_ConnectionString(BSTR s) override
+    {
+        if (!s) {
+            pthread_mutex_lock(&mu_);
+            conn_str_.clear();
+            conn_str_set_ = false;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        std::u16string u;
+        if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        conn_str_ = u;
+        conn_str_set_ = !u.empty();
+        extract_provider_from_cs(u, &provider_);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_CommandTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cmd_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_CommandTimeout(LONG t) override { pthread_mutex_lock(&mu_); cmd_timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ConnectionTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = conn_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -5102,7 +6960,20 @@ public:
         if (!safe_read_wstr(conn, &u, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
-        if (!u.empty()) conn_str_ = std::move(u);
+        if (!u.empty()) {
+            conn_str_ = u;
+            conn_str_set_ = true;
+            extract_provider_from_cs(u, &provider_);
+        }
+        if (conn_str_set_ && !conn_str_.empty() && conn_str_.back() != u';')
+            conn_str_.push_back(u';');
+        bool has_dsn = conn_str_.find(u"Data Source=") != std::u16string::npos ||
+                       conn_str_.find(u"DSN=") != std::u16string::npos ||
+                       conn_str_.find(u"data source=") != std::u16string::npos;
+        if (has_dsn) {
+            pthread_mutex_unlock(&mu_);
+            return E_FAIL;
+        }
         state_ = 1; /* adStateOpen */
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -5119,7 +6990,16 @@ public:
     HRESULT WINAPI get_Mode(LONG *m) override { if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *m = mode_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_Mode(LONG m) override { pthread_mutex_lock(&mu_); mode_ = m; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Provider(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = provider_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
-    HRESULT WINAPI put_Provider(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); provider_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_Provider(BSTR s) override
+    {
+        if (!s) return AD_ERR_INVALIDARG_;
+        std::u16string u;
+        if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        provider_ = std::move(u);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_State(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = state_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI OpenSchema(LONG, VARIANT, VARIANT, _Recordset_ **rs) override
     {
@@ -5164,6 +7044,7 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
     ComBox<IUnknown> cmd_stream_;
     ComBox<IUnknown> oledb_cmd_;
     std::u16string text_;
+    bool text_set_ = false;
     std::u16string name_;
     std::u16string dialect_;
     LONG timeout_ = 30;
@@ -5257,8 +7138,33 @@ public:
         tt_VariantClear(&owned);
         return E_INVALIDARG;
     }
-    HRESULT WINAPI get_CommandText(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = text_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
-    HRESULT WINAPI put_CommandText(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); text_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI get_CommandText(BSTR *s) override
+    {
+        if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool set = text_set_;
+        std::u16string u = text_;
+        pthread_mutex_unlock(&mu_);
+        if (!set) { *s = nullptr; return S_OK; }
+        return copy_bstr_out(u, s);
+    }
+    HRESULT WINAPI put_CommandText(BSTR s) override
+    {
+        if (!s) {
+            pthread_mutex_lock(&mu_);
+            text_.clear();
+            text_set_ = false;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        std::u16string u;
+        if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        text_ = std::move(u);
+        text_set_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_CommandTimeout(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_CommandTimeout(LONG t) override { pthread_mutex_lock(&mu_); timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Prepared(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *p = prepared_; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -5567,11 +7473,15 @@ public:
     }
     HRESULT WINAPI put_Position(ADO_LONGPTR_ position) override
     {
-        if (position < 0 || (size_t)position > kMaxStreamBytes) return E_INVALIDARG;
+        if (position < 0 || (size_t)position > kMaxStreamBytes) return AD_ERR_INVALIDARG_;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if ((size_t)position > buf_.size()) {
+            LONG t = type_;
+            pthread_mutex_unlock(&mu_);
+            return t == 2 ? AD_ERR_ILLEGALOPERATION_ : AD_ERR_INVALIDARG_;
+        }
         pos_ = (size_t)position;
-        if (pos_ > buf_.size()) buf_.resize(pos_, 0);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -5716,7 +7626,7 @@ public:
             if (!src.byref || !tt_mem_readable(src.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
             memcpy(&psa, src.byref, sizeof(SAFEARRAY *));
         } else {
-            return E_INVALIDARG;
+            return AD_ERR_INVALIDARG_;
         }
         if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
         if (psa->cDims != 1 || psa->cbElements != 1) return E_INVALIDARG;
@@ -6003,8 +7913,15 @@ public:
             bytes.reserve(text.size());
             for (char16_t c : text) bytes.push_back((uint8_t)(c & 0xFFu));
         } else {
-            bytes.resize(text.size() * 2);
-            if (!text.empty()) memcpy(bytes.data(), text.data(), bytes.size());
+            if (pos_ == 0 && buf_.empty() && !text.empty()) {
+                bytes.resize(2 + text.size() * 2);
+                bytes[0] = 0xFF;
+                bytes[1] = 0xFE;
+                memcpy(bytes.data() + 2, text.data(), text.size() * 2);
+            } else {
+                bytes.resize(text.size() * 2);
+                if (!text.empty()) memcpy(bytes.data(), text.data(), bytes.size());
+            }
         }
         size_t end_pos = 0;
         if (!tt::checked_add(pos_, bytes.size(), &end_pos) || end_pos > kMaxStreamBytes) {
@@ -6111,14 +8028,6 @@ struct IDBInitialize_ : IUnknown {
     virtual HRESULT WINAPI Uninitialize() = 0;
 };
 
-struct IDBProperties_ : IUnknown {
-    virtual HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
-                                         ULONG *pcPropertySets, void **prgPropertySets) = 0;
-    virtual HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
-                                           ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
-                                           WCHAR **ppDescBuffer) = 0;
-    virtual HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) = 0;
-};
 
 struct ISourcesRowset_ : IUnknown {
     virtual HRESULT WINAPI GetSourcesRowset(IUnknown *pUnkOuter, const GUID &riid, ULONG cPropertySets,

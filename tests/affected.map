@@ -5515,3 +5515,6 @@ src/ws2_32_dns.cpp ^wave_1327_track3_pass3_jscript_closure\b
 src/ws2_32_sock.cpp ^wave_1327_track3_pass3_jscript_closure\b
 src/p4_satellites.cpp ^wave_1327_track3_pass3_jscript_closure\b
 src/webservices.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/oleaut32_typelib.cpp  ^wave_1337_msado15_msxml3_closure\b
+src/p4_com_classes.cpp    ^wave_1337_msado15_msxml3_closure\b
+src/msxml.cpp             ^wave_1337_msado15_msxml3_closure\b

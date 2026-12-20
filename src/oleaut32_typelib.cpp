@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "oaidl.h"
+#include "util/guid.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <deque>
@@ -1469,12 +1470,25 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
 extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
 {
     if (n > 1024 || (n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
-    if (inst && ovft % sizeof(void *)) return E_INVALIDARG;
-    void *f = inst ? (*(void ***)inst)[ovft / sizeof(void *)] : (void *)ovft;
+    if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_INVALIDARG;
+    if (n) {
+        size_t vts_bytes = 0, args_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(VARTYPE), &vts_bytes) || !tt_mem_readable(vts, vts_bytes)) return E_INVALIDARG;
+        if (!tt::checked_mul((size_t)n, sizeof(VARIANT *), &args_bytes) || !tt_mem_readable(args, args_bytes)) return E_INVALIDARG;
+    }
+    void *f = nullptr;
+    if (inst) {
+        if ((ovft % sizeof(void *)) != 0 || !tt_mem_readable(inst, sizeof(void *))) return E_INVALIDARG;
+        void **vtbl = *(void ***)inst;
+        if (!vtbl || ovft > ~(uintptr_t)0 - (uintptr_t)vtbl || !tt_mem_readable((const char *)vtbl + ovft, sizeof(void *)))
+            return E_INVALIDARG;
+        f = vtbl[ovft / sizeof(void *)];
+    } else {
+        f = (void *)ovft;
+    }
     if (!f) return E_INVALIDARG;
     bool hidden = rvt == VT_VARIANT || rvt == VT_DECIMAL;   /* returned in memory: a pointer after this */
     if (hidden && !res) return E_INVALIDARG;
-    if (TT_64 && rvt == VT_VARIANT) res->vt = VT_VARIANT;   /* Win64 DispCallFunc tags hidden VARIANT return before call */
     std::vector<uintptr_t> s;
     s.reserve(n * (TT_64 ? 1 : 4) + 2);
     if (inst) s.push_back((uintptr_t)inst);
@@ -1482,7 +1496,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     for (UINT i = 0; i < n; i++) {
         VARIANT *a = args[i];
         VARTYPE vt = vts[i];
-        if (!a) return E_INVALIDARG;
+        if (!a || !tt_mem_readable(a, sizeof(VARIANT))) return E_INVALIDARG;
         if (vt & (VT_BYREF | VT_ARRAY)) { s.push_back((uintptr_t)a->byref); continue; }
         switch (vt) {
         case VT_VARIANT: case VT_DECIMAL:   /* x64: by reference to the caller's copy; i386: 16 bytes on the stack */
@@ -1506,6 +1520,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
         default: s.push_back((uintptr_t)a->byref); break;   /* BSTR, interfaces, pointers, SAFEARRAY */
         }
     }
+    if (TT_64 && rvt == VT_VARIANT) res->vt = VT_VARIANT;   /* Win64 DispCallFunc tags hidden VARIANT return before call */
     uint64_t out[2] = { 0, 0 };
     tt_dispcall_asm(f, s.data(), s.size(), out, !TT_64 && (rvt == VT_R4 || rvt == VT_R8 || rvt == VT_DATE));
     if (!res || hidden) return S_OK;
@@ -2661,20 +2676,6 @@ using namespace tt_oleaut_psoa;
 TT_GUID(IID_IPSFactoryBuffer_oa, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcStubBuffer_oa,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 
-static bool parse_guid_w(const WCHAR *s, GUID *out)
-{
-    if (!s || !out) return false;
-    char a[64];
-    tt_utf16_to_utf8(s, -1, a, sizeof a);
-    unsigned d1, d2, d3, b[8];
-    if (sscanf(a, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
-               &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
-        return false;
-    out->d1 = d1; out->d2 = (WORD)d2; out->d3 = (WORD)d3;
-    for (int i = 0; i < 8; i++) out->d4[i] = (BYTE)b[i];
-    return true;
-}
-
 static HRESULT psoa_verify_interface(const GUID &iid)
 {
     if (iid == IID_IUnknown || iid == IID_IDispatch_) return S_OK;
@@ -2693,7 +2694,7 @@ static HRESULT psoa_verify_interface(const GUID &iid)
     bool have_ver = !fn<getv_t>("advapi32", "RegGetValueW")(hk, nullptr, tt::U16("Version").c_str(), 2, nullptr, ver_w, &nver) && ver_w[0];
     fn<close_t>("advapi32", "RegCloseKey")(hk);
     GUID lib_id{};
-    if (!have_lib || !parse_guid_w(lib_w, &lib_id)) return TYPE_E_LIBNOTREGISTERED;
+    if (!have_lib || !tt_guid_parse_w(lib_w, &lib_id, TT_GUID_BRACED_ONLY)) return TYPE_E_LIBNOTREGISTERED;
     WORD ma = 0xFFFF, mi = 0xFFFF;
     if (have_ver) {
         char va[32]; tt_utf16_to_utf8(ver_w, -1, va, sizeof va);

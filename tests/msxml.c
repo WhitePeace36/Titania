@@ -2409,7 +2409,12 @@ int main(int argc, char **argv)
     IXMLDOMNodeList *kids = NULL; LONG n = 0;
     CHECK(IXMLDOMElement_get_childNodes(root, &kids) == S_OK && IXMLDOMNodeList_get_length(kids, &n) == S_OK && n == 3);
     IXMLDOMNode *k0 = NULL, *k0again = NULL;
-    CHECK(IXMLDOMNodeList_get_item(kids, 0, &k0) == S_OK && IXMLDOMNodeList_get_item(kids, 0, &k0again) == S_OK && k0 == k0again);   /* one object per node */
+    IUnknown *u0 = NULL, *u0again = NULL;
+    CHECK(IXMLDOMNodeList_get_item(kids, 0, &k0) == S_OK && IXMLDOMNodeList_get_item(kids, 0, &k0again) == S_OK && k0 && k0again);
+    CHECK(IXMLDOMNode_QueryInterface(k0, &IID_IUnknown, (void **)&u0) == S_OK &&
+          IXMLDOMNode_QueryInterface(k0again, &IID_IUnknown, (void **)&u0again) == S_OK && u0 == u0again);   /* canonical COM identity per node */
+    if (u0) IUnknown_Release(u0);
+    if (u0again) IUnknown_Release(u0again);
     CHECK(IXMLDOMNode_get_nodeName(k0, &s) == S_OK && beq(s, L"g:video")); SysFreeString(s);
     CHECK(IXMLDOMNode_get_baseName(k0, &s) == S_OK && beq(s, L"video")); SysFreeString(s);
     CHECK(IXMLDOMNode_get_namespaceURI(k0, &s) == S_OK && beq(s, L"urn:game")); SysFreeString(s);
