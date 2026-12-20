@@ -5439,3 +5439,10 @@ src/file_map.cpp          ^wave_1330_vm_heap_conformance\b
 src/writewatch.cpp        ^wave_1330_vm_heap_conformance\b
 src/process.cpp           ^wave_1330_vm_heap_conformance\b
 src/syscall.cpp           ^wave_1330_vm_heap_conformance\b
+src/marshal.cpp           ^wave_1333_ole32_dplayx_closure\b
+src/ole32_ext.cpp         ^wave_1333_ole32_dplayx_closure\b
+src/ole32_ole.cpp         ^wave_1333_ole32_dplayx_closure\b
+src/com_runtime.cpp       ^wave_1333_ole32_dplayx_closure\b
+src/misc.cpp              ^wave_1333_ole32_dplayx_closure\b
+src/actctx.cpp            ^wave_1333_ole32_dplayx_closure\b
+src/dplay.cpp             ^wave_1333_ole32_dplayx_closure\b

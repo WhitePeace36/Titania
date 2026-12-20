@@ -105,10 +105,8 @@ static void test_marshal(void)
     CHECK(CoMarshalInterface(st, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && obj.refs == 2);
     HGLOBAL hg; GetHGlobalFromStream(st, &hg);
     DWORD *objref = GlobalLock(hg);
-    CHECK(objref[0] == 0x574f454d /* MEOW */ && objref[1] == 4 /* OBJREF_CUSTOM */ && IsEqualIID((IID *)(objref + 2), &IID_ITest));
-    CLSID std;
-    memcpy(&std, objref + 6, sizeof std);
-    CHECK(IsEqualCLSID(&std, &CLSID_StdMarshal));
+    CHECK(objref[0] == 0x574f454d /* MEOW */ && objref[1] == 1 /* OBJREF_STANDARD */ && IsEqualIID((IID *)(objref + 2), &IID_ITest));
+    CHECK(objref[6] == 0 /* SORF_NULL */ && objref[7] >= 1 /* cPublicRefs */);
     GlobalUnlock(hg);
     ULARGE_INTEGER end; LARGE_INTEGER z = { 0 };
     IStream_Seek(st, z, STREAM_SEEK_CUR, &end);
@@ -131,7 +129,7 @@ static void test_marshal(void)
     rewind_stream(st);
     CHECK(CoReleaseMarshalData(st) == S_OK && obj.refs == 1);
     rewind_stream(st);
-    CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == CO_E_OBJNOTCONNECTED);
+    CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == CO_E_OBJNOTREG);
     rewind_stream(st);
     CHECK(CoReleaseMarshalData(st) == S_OK && obj.refs == 1);   /* Windows 11: stale data releases as a no-op */
     /* CoDisconnectObject drops table entries */
@@ -155,9 +153,9 @@ static void test_marshal(void)
     memset(&as, 0, sizeof as);
     as.iface.lpVtbl = &as_vtbl;
     CHECK(CoMarshalInterface(&as.iface, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK);
-    CHECK(as.writes > 0 && as.size == 64 && ((DWORD *)as.data)[0] == 0x574f454d);
+    CHECK(as.writes > 0 && as.size == 68 && ((DWORD *)as.data)[0] == 0x574f454d);
     as.pos = 0;
-    CHECK(CoUnmarshalInterface(&as.iface, &IID_ITest, &out) == S_OK && out == &obj && as.reads > 0 && as.pos == 64);
+    CHECK(CoUnmarshalInterface(&as.iface, &IID_ITest, &out) == S_OK && out == &obj && as.reads > 0 && as.pos == 68);
     IUnknown_Release((IUnknown *)out);
     CHECK(obj.refs == 1);
     /* CoMarshalInterThreadInterfaceInStream / CoGetInterfaceAndReleaseStream */
@@ -213,7 +211,7 @@ static void test_ftm(void)
     CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == S_OK && out == &obj && obj.refs == 2);
     IUnknown_Release((IUnknown *)out);
     ULONG max;
-    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max == 48 + 4 + 8 + 16);
+    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max == 88 + 4 + 8 + 16);
     /* table-weak FTM data holds no reference */
     rewind_stream(st);
     CHECK(CoMarshalInterface(st, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLEWEAK) == S_OK && obj.refs == 1);
@@ -334,7 +332,7 @@ static void test_variant(void)
     ULONG sz = VARIANT_UserSize(&flags_inproc, 0, &v);
     CHECK(sz == 24 + 8 + 216);   /* Win11 26100 CoGetMarshalSizeMax(INPROC) = 216 */
     end = VARIANT_UserMarshal(&flags_inproc, wire, &v);
-    CHECK(end == wire + 24 + 8 + 64 && end <= wire + sz && w[6] == 64 && w[7] == 64 && w[8] == 0x574f454d && obj.refs == 2);
+    CHECK(end == wire + 24 + 8 + 68 && end <= wire + sz && w[6] == 68 && w[7] == 68 && w[8] == 0x574f454d && obj.refs == 2);
     VariantInit(&back);
     CHECK(VARIANT_UserUnmarshal(&flags_inproc, wire, &back) == end && V_VT(&back) == VT_UNKNOWN && V_UNKNOWN(&back) == (IUnknown *)&obj);
     VARIANT_UserFree(&flags_inproc, &back);
@@ -655,7 +653,7 @@ static void test_wdtp(void)
     ULONG sz = WdtpInterfacePointer_UserSize(&flags_inproc, flags_inproc, 0, unk, &IID_ITest);
     CHECK(sz == 8 + 216);   /* Win11 26100 CoGetMarshalSizeMax(INPROC) = 216 */
     BYTE *end = WdtpInterfacePointer_UserMarshal(&flags_inproc, flags_inproc, wire, unk, &IID_ITest);
-    CHECK(end == wire + 8 + 64 && end <= wire + sz && ((DWORD *)wire)[0] == 64 && ((DWORD *)wire)[1] == 64 && obj.refs == 2);
+    CHECK(end == wire + 8 + 68 && end <= wire + sz && ((DWORD *)wire)[0] == 68 && ((DWORD *)wire)[1] == 68 && obj.refs == 2);
     CHECK(WdtpInterfacePointer_UserUnmarshal(&flags_inproc, wire, &back, &IID_ITest) == end && back == unk && obj.refs == 2);
     WdtpInterfacePointer_UserFree(back);
     CHECK(obj.refs == 1);

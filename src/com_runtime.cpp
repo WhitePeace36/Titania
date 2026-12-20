@@ -486,7 +486,7 @@ static __attribute__((noinline)) HRESULT sxs_class_object(const GUID &clsid, con
     int n = tt_utf8_to_utf16(win ? win : c.file.c_str(), -1, path, 1024);
     TT_TRACE("COM: the activation context's server: %s\n", win ? win : c.file.c_str());
     free(win);
-    return n > 0 ? server_class_object(path, clsid, iid, out) : REGDB_E_CLASSNOTREG;
+    return n > 0 ? server_class_object(path, c.clsid, iid, out) : REGDB_E_CLASSNOTREG;
 }
 
 static bool is_urlmon_builtin_clsid(const GUID &c)
@@ -965,13 +965,11 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 }
 static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
 static WINAPI void tt_CoFreeAllLibraries(void) { tt_CoFreeUnusedLibrariesEx(0, 0); }
-/* external references keep a server object alive; within one process they are plain references */
+/* external references go through the standard stub manager (marshal.cpp) */
+extern HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases);
 static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
 {
-    (void)last_unlock_releases;
-    if (!obj) return E_INVALIDARG;
-    if (lock) obj->AddRef(); else obj->Release();
-    return S_OK;
+    return tt_marshal_lock_object_external(obj, lock, last_unlock_releases);
 }
 
 /* ------------------------------------------------------------------ running object table */

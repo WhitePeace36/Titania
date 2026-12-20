@@ -54,6 +54,7 @@ static IUnknown *outer_inner;
 static HRESULT WINAPI outer_qi(IUnknown *u, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; IUnknown_AddRef(u); return S_OK; }
+    if (!outer_inner) { *out = NULL; return E_NOINTERFACE; }
     return IUnknown_QueryInterface(outer_inner, iid, out);
 }
 static ULONG WINAPI outer_addref(IUnknown *u) { (void)u; return InterlockedIncrement(&outer_refs); }
@@ -1552,8 +1553,8 @@ static void test_msg_filter_and_foreground(void)
     IMessageFilter *sentinel = (IMessageFilter *)(ULONG_PTR)0xdeadbeef;
     IMessageFilter *prev = sentinel;
 
-    /* Before COM init: CO_E_NOTINITIALIZED, prev untouched */
-    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, &prev), CO_E_NOTINITIALIZED);
+    /* Before COM init: Win11 returns CO_E_NOT_SUPPORTED (ole32:compobj:1092), prev untouched */
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, &prev), CO_E_NOT_SUPPORTED);
     CHECK(prev == sentinel && mf1.refs == 1);
 
     /* MTA: CO_E_NOT_SUPPORTED, prev untouched */

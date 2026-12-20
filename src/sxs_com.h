@@ -5,6 +5,7 @@
 #include <string>
 
 struct tt_sxs_class {
+    GUID clsid = {};        /* real CLSID (distinct from generated SxS alias GUID) */
     std::string file;       /* the server DLL: a Unix path, or its bare name where the context holds no such file */
     std::string progid;     /* the class's default ProgID */
     DWORD misc_mask = 0;    /* which of misc[] the manifest gives: 1 << index */

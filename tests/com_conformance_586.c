@@ -973,11 +973,13 @@ static DWORD WINAPI unmarshal_thread(void *arg)
     for (int i = 0; i < 3; i++) IUnknown_AddRef((IUnknown *)token);
     CHECK(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&cti) == S_OK);
     if (cti) IComThreadingInfo_Release(cti);
-    /* OleInitialize ends with the apartment */
+    /* Win11: CoUninitialize does not clear cOleInits (ole32:compobj:2677); drain before MTA test */
     CoUninitialize();
     CoInitialize(NULL);
     OleInitialize(NULL);
     CoUninitialize(); CoUninitialize();
+    CHECK(OleInitialize(NULL) == S_FALSE);
+    OleUninitialize(); OleUninitialize();
     /* an OleUninitialize without its OleInitialize ends nothing; the first OleInitialize is S_OK */
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(OleInitialize(NULL) == RPC_E_CHANGED_MODE);
@@ -1291,9 +1293,15 @@ static void test_regfree(void)
     CHECK(CLSIDFromProgID(L"Titania.Free", &c) == CO_E_CLASSSTRING);
     CHECK(CoGetClassObject(&clsid_gone, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, &obj) == REGDB_E_CLASSNOTREG);
     CHECK(ActivateActCtx(h, &cookie));
-    CHECK(CLSIDFromProgID(L"titania.free", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
-    CHECK(CLSIDFromProgID(L"Titania.Free.1", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
-    CHECK(CLSIDFromString(L"Titania.Free", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
+    /* Win11 SxS ProgID returns a generated alias CLSID that resolves back to clsid_free via ActCtx */
+    {
+        CLSID alias1 = { 0 }, alias2 = { 0 };
+        CHECK(CLSIDFromProgID(L"titania.free", &alias1) == S_OK && !IsEqualCLSID(&alias1, &clsid_free));
+        CHECK(CLSIDFromProgID(L"Titania.Free.1", &alias2) == S_OK && IsEqualCLSID(&alias2, &alias1));
+        /* Win11: CLSIDFromString does not consult the activation context (ole32:compobj:485) */
+        CHECK(CLSIDFromString(L"Titania.Free", &c) == CO_E_CLASSSTRING);
+        CHECK(CoGetClassObject(&alias1, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, &obj) == CLASS_E_CLASSNOTAVAILABLE);
+    }
     CHECK(IIDFromString(L"Titania.Free", &c) != S_OK);
     CHECK(ProgIDFromCLSID(&clsid_free, &id) == S_OK && id && !lstrcmpW(id, L"Titania.Free"));
     CoTaskMemFree(id);

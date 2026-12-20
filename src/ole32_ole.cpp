@@ -453,7 +453,7 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out
 HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const std::vector<uint8_t> &data)
 {
     IStream_ *s = nullptr;
-    HRESULT hr = stg->CreateStream(name, 0x1011 /* STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s);
+    HRESULT hr = stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s);
     if (hr < 0) return hr;
     ULONG w = 0;
     hr = s->Write(data.data(), (ULONG)data.size(), &w);
@@ -466,6 +466,10 @@ HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const std::vector<uint8_
 static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHAR *user_type)
 {
     if (!stg) return E_INVALIDARG_;
+    /* Win11 probes existing "\1CompObj" with STGM_SHARE_EXCLUSIVE before Stat + CreateStream */
+    IStream_ *existing = nullptr;
+    if (stg->OpenStream(compobj_name, nullptr, 0x10 /* STGM_SHARE_EXCLUSIVE */, 0, &existing) >= 0 && existing)
+        existing->Release();
     GUID clsid = CLSID_NULL_;
     tt_ReadClassStg(stg, &clsid);
     std::u16string ut = user_type ? std::u16string((const char16_t *)user_type) : std::u16string(), progid;

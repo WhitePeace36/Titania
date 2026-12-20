@@ -33,6 +33,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
@@ -71,6 +72,7 @@ static const GUID DPSPGUID_MODEM_        = { 0x44eaa760, 0xcb68, 0x11cf, { 0x9c,
 static const GUID DPSPGUID_SERIAL_       = { 0x0f1d6860, 0x88d9, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
 static const GUID DPAID_TotalSize_       = { 0x1318f560, 0x912c, 0x11d0, { 0x9d,0xaa,0x00,0xa0,0xc9,0x0a,0x43,0xcb } };
 static const GUID DPAID_ServiceProvider_ = { 0x07d916c0, 0xe0af, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
+static const GUID DPAID_INet_            = { 0xc4a54da0, 0xe0af, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
 static const GUID GUID_NULL_             = { 0, 0, 0, { 0,0,0,0,0,0,0,0 } };
 
 static const GUID CLSID_DirectPlayLobby_ = { 0x2fe8f810, 0xb2a5, 0x11d0, { 0xa7,0x87,0x00,0x00,0xf8,0x03,0xab,0xfc } };
@@ -1464,9 +1466,41 @@ static_assert(sizeof(DPNAME_) == (TT_64 ? 24 : 16), "DPNAME ABI");
 struct DPPlayer {
     DWORD id = 0;
     DWORD flags = 0;
+    bool is_local = true;
+    bool is_sysplayer = false;
+    HANDLE event = nullptr;
+    uint32_t tcp_addr_be = 0;
+    uint16_t tcp_port_be = 0;
+    uint32_t udp_addr_be = 0;
+    uint16_t udp_port_be = 0;
     std::string short_name, long_name;
     std::vector<WCHAR> short_name_w, long_name_w;
     std::vector<BYTE> data;
+    std::vector<DWORD> members; /* for groups */
+};
+
+struct DPMSG_CREATEPLAYERORGROUP_ {
+    DWORD dwType;
+    DWORD dwPlayerType;
+    DWORD dpId;
+    DWORD dwCurrentPlayers;
+    void *lpData;
+    DWORD dwDataSize;
+    DPNAME_ dpnName;
+    DWORD dpIdParent;
+    DWORD dwFlags;
+};
+struct DPMSG_SETPLAYERORGROUPDATA_ {
+    DWORD dwType;
+    DWORD dwPlayerType;
+    DWORD dpId;
+    void *lpData;
+    DWORD dwDataSize;
+};
+struct DPMSG_ADDPLAYERTOGROUP_ {
+    DWORD dwType;
+    DWORD dpIdGroup;
+    DWORD dpIdPlayer;
 };
 
 struct DPSESSIONDESC2_ {
@@ -1498,7 +1532,8 @@ struct DP4Obj {
     DP4SubIface        iface_a;   /* IDirectPlay2A/3A/4A (ANSI) */
     DP4SubIface        iface_dp1; /* IDirectPlay (DP1, 25 methods) */
     std::atomic<LONG>  ref{ 1 };
-    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t    mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t    send_mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
     bool               wsa_started = false;
     bool               session_open = false;
@@ -1507,7 +1542,17 @@ struct DP4Obj {
     std::map<DWORD, DPPlayer> players;
     std::map<DWORD, DPPlayer> groups;
     DWORD              next_id = 1;
-    struct Msg { DWORD from, to; std::vector<BYTE> body; };
+    DWORD              sys_player_id = 0;
+    DWORD              cur_players = 0;
+    enum class MsgKind : uint8_t { Raw, CreatePlayerOrGroup, AddPlayerToGroup, SetPlayerOrGroupData };
+    struct Msg {
+        MsgKind kind = MsgKind::Raw;
+        DWORD from = 0, to = 0;
+        std::vector<BYTE> body;
+        DWORD player_type = 0, target_id = 0, group_id = 0, cur_players = 0, parent_id = 0, flags = 0;
+        std::string short_a, long_a;
+        std::vector<WCHAR> short_w, long_w;
+    };
     std::deque<Msg>    inbox;
     struct CachedSession {
         DPSESSIONDESC2_    sd;
@@ -1517,7 +1562,31 @@ struct DP4Obj {
         uint16_t           host_port = 0;
     };
     std::vector<CachedSession> enum_cache;
-    pthread_mutex_t         enum_mtx = PTHREAD_MUTEX_INITIALIZER;
+    /* Persistent SP sockets (kept alive across EnumSessions -> Open -> session messaging) */
+    int                listen_fd = -1;
+    uint16_t           listen_port_be = 0;
+    int                udp_fd = -1;
+    uint16_t           udp_port_be = 0;
+    int                host_fd = -1;
+    std::atomic<bool>  has_host_conn{ false };
+    uint32_t           host_addr_be = 0;
+    uint16_t           host_port_be = 0;
+    uint16_t           host_udp_port_be = 0;
+    std::vector<int>   peer_fds;
+    /* Background session receiver thread + REQUESTPLAYERREPLY rendezvous (lock order: recv_mtx -> send_mtx -> mtx) */
+    pthread_mutex_t    recv_mtx = PTHREAD_MUTEX_INITIALIZER;
+    int                wake_pipe[2] = { -1, -1 };
+    std::atomic<bool>  recv_stop{ false };
+    std::atomic<bool>  recv_active{ false };
+    pthread_t          recv_thread = {};
+    bool               recv_thread_valid = false;
+    pthread_mutex_t    id_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t     id_cv = PTHREAD_COND_INITIALIZER;
+    bool               id_reply_ready = false;
+    DWORD              id_reply_id = 0;
+    HRESULT            id_reply_hr = E_FAIL;
+    /* Async EnumSessions worker */
+    pthread_mutex_t    enum_mtx = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<bool>  enum_stop{ false };
     std::atomic<bool>  enum_running{ false };
     pthread_t          enum_thread = {};
@@ -1531,12 +1600,51 @@ struct DP4Obj {
         }
         enum_running.store(false, std::memory_order_release);
     }
+    void stop_recv_thread() {
+        tt::ScopedLock rl(recv_mtx);
+        recv_stop.store(true, std::memory_order_release);
+        if (wake_pipe[1] >= 0) {
+            char b = 1;
+            ssize_t r = write(wake_pipe[1], &b, 1);
+            (void)r;
+        }
+        if (recv_thread_valid) {
+            pthread_join(recv_thread, nullptr);
+            recv_thread_valid = false;
+        }
+        recv_active.store(false, std::memory_order_release);
+        if (wake_pipe[0] >= 0) { close(wake_pipe[0]); wake_pipe[0] = -1; }
+        if (wake_pipe[1] >= 0) { close(wake_pipe[1]); wake_pipe[1] = -1; }
+    }
+    void close_session_sockets() {
+        stop_recv_thread();
+        {
+            tt::ScopedLock sl(send_mtx);
+            if (host_fd >= 0) { close(host_fd); host_fd = -1; }
+            has_host_conn.store(false, std::memory_order_release);
+        }
+        tt::ScopedLock l(mtx);
+        for (int fd : peer_fds) if (fd >= 0) close(fd);
+        peer_fds.clear();
+        host_addr_be = 0;
+        host_port_be = 0;
+        host_udp_port_be = 0;
+    }
     ~DP4Obj() {
         stop_async_enum();
+        close_session_sockets();
+        if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+        if (udp_fd >= 0) { close(udp_fd); udp_fd = -1; }
         if (wsa_started) {
             auto wsa_cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup");
             if (wsa_cleanup) wsa_cleanup();
         }
+        pthread_cond_destroy(&id_cv);
+        pthread_mutex_destroy(&id_mtx);
+        pthread_mutex_destroy(&recv_mtx);
+        pthread_mutex_destroy(&send_mtx);
+        pthread_mutex_destroy(&enum_mtx);
+        pthread_mutex_destroy(&mtx);
     }
 };
 
@@ -1568,8 +1676,78 @@ static HRESULT WINAPI dp4_QI(DP4Obj *self, const GUID *riid, void **ppv)
 }
 static ULONG WINAPI dp4_AddRef(DP4Obj *self) { return (ULONG)self->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
 static ULONG WINAPI dp4_Release(DP4Obj *self) { LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete self; return (ULONG)r; }
-static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->session_open ? DP_OK_ : DPERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp4_Close(DP4Obj *s) { tt::ScopedLock l(s->mtx); s->session_open = false; s->players.clear(); s->groups.clear(); s->inbox.clear(); return DP_OK_; }
+static bool dp4_send_host(DP4Obj *s, const void *buf, size_t len);
+static void dp4_signal_events(const std::vector<HANDLE> &evs)
+{
+    if (evs.empty()) return;
+    auto set_ev = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+    if (!set_ev) return;
+    for (HANDLE h : evs) if (h) set_ev(h);
+}
+static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD groupId, DWORD playerId)
+{
+    std::vector<HANDLE> evs;
+    uint16_t lport_be = 0;
+    bool send_wire = false;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        auto git = s->groups.find(groupId);
+        if (git == s->groups.end()) return DPERR_INVALIDGROUP_;
+        if (!s->players.count(playerId)) return DPERR_INVALIDPLAYER_;
+        auto &mem = git->second.members;
+        if (std::find(mem.begin(), mem.end(), playerId) == mem.end()) mem.push_back(playerId);
+        for (const auto &kv : s->players) {
+            if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+            DP4Obj::Msg m{};
+            m.kind = DP4Obj::MsgKind::AddPlayerToGroup;
+            m.from = 0 /* DPID_SYSMSG */;
+            m.to = kv.first;
+            m.group_id = groupId;
+            m.target_id = playerId;
+            s->inbox.push_back(std::move(m));
+            if (kv.second.event) evs.push_back(kv.second.event);
+        }
+        lport_be = s->listen_port_be;
+        send_wire = s->has_host_conn.load(std::memory_order_acquire);
+    }
+    dp4_signal_events(evs);
+    if (send_wire) {
+        #pragma pack(push, 1)
+        struct {
+            uint32_t mixed;
+            uint16_t sin_family, sin_port;
+            uint32_t sin_addr;
+            uint8_t  sin_zero[8];
+            uint32_t magic;
+            uint16_t command, version;
+            uint32_t toId, playerId, groupId, createOffset, passwordOffset;
+        } pkt{};
+        #pragma pack(pop)
+        pkt.mixed = 0xfab00000u + (uint32_t)sizeof(pkt);
+        pkt.sin_family = AF_INET;
+        pkt.sin_port = lport_be;
+        pkt.magic = 0x79616c70u;
+        pkt.command = 13;
+        pkt.version = 14;
+        pkt.playerId = playerId;
+        pkt.groupId = groupId;
+        dp4_send_host(s, &pkt, sizeof(pkt));
+    }
+    return DP_OK_;
+}
+static HRESULT WINAPI dp4_Close(DP4Obj *s)
+{
+    s->close_session_sockets();
+    tt::ScopedLock l(s->mtx);
+    s->session_open = false;
+    s->players.clear();
+    s->groups.clear();
+    s->inbox.clear();
+    s->sys_player_id = 0;
+    s->cur_players = 0;
+    return DP_OK_;
+}
 static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 {
     if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return;
@@ -1642,37 +1820,84 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
 static HRESULT WINAPI dp4_CreateGroup(DP4Obj *s, DWORD *pid, void *n, void *data, DWORD sz, DWORD f)
 { return dp4_create_group_impl(s, pid, n, data, sz, f, false); }
 
-static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HANDLE, void *data, DWORD sz, DWORD flags, bool ansi)
+static HRESULT dp4_wire_create_player(DP4Obj *s, DPPlayer &p, DWORD *out_id);
+static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HANDLE hEvent, void *data, DWORD sz, DWORD flags, bool ansi)
 {
+    bool has_host = false;
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
+        has_host = s->has_host_conn.load(std::memory_order_acquire);
     }
     if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
     DPPlayer p;
     p.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
+    p.is_local = true;
+    p.is_sysplayer = false;
+    p.event = hEvent;
     dp_read_name(name_ptr, ansi, p);
     if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
-    tt::ScopedLock l(s->mtx);
-    if (!s->initialized) return DPERR_UNINITIALIZED_;
-    if (!s->session_open) return DPERR_INVALIDPARAMS_;
-    DWORD id = s->next_id++;
-    p.id = id;
-    s->players[id] = std::move(p);
-    *pid = id;
+
+    DWORD new_id = 0;
+    if (has_host) {
+        HRESULT hr = dp4_wire_create_player(s, p, &new_id);
+        if (hr != DP_OK_) return hr;
+    }
+
+    std::vector<HANDLE> evs;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if (!s->session_open) return DPERR_INVALIDPARAMS_;
+        if (!has_host) new_id = s->next_id++;
+        p.id = new_id;
+        p.tcp_port_be = s->listen_port_be;
+        p.udp_port_be = s->udp_port_be;
+        /* Win11: notify existing local players with current player count BEFORE incrementing cur_players. */
+        DWORD msg_cur_players = s->cur_players;
+        for (const auto &kv : s->players) {
+            if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+            DP4Obj::Msg m{};
+            m.kind = DP4Obj::MsgKind::CreatePlayerOrGroup;
+            m.from = 0 /* DPID_SYSMSG */;
+            m.to = kv.first;
+            m.player_type = 1 /* DPPLAYERTYPE_PLAYER */;
+            m.target_id = new_id;
+            m.cur_players = msg_cur_players;
+            m.flags = p.flags;
+            m.body = p.data;
+            m.short_a = p.short_name;
+            m.long_a = p.long_name;
+            m.short_w = p.short_name_w;
+            m.long_w = p.long_name_w;
+            s->inbox.push_back(std::move(m));
+            if (kv.second.event) evs.push_back(kv.second.event);
+        }
+        s->players[new_id] = std::move(p);
+        s->cur_players++;
+    }
+    dp4_signal_events(evs);
+    *pid = new_id;
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_CreatePlayer(DP4Obj *s, DWORD *pid, void *n, HANDLE e, void *data, DWORD sz, DWORD f)
 { return dp4_create_player_impl(s, pid, n, e, data, sz, f, false); }
-static HRESULT WINAPI dp4_DelPlayerFromGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
+static HRESULT WINAPI dp4_DelPlayerFromGroup(DP4Obj *s, DWORD groupId, DWORD playerId)
+{
+    tt::ScopedLock l(s->mtx);
+    auto git = s->groups.find(groupId);
+    if (git == s->groups.end()) return DPERR_INVALIDGROUP_;
+    auto &mem = git->second.members;
+    mem.erase(std::remove(mem.begin(), mem.end(), playerId), mem.end());
+    return DP_OK_;
+}
 static HRESULT WINAPI dp4_DestroyGroup(DP4Obj *s, DWORD id) { tt::ScopedLock l(s->mtx); return s->groups.erase(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
 static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { tt::ScopedLock l(s->mtx); return s->players.erase(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
-static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 
-static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
+static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
 {
     if (!cb_ptr) return DPERR_INVALIDPARAMS_;
     std::vector<DPPlayer> snap;
@@ -1680,11 +1905,16 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_NOSESSIONS_;
-        if ((flags & 0x10u /* DPENUMPLAYERS_REMOTE */) && !(flags & 0x8u /* DPENUMPLAYERS_LOCAL */))
-            return DP_OK_;
-        const auto &src = is_group ? s->groups : s->players;
-        snap.reserve(src.size());
-        for (const auto &kv : src) snap.push_back(kv.second);
+        auto git = s->groups.find(groupId);
+        if (git == s->groups.end()) return DPERR_INVALIDGROUP_;
+        bool want_local = (flags & 0x8u) != 0, want_remote = (flags & 0x10u) != 0;
+        for (DWORD pid : git->second.members) {
+            auto pit = s->players.find(pid);
+            if (pit == s->players.end() || pit->second.is_sysplayer) continue;
+            if (want_local && !want_remote && !pit->second.is_local) continue;
+            if (want_remote && !want_local && pit->second.is_local) continue;
+            snap.push_back(pit->second);
+        }
     }
     using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
     auto cb = (EnumPlayersCb)cb_ptr;
@@ -1698,7 +1928,46 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
             dn.lpszShortName = p.short_name_w.empty() ? nullptr : p.short_name_w.data();
             dn.lpszLongName = p.long_name_w.empty() ? nullptr : p.long_name_w.data();
         }
-        if (!cb(p.id, is_group ? 0u /* DPPLAYERTYPE_GROUP */ : 1u /* DPPLAYERTYPE_PLAYER */, &dn, p.flags, ctx))
+        DWORD cb_flags = p.is_local ? p.flags : ((p.flags & ~0x8u) | 0x10u);
+        if (!cb(p.id, 1u /* DPPLAYERTYPE_PLAYER */, &dn, cb_flags, ctx)) break;
+    }
+    return DP_OK_;
+}
+static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *s, DWORD g, GUID *i, void *cb, void *ctx, DWORD f)
+{ return dp4_enum_group_players_impl(s, g, i, cb, ctx, f, false); }
+
+static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
+{
+    if (!cb_ptr) return DPERR_INVALIDPARAMS_;
+    std::vector<DPPlayer> snap;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if (!s->session_open) return DPERR_NOSESSIONS_;
+        bool want_local = (flags & 0x8u) != 0, want_remote = (flags & 0x10u) != 0;
+        const auto &src = is_group ? s->groups : s->players;
+        snap.reserve(src.size());
+        for (const auto &kv : src) {
+            if (kv.second.is_sysplayer) continue;
+            if (want_local && !want_remote && !kv.second.is_local) continue;
+            if (want_remote && !want_local && kv.second.is_local) continue;
+            snap.push_back(kv.second);
+        }
+    }
+    using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
+    auto cb = (EnumPlayersCb)cb_ptr;
+    for (auto &p : snap) {
+        DPNAME_ dn{};
+        dn.dwSize = sizeof(dn);
+        if (ansi) {
+            dn.lpszShortNameA = p.short_name.empty() ? nullptr : const_cast<char *>(p.short_name.c_str());
+            dn.lpszLongNameA = p.long_name.empty() ? nullptr : const_cast<char *>(p.long_name.c_str());
+        } else {
+            dn.lpszShortName = p.short_name_w.empty() ? nullptr : p.short_name_w.data();
+            dn.lpszLongName = p.long_name_w.empty() ? nullptr : p.long_name_w.data();
+        }
+        DWORD cb_flags = p.is_local ? p.flags : ((p.flags & ~0x8u) | 0x10u);
+        if (!cb(p.id, is_group ? 0u /* DPPLAYERTYPE_GROUP */ : 1u /* DPPLAYERTYPE_PLAYER */, &dn, cb_flags, ctx))
             break;
     }
     return DP_OK_;
@@ -1875,8 +2144,21 @@ static void dp4_send_enum_udp(const std::vector<uint8_t> &pkt)
     close(usock);
 }
 
+static void dp4_merge_cache_entry(DP4Obj *s, const DP4Obj::CachedSession &cs)
+{
+    tt::ScopedLock l(s->mtx);
+    for (auto &ex : s->enum_cache) {
+        if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+            ex = cs;
+            return;
+        }
+    }
+    s->enum_cache.push_back(cs);
+}
+
 static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool> *stop_flag,
-                                    std::vector<DP4Obj::CachedSession> &out)
+                                    std::vector<DP4Obj::CachedSession> &out, std::vector<int> *keep_peers = nullptr,
+                                    DP4Obj *live_owner = nullptr)
 {
     int64_t deadline = dp_now_ms() + wait_ms;
     for (;;) {
@@ -1902,11 +2184,13 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             if (csock < 0 && errno == EINTR) continue;
             break;
         }
-        if (csock < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(10000); continue; }   /* out of fds: the socket stays readable, no spin */
+        if (csock < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(10000); continue; }
 
         uint8_t buf[8192];
         size_t got = 0;
-        int64_t rdead = dp_now_ms() + 80;
+        bool peer_closed = false;
+        int64_t idle_ms = keep_peers ? 25 : 80;
+        int64_t rdead = dp_now_ms() + idle_ms;
         while (got < sizeof(buf)) {
             if ((stop_flag && stop_flag->load(std::memory_order_acquire)) ||
                 __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
@@ -1921,12 +2205,16 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             ssize_t n = recv(csock, buf + got, sizeof(buf) - got, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                peer_closed = true;
                 break;
             }
-            if (n == 0) break;
+            if (n == 0) { peer_closed = true; break; }
             got += (size_t)n;
+            /* If we got a complete frame and keep_peers is active, allow brief time for any back-to-back reply */
+            rdead = dp_now_ms() + (keep_peers ? 15 : 40);
         }
-        close(csock);
+        if (keep_peers && !peer_closed) keep_peers->push_back(csock);
+        else close(csock);
 
         size_t off = 0;
         while (off + sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) <= got) {
@@ -1970,15 +2258,50 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             bool dup = false;
             for (auto &ex : out) {
                 if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
-                    ex = std::move(cs);
+                    ex = cs;
                     dup = true;
                     break;
                 }
             }
-            if (!dup) out.push_back(std::move(cs));
+            if (!dup) out.push_back(cs);
+            if (live_owner) dp4_merge_cache_entry(live_owner, cs);
             off += msg_len;
         }
     }
+}
+
+static bool dp4_ensure_sp_sockets(DP4Obj *s)
+{
+    tt::ScopedLock l(s->mtx);
+    if (s->listen_fd < 0) {
+        struct sockaddr_in laddr{};
+        int fd = dp4_open_enum_listener(&laddr);
+        if (fd < 0) return false;
+        s->listen_fd = fd;
+        s->listen_port_be = laddr.sin_port;
+    }
+    if (s->udp_fd < 0) {
+        int ufd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (ufd >= 0) {
+            struct sockaddr_in uaddr{};
+            uaddr.sin_family = AF_INET;
+            uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bool bound = false;
+            for (uint16_t p = 2350; p <= 2399; p++) {
+                uaddr.sin_port = htons(p);
+                if (bind(ufd, (struct sockaddr *)&uaddr, sizeof(uaddr)) == 0) { bound = true; break; }
+            }
+            if (!bound) {
+                uaddr.sin_port = 0;
+                bind(ufd, (struct sockaddr *)&uaddr, sizeof(uaddr));
+            }
+            socklen_t ulen = sizeof(uaddr);
+            getsockname(ufd, (struct sockaddr *)&uaddr, &ulen);
+            s->udp_fd = ufd;
+            s->udp_port_be = uaddr.sin_port;
+        }
+    }
+    return true;
 }
 
 static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
@@ -1992,8 +2315,12 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     memcpy(&sz, dpsd_ptr, sizeof(DWORD));
     if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(dpsd_ptr, sizeof(DPSESSIONDESC2_))) return E_INVALIDARG;
     if (flags & ~0xF3u) return E_INVALIDARG;
+    using EnumCb = BOOL (WINAPI *)(const DPSESSIONDESC2_ *, DWORD *, DWORD, void *);
+    auto cb = (EnumCb)cb_ptr;
+    DWORD cb_timeout = timeout ? timeout : 100;
     if (flags & 0x20u /* DPENUMSESSIONS_STOPASYNC */) {
         s->stop_async_enum();
+        if (cb) cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx);
         return DP_OK_;
     }
 
@@ -2025,10 +2352,6 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         if (!pw_u16.empty()) pw_u16.push_back(0);
     }
 
-    using EnumCb = BOOL (WINAPI *)(const DPSESSIONDESC2_ *, DWORD *, DWORD, void *);
-    auto cb = (EnumCb)cb_ptr;
-    DWORD cb_timeout = timeout ? timeout : 100;
-
     struct AsyncEnumArgs {
         DP4Obj *s;
         GUID app_guid;
@@ -2054,21 +2377,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
                dp_now_ms() < end_ms) {
             dp4_send_enum_udp(pkt);
             std::vector<DP4Obj::CachedSession> batch;
-            dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch);
-            if (!batch.empty()) {
-                tt::ScopedLock l(s->mtx);
-                for (auto &cs : batch) {
-                    bool dup = false;
-                    for (auto &ex : s->enum_cache) {
-                        if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
-                            ex = std::move(cs);
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) s->enum_cache.push_back(std::move(cs));
-                }
-            }
+            dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch, nullptr, s);
         }
         close(lsock);
         s->enum_running.store(false, std::memory_order_release);
@@ -2114,21 +2423,36 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     }
 
     s->stop_async_enum();
-    struct sockaddr_in laddr{};
-    int lsock = dp4_open_enum_listener(&laddr);
-    if (lsock < 0) return DP_OK_;
+    bool use_temp_listener = s->recv_active.load(std::memory_order_acquire);
+    int lsock = -1;
+    uint16_t lport_be = 0;
+    if (use_temp_listener) {
+        struct sockaddr_in laddr{};
+        lsock = dp4_open_enum_listener(&laddr);
+        if (lsock < 0) return DP_OK_;
+        lport_be = laddr.sin_port;
+    } else {
+        if (!dp4_ensure_sp_sockets(s)) return DP_OK_;
+        tt::ScopedLock l(s->mtx);
+        lsock = s->listen_fd;
+        lport_be = s->listen_port_be;
+    }
 
-    std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, req_sd.guidApplication, pw_u16, flags);
+    std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(lport_be, req_sd.guidApplication, pw_u16, flags);
     dp4_send_enum_udp(pkt);
 
-    int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 150) : 100;
+    int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 120) : 80;
     std::vector<DP4Obj::CachedSession> found;
-    dp4_collect_tcp_replies(lsock, wait_ms, nullptr, found);
-    close(lsock);
+    std::vector<int> kept;
+    dp4_collect_tcp_replies(lsock, wait_ms, nullptr, found, use_temp_listener ? nullptr : &kept);
+    if (use_temp_listener) close(lsock);
 
     {
         tt::ScopedLock l(s->mtx);
         s->enum_cache = found;
+        if (!use_temp_listener) {
+            for (int fd : kept) s->peer_fds.push_back(fd);
+        }
     }
 
     bool stopped = false;
@@ -2159,14 +2483,20 @@ static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
     if (sz < sizeof(DPCAPS_)) return E_INVALIDARG;
     DPCAPS_ caps = {};
     caps.dwSize = sz;
-    caps.dwMaxBufferSize = 65536;
-    caps.dwMaxQueueSize = 64;
-    caps.dwMaxPlayers = 65536;
-    caps.dwHundredBaud = 1000000;
-    caps.dwLatency = 10;
+    caps.dwFlags = 0x00010060u; /* DPCAPS_ASYNCSUPPORTED | DPCAPS_GUARANTEEDOPTIMIZED | DPCAPS_GUARANTEEDSUPPORTED */
+    caps.dwMaxQueueSize = 0;
+    caps.dwHundredBaud = 0;
+    caps.dwLatency = 500;
     caps.dwMaxLocalPlayers = 65536;
     caps.dwHeaderLength = 20;
     caps.dwTimeout = 5000;
+    if (flags & 1u /* DPGETCAPS_GUARANTEED */) {
+        caps.dwMaxBufferSize = 1048547;
+        caps.dwMaxPlayers = 64;
+    } else {
+        caps.dwMaxBufferSize = 65479;
+        caps.dwMaxPlayers = 65536;
+    }
     memcpy(pcaps, &caps, sizeof(caps));
     return DP_OK_;
 }
@@ -2183,7 +2513,39 @@ static HRESULT WINAPI dp4_GetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD *ps
     if (need > 0) memcpy(buf, it->second.data.data(), need);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_GetGroupName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; tt::ScopedLock l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
+static HRESULT dp4_get_name_impl(DP4Obj *s, DWORD id, void *buf, DWORD *psz, bool is_group, bool ansi)
+{
+    if (!psz || !tt_mem_writable(psz, 4)) return DPERR_INVALIDPARAMS_;
+    tt::ScopedLock l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    const auto &tbl = is_group ? s->groups : s->players;
+    auto it = tbl.find(id);
+    if (it == tbl.end()) return is_group ? DPERR_INVALIDGROUP_ : DPERR_INVALIDPLAYER_;
+    const DPPlayer &p = it->second;
+    size_t sn = ansi ? (p.short_name.empty() ? 0 : p.short_name.size() + 1)
+                     : (p.short_name_w.empty() ? 0 : p.short_name_w.size() * 2);
+    size_t ln = ansi ? (p.long_name.empty() ? 0 : p.long_name.size() + 1)
+                     : (p.long_name_w.empty() ? 0 : p.long_name_w.size() * 2);
+    DWORD need = (DWORD)(sizeof(DPNAME_) + sn + ln), have = *psz;
+    *psz = need;
+    if (!buf || have < need) return DPERR_BUFFERTOOSMALL_;
+    if (!tt_mem_writable(buf, need)) return E_POINTER;
+    BYTE *dst = (BYTE *)buf;
+    DPNAME_ dn{};
+    dn.dwSize = sizeof(DPNAME_);
+    dn.dwFlags = 0;
+    size_t off = sizeof(dn);
+    if (ansi) {
+        if (sn) { dn.lpszShortNameA = (char *)(dst + off); memcpy(dst + off, p.short_name.c_str(), sn); off += sn; }
+        if (ln) { dn.lpszLongNameA = (char *)(dst + off); memcpy(dst + off, p.long_name.c_str(), ln); off += ln; }
+    } else {
+        if (sn) { dn.lpszShortName = (WCHAR *)(dst + off); memcpy(dst + off, p.short_name_w.data(), sn); off += sn; }
+        if (ln) { dn.lpszLongName = (WCHAR *)(dst + off); memcpy(dst + off, p.long_name_w.data(), ln); off += ln; }
+    }
+    memcpy(dst, &dn, sizeof(dn));
+    return DP_OK_;
+}
+static HRESULT WINAPI dp4_GetGroupName(DP4Obj *s, DWORD id, void *buf, DWORD *psz) { return dp4_get_name_impl(s, id, buf, psz, true, false); }
 static HRESULT WINAPI dp4_GetMsgCount(DP4Obj *s, DWORD, DWORD *pc) { if (!pc || !tt_mem_writable(pc, 4)) return E_POINTER; tt::ScopedLock l(s->mtx); *pc = (DWORD)s->inbox.size(); return DP_OK_; }
 static HRESULT WINAPI dp4_GetPlayerAddr(DP4Obj *, DWORD, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; return DP_OK_; }
 static HRESULT WINAPI dp4_GetPlayerCaps(DP4Obj *s, DWORD, DPCAPS_ *c, DWORD f) { return dp4_GetCaps(s, c, f); }
@@ -2200,7 +2562,7 @@ static HRESULT WINAPI dp4_GetPlayerData(DP4Obj *s, DWORD id, void *buf, DWORD *p
     if (need > 0) memcpy(buf, it->second.data.data(), need);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_GetPlayerName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; tt::ScopedLock l(s->mtx); return s->players.count(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
+static HRESULT WINAPI dp4_GetPlayerName(DP4Obj *s, DWORD id, void *buf, DWORD *psz) { return dp4_get_name_impl(s, id, buf, psz, false, false); }
 static HRESULT WINAPI dp4_GetSessionDesc(DP4Obj *s, void *buf, DWORD *psz)
 {
     if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
@@ -2318,48 +2680,661 @@ static int dp4_poll_wait(int fd, short events, int timeout_ms)
     }
 }
 
-static HRESULT dp4_open_join_wire(const DP4Obj::CachedSession &cs, const std::vector<uint16_t> &pw_u16)
+static bool dp4_send_host(DP4Obj *s, const void *buf, size_t len)
 {
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) close(fd); }
-    };
-    struct sockaddr_in laddr{};
-    FdGuard lsock{ dp4_open_enum_listener(&laddr) };
-    if (lsock.fd < 0) return E_FAIL;
+    tt::ScopedLock sl(s->send_mtx);
+    if (s->host_fd < 0) return false;
+    return dp4_send_all(s->host_fd, buf, len, 1000);
+}
 
-    FdGuard usock{ socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
-    struct sockaddr_in uaddr{};
-    uaddr.sin_family = AF_INET;
-    uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (usock.fd >= 0) {
-        bool bound = false;
-        for (uint16_t p = 2350; p <= 2399; p++) {
-            uaddr.sin_port = htons(p);
-            if (bind(usock.fd, (struct sockaddr *)&uaddr, sizeof(uaddr)) == 0) { bound = true; break; }
+static void dp4_send_udp_to(DP4Obj *s, uint32_t addr_be, uint16_t port_be, const void *buf, size_t len)
+{
+    if (!port_be) return;
+    int fd = -1;
+    bool owned = false;
+    {
+        tt::ScopedLock l(s->mtx);
+        fd = s->udp_fd;
+    }
+    if (fd < 0) {
+        fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return;
+        owned = true;
+    }
+    struct sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = addr_be ? addr_be : htonl(INADDR_LOOPBACK);
+    dst.sin_port = port_be;
+    for (;;) {
+        ssize_t r = sendto(fd, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (owned) close(fd);
+}
+
+#pragma pack(push, 1)
+struct DP_SuperEnumReply_ {
+    DP_MsgHeader_ header;
+    uint32_t playerCount;
+    uint32_t groupCount;
+    uint32_t packedOffset;
+    uint32_t shortcutCount;
+    uint32_t descriptionOffset;
+    uint32_t nameOffset;
+    uint32_t passwordOffset;
+};
+struct DP_SuperPackedPlayer_ {
+    uint32_t size;
+    uint32_t flags;
+    uint32_t id;
+    uint32_t infoMask;
+    uint32_t versionOrSystemPlayerId;
+};
+struct DP_CreatePlayerWire_ {
+    DP_MsgHeader_ header;
+    uint32_t toId;
+    uint32_t playerId;
+    uint32_t groupId;
+    uint32_t createOffset;
+    uint32_t passwordOffset;
+    DP_PackedPlayer_ playerInfo;
+};
+struct DP_AddForwardAckWire_ {
+    DP_SpHeader_ sp;
+    DP_MsgHeader_ header;
+    uint32_t playerId;
+};
+struct DP_PingWire_ {
+    DP_MsgHeader_ header;
+    uint32_t fromId;
+    uint32_t tickCount;
+};
+struct DP_GroupDataChangedWire_ {
+    DP_MsgHeader_ header;
+    uint32_t toId;
+    uint32_t groupId;
+    uint32_t dataSize;
+    uint32_t dataOffset;
+};
+struct DP_GameMsgWire_ {
+    uint32_t fromId;
+    uint32_t toId;
+};
+#pragma pack(pop)
+
+static bool dp4_read_var_len(const uint8_t *base, size_t len, size_t &off, uint32_t code, uint32_t *out)
+{
+    *out = 0;
+    if (code == 0) return true;
+    if (code == 1) {
+        if (off + 1 > len) return false;
+        *out = base[off];
+        off += 1;
+        return true;
+    }
+    if (code == 2) {
+        if (off + 2 > len) return false;
+        uint16_t v = 0;
+        memcpy(&v, base + off, 2);
+        *out = v;
+        off += 2;
+        return true;
+    }
+    if (off + 4 > len) return false;
+    uint32_t v = 0;
+    memcpy(&v, base + off, 4);
+    *out = v;
+    off += 4;
+    return true;
+}
+
+static bool dp4_read_u16_nul(const uint8_t *base, size_t len, size_t &off, std::string &out_a, std::vector<WCHAR> &out_w)
+{
+    out_a.clear();
+    out_w.clear();
+    while (off + 2 <= len) {
+        WCHAR c = 0;
+        memcpy(&c, base + off, 2);
+        off += 2;
+        if (!c) {
+            if (!out_w.empty()) out_w.push_back(0);
+            return true;
         }
-        if (!bound) {
-            uaddr.sin_port = 0;
-            bind(usock.fd, (struct sockaddr *)&uaddr, sizeof(uaddr));
+        out_w.push_back(c);
+        out_a.push_back(c < 0x80 ? (char)c : '?');
+    }
+    return false;
+}
+
+static void dp4_parse_super_enum_players(DP4Obj *s, const uint8_t *payload, size_t len)
+{
+    if (len < sizeof(DP_SuperEnumReply_)) return;
+    DP_SuperEnumReply_ hdr{};
+    memcpy(&hdr, payload, sizeof(hdr));
+    if (hdr.packedOffset > len) return;
+    size_t off = hdr.packedOffset;
+
+    auto parse_entry = [&](bool is_group, DPPlayer &dst) -> bool {
+        if (off + sizeof(DP_SuperPackedPlayer_) > len) return false;
+        DP_SuperPackedPlayer_ sp{};
+        memcpy(&sp, payload + off, sizeof(sp));
+        off += sizeof(sp);
+        dst.id = sp.id;
+        dst.is_local = false;
+        dst.is_sysplayer = (sp.flags & 0x1u /* DPLAYI_PLAYER_SYSPLAYER */) != 0;
+        dst.flags = 0x10u /* DPENUMPLAYERS_REMOTE */;
+        if (sp.infoMask & 0x1u) {
+            if (!dp4_read_u16_nul(payload, len, off, dst.short_name, dst.short_name_w)) return false;
         }
-        socklen_t ulen = sizeof(uaddr);
-        getsockname(usock.fd, (struct sockaddr *)&uaddr, &ulen);
+        if (sp.infoMask & 0x2u) {
+            if (!dp4_read_u16_nul(payload, len, off, dst.long_name, dst.long_name_w)) return false;
+        }
+        uint32_t pd_len = 0;
+        if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 4) & 3u, &pd_len)) return false;
+        if (pd_len > len - off) return false;
+        if (pd_len > 0) {
+            dst.data.assign(payload + off, payload + off + pd_len);
+            off += pd_len;
+        }
+        uint32_t sp_len = 0;
+        if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 2) & 3u, &sp_len)) return false;
+        if (sp_len > len - off) return false;
+        if (sp_len >= sizeof(DP_SpData_)) {
+            DP_SpData_ spd{};
+            memcpy(&spd, payload + off, sizeof(spd));
+            dst.tcp_addr_be = spd.tcpAddr.sin_addr;
+            dst.tcp_port_be = spd.tcpAddr.sin_port;
+            dst.udp_addr_be = spd.udpAddr.sin_addr;
+            dst.udp_port_be = spd.udpAddr.sin_port;
+        }
+        off += sp_len;
+        if (is_group) {
+            uint32_t pcnt = 0;
+            if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 6) & 3u, &pcnt)) return false;
+            if ((uint64_t)pcnt * 4ull > (uint64_t)(len - off)) return false;
+            for (uint32_t k = 0; k < pcnt; k++) {
+                uint32_t mid = 0;
+                memcpy(&mid, payload + off, 4);
+                off += 4;
+                dst.members.push_back(mid);
+            }
+            uint32_t scnt = 0;
+            if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 8) & 3u, &scnt)) return false;
+            if ((uint64_t)scnt * 4ull > (uint64_t)(len - off)) return false;
+            off += (size_t)scnt * 4u;
+        }
+        return true;
+    };
+
+    tt::ScopedLock l(s->mtx);
+    s->players.clear();
+    s->groups.clear();
+    s->cur_players = 0;
+    for (uint32_t i = 0; i < hdr.playerCount; i++) {
+        DPPlayer p;
+        if (!parse_entry(false, p)) break;
+        if (p.udp_port_be && !s->host_udp_port_be) s->host_udp_port_be = p.udp_port_be;
+        if (!p.is_sysplayer) s->cur_players++;
+        s->players[p.id] = std::move(p);
+    }
+    for (uint32_t i = 0; i < hdr.groupCount; i++) {
+        DPPlayer g;
+        if (!parse_entry(true, g)) break;
+        s->groups[g.id] = std::move(g);
+    }
+}
+
+static void dp4_deliver_game_msg(DP4Obj *s, DWORD from_id, DWORD to_id, const uint8_t *data, size_t data_len)
+{
+    std::vector<HANDLE> evs;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (to_id == 0 /* DPID_ALLPLAYERS */) {
+            for (const auto &kv : s->players) {
+                if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+                DP4Obj::Msg m{};
+                m.kind = DP4Obj::MsgKind::Raw;
+                m.from = from_id;
+                m.to = kv.first;
+                if (data_len > 0) m.body.assign(data, data + data_len);
+                s->inbox.push_back(std::move(m));
+                if (kv.second.event) evs.push_back(kv.second.event);
+            }
+        } else {
+            auto it = s->players.find(to_id);
+            if (it != s->players.end() && it->second.is_local && !it->second.is_sysplayer) {
+                DP4Obj::Msg m{};
+                m.kind = DP4Obj::MsgKind::Raw;
+                m.from = from_id;
+                m.to = to_id;
+                if (data_len > 0) m.body.assign(data, data + data_len);
+                s->inbox.push_back(std::move(m));
+                if (it->second.event) evs.push_back(it->second.event);
+            }
+        }
+    }
+    dp4_signal_events(evs);
+}
+
+static void dp4_handle_tcp_frame(DP4Obj *s, const std::vector<uint8_t> &frame)
+{
+    if (frame.size() < sizeof(DP_SpHeader_) + 8) return;
+    const uint8_t *payload = frame.data() + sizeof(DP_SpHeader_);
+    size_t plen = frame.size() - sizeof(DP_SpHeader_);
+    DP_MsgHeader_ mh{};
+    memcpy(&mh, payload, sizeof(mh));
+    if (mh.magic != 0x79616c70u) {
+        DP_GameMsgWire_ gm{};
+        memcpy(&gm, payload, sizeof(gm));
+        dp4_deliver_game_msg(s, gm.fromId, gm.toId, payload + sizeof(gm), plen - sizeof(gm));
+        return;
+    }
+    if (mh.command == 7 && plen >= sizeof(DP_ReqPlayerReply_)) {
+        DP_ReqPlayerReply_ rep{};
+        memcpy(&rep, payload, sizeof(rep));
+        pthread_mutex_lock(&s->id_mtx);
+        s->id_reply_id = rep.id;
+        s->id_reply_hr = rep.result;
+        s->id_reply_ready = true;
+        pthread_cond_broadcast(&s->id_cv);
+        pthread_mutex_unlock(&s->id_mtx);
+        return;
+    }
+    if (mh.command == 46 /* ADDFORWARD */ && plen >= sizeof(DP_AddForwardReq_)) {
+        DP_AddForwardReq_ af{};
+        memcpy(&af, payload, sizeof(af));
+        uint16_t lport_be = 0;
+        {
+            tt::ScopedLock l(s->mtx);
+            lport_be = s->listen_port_be;
+        }
+        DP_AddForwardAckWire_ ack{};
+        ack.sp.mixed = 0xfab00000u + (uint32_t)sizeof(ack);
+        ack.sp.addr.sin_family = AF_INET;
+        ack.sp.addr.sin_port = lport_be;
+        ack.header.magic = 0x79616c70u;
+        ack.header.command = 47;
+        ack.header.version = 14;
+        ack.playerId = af.playerId;
+        dp4_send_host(s, &ack, sizeof(ack));
+        return;
+    }
+    if (mh.command == 8 /* CREATEPLAYER */ && plen >= sizeof(DP_CreatePlayerWire_)) {
+        DP_CreatePlayerWire_ cp{};
+        memcpy(&cp, payload, sizeof(cp));
+        size_t off = sizeof(DP_CreatePlayerWire_);
+        DPPlayer p;
+        p.id = cp.playerId;
+        p.is_local = false;
+        p.is_sysplayer = (cp.playerInfo.flags & 0x1u) != 0;
+        p.flags = 0x10u /* DPENUMPLAYERS_REMOTE */;
+        auto read_wstr_bytes = [&](size_t bytes, std::string &oa, std::vector<WCHAR> &ow) {
+            if (bytes == 0 || bytes > plen - off) return;
+            size_t chars = bytes / 2;
+            for (size_t i = 0; i < chars; i++) {
+                WCHAR c = 0;
+                memcpy(&c, payload + off + i * 2, 2);
+                if (!c) break;
+                ow.push_back(c);
+                oa.push_back(c < 0x80 ? (char)c : '?');
+            }
+            if (!ow.empty()) ow.push_back(0);
+            off += bytes;
+        };
+        read_wstr_bytes(cp.playerInfo.shortNameLength, p.short_name, p.short_name_w);
+        read_wstr_bytes(cp.playerInfo.longNameLength, p.long_name, p.long_name_w);
+        if (cp.playerInfo.spDataSize >= sizeof(DP_SpData_) && cp.playerInfo.spDataSize <= plen - off) {
+            DP_SpData_ spd{};
+            memcpy(&spd, payload + off, sizeof(spd));
+            p.tcp_addr_be = spd.tcpAddr.sin_addr;
+            p.tcp_port_be = spd.tcpAddr.sin_port;
+            p.udp_addr_be = spd.udpAddr.sin_addr;
+            p.udp_port_be = spd.udpAddr.sin_port;
+        }
+        if (cp.playerInfo.spDataSize <= plen - off) off += cp.playerInfo.spDataSize;
+        if (cp.playerInfo.playerDataSize > 0 && cp.playerInfo.playerDataSize <= plen - off) {
+            p.data.assign(payload + off, payload + off + cp.playerInfo.playerDataSize);
+            off += cp.playerInfo.playerDataSize;
+        }
+        std::vector<HANDLE> evs;
+        {
+            tt::ScopedLock l(s->mtx);
+            s->cur_players++;
+            DWORD curp = s->cur_players;
+            for (const auto &kv : s->players) {
+                if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+                DP4Obj::Msg m{};
+                m.kind = DP4Obj::MsgKind::CreatePlayerOrGroup;
+                m.from = 0 /* DPID_SYSMSG */;
+                m.to = kv.first;
+                m.player_type = 1 /* DPPLAYERTYPE_PLAYER */;
+                m.target_id = p.id;
+                m.cur_players = curp;
+                m.flags = 0; /* remote player create notification has dwFlags == 0 */
+                m.body = p.data;
+                m.short_a = p.short_name;
+                m.long_a = p.long_name;
+                m.short_w = p.short_name_w;
+                m.long_w = p.long_name_w;
+                s->inbox.push_back(std::move(m));
+                if (kv.second.event) evs.push_back(kv.second.event);
+            }
+            s->players[p.id] = std::move(p);
+        }
+        dp4_signal_events(evs);
+        return;
+    }
+    if (mh.command == 17 /* GROUPDATACHANGED */ && plen >= sizeof(DP_GroupDataChangedWire_)) {
+        DP_GroupDataChangedWire_ gd{};
+        memcpy(&gd, payload, sizeof(gd));
+        std::vector<BYTE> ndata;
+        if (gd.dataOffset <= plen && gd.dataSize <= plen - gd.dataOffset && gd.dataSize > 0)
+            ndata.assign(payload + gd.dataOffset, payload + gd.dataOffset + gd.dataSize);
+        std::vector<HANDLE> evs;
+        {
+            tt::ScopedLock l(s->mtx);
+            auto git = s->groups.find(gd.groupId);
+            if (git != s->groups.end()) git->second.data = ndata;
+            for (const auto &kv : s->players) {
+                if (!kv.second.is_local || kv.second.is_sysplayer) continue;
+                DP4Obj::Msg m{};
+                m.kind = DP4Obj::MsgKind::SetPlayerOrGroupData;
+                m.from = 0 /* DPID_SYSMSG */;
+                m.to = kv.first;
+                m.player_type = 0 /* DPPLAYERTYPE_GROUP */;
+                m.target_id = gd.groupId;
+                m.body = ndata;
+                s->inbox.push_back(std::move(m));
+                if (kv.second.event) evs.push_back(kv.second.event);
+            }
+        }
+        dp4_signal_events(evs);
+        return;
+    }
+}
+
+static void dp4_handle_udp_dgram(DP4Obj *s, const uint8_t *buf, size_t len)
+{
+    if (len >= sizeof(DP_SpHeader_) + sizeof(DP_PingWire_)) {
+        DP_SpHeader_ sp{};
+        memcpy(&sp, buf, sizeof(sp));
+        if ((sp.mixed & 0xFFF00000u) == 0xFAB00000u) {
+            DP_PingWire_ ping{};
+            memcpy(&ping, buf + sizeof(DP_SpHeader_), sizeof(ping));
+            if (ping.header.magic == 0x79616c70u && ping.header.command == 22 /* PING */) {
+                uint32_t dst_addr = 0;
+                uint16_t dst_port = 0;
+                uint16_t lport_be = 0;
+                DWORD sys_id = 0;
+                {
+                    tt::ScopedLock l(s->mtx);
+                    lport_be = s->listen_port_be;
+                    sys_id = s->sys_player_id;
+                    auto pit = s->players.find(ping.fromId);
+                    if (pit != s->players.end() && pit->second.udp_port_be) {
+                        dst_addr = pit->second.udp_addr_be;
+                        dst_port = pit->second.udp_port_be;
+                    } else {
+                        dst_port = s->host_udp_port_be;
+                    }
+                }
+                #pragma pack(push, 1)
+                struct { DP_SpHeader_ sp; DP_PingWire_ ping; } rep{};
+                #pragma pack(pop)
+                rep.sp.mixed = 0xfab00000u + (uint32_t)sizeof(rep);
+                rep.sp.addr.sin_family = AF_INET;
+                rep.sp.addr.sin_port = lport_be;
+                rep.ping.header.magic = 0x79616c70u;
+                rep.ping.header.command = 23 /* PINGREPLY */;
+                rep.ping.header.version = 14;
+                rep.ping.fromId = sys_id;
+                rep.ping.tickCount = ping.tickCount;
+                dp4_send_udp_to(s, dst_addr, dst_port, &rep, sizeof(rep));
+                return;
+            }
+        }
+    }
+    if (len >= sizeof(DP_GameMsgWire_)) {
+        DP_GameMsgWire_ gm{};
+        memcpy(&gm, buf, sizeof(gm));
+        dp4_deliver_game_msg(s, gm.fromId, gm.toId, buf + sizeof(gm), len - sizeof(gm));
+    }
+}
+
+static void *dp4_recv_worker(void *vp)
+{
+    DP4Obj *s = static_cast<DP4Obj *>(vp);
+    std::vector<int> peers;
+    int wake_fd = s->wake_pipe[0];
+    int listen_fd = -1, udp_fd = -1;
+    {
+        tt::ScopedLock l(s->mtx);
+        listen_fd = s->listen_fd;
+        udp_fd = s->udp_fd;
+        peers.swap(s->peer_fds);
+    }
+    while (!s->recv_stop.load(std::memory_order_acquire) &&
+           !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+        std::vector<struct pollfd> pfds;
+        if (wake_fd >= 0) pfds.push_back({ wake_fd, POLLIN, 0 });
+        if (listen_fd >= 0) pfds.push_back({ listen_fd, POLLIN, 0 });
+        if (udp_fd >= 0) pfds.push_back({ udp_fd, POLLIN, 0 });
+        size_t peer_base = pfds.size();
+        for (int fd : peers) pfds.push_back({ fd, POLLIN, 0 });
+
+        int pr = poll(pfds.data(), (nfds_t)pfds.size(), 50);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+
+        size_t idx = 0;
+        if (wake_fd >= 0) {
+            if (pfds[idx].revents & POLLIN) {
+                char tmp[64];
+                while (read(wake_fd, tmp, sizeof(tmp)) > 0) {}
+            }
+            idx++;
+        }
+        if (listen_fd >= 0) {
+            if (pfds[idx].revents & POLLIN) {
+                for (;;) {
+                    int nfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+                    if (nfd < 0) { if (errno == EINTR) continue; break; }
+                    peers.push_back(nfd);
+                }
+            }
+            idx++;
+        }
+        if (udp_fd >= 0) {
+            if (pfds[idx].revents & POLLIN) {
+                uint8_t dbuf[65536];
+                for (;;) {
+                    ssize_t n = recvfrom(udp_fd, dbuf, sizeof(dbuf), 0, nullptr, nullptr);
+                    if (n < 0) { if (errno == EINTR) continue; break; }
+                    dp4_handle_udp_dgram(s, dbuf, (size_t)n);
+                }
+            }
+            idx++;
+        }
+        for (size_t i = peer_base; i < pfds.size();) {
+            size_t pi = i - peer_base;
+            if (pi >= peers.size()) break;
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                std::vector<uint8_t> frame;
+                if (!dp4_recv_framed(peers[pi], frame, 500)) {
+                    close(peers[pi]);
+                    peers.erase(peers.begin() + (long)pi);
+                    pfds.erase(pfds.begin() + (long)i);
+                    continue;
+                }
+                dp4_handle_tcp_frame(s, frame);
+            }
+            i++;
+        }
+    }
+    for (int fd : peers) if (fd >= 0) close(fd);
+    return nullptr;
+}
+
+static bool dp4_recv_from_peers_or_accept(int listen_fd, std::vector<int> &peers, std::vector<uint8_t> &out, int timeout_ms)
+{
+    int64_t end_ms = dp_now_ms() + timeout_ms;
+    while (dp_now_ms() < end_ms) {
+        int64_t rem = end_ms - dp_now_ms();
+        if (rem <= 0) break;
+        std::vector<struct pollfd> pfds;
+        if (listen_fd >= 0) pfds.push_back({ listen_fd, POLLIN, 0 });
+        size_t base = pfds.size();
+        for (int fd : peers) pfds.push_back({ fd, POLLIN, 0 });
+        int pr = poll(pfds.data(), (nfds_t)pfds.size(), (int)std::min<int64_t>(rem, 100));
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (listen_fd >= 0 && (pfds[0].revents & POLLIN)) {
+            int nfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (nfd >= 0) peers.push_back(nfd);
+            continue;
+        }
+        for (size_t i = base; i < pfds.size(); i++) {
+            size_t pi = i - base;
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                if (dp4_recv_framed(peers[pi], out, (int)std::max<int64_t>(rem, 200))) return true;
+                close(peers[pi]);
+                peers.erase(peers.begin() + (long)pi);
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+static HRESULT dp4_wire_create_player(DP4Obj *s, DPPlayer &p, DWORD *out_id)
+{
+    uint16_t lport_be = 0, uport_be = 0;
+    DWORD sys_id = 0;
+    {
+        tt::ScopedLock l(s->mtx);
+        lport_be = s->listen_port_be;
+        uport_be = s->udp_port_be;
+        sys_id = s->sys_player_id;
+    }
+    {
+        pthread_mutex_lock(&s->id_mtx);
+        s->id_reply_ready = false;
+        pthread_mutex_unlock(&s->id_mtx);
+    }
+    /* Step 1: REQUESTPLAYERID (cmd 5) */
+    #pragma pack(push, 1)
+    struct { DP_SpHeader_ sp; DP_ReqPlayerId_ req; } id_pkt{};
+    #pragma pack(pop)
+    id_pkt.sp.mixed = 0xfab00000u + (uint32_t)sizeof(id_pkt);
+    id_pkt.sp.addr.sin_family = AF_INET;
+    id_pkt.sp.addr.sin_port = lport_be;
+    id_pkt.req.header.magic = 0x79616c70u;
+    id_pkt.req.header.command = 5;
+    id_pkt.req.header.version = 14;
+    id_pkt.req.flags = p.flags;
+    if (!dp4_send_host(s, &id_pkt, sizeof(id_pkt))) return E_FAIL;
+
+    /* Step 2: wait for REQUESTPLAYERREPLY (cmd 7) from recv_worker */
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 2;
+    DWORD got_id = 0;
+    HRESULT got_hr = E_FAIL;
+    pthread_mutex_lock(&s->id_mtx);
+    while (!s->id_reply_ready) {
+        if (pthread_cond_timedwait(&s->id_cv, &s->id_mtx, &ts) == ETIMEDOUT) break;
+    }
+    bool ok = s->id_reply_ready;
+    if (ok) { got_id = s->id_reply_id; got_hr = s->id_reply_hr; s->id_reply_ready = false; }
+    pthread_mutex_unlock(&s->id_mtx);
+    if (!ok) return E_FAIL;
+    if (got_hr != DP_OK_) return got_hr;
+
+    /* Step 3: send CREATEPLAYER (cmd 8) */
+    size_t short_bytes = p.short_name_w.empty() ? 0 : p.short_name_w.size() * sizeof(WCHAR);
+    size_t long_bytes = p.long_name_w.empty() ? 0 : p.long_name_w.size() * sizeof(WCHAR);
+    size_t data_bytes = p.data.size();
+    size_t total = sizeof(DP_SpHeader_) + sizeof(DP_CreatePlayerWire_) + short_bytes + long_bytes +
+                   sizeof(DP_SpData_) + data_bytes + 6u;
+    if (total > 0xFFFFFu) return E_INVALIDARG;
+    std::vector<uint8_t> pkt(total, 0);
+    DP_SpHeader_ sp{};
+    sp.mixed = 0xfab00000u + (uint32_t)total;
+    sp.addr.sin_family = AF_INET;
+    sp.addr.sin_port = lport_be;
+    DP_CreatePlayerWire_ cp{};
+    cp.header.magic = 0x79616c70u;
+    cp.header.command = 8;
+    cp.header.version = 14;
+    cp.playerId = got_id;
+    cp.createOffset = 28;
+    cp.playerInfo.size = (uint32_t)(sizeof(DP_PackedPlayer_) + short_bytes + long_bytes + sizeof(DP_SpData_) + data_bytes);
+    cp.playerInfo.flags = p.flags;
+    cp.playerInfo.id = got_id;
+    cp.playerInfo.shortNameLength = (uint32_t)short_bytes;
+    cp.playerInfo.longNameLength = (uint32_t)long_bytes;
+    cp.playerInfo.spDataSize = (uint32_t)sizeof(DP_SpData_);
+    cp.playerInfo.playerDataSize = (uint32_t)data_bytes;
+    cp.playerInfo.systemPlayerId = sys_id;
+    cp.playerInfo.fixedSize = (uint32_t)sizeof(DP_PackedPlayer_);
+    cp.playerInfo.playerVersion = 14;
+    DP_SpData_ spd{};
+    spd.tcpAddr.sin_family = AF_INET;
+    spd.tcpAddr.sin_port = lport_be;
+    spd.udpAddr.sin_family = AF_INET;
+    spd.udpAddr.sin_port = uport_be;
+
+    size_t off = 0;
+    memcpy(pkt.data() + off, &sp, sizeof(sp)); off += sizeof(sp);
+    memcpy(pkt.data() + off, &cp, sizeof(cp)); off += sizeof(cp);
+    if (short_bytes) { memcpy(pkt.data() + off, p.short_name_w.data(), short_bytes); off += short_bytes; }
+    if (long_bytes)  { memcpy(pkt.data() + off, p.long_name_w.data(), long_bytes);   off += long_bytes; }
+    memcpy(pkt.data() + off, &spd, sizeof(spd)); off += sizeof(spd);
+    if (data_bytes)  { memcpy(pkt.data() + off, p.data.data(), data_bytes); off += data_bytes; }
+    if (!dp4_send_host(s, pkt.data(), pkt.size())) return E_FAIL;
+    *out_id = got_id;
+    return DP_OK_;
+}
+
+static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, const std::vector<uint16_t> &pw_u16)
+{
+    if (!dp4_ensure_sp_sockets(s)) return E_FAIL;
+    s->stop_recv_thread();
+    int lsock = -1;
+    uint16_t lport_be = 0, uport_be = 0;
+    std::vector<int> peers;
+    {
+        tt::ScopedLock l(s->mtx);
+        lsock = s->listen_fd;
+        lport_be = s->listen_port_be;
+        uport_be = s->udp_port_be;
+        peers.swap(s->peer_fds);
     }
 
-    FdGuard csock{ socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
-    if (csock.fd < 0) return E_FAIL;
+    int csock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (csock < 0) {
+        tt::ScopedLock l(s->mtx);
+        for (int fd : peers) s->peer_fds.push_back(fd);
+        return E_FAIL;
+    }
+    auto fail_cleanup = [&](HRESULT hr) -> HRESULT {
+        close(csock);
+        for (int fd : peers) if (fd >= 0) close(fd);
+        return hr;
+    };
     struct sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = cs.host_port;
     dst.sin_addr.s_addr = cs.host_addr ? cs.host_addr : htonl(INADDR_LOOPBACK);
-    int cr = connect(csock.fd, (struct sockaddr *)&dst, sizeof(dst));
-    if (cr < 0 && errno != EINPROGRESS) return DPERR_NOSESSIONS_;
+    int cr = connect(csock, (struct sockaddr *)&dst, sizeof(dst));
+    if (cr < 0 && errno != EINPROGRESS) return fail_cleanup(DPERR_NOSESSIONS_);
     if (cr < 0) {
-        if (dp4_poll_wait(csock.fd, POLLOUT, 1000) <= 0) return DPERR_NOSESSIONS_;
+        if (dp4_poll_wait(csock, POLLOUT, 1000) <= 0) return fail_cleanup(DPERR_NOSESSIONS_);
         int so_err = 0;
         socklen_t slen = sizeof(so_err);
-        if (getsockopt(csock.fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0)
-            return DPERR_NOSESSIONS_;
+        if (getsockopt(csock, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0)
+            return fail_cleanup(DPERR_NOSESSIONS_);
     }
 
     /* Step 1: REQUESTPLAYERID (cmd 5) */
@@ -2371,31 +3346,21 @@ static HRESULT dp4_open_join_wire(const DP4Obj::CachedSession &cs, const std::ve
     #pragma pack(pop)
     id_pkt.sp.mixed = 0xfab00000u + (uint32_t)sizeof(id_pkt);
     id_pkt.sp.addr.sin_family = AF_INET;
-    id_pkt.sp.addr.sin_port = laddr.sin_port;
+    id_pkt.sp.addr.sin_port = lport_be;
     id_pkt.req.header.magic = 0x79616c70u;
     id_pkt.req.header.command = 5;
     id_pkt.req.header.version = 14;
     id_pkt.req.flags = 0x9u;
-    if (!dp4_send_all(csock.fd, &id_pkt, sizeof(id_pkt), 1000)) return E_FAIL;
+    if (!dp4_send_all(csock, &id_pkt, sizeof(id_pkt), 1000)) return fail_cleanup(E_FAIL);
 
-    /* Step 2: accept host's reply connection and read REQUESTPLAYERREPLY (cmd 7) */
-    FdGuard rsock;
-    {
-        if (dp4_poll_wait(lsock.fd, POLLIN, 1500) <= 0) return E_FAIL;
-        for (;;) {
-            rsock.fd = accept4(lsock.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-            if (rsock.fd < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (rsock.fd < 0) return E_FAIL;
-    }
+    /* Step 2: read REQUESTPLAYERREPLY (cmd 7) on existing peer or freshly accepted connection */
     std::vector<uint8_t> reply;
-    if (!dp4_recv_framed(rsock.fd, reply, 1500)) return E_FAIL;
-    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_ReqPlayerReply_)) return E_FAIL;
+    if (!dp4_recv_from_peers_or_accept(lsock, peers, reply, 1500)) return fail_cleanup(E_FAIL);
+    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_ReqPlayerReply_)) return fail_cleanup(E_FAIL);
     DP_ReqPlayerReply_ id_rep{};
     memcpy(&id_rep, reply.data() + sizeof(DP_SpHeader_), sizeof(id_rep));
-    if (id_rep.header.magic != 0x79616c70u || id_rep.header.command != 7) return E_FAIL;
-    if (id_rep.result != DP_OK_) return id_rep.result;
+    if (id_rep.header.magic != 0x79616c70u || id_rep.header.command != 7) return fail_cleanup(E_FAIL);
+    if (id_rep.result != DP_OK_) return fail_cleanup(id_rep.result);
 
     /* Step 3: ADDFORWARDREQUEST (cmd 19) */
     size_t pw_bytes = pw_u16.size() * sizeof(uint16_t);
@@ -2404,7 +3369,7 @@ static HRESULT dp4_open_join_wire(const DP4Obj::CachedSession &cs, const std::ve
     DP_SpHeader_ af_sp{};
     af_sp.mixed = 0xfab00000u + (uint32_t)af_total;
     af_sp.addr.sin_family = AF_INET;
-    af_sp.addr.sin_port = laddr.sin_port;
+    af_sp.addr.sin_port = lport_be;
     DP_AddForwardReq_ af{};
     af.header.magic = 0x79616c70u;
     af.header.command = 19;
@@ -2420,29 +3385,56 @@ static HRESULT dp4_open_join_wire(const DP4Obj::CachedSession &cs, const std::ve
     af.playerInfo.fixedSize = sizeof(DP_PackedPlayer_);
     af.playerInfo.playerVersion = 14;
     af.spData.tcpAddr.sin_family = AF_INET;
-    af.spData.tcpAddr.sin_port = laddr.sin_port;
+    af.spData.tcpAddr.sin_port = lport_be;
     af.spData.udpAddr.sin_family = AF_INET;
-    af.spData.udpAddr.sin_port = uaddr.sin_port;
+    af.spData.udpAddr.sin_port = uport_be;
     memcpy(af_pkt.data(), &af_sp, sizeof(af_sp));
     memcpy(af_pkt.data() + sizeof(af_sp), &af, sizeof(af));
     if (pw_bytes > 0) memcpy(af_pkt.data() + sizeof(af_sp) + sizeof(af), pw_u16.data(), pw_bytes);
     uint32_t tick = cs.sd.dwReserved1;
     memcpy(af_pkt.data() + sizeof(af_sp) + sizeof(af) + pw_bytes, &tick, sizeof(tick));
-    if (!dp4_send_all(csock.fd, af_pkt.data(), af_pkt.size(), 1000)) return E_FAIL;
+    if (!dp4_send_all(csock, af_pkt.data(), af_pkt.size(), 1000)) return fail_cleanup(E_FAIL);
 
     /* Step 4: read ADDFORWARDREPLY (cmd 36) or SUPERENUMPLAYERSREPLY (cmd 41) */
-    if (!dp4_recv_framed(rsock.fd, reply, 1500)) return E_FAIL;
-    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_MsgHeader_)) return E_FAIL;
+    if (!dp4_recv_from_peers_or_accept(lsock, peers, reply, 1500)) return fail_cleanup(E_FAIL);
+    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_MsgHeader_)) return fail_cleanup(E_FAIL);
     DP_MsgHeader_ mh{};
     memcpy(&mh, reply.data() + sizeof(DP_SpHeader_), sizeof(mh));
-    if (mh.magic != 0x79616c70u) return E_FAIL;
+    if (mh.magic != 0x79616c70u) return fail_cleanup(E_FAIL);
     if (mh.command == 36 && reply.size() >= sizeof(DP_SpHeader_) + sizeof(DP_AddForwardReply_)) {
         DP_AddForwardReply_ afr{};
         memcpy(&afr, reply.data() + sizeof(DP_SpHeader_), sizeof(afr));
-        return afr.result;
+        return fail_cleanup(afr.result);
     }
-    if (mh.command == 41) return DP_OK_;
-    return E_FAIL;
+    if (mh.command != 41) return fail_cleanup(E_FAIL);
+
+    /* Parse initial remote players/groups and keep session sockets alive! */
+    dp4_parse_super_enum_players(s, reply.data() + sizeof(DP_SpHeader_), reply.size() - sizeof(DP_SpHeader_));
+    {
+        tt::ScopedLock rl(s->recv_mtx);
+        {
+            tt::ScopedLock sl(s->send_mtx);
+            if (s->host_fd >= 0) close(s->host_fd);
+            s->host_fd = csock;
+            s->has_host_conn.store(true, std::memory_order_release);
+        }
+        {
+            tt::ScopedLock l(s->mtx);
+            s->sys_player_id = id_rep.id;
+            s->host_addr_be = dst.sin_addr.s_addr;
+            s->host_port_be = dst.sin_port;
+            for (int fd : peers) s->peer_fds.push_back(fd);
+        }
+        if (pipe2(s->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+            s->wake_pipe[0] = s->wake_pipe[1] = -1;
+        }
+        s->recv_stop.store(false, std::memory_order_release);
+        if (pthread_create(&s->recv_thread, nullptr, dp4_recv_worker, s) == 0) {
+            s->recv_thread_valid = true;
+            s->recv_active.store(true, std::memory_order_release);
+        }
+    }
+    return DP_OK_;
 }
 
 static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi)
@@ -2493,7 +3485,7 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
             }
         }
         pw_u16.push_back(0);
-        HRESULT hr = dp4_open_join_wire(match, pw_u16);
+        HRESULT hr = dp4_open_join_wire(s, match, pw_u16);
         if (hr != DP_OK_) return hr;
         tt::ScopedLock l(s->mtx);
         s->session_desc.assign((const BYTE *)&match.sd, (const BYTE *)&match.sd + sizeof(match.sd));
@@ -2509,30 +3501,227 @@ static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD flags)
 {
     return dp4_open_impl(s, desc, flags, false);
 }
-static HRESULT WINAPI dp4_Receive(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD, void *buf, DWORD *psz)
+
+static DWORD dp4_msg_serialized_size(const DP4Obj::Msg &m, bool ansi)
 {
-    if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
+    switch (m.kind) {
+    case DP4Obj::MsgKind::Raw:
+        return (DWORD)m.body.size();
+    case DP4Obj::MsgKind::CreatePlayerOrGroup: {
+        size_t sn = ansi ? (m.short_a.empty() ? 0 : m.short_a.size() + 1) : (m.short_w.empty() ? 0 : m.short_w.size() * 2);
+        size_t ln = ansi ? (m.long_a.empty() ? 0 : m.long_a.size() + 1) : (m.long_w.empty() ? 0 : m.long_w.size() * 2);
+        return (DWORD)(sizeof(DPMSG_CREATEPLAYERORGROUP_) + sn + ln + m.body.size());
+    }
+    case DP4Obj::MsgKind::AddPlayerToGroup:
+        return (DWORD)sizeof(DPMSG_ADDPLAYERTOGROUP_);
+    case DP4Obj::MsgKind::SetPlayerOrGroupData:
+        return (DWORD)(sizeof(DPMSG_SETPLAYERORGROUPDATA_) + m.body.size());
+    }
+    return 0;
+}
+
+static void dp4_msg_serialize_into(const DP4Obj::Msg &m, bool ansi, void *buf)
+{
+    BYTE *dst = (BYTE *)buf;
+    switch (m.kind) {
+    case DP4Obj::MsgKind::Raw:
+        if (!m.body.empty()) memcpy(dst, m.body.data(), m.body.size());
+        return;
+    case DP4Obj::MsgKind::CreatePlayerOrGroup: {
+        DPMSG_CREATEPLAYERORGROUP_ hdr{};
+        hdr.dwType = 0x0003 /* DPSYS_CREATEPLAYERORGROUP */;
+        hdr.dwPlayerType = m.player_type;
+        hdr.dpId = m.target_id;
+        hdr.dwCurrentPlayers = m.cur_players;
+        hdr.dwDataSize = (DWORD)m.body.size();
+        hdr.dpnName.dwSize = sizeof(DPNAME_);
+        hdr.dpIdParent = m.parent_id;
+        hdr.dwFlags = m.flags;
+        size_t off = sizeof(hdr);
+        if (!m.body.empty()) {
+            hdr.lpData = dst + off;
+            memcpy(dst + off, m.body.data(), m.body.size());
+            off += m.body.size();
+        }
+        if (ansi) {
+            if (!m.short_a.empty()) {
+                hdr.dpnName.lpszShortNameA = (char *)(dst + off);
+                memcpy(dst + off, m.short_a.c_str(), m.short_a.size() + 1);
+                off += m.short_a.size() + 1;
+            }
+            if (!m.long_a.empty()) {
+                hdr.dpnName.lpszLongNameA = (char *)(dst + off);
+                memcpy(dst + off, m.long_a.c_str(), m.long_a.size() + 1);
+                off += m.long_a.size() + 1;
+            }
+        } else {
+            if (!m.short_w.empty()) {
+                hdr.dpnName.lpszShortName = (WCHAR *)(dst + off);
+                memcpy(dst + off, m.short_w.data(), m.short_w.size() * 2);
+                off += m.short_w.size() * 2;
+            }
+            if (!m.long_w.empty()) {
+                hdr.dpnName.lpszLongName = (WCHAR *)(dst + off);
+                memcpy(dst + off, m.long_w.data(), m.long_w.size() * 2);
+                off += m.long_w.size() * 2;
+            }
+        }
+        memcpy(dst, &hdr, sizeof(hdr));
+        return;
+    }
+    case DP4Obj::MsgKind::AddPlayerToGroup: {
+        DPMSG_ADDPLAYERTOGROUP_ hdr{};
+        hdr.dwType = 0x0007 /* DPSYS_ADDPLAYERTOGROUP */;
+        hdr.dpIdGroup = m.group_id;
+        hdr.dpIdPlayer = m.target_id;
+        memcpy(dst, &hdr, sizeof(hdr));
+        return;
+    }
+    case DP4Obj::MsgKind::SetPlayerOrGroupData: {
+        DPMSG_SETPLAYERORGROUPDATA_ hdr{};
+        hdr.dwType = 0x0102 /* DPSYS_SETPLAYERORGROUPDATA */;
+        hdr.dwPlayerType = m.player_type;
+        hdr.dpId = m.target_id;
+        hdr.dwDataSize = (DWORD)m.body.size();
+        if (!m.body.empty()) {
+            hdr.lpData = dst + sizeof(hdr);
+            memcpy(dst + sizeof(hdr), m.body.data(), m.body.size());
+        }
+        memcpy(dst, &hdr, sizeof(hdr));
+        return;
+    }
+    }
+}
+
+static HRESULT dp4_receive_impl(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags, void *buf, DWORD *psz, bool ansi)
+{
+    if (!psz || !tt_mem_writable(psz, 4)) return DPERR_INVALIDPARAMS_;
+    bool filter_to = (flags & 0x2u /* DPRECEIVE_TOPLAYER */) != 0;
+    bool filter_from = (flags & 0x4u /* DPRECEIVE_FROMPLAYER */) != 0;
+    bool peek_only = (flags & 0x8u /* DPRECEIVE_PEEK */) != 0;
+    DWORD want_from = 0, want_to = 0;
+    if (filter_from) {
+        if (!pFrom || !tt_mem_readable(pFrom, 4)) return DPERR_INVALIDPARAMS_;
+        want_from = *pFrom;
+    }
+    if (filter_to) {
+        if (!pTo || !tt_mem_readable(pTo, 4)) return DPERR_INVALIDPARAMS_;
+        want_to = *pTo;
+    }
     tt::ScopedLock l(s->mtx);
-    if (s->inbox.empty()) return DPERR_NOMESSAGES_;
-    const auto &m = s->inbox.front();
-    DWORD need = (DWORD)m.body.size(), have = *psz;
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    size_t match_idx = s->inbox.size();
+    for (size_t i = 0; i < s->inbox.size(); i++) {
+        const auto &m = s->inbox[i];
+        if (filter_from && m.from != want_from) continue;
+        if (filter_to && m.to != want_to) continue;
+        match_idx = i;
+        break;
+    }
+    if (match_idx == s->inbox.size()) return DPERR_NOMESSAGES_;
+    const auto &m = s->inbox[match_idx];
+    DWORD need = dp4_msg_serialized_size(m, ansi), have = *psz;
     *psz = need;
     if (!buf || have < need) return DPERR_BUFFERTOOSMALL_;
     if (need > 0 && !tt_mem_writable(buf, need)) return E_POINTER;
     if (pFrom && tt_mem_writable(pFrom, 4)) *pFrom = m.from;
     if (pTo && tt_mem_writable(pTo, 4)) *pTo = m.to;
-    if (need > 0) memcpy(buf, m.body.data(), need);
-    s->inbox.pop_front();
+    if (need > 0) dp4_msg_serialize_into(m, ansi, buf);
+    if (!peek_only) s->inbox.erase(s->inbox.begin() + (long)match_idx);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD, void *buf, DWORD sz)
+static HRESULT WINAPI dp4_Receive(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD flags, void *buf, DWORD *psz)
 {
-    if (sz > 0x100000u) return E_INVALIDARG;
+    return dp4_receive_impl(s, pFrom, pTo, flags, buf, psz, false);
+}
+static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD flags, void *buf, DWORD sz)
+{
+    if (sz > 0xFFFFFu - sizeof(DP_SpHeader_) - sizeof(DP_GameMsgWire_)) return E_INVALIDARG;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
-    tt::ScopedLock l(s->mtx);
-    DP4Obj::Msg m = { from, to, {} };
-    if (sz > 0) m.body.assign((const BYTE *)buf, (const BYTE *)buf + sz);
-    s->inbox.push_back(std::move(m));
+    std::vector<BYTE> data;
+    if (sz > 0) data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    std::vector<HANDLE> evs;
+    bool send_tcp = false;
+    bool send_udp = false;
+    uint32_t udp_addr = 0;
+    uint16_t udp_port = 0;
+    uint16_t lport_be = 0;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        auto fit = s->players.find(from);
+        if (fit == s->players.end() || !fit->second.is_local || fit->second.is_sysplayer)
+            return DPERR_INVALIDPLAYER_;
+        bool to_all = (to == 0 /* DPID_ALLPLAYERS */);
+        bool to_local = false, to_remote = false;
+        if (!to_all) {
+            auto tit = s->players.find(to);
+            if (tit != s->players.end() && !tit->second.is_sysplayer) {
+                to_local = tit->second.is_local;
+                to_remote = !tit->second.is_local;
+                if (to_remote) {
+                    udp_addr = tit->second.udp_addr_be;
+                    udp_port = tit->second.udp_port_be;
+                }
+            } else if (!s->groups.count(to)) {
+                return DPERR_INVALIDPARAMS_;
+            } else {
+                to_remote = true;
+            }
+        }
+        if (!to_all && to == from) return DP_OK_;
+        if (to_all) {
+            for (const auto &kv : s->players) {
+                if (!kv.second.is_local || kv.second.is_sysplayer || kv.first == from) continue;
+                DP4Obj::Msg m{};
+                m.kind = DP4Obj::MsgKind::Raw;
+                m.from = from;
+                m.to = kv.first;
+                m.body = data;
+                s->inbox.push_back(std::move(m));
+                if (kv.second.event) evs.push_back(kv.second.event);
+            }
+        } else if (to_local) {
+            DP4Obj::Msg m{};
+            m.kind = DP4Obj::MsgKind::Raw;
+            m.from = from;
+            m.to = to;
+            m.body = data;
+            s->inbox.push_back(std::move(m));
+            auto tit = s->players.find(to);
+            if (tit != s->players.end() && tit->second.event) evs.push_back(tit->second.event);
+        }
+        lport_be = s->listen_port_be;
+        if (s->has_host_conn.load(std::memory_order_acquire) && (to_all || to_remote)) {
+            if (flags & 1u /* DPSEND_GUARANTEED */) send_tcp = true;
+            else {
+                send_udp = true;
+                if (!udp_port) udp_port = s->host_udp_port_be;
+            }
+        }
+    }
+    dp4_signal_events(evs);
+    if (send_tcp) {
+        size_t total = sizeof(DP_SpHeader_) + sizeof(DP_GameMsgWire_) + data.size();
+        if (total > 0xFFFFFu) return E_INVALIDARG;
+        std::vector<uint8_t> pkt(total, 0);
+        DP_SpHeader_ sp{};
+        sp.mixed = 0xfab00000u + (uint32_t)total;
+        sp.addr.sin_family = AF_INET;
+        sp.addr.sin_port = lport_be;
+        DP_GameMsgWire_ gm = { from, to };
+        memcpy(pkt.data(), &sp, sizeof(sp));
+        memcpy(pkt.data() + sizeof(sp), &gm, sizeof(gm));
+        if (!data.empty()) memcpy(pkt.data() + sizeof(sp) + sizeof(gm), data.data(), data.size());
+        dp4_send_host(s, pkt.data(), pkt.size());
+    } else if (send_udp) {
+        size_t total = sizeof(DP_GameMsgWire_) + data.size();
+        std::vector<uint8_t> pkt(total, 0);
+        DP_GameMsgWire_ gm = { from, to };
+        memcpy(pkt.data(), &gm, sizeof(gm));
+        if (!data.empty()) memcpy(pkt.data() + sizeof(gm), data.data(), data.size());
+        dp4_send_udp_to(s, udp_addr, udp_port, pkt.data(), pkt.size());
+    }
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_SetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD sz, DWORD)
@@ -2598,7 +3787,8 @@ static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFla
         memcpy(p, sp.guid, 16);                 p += 16;
         memcpy(p, &GUID_NULL_, 16);             p += 16;
         memcpy(p, &sz0, 4);                     p += 4;
-        if (!((EnumConnCb)cb)(sp.guid, conn, sizeof(conn), &nm, DPCONNECTION_DIRECTPLAY_, ctx))
+        DWORD cb_flags = dwFlags ? (dwFlags & (DPCONNECTION_DIRECTPLAY_ | DPCONNECTION_DIRECTPLAYLOBBY_)) : DPCONNECTION_DIRECTPLAY_;
+        if (!((EnumConnCb)cb)(sp.guid, conn, sizeof(conn), &nm, cb_flags, ctx))
             break;
     }
     return DP_OK_;
@@ -2651,7 +3841,33 @@ static HRESULT WINAPI dp4_GetPlayerFlags(DP4Obj *, DWORD, DWORD *p) { if (p && t
 static HRESULT WINAPI dp4_GetGroupOwner(DP4Obj *, DWORD, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DP_OK_; }
 static HRESULT WINAPI dp4_SetGroupOwner(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_SendEx(DP4Obj *s, DWORD f, DWORD t, DWORD fl, void *b, DWORD sz, DWORD, DWORD, void *, DWORD *) { return dp4_Send(s, f, t, fl, b, sz); }
-static HRESULT WINAPI dp4_GetMsgQueue(DP4Obj *, DWORD, DWORD, DWORD, DWORD *m, DWORD *b) { if (m && tt_mem_writable(m, 4)) *m = 0; if (b && tt_mem_writable(b, 4)) *b = 0; return DP_OK_; }
+static HRESULT WINAPI dp4_GetMsgQueue(DP4Obj *s, DWORD fromId, DWORD toId, DWORD flags, DWORD *pm, DWORD *pb)
+{
+    if ((flags & ~3u) != 0 || (flags & 3u) == 3u) return DPERR_INVALIDFLAGS_;
+    tt::ScopedLock l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    if (fromId != 0) {
+        auto it = s->players.find(fromId);
+        if (it == s->players.end() || it->second.is_sysplayer) return DPERR_INVALIDPLAYER_;
+    }
+    if (toId != 0) {
+        auto it = s->players.find(toId);
+        if (it == s->players.end() || !it->second.is_local || it->second.is_sysplayer) return DPERR_INVALIDPLAYER_;
+    }
+    DWORD cnt = 0, bytes = 0;
+    if (flags == 0 || flags == 2u /* DPMESSAGEQUEUE_RECEIVE */) {
+        for (const auto &m : s->inbox) {
+            if (fromId != 0 && m.from != fromId) continue;
+            if (toId != 0 && m.to != toId) continue;
+            cnt++;
+            /* Win11: both ANSI and Unicode GetMessageQueue return the Unicode message byte size. */
+            bytes += dp4_msg_serialized_size(m, false);
+        }
+    }
+    if (pm && tt_mem_writable(pm, 4)) *pm = cnt;
+    if (pb && tt_mem_writable(pb, 4)) *pb = bytes;
+    return DP_OK_;
+}
 static HRESULT WINAPI dp4_CancelMsg(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_CancelPriority(DP4Obj *, DWORD, DWORD, DWORD) { return DP_OK_; }
 
@@ -2689,22 +3905,22 @@ static HRESULT WINAPI dp4a_CreatePlayer(void *p, DWORD *id, void *n, HANDLE e, v
 static HRESULT WINAPI dp4a_DelPlayerFromGroup(void *p, DWORD g, DWORD pl) { return dp4_DelPlayerFromGroup(dp4_from_a(p), g, pl); }
 static HRESULT WINAPI dp4a_DestroyGroup(void *p, DWORD id) { return dp4_DestroyGroup(dp4_from_a(p), id); }
 static HRESULT WINAPI dp4a_DestroyPlayer(void *p, DWORD id) { return dp4_DestroyPlayer(dp4_from_a(p), id); }
-static HRESULT WINAPI dp4a_EnumGroupPlayers(void *p, DWORD g, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_EnumGroupPlayers(dp4_from_a(p), g, i, cb, ctx, f); }
+static HRESULT WINAPI dp4a_EnumGroupPlayers(void *p, DWORD g, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_enum_group_players_impl(dp4_from_a(p), g, i, cb, ctx, f, true); }
 static HRESULT WINAPI dp4a_EnumGroups(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_enum_players_or_groups_impl(dp4_from_a(p), i, cb, ctx, f, true, true); }
 static HRESULT WINAPI dp4a_EnumPlayers(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_enum_players_or_groups_impl(dp4_from_a(p), i, cb, ctx, f, false, true); }
 static HRESULT WINAPI dp4a_EnumSessions(void *p, void *d, DWORD t, void *cb, void *ctx, DWORD f) { return dp4_enum_sessions_impl(dp4_from_a(p), d, t, cb, ctx, f, true); }
 static HRESULT WINAPI dp4a_GetCaps(void *p, DPCAPS_ *c, DWORD f) { return dp4_GetCaps(dp4_from_a(p), c, f); }
 static HRESULT WINAPI dp4a_GetGroupData(void *p, DWORD id, void *b, DWORD *s, DWORD f) { return dp4_GetGroupData(dp4_from_a(p), id, b, s, f); }
-static HRESULT WINAPI dp4a_GetGroupName(void *p, DWORD id, void *b, DWORD *s) { return dp4_GetGroupName(dp4_from_a(p), id, b, s); }
+static HRESULT WINAPI dp4a_GetGroupName(void *p, DWORD id, void *b, DWORD *s) { return dp4_get_name_impl(dp4_from_a(p), id, b, s, true, true); }
 static HRESULT WINAPI dp4a_GetMsgCount(void *p, DWORD id, DWORD *c) { return dp4_GetMsgCount(dp4_from_a(p), id, c); }
 static HRESULT WINAPI dp4a_GetPlayerAddr(void *p, DWORD id, void *b, DWORD *s) { return dp4_GetPlayerAddr(dp4_from_a(p), id, b, s); }
 static HRESULT WINAPI dp4a_GetPlayerCaps(void *p, DWORD id, DPCAPS_ *c, DWORD f) { return dp4_GetPlayerCaps(dp4_from_a(p), id, c, f); }
 static HRESULT WINAPI dp4a_GetPlayerData(void *p, DWORD id, void *b, DWORD *s, DWORD f) { return dp4_GetPlayerData(dp4_from_a(p), id, b, s, f); }
-static HRESULT WINAPI dp4a_GetPlayerName(void *p, DWORD id, void *b, DWORD *s) { return dp4_GetPlayerName(dp4_from_a(p), id, b, s); }
+static HRESULT WINAPI dp4a_GetPlayerName(void *p, DWORD id, void *b, DWORD *s) { return dp4_get_name_impl(dp4_from_a(p), id, b, s, false, true); }
 static HRESULT WINAPI dp4a_GetSessionDesc(void *p, void *b, DWORD *s) { return dp4_GetSessionDesc(dp4_from_a(p), b, s); }
 static HRESULT WINAPI dp4a_Initialize(void *p, const GUID *g) { return dp4_Initialize(dp4_from_a(p), g); }
 static HRESULT WINAPI dp4a_Open(void *p, const void *d, DWORD f) { return dp4_open_impl(dp4_from_a(p), d, f, true); }
-static HRESULT WINAPI dp4a_Receive(void *p, DWORD *fr, DWORD *to, DWORD f, void *b, DWORD *s) { return dp4_Receive(dp4_from_a(p), fr, to, f, b, s); }
+static HRESULT WINAPI dp4a_Receive(void *p, DWORD *fr, DWORD *to, DWORD f, void *b, DWORD *s) { return dp4_receive_impl(dp4_from_a(p), fr, to, f, b, s, true); }
 static HRESULT WINAPI dp4a_Send(void *p, DWORD fr, DWORD to, DWORD f, void *b, DWORD s) { return dp4_Send(dp4_from_a(p), fr, to, f, b, s); }
 static HRESULT WINAPI dp4a_SetGroupData(void *p, DWORD id, void *b, DWORD s, DWORD f) { return dp4_SetGroupData(dp4_from_a(p), id, b, s, f); }
 static HRESULT WINAPI dp4a_SetGroupName(void *p, DWORD id, void *n, DWORD f) { return dp4_SetGroupName(dp4_from_a(p), id, n, f); }
@@ -2715,6 +3931,7 @@ static HRESULT WINAPI dp4a_CreateGroupInGroup(void *p, DWORD par, DWORD *id, voi
 static HRESULT WINAPI dp4a_InitConnection(void *p, void *c, DWORD f) { return dp4_InitConnection(dp4_from_a(p), c, f); }
 static HRESULT WINAPI dp4a_SecureOpen(void *p, const void *d, DWORD f, const void *s, const void *cr) { return dp4_SecureOpen(dp4_from_a(p), d, f, s, cr); }
 static HRESULT WINAPI dp4a_SendEx(void *p, DWORD fr, DWORD to, DWORD f, void *b, DWORD s, DWORD pr, DWORD tm, void *ctx, DWORD *id) { return dp4_SendEx(dp4_from_a(p), fr, to, f, b, s, pr, tm, ctx, id); }
+static HRESULT WINAPI dp4a_GetMsgQueue(void *p, DWORD fr, DWORD to, DWORD f, DWORD *m, DWORD *b) { return dp4_GetMsgQueue(dp4_from_a(p), fr, to, f, m, b); }
 
 static const void *const k_dp4a_vtbl[] = {
     (const void *)dp4a_QI, (const void *)dp4a_AddRef, (const void *)dp4a_Release,
@@ -2736,7 +3953,7 @@ static const void *const k_dp4a_vtbl[] = {
     (const void *)dp4_GetGroupParent, (const void *)dp4_GetPlayerAccount, (const void *)dp4_GetPlayerFlags,
     /* IDirectPlay4A */
     (const void *)dp4_GetGroupOwner, (const void *)dp4_SetGroupOwner, (const void *)dp4a_SendEx,
-    (const void *)dp4_GetMsgQueue, (const void *)dp4_CancelMsg, (const void *)dp4_CancelPriority,
+    (const void *)dp4a_GetMsgQueue, (const void *)dp4_CancelMsg, (const void *)dp4_CancelPriority,
 };
 
 /* IDirectPlay (DP1) exact 25-method vtable per dplay.h */
@@ -2876,7 +4093,16 @@ static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, 
     }
     return DP_OK_;
 }
-static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *, const GUID *, void *, DWORD) { return DP_OK_; }
+static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *cb_ptr, const GUID *sp, void *ctx, DWORD flags)
+{
+    if (!cb_ptr || !sp || !tt_mem_readable(sp, sizeof(GUID))) return DPERR_INVALIDPARAMS_;
+    if (flags != 0) return DPERR_INVALIDFLAGS_;
+    typedef BOOL (WINAPI *EnumAddrTypeCb)(const GUID *, void *, DWORD);
+    if (tt_guid_eq(*sp, DPSPGUID_TCPIP_)) {
+        ((EnumAddrTypeCb)cb_ptr)(&DPAID_INet_, ctx, 0);
+    }
+    return DP_OK_;
+}
 static HRESULT WINAPI dpl_EnumLocalApps(DPLobbyObj *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dpl_GetConnSettings(DPLobbyObj *, DWORD, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DPERR_NOTLOBBIED_; }
 static HRESULT WINAPI dpl_ReceiveLobbyMsg(DPLobbyObj *, DWORD, DWORD, DWORD *, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DPERR_NOMESSAGES_; }
@@ -3485,13 +4711,13 @@ static HRESULT WINAPI tt_SPInit(SPINITDATA_ *lpspData)
 
 static HRESULT WINAPI tt_DirectPlayCreate(const GUID *lpGUID, void **lplpDP, void *pUnk)
 {
-    if (!lplpDP || !tt_mem_writable(lplpDP, sizeof(void *))) return E_POINTER;
+    if (!lpGUID || !lplpDP || !tt_mem_writable(lplpDP, sizeof(void *))) return DPERR_INVALIDPARAMS_;
+    if (!tt_mem_readable(lpGUID, sizeof(GUID))) return DPERR_INVALIDPARAMS_;
     *lplpDP = nullptr;
     if (pUnk) return CLASS_E_NOAGGREGATION;
     DP4Obj *o = dp4_create_obj();
     if (!o) return E_OUTOFMEMORY;
-    if (lpGUID) {
-        if (!tt_mem_readable(lpGUID, sizeof(GUID))) { dp4_Release(o); return E_INVALIDARG; }
+    if (!tt_guid_eq(*lpGUID, GUID_NULL_)) {
         dp4_Initialize(o, lpGUID);
     }
     *lplpDP = &o->iface_dp1; /* DirectPlayCreate returns IDirectPlay* (DP1) */

@@ -561,6 +561,10 @@ enum { APT_STA = 0, APT_MTA = 1, APT_MAINSTA = 3 };
 static __thread int com_init;
 static __thread int com_apt = -1;
 static __thread tt::IUnknown *com_msg_filter;
+static __thread int com_rpc_call_depth;
+tt::IUnknown *tt_com_current_message_filter(void) { return com_msg_filter; }
+void tt_com_rpc_call_enter(void) { com_rpc_call_depth++; }
+void tt_com_rpc_call_leave(void) { if (com_rpc_call_depth > 0) com_rpc_call_depth--; }
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static int g_com_apt_count;     /* total threads with an active COM apartment (STA + MTA) */
 static bool main_sta_taken;
@@ -577,7 +581,7 @@ bool tt_com_has_any_apartment(void)
 namespace {
 struct OleTls { void *thread_base, *sm_allocator; DWORD apartment_id, flags; LONG tls_map_index; void **tls_slot; DWORD com_inits, ole_inits; BYTE rest[0x100]; };
 static_assert(__builtin_offsetof(OleTls, flags) == 2 * sizeof(void *) + 4, "SOleTlsData dwFlags");
-constexpr DWORD OLETLS_DISABLE_OLE1DDE = 0x40, OLETLS_APARTMENTTHREADED = 0x80, OLETLS_MULTITHREADED = 0x100;
+constexpr DWORD OLETLS_UUIDINITIALIZED = 0x2, OLETLS_DISABLE_OLE1DDE = 0x40, OLETLS_APARTMENTTHREADED = 0x80, OLETLS_MULTITHREADED = 0x100;
 OleTls *ole_tls(bool make)
 {
     OleTls *o = TEB_FIELD(OleTls *, TEB_ReservedForOle);
@@ -589,6 +593,10 @@ OleTls *ole_tls(bool make)
 }
 }
 void *tt_ole_tls_alloc(void) { return ole_tls(true); }
+void tt_ole_tls_set_uuid_initialized(void)
+{
+    if (OleTls *o = ole_tls(true)) o->flags |= OLETLS_UUIDINITIALIZED;
+}
 void tt_ole_tls_cleanup(void *tls)
 {
     if (!tls) return;
@@ -611,7 +619,8 @@ static LONG enter_apartment(int want, DWORD m)
     else com_apt = __atomic_exchange_n(&main_sta_taken, true, __ATOMIC_ACQ_REL) ? APT_STA : APT_MAINSTA;
     if (OleTls *o = ole_tls(true)) {
         o->flags = (o->flags & ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE)) |
-                   (want == APT_MTA ? OLETLS_MULTITHREADED : OLETLS_APARTMENTTHREADED) | ((m & 4 /* COINIT_DISABLE_OLE1DDE */) ? OLETLS_DISABLE_OLE1DDE : 0);
+                   (want == APT_MTA ? (OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE)
+                                    : (OLETLS_APARTMENTTHREADED | ((m & 4 /* COINIT_DISABLE_OLE1DDE */) ? OLETLS_DISABLE_OLE1DDE : 0)));
         o->com_inits = 1;
     }
     return S_OK;
@@ -629,13 +638,19 @@ using tt_misc_com::IInitializeSpy;
 TT_GUID(IID_IInitializeSpy, 0x00000034, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 struct init_spy { init_spy *next; DWORD id; IInitializeSpy *spy; };
 static __thread init_spy *init_spies;   /* the newest first */
-/* calls fn for each spy of a snapshot: a spy may register and revoke spies */
+/* calls fn for each spy of a snapshot: a spy may register and revoke spies during callbacks */
 template <class F> static void tell_spies(F fn)
 {
     if (!init_spies) [[likely]] return;
-    std::vector<IInitializeSpy *> v;
-    for (init_spy *s = init_spies; s; s = s->next) { s->spy->AddRef(); v.push_back(s->spy); }
-    for (IInitializeSpy *s : v) { fn(s); s->Release(); }
+    struct snap_spy { DWORD id; IInitializeSpy *spy; };
+    std::vector<snap_spy> v;
+    for (init_spy *s = init_spies; s; s = s->next) { s->spy->AddRef(); v.push_back({ s->id, s->spy }); }
+    for (const snap_spy &it : v) {
+        bool alive = false;
+        for (init_spy *s = init_spies; s; s = s->next) if (s->id == it.id && s->spy == it.spy) { alive = true; break; }
+        if (alive) fn(it.spy);
+        it.spy->Release();
+    }
 }
 static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
 {
@@ -721,7 +736,7 @@ static void leave_apartment(void)
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
-    if (o) o->ole_inits = 0;   /* OleInitialize count ends with the apartment (ole_dd_init stays until OleUninitialize) */
+    /* Win11: CoUninitialize does not clear ole_inits; only OleUninitialize decrements it */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (tt::IUnknown *mf = com_msg_filter) {
         com_msg_filter = nullptr;
@@ -976,21 +991,94 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
     auto tmsg = TT_BUILTIN_FN("user32", TranslateMessage, BOOL, const void *);
     auto dmsg = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
+    auto gqs = TT_BUILTIN_FN("user32", GetQueueStatus, DWORD, UINT);
     bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
     bool pump = (apt == APT_STA || apt == APT_MAINSTA) && mwfmo && peek && n < 64;
     DWORD r;
     if (!pump) r = wfmo(n, hs, all, ms, alertable);
     else {
-        uint64_t start = tt_monotonic_100ns();
-        for (;;) {
-            DWORD left = ms;
-            if (ms != INFINITE) { uint64_t el = (tt_monotonic_100ns() - start) / 10000; left = el >= ms ? 0 : ms - (DWORD)el; }
-            r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0) | 4 /* MWMO_INPUTAVAILABLE */);
-            if (r != WAIT_OBJECT_0 + n) break;
-            if (flags & 4) { r = WAIT_OBJECT_0 + n; break; }   /* COWAIT_INPUTAVAILABLE: return to the caller */
-            MSG m;
-            while (peek(&m, NULL, 0, 0, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
+        /* Win11: check handles/APCs first so already-signaled handles or queued APCs return without pumping */
+        r = wfmo(n, hs, all, 0, alertable);
+        if (r == WAIT_TIMEOUT) {
+            constexpr UINT WM_ORPC_MSG = 0x0400 + 0x2C7;
+            constexpr UINT WM_QUIT_MSG = 0x0012;
+            auto pump_orpc = [&]() {
+                MSG m;
+                while (peek(&m, NULL, WM_ORPC_MSG, WM_ORPC_MSG, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
+            };
+            bool re_post_quit = false;
+            WPARAM re_post_quit_wp = 0;
+            uint64_t start = tt_monotonic_100ns();
+            bool first_pass = true;
+            for (;;) {
+                /* Read queue status BEFORE pump_orpc() so PeekMessageW inside pump_orpc() doesn't
+                 * consume QS_SENDMESSAGE before we distinguish send-only wakes from post wakes. */
+                DWORD qs = (!first_pass && gqs) ? gqs(0x04FF /* QS_ALLINPUT */) : 0;
+                pump_orpc();
+                MSG m;
+                if (first_pass) {
+                    first_pass = false;
+                    /* Win11 STA modal loop: PostQuitMessage (hwnd==NULL) stops initial DDE pump and is removed;
+                     * otherwise peek head (dispatches sent messages + marks queued messages seen) and pump DDE. */
+                    if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 0 /* PM_NOREMOVE */) && m.hwnd == NULL) {
+                        if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
+                            re_post_quit = true; re_post_quit_wp = m.wParam;
+                        }
+                        peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */);
+                    } else if (peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */)) {
+                        MSG qchk;
+                        bool quit_behind = (m.message != WM_QUIT_MSG) &&
+                                           peek(&qchk, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 0 /* PM_NOREMOVE */);
+                        if (quit_behind) {
+                            if (peek(&m, NULL, 0x03E0, 0x03E8, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
+                            if (peek(&m, NULL, 0x03E0, 0x03E8, 0 /* PM_NOREMOVE */)) {
+                                if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
+                                    re_post_quit = true; re_post_quit_wp = m.wParam;
+                                }
+                            }
+                        } else {
+                            if (m.message == WM_QUIT_MSG && com_rpc_call_depth > 0) {
+                                if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */)) {
+                                    re_post_quit = true; re_post_quit_wp = m.wParam;
+                                }
+                            }
+                            while (peek(&m, NULL, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */, 1 /* PM_REMOVE */)) {
+                                tmsg(&m); dmsg(&m);
+                            }
+                        }
+                    }
+                } else {
+                    bool has_send = ((qs >> 16) & 0x0040 /* QS_SENDMESSAGE */) != 0;
+                    bool new_post = (qs & 0x0008 /* QS_POSTMESSAGE */) != 0;
+                    if (has_send && !new_post) {
+                        peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */ | (0x0040u << 16) /* PM_QS_SENDMESSAGE */);
+                    } else if (peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */)) {
+                        if (m.message == WM_QUIT_MSG) {
+                            if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
+                                re_post_quit = true; re_post_quit_wp = m.wParam;
+                            }
+                        } else if (peek(&m, NULL, 0x03E0, 0x03E8, 1 /* PM_REMOVE */)) {
+                            tmsg(&m); dmsg(&m);
+                        }
+                    }
+                }
+                pump_orpc();
+                r = wfmo(n, hs, all, 0, alertable);
+                if (r != WAIT_TIMEOUT) break;
+                DWORD left = ms;
+                if (ms != INFINITE) {
+                    uint64_t el = (tt_monotonic_100ns() - start) / 10000;
+                    if (el >= ms) { r = WAIT_TIMEOUT; break; }
+                    left = ms - (DWORD)el;
+                }
+                r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0));
+                if (r != WAIT_OBJECT_0 + n) break;
+            }
+            if (re_post_quit) {
+                auto pqm = TT_BUILTIN_FN("user32", PostQuitMessage, void, int);
+                if (pqm) pqm((int)re_post_quit_wp);
+            }
         }
     }
     if (r == WAIT_TIMEOUT) return (LONG)0x80010115;          /* RPC_S_CALLPENDING */
@@ -1014,7 +1102,7 @@ static WINAPI LONG tt_OleInitialize(void *)
     if (hr < 0) return hr;
     ole_dd_init = true;
     OleTls *o = ole_tls(true);
-    return o && o->ole_inits++ ? hr : S_OK;   /* the first one, also where CoInitialize came before */
+    return (o && o->ole_inits++) ? S_FALSE : S_OK;   /* S_OK on first OleInitialize, S_FALSE thereafter (even across CoUninitialize) */
 }
 static WINAPI void tt_OleUninitialize(void)
 {
@@ -1294,8 +1382,7 @@ static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown
 {
     bool implicit = false;
     int apt = current_apartment(&implicit);
-    if (apt < 0) return (LONG)0x800401F0;          /* CO_E_NOTINITIALIZED */
-    if (apt == APT_MTA) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
+    if (apt < 0 || apt == APT_MTA) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED (Win11: uninitialized and MTA both return CO_E_NOT_SUPPORTED) */
     if (filter) filter->AddRef();
     tt::IUnknown *old = com_msg_filter;
     com_msg_filter = filter;
@@ -2375,15 +2462,27 @@ static bool hkcr_string(const std::u16string &key, WCHAR *out, DWORD bytes)
     auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     return rgv && !rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, out, &bytes) && out[0];
 }
+static bool hkcr_key_exists(const std::u16string &key)
+{
+    auto rop = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, void *, LPCWSTR, DWORD, DWORD, void **);
+    auto rcl = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, void *);
+    void *hk = nullptr;
+    if (!rop || rop((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0)
+        return false;
+    if (rcl && hk) rcl(hk);
+    return true;
+}
 static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs)
 {
     if (!progid || !out) return E_INVALIDARG;
     char *a = tt_w2u(progid, -1);
     if (!a) return E_OUTOFMEMORY;
     if (check_sxs && tt_sxs_com_progid(a, out)) { free(a); return S_OK; }   /* an activation context's manifest */
+    bool key_found = false, curver_loop = false;
     for (int pass = 0; pass < 2; pass++) {
         /* HKCR\<ProgID>\CLSID, or that of the ProgID its CurVer names (bounded: CurVers can form a circle) */
         std::u16string id((const char16_t *)progid, tt_wcslen(progid));
+        if (pass == 0) key_found = hkcr_key_exists(id);
         for (int i = 0; i < 8 && id.size() < 280; i++) {
             WCHAR val[280];
             if (hkcr_string(id + u"\\CLSID", val, sizeof val)) {
@@ -2392,6 +2491,7 @@ static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs)
                 return S_OK;
             }
             if (!hkcr_string(id + u"\\CurVer", val, sizeof val)) break;
+            if (i == 7) curver_loop = true;
             id.assign((const char16_t *)val, tt_wcslen(val));
         }
         if (pass) break;
@@ -2402,6 +2502,8 @@ static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs)
         if (tt_redist_class(a, REDIST_CLASS_MISSING) != 2) break;
     }
     free(a);
+    if (!check_sxs && key_found)
+        return curver_loop ? (HRESULT)0x80040153 /* REGDB_E_INVALIDVALUE */ : (HRESULT)0x800401F3 /* CO_E_CLASSSTRING */;
     memset(out, 0, sizeof *out);
     return (HRESULT)0x800401F3;   /* CO_E_CLASSSTRING */
 }

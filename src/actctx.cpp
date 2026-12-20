@@ -58,7 +58,7 @@ namespace {
 /* a resolved dependency: where its files are and which names it redirects */
 struct sxs_asm { std::string name, version, dir, manifest; std::vector<std::string> files; };
 /* registration-free COM/CLR/windowClass & assembly info: what FindActCtxSection* and QueryActCtxW hand out */
-struct sxs_class { GUID clsid; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
+struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
@@ -809,12 +809,28 @@ static DWORD threading_model(const std::string &s)
     for (DWORD i = 1; i < 6; i++) if (l == names[i]) return i;
     return 3;
 }
+static GUID gen_sxs_alias(const GUID &orig)
+{
+    static uint64_t seq = 0;
+    uint64_t n = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+    GUID g = {};
+    uint64_t a = (n * 0x9E3779B97F4A7C15ULL) ^ 0xA55A5AA5C33C3CC3ULL;
+    uint64_t b = ((n ^ 0x517CC1B727220A95ULL) * 0xBF58476D1CE4E5B9ULL);
+    memcpy(&g, &a, 8);
+    memcpy((uint8_t *)&g + 8, &b, 8);
+    g.d3 = (WORD)((g.d3 & 0x0FFFu) | 0x4000u);   /* UUID v4 */
+    g.d4[0] = (BYTE)((g.d4[0] & 0x3Fu) | 0x80u);
+    if (g == orig) g.d1 ^= 1u;
+    return g;
+}
 static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const std::string &dll, const std::string &dir, ULONG roster, bool is_clr = false)
 {
     sxs_class c;
     c.clsid = clsid;
+    c.alias = gen_sxs_alias(clsid);
     c.roster = roster;
     c.is_clr = is_clr;
+    c.info.clsid = clsid;
     c.info.file = dll;
     std::string path = (dir.empty() || dll.empty()) ? "" : child_ci(dir, dll);
     if (!path.empty()) c.info.file = path;
@@ -833,7 +849,8 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
     r.size = sizeof r;
     r.flags = c.info.misc_mask << 8;
     r.model = threading_model(attr(n, "threadingModel"));
-    r.clsid = r.alias = r.clsid2 = clsid;
+    r.clsid = r.clsid2 = clsid;
+    r.alias = c.alias;
     guid_of(attr(n, "tlbid"), &r.tlbid);
     const DWORD *m = c.info.misc;
     const DWORD order[5] = { m[0], m[2], m[3], m[1], m[4] };   /* default, content, thumbnail, icon, docprint */
@@ -893,7 +910,11 @@ static void add_proxy(sxs_set &set, const xmlNode *n, const std::string &dll, co
     sxs_proxy p;
     p.roster = roster;
     if (!guid_of(attr(n, "iid"), &p.iid)) return;
-    if (!guid_of(attr(n, "proxyStubClsid32"), &p.proxy)) p.proxy = p.iid;
+    GUID ps32 = {};
+    bool has_ps32 = guid_of(attr(n, "proxyStubClsid32"), &ps32);
+    /* Win11: <comInterfaceProxyStub> inside <file> always uses iid as proxy CLSID;
+     * <comInterfaceExternalProxyStub> uses proxyStubClsid32 when present, else iid. */
+    p.proxy = (!dll.empty() || !has_ps32) ? p.iid : ps32;
     proxy_redirect r = {};
     r.size = sizeof r;
     r.iid = p.proxy;
@@ -903,9 +924,10 @@ static void add_proxy(sxs_set &set, const xmlNode *n, const std::string &dll, co
     if (r.methods) r.mask |= 2;
     p.data = sxs_record<proxy_redirect>(r, { { attr(n, "name"), &proxy_redirect::name_len, &proxy_redirect::name_offset } });
     if (!dll.empty()) {
+        GUID cls = has_ps32 ? ps32 : p.iid;
         bool have = false;
-        for (const sxs_class &c : set.classes) if (c.clsid == p.proxy) { have = true; break; }
-        if (!have) add_class(set, p.proxy, n, dll, dir, roster);   /* the file's own proxy/stub class */
+        for (const sxs_class &c : set.classes) if (c.clsid == cls) { have = true; break; }
+        if (!have) add_class(set, cls, n, dll, dir, roster);
     }
     set.proxies.push_back(std::move(p));
 }
@@ -1122,14 +1144,15 @@ static void build_sxs_sections(sxs_set &set)
     };
     if (!set.classes.empty()) {
         std::vector<BYTE> &sec = set.class_sec;
-        size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.classes.size() * sizeof(sxs_guid_index);
+        size_t idx_count = set.classes.size() * 2;
+        size_t hdr_end = sizeof(sxs_guidsection_hdr) + idx_count * sizeof(sxs_guid_index);
         sec.assign(hdr_end, 0);
         bool any_clr = false;
         for (const sxs_class &c : set.classes) if (c.is_clr) { any_clr = true; break; }
         ULONG mscoree_up_len = 0, mscoree_lo_len = 0;
         uint32_t mscoree_up_off = any_clr ? append_u16(sec, "MSCOREE.DLL", &mscoree_up_len) : 0;
         uint32_t mscoree_lo_off = any_clr ? append_u16(sec, "mscoree.dll", &mscoree_lo_len) : 0;
-        std::vector<sxs_guid_index> idx(set.classes.size());
+        std::vector<sxs_guid_index> idx(idx_count);
         for (size_t i = 0; i < set.classes.size(); i++) {
             sxs_class &c = set.classes[i];
             c.sec_off = append_pad4(sec, c.data.data(), c.data.size());
@@ -1156,12 +1179,13 @@ static void build_sxs_sections(sxs_set &set)
                     memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
                 }
             }
-            idx[i] = { c.clsid, c.sec_off, c.sec_len, c.roster };
+            idx[i * 2] = { c.clsid, c.sec_off, c.sec_len, c.roster };
+            idx[i * 2 + 1] = { c.alias, c.sec_off, c.sec_len, c.roster };
         }
         sxs_guidsection_hdr hdr = {};
         hdr.magic = 0x64487347u;   /* "GsHd" */
         hdr.size = sizeof hdr;
-        hdr.count = (ULONG)set.classes.size();
+        hdr.count = (ULONG)idx_count;
         hdr.index_offset = sizeof hdr;
         memcpy(sec.data(), &hdr, sizeof hdr);
         memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
@@ -1221,7 +1245,7 @@ static void build_sxs_sections(sxs_set &set)
         uint32_t guids_off = (uint32_t)sec.size();
         std::vector<uint32_t> alias_offs(set.classes.size(), 0);
         for (size_t i = 0; i < set.classes.size(); i++) {
-            alias_offs[i] = append_pad4(sec, &set.classes[i].clsid, sizeof(GUID));
+            alias_offs[i] = append_pad4(sec, &set.classes[i].alias, sizeof(GUID));
         }
         uint32_t guids_len = (uint32_t)(sec.size() - guids_off);
         std::vector<sxs_strsection_entry> idx(items.size());
@@ -1599,7 +1623,7 @@ template <class F> static bool sxs_search(F match, actctx **owner = nullptr)
 }
 static const sxs_class *find_class(const sxs_set &set, const GUID &clsid)
 {
-    for (const sxs_class &c : set.classes) if (c.clsid == clsid) return &c;
+    for (const sxs_class &c : set.classes) if (c.clsid == clsid || c.alias == clsid) return &c;
     return nullptr;
 }
 static const sxs_proxy *find_proxy(const sxs_set &set, const GUID &iid)
@@ -1627,7 +1651,7 @@ bool tt_sxs_com_progid(const char *progid, GUID *clsid)
     tt::ScopedLock l(sxs_lock);
     return sxs_search([&](const sxs_set &set) {
         for (const sxs_class &c : set.classes)
-            for (const std::string &p : c.progids) if (!strcasecmp(p.c_str(), progid)) { *clsid = c.clsid; return true; }
+            for (const std::string &p : c.progids) if (!strcasecmp(p.c_str(), progid)) { *clsid = c.alias; return true; }
         return false;
     });
 }

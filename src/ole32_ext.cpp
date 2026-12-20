@@ -1139,12 +1139,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     {
         WORD scf = 0; DWORD stym = 0;
         if (!static_picture_fmt(clsid_, &scf, &stym)) return;
-        for (const auto &s : slots_) if (s.fmt.dwAspect == 1 && s.fmt.cfFormat == scf) return;
+        for (const auto &s : slots_) if (s.conn == 1 && s.fmt.dwAspect == 1 && s.fmt.cfFormat == scf) return;
         CacheSlot cs{};
-        cs.conn = next_conn_++;
+        cs.conn = 1;
         cs.fmt = { scf, nullptr, 1 /* DVASPECT_CONTENT */, -1, stym };
         cs.advf = 0;
-        slots_.push_back(cs);
+        slots_.insert(slots_.begin(), std::move(cs));
+        dirty_ = true;
     }
 
     static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
@@ -1388,8 +1389,66 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         return true;
     }
 
+    static bool load_contents_metafile(IStream *stm, MedBox **box_out, SIZE_ *ext_out)
+    {
+        std::vector<uint8_t> raw;
+        if (!read_stream_all(stm, raw) || raw.size() <= 22) return false;
+        uint32_t key = 0;
+        memcpy(&key, raw.data(), 4);
+        if (key != 0x9AC6CDD7u) return false;
+        int16_t left = 0, top = 0, right = 0, bottom = 0;
+        uint16_t inch = 0;
+        memcpy(&left, raw.data() + 6, 2); memcpy(&top, raw.data() + 8, 2);
+        memcpy(&right, raw.data() + 10, 2); memcpy(&bottom, raw.data() + 12, 2);
+        memcpy(&inch, raw.data() + 14, 2);
+        HANDLE hmf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")((UINT)(raw.size() - 22), raw.data() + 22);
+        if (!hmf) return false;
+        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
+        if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return false; }
+        void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+        if (!dp) {
+            api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+            api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf);
+            return false;
+        }
+        LONG w = inch ? (LONG)((int64_t)(right - left) * 2540 / inch) : 0;
+        LONG h = inch ? (LONG)((int64_t)(bottom - top) * 2540 / inch) : 0;
+        METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, w, h, hmf };
+        memcpy(dp, &mfp, sizeof mfp);
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+        STGMEDIUM_ m{};
+        m.tymed = 32;
+        m.u.hMetaFilePict = hg;
+        *ext_out = { w, h };
+        *box_out = new (std::nothrow) MedBox{ 1, m };
+        if (!*box_out) { release_med_full(m); return false; }
+        return true;
+    }
+
+    static bool load_contents_emf(IStream *stm, MedBox **box_out, SIZE_ *ext_out)
+    {
+        std::vector<uint8_t> raw;
+        if (!read_stream_all(stm, raw) || raw.size() < 4) return false;
+        uint32_t hdr_sz = 0;
+        memcpy(&hdr_sz, raw.data(), 4);
+        if (hdr_sz < 88 || (size_t)hdr_sz > raw.size() - 4) return false;
+        size_t emf_off = 4u + hdr_sz;
+        size_t emf_sz = raw.size() - emf_off;
+        if (emf_sz < 44) return false;
+        HANDLE hemf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")((UINT)emf_sz, raw.data() + emf_off);
+        if (!hemf) return false;
+        STGMEDIUM_ m{};
+        m.tymed = 64;
+        m.u.hEnhMetaFile = hemf;
+        *ext_out = { 0, 0 };
+        *box_out = new (std::nothrow) MedBox{ 1, m };
+        if (!*box_out) { release_med_full(m); return false; }
+        return true;
+    }
+
     static bool load_pres_stream(IStream *stm, FORMATETC_ *fmt_out, DWORD *advf_out, SIZE_ *ext_out, MedBox **box_out)
     {
+        *box_out = nullptr;
         std::vector<uint8_t> raw;
         if (!read_stream_all(stm, raw)) return false;
         size_t pos = 0;
@@ -1416,15 +1475,27 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         if (!rd32(td_sz) || td_sz < 4 || (size_t)(td_sz - 4) > raw.size() - pos) return false;
         pos += (size_t)(td_sz - 4);
         uint32_t aspect = 0, lidx = 0, advf = 0, rsv = 0, w = 0, h = 0, data_sz = 0;
-        if (!rd32(aspect) || !rd32(lidx) || !rd32(advf) || !rd32(rsv) || !rd32(w) || !rd32(h) || !rd32(data_sz))
+        if (!rd32(aspect) || !rd32(lidx) || !rd32(advf)) return false;
+        if (cf == 0) {
+            *fmt_out = { 0, nullptr, aspect, (LONG)lidx, 1 /* TYMED_HGLOBAL */ };
+            *advf_out = advf;
+            *ext_out = { 0, 0 };
+            return true;
+        }
+        if (!rd32(rsv) || !rd32(w) || !rd32(h) || !rd32(data_sz))
             return false;
         if ((size_t)data_sz > raw.size() - pos) return false;
         const uint8_t *payload = raw.data() + pos;
+        DWORD tymed = (cf == 3) ? 32u : (cf == 14) ? 64u : (cf == 2) ? 16u : 1u;
+        if (data_sz == 0) {
+            *fmt_out = { cf, nullptr, aspect, (LONG)lidx, tymed };
+            *advf_out = advf;
+            *ext_out = { (LONG)w, (LONG)h };
+            return true;
+        }
 
         STGMEDIUM_ m{};
-        DWORD tymed = 1;
         if (cf == 3 /* CF_METAFILEPICT */) {
-            tymed = 32;
             HANDLE hmf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")(data_sz, payload);
             if (!hmf) return false;
             HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
@@ -1441,7 +1512,6 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             m.tymed = 32;
             m.u.hMetaFilePict = hg;
         } else if (cf == 14 /* CF_ENHMETAFILE */) {
-            tymed = 64;
             /* Windows keeps an EMF presentation as Windows-metafile bits; EMF bits (" EMF") load as they are */
             bool emf_bits = data_sz >= 44 && payload[0] == 1 && !payload[1] && !payload[2] && !payload[3] && !memcmp(payload + 40, " EMF", 4);
             HANDLE hemf = emf_bits ? api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")(data_sz, payload)
@@ -1450,15 +1520,14 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             m.tymed = 64;
             m.u.hEnhMetaFile = hemf;
         } else {
-            tymed = 1;
-            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, data_sz ? data_sz : 1);
+            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, data_sz);
             if (!hg) return false;
             void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
             if (!dp) {
                 api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
                 return false;
             }
-            if (data_sz) memcpy(dp, payload, data_sz);
+            memcpy(dp, payload, data_sz);
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
             m.tymed = 1;
             m.u.hGlobal = hg;
@@ -1466,7 +1535,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         *fmt_out = { cf, nullptr, aspect, (LONG)lidx, tymed };
         *advf_out = advf;
         *ext_out = { (LONG)w, (LONG)h };
-        *box_out = new MedBox{ 1, m };
+        *box_out = new (std::nothrow) MedBox{ 1, m };
+        if (!*box_out) { release_med_full(m); return false; }
         return true;
     }
 
@@ -1513,6 +1583,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         UnkBox *stg_box = nullptr;
         std::u16string sname;
         bool is_contents = false;
+        WORD slot_cf = 0;
         DWORD slot_conn = 0;
         {
             tt::ScopedLock l(lock_);
@@ -1529,6 +1600,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                     stg_box->add_ref();
                     sname = s.stream_name;
                     is_contents = s.is_contents;
+                    slot_cf = s.fmt.cfFormat;
                     slot_conn = s.conn;
                     break;
                 }
@@ -1541,7 +1613,9 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         SIZE_ ext = { 0, 0 };
         if (stg_ref->OpenStream((const WCHAR *)sname.c_str(), nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm) >= 0 && stm) {
             if (is_contents) {
-                load_contents_dib(stm, &nb, &ext);
+                if (slot_cf == 8) load_contents_dib(stm, &nb, &ext);
+                else if (slot_cf == 3) load_contents_metafile(stm, &nb, &ext);
+                else if (slot_cf == 14) load_contents_emf(stm, &nb, &ext);
             } else {
                 FORMATETC_ tmpf{}; DWORD tmpa = 0;
                 load_pres_stream(stm, &tmpf, &tmpa, &ext, &nb);
@@ -1647,6 +1721,9 @@ public:
         if (reg_fmt.cfFormat == 2 /* CF_BITMAP */) {
             reg_fmt.cfFormat = 8 /* CF_DIB */;
             reg_fmt.tymed = 1 /* TYMED_HGLOBAL */;
+        } else if (reg_fmt.cfFormat == 0 && reg_fmt.dwAspect == 4 /* DVASPECT_ICON */) {
+            reg_fmt.cfFormat = 3 /* CF_METAFILEPICT */;
+            reg_fmt.tymed = 32 /* TYMED_MFPICT */;
         }
         {
             tt::ScopedLock l(lock_);
@@ -1845,7 +1922,8 @@ public:
         std::vector<MedBox *> drops;
         for (auto &it : snap) {
             bool is_nodata = (it.advf & 0x1u /* ADVF_NODATA */) != 0;
-            bool is_ifblank = (grfUpdf & (0x10u | 0x80000000u)) != 0;
+            bool is_all = (grfUpdf & 0x7FFFFFFEu) == 0x7FFFFFFEu;
+            bool is_ifblank = (grfUpdf & 0x80000000u) != 0 || ((grfUpdf & 0x10u) != 0 && !is_all);
             if (is_nodata) {
                 if (!(grfUpdf & 0x1u /* UPDFCACHE_NODATACACHE */)) continue;
             } else if (grfUpdf && !(grfUpdf & (0x8u | 0x10u | 0x2u | 0x4u))) {
@@ -1893,6 +1971,28 @@ public:
                     got_cf = f.cfFormat;
                     got_tymed = m.tymed;
                     ok = true;
+                } else if (f.cfFormat == 14 /* CF_ENHMETAFILE */) {
+                    /* Win11: an EMF cache slot can also update from CF_METAFILEPICT via SetWinMetaFileBits */
+                    FORMATETC_ mf = f;
+                    mf.cfFormat = 3 /* CF_METAFILEPICT */;
+                    mf.tymed = 32 /* TYMED_MFPICT */;
+                    STGMEDIUM_ wm{};
+                    if (d->GetData(&mf, &wm) == S_OK && wm.tymed == 32 && wm.u.hMetaFilePict) {
+                        std::vector<uint8_t> wbits;
+                        SIZE_ wext = { 0, 0 };
+                        if (extract_med_bytes(wm, wbits, wext) && !wbits.empty()) {
+                            HANDLE hemf = api<HANDLE (WINAPI *)(UINT, const void *, HDC, const void *)>("gdi32", "SetWinMetaFileBits")(
+                                (UINT)wbits.size(), wbits.data(), nullptr, nullptr);
+                            if (hemf) {
+                                m.tymed = 64;
+                                m.u.hEnhMetaFile = hemf;
+                                got_cf = 14;
+                                got_tymed = 64;
+                                ok = true;
+                            }
+                        }
+                        release_med_full(wm);
+                    }
                 }
             }
             if (ok) {
@@ -1948,6 +2048,14 @@ public:
     {
         if (!fmt || !med) return E_INVALIDARG;
         memset(med, 0, sizeof *med);
+        if (fmt->cfFormat == 0) {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : slots_) {
+                if ((s.fmt.dwAspect & fmt->dwAspect) && s.box && s.fmt.cfFormat != 0)
+                    return DV_E_CLIPFORMAT_;
+            }
+            return OLE_E_BLANK_;
+        }
         MedBox *found = ensure_slot_box(fmt->dwAspect, fmt->cfFormat, nullptr);
         if (!found) return OLE_E_BLANK_;
         bool ok = false;
@@ -2033,6 +2141,8 @@ public:
         UnkBox *nb = sink ? new (std::nothrow) UnkBox{ 1, sink } : nullptr;
         if (sink && !nb) { sink->Release(); return E_OUTOFMEMORY; }
         UnkBox *old = nullptr;
+        bool prime = (sink != nullptr && (advf & 0x2u /* ADVF_PRIMEFIRST */) != 0);
+        if (prime) nb->add_ref();
         {
             tt::ScopedLock l(lock_);
             old = view_sink_;
@@ -2041,6 +2151,10 @@ public:
             view_advf_ = advf;
         }
         if (old) old->release();
+        if (prime) {
+            static_cast<IAdviseSink_ *>(nb->ptr)->OnViewChange(aspects, -1);
+            nb->release();
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAdvise(DWORD *aspects, DWORD *advf, tt::IUnknown **sink) override
@@ -2096,7 +2210,19 @@ public:
             } else {
                 stg_ = nb;
                 if (have_clsid) {
-                    clsid_ = st.clsid;
+                    /* Win11: when InitNew switches CLSID, demote previous static slot (conn==1) to back */
+                    if (!(st.clsid == clsid_)) {
+                        for (size_t i = 0; i < slots_.size(); i++) {
+                            if (slots_[i].conn == 1) {
+                                CacheSlot moved = std::move(slots_[i]);
+                                slots_.erase(slots_.begin() + (long)i);
+                                moved.conn = next_conn_++;
+                                slots_.push_back(std::move(moved));
+                                break;
+                            }
+                        }
+                        clsid_ = st.clsid;
+                    }
                     ensure_static_slot_locked();
                 }
                 dirty_ = true;
@@ -2111,14 +2237,23 @@ public:
     HRESULT WINAPI Load(IStorage *stg) override
     {
         if (!stg) return E_INVALIDARG;
+        GUID own_clsid;
+        {
+            tt::ScopedLock l(lock_);
+            own_clsid = clsid_;
+        }
         STATSTG st{};
+        GUID stg_clsid = CLSID_NULL_e;
         if (stg->Stat(&st, STATFLAG_NONAME) >= 0 && !(st.clsid == CLSID_NULL_e)) {
+            stg_clsid = st.clsid;
             tt::ScopedLock l(lock_);
             clsid_ = st.clsid;
         }
+        WORD own_scf = 0, stg_scf = 0; DWORD own_stym = 0, stg_stym = 0;
+        bool own_is_static = static_picture_fmt(own_clsid, &own_scf, &own_stym);
+        bool stg_is_static = static_picture_fmt(stg_clsid, &stg_scf, &stg_stym);
         std::vector<CacheSlot> loaded;
-        DWORD loaded_aspects = 0;
-        DWORD conn_id = 1;
+        DWORD conn_id = 2;
 
         IEnumSTATSTG *en = nullptr;
         if (stg->EnumElements(0, nullptr, 0, &en) >= 0 && en) {
@@ -2139,33 +2274,41 @@ public:
                         if (stg->OpenStream(nm, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm) >= 0 && stm) {
                             FORMATETC_ f{}; DWORD advf = 0; SIZE_ ext = { 0, 0 }; MedBox *mb = nullptr;
                             if (load_pres_stream(stm, &f, &advf, &ext, &mb)) {
-                                CacheSlot cs{};
-                                cs.conn = conn_id++;
-                                cs.fmt = f;
-                                cs.advf = advf;
-                                cs.box = mb;
-                                cs.extent = ext;
-                                cs.stream_name.assign((const char16_t *)nm);
-                                loaded_aspects |= f.dwAspect;
-                                loaded.push_back(std::move(cs));
+                                if ((own_is_static || stg_is_static) && f.dwAspect == 1 /* DVASPECT_CONTENT */) {
+                                    if (mb) mb->release();
+                                } else {
+                                    CacheSlot cs{};
+                                    cs.conn = conn_id++;
+                                    cs.fmt = f;
+                                    cs.advf = advf;
+                                    cs.box = mb;
+                                    cs.extent = ext;
+                                    cs.stream_name.assign((const char16_t *)nm);
+                                    loaded.push_back(std::move(cs));
+                                }
                             }
                             stm->Release();
                         }
-                    } else if (is_cont) {
+                    } else if (is_cont && (own_is_static || stg_is_static)) {
+                        WORD eff_scf = stg_is_static ? stg_scf : own_scf;
+                        DWORD eff_stym = stg_is_static ? stg_stym : own_stym;
                         IStream *stm = nullptr;
                         if (stg->OpenStream(nm, nullptr, 0x10, 0, &stm) >= 0 && stm) {
                             MedBox *mb = nullptr; SIZE_ ext = { 0, 0 };
-                            if (load_contents_dib(stm, &mb, &ext)) {
+                            bool ok = false;
+                            if (eff_scf == 8) ok = load_contents_dib(stm, &mb, &ext);
+                            else if (eff_scf == 3) ok = load_contents_metafile(stm, &mb, &ext);
+                            else if (eff_scf == 14) ok = load_contents_emf(stm, &mb, &ext);
+                            if (ok) {
                                 CacheSlot cs{};
-                                cs.conn = conn_id++;
-                                cs.fmt = { 8 /* CF_DIB */, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
+                                cs.conn = 1;
+                                cs.fmt = { eff_scf, nullptr, 1 /* DVASPECT_CONTENT */, -1, eff_stym };
                                 cs.advf = 0;
                                 cs.box = mb;
                                 cs.extent = ext;
                                 cs.stream_name.assign((const char16_t *)nm);
                                 cs.is_contents = true;
-                                loaded_aspects |= 1;
-                                loaded.push_back(std::move(cs));
+                                loaded.insert(loaded.begin(), std::move(cs));
                             }
                             stm->Release();
                         }
@@ -2234,7 +2377,6 @@ public:
         }
         for (auto *dm : drops) dm->release();
         if (old) old->release();
-        if (loaded_aspects) notify_view(loaded_aspects);
         return S_OK;
     }
     HRESULT WINAPI Save(IStorage *stg, BOOL fSameAsLoad) override
@@ -2242,45 +2384,141 @@ public:
         if (!stg) return E_INVALIDARG;
         struct SaveItem { DWORD conn; FORMATETC_ fmt; DWORD advf; SIZE_ extent; MedBox *box; };
         std::vector<SaveItem> items;
+        GUID cur_clsid;
         {
             tt::ScopedLock l(lock_);
+            cur_clsid = clsid_;
             for (const auto &s : slots_) {
-                if (s.box) {
-                    s.box->add_ref();
-                    items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });
-                }
+                if (s.box) s.box->add_ref();
+                items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });
+            }
+        }
+        WORD scf = 0; DWORD stym = 0;
+        bool is_static = static_picture_fmt(cur_clsid, &scf, &stym);
+        bool has_pres = false;
+        for (const auto &it : items) if (!(is_static && it.conn == 1 && it.fmt.dwAspect == 1)) { has_pres = true; break; }
+        if (has_pres) {
+            /* Win11 probes "\1Ole" and cleans up existing "\2OlePresNNN" streams before saving */
+            static const WCHAR ole1_nm[] = { 1, 'O', 'l', 'e', 0 };
+            IStream *ole_s = nullptr;
+            if (stg->OpenStream(ole1_nm, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &ole_s) >= 0 && ole_s)
+                ole_s->Release();
+            for (unsigned d = 0; d < 100; d++) {
+                char num[16];
+                int nlen = snprintf(num, sizeof num, "%03u", d);
+                WCHAR dname[32] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's' };
+                for (int k = 0; k < nlen && 8 + k < 31; k++) dname[8 + k] = (WCHAR)num[k];
+                dname[8 + (nlen < 23 ? nlen : 23)] = 0;
+                if (stg->DestroyElement(dname) != S_OK) break;
             }
         }
         unsigned idx = 0;
         for (auto &it : items) {
+            if (is_static && it.conn == 1 && it.fmt.dwAspect == 1) {
+                static const WCHAR wcontents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
+                IStream *stm = nullptr;
+                if (stg->CreateStream(wcontents, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm) >= 0 && stm) {
+                    std::vector<uint8_t> payload;
+                    SIZE_ ext = it.extent;
+                    bool wrote_contents = false;
+                    if (it.box && extract_med_bytes(it.box->med, payload, ext) && !payload.empty()) {
+                        if (scf == 8 /* CF_DIB */ && payload.size() >= sizeof(BITMAPINFOHEADER_dc)) {
+                            BITMAPINFOHEADER_dc bih;
+                            memcpy(&bih, payload.data(), sizeof bih);
+                            uint32_t ncol = bih.biClrUsed ? bih.biClrUsed : (bih.biBitCount <= 8 ? (1u << bih.biBitCount) : 0u);
+                            uint32_t off_bits = 14u + bih.biSize + ncol * 4u + ((bih.biCompression == 3 && bih.biSize == 40) ? 12u : 0u);
+                            uint32_t file_sz = (uint32_t)(14u + payload.size());
+                            uint8_t bfh[14] = { 'B', 'M' };
+                            memcpy(bfh + 2, &file_sz, 4);
+                            memcpy(bfh + 10, &off_bits, 4);
+                            wrote_contents = write_stream_all(stm, bfh, sizeof bfh) &&
+                                             write_stream_all(stm, payload.data(), payload.size());
+                        } else if (scf == 3 /* CF_METAFILEPICT */) {
+                            int16_t right = (int16_t)((int64_t)ext.cx * 576 / 2540);
+                            int16_t bottom = (int16_t)((int64_t)ext.cy * 576 / 2540);
+                            uint8_t apm[22] = {};
+                            uint32_t magic = 0x9AC6CDD7u;
+                            uint16_t inch = 576u;
+                            memcpy(apm + 0, &magic, 4);
+                            memcpy(apm + 10, &right, 2);
+                            memcpy(apm + 12, &bottom, 2);
+                            memcpy(apm + 14, &inch, 2);
+                            uint16_t csum = 0;
+                            for (int wi = 0; wi < 10; wi++) { uint16_t wv; memcpy(&wv, apm + wi * 2, 2); csum ^= wv; }
+                            memcpy(apm + 20, &csum, 2);
+                            wrote_contents = write_stream_all(stm, apm, sizeof apm) &&
+                                             write_stream_all(stm, payload.data(), payload.size());
+                        } else if (scf == 14 /* CF_ENHMETAFILE */ && payload.size() >= 108) {
+                            uint32_t ehsz = 108u;
+                            wrote_contents = write_stream_all(stm, &ehsz, 4) &&
+                                             write_stream_all(stm, payload.data(), 108) &&
+                                             write_stream_all(stm, payload.data(), payload.size());
+                        }
+                    }
+                    if (wrote_contents) {
+                        tt::ScopedLock l(lock_);
+                        if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
+                            for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name = u"CONTENTS"; s.is_contents = true; break; }
+                        }
+                    }
+                    stm->Release();
+                }
+                if (it.box) it.box->release();
+                continue;
+            }
             std::vector<uint8_t> payload;
             SIZE_ ext = it.extent;
-            if (extract_med_bytes(it.box->med, payload, ext)) {
-                char num[16];
-                int nlen = snprintf(num, sizeof num, "%03u", idx);
-                WCHAR name[32] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's' };
-                for (int k = 0; k < nlen && 8 + k < 31; k++) name[8 + k] = (WCHAR)num[k];
-                name[8 + (nlen < 23 ? nlen : 23)] = 0;
-                IStream *stm = nullptr;
-                if (stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm) >= 0 && stm) {
+            if (it.box) {
+                if (it.fmt.cfFormat == 14 /* CF_ENHMETAFILE */ && it.box->med.tymed == 64 && it.box->med.u.hEnhMetaFile) {
+                    HDC hdc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
+                    auto get_wmf = api<UINT (WINAPI *)(HANDLE, UINT, void *, INT, HDC)>("gdi32", "GetWinMetaFileBits");
+                    UINT sz = (get_wmf && hdc) ? get_wmf(it.box->med.u.hEnhMetaFile, 0, nullptr, 8 /* MM_ANISOTROPIC */, hdc) : 0;
+                    if (sz && sz <= MAX_PRES_BYTES) {
+                        payload.resize(sz);
+                        if (get_wmf(it.box->med.u.hEnhMetaFile, sz, payload.data(), 8, hdc) != sz) payload.clear();
+                    }
+                    if (hdc) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, hdc);
+                } else {
+                    extract_med_bytes(it.box->med, payload, ext);
+                }
+            }
+            char num[16];
+            int nlen = snprintf(num, sizeof num, "%03u", idx);
+            WCHAR name[32] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's' };
+            for (int k = 0; k < nlen && 8 + k < 31; k++) name[8 + k] = (WCHAR)num[k];
+            name[8 + (nlen < 23 ? nlen : 23)] = 0;
+            IStream *probe = nullptr;
+            if (stg->OpenStream(name, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &probe) >= 0 && probe)
+                probe->Release();
+            IStream *stm = nullptr;
+            HRESULT chr = stg->CreateStream(name, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm);
+            if (chr == (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */)
+                chr = stg->CreateStream(name, 0x1012, 0, 0, &stm);
+            if (chr >= 0 && stm) {
+                bool wrote = false;
+                if (it.fmt.cfFormat == 0) {
+                    uint32_t hdr[5] = { 0u, 4u, it.fmt.dwAspect, (uint32_t)it.fmt.lindex, it.advf };
+                    wrote = write_stream_all(stm, hdr, sizeof hdr);
+                } else {
                     uint32_t hdr[10] = {
                         0xFFFFFFFFu, (uint32_t)it.fmt.cfFormat,
                         4u,
                         it.fmt.dwAspect, (uint32_t)it.fmt.lindex, it.advf, 0u,
                         (uint32_t)ext.cx, (uint32_t)ext.cy, (uint32_t)payload.size()
                     };
-                    if (write_stream_all(stm, hdr, sizeof hdr) &&
-                        (payload.empty() || write_stream_all(stm, payload.data(), payload.size()))) {
-                        tt::ScopedLock l(lock_);
-                        if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
-                            for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
-                        }
-                    }
-                    stm->Release();
-                    idx++;
+                    wrote = write_stream_all(stm, hdr, sizeof hdr) &&
+                            (payload.empty() || write_stream_all(stm, payload.data(), payload.size()));
                 }
+                if (wrote) {
+                    tt::ScopedLock l(lock_);
+                    if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
+                        for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
+                    }
+                }
+                stm->Release();
+                idx++;
             }
-            it.box->release();
+            if (it.box) it.box->release();
         }
         if (fSameAsLoad) {
             tt::ScopedLock l(lock_);
@@ -2671,7 +2909,13 @@ public:
     HRESULT WINAPI GetUserClassID(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
     HRESULT WINAPI GetUserType(DWORD form, WCHAR **out) override
     {
-        return api<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType")(&clsid_, form, out);
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, DWORD, WCHAR **)>("ole32", "OleRegGetUserType")(&clsid_, form, out);
+        if (hr >= 0) return hr;
+        static const WCHAR wunk[] = { 'U','n','k','n','o','w','n',0 };
+        *out = co_dup_w(wunk);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetExtent(DWORD, SIZE_ *sz) override
     {
@@ -3100,6 +3344,7 @@ GUID &tt_com_logical_tid(void)
         api<HRESULT (WINAPI *)(GUID *)>("ole32", "CoCreateGuid")(&t_logical_tid);
         t_logical_tid_set = true;
     }
+    { extern void tt_ole_tls_set_uuid_initialized(void); tt_ole_tls_set_uuid_initialized(); }
     return t_logical_tid;
 }
 static WINAPI HRESULT tt_CoGetCurrentLogicalThreadId(GUID *id)
@@ -3691,7 +3936,19 @@ static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, D
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!src || !iid || !stg) return E_INVALIDARG;
-    /* Try static handler backed by DataCache populated from src */
+    /* Win11: OleCreateFromData only creates embedded objects from OLE embedding formats (not raw DIB/EMF). */
+    auto reg_cf = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
+    static const char *const emb_names[] = { "Embed Source", "Embedded Object", "FileNameW", "FileName" };
+    bool has_embed = false;
+    if (reg_cf) {
+        for (const char *nm : emb_names) {
+            UINT cf = reg_cf(nm);
+            if (!cf) continue;
+            FORMATETC_ qf = { (WORD)cf, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 | 8 /* TYMED_HGLOBAL | TYMED_ISTORAGE */ };
+            if (src->QueryGetData(&qf) == S_OK) { has_embed = true; break; }
+        }
+    }
+    if (!has_embed) return DV_E_FORMATETC_;
     DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
@@ -3794,6 +4051,8 @@ static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *
         if (hr >= 0) {
             h->Save(stg, TRUE);
             h->SaveCompleted(nullptr);
+            api<HRESULT (WINAPI *)(IStorage *, WORD, const WCHAR *)>("ole32", "WriteFmtUserTypeStg")(stg, chosen.cfFormat, nullptr);
+            api<HRESULT (WINAPI *)(IStorage *, BOOL)>("ole32", "SetConvertStg")(stg, FALSE);
             hr = h->QueryInterface(*iid, out);
         }
     }
@@ -3803,17 +4062,27 @@ static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *
 
 static WINAPI HRESULT tt_OleDoAutoConvert(IStorage *stg, GUID *clsid_new)
 {
-    if (!stg || !clsid_new) return E_INVALIDARG;
+    if (!clsid_new || !tt_mem_writable(clsid_new, sizeof *clsid_new)) return E_INVALIDARG;
+    *clsid_new = CLSID_NULL_e;
+    if (!stg) return E_INVALIDARG;
     GUID old_c = {};
     HRESULT hr = api<HRESULT (WINAPI *)(IStorage *, GUID *)>("ole32", "ReadClassStg")(stg, &old_c);
     if (hr < 0) return hr;
     *clsid_new = old_c;
     GUID new_c = {};
     hr = api<HRESULT (WINAPI *)(const GUID *, GUID *)>("ole32", "OleGetAutoConvert")(&old_c, &new_c);
-    if (hr < 0 || new_c == old_c || new_c == CLSID_NULL_e) return S_OK;
-    *clsid_new = new_c;
+    if (hr < 0) return hr;
+    if (new_c == old_c || new_c == CLSID_NULL_e) return S_OK;
+    WORD cf = 0;
+    WCHAR *user_type = nullptr;
+    api<HRESULT (WINAPI *)(IStorage *, WORD *, WCHAR **)>("ole32", "ReadFmtUserTypeStg")(stg, &cf, &user_type);
     hr = api<HRESULT (WINAPI *)(IStorage *, const GUID *)>("ole32", "WriteClassStg")(stg, &new_c);
-    if (hr >= 0) api<HRESULT (WINAPI *)(IStorage *, BOOL)>("ole32", "SetConvertStg")(stg, TRUE);
+    if (hr >= 0) {
+        api<HRESULT (WINAPI *)(IStorage *, WORD, const WCHAR *)>("ole32", "WriteFmtUserTypeStg")(stg, cf, user_type);
+        api<HRESULT (WINAPI *)(IStorage *, BOOL)>("ole32", "SetConvertStg")(stg, TRUE);
+        *clsid_new = new_c;
+    }
+    if (user_type) co_free(user_type);
     return hr;
 }
 
