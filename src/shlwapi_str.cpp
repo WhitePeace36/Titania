@@ -328,9 +328,11 @@ bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
         if (!pidl || !tt_mem_readable(pidl, 2)) return false;
         memcpy(&cb, pidl, 2);
         if (cb) {
-            if (cb < 2 || sr->offset >= cb || !tt_mem_readable(pidl, cb)) return false;
+            if (cb < 2 || sr->offset >= cb || (uintptr_t)pidl > UINTPTR_MAX - sr->offset) return false;
             const char *s = (const char *)pidl + sr->offset;
-            out = to_w(std::string(s, strnlen(s, cb - sr->offset)).c_str());
+            size_t n;
+            if (!tt_safe_strnlen(s, 1, cb - sr->offset, &n)) return false;
+            out = to_w(std::string(s, n).c_str());
             return true;
         }
         /* cb == 0: synthetic/zero-header PIDL (as Windows allows); fault-safe and bounded */

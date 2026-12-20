@@ -6375,3 +6375,8 @@ src/ws2_32.cpp                 ^wave_1380_p4_sec_pipe_sync\b
 src/kuser.cpp                  ^wave_1380_p4_sec_pipe_sync\b
 src/p2_web_script_classes.cpp  ^wave_1385_conf_script_xml\b
 src/ddraw.cpp                  ^wave_1385_conf_script_xml\b
+src/shlwapi_str.cpp            ^wave_1387_conf_msi_shell\b
+src/shlwapi_assoc.cpp          ^wave_1387_conf_msi_shell\b
+src/shell32_fs.cpp             ^wave_1387_conf_msi_shell\b
+src/shell_ext.cpp              ^wave_1387_conf_msi_shell\b
+src/shell32_ui.cpp             ^wave_1387_conf_msi_shell\b

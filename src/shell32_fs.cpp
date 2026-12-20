@@ -1172,16 +1172,17 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
     }
 
     /* Look up file extension association via shlwapi!AssocQueryStringW */
+    size_t slash = cand.find_last_of((const WCHAR *)u"\\/");
     size_t dot = cand.rfind(u'.');
-    if (dot != wstr::npos) {
+    if (dot != wstr::npos && (slash == wstr::npos || dot > slash)) {
         wstr ext = cand.substr(dot);
         auto aqs = TT_BUILTIN_FN("shlwapi", AssocQueryStringW, HRESULT, DWORD, DWORD, const WCHAR *, const WCHAR *, WCHAR *, DWORD *);
         if (aqs) {
             DWORD len = 260;
-            if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", lpResult, &len) == S_OK && lpResult[0])
+            if (aqs(0x400 /* ASSOCF_INIT_IGNOREUNKNOWN */, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", lpResult, &len) == S_OK && lpResult[0])
                 return (HINSTANCE)(uintptr_t)42;
             len = 260;
-            if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), nullptr, lpResult, &len) == S_OK && lpResult[0])
+            if (aqs(0x400 /* ASSOCF_INIT_IGNOREUNKNOWN */, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), nullptr, lpResult, &len) == S_OK && lpResult[0])
                 return (HINSTANCE)(uintptr_t)42;
         }
     }

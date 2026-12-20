@@ -22,7 +22,7 @@ constexpr HRESULT E_NOT_FOUND_FILE = (HRESULT)0x80070002;  /* HRESULT_FROM_WIN32
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111;
 constexpr DWORD KEY_READ_ = 0x20019;
 constexpr DWORD ASSOCF_INIT_BYEXENAME = 2, ASSOCF_INIT_DEFAULTTOSTAR = 4, ASSOCF_INIT_DEFAULTTOFOLDER = 8, ASSOCF_NOTRUNCATE = 0x20,
-                ASSOCF_VERIFY = 0x40;
+                ASSOCF_VERIFY = 0x40, ASSOCF_INIT_IGNOREUNKNOWN = 0x400;
 enum { STR_COMMAND = 1, STR_EXECUTABLE, STR_FRIENDLYDOCNAME, STR_FRIENDLYAPPNAME, STR_NOOPEN, STR_SHELLNEWVALUE, STR_DDECOMMAND,
        STR_DDEIFEXEC, STR_DDEAPPLICATION, STR_DDETOPIC, STR_INFOTIP, STR_QUICKTIP, STR_TILEINFO, STR_CONTENTTYPE, STR_DEFAULTICON,
        STR_SHELLEXTENSION, STR_DROPTARGET, STR_DELEGATEEXECUTE, STR_SUPPORTED_URI_PROTOCOLS, STR_PROGID, STR_APPID, STR_APPPUBLISHER,
@@ -184,9 +184,11 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             /* an extension no class handles is Unknown's (Windows: OpenWith.exe), its own shell\ verbs first */
             if (assoc[0] == '.' && !(flags & ASSOCF_INIT_BYEXENAME)) {
                 ext = assoc;
-                HANDLE sh = source && !progid ? open_key(source, "shell") : nullptr;
-                if (!progid && !sh && (progid = open_key(HKCR, "Unknown")) && !source) source = progid;
-                close_key(sh);
+                if (!(flags & ASSOCF_INIT_IGNOREUNKNOWN)) {
+                    HANDLE sh = source && !progid ? open_key(source, "shell") : nullptr;
+                    if (!progid && !sh && (progid = open_key(HKCR, "Unknown")) && !source) source = progid;
+                    close_key(sh);
+                }
             }
             return S_OK;   /* an unknown type is not an error until something is asked for (Windows) */
         }

@@ -13,7 +13,6 @@
 #include "shell32_ns.h"
 #include "lnk.h"
 #include "fingerprint.h"
-#include "util/file_url.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -115,9 +114,19 @@ static std::u16string encode_url(const std::u16string &u)
 /* file:///C:/dir/x -> C:\dir\x or \\server\share\x; empty when it is no local/UNC file URL */
 static std::u16string file_url_path(const std::u16string &url)
 {
-    std::u16string p;
-    bool is_file = false;
-    if (!tt_file_url_to_win_path(url, &p, nullptr, &is_file) || !is_file) return u"";
+    auto pcfu = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
+    if (!pcfu) return u"";
+    std::u16string p(url.size() + 16, u'\0');
+    DWORD len = (DWORD)p.size();
+    HRESULT hr = pcfu((const WCHAR *)url.c_str(), (WCHAR *)p.data(), &len, 0);
+    if (hr == (HRESULT)0x80004003 /* E_POINTER */ && len > 0 && len < 65536) {
+        p.resize((size_t)len + 1);
+        DWORD len2 = (DWORD)p.size();
+        hr = pcfu((const WCHAR *)url.c_str(), (WCHAR *)p.data(), &len2, 0);
+        len = len2;
+    }
+    if (hr < 0 || len == 0 || len > p.size()) return u"";
+    p.resize(len);
     bool drive = p.size() >= 3 && ((p[0] >= u'A' && p[0] <= u'Z') || (p[0] >= u'a' && p[0] <= u'z')) &&
                  p[1] == u':' && p[2] == u'\\';
     bool unc = p.size() >= 5 && p[0] == u'\\' && p[1] == u'\\' && p[2] != u'\\' && p[2] != u'?' && p[2] != u'.' &&
@@ -1080,7 +1089,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
             tt::ScopedLock l(appbar_lock);
             appbar_adjust_rect_locked(d->hWnd, d->uEdge, rc, w, h, set_pos);
             if (set_pos) {
-                bool found = false, changed = false;
+                bool changed = false;
                 for (auto &e : appbar_list) {
                     if (e.hWnd == d->hWnd) {
                         changed = !e.positioned || e.edge != d->uEdge ||
@@ -1089,10 +1098,12 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                         e.edge = d->uEdge;
                         e.rc = rc;
                         e.positioned = true;
-                        found = true;
-                    } else if (found && changed && e.positioned) {
-                        notify.push_back({ e.hWnd, e.cb_msg });
+                        break;
                     }
+                }
+                if (changed) {
+                    for (const auto &e : appbar_list)
+                        if (e.hWnd != d->hWnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
                 }
             }
         }
