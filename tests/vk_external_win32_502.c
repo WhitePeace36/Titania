@@ -13,6 +13,7 @@ typedef NTSTATUS (WINAPI *kmt_share_fn)(UINT, const UINT *, void *, DWORD, HANDL
 
 #define ST_SUCCESS        ((NTSTATUS)0x00000000)
 #define ST_NOT_SUPPORTED  ((NTSTATUS)0xC00000BB)
+#define ST_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
 
 typedef struct { DWORD LowPart; LONG HighPart; } KMT_LUID;
 typedef struct { UINT hAdapter; KMT_LUID AdapterLuid; ULONG NumOfSources; BOOL bPrecisePresentRegionsPreferred; } KMT_ADAPTERINFO;
@@ -503,13 +504,14 @@ int main(void)
         esc.hContext = ornt.hResource;
         CHECK(pKmtEscape(&esc) == ST_SUCCESS);
 
-        /* Unsupported escape type must still return STATUS_NOT_SUPPORTED */
+        /* Unsupported escape type returns STATUS_INVALID_PARAMETER on Win11 */
         KMT_ESCAPE esc_bad = esc;
         esc_bad.Type = 0x1234u;
-        CHECK(pKmtEscape(&esc_bad) == ST_NOT_SUPPORTED);
+        CHECK(pKmtEscape(&esc_bad) == ST_INVALID_PARAMETER);
 
-        /* Query runtime metadata back via h_nt before closing */
-        BYTE qbuf[0x108] = { 0 };
+        /* Query runtime metadata size back via h_nt before closing (Win11: QueryResourceInfoFromNtHandle never writes buffer) */
+        BYTE qbuf[0x108];
+        memset(qbuf, 0xCD, sizeof qbuf);
         KMT_QUERYRESOURCEINFOFROMNTHANDLE qr = { 0 };
         qr.hDevice = hKmtDev;
         qr.hNtHandle = h_nt;
@@ -517,7 +519,7 @@ int main(void)
         qr.PrivateRuntimeDataSize = sizeof qbuf;
         CHECK(pKmtQueryResNt(&qr) == ST_SUCCESS);
         CHECK(qr.NumAllocations == 1 && qr.PrivateRuntimeDataSize == sizeof meta);
-        CHECK(memcmp(qbuf, meta, sizeof meta) == 0);
+        CHECK(qbuf[0] == 0xCD);
 
         /* Re-share from local hResource via D3DKMTShareObjects, then close original h_nt */
         HANDLE h_shared = NULL;
@@ -525,12 +527,26 @@ int main(void)
         CHECK(pKmtShare(1, objs, NULL, GENERIC_ALL, &h_shared) == ST_SUCCESS && h_shared != NULL);
         CHECK(CloseHandle(h_nt));
 
-        /* Query metadata back via h_shared after h_nt was closed */
-        memset(qbuf, 0, sizeof qbuf);
+        /* Query size & OpenResourceFromNtHandle metadata back via h_shared after h_nt was closed */
+        memset(qbuf, 0xCD, sizeof qbuf);
         qr.hNtHandle = h_shared;
         qr.PrivateRuntimeDataSize = sizeof qbuf;
         CHECK(pKmtQueryResNt(&qr) == ST_SUCCESS && qr.PrivateRuntimeDataSize == sizeof meta);
-        CHECK(memcmp(qbuf, meta, sizeof meta) == 0);
+        CHECK(qbuf[0] == 0xCD);
+        {
+            KMT_OPENALLOCATIONINFO2 oai2 = { 0 };
+            KMT_OPENRESOURCEFROMNTHANDLE or2 = { 0 };
+            or2.hDevice = hKmtDev;
+            or2.hNtHandle = h_shared;
+            or2.NumAllocations = 1;
+            or2.pOpenAllocationInfo2 = &oai2;
+            or2.pPrivateRuntimeData = qbuf;
+            or2.PrivateRuntimeDataSize = sizeof meta;
+            CHECK(pKmtOpenResNt(&or2) == ST_SUCCESS && or2.hResource != 0);
+            CHECK(memcmp(qbuf, meta, sizeof meta) == 0);
+            KMT_DESTROYALLOCATION2 da2 = { hKmtDev, or2.hResource, NULL, 0, 0 };
+            CHECK(pKmtDestroyAlloc2(&da2) == ST_SUCCESS);
+        }
 
         /* Query memory properties & import h_shared into dev2 */
         VkMemoryWin32HandlePropertiesKHR hprops = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR, NULL, 0 };

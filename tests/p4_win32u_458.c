@@ -476,10 +476,13 @@ static void test_win32u_user(HMODULE w32)
     HMENU id_menu = CreateMenu();
     pSetWinLong(hw, GWL_ID, (LONG)(LONG_PTR)id_menu, FALSE);
     CHECK(id_menu && (LONG)pCallHwndP(hw, (ULONG_PTR)GWL_ID, 10 /* GetWindowLongW */) == (LONG)(LONG_PTR)id_menu);
-    ULONG prev_style = pAlterStyle(hw, WS_DISABLED, WS_DISABLED);
-    CHECK((prev_style & WS_DISABLED) == 0);
-    CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_DISABLED) != 0);
-    pAlterStyle(hw, WS_DISABLED, 0);
+    /* Win11 26100: NtUserAlterWindowStyle updates allowed bits (0x0030023F) without messages and returns 1 */
+    CHECK(pAlterStyle(hw, WS_DISABLED, WS_DISABLED) == 1);
+    CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_DISABLED) == 0);
+    CHECK(pAlterStyle(hw, WS_VSCROLL, WS_VSCROLL) == 1);
+    CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_VSCROLL) != 0);
+    CHECK(pAlterStyle(hw, WS_VSCROLL, 0) == 1);
+    CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_VSCROLL) == 0);
 
     RECT rc = { 0, 0, 0, 0 };
     W32_WIN_RECTS wrp = { &rc, 96 };
@@ -489,14 +492,18 @@ static void test_win32u_user(HMODULE w32)
     pCallHwndP(hw, (ULONG_PTR)&ps, 31 /* SetPrivateData */);
     CHECK((uint32_t)pCallHwndP(hw, (ULONG_PTR)&pg, 30 /* GetPrivateData */) == 0x2468ACE0u);
 
-    /* Window properties + BuildPropList */
-    CHECK(pSetProp(hw, L"P458Key", (HANDLE)(ULONG_PTR)0xBEEF));
-    CHECK(pGetProp(hw, L"P458Key") == (HANDLE)(ULONG_PTR)0xBEEF);
+    /* Window properties + BuildPropList (Win11 26100: NtUser*Prop require ATOM <= 0xFFFF) */
+    ATOM prop_atom = GlobalAddAtomW(L"P458Key");
+    CHECK(prop_atom != 0);
+    CHECK(!pSetProp(hw, L"P458Key", (HANDLE)(ULONG_PTR)0xBEEF));
+    CHECK(pSetProp(hw, (const WCHAR *)(ULONG_PTR)prop_atom, (HANDLE)(ULONG_PTR)0xBEEF));
+    CHECK(pGetProp(hw, (const WCHAR *)(ULONG_PTR)prop_atom) == (HANDLE)(ULONG_PTR)0xBEEF);
     W32_PROP_LIST plist[8];
     ULONG pcnt = 0;
     CHECK(pBuildProps(hw, 8, plist, &pcnt) == 0 && pcnt >= 1);
-    CHECK(pRemProp(hw, L"P458Key") == (HANDLE)(ULONG_PTR)0xBEEF);
-    CHECK(pGetProp(hw, L"P458Key") == NULL);
+    CHECK(pRemProp(hw, (const WCHAR *)(ULONG_PTR)prop_atom) == (HANDLE)(ULONG_PTR)0xBEEF);
+    CHECK(pGetProp(hw, (const WCHAR *)(ULONG_PTR)prop_atom) == NULL);
+    GlobalDeleteAtom(prop_atom);
 
     /* Messages + NtUserMessageCall */
     WCHAR msg_name[] = L"TitaniaP458CustomMsg";
@@ -563,12 +570,15 @@ static void test_win32u_user(HMODULE w32)
     BOOL beep = FALSE;
     CHECK(pSPI(SPI_GETBEEP, 0, &beep, 0));
 
-    /* IMM input contexts */
+    /* IMM input contexts (Win11 26100: attr 0=PID, 1=TID, 2=0, 3=HIMC; Update attr 0 -> ERROR_ALREADY_INITIALIZED) */
     HANDLE imc = pCreateIMC(0xABCD);
     CHECK(imc != NULL);
-    CHECK(pQueryIMC(imc, 0) == 0xABCD);
-    CHECK(pUpdateIMC(imc, 0, 0xDCBA));
-    CHECK(pQueryIMC(imc, 0) == 0xDCBA);
+    CHECK(pQueryIMC(imc, 0) == (UINT_PTR)GetCurrentProcessId());
+    CHECK(pQueryIMC(imc, 1) == (UINT_PTR)GetCurrentThreadId());
+    CHECK(pQueryIMC(imc, 3) == (UINT_PTR)imc);
+    SetLastError(0);
+    CHECK(!pUpdateIMC(imc, 0, 0xDCBA) && GetLastError() == 1247 /* ERROR_ALREADY_INITIALIZED */);
+    CHECK(pUpdateIMC(imc, 1, 1));
     CHECK(pAssocIMC(hw, imc, 0) == 0);
     HANDLE hlist[8] = { NULL };
     UINT hcnt = 0;

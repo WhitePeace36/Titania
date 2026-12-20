@@ -343,6 +343,7 @@ struct gdi_face_impl {
     int ascent = 0, descent = 0, ext_leading = 0, avg_width = 0, max_width = 0;
     bool mono_render = false;
     bool tahoma_metrics = false;   /* substituted Tahoma: canonical Win11 2049/423 vertical metrics */
+    bool marlett_metrics = false;  /* substituted Marlett: canonical Win11 2048/0 (1:1 em==height) metrics */
     bool synth_bold = false, synth_italic = false, vertical = false;
     std::unordered_map<uint16_t, uint16_t> vert_subst;
     std::unordered_map<uint32_t, glyph> glyphs;        /* by glyph index */
@@ -363,7 +364,7 @@ bool impl_init(gdi_face_impl &f, ft_file *file)
 void impl_done(gdi_face_impl &f) { if (f.size) FT_Done_Size(f.size); if (f.file) release_file(f.file); }
 FT_Face activate(gdi_face_impl &f) { if (f.face->size != f.size) FT_Activate_Size(f.size); return f.face; }
 struct face_key {
-    ft_file *file; int em; double xscale; bool mono; bool tahoma_metrics; bool synth_bold; bool synth_italic; bool vertical;
+    ft_file *file; int em; double xscale; bool mono; bool tahoma_metrics; bool marlett_metrics; bool synth_bold; bool synth_italic; bool vertical;
     bool operator<(const face_key &o) const
     {
         if (file != o.file) return file < o.file;
@@ -371,6 +372,7 @@ struct face_key {
         if (xscale != o.xscale) return xscale < o.xscale;
         if (mono != o.mono) return mono < o.mono;
         if (tahoma_metrics != o.tahoma_metrics) return tahoma_metrics < o.tahoma_metrics;
+        if (marlett_metrics != o.marlett_metrics) return marlett_metrics < o.marlett_metrics;
         if (synth_bold != o.synth_bold) return synth_bold < o.synth_bold;
         if (synth_italic != o.synth_italic) return synth_italic < o.synth_italic;
         return vertical < o.vertical;
@@ -764,6 +766,11 @@ void set_size(gdi_face_impl &f, int em, double xscale)
         f.descent = std::max(0, (int)lround(423.0 * em / 2048.0));
         f.ext_leading = 0;
         f.avg_width = os2 && os2->xAvgCharWidth > 0 ? (int)lround(os2->xAvgCharWidth * scale * xscale) : 0;
+    } else if (f.marlett_metrics) {
+        f.ascent = std::max(1, em);
+        f.descent = 0;
+        f.ext_leading = 0;
+        f.avg_width = std::max(1, (int)lround(em * xscale));
     } else if (vdmx_lookup(f.face, em, 0, nullptr, &v_ymax, &v_ymin)) {
         f.ascent = std::max(1, v_ymax);
         f.descent = std::max(0, -v_ymin);
@@ -792,9 +799,9 @@ void set_size(gdi_face_impl &f, int em, double xscale)
     if (f.synth_bold) { f.avg_width += 1; f.max_width += 1; }
 }
 /* a file at a size: shared, one more reference */
-gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_metrics = false, bool synth_bold = false, bool synth_italic = false, bool vertical = false)
+gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_metrics = false, bool synth_bold = false, bool synth_italic = false, bool vertical = false, bool marlett_metrics = false)
 {
-    face_key k = { file, em, xscale, mono, tahoma_metrics, synth_bold, synth_italic, vertical };
+    face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, synth_bold, synth_italic, vertical };
     auto it = faces.find(k);
     if (it != faces.end()) { it->second->refs++; return it->second; }
     gdi_face *f = new gdi_face();
@@ -802,6 +809,7 @@ gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_
     if (!impl_init(f->main, file)) { delete f; return nullptr; }
     f->main.mono_render = mono;
     f->main.tahoma_metrics = tahoma_metrics;
+    f->main.marlett_metrics = marlett_metrics;
     f->main.synth_bold = synth_bold;
     f->main.synth_italic = synth_italic;
     f->main.vertical = vertical;
@@ -923,6 +931,7 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     bool vertical = !want.empty() && want[0] == '@';
     std::string lwant = lower(want);
     bool tahoma_metrics = ((lwant == "tahoma" || lwant == "microsoft sans serif") && !installed_family(want, true));
+    bool marlett_metrics = (lwant == "marlett" && !installed_family(want, true));
     bool single_style = (lwant == "wingdings" || lwant == "webdings" || lwant == "symbol" || lwant == "marlett") && !installed_family(want, true);
     bool raster_req = lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && (lwant == "system" || lwant == "fixedsys" || lwant == "terminal" || lwant == "small fonts" || lwant == "ms sans serif" || lwant == "ms serif" || lwant == "courier");
     int match_weight = (single_style || raster_req) ? 400 : lf.lfWeight;
@@ -969,7 +978,9 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     } else {
         double cell = lf.lfHeight ? (double)lf.lfHeight * sy : 16;
         int v_ppem = 0;
-        if (!tahoma_metrics && cell >= 1.0 && cell < 65535.5 && vdmx_lookup(face, 0, (int)lround(cell), &v_ppem, nullptr, nullptr) && v_ppem > 0) {
+        if (marlett_metrics) {
+            em = cell >= 65535.5 || !(cell == cell) ? 1 : std::max(1, (int)lround(cell));
+        } else if (!tahoma_metrics && cell >= 1.0 && cell < 65535.5 && vdmx_lookup(face, 0, (int)lround(cell), &v_ppem, nullptr, nullptr) && v_ppem > 0) {
             em = v_ppem;
         } else {
             double units = tahoma_metrics ? (2472.0 * face->units_per_EM / 2048.0)
@@ -980,10 +991,10 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
         }
     }
     bool mono = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
-    gdi_face *f = get_face(file, em, 1, mono, tahoma_metrics, synth_bold, synth_italic, vertical);
+    gdi_face *f = get_face(file, em, 1, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics);
     double aw = lf.lfWidth < 0 ? -(double)lf.lfWidth : (double)lf.lfWidth;
     if (f && aw > 0 && aw * sx <= 65535 && aw * sx < 100.0 * (f->main.ascent + f->main.descent) && f->main.avg_width > 0) {   /* Win11: >100:1 stretch ignored */
-        gdi_face *w = get_face(file, em, aw * sx / f->main.avg_width, mono, tahoma_metrics, synth_bold, synth_italic, vertical);
+        gdi_face *w = get_face(file, em, aw * sx / f->main.avg_width, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics);
         release_face(f);
         f = w;
     }

@@ -248,10 +248,10 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
         CHECK(ea.Adapters[1].AdapterLuid.LowPart == 0x54540002u && ea.Adapters[1].AdapterLuid.HighPart == 0);
     }
 
-    /* D3DKMTEnumAdapters2: 2-pass count query, too-small buffer, full fill */
+    /* D3DKMTEnumAdapters2: Win11 returns 34 on NULL pAdapters, too-small buffer returns actual count, full fill */
     CHECK(pEnum2(NULL) == ST_INVALID_PARAMETER);
     KMT_ENUMADAPTERS2 ea2 = { 0, NULL };
-    CHECK(pEnum2(&ea2) == ST_SUCCESS && ea2.NumAdapters == ea.NumAdapters);
+    CHECK(pEnum2(&ea2) == ST_SUCCESS && ea2.NumAdapters == 34u);
     KMT_ADAPTERINFO infos[4];
     memset(infos, 0, sizeof infos);
     ea2.pAdapters = infos;
@@ -262,7 +262,7 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     CHECK(infos[0].AdapterLuid.LowPart == ea.Adapters[0].AdapterLuid.LowPart && infos[0].AdapterLuid.HighPart == 0);
     if (pNtEnum2) {
         KMT_ENUMADAPTERS2 ntea2 = { 0, NULL };
-        CHECK(pNtEnum2(&ntea2) == ST_SUCCESS && ntea2.NumAdapters == ea.NumAdapters);
+        CHECK(pNtEnum2(&ntea2) == ST_SUCCESS && ntea2.NumAdapters == 34u);
     }
     *out_luid0 = infos[0].AdapterLuid;
 
@@ -308,9 +308,16 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
         od.pDeviceName = L"\\\\?\\PCI#VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02#3&0&0&10#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}";
         CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
         CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
-        /* Match real DisplayConfigGetDeviceInfo adapter path */
+        /* Match DisplayConfigGetDeviceInfo adapter path (Win11 rejects {5b45201d-...}, accepts {1ca05180-...}) */
         DISPLAYCONFIG_ADAPTER_NAME an = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof an, { 0x54540001, 0 }, ~0u } };
         if (DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && an.adapterDevicePath[0]) {
+            WCHAR *gpos = wcsstr(an.adapterDevicePath, L"{5b45201d-f2f2-4f3b-85bb-30ff1f953599}");
+            if (!gpos) gpos = wcsstr(an.adapterDevicePath, L"{5B45201D-F2F2-4F3B-85BB-30FF1F953599}");
+            if (gpos) {
+                od.pDeviceName = an.adapterDevicePath;
+                CHECK(pOpenDev(&od) == ST_INVALID_PARAMETER);
+                memcpy(gpos, L"{1ca05180-a699-450a-9a0c-de4fbe3ddd89}", 38 * sizeof(WCHAR));
+            }
             od.pDeviceName = an.adapterDevicePath;
             CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
             CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
@@ -502,11 +509,11 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
         CHECK(pOccl(&occ) == ST_SUCCESS);
         if (pNtOccl) CHECK(pNtOccl(&occ) == ST_SUCCESS);
         ShowWindow(hwnd, SW_MINIMIZE);
-        CHECK(pOccl(&occ) == ST_OCCLUDED);
+        CHECK(pOccl(&occ) == ST_SUCCESS); /* Win11: minimized/hidden windows are not VidPn-occluded */
         ShowWindow(hwnd, SW_SHOWNORMAL);
         CHECK(pOccl(&occ) == ST_SUCCESS);
         ShowWindow(hwnd, SW_HIDE);
-        CHECK(pOccl(&occ) == ST_OCCLUDED);
+        CHECK(pOccl(&occ) == ST_SUCCESS);
         ShowWindow(hwnd, SW_SHOW);
         CHECK(pOccl(&occ) == ST_SUCCESS);
         /* Exclusive VidPn ownership occludes the window */
@@ -554,26 +561,27 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
             DWORD oldp = 0;
             CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
 
-            CHECK(pEnum(ro) == ST_ACCESS_VIOLATION);
-            CHECK(pEnum(badp) == ST_ACCESS_VIOLATION);
+            /* Win11 D3DKMT kernel thunks map guest-pointer probe failures to STATUS_INVALID_PARAMETER */
+            CHECK(pEnum(ro) == ST_INVALID_PARAMETER);
+            CHECK(pEnum(badp) == ST_INVALID_PARAMETER);
             KMT_ENUMADAPTERS2 ea2_bad = { 4, (KMT_ADAPTERINFO *)ro };
-            CHECK(pEnum2(&ea2_bad) == ST_ACCESS_VIOLATION);
+            CHECK(pEnum2(&ea2_bad) == ST_INVALID_PARAMETER);
             ea2_bad.NumAdapters = 4; ea2_bad.pAdapters = (KMT_ADAPTERINFO *)badp;
-            CHECK(pEnum2(&ea2_bad) == ST_ACCESS_VIOLATION);
+            CHECK(pEnum2(&ea2_bad) == ST_INVALID_PARAMETER);
             KMT_QUERYADAPTERINFO qai_bad = { hAd, 13, ro, sizeof(UINT) };
-            CHECK(pQAI(&qai_bad) == ST_ACCESS_VIOLATION);
+            CHECK(pQAI(&qai_bad) == ST_INVALID_PARAMETER);
             KMT_OPENADAPTERFROMDEVICENAME od_bad = { (const WCHAR *)badp, 0, { 0, 0 } };
-            CHECK(pOpenDev(&od_bad) == ST_ACCESS_VIOLATION);
-            CHECK(pCreateDev(ro) == ST_ACCESS_VIOLATION);
-            CHECK(pSetLimit(ro) == ST_ACCESS_VIOLATION);
-            CHECK(pSetLimit(badp) == ST_ACCESS_VIOLATION);
+            CHECK(pOpenDev(&od_bad) == ST_INVALID_PARAMETER);
+            CHECK(pCreateDev(ro) == ST_INVALID_PARAMETER);
+            CHECK(pSetLimit(ro) == ST_INVALID_PARAMETER);
+            CHECK(pSetLimit(badp) == ST_INVALID_PARAMETER);
             UINT src0 = 0;
             KMT_SETVIDPNSOURCEOWNER own_bad = { cdev.hDevice, (const UINT *)badp, &src0, 1 };
-            CHECK(pSetOwner(&own_bad) == ST_ACCESS_VIOLATION);
+            CHECK(pSetOwner(&own_bad) == ST_INVALID_PARAMETER);
             KMT_SETVIDPNSOURCEOWNER own_big = { cdev.hDevice, &src0, &src0, 0x40000001u };
             CHECK(pSetOwner(&own_big) == ST_INVALID_PARAMETER);
-            CHECK(pStats(ro + 256) == ST_ACCESS_VIOLATION);
-            CHECK(pStats(badp) == ST_ACCESS_VIOLATION);
+            CHECK(pStats(ro + 256) == ST_INVALID_PARAMETER);
+            CHECK(pStats(badp) == ST_INVALID_PARAMETER);
             /* Verify kmt_lock is still healthy after fault probes */
             ql.Type = 2; ql.QueuedPresentLimit = 0;
             CHECK(pSetLimit(&ql) == ST_SUCCESS && ql.QueuedPresentLimit == 3u);
@@ -1327,8 +1335,9 @@ static void test_d3dkmt_objects(void)
         cs1.hDevice = cd1.hDevice;
         cs1.Info.Type = 5; /* monitored fence not allowed in v1 */
         CHECK(pCreateSync1(&cs1) == ST_INVALID_PARAMETER);
-        cs1.Info.Type = 2; /* semaphore */
+        cs1.Info.Type = 2; /* semaphore: Win11 allows (0,0) but rejects InitialCount > MaxCount */
         cs1.Info.Semaphore.MaxCount = 0;
+        cs1.Info.Semaphore.InitialCount = 1;
         CHECK(pCreateSync1(&cs1) == ST_INVALID_PARAMETER);
         cs1.Info.Semaphore.MaxCount = 4;
         cs1.Info.Semaphore.InitialCount = 2;
@@ -1361,9 +1370,9 @@ static void test_d3dkmt_objects(void)
         UINT64 v20 = 20, v15 = 15;
         KMT_SIGNAL_CPU sig = { cd1.hDevice, 1, &os.hSyncObject, &v20, 0 };
         CHECK(pSignalCpu(&sig) == ST_SUCCESS && *cpu_va1 == 20);
-        /* Without AllowFenceRewind, lower value does not rewind */
+        /* Without AllowFenceRewind, lower value is rejected with STATUS_INVALID_PARAMETER on Win11 */
         sig.FenceValueArray = &v15;
-        CHECK(pSignalCpu(&sig) == ST_SUCCESS && *cpu_va1 == 20);
+        CHECK(pSignalCpu(&sig) == ST_INVALID_PARAMETER && *cpu_va1 == 20);
         /* With AllowFenceRewind (bit 2), value rewinds */
         sig.Flags = 4;
         CHECK(pSignalCpu(&sig) == ST_SUCCESS && *cpu_va1 == 15);
@@ -1434,8 +1443,8 @@ static void test_d3dkmt_objects(void)
         CHECK(pDestroySync(&d1) == ST_SUCCESS);
         CHECK(pDestroySync(&d2) == ST_SUCCESS);
         CHECK(pDestroySync(&d3) == ST_SUCCESS);
-        /* Global handle expired after all local handles destroyed */
-        CHECK(pOpenSync(&os) == ST_INVALID_HANDLE);
+        /* Global handle expired after all local handles destroyed (Win11: STATUS_INVALID_PARAMETER) */
+        CHECK(pOpenSync(&os) == ST_INVALID_PARAMETER);
     }
 
     /* NT-handle monitored fence sharing, named open, DuplicateHandle, OpenSyncObjectFromNtHandle(2) */
@@ -1535,7 +1544,7 @@ static void test_d3dkmt_objects(void)
 
         KMT_DESTROYKM dk1 = { ck.hKeyedMutex }, dk2 = { ok.hKeyedMutex };
         CHECK(pDestroyKm(&dk1) == ST_SUCCESS && pDestroyKm(&dk2) == ST_SUCCESS);
-        CHECK(pOpenKm1(&ok) == ST_INVALID_HANDLE);
+        CHECK(pOpenKm1(&ok) == ST_INVALID_PARAMETER);
     }
 
     /* v2 private data, relative timeout, contention, abandonment, and NT handle sharing */
@@ -1549,10 +1558,11 @@ static void test_d3dkmt_objects(void)
         ck2.Flags = 0; /* legacy global share */
         CHECK(pCreateKm2(&ck2) == ST_SUCCESS && ck2.hKeyedMutex != 0 && ck2.hSharedHandle != 0);
 
-        char open_buf[16] = { 0 };
+        char open_buf[16];
+        memset(open_buf, 0xCD, sizeof open_buf);
         KMT_OPENKM2 ok2 = { ck2.hSharedHandle, 0, open_buf, sizeof open_buf };
         CHECK(pOpenKm2(&ok2) == ST_SUCCESS && ok2.hKeyedMutex != 0);
-        CHECK(memcmp(open_buf, init_data, sizeof init_data) == 0);
+        CHECK((unsigned char)open_buf[0] == 0xCD); /* Win11: OpenKeyedMutex2 does not populate buffer (AcquireKeyedMutex2 does) */
 
         /* Relative timeout ~20ms on wrong key: must NOT clobber caller buffer or size (H1) */
         char sentinel_buf[16];
@@ -1575,9 +1585,9 @@ static void test_d3dkmt_objects(void)
             char tiny[4] = { 0 };
             KMT_ACQKM2 small_aq = { ck2.hKeyedMutex, 0, NULL, 0, tiny, sizeof tiny };
             CHECK(pAcqKm2(&small_aq) == ST_BUFFER_TOO_SMALL && small_aq.PrivateRuntimeDataSize == sizeof init_data);
-            /* M3: OpenKeyedMutex2 with non-NULL buffer and size == 0 returns ST_BUFFER_TOO_SMALL */
+            /* Win11: OpenKeyedMutex2 with undersized non-NULL buffer returns ST_INVALID_PARAMETER */
             KMT_OPENKM2 ok_zero = { ck2.hSharedHandle, 0, tiny, 0 };
-            CHECK(pOpenKm2(&ok_zero) == ST_BUFFER_TOO_SMALL && ok_zero.hKeyedMutex == 0);
+            CHECK(pOpenKm2(&ok_zero) == ST_INVALID_PARAMETER && ok_zero.hKeyedMutex == 0);
         }
 
         /* Acquire key 0 (proves previous ST_BUFFER_TOO_SMALL did NOT acquire), check private data, release key 1 */
@@ -1710,15 +1720,18 @@ static void test_d3dkmt_objects(void)
         CHECK(qr.TotalPrivateDriverDataSize == sizeof a0_drv + sizeof a1_drv);
         CHECK(qr.NumAllocations == 2);
 
-        char small_rt[4] = { 0 };
+        char small_rt[4];
+        memset(small_rt, 0xCD, sizeof small_rt);
         qr.pPrivateRuntimeData = small_rt;
         qr.PrivateRuntimeDataSize = sizeof small_rt;
-        CHECK(pQueryRes(&qr) == ST_BUFFER_TOO_SMALL && qr.PrivateRuntimeDataSize == sizeof rt_meta);
+        CHECK(pQueryRes(&qr) == ST_SUCCESS && qr.PrivateRuntimeDataSize == sizeof rt_meta);
+        CHECK((unsigned char)small_rt[0] == 0xCD);
 
-        char got_rt[12] = { 0 }, got_res_drv[8] = { 0 }, got_tot[24] = { 0 };
+        char got_rt[12], got_res_drv[8] = { 0 }, got_tot[24] = { 0 };
+        memset(got_rt, 0xCD, sizeof got_rt);
         qr.pPrivateRuntimeData = got_rt;
         qr.PrivateRuntimeDataSize = sizeof got_rt;
-        CHECK(pQueryRes(&qr) == ST_SUCCESS && memcmp(got_rt, rt_meta, sizeof rt_meta) == 0);
+        CHECK(pQueryRes(&qr) == ST_SUCCESS && qr.PrivateRuntimeDataSize == sizeof rt_meta && (unsigned char)got_rt[0] == 0xCD);
 
         /* D3DKMTOpenResource (v1) & D3DKMTOpenResource2 (v2) */
         KMT_OPENALLOC1 oa1[2] = { { 0 }, { 0 } };
@@ -1754,7 +1767,7 @@ static void test_d3dkmt_objects(void)
         oreq2.TotalPrivateDriverDataBufferSize = sizeof got_tot;
         CHECK(pOpenRes2(&oreq2) == ST_SUCCESS && oreq2.hResource != 0 && oa2[0].hAllocation != 0 && oa2[1].hAllocation != 0);
 
-        /* M4: OpenResource with NULL pTotalPrivateDriverDataBuffer emits 0 PrivateDriverDataSize alongside NULL ptr */
+        /* Win11: OpenResource requires exact runtime/resource/driver buffer sizes when non-zero */
         {
             KMT_OPENALLOC1 oa_null[2] = { { 0 }, { 0 } };
             KMT_OPENRES oreq_null = { 0 };
@@ -1762,11 +1775,7 @@ static void test_d3dkmt_objects(void)
             oreq_null.hGlobalShare = ca.hGlobalShare;
             oreq_null.NumAllocations = 2;
             oreq_null.pOpenAllocationInfo = oa_null;
-            CHECK(pOpenRes1(&oreq_null) == ST_SUCCESS && oreq_null.hResource != 0);
-            CHECK(oa_null[0].pPrivateDriverData == NULL && oa_null[0].PrivateDriverDataSize == 0);
-            CHECK(oa_null[1].pPrivateDriverData == NULL && oa_null[1].PrivateDriverDataSize == 0);
-            KMT_DESTROYALLOC2 da_null = { cd2.hDevice, oreq_null.hResource, NULL, 0, 0 };
-            CHECK(pDestroyAlloc2(&da_null) == ST_SUCCESS);
+            CHECK(pOpenRes1(&oreq_null) == ST_INVALID_PARAMETER && oreq_null.hResource == 0);
         }
 
         KMT_DESTROYALLOC da1 = { cd1.hDevice, ca.hResource, NULL, 0 };
@@ -1824,24 +1833,19 @@ static void test_d3dkmt_objects(void)
         KMT_OPENNT_NAME on = { GENERIC_ALL, &oa, NULL };
         CHECK(pOpenNtName(&on) == ST_SUCCESS && on.hNtHandle != NULL);
 
-        /* QueryResourceInfoFromNtHandle */
-        char qrt[16] = { 0 };
+        /* QueryResourceInfoFromNtHandle (Win11: returns size without writing buffer) */
+        char qrt[16];
+        memset(qrt, 0xCD, sizeof qrt);
         KMT_QRESINFO_NT qn = { cd2.hDevice, on.hNtHandle, qrt, sizeof qrt, 0, 0, 0 };
         CHECK(pQueryResNt(&qn) == ST_SUCCESS && qn.NumAllocations == 1 && qn.PrivateRuntimeDataSize == sizeof res_rt);
-        CHECK(memcmp(qrt, res_rt, sizeof res_rt) == 0);
+        CHECK((unsigned char)qrt[0] == 0xCD);
 
-        /* M3: OpenKeyedMutexFromNtHandle with non-NULL buffer and size == 0 returns ST_BUFFER_TOO_SMALL */
+        /* Win11: OpenKeyedMutexFromNtHandle rejects a resource bundle with STATUS_OBJECT_TYPE_MISMATCH */
         {
-            char tiny_km[4] = { 0 };
-            KMT_OPENKM_NT okm_zero = { on.hNtHandle, 0, tiny_km, 0 };
-            CHECK(pOpenKmNt(&okm_zero) == ST_BUFFER_TOO_SMALL && okm_zero.PrivateRuntimeDataSize == sizeof km_rt && okm_zero.hKeyedMutex == 0);
+            char km_out[12] = { 0 };
+            KMT_OPENKM_NT okm_nt = { on.hNtHandle, 0, km_out, sizeof km_out };
+            CHECK(pOpenKmNt(&okm_nt) == ST_OBJECT_TYPE_MISMATCH && okm_nt.hKeyedMutex == 0);
         }
-
-        /* OpenKeyedMutexFromNtHandle standalone */
-        char km_out[12] = { 0 };
-        KMT_OPENKM_NT okm_nt = { on.hNtHandle, 0, km_out, sizeof km_out };
-        CHECK(pOpenKmNt(&okm_nt) == ST_SUCCESS && okm_nt.hKeyedMutex != 0 && okm_nt.PrivateRuntimeDataSize == sizeof km_rt);
-        CHECK(memcmp(km_out, km_rt, sizeof km_rt) == 0);
 
         /* OpenResourceFromNtHandle opens resource + allocation + keyed mutex + sync object together */
         KMT_OPENALLOC2 oai2 = { 0 };
@@ -1881,10 +1885,10 @@ static void test_d3dkmt_objects(void)
         /* Clean up */
         KMT_DESTROYALLOC2 da1 = { cd1.hDevice, ca.hResource, NULL, 0, 0 };
         KMT_DESTROYALLOC2 da2 = { cd2.hDevice, orn.hResource, NULL, 0, 0 };
-        KMT_DESTROYKM dk1 = { ckm.hKeyedMutex }, dk2 = { okm_nt.hKeyedMutex }, dk3 = { orn.hKeyedMutex };
+        KMT_DESTROYKM dk1 = { ckm.hKeyedMutex }, dk3 = { orn.hKeyedMutex };
         KMT_DESTROYSYNC ds1 = { csy.hSyncObject }, ds2 = { orn.hSyncObject };
         CHECK(pDestroyAlloc2(&da1) == ST_SUCCESS && pDestroyAlloc2(&da2) == ST_SUCCESS);
-        CHECK(pDestroyKm(&dk1) == ST_SUCCESS && pDestroyKm(&dk2) == ST_SUCCESS && pDestroyKm(&dk3) == ST_SUCCESS);
+        CHECK(pDestroyKm(&dk1) == ST_SUCCESS && pDestroyKm(&dk3) == ST_SUCCESS);
         CHECK(pDestroySync(&ds1) == ST_SUCCESS && pDestroySync(&ds2) == ST_SUCCESS);
         CHECK(CloseHandle(on.hNtHandle));
         CHECK(CloseHandle(hBundle));

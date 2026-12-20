@@ -136,9 +136,23 @@ typedef struct {
 } KMT_OPENRES_NT;
 
 typedef struct {
+    UINT hDevice;
+    UINT _pad;
+    UINT Type;
+    UINT Flags;
+    UINT64 Data[8];
+    UINT SharedHandle;
+    UINT _pad2;
+    UINT hSyncObject;
+    UINT _pad3;
+} KMT_CREATESYNC2;
+typedef struct { UINT hSyncObject; } KMT_DESTROYSYNC;
+
+typedef struct {
     kmt_fn pEnum, pCloseAd, pCreateDev, pDestroyDev;
     kmt_fn pCreateKm2, pDestroyKm, pOpenKmNt, pAcqKm2, pRelKm2;
     kmt_fn pCreateAlloc2, pDestroyAlloc2, pOpenResNt;
+    kmt_fn pCreateSync2, pDestroySync;
     kmt_share_fn pShare;
 } KmtApi;
 
@@ -158,10 +172,30 @@ static int load_kmt(KmtApi *k)
     k->pCreateAlloc2  = (kmt_fn)GetProcAddress(g, "D3DKMTCreateAllocation2");
     k->pDestroyAlloc2 = (kmt_fn)GetProcAddress(g, "D3DKMTDestroyAllocation2");
     k->pOpenResNt     = (kmt_fn)GetProcAddress(g, "D3DKMTOpenResourceFromNtHandle");
+    k->pCreateSync2   = (kmt_fn)GetProcAddress(g, "D3DKMTCreateSynchronizationObject2");
+    k->pDestroySync   = (kmt_fn)GetProcAddress(g, "D3DKMTDestroySynchronizationObject");
     k->pShare         = (kmt_share_fn)(void *)GetProcAddress(g, "D3DKMTShareObjects");
     return k->pEnum && k->pCloseAd && k->pCreateDev && k->pDestroyDev &&
            k->pCreateKm2 && k->pDestroyKm && k->pOpenKmNt && k->pAcqKm2 && k->pRelKm2 &&
-           k->pCreateAlloc2 && k->pDestroyAlloc2 && k->pOpenResNt && k->pShare;
+           k->pCreateAlloc2 && k->pDestroyAlloc2 && k->pOpenResNt &&
+           k->pCreateSync2 && k->pDestroySync && k->pShare;
+}
+
+static UINT open_km_from_nt_bundle(const KmtApi *k, UINT hDev, HANDLE hNt, void *km_rt, UINT *km_rt_sz)
+{
+    KMT_OPENALLOC2 oai = { 0 };
+    KMT_OPENRES_NT o = { 0 };
+    o.hDevice = hDev;
+    o.hNtHandle = hNt;
+    o.NumAllocations = 1;
+    o.pOpenAllocationInfo2 = &oai;
+    o.pKeyedMutexPrivateRuntimeData = km_rt;
+    o.KeyedMutexPrivateRuntimeDataSize = km_rt_sz ? *km_rt_sz : 0;
+    if (k->pOpenResNt(&o) != ST_SUCCESS || !o.hKeyedMutex) return 0;
+    if (km_rt_sz) *km_rt_sz = o.KeyedMutexPrivateRuntimeDataSize;
+    if (o.hResource) { KMT_DESTROYALLOC2 da = { hDev, o.hResource, NULL, 0, 0 }; k->pDestroyAlloc2(&da); }
+    if (o.hSyncObject) { KMT_DESTROYSYNC ds = { o.hSyncObject }; k->pDestroySync(&ds); }
+    return o.hKeyedMutex;
 }
 
 static int pipe_write_all(HANDLE h, const void *buf, DWORD len)
@@ -263,10 +297,10 @@ static int run_worker1(HANDLE hBundle, HANDLE hVkMem, HANDLE hRd, HANDLE hWr, ui
     CHECK(k.pCreateDev(&cd) == ST_SUCCESS && cd.hDevice != 0);
     UINT hDev = cd.hDevice;
 
-    /* Open bundled resource + keyed mutex */
+    /* Open bundled resource + keyed mutex + sync (Win11 requires exact PrivateRuntimeDataSize == 12) */
     KMT_OPENALLOC2 oai = { 0 };
     char km_rt[16] = { 0 };
-    char res_rt[16] = { 0 };
+    char res_rt[12] = { 0 };
     KMT_OPENRES_NT ornt = { 0 };
     ornt.hDevice = hDev;
     ornt.hNtHandle = hBundle;
@@ -276,17 +310,16 @@ static int run_worker1(HANDLE hBundle, HANDLE hVkMem, HANDLE hRd, HANDLE hWr, ui
     ornt.PrivateRuntimeDataSize = sizeof res_rt;
     ornt.pKeyedMutexPrivateRuntimeData = km_rt;
     ornt.KeyedMutexPrivateRuntimeDataSize = sizeof km_rt;
-    CHECK(k.pOpenResNt(&ornt) == ST_SUCCESS && ornt.hResource != 0 && ornt.hKeyedMutex != 0);
+    CHECK(k.pOpenResNt(&ornt) == ST_SUCCESS && ornt.hResource != 0 && ornt.hKeyedMutex != 0 && ornt.hSyncObject != 0);
     CHECK(ornt.KeyedMutexPrivateRuntimeDataSize == 16 && memcmp(km_rt, "INIT_SHM_506_00", 16) == 0);
     CHECK(ornt.PrivateRuntimeDataSize == 12 && memcmp(res_rt, "RES_SHM_506", 12) == 0);
     UINT hKm = ornt.hKeyedMutex;
 
-    /* Open standalone keyed mutex transferred via DuplicateHandle */
+    /* Open second keyed mutex bundle transferred via DuplicateHandle */
     char st_rt[16] = { 0 };
-    KMT_OPENKM_NT okm = { hStand, 0, st_rt, sizeof st_rt };
-    CHECK(k.pOpenKmNt(&okm) == ST_SUCCESS && okm.hKeyedMutex != 0);
-    CHECK(okm.PrivateRuntimeDataSize == 16 && memcmp(st_rt, "STND_SHM_506_00", 16) == 0);
-    UINT hStandKm = okm.hKeyedMutex;
+    UINT st_rt_sz = sizeof st_rt;
+    UINT hStandKm = open_km_from_nt_bundle(&k, hDev, hStand, st_rt, &st_rt_sz);
+    CHECK(hStandKm != 0 && st_rt_sz == 16 && memcmp(st_rt, "STND_SHM_506_00", 16) == 0);
 
     /* Step A: Notify parent ready, then block on key 1 */
     CHECK(pipe_send_tag(hWr, "RDY1"));
@@ -337,14 +370,14 @@ static int run_worker1(HANDLE hBundle, HANDLE hVkMem, HANDLE hRd, HANDLE hWr, ui
     /* Step D: Vulkan <-> D3DKMT <-> Vulkan cross-process synchronization */
     CHECK(pipe_expect_tag(hRd, "GOVK"));
     if (hVkMem != NULL) {
-        /* Acquire key 1 (released by parent's Vulkan submit) via D3DKMT */
-        KMT_OPENKM_NT vkm = { hVkMem, 0, NULL, 0 };
-        CHECK(k.pOpenKmNt(&vkm) == ST_SUCCESS && vkm.hKeyedMutex != 0);
-        KMT_ACQKM2 vaq = { vkm.hKeyedMutex, 1, &to5s, 0, NULL, 0 };
+        /* Acquire key 1 (released by parent's Vulkan submit) via D3DKMT (Win11: open NT resource bundle) */
+        UINT hVkKm = open_km_from_nt_bundle(&k, hDev, hVkMem, NULL, NULL);
+        CHECK(hVkKm != 0);
+        KMT_ACQKM2 vaq = { hVkKm, 1, &to5s, 0, NULL, 0 };
         CHECK(k.pAcqKm2(&vaq) == ST_SUCCESS);
-        KMT_RELKM2 vrl = { vkm.hKeyedMutex, 2, 0, NULL, 0 };
+        KMT_RELKM2 vrl = { hVkKm, 2, 0, NULL, 0 };
         CHECK(k.pRelKm2(&vrl) == ST_SUCCESS);
-        KMT_DESTROYKM vdk = { vkm.hKeyedMutex };
+        KMT_DESTROYKM vdk = { hVkKm };
         CHECK(k.pDestroyKm(&vdk) == ST_SUCCESS);
 
         /* Import into Vulkan in child and submit acquire 2 -> release 3 */
@@ -433,10 +466,14 @@ static int run_crash_vk(HANDLE hVkMem, HANDLE hWr)
 {
     KmtApi k;
     CHECK(load_kmt(&k));
-    KMT_OPENKM_NT vkm = { hVkMem, 0, NULL, 0 };
-    CHECK(k.pOpenKmNt(&vkm) == ST_SUCCESS && vkm.hKeyedMutex != 0);
+    KMT_ENUMADAPTERS ea = { 0 };
+    CHECK(k.pEnum(&ea) == ST_SUCCESS && ea.NumAdapters >= 1);
+    KMT_CREATEDEVICE cd = { 0 }; cd.hAdapter = ea.Adapters[0].hAdapter;
+    CHECK(k.pCreateDev(&cd) == ST_SUCCESS && cd.hDevice != 0);
+    UINT hVkKm = open_km_from_nt_bundle(&k, cd.hDevice, hVkMem, NULL, NULL);
+    CHECK(hVkKm != 0);
     LARGE_INTEGER to5s; to5s.QuadPart = -50000000LL;
-    KMT_ACQKM2 aq4 = { vkm.hKeyedMutex, 4, &to5s, 0, NULL, 0 };
+    KMT_ACQKM2 aq4 = { hVkKm, 4, &to5s, 0, NULL, 0 };
     CHECK(k.pAcqKm2(&aq4) == ST_SUCCESS);
     if (fails) TerminateProcess(GetCurrentProcess(), 220u + (UINT)fails);
     CHECK(pipe_send_tag(hWr, "VKH4"));
@@ -449,13 +486,17 @@ static int run_crash_unheld(HANDLE hStand, HANDLE hWr)
 {
     KmtApi k;
     CHECK(load_kmt(&k));
-    KMT_OPENKM_NT okm = { hStand, 0, NULL, 0 };
-    CHECK(k.pOpenKmNt(&okm) == ST_SUCCESS && okm.hKeyedMutex != 0);
+    KMT_ENUMADAPTERS ea = { 0 };
+    CHECK(k.pEnum(&ea) == ST_SUCCESS && ea.NumAdapters >= 1);
+    KMT_CREATEDEVICE cd = { 0 }; cd.hAdapter = ea.Adapters[0].hAdapter;
+    CHECK(k.pCreateDev(&cd) == ST_SUCCESS && cd.hDevice != 0);
+    UINT hStandKm = open_km_from_nt_bundle(&k, cd.hDevice, hStand, NULL, NULL);
+    CHECK(hStandKm != 0);
     /* Notify parent so parent enters INFINITE Acquire(key=14) while mutex is UNHELD at key=13 */
     CHECK(pipe_send_tag(hWr, "UNHR"));
     Sleep(60); /* parent is now sleeping unbounded in Acquire(key=14, pTimeout=NULL) */
     LARGE_INTEGER to5s; to5s.QuadPart = -50000000LL;
-    KMT_ACQKM2 aq13 = { okm.hKeyedMutex, 13, &to5s, 0, NULL, 0 };
+    KMT_ACQKM2 aq13 = { hStandKm, 13, &to5s, 0, NULL, 0 };
     CHECK(k.pAcqKm2(&aq13) == ST_SUCCESS);
     if (fails) TerminateProcess(GetCurrentProcess(), 230u + (UINT)fails);
     TerminateProcess(GetCurrentProcess(), 89);
@@ -516,12 +557,26 @@ int main(int argc, char **argv)
     CHECK(k.pCreateKm2(&ck) == ST_SUCCESS && ck.hKeyedMutex != 0);
     UINT hKm = ck.hKeyedMutex;
 
-    KMT_OA oa_inh = { sizeof(KMT_OA), NULL, NULL, 2 /* OBJ_INHERIT */, NULL, NULL };
-    UINT bundle_objs[2] = { ca.hResource, hKm };
-    HANDLE hBundle = NULL;
-    CHECK(k.pShare(2, bundle_objs, &oa_inh, GENERIC_ALL, &hBundle) == ST_SUCCESS && hBundle != NULL);
+    KMT_CREATESYNC2 cs1 = { 0 };
+    cs1.hDevice = hDev;
+    cs1.Type = 1u /* D3DDDI_SYNCHRONIZATION_MUTEX */;
+    cs1.Flags = 1u /* Shared */ | 2u /* NtSecuritySharing */;
+    CHECK(k.pCreateSync2(&cs1) == ST_SUCCESS && cs1.hSyncObject != 0);
 
-    /* Standalone KeyedMutex2 (non-inheritable; transferred via DuplicateHandle) */
+    KMT_OA oa_inh = { sizeof(KMT_OA), NULL, NULL, 2 /* OBJ_INHERIT */, NULL, NULL };
+    UINT bundle_objs[3] = { ca.hResource, hKm, cs1.hSyncObject };
+    HANDLE hBundle = NULL;
+    CHECK(k.pShare(3, bundle_objs, &oa_inh, GENERIC_ALL, &hBundle) == ST_SUCCESS && hBundle != NULL);
+
+    /* Second KeyedMutex2 bundle (non-inheritable; transferred via DuplicateHandle; Win11 requires [res, km, sync]) */
+    KMT_ALLOCINFO2 ai2_st = { 0 };
+    KMT_CREATEALLOC ca_st = { 0 };
+    ca_st.hDevice = hDev;
+    ca_st.NumAllocations = 1;
+    ca_st.pAllocationInfo2 = &ai2_st;
+    ca_st.Flags = 1u | 2u | 0x40u;
+    CHECK(k.pCreateAlloc2(&ca_st) == ST_SUCCESS && ca_st.hResource != 0);
+
     char st_priv[16] = "STND_SHM_506_00";
     KMT_CREATEKM2 ck_st = { 0 };
     ck_st.InitialValue = 10;
@@ -530,8 +585,16 @@ int main(int argc, char **argv)
     ck_st.Flags = 1u;
     CHECK(k.pCreateKm2(&ck_st) == ST_SUCCESS && ck_st.hKeyedMutex != 0);
     UINT hStandKm = ck_st.hKeyedMutex;
+
+    KMT_CREATESYNC2 cs2 = { 0 };
+    cs2.hDevice = hDev;
+    cs2.Type = 1u /* D3DDDI_SYNCHRONIZATION_MUTEX */;
+    cs2.Flags = 1u | 2u;
+    CHECK(k.pCreateSync2(&cs2) == ST_SUCCESS && cs2.hSyncObject != 0);
+
+    UINT stand_objs[3] = { ca_st.hResource, hStandKm, cs2.hSyncObject };
     HANDLE hStandNt = NULL;
-    CHECK(k.pShare(1, &hStandKm, NULL, GENERIC_ALL, &hStandNt) == ST_SUCCESS && hStandNt != NULL);
+    CHECK(k.pShare(3, stand_objs, NULL, GENERIC_ALL, &hStandNt) == ST_SUCCESS && hStandNt != NULL);
 
     /* Setup Vulkan external memory with VK_KHR_win32_keyed_mutex */
     int has_vk = load_vk_global();
@@ -804,8 +867,13 @@ int main(int argc, char **argv)
     KMT_DESTROYKM dk1 = { hKm }, dk2 = { hStandKm };
     CHECK(k.pDestroyKm(&dk1) == ST_SUCCESS);
     CHECK(k.pDestroyKm(&dk2) == ST_SUCCESS);
+    KMT_DESTROYSYNC ds1 = { cs1.hSyncObject }, ds2 = { cs2.hSyncObject };
+    CHECK(k.pDestroySync(&ds1) == ST_SUCCESS);
+    CHECK(k.pDestroySync(&ds2) == ST_SUCCESS);
     KMT_DESTROYALLOC2 da = { hDev, ca.hResource, NULL, 0, 0 };
     CHECK(k.pDestroyAlloc2(&da) == ST_SUCCESS);
+    KMT_DESTROYALLOC2 da_st = { hDev, ca_st.hResource, NULL, 0, 0 };
+    CHECK(k.pDestroyAlloc2(&da_st) == ST_SUCCESS);
     CloseHandle(hBundle);
     CloseHandle(hStandNt);
     CHECK(k.pDestroyDev(&hDev) == ST_SUCCESS);
