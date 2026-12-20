@@ -1773,8 +1773,24 @@ static BOOL xs_fail(NTSTATUS st)
     tt_set_last_error(st == ST_NOT_SUPPORTED ? ERROR_NOT_SUPPORTED : st == ST_BUFFER_OVERFLOW ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER);
     return FALSE;
 }
-static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return default_xstate_config()->EnabledFeatures; }
-static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & default_xstate_config()->EnabledFeatures; }
+static ULONG64 g_xstate_enabled_features;
+static WINAPI __attribute__((noinline, cold)) ULONG64 init_xstate_enabled_features_ms(void)
+{
+    ULONG64 f = default_xstate_config()->EnabledFeatures;
+    __atomic_store_n(&g_xstate_enabled_features, f, __ATOMIC_RELEASE);
+    return f;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD64 tt_GetEnabledXStateFeatures(void)
+{
+    ULONG64 f = __atomic_load_n(&g_xstate_enabled_features, __ATOMIC_ACQUIRE);
+    return __builtin_expect(f != 0, 1) ? f : init_xstate_enabled_features_ms();
+}
+static WINAPI __attribute__((no_stack_protector)) ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask)
+{
+    ULONG64 f = __atomic_load_n(&g_xstate_enabled_features, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(f == 0, 0)) f = init_xstate_enabled_features_ms();
+    return mask & f;
+}
 /* the buffer: an aligned CONTEXT, its CONTEXT_EX and (CONTEXT_XSTATE) the 64-aligned XSTATE; *len its size */
 static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
 {
@@ -2067,9 +2083,11 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     return ST_SUCCESS;
 }
 
+extern "C" WINAPI void tt_fast_peb_lock_acquire_ms(void);
+extern "C" WINAPI void tt_fast_peb_lock_release_ms(void);
 extern "C" BOOLEAN tt_peb_lock_try_acquire(void) { return tt_fast_peb_lock_try(); }
-static WINAPI void tt_RtlAcquirePebLock(void) { tt_fast_peb_lock_acquire(); }
-static WINAPI void tt_RtlReleasePebLock(void) { tt_fast_peb_lock_release(); }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlAcquirePebLock(void) { tt_fast_peb_lock_acquire_ms(); }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlReleasePebLock(void) { tt_fast_peb_lock_release_ms(); }
 
 struct TEB_ACTIVE_FRAME_ { ULONG Flags; TT_PAD64(p0) TEB_ACTIVE_FRAME_ *Previous; const void *Context; };
 

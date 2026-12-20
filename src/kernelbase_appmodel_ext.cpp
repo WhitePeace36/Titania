@@ -16,6 +16,7 @@
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/sid.h"
 #include "fingerprint.h"
 
 #include <algorithm>
@@ -543,24 +544,7 @@ static bool is_app_package_or_cap_sid_bytes(const BYTE *b, size_t len)
 
 static std::u16string format_sid_u16(const BYTE *b, size_t len)
 {
-    if (!is_sid_bytes_valid(b, len)) return {};
-    uint64_t auth = 0;
-    for (int i = 0; i < 6; i++) auth = (auth << 8) | b[2 + i];
-    char tmp[64];
-    if (auth < 0x100000000ull) snprintf(tmp, sizeof tmp, "S-1-%u", (unsigned)auth);
-    else snprintf(tmp, sizeof tmp, "S-1-0x%llx", (unsigned long long)auth);
-    std::string s = tmp;
-    BYTE count = b[1];
-    for (BYTE i = 0; i < count; i++) {
-        DWORD sub = 0;
-        memcpy(&sub, b + 8 + 4 * i, 4);
-        snprintf(tmp, sizeof tmp, "-%u", (unsigned)sub);
-        s += tmp;
-    }
-    std::u16string out;
-    out.reserve(s.size());
-    for (char c : s) out.push_back((char16_t)(unsigned char)c);
-    return out;
+    return tt_sid_format_u16(b, len);
 }
 
 static std::string sid_bytes_key(const std::vector<BYTE> &v)

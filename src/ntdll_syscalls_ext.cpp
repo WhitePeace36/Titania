@@ -32,6 +32,7 @@
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
 #include "ktm_internal.h"
+#include "etw_int.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -2521,13 +2522,11 @@ static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, UL
 static WINAPI NTSTATUS tt_NtTraceControl(ULONG code, const void *in_buf, ULONG in_len,
                                          void *out_buf, ULONG out_len, ULONG *ret_len)
 {
-    (void)code;
     NTSTATUS st = 0;
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
-    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
-    return ST_OK;
+    return tt_etw_nt_trace_control(code, in_buf, in_len, out_buf, out_len, ret_len);
 }
 
 /* NtTraceEvent: with ETW_NT_FLAGS_TRACE_HEADER (1) Fields is an EVENT_TRACE_HEADER (its Size the whole event) for the

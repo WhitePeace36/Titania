@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "com.h"
 #include "security_internal.h"
+#include "util/sid.h"
 #include <atomic>
 #include <memory>
 #include <new>
@@ -81,13 +82,10 @@ static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 
 static std::u16string ads_sid_to_u16(const BYTE *sid)
 {
-    if (!sid) return {};
-    char *str = tt_sec::sid_string(sid);
-    if (!str) return {};
-    std::u16string out;
-    for (const char *p = str; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
-    free(str);
-    return out;
+    if (!sid || !tt_mem_readable(sid, 8)) return {};
+    size_t sz = tt_sid_byte_len(sid);
+    if (!sz || !tt_mem_readable(sid, sz)) return {};
+    return tt_sid_format_u16(sid, sz);
 }
 
 static bool probe_com_vtable(void *p)

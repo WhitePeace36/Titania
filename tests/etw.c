@@ -379,7 +379,7 @@ static void test_sessions_and_sechost(void)
     CHECK(GetProcAddress(sec, "StopTraceA") && GetProcAddress(sec, "RegisterTraceGuidsA") && GetProcAddress(sec, "RegisterTraceGuidsW"));
     CHECK(GetProcAddress(sec, "UnregisterTraceGuids"));
 
-    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } pr1, pr2, q1, q2;
+    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } pr1, pr2, q1, q2, q3;
     memset(&pr1, 0, sizeof pr1);
     pr1.p.Wnode.BufferSize = sizeof pr1;
     pr1.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
@@ -408,11 +408,12 @@ static void test_sessions_and_sechost(void)
     memset(&q2, 0, sizeof q2); q2.p.Wnode.BufferSize = sizeof q2; q2.p.LoggerNameOffset = sizeof q2.p;
     CHECK(pSecCtlW(0, L"TitaniaSession1", &q2.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS && q2.p.Wnode.HistoricalContext == sh1);
 
-    /* QueryAllTracesW via sechost sees both sessions */
-    EVENT_TRACE_PROPERTIES *qarr[2] = { &q1.p, &q2.p };
+    /* QueryAllTracesW via sechost sees the seeded EventLog-System session + both user sessions */
+    memset(&q3, 0, sizeof q3); q3.p.Wnode.BufferSize = sizeof q3; q3.p.LoggerNameOffset = sizeof q3.p;
+    EVENT_TRACE_PROPERTIES *qarr[3] = { &q1.p, &q2.p, &q3.p };
     ULONG scount = 0;
     CHECK(pSecQAllW(qarr, 1, &scount) == ERROR_MORE_DATA && scount == 1);
-    CHECK(pSecQAllW(qarr, 2, &scount) == ERROR_SUCCESS && scount == 2);
+    CHECK(pSecQAllW(qarr, 3, &scount) == ERROR_SUCCESS && scount == 3);
 
     /* FlushTraceW, UpdateTraceW, TraceSetInformation, TraceQueryInformation */
     CHECK(FlushTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS);

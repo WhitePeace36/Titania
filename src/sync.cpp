@@ -4200,8 +4200,21 @@ extern "C" void tt_fast_peb_lock_relocate(void *dst)
     if (tt_peb) *(void **)(tt_peb + PEB_FastPebLock) = nc;
     if (old && old != &g_fast_peb_lock_fallback) munmap(old, 0x1000);
 }
-extern "C" void tt_fast_peb_lock_acquire(void) { tt_EnterCriticalSection(fast_peb_lock()); }
-extern "C" void tt_fast_peb_lock_release(void) { tt_LeaveCriticalSection(fast_peb_lock()); }
+static WINAPI __attribute__((noinline, cold)) CRITICAL_SECTION *fast_peb_lock_init_ms(void) { return fast_peb_lock(); }
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_fast_peb_lock_acquire_ms(void)
+{
+    CRITICAL_SECTION *p = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = fast_peb_lock_init_ms();
+    tt_EnterCriticalSection(p);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_fast_peb_lock_release_ms(void)
+{
+    CRITICAL_SECTION *p = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = fast_peb_lock_init_ms();
+    tt_LeaveCriticalSection(p);
+}
+extern "C" void tt_fast_peb_lock_acquire(void) { tt_fast_peb_lock_acquire_ms(); }
+extern "C" void tt_fast_peb_lock_release(void) { tt_fast_peb_lock_release_ms(); }
 extern "C" BOOLEAN tt_fast_peb_lock_try(void) { return tt_TryEnterCriticalSection(fast_peb_lock()) ? TRUE : FALSE; }
 
 static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)

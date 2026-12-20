@@ -178,10 +178,10 @@ HANDLE tt_std_handle(int fd)
         /* inheritable, as the std handles a Windows process starts with (console ones, a redirecting parent's): a
          * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
         tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
-        std_handles[fd] = h;
-        std_handles_set[fd] = true;
+        __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
+        __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
     }
-    return std_handles[fd];
+    return __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
 }
 
 /* a child's std handle is the handle it inherited at the parent's value (spawn.cpp), as on Windows */
@@ -190,8 +190,8 @@ void tt_std_handle_adopt(int i, HANDLE h)
     if (i < 0 || i > 2) return;
     {
         tt::ScopedLock l(std_handles_lock);
-        std_handles[i] = h;
-        std_handles_set[i] = true;
+        __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
+        __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     struct stat a, b;
@@ -201,7 +201,7 @@ void tt_std_handle_adopt(int i, HANDLE h)
         __atomic_store_n(&std_host_twin[i], o.get(), __ATOMIC_RELAXED);
 }
 
-static WINAPI HANDLE tt_GetStdHandle(DWORD n)
+static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_slow_ms(DWORD n)
 {
     switch (n) {
     case (DWORD)-10: return tt_std_handle(0);
@@ -211,13 +211,20 @@ static WINAPI HANDLE tt_GetStdHandle(DWORD n)
     tt_set_last_error(ERROR_INVALID_HANDLE);   /* no such std handle (Windows) */
     return INVALID_HANDLE_VALUE;
 }
+static WINAPI __attribute__((no_stack_protector)) HANDLE tt_GetStdHandle(DWORD n)
+{
+    unsigned idx = (unsigned)((DWORD)-10 - n);
+    if (__builtin_expect(idx < 3u && __atomic_load_n(&std_handles_set[idx], __ATOMIC_ACQUIRE), 1))
+        return __atomic_load_n(&std_handles[idx], __ATOMIC_RELAXED);
+    return get_std_handle_slow_ms(n);
+}
 static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
 {
     int i = n == (DWORD)-10 ? 0 : n == (DWORD)-11 ? 1 : n == (DWORD)-12 ? 2 : -1;
     if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(std_handles_lock);
-    std_handles[i] = h;
-    std_handles_set[i] = true;
+    __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
+    __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     return TRUE;
 }
 

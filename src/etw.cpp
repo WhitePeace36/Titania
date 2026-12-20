@@ -483,11 +483,45 @@ struct TraceSessionMeta {
 
 struct TraceSession : TraceSessionMeta {
     bool active;
+    bool system;
     std::vector<ProviderEnable> enables;
     std::deque<BufferedEvent> events;
 };
 TraceSession sessions[MAX_SESSIONS];
 uint32_t session_next_gen;
+bool system_sessions_seeded;
+
+static void ensure_system_sessions_locked()
+{
+    if (system_sessions_seeded) return;
+    system_sessions_seeded = true;
+    TraceSession &s = sessions[0];
+    s.active = true;
+    s.system = true;
+    s.logger_id = 1;
+    s.handle = ((ULONG64)1u << 16) | 1u;
+    if (!session_next_gen) session_next_gen = 1;
+    s.name = "EventLog-System";
+    s.log_file.clear();
+    s.guid = { 0x89401297, 0x2278, 0x436a, { 0x8f, 0x16, 0x3b, 0x5c, 0x91, 0x19, 0x86, 0x31 } };
+    s.buffer_size = 64;
+    s.min_buffers = 2;
+    s.max_buffers = 16;
+    s.max_file_size = 0;
+    s.log_file_mode = ETW_REAL_TIME_MODE;
+    s.flush_timer = 1;
+    s.enable_flags = 0;
+    s.last_enable_flags = 0;
+    s.last_enable_level = 0;
+    s.age_limit = 0;
+    s.client_context = 1;
+    s.events_written = 0;
+    s.buffers_written = 0;
+    s.events_lost = 0;
+    s.start_time = (ULONG64)now_filetime();
+    s.enables.clear();
+    s.events.clear();
+}
 
 struct TraceConsumer {
     bool active;
@@ -652,6 +686,7 @@ static bool enable_matches(const ProviderEnable &e, UCHAR level, ULONGLONG keywo
 
 static TraceSession *find_session_by_handle_locked(ULONG64 h)
 {
+    ensure_system_sessions_locked();
     if (!h) return nullptr;
     USHORT id = (USHORT)(h & 0xFFFFu);
     if (id < 1 || id > MAX_SESSIONS) return nullptr;
@@ -661,6 +696,7 @@ static TraceSession *find_session_by_handle_locked(ULONG64 h)
 
 static TraceSession *find_session_by_name_locked(const std::string &name)
 {
+    ensure_system_sessions_locked();
     if (name.empty()) return nullptr;
     for (ULONG i = 0; i < MAX_SESSIONS; i++)
         if (sessions[i].active && str_ieq(sessions[i].name, name)) return &sessions[i];
@@ -1147,6 +1183,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
     ULONG rc = ERROR_SUCCESS;
     {
         tt::ScopedLock lock(etw_lock);
+        ensure_system_sessions_locked();
         if (find_session_by_name_locked(name_u8)) {
             rc = ERROR_ALREADY_EXISTS;
         } else {
@@ -1161,6 +1198,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
                 do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
                 TraceSession &s = sessions[slot];
                 s.active = true;
+                s.system = false;
                 s.logger_id = (USHORT)(slot + 1);
                 s.handle = ((ULONG64)gen << 16) | s.logger_id;
                 s.name = name_u8;
@@ -1221,6 +1259,7 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : find_session_by_name_locked(name_u8);
         if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
+        if (s->system && code != 0) return ERROR_ACCESS_DENIED;
 
         switch (code) {
         case 0:   /* EVENT_TRACE_CONTROL_QUERY */
@@ -1348,6 +1387,7 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = find_session_by_handle_locked(session_h);
         if (!s) return ERROR_INVALID_HANDLE;
+        if (s->system) return ERROR_ACCESS_DENIED;
 
         if (control == ETW_CTRL_DISABLE) {
             for (auto it = s->enables.begin(); it != s->enables.end(); ++it) {
@@ -1840,26 +1880,28 @@ static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool w
             if (!props[i]) return ERROR_INVALID_PARAMETER;
     }
     tt::ScopedLock lock(etw_lock);
+    ensure_system_sessions_locked();
     if (!count) {
         ULONG active = 0;
         for (ULONG i = 0; i < MAX_SESSIONS; i++)
             if (sessions[i].active) active++;
-        /* Windows always has active system ETW loggers (e.g. EventLog-System), so count == 0 reports >0 + ERROR_MORE_DATA. */
-        *ret = active ? active : 1u;
-        return ERROR_MORE_DATA;
+        *ret = active;
+        return active ? ERROR_MORE_DATA : ERROR_SUCCESS;
     }
     ULONG written = 0, total = 0;
     for (ULONG i = 0; i < MAX_SESSIONS; i++) {
         if (!sessions[i].active) continue;
-        total++;
         if (written < count) {
-            if (ULONG e = trace_props_check(props[written])) { *ret = written; return e; }
-            if (ULONG we = write_session_props(sessions[i], props[written], wide)) {
+            if (trace_props_check(props[written]) != ERROR_SUCCESS) continue;
+            ULONG we = write_session_props(sessions[i], props[written], wide);
+            if (we == ERROR_BAD_LENGTH) continue;
+            if (we != ERROR_SUCCESS) {
                 *ret = written;
                 return we;
             }
             written++;
         }
+        total++;
     }
     *ret = written;
     return total > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
@@ -2510,6 +2552,386 @@ ULONG tt_etw_trace_event_instance(ULONG64 logger, const void *hdr, const void *i
     if (!s) return ERROR_INVALID_HANDLE;
     s->events_written++;
     return ERROR_SUCCESS;
+}
+
+namespace {
+union etw_wli_ustr {
+    UNICODE_STRING us;
+    struct {
+        USHORT  Length;
+        USHORT  MaximumLength;
+        ULONG   Pad;
+        ULONG64 Buffer64;
+    } us64;
+};
+static_assert(sizeof(etw_wli_ustr) == 16, "WMI_LOGGER_INFORMATION UNICODE_STRING slot");
+static_assert(offsetof(UNICODE_STRING, Buffer) == (TT_64 ? 8 : 4), "UNICODE_STRING.Buffer");
+
+struct etw_wmi_logger_info {
+    etw_wnode_header Wnode;
+    ULONG BufferSize;
+    ULONG MinimumBuffers;
+    ULONG MaximumBuffers;
+    ULONG MaximumFileSize;
+    ULONG LogFileMode;
+    ULONG FlushTimer;
+    ULONG EnableFlags;
+    LONG  AgeLimit;
+    ULONG Wow;
+    ULONG Pad0;
+    union {
+        HANDLE  LogFileHandle;
+        ULONG64 LogFileHandle64;
+    };
+    ULONG NumberOfBuffers;
+    ULONG FreeBuffers;
+    ULONG EventsLost;
+    ULONG BuffersWritten;
+    ULONG LogBuffersLost;
+    ULONG RealTimeBuffersLost;
+    union {
+        HANDLE  LoggerThreadId;
+        ULONG64 LoggerThreadId64;
+    };
+    etw_wli_ustr LogFileName;
+    etw_wli_ustr LoggerName;
+};
+static_assert(sizeof(etw_wmi_logger_info) == 160, "WMI_LOGGER_INFORMATION size");
+static_assert(offsetof(etw_wmi_logger_info, LogFileHandle) == 0x58, "WMI_LOGGER_INFORMATION.LogFileHandle");
+static_assert(offsetof(etw_wmi_logger_info, LoggerThreadId) == 0x78, "WMI_LOGGER_INFORMATION.LoggerThreadId");
+static_assert(offsetof(etw_wmi_logger_info, LogFileName) == 0x80, "WMI_LOGGER_INFORMATION.LogFileName");
+static_assert(offsetof(etw_wmi_logger_info, LoggerName) == 0x90, "WMI_LOGGER_INFORMATION.LoggerName");
+
+static NTSTATUS etw_win32_to_ntstatus(ULONG e)
+{
+    switch (e) {
+    case ERROR_SUCCESS:               return 0x00000000u;
+    case ERROR_ACCESS_DENIED:         return 0xC0000022u;
+    case ERROR_BAD_LENGTH:
+    case ERROR_INSUFFICIENT_BUFFER:
+    case ERROR_MORE_DATA:             return 0xC0000023u;
+    case ERROR_ALREADY_EXISTS:        return 0xC0000035u;
+    case ERROR_NOACCESS:              return 0xC0000005u;
+    case ERROR_WMI_INSTANCE_NOT_FOUND:return 0xC0000295u;
+    case ERROR_NO_SYSTEM_RESOURCES:   return 0xC000009Au;
+    default:                          return 0xC000000Du;
+    }
+}
+
+static bool read_wli_unicode(const void *base, ULONG total_len, const etw_wli_ustr &u, std::string &out)
+{
+    out.clear();
+    USHORT len = u.us.Length;
+    if (!len) return true;
+    if ((len & 1) || len > 4096) return false;
+    ULONG64 raw64 = u.us.Buffer ? (ULONG64)(uintptr_t)u.us.Buffer : u.us64.Buffer64;
+    if (!raw64) return false;
+#if !TT_64
+    if (raw64 >> 32) return false;
+#endif
+    uintptr_t raw = (uintptr_t)raw64;
+    const WCHAR *src = nullptr;
+    NTSTATUS pst = 0;
+    if (raw >= sizeof(etw_wmi_logger_info) && raw <= total_len && len <= total_len - raw)
+        src = (const WCHAR *)((const BYTE *)base + raw);
+    else if (tt_probe_read_range((const void *)raw, len, &pst))
+        src = (const WCHAR *)raw;
+    else
+        return false;
+    int chars = (int)(len / sizeof(WCHAR));
+    while (chars > 0 && src[chars - 1] == 0) chars--;
+    if (!chars) return true;
+    char *s = tt_w2u(src, chars);
+    if (!s) return false;
+    out = s;
+    free(s);
+    return true;
+}
+
+static bool write_wli_session(const TraceSessionMeta &s, void *out_buf, ULONG out_len, ULONG *ret_len)
+{
+    if (out_len < sizeof(etw_wmi_logger_info)) return false;
+    etw_wmi_logger_info wli;
+    memcpy(&wli, out_buf, sizeof wli);
+    etw_wli_ustr caller_log = wli.LogFileName;
+    etw_wli_ustr caller_name = wli.LoggerName;
+    memset(&wli, 0, sizeof wli);
+    wli.Wnode.BufferSize = out_len;
+    wli.Wnode.HistoricalContext = s.handle;
+    wli.Wnode.TimeStamp = (LONGLONG)s.start_time;
+    wli.Wnode.Guid = s.guid;
+    wli.Wnode.ClientContext = s.client_context;
+    wli.Wnode.Flags = ETW_WNODE_TRACED_GUID;
+    wli.BufferSize = s.buffer_size;
+    wli.MinimumBuffers = s.min_buffers;
+    wli.MaximumBuffers = s.max_buffers;
+    wli.MaximumFileSize = s.max_file_size;
+    wli.LogFileMode = s.log_file_mode;
+    wli.FlushTimer = s.flush_timer;
+    wli.EnableFlags = s.enable_flags;
+    wli.AgeLimit = s.age_limit;
+    wli.NumberOfBuffers = s.min_buffers ? s.min_buffers : 2;
+    wli.FreeBuffers = wli.NumberOfBuffers;
+    wli.EventsLost = s.events_lost;
+    wli.BuffersWritten = s.buffers_written;
+    wli.LoggerThreadId64 = (ULONG64)(uintptr_t)current_tid();
+
+    uintptr_t hdr_lo = (uintptr_t)out_buf;
+    uintptr_t hdr_hi = hdr_lo + sizeof(etw_wmi_logger_info);
+    ULONG cursor = (ULONG)sizeof(etw_wmi_logger_info);
+    auto set_wli_ustr = [](etw_wli_ustr &dst, USHORT len, USHORT max_len, WCHAR *ptr) {
+        memset(&dst, 0, sizeof dst);
+        dst.us.Length = len;
+        dst.us.MaximumLength = max_len;
+        dst.us.Buffer = ptr;
+#if !TT_64
+        dst.us64.Buffer64 = (ULONG64)(uintptr_t)ptr;
+#endif
+    };
+    auto place_str = [&](const std::string &u8, const etw_wli_ustr &caller_us, etw_wli_ustr &dst_us) -> bool {
+        if (u8.empty()) return true;
+        std::vector<BYTE> enc;
+        encode_prop_string(u8, true, enc);
+        ULONG bytes_no_nul = enc.size() >= 2 ? (ULONG)(enc.size() - 2) : 0;
+        ULONG64 raw64 = caller_us.us.Buffer ? (ULONG64)(uintptr_t)caller_us.us.Buffer : caller_us.us64.Buffer64;
+        bool raw_in_range = raw64 >= 0x10000ull;
+#if !TT_64
+        if (raw64 >> 32) raw_in_range = false;
+#endif
+        if (raw_in_range && caller_us.us.MaximumLength >= enc.size()) {
+            uintptr_t cb_lo = (uintptr_t)raw64;
+            bool no_wrap = enc.size() <= (~(uintptr_t)0) - cb_lo;
+            bool overlaps_hdr = !no_wrap || (cb_lo < hdr_hi && cb_lo + enc.size() > hdr_lo);
+            NTSTATUS pst = 0;
+            if (!overlaps_hdr && tt_probe_write_range((void *)cb_lo, enc.size(), &pst)) {
+                memcpy((void *)cb_lo, enc.data(), enc.size());
+                set_wli_ustr(dst_us, (USHORT)bytes_no_nul, caller_us.us.MaximumLength, (WCHAR *)cb_lo);
+                return true;
+            }
+        }
+        if (cursor <= out_len && enc.size() <= out_len - cursor) {
+            BYTE *dst = (BYTE *)out_buf + cursor;
+            memcpy(dst, enc.data(), enc.size());
+            set_wli_ustr(dst_us, (USHORT)bytes_no_nul, (USHORT)enc.size(), (WCHAR *)dst);
+            cursor += (ULONG)enc.size();
+            return true;
+        }
+        return false;
+    };
+    if (!place_str(s.log_file, caller_log, wli.LogFileName)) return false;
+    if (!place_str(s.name, caller_name, wli.LoggerName)) return false;
+    wli.Wnode.BufferSize = cursor;
+    memcpy(out_buf, &wli, sizeof wli);
+    if (ret_len) memcpy(ret_len, &cursor, sizeof cursor);
+    return true;
+}
+
+static TraceSession *find_session_nt_locked(ULONG64 h, const std::string &name, const GUID &guid)
+{
+    ensure_system_sessions_locked();
+    if (h) {
+        if (TraceSession *s = find_session_by_handle_locked(h)) return s;
+        if (h >= 1 && h <= MAX_SESSIONS && sessions[h - 1].active) return &sessions[h - 1];
+    }
+    if (!name.empty()) {
+        if (TraceSession *s = find_session_by_name_locked(name)) return s;
+    }
+    if (!guid_is_zero(guid)) {
+        for (ULONG i = 0; i < MAX_SESSIONS; i++)
+            if (sessions[i].active && sessions[i].guid == guid) return &sessions[i];
+    }
+    return nullptr;
+}
+}
+
+NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
+                                 void *out_buf, ULONG out_len, ULONG *ret_len)
+{
+    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+    if (code == 0 || code > 46) return 0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    if (code == 42 /* EtwMaxLoggers */) {
+        if (!out_buf || out_len < sizeof(ULONG)) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+        ULONG v = MAX_SESSIONS;
+        memcpy(out_buf, &v, sizeof v);
+        if (ret_len) { ULONG rl = sizeof v; memcpy(ret_len, &rl, sizeof rl); }
+        return 0;
+    }
+    if (code > 6) return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+
+    if (!in_buf || !out_buf) return 0xC000000Du;
+    if (in_len < ETP_SIZE || out_len < ETP_SIZE) return 0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+
+    /* Detect WMI_LOGGER_INFORMATION vs EVENT_TRACE_PROPERTIES layout before mutating out_buf (may alias in_buf). */
+    etw_trace_properties etp;
+    memcpy(&etp, in_buf, sizeof etp);
+    bool etp_has_offsets = (etp.LoggerNameOffset >= ETP_SIZE && etp.LoggerNameOffset < in_len) ||
+                           (etp.LogFileNameOffset >= ETP_SIZE && etp.LogFileNameOffset < in_len);
+    bool wli_has_names = false;
+    etw_wmi_logger_info wli_in = {};
+    if (in_len >= sizeof(etw_wmi_logger_info)) {
+        memcpy(&wli_in, in_buf, sizeof wli_in);
+        wli_has_names = (wli_in.LoggerName.us.Length != 0 || wli_in.LogFileName.us.Length != 0);
+    }
+    bool use_wli = (in_len >= sizeof(etw_wmi_logger_info) && out_len >= sizeof(etw_wmi_logger_info) &&
+                    (wli_has_names || !etp_has_offsets));
+
+    etw_wnode_header wnode = etp.Wnode;
+    ULONG cfg_bufsz = etp.BufferSize;
+    ULONG cfg_minb = etp.MinimumBuffers;
+    ULONG cfg_maxb = etp.MaximumBuffers;
+    ULONG cfg_maxfsz = etp.MaximumFileSize;
+    ULONG cfg_mode = etp.LogFileMode;
+    ULONG cfg_flush = etp.FlushTimer;
+    ULONG cfg_flags = etp.EnableFlags;
+    LONG  cfg_age = etp.AgeLimit;
+    std::string name_u8, log_file;
+
+    if (use_wli) {
+        if (!read_wli_unicode(in_buf, in_len, wli_in.LoggerName, name_u8)) return 0xC0000005u;
+        if (!read_wli_unicode(in_buf, in_len, wli_in.LogFileName, log_file)) return 0xC0000005u;
+    } else {
+        ULONG total_sz = (etp.Wnode.BufferSize >= ETP_SIZE && etp.Wnode.BufferSize <= in_len) ? etp.Wnode.BufferSize : in_len;
+        bool ok = true;
+        name_u8 = read_prop_string(in_buf, total_sz, etp.LoggerNameOffset, true, &ok);
+        if (!ok) return 0xC0000005u;
+        log_file = read_prop_string(in_buf, total_sz, etp.LogFileNameOffset, true, &ok);
+        if (!ok) return 0xC0000005u;
+    }
+
+    auto write_out = [&](const TraceSessionMeta &meta) -> NTSTATUS {
+        if (use_wli) {
+            return write_wli_session(meta, out_buf, out_len, ret_len) ? 0u : 0xC0000023u;
+        }
+        etw_trace_properties tmp;
+        memcpy(&tmp, out_buf, sizeof tmp);
+        if (tmp.Wnode.BufferSize < ETP_SIZE || tmp.Wnode.BufferSize > out_len) {
+            tmp.Wnode.BufferSize = out_len;
+            memcpy(out_buf, &tmp, sizeof tmp);
+        }
+        ULONG we = write_session_props(meta, out_buf, true);
+        if (we != ERROR_SUCCESS) return etw_win32_to_ntstatus(we);
+        if (ret_len) { ULONG rl = tmp.Wnode.BufferSize; memcpy(ret_len, &rl, sizeof rl); }
+        return 0;
+    };
+
+    std::vector<PendingCallback> disable_cbs;
+    NTSTATUS st = 0;
+    {
+        tt::ScopedLock lock(etw_lock);
+        ensure_system_sessions_locked();
+        if (code == 1 /* EtwStartLoggerCode */) {
+            if (name_u8.empty()) return 0xC000000Du;
+            if ((cfg_mode & 0x3u) == 0x3u) return 0xC000000Du;
+            if (find_session_by_name_locked(name_u8)) return 0xC0000035u;
+            ULONG slot = MAX_SESSIONS;
+            for (ULONG i = 0; i < MAX_SESSIONS; i++)
+                if (!sessions[i].active) { slot = i; break; }
+            if (slot == MAX_SESSIONS) return 0xC000009Au;
+            uint32_t gen;
+            do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
+            TraceSession &s = sessions[slot];
+            s.active = true;
+            s.system = false;
+            s.logger_id = (USHORT)(slot + 1);
+            s.handle = ((ULONG64)gen << 16) | s.logger_id;
+            s.name = name_u8;
+            s.log_file = log_file;
+            s.guid = guid_is_zero(wnode.Guid) ? [&] { GUID g; new_unique_guid(&g); return g; }() : wnode.Guid;
+            ULONG bsz = cfg_bufsz ? cfg_bufsz : 64;
+            if (bsz > 1024) bsz = 1024;
+            s.buffer_size = bsz;
+            s.min_buffers = cfg_minb ? cfg_minb : 2;
+            s.max_buffers = cfg_maxb >= s.min_buffers ? cfg_maxb : s.min_buffers + 20;
+            s.max_file_size = cfg_maxfsz;
+            s.log_file_mode = cfg_mode;
+            s.flush_timer = cfg_flush;
+            s.enable_flags = cfg_flags;
+            s.last_enable_flags = cfg_flags;
+            s.last_enable_level = 0;
+            s.age_limit = cfg_age;
+            s.client_context = wnode.ClientContext ? wnode.ClientContext : 1;
+            s.events_written = 0;
+            s.buffers_written = 0;
+            s.events_lost = 0;
+            s.start_time = (ULONG64)now_filetime();
+            s.enables.clear();
+            s.events.clear();
+            st = write_out(s);
+            if (st != 0) s.active = false;
+        } else {
+            TraceSession *s = find_session_nt_locked(wnode.HistoricalContext, name_u8, wnode.Guid);
+            if (!s) return 0xC0000295u; /* STATUS_WMI_INSTANCE_NOT_FOUND */
+            if (s->system && code != 3) return 0xC0000022u; /* STATUS_ACCESS_DENIED */
+            switch (code) {
+            case 2: { /* EtwStopLoggerCode */
+                st = write_out(*s);
+                if (st != 0) break;
+                std::vector<ProviderEnable> old_enables = std::move(s->enables);
+                ULONG64 sh = s->handle;
+                if (!s->events.empty()) {
+                    for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
+                        if (consumers[i].active && consumers[i].session_handle == sh &&
+                            !__atomic_load_n(&consumers[i].closing, __ATOMIC_ACQUIRE)) {
+                            for (const auto &ev : s->events) {
+                                if (consumers[i].final_events.size() < MAX_BUFFERED_EVENTS)
+                                    consumers[i].final_events.push_back(ev);
+                            }
+                        }
+                    }
+                }
+                s->active = false;
+                s->enables.clear();
+                s->events.clear();
+                pthread_cond_broadcast(&etw_trace_cv);
+                for (const auto &e : old_enables) {
+                    refresh_provider_enables_locked(e.provider_guid);
+                    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+                        if (providers[i].tag && providers[i].guid == e.provider_guid && providers[i].callback) {
+                            PendingCallback pc = {};
+                            pc.slot_idx = i;
+                            pc.slot_tag = providers[i].tag;
+                            pc.provider_guid = e.provider_guid;
+                            pc.source_id = e.source_id;
+                            pc.control = ETW_CTRL_DISABLE;
+                            pc.session_handle = sh;
+                            disable_cbs.push_back(pc);
+                        }
+                    }
+                }
+                break;
+            }
+            case 3: /* EtwQueryLoggerCode */
+                st = write_out(*s);
+                break;
+            case 4: { /* EtwUpdateLoggerCode */
+                TraceSessionMeta updated = *s;
+                updated.enable_flags = cfg_flags;
+                if (cfg_flush) updated.flush_timer = cfg_flush;
+                if (cfg_maxb) updated.max_buffers = cfg_maxb;
+                if (cfg_mode) updated.log_file_mode = cfg_mode;
+                if (!log_file.empty()) updated.log_file = log_file;
+                st = write_out(updated);
+                if (st == 0) {
+                    s->enable_flags = updated.enable_flags;
+                    s->flush_timer = updated.flush_timer;
+                    s->max_buffers = updated.max_buffers;
+                    s->log_file_mode = updated.log_file_mode;
+                    s->log_file = std::move(updated.log_file);
+                }
+                break;
+            }
+            case 5: /* EtwFlushLoggerCode */
+                if (!s->events.empty()) s->buffers_written++;
+                st = write_out(*s);
+                break;
+            case 6: /* EtwIncrementLoggerFile */
+                st = write_out(*s);
+                break;
+            }
+        }
+    }
+    if (!disable_cbs.empty()) invoke_callbacks(disable_cbs);
+    return st;
 }
 static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst, void *parent)
 {

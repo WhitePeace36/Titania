@@ -6,6 +6,7 @@
 #include "fingerprint.h"
 #include "util/filetime.h"
 #include "util/dos_wild.h"
+#include "util/sid.h"
 #include "nt_internal.h"
 #include "codepage.h"
 #include "nls.h"
@@ -1113,17 +1114,14 @@ static WINAPI NTSTATUS tt_RtlStringFromGUIDEx(const void *guid, UNICODE_STRING *
 static WINAPI NTSTATUS tt_RtlLengthSidAsUnicodeString(const void *sid, ULONG *len_bytes)
 {
     if (!sid || !len_bytes) return ST_INVALID_PARAMETER;
-    const uint8_t *b = (const uint8_t *)sid;
-    if (b[0] != 1 || b[1] > 15) return (NTSTATUS)0xC0000078;
-    uint64_t auth = 0;
-    for (int i = 0; i < 6; i++) auth = (auth << 8) | b[2 + i];
+    if (!tt_mem_readable(sid, 8)) return ST_ACCESS_VIOLATION;
+    size_t sz = tt_sid_byte_len(sid);
+    if (!sz) return (NTSTATUS)0xC0000078;
+    if (!tt_mem_readable(sid, sz) || !tt_mem_writable(len_bytes, sizeof *len_bytes))
+        return ST_ACCESS_VIOLATION;
     char tmp[256];
-    int n = snprintf(tmp, sizeof tmp, "S-1-%llu", (unsigned long long)auth);
-    for (int i = 0; i < b[1] && n < 240; i++) {
-        uint32_t sub = 0;
-        memcpy(&sub, b + 8 + i * 4, 4);
-        n += snprintf(tmp + n, sizeof(tmp) - (size_t)n, "-%u", sub);
-    }
+    int n = tt_sid_format_a(sid, tmp, sizeof tmp);
+    if (n < 0) return (NTSTATUS)0xC0000078;
     *len_bytes = (ULONG)(n * 2);
     return ST_SUCCESS;
 }

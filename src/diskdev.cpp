@@ -94,6 +94,30 @@ std::vector<uint8_t> adapter_descriptor(const tt_fp::disk &d)
     b[30] = d.nvme ? 1 : 0;           /* SrbType: STORAGE_REQUEST_BLOCK under storport (NVMe) */
     return b;
 }
+std::vector<uint8_t> alignment_descriptor(const tt_fp::disk &d)
+{
+    uint32_t logical = d.sector ? d.sector : 512u;
+    uint32_t physical = logical;
+    std::string pbs = tt_fp::read_line("/sys/block/" + d.name + "/queue/physical_block_size");
+    if (!pbs.empty()) {
+        unsigned long v = strtoul(pbs.c_str(), nullptr, 10);
+        if (v >= logical && v <= 65536u && (v & (v - 1)) == 0) physical = (uint32_t)v;
+    }
+    std::vector<uint8_t> b(28, 0);    /* STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR */
+    put32(b.data(), 0, 28); put32(b.data(), 4, 28);
+    put32(b.data(), 16, logical);     /* BytesPerLogicalSector */
+    put32(b.data(), 20, physical);    /* BytesPerPhysicalSector */
+    return b;
+}
+std::vector<uint8_t> seek_penalty_descriptor(const tt_fp::disk &d)
+{
+    std::string rot = tt_fp::read_line("/sys/block/" + d.name + "/queue/rotational");
+    uint8_t penalty = (!rot.empty() && rot[0] == '1') ? 1 : 0;
+    std::vector<uint8_t> b(12, 0);    /* DEVICE_SEEK_PENALTY_DESCRIPTOR */
+    put32(b.data(), 0, 12); put32(b.data(), 4, 12);
+    b[8] = penalty;                   /* IncursSeekPenalty */
+    return b;
+}
 /* STORAGE_DEVICE_ID_DESCRIPTOR: the SCSI device identification page (VPD 0x83, which libata builds for SATA disks
  * too) as Windows' class driver passes it on; NVMe: the namespace's NGUID, else its EUI-64 (the NVM Express SCSI
  * translation's EUI-64 designator); none: not supported */
@@ -236,6 +260,8 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
             if (prop == 0) { b = device_descriptor(*d); have = true; }
             else if (prop == 1) { b = adapter_descriptor(*d); have = true; }
             else if (prop == 2) have = device_ids(*d, &b);
+            else if (prop == 6) { b = alignment_descriptor(*d); have = true; }
+            else if (prop == 7) { b = seek_penalty_descriptor(*d); have = true; }
             if (!have) err = E_NOT_SUPPORTED;
             else if (type == 1) n = 0;   /* PropertyExistsQuery: it exists */
             else if (!out || outl < 8) err = E_INSUFFICIENT_BUFFER;   /* not even STORAGE_DESCRIPTOR_HEADER */
@@ -306,6 +332,23 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
             put64(ob, 80, total_c > 4 ? 4 : 0);
             put64(ob, 88, total_c / 8);
             n = 96;
+        }
+    } else if (code == 0x4D0000) {   /* IOCTL_MOUNTDEV_QUERY_UNIQUE_ID */
+        if (!volume) err = E_INVALID_FUNCTION;
+        else if (!out || outl < 4) err = E_INVALID_PARAMETER;   /* < sizeof(MOUNTDEV_UNIQUE_ID) */
+        else {
+            std::string uid = tt_fp::claim_mounted_device((char)which, tt_fp::new_mounted_device());
+            if (uid.empty()) {
+                uint64_t h0 = tt_fp::fnv(tt_fp::nt_volume((char)which) + ":uid0");
+                uint64_t h1 = tt_fp::fnv(tt_fp::nt_volume((char)which) + ":uid1");
+                uid.resize(16);
+                memcpy(&uid[0], &h0, 8);
+                memcpy(&uid[8], &h1, 8);
+            }
+            uint16_t ulen = (uint16_t)uid.size();
+            memcpy(ob, &ulen, 2);
+            if (outl < (DWORD)(2 + ulen)) { ob[2] = ob[3] = 0; n = 4; err = E_MORE_DATA; }
+            else { memcpy(ob + 2, uid.data(), ulen); n = (DWORD)(2 + ulen); }
         }
     } else if (code == 0x4D0008) {   /* IOCTL_MOUNTDEV_QUERY_DEVICE_NAME */
         if (!volume) err = E_INVALID_FUNCTION;

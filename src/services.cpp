@@ -1510,28 +1510,47 @@ static DWORD start_host(int g, int fd, bool *failed)
 /* host g's pid, started when none runs; wait: up to 1 s for another process's start */
 static DWORD host_pid(int g, bool wait)
 {
-    /* services.exe's and the groups' (that order: a group's start asks for services.exe under the groups') */
+    /* services.exe's and the groups' (that order: a group's start asks for services.exe without holding mu[1]) */
     static pthread_mutex_t mu[2] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER };
-    static DWORD pid[NBUILTIN + 1]; static uint64_t start[NBUILTIN + 1], retry_at[NBUILTIN + 1]; static bool failed[2];   /* services.exe's, svchost.exe's */
-    const int i = g + 1;
-    tt::ScopedLock l(mu[g >= 0]);
-    if (pid[i] && start[i] && tt_proc_start((pid_t)pid[i]) == start[i]) return pid[i];
-    /* (no retry from a process whose start failed: no program to run) */
-    if (failed[g >= 0] || !tt_prefix) return 0;
-    /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
-     * EnumServicesStatusEx asks once per service (rev-829) */
-    if (tt_monotonic_100ns() < retry_at[i]) return 0;
-    int fd = open_lock(host_file(g, ".lock"));
-    if (fd < 0) return 0;
-    DWORD got = 0;
-    for (int k = 0; k < (wait ? 100 : 1); k++) {   /* another process may be starting it: its pid file comes right after the lock */
-        if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &failed[g >= 0]); break; }
-        if ((got = host_listed(g)) || !wait) break;
-        usleep(10000);
+    static pthread_cond_t cv[2] = { PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
+    static DWORD pid[NBUILTIN + 1];
+    static uint64_t start[NBUILTIN + 1], retry_at[NBUILTIN + 1];
+    static bool starting[NBUILTIN + 1], failed[2];   /* services.exe's, svchost.exe's */
+    const int i = g + 1, b = g >= 0;
+    {
+        tt::ScopedLock l(mu[b]);
+        for (;;) {
+            if (pid[i] && start[i] && tt_proc_start((pid_t)pid[i]) == start[i]) return pid[i];
+            /* (no retry from a process whose start failed: no program to run) */
+            if (failed[b] || !tt_prefix) return 0;
+            /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
+             * EnumServicesStatusEx asks once per service (rev-829) */
+            if (tt_monotonic_100ns() < retry_at[i]) return 0;
+            if (!starting[i]) { starting[i] = true; break; }
+            if (!wait) return 0;
+            pthread_cond_wait(&cv[b], &mu[b]);
+        }
     }
-    close(fd);   /* (the host's descriptor keeps the lock) */
-    pid[i] = got; start[i] = got ? tt_proc_start((pid_t)got) : 0;
-    if (!got && wait) retry_at[i] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+    DWORD got = 0;
+    bool local_failed = false;
+    int fd = open_lock(host_file(g, ".lock"));
+    if (fd >= 0) {
+        for (int k = 0; k < (wait ? 100 : 1); k++) {   /* another process may be starting it: its pid file comes right after the lock */
+            if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &local_failed); break; }
+            if ((got = host_listed(g)) || !wait) break;
+            usleep(10000);
+        }
+        close(fd);   /* (the host's descriptor keeps the lock) */
+    }
+    uint64_t st = got ? tt_proc_start((pid_t)got) : 0;
+    {
+        tt::ScopedLock l(mu[b]);
+        if (local_failed) failed[b] = true;
+        pid[i] = got; start[i] = st;
+        if (!got && wait) retry_at[i] = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
+        starting[i] = false;
+        pthread_cond_broadcast(&cv[b]);
+    }
     return got;
 }
 static DWORD shared_host_pid(const char *group_cmd, bool wait)

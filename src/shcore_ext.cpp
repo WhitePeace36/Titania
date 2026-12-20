@@ -631,7 +631,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 struct RandomAccessStreamObj;
 
 struct SharedMutex {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     SharedMutex() = default;
     ~SharedMutex() { pthread_mutex_destroy(&mu); }
     SharedMutex(const SharedMutex &) = delete;

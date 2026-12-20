@@ -2065,13 +2065,19 @@ int dr_open(pid_t tid, uint64_t addr, unsigned rw, unsigned len, int idx)
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
+    uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
     uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
-    uint32_t dr7 = (uint32_t)c->Dr7;
+    for (int i = 0; i < 4; i++) if (dr[i] > max_user) dr[i] = 0;
+    /* Win11 KxSanitizeContext: strip reserved DR7 bits (10..15 incl. GD=0x2000) and non-writable DR6 bits.
+     * User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. */
+    uint32_t dr7 = (uint32_t)c->Dr7 & ~0xFC00u;
+    uint32_t dr6 = (uint32_t)c->Dr6 & 0xF00Fu;
+    if (!(dr7 & 0x55u)) { dr7 = 0; dr6 = 0; }
     for (int i = 0; i < 4; i++) {
-        bool on = (dr7 >> (2 * i)) & 3;
+        bool on = (dr7 >> (2 * i)) & 1;
         unsigned rw = (dr7 >> (16 + 4 * i)) & 3, len = (dr7 >> (18 + 4 * i)) & 3;
         uint32_t old7 = t->dr7;
-        bool was = (old7 >> (2 * i)) & 3;
+        bool was = (old7 >> (2 * i)) & 1;
         bool same = was == on && t->dr[i] == dr[i] && ((old7 >> (16 + 4 * i)) & 15) == ((dr7 >> (16 + 4 * i)) & 15);
         if (same && (!on || __atomic_load_n(&t->dr_fd1[i], __ATOMIC_ACQUIRE))) continue;
         /* the descriptors change hands atomically: the thread itself (tt_dr_restore) and a SetThreadContext of
@@ -2085,12 +2091,16 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
     }
     for (int i = 0; i < 4; i++) t->dr[i] = dr[i];
     t->dr7 = dr7;
-    t->dr6 = (uint32_t)c->Dr6;
+    t->dr6 = dr6;
 }
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {
     c->Dr0 = t->dr[0]; c->Dr1 = t->dr[1]; c->Dr2 = t->dr[2]; c->Dr3 = t->dr[3];
-    c->Dr6 = t->dr6; c->Dr7 = t->dr7;
+    if (t->dr7 & 0x55u) {
+        c->Dr6 = t->dr6; c->Dr7 = t->dr7;
+    } else {
+        c->Dr6 = 0; c->Dr7 = 0;
+    }
 #ifdef __x86_64__
     c->DebugControl = 0;
     c->LastBranchToRip = 0;
@@ -2117,7 +2127,7 @@ void tt_dr_trap(CONTEXT *c, const void *siginfo)
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
      * of a thread without breakpoints reports Dr6 0, no BS (oracle) */
-    if (t) { t->dr6 = (t->dr7 & 0xFFu) ? dr6 : 0; tt_dr_get(t, c); }
+    if (t) { t->dr6 = (t->dr7 & 0x55u) ? dr6 : 0; tt_dr_get(t, c); }
     else {
         c->Dr6 = dr6;
 #ifdef __x86_64__

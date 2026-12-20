@@ -44,6 +44,7 @@ extern int tt_process_is_32bit(HANDLE h);
 
 
 void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);
+void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_out);
 
 namespace {
 
@@ -70,15 +71,6 @@ const char *meminfo_path()
     if (__atomic_compare_exchange_n(&path, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return want;
     free(own);
     return expected;
-}
-unsigned long long file_counter(const char *path, const char *key)
-{
-    FILE *f = fopen(path, "re");
-    if (!f) return 0;
-    char line[512]; unsigned long long v = 0; size_t n = strlen(key);
-    while (fgets(line, sizeof line, f)) if (!strncmp(line, key, n) && line[n] == ' ') { v = strtoull(line + n + 1, NULL, 10); break; }
-    fclose(f);
-    return v;
 }
 bool read_line(const char *path, char *out, size_t n)
 {
@@ -149,12 +141,16 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     if (ret) memcpy(ret, &size, sizeof size);
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, size);
-    {   /* IdleTime: the sum GetSystemTimes and SystemProcessorPerformanceInformation report */
+    unsigned long long ctxt = 0;
+    {   /* IdleTime: the sum GetSystemTimes and SystemProcessorPerformanceInformation report; single /proc/stat read with ctxt */
         int n = tt_ncpus();
-        std::vector<tt_cpu_time> c((size_t)(n > 0 ? n : 1));
-        tt_cpu_times(c.data(), n);
+        tt_cpu_time c_stk[64];
+        std::vector<tt_cpu_time> c_heap;
+        tt_cpu_time *cp = c_stk;
+        if (n > 64) { c_heap.resize((size_t)n); cp = c_heap.data(); }
+        tt_cpu_times_with_ctxt(cp, n, &ctxt);
         uint64_t idle = 0;
-        for (int i = 0; i < n; i++) idle += c[(size_t)i].idle;
+        for (int i = 0; i < n; i++) idle += cp[i].idle;
         tt_wr64_le(b, idle);
     }
     tt_mem mem; tt_mem_snapshot(&mem);   /* one sample, the values GlobalMemoryStatusEx reports */
@@ -166,12 +162,22 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
     while (commit > p && !__atomic_compare_exchange_n(&peak, &p, commit, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     tt_wr32_le(b + 32 + 6 * 4, commit > p ? commit : p);                           /* PeakCommitment */
-    tt_wr32_le(b + 32 + 7 * 4, (ULONG)file_counter("/proc/vmstat", "pgfault"));    /* PageFaults */
-    ULONG maj = (ULONG)file_counter("/proc/vmstat", "pgmajfault");
+    unsigned long long pgfault = 0, pgmajfault = 0;
+    if (FILE *f = fopen("/proc/vmstat", "re")) {
+        char line[128];
+        int got = 0;
+        while (got < 2 && fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "pgfault ", 8)) { pgfault = strtoull(line + 8, NULL, 10); got++; }
+            else if (!strncmp(line, "pgmajfault ", 11)) { pgmajfault = strtoull(line + 11, NULL, 10); got++; }
+        }
+        fclose(f);
+    }
+    tt_wr32_le(b + 32 + 7 * 4, (ULONG)pgfault);                                    /* PageFaults */
+    ULONG maj = (ULONG)pgmajfault;
     tt_wr32_le(b + 32 + 12 * 4, maj);                                              /* PagesRead */
     tt_wr32_le(b + 32 + 13 * 4, maj);                                              /* PageReadIos */
     tt_wr32_le(b + 32 + 21 * 4, (ULONG)(mem.nonpaged_kb / 4));                     /* NonPagedPoolUsage (pages) */
-    tt_wr32_le(b + 32 + 66 * 4, (ULONG)file_counter("/proc/stat", "ctxt"));        /* ContextSwitches (offset 296) */
+    tt_wr32_le(b + 32 + 66 * 4, (ULONG)ctxt);                                      /* ContextSwitches (offset 296) */
     return ST_SUCCESS;
 }
 

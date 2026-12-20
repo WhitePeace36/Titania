@@ -1671,12 +1671,43 @@ static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 }
 
 /* RtlPcToFileHeader / RtlImageNtHeader / RtlImageNtHeaderEx */
-static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
+static WINAPI __attribute__((noinline, cold)) PVOID rtl_pc_to_file_header_slow_ms(PVOID pc, PVOID *base, void *caller)
 {
     void *b = module_base_by_addr(pc);
-    if (tt_debug && !b) tt_trace_builtin_probe("RtlPcToFileHeader", pc, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug && !b, 0))
+        tt_trace_builtin_probe("RtlPcToFileHeader", pc, caller);
     if (base) *base = b;
     return b;
+}
+static WINAPI __attribute__((no_stack_protector)) PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
+{
+    if (__builtin_expect(pc != NULL, 1)) {
+        uintptr_t a = (uintptr_t)pc;
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(t != NULL && (s & 1u) == 0, 1)) {
+                unsigned lo = 0, hi = __atomic_load_n(&t->n, __ATOMIC_RELAXED);
+                if (hi > t->cap) hi = t->cap;
+                while (lo < hi) {
+                    unsigned mid = lo + (hi - lo) / 2;
+                    if (__atomic_load_n(&t->r[mid].base, __ATOMIC_RELAXED) <= a) lo = mid + 1;
+                    else hi = mid;
+                }
+                uintptr_t found = 0;
+                if (lo) {
+                    uintptr_t mbase = __atomic_load_n(&t->r[lo - 1].base, __ATOMIC_RELAXED);
+                    uintptr_t mend  = __atomic_load_n(&t->r[lo - 1].end, __ATOMIC_RELAXED);
+                    if (a < mend) found = mbase;
+                }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__builtin_expect(__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s && found != 0, 1)) {
+                    void *b = (void *)found;
+                    if (base) *base = b;
+                    return b;
+                }
+        }
+    }
+    return rtl_pc_to_file_header_slow_ms(pc, base, __builtin_return_address(0));
 }
 static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out)
 {

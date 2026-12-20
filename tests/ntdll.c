@@ -711,7 +711,10 @@ static void test_sections(void)
     if (ef != INVALID_HANDLE_VALUE) CloseHandle(ef);
     CloseHandle(s);
     CHECK(pMapViewOfFileExNuma(NULL, FILE_MAP_READ, 0, 0, 0, NULL, 5) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0x1000, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* Win11 26100 desktop (non-AppContainer) allows PAGE_EXECUTE_READWRITE in CreateFileMappingFromApp. */
+    s = pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0x1000, NULL);
+    CHECK(s != NULL);
+    if (s) CloseHandle(s);
     s = pCreateFileMappingFromApp(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0x1000, NULL);
     CHECK(s != NULL);
     /* MapViewOfFile3 / NtMapViewOfSectionEx take no alignment requirement, any value is invalid (Windows, ntdll

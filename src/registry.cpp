@@ -94,7 +94,6 @@ bool tt_reg_checks;
 /* security_objects.cpp: a key's access check from its descriptor chain (tt_key_sd_chain) */
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
 bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn);
-char *tt_user_sid_string(void);          /* security.cpp, malloc'd */
 std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type);   /* pdh.cpp */
 bool tt_audio_ensure_mmdevices_registry();   /* audio.cpp: the audio endpoint store, once per process */
 bool tt_devenum_ensure_pnp_registry();       /* devenum.cpp: on-demand PnP Enum\* seeding, once per process */
@@ -2467,9 +2466,7 @@ void ensure_loaded()
     __atomic_store_n(&reg.loaded, true, __ATOMIC_RELEASE);
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.hive = 1;
-    char *sid_u8 = tt_user_sid_string();
-    u16 user_sid_w = utf16(sid_u8 && *sid_u8 ? sid_u8 : "S-1-5-21-0-0-0-1000");
-    free(sid_u8);
+    u16 user_sid_w = utf16(tt_fp::user_sid_string());
     reg.loading = true;
     reg.default_user = walk(&reg.users, u".DEFAULT", true);
     reg.default_user->hive = 1;

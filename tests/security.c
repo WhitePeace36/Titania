@@ -807,10 +807,10 @@ static void test_etw(void)
     CHECK(StopTraceA(0, "TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
     CHECK(FlushTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
     CHECK(UpdateTraceW(0, L"TitaniaTest", pp) == ERROR_WMI_INSTANCE_NOT_FOUND);
-    /* QueryAllTraces lists no session */
-    CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_SUCCESS && n == 0);
-    n = 77; CHECK(QueryAllTracesA(arr, 1, &n) == ERROR_SUCCESS && n == 0);
-    CHECK(QueryAllTracesW(arr, 0, &n) == ERROR_MORE_DATA && n > 0);
+    /* QueryAllTraces lists the seeded system session (EventLog-System) */
+    CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_SUCCESS && n == 1);
+    n = 77; CHECK(QueryAllTracesA(arr, 1, &n) == ERROR_SUCCESS && n == 1);
+    CHECK(QueryAllTracesW(arr, 0, &n) == ERROR_MORE_DATA && n == 1);
     CHECK(QueryAllTracesW(NULL, 2, &n) == ERROR_INVALID_PARAMETER);
     CHECK(QueryAllTracesW(arr, 2, NULL) == ERROR_INVALID_PARAMETER);
     arr[1] = NULL; CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_INVALID_PARAMETER);

@@ -5162,3 +5162,25 @@ src/ws2_32_internal.h     ^wave_1310_net_crypto_conformance\b
 # wave_1311: Win11 26100 d3d10:effect & d3d10_1 conformance burn-down
 tests/wave_1311_d3d_vulkan_conformance.c ^wave_1311_d3d_vulkan_conformance\b
 src/d3d10.cpp             ^(d3d10|wave_855|wave_928|wave_1012_audit15_18|wave_1144_sweep96_asn1_etw_dcomp|wave_1163_p1_core_net_gfx_stubs|wave_1180_s98_winrt_storage_d3d|wave_1311_d3d_vulkan_conformance)\b
+src/kernel32_sysinfo.cpp  ^(wave_1307_ntdll_conformance|wave_1312_track1_pass2_audit)\b
+# wave_1312: Track 1 Pass-2 audit fixes + src/util/sid.h
+src/util/sid.h            ^(security|ntdll|activeds|kernelbase_state_548|kernelbase_appmodel_547|wave_1312_track1_pass2_audit)\b
+tests/wave_1312_track1_pass2_audit.c ^wave_1312_track1_pass2_audit\b
+src/etw.cpp               ^(etw|security|wave_937|wave_1312_track1_pass2_audit)\b
+src/etw_int.h             ^(etw|wave_1312_track1_pass2_audit)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|ac_syscalls_528|wave_1312_track1_pass2_audit)\b
+src/debugapi.cpp          ^(debugapi|wave_1312_track1_pass2_audit)\b
+src/diskdev.cpp           ^(fingerprint|ac_probes_527|wave_1312_track1_pass2_audit)\b
+src/ntdll_nls_ext.cpp     ^(ntdll|wave_1312_track1_pass2_audit)\b
+src/kernelbase_state_ext.cpp ^(kernelbase_state_548|wave_1312_track1_pass2_audit)\b
+src/kernelbase_appmodel_ext.cpp ^(kernelbase_appmodel_547|wave_1312_track1_pass2_audit)\b
+src/activeds.cpp          ^(activeds|wave_1312_track1_pass2_audit)\b
+src/shcore_ext.cpp        ^wave_1312_track1_pass2_audit\b
+src/services.cpp          ^(services|wave_1312_track1_pass2_audit)\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_1197_kuser_vm_tail_hide|wave_1312_track1_pass2_audit)\b
+src/process_thread.cpp    ^(threads|process|wave_1312_track1_pass2_audit)\b
+src/ntdll_sysinfo.cpp     ^(ntdll|kernelext|wave_1312_track1_pass2_audit)\b
+src/loader_api.cpp        ^(rtl|wave_1312_track1_pass2_audit)\b
+src/ntdll_rtl_ext.cpp     ^(rtl|ntdll|wave_1312_track1_pass2_audit)\b
+src/file.cpp              ^(files|wave_1312_track1_pass2_audit)\b
+src/kernel32.cpp          ^(rtl|kernelext|wave_1312_track1_pass2_audit)\b

@@ -522,22 +522,30 @@ static WINAPI __attribute__((noinline, cold)) bool yield_slow_ms(void)
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_yield_ms(void)
 {
-#ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) != 0, 1)) {
         uint32_t lo0, hi0, lo1, hi1;
         __asm__ volatile("rdtsc" : "=a"(lo0), "=d"(hi0));
         long r;
+#ifdef __x86_64__
         __asm__ volatile("syscall" : "=a"(r) : "0"((long)SYS_sched_yield) : "rcx", "r11", "memory");
+#else
+        __asm__ volatile("int $0x80" : "=a"(r) : "0"((long)SYS_sched_yield) : "memory");
+#endif
         __asm__ volatile("rdtsc" : "=a"(lo1), "=d"(hi1));
         uint64_t t0 = ((uint64_t)hi0 << 32) | lo0;
         uint64_t t1 = ((uint64_t)hi1 << 32) | lo1;
         uint64_t mul = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
         if (__builtin_expect(t1 >= t0 && mul != 0, 1)) {
-            uint64_t ns = (uint64_t)(((__uint128_t)(t1 - t0) * mul) >> 32);
+            uint64_t dt = t1 - t0;
+#ifdef __x86_64__
+            uint64_t ns = (uint64_t)(((__uint128_t)dt * mul) >> 32);
+#else
+            if (__builtin_expect(dt > 0xFFFFFFFFull, 0)) return true;
+            uint64_t ns = ((dt * (mul & 0xFFFFFFFFull)) >> 32) + dt * (mul >> 32);
+#endif
             return ns >= 1500;
         }
     }
-#endif
     return yield_slow_ms();
 }
 bool tt_yield(void) { return tt_yield_ms(); }

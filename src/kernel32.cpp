@@ -1308,10 +1308,96 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     return got;
 }
 extern "C" WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash);   /* seh_asm.S */
-static WINAPI void tt_RtlZeroMemory(void *d, SIZE_T n) { if (d && n) memset(d, 0, n); }
-static WINAPI void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v) { if (d && n) memset(d, v, n); }
-static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
-static WINAPI void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
+static WINAPI __attribute__((noinline, cold)) void rtl_memset_large_ms(void *d, int v, SIZE_T n) { memset(d, v, n); }
+static WINAPI __attribute__((noinline, cold)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }
+static inline void rtl_fill_small(BYTE *p, BYTE v, SIZE_T n)
+{
+    if (n >= 8) {
+        uint64_t w = (uint64_t)v * 0x0101010101010101ull;
+        memcpy(p, &w, 8);
+        memcpy(p + n - 8, &w, 8);
+        if (n > 16) {
+            memcpy(p + 8, &w, 8);
+            memcpy(p + n - 16, &w, 8);
+            if (n > 32) {
+                memcpy(p + 16, &w, 8);
+                memcpy(p + 24, &w, 8);
+                memcpy(p + n - 32, &w, 8);
+                memcpy(p + n - 24, &w, 8);
+            }
+        }
+    } else if (n >= 4) {
+        uint32_t w = (uint32_t)v * 0x01010101u;
+        memcpy(p, &w, 4);
+        memcpy(p + n - 4, &w, 4);
+    } else if (n >= 2) {
+        uint16_t w = (uint16_t)((uint16_t)v | ((uint16_t)v << 8));
+        memcpy(p, &w, 2);
+        memcpy(p + n - 2, &w, 2);
+    } else {
+        *p = v;
+    }
+}
+static inline void rtl_move_small(BYTE *d, const BYTE *s, SIZE_T n)
+{
+    if (n >= 8) {
+        if (n <= 16) {
+            uint64_t a, b;
+            memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8);
+            memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
+        } else if (n <= 32) {
+            uint64_t a, b, c, e;
+            memcpy(&a, s, 8); memcpy(&b, s + 8, 8);
+            memcpy(&c, s + n - 16, 8); memcpy(&e, s + n - 8, 8);
+            memcpy(d, &a, 8); memcpy(d + 8, &b, 8);
+            memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
+        } else {
+            uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+            memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8);
+            memcpy(&a2, s + 16, 8); memcpy(&a3, s + 24, 8);
+            memcpy(&b0, s + n - 32, 8); memcpy(&b1, s + n - 24, 8);
+            memcpy(&b2, s + n - 16, 8); memcpy(&b3, s + n - 8, 8);
+            memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8);
+            memcpy(d + 16, &a2, 8); memcpy(d + 24, &a3, 8);
+            memcpy(d + n - 32, &b0, 8); memcpy(d + n - 24, &b1, 8);
+            memcpy(d + n - 16, &b2, 8); memcpy(d + n - 8, &b3, 8);
+        }
+    } else if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4);
+        memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
+    } else if (n >= 2) {
+        uint16_t a, b;
+        memcpy(&a, s, 2); memcpy(&b, s + n - 2, 2);
+        memcpy(d, &a, 2); memcpy(d + n - 2, &b, 2);
+    } else {
+        *d = *s;
+    }
+}
+static WINAPI TT_K32_NOSP void tt_RtlZeroMemory(void *d, SIZE_T n)
+{
+    if (!d || !n) return;
+    if (__builtin_expect(n <= 64, 1)) { rtl_fill_small((BYTE *)d, 0, n); return; }
+    rtl_memset_large_ms(d, 0, n);
+}
+static WINAPI TT_K32_NOSP void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v)
+{
+    if (!d || !n) return;
+    if (__builtin_expect(n <= 64, 1)) { rtl_fill_small((BYTE *)d, v, n); return; }
+    rtl_memset_large_ms(d, v, n);
+}
+static WINAPI TT_K32_NOSP void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n)
+{
+    if (!d || !s || !n) return;
+    if (__builtin_expect(n <= 64, 1)) { rtl_move_small((BYTE *)d, (const BYTE *)s, n); return; }
+    rtl_memmove_large_ms(d, s, n);
+}
+static WINAPI TT_K32_NOSP void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n)
+{
+    if (!d || !s || !n) return;
+    if (__builtin_expect(n <= 64, 1)) { rtl_move_small((BYTE *)d, (const BYTE *)s, n); return; }
+    rtl_memmove_large_ms(d, s, n);
+}
 static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
 /* a string over 0x7FFE characters is cut to Length 0xFFFC / MaximumLength 0xFFFE (Win11 26100; RtlInitUnicodeStringEx
  * fails with STATUS_NAME_TOO_LONG instead). */

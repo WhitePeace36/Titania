@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/guest_probe.h"
+#include "util/sid.h"
 #include "util/str_conv.h"
 
 #include <algorithm>
@@ -197,18 +198,8 @@ static bool probe_sid_to_u16(const void *sid, std::u16string &out, DWORD *err_ou
         if (err_out) *err_out = ERR_NOACCESS_KB3;
         return false;
     }
-    uint64_t auth = 0;
-    for (int i = 2; i < 8; i++) auth = (auth << 8) | hdr[i];
-    char buf[256];
-    int pos = snprintf(buf, sizeof(buf), "S-%u-%llu", (unsigned)rev, (unsigned long long)auth);
-    const uint8_t *raw = (const uint8_t *)sid;
-    for (BYTE i = 0; i < sub_cnt && pos > 0 && (size_t)pos < sizeof(buf) - 16; i++) {
-        uint32_t sub = 0;
-        memcpy(&sub, raw + 8u + (size_t)i * 4u, 4);
-        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "-%u", (unsigned)sub);
-    }
-    out = tt_utf8_to_u16(std::string(buf));
-    return true;
+    out = tt_sid_format_u16(sid, total);
+    return !out.empty();
 }
 
 /* =========================================================================
