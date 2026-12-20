@@ -476,8 +476,30 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     return 0;
 }
 
-/* hostent with short fields (Windows XP+ packed layout: hostent, aliases, addr_list, addrs, name), one per thread */
-static __thread __attribute__((aligned(sizeof(void *)))) uint8_t host_buf[1024];
+/* Lazy per-thread buffers for gethostbyname / getservbyname / getservbyport (zero static TLS footprint) */
+struct ws2_dns_tls {
+    alignas(void *) uint8_t host_buf[1024];
+    alignas(void *) char serv_buf[512];
+};
+static pthread_key_t g_ws2_dns_tls_key;
+static pthread_once_t g_ws2_dns_tls_once = PTHREAD_ONCE_INIT;
+static bool g_ws2_dns_tls_ready = false;
+static void ws2_dns_tls_init()
+{
+    if (pthread_key_create(&g_ws2_dns_tls_key, free) == 0) g_ws2_dns_tls_ready = true;
+}
+static ws2_dns_tls *ws2_dns_tls_get()
+{
+    pthread_once(&g_ws2_dns_tls_once, ws2_dns_tls_init);
+    if (!g_ws2_dns_tls_ready) return nullptr;
+    auto *p = static_cast<ws2_dns_tls *>(pthread_getspecific(g_ws2_dns_tls_key));
+    if (!p) {
+        p = static_cast<ws2_dns_tls *>(calloc(1, sizeof(ws2_dns_tls)));
+        if (!p) return nullptr;
+        if (pthread_setspecific(g_ws2_dns_tls_key, p) != 0) { free(p); return nullptr; }
+    }
+    return p;
+}
 
 static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 {
@@ -489,6 +511,8 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
     int r = host_getaddrinfo(q, nullptr, &h, &res);
     if (r) { set_wsa(eai_to_wsa(r)); return nullptr; }
+    ws2_dns_tls *dtls = ws2_dns_tls_get();
+    if (!dtls) { freeaddrinfo(res); set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
     uint8_t ip_tmp[16 * 4];
     int k = 0;
     for (addrinfo *a = res; a && k < 16; a = a->ai_next) {
@@ -498,8 +522,8 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
         if (!dup) k++;
     }
     const char *cname = res->ai_canonname ? res->ai_canonname : q;
-    memset(host_buf, 0, sizeof host_buf);
-    ws_hostent *he = (ws_hostent *)host_buf;
+    memset(dtls->host_buf, 0, sizeof dtls->host_buf);
+    ws_hostent *he = (ws_hostent *)dtls->host_buf;
     char **aliases = (char **)(he + 1);
     aliases[0] = nullptr;
     char **addrs = aliases + 1;
@@ -510,7 +534,7 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
     }
     addrs[k] = nullptr;
     char *name_dst = (char *)(data + k * 4);
-    size_t name_cap = (size_t)((host_buf + sizeof host_buf) - (uint8_t *)name_dst);
+    size_t name_cap = (size_t)((dtls->host_buf + sizeof dtls->host_buf) - (uint8_t *)name_dst);
     snprintf(name_dst, name_cap, "%s", cname);
     freeaddrinfo(res);
     he->h_name = name_dst; he->h_aliases = aliases; he->h_addrtype = AF_INET; he->h_length = 4; he->h_addr_list = addrs;
@@ -846,14 +870,15 @@ static void db_write(db_kind k, const db_entry &e, char *dst, char *base)
     else { ws_protoent *pe = (ws_protoent *)dst; pe->p_name = name; pe->p_aliases = (char **)rel((char *)al); pe->p_proto = (short)e.number; }
 }
 
-/* getservbyname/getservbyport: the entry laid out in a per-thread buffer */
-static __thread struct { alignas(void *) char buf[512]; } serv_tls;
+/* getservbyname/getservbyport: the entry laid out in a lazy per-thread buffer */
 static ws_servent *serv_result(const char *name, int port, const char *proto)
 {
     db_entry e;
-    if (serv_lookup(name, port, proto, &e) || db_size(DB_SERV, e) > sizeof serv_tls.buf) { set_wsa(WSANO_DATA); return nullptr; }
-    db_write(DB_SERV, e, serv_tls.buf, serv_tls.buf);
-    return (ws_servent *)serv_tls.buf;
+    ws2_dns_tls *dtls = ws2_dns_tls_get();
+    if (!dtls) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return nullptr; }
+    if (serv_lookup(name, port, proto, &e) || db_size(DB_SERV, e) > sizeof dtls->serv_buf) { set_wsa(WSANO_DATA); return nullptr; }
+    db_write(DB_SERV, e, dtls->serv_buf, dtls->serv_buf);
+    return (ws_servent *)dtls->serv_buf;
 }
 static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
 {

@@ -277,7 +277,7 @@ static int64_t snd_mono_ms()
 {
     timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)((uint32_t)ts.tv_nsec / 1000000u);
 }
 static void *snd_drain_thread(void *arg)
 {
@@ -451,7 +451,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
         obj = std::move(r.o);
     }
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    if (tt_debug >= 2) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
+    if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     tt_sock *cs = obj->u.file.sock;
     if (cs) __atomic_add_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
     bool ok = tt_handle_close_if((HANDLE)h, obj.get());
@@ -800,7 +800,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
             update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);
         }
-        if (tt_debug && (e != EALREADY || tt_debug >= 3)) {
+        if (__builtin_expect(tt_debug && (e != EALREADY || tt_debug >= 3), 0)) {
             char b[80] = "";
             tt_ws_fmt_peer(ss, b, sizeof b);
             TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e));
@@ -813,7 +813,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     /* getpeername names the target while connecting (not for ConnectEx); saved first: the reactor may end the attempt at once */
     if (r.s->type == SOCK_STREAM) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }
     set_state(r.s, ST_CONNECTING);
-    if (tt_debug) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
+    if (__builtin_expect(tt_debug, 0)) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     pthread_mutex_lock(&r.s->m);

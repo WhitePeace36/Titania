@@ -745,7 +745,7 @@ int tt_ws2::update_interest(tt_sock *s)
                           : !epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &e) || (errno == EEXIST && !epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e));
     if (!ok) {
         int err = errno;
-        if (tt_debug) TT_TRACE("socket fd %d: arming epoll %#x failed: errno %d\n", fd, want, err);
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("socket fd %d: arming epoll %#x failed: errno %d\n", fd, want, err);
         s->armed = 0;
         return err;
     }
@@ -1690,7 +1690,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLOUT | POLLERR | POLLHUP))) {
                 int err = connect_result_locked(s);
                 fire |= WS_FD_CONNECT;
-                if (tt_debug) TT_TRACE("socket fd %d: connected (error %d), mask %#x enabled %#x ev %p\n", fd, err, (unsigned)s->mask, (unsigned)s->enabled, (void *)s->ev);
+                if (__builtin_expect(tt_debug, 0)) TT_TRACE("socket fd %d: connected (error %d), mask %#x enabled %#x ev %p\n", fd, err, (unsigned)s->mask, (unsigned)s->enabled, (void *)s->ev);
                 if (!err) fire |= WS_FD_WRITE;
             }
         }
@@ -1743,7 +1743,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (fire & WS_FD_WRITE) s->errs[1] = 0;
     if (fire & WS_FD_READ) s->errs[0] = 0;
     if (selected(s)) {
-        if (tt_debug > 1) {
+        if (__builtin_expect(tt_debug > 1, 0)) {
             static unsigned epoll_n;
             if (tt_trace_budget(&epoll_n, "winsock epoll"))
                 TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
@@ -2926,7 +2926,7 @@ void tt_ws2::complete_connecting(tt_sock *s)
  * in a loop, as the 1.1 specification describes, until the operation can complete or the hook
  * calls WSACancelBlockingCall (the call then fails with WSAEINTR). Other Winsock calls from inside
  * the hook fail with WSAEINPROGRESS. */
-uint64_t tt_ws2::mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+uint64_t tt_ws2::mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000u + (uint32_t)t.tv_nsec / 1000000u; }
 int64_t tt_ws2::mono_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec; }
 /* The last close of a socket (closesocket or CloseHandle of its last handle) ends blocking calls on
  * it in other threads with WSAEINTR, as on Windows (bug: a thread blocked in accept/recv slept on

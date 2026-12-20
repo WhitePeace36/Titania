@@ -14,6 +14,8 @@
  */
 #include "titania.h"
 #include "util/crc32.h"
+#include "util/file_url.h"
+#include "util/guid.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
@@ -2809,12 +2811,10 @@ struct MimeHtmlProtocolImpl {
                 part_url = inner.substr(bang + 1);
                 if (u16_starts_with_ci(part_url, "x-usc:")) part_url = part_url.substr(6);
             }
-            if (!u16_starts_with_ci(doc_url, "file://"))
+            std::u16string fpath;
+            bool is_file = false;
+            if (!tt_file_url_to_win_path(doc_url, &fpath, nullptr, &is_file) || !is_file)
                 return INET_E_RESOURCE_NOT_FOUND_;
-            std::u16string fpath = doc_url.substr(7);
-            if (!fpath.empty() && fpath[0] == '/' && fpath.size() >= 3 && fpath[2] == ':')
-                fpath.erase(0, 1);
-            for (char16_t &c : fpath) if (c == '/') c = '\\';
 
             using fn_create_file_w = HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             using fn_read_file = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
@@ -3317,16 +3317,8 @@ struct IPStore_sat : tt::IUnknown {
 
 static std::string format_guid_hex(const GUID *g)
 {
-    char buf[40];
-    if (!g) {
-        snprintf(buf, sizeof(buf), "00000000-0000-0000-0000-000000000000");
-        return buf;
-    }
-    snprintf(buf, sizeof(buf), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-             g->d1, g->d2, g->d3,
-             g->d4[0], g->d4[1], g->d4[2], g->d4[3],
-             g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
-    return buf;
+    static constexpr GUID kZeroGuid = {};
+    return tt_guid_format_a(g ? *g : kZeroGuid, true, false);
 }
 
 static std::string pstore_key_str(DWORD key, const GUID *t, const GUID *st, LPCWSTR name)
@@ -4550,14 +4542,12 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
     std::u16string mhtml_url;
     if (u16_starts_with_ci(orig, "mhtml:")) {
         mhtml_url = orig;
-    } else if (u16_starts_with_ci(orig, "file:///")) {
-        std::u16string tail = orig.substr(8);
-        for (char16_t &c : tail) if (c == '/') c = '\\';
-        mhtml_url = u"mhtml:file://" + tail;
     } else if (u16_starts_with_ci(orig, "file://")) {
-        std::u16string tail = orig.substr(7);
-        for (char16_t &c : tail) if (c == '/') c = '\\';
-        mhtml_url = u"mhtml:file://" + tail;
+        std::u16string wpath;
+        if (tt_file_url_to_win_path(orig, &wpath))
+            mhtml_url = u"mhtml:file://" + wpath;
+        else
+            mhtml_url = u"mhtml:" + orig;
     } else {
         mhtml_url = u"mhtml:" + orig;
     }

@@ -5,6 +5,7 @@
  */
 #include "webservices_internal.h"
 #include "util/ascii.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -21,82 +22,11 @@ namespace ws {
  * ========================================================================= */
 
 std::string utf16_to_utf8(const WCHAR *src, size_t len) {
-    std::string out;
-    if (!src || len == 0) return out;
-    out.reserve(len);
-    for (size_t i = 0; i < len; ++i) {
-        uint32_t cp = src[i];
-        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < len) {
-            uint32_t lo = src[i + 1];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                ++i;
-            }
-        }
-        if (cp < 0x80u) {
-            out.push_back((char)cp);
-        } else if (cp < 0x800u) {
-            out.push_back((char)(0xC0u | (cp >> 6)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back((char)(0xE0u | (cp >> 12)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back((char)(0xF0u | (cp >> 18)));
-            out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((char)(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
+    return tt_u16_to_utf8(src, len);
 }
 
 std::u16string utf8_to_utf16(const char *src, size_t len) {
-    std::u16string out;
-    if (!src || len == 0) return out;
-    out.reserve(len);
-    size_t i = 0;
-    while (i < len) {
-        uint8_t c = (uint8_t)src[i];
-        uint32_t cp = 0xFFFDu;
-        if (c < 0x80u) {
-            cp = c;
-            i += 1;
-        } else if ((c & 0xE0u) == 0xC0u && i + 1 < len && ((uint8_t)src[i + 1] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(c & 0x1Fu) << 6) | ((uint8_t)src[i + 1] & 0x3Fu);
-            if (cp < 0x80u) cp = 0xFFFDu;
-            i += 2;
-        } else if ((c & 0xF0u) == 0xE0u && i + 2 < len &&
-                   ((uint8_t)src[i + 1] & 0xC0u) == 0x80u &&
-                   ((uint8_t)src[i + 2] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(c & 0x0Fu) << 12) |
-                 ((uint32_t)((uint8_t)src[i + 1] & 0x3Fu) << 6) |
-                 ((uint8_t)src[i + 2] & 0x3Fu);
-            if (cp < 0x800u) cp = 0xFFFDu;
-            i += 3;
-        } else if ((c & 0xF8u) == 0xF0u && i + 3 < len &&
-                   ((uint8_t)src[i + 1] & 0xC0u) == 0x80u &&
-                   ((uint8_t)src[i + 2] & 0xC0u) == 0x80u &&
-                   ((uint8_t)src[i + 3] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(c & 0x07u) << 18) |
-                 ((uint32_t)((uint8_t)src[i + 1] & 0x3Fu) << 12) |
-                 ((uint32_t)((uint8_t)src[i + 2] & 0x3Fu) << 6) |
-                 ((uint8_t)src[i + 3] & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) cp = 0xFFFDu;
-            i += 4;
-        } else {
-            i += 1;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back((char16_t)cp);
-        } else {
-            cp -= 0x10000u;
-            out.push_back((char16_t)(0xD800u | (cp >> 10)));
-            out.push_back((char16_t)(0xDC00u | (cp & 0x3FFu)));
-        }
-    }
-    return out;
+    return tt_utf8_to_u16(src, len);
 }
 
 bool xml_str_eq(const WS_XML_STRING *a, const WS_XML_STRING *b) {

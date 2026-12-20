@@ -5506,3 +5506,12 @@ src/winmm_midi.cpp        ^(midi|wave_1335_track4_pass4_opengl32)\b
 src/win32u_ext.cpp        ^wave_1338_win32u_d3dkmt_closure\b
 src/d3dkmt.cpp            ^wave_1338_win32u_d3dkmt_closure\b
 src/gdi_text.cpp          ^wave_1338_win32u_d3dkmt_closure\b
+# wave_1327_track3_pass3_jscript_closure: Track 3 Pass-3 audit fixes + jscript Win11 26100 closure
+tests/wave_1327_track3_pass3_jscript_closure.c ^wave_1327_track3_pass3_jscript_closure\b
+src/p2_web_script_classes.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/rpc_rt.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/ws2_32.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/ws2_32_dns.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/ws2_32_sock.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/p4_satellites.cpp ^wave_1327_track3_pass3_jscript_closure\b
+src/webservices.cpp ^wave_1327_track3_pass3_jscript_closure\b

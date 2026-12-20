@@ -610,7 +610,8 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
         if (fd >= 0) close(fd);
         return e == EADDRINUSE ? RPC_S_DUPLICATE_ENDPOINT : RPC_S_CANT_CREATE_ENDPOINT;
     }
-    AcceptArg *arg = new AcceptArg{ fd, ps };
+    AcceptArg *arg = new (std::nothrow) AcceptArg{ fd, ps };
+    if (!arg) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
     HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 128 << 10, accept_thread, arg, 0, nullptr);
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
     fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
@@ -870,7 +871,8 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status
     GUID g = {};
     if (wire) memcpy(&g, wire + 4, 16);
     if (!wire || g == nil_uuid) {
-        SCtx *s = new SCtx{};
+        SCtx *s = new (std::nothrow) SCtx{};
+        if (!s) { *status = RPC_S_OUT_OF_MEMORY; return nullptr; }
         { tt::ScopedLock l(srv_lock); g_live_sctx.insert(&s->h); }
         return &s->h;
     }
@@ -889,7 +891,8 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status
 }
 NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void)
 {
-    SCtx *s = new SCtx{};
+    SCtx *s = new (std::nothrow) SCtx{};
+    if (!s) return nullptr;
     { tt::ScopedLock l(srv_lock); g_live_sctx.insert(&s->h); }
     return &s->h;
 }
@@ -957,7 +960,8 @@ DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
             if (!ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) return RPC_S_NO_BINDINGS;
         }
     }
-    Binding *b = new Binding;
+    Binding *b = new (std::nothrow) Binding;
+    if (!b) return RPC_S_OUT_OF_MEMORY;
     b->protseq = PROTSEQ_NAME[ps];
     b->endpoint = ep;
     getrandom(&b->assoc, sizeof b->assoc, 0);
@@ -975,10 +979,25 @@ static DWORD compose_common(const std::string &obj, const std::string &ps, const
     *out = compose(g == nil_uuid ? std::string() : guid_text(g), ps, addr, ep, opt);
     return 0;
 }
+static bool rpc_probe_a(const char *s)
+{
+    if (!s) return true;
+    size_t n = 0;
+    return tt_safe_cstrnlen(s, 65536, &n);
+}
+static bool rpc_probe_w(const WCHAR *s)
+{
+    if (!s) return true;
+    size_t n = 0;
+    return tt_safe_cwcsnlen(s, 65536, &n);
+}
 /* no StringBinding: Win11 26100 returns RPC_S_OK before looking at the parts (even a bad object UUID) */
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
     if (!out) return 0;
+    if (!tt_mem_writable(out, sizeof(*out)) ||
+        !rpc_probe_a(obj) || !rpc_probe_a(ps) || !rpc_probe_a(addr) || !rpc_probe_a(ep) || !rpc_probe_a(opt))
+        return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
     if (st) return (LONG)st;
@@ -988,6 +1007,9 @@ static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, 
 static WINAPI LONG tt_RpcStringBindingComposeW(const WCHAR *obj, const WCHAR *ps, const WCHAR *addr, const WCHAR *ep, const WCHAR *opt, WCHAR **out)
 {
     if (!out) return 0;
+    if (!tt_mem_writable(out, sizeof(*out)) ||
+        !rpc_probe_w(obj) || !rpc_probe_w(ps) || !rpc_probe_w(addr) || !rpc_probe_w(ep) || !rpc_probe_w(opt))
+        return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(from_w(obj), from_w(ps), from_w(addr), from_w(ep), from_w(opt), &s);
     if (st) return (LONG)st;
@@ -997,9 +1019,10 @@ static WINAPI LONG tt_RpcStringBindingComposeW(const WCHAR *obj, const WCHAR *ps
 template <class C, class D>
 static LONG parse_out(const std::string &sb, C **obj, C **ps, C **addr, C **ep, C **opt, D dup)
 {
+    C **outs[5] = { obj, ps, addr, ep, opt };
+    for (C **q : outs) if (q && !tt_mem_writable(q, sizeof(*q))) return RPC_S_INVALID_ARG;
     std::string o, p, a, e, x;
     DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
-    C **outs[5] = { obj, ps, addr, ep, opt };
     for (C **q : outs) if (q) *q = nullptr;
     if (st) return (LONG)st;
     const std::string *v[5] = { &o, &p, &a, &e, &x };
@@ -1009,11 +1032,13 @@ static LONG parse_out(const std::string &sb, C **obj, C **ps, C **addr, C **ep, 
 static WINAPI LONG tt_RpcStringBindingParseA(const char *sb, char **obj, char **ps, char **addr, char **ep, char **opt)
 {
     if (!sb) return RPC_S_INVALID_STRING_BINDING;
+    if (!rpc_probe_a(sb)) return RPC_S_INVALID_ARG;
     return parse_out<char>(sb, obj, ps, addr, ep, opt, dup_a);
 }
 static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR **ps, WCHAR **addr, WCHAR **ep, WCHAR **opt)
 {
     if (!sb) return RPC_S_INVALID_ARG;
+    if (!rpc_probe_w(sb)) return RPC_S_INVALID_ARG;
     return parse_out<WCHAR>(from_w(sb), obj, ps, addr, ep, opt, dup_w);
 }
 static LONG from_string(const std::string &sb, void **out)
@@ -1028,7 +1053,8 @@ static LONG from_string(const std::string &sb, void **out)
     if (ps == PS_NONE || p != PROTSEQ_NAME[ps]) return p.compare(0, 6, "ncacn_") ? RPC_S_INVALID_RPC_PROTSEQ : RPC_S_PROTSEQ_NOT_SUPPORTED;
     /* Win11 26100 takes a pipe name without \pipe\ here (the connection fails later) */
     if (!e.empty() && ps != PS_NP && !endpoint_valid(ps, e)) return RPC_S_INVALID_ENDPOINT_FORMAT;
-    Binding *b = new Binding;
+    Binding *b = new (std::nothrow) Binding;
+    if (!b) return RPC_S_OUT_OF_MEMORY;
     b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
     if (!o.empty()) parse_guid(o, &b->object);
     getrandom(&b->assoc, sizeof b->assoc, 0);

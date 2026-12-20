@@ -29,6 +29,7 @@
 #include "fingerprint.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
+#include <unicode/uchar.h>
 #include <regex.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -46,6 +47,7 @@
 #include <cmath>
 #include <ctime>
 #include <algorithm>
+#include <functional>
 #include <limits>
 
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
@@ -6434,6 +6436,7 @@ class ActiveScriptErrorObj final : public IActiveScriptError_ {
     DWORD src_ctx_ = 0;
     HRESULT scode_ = E_FAIL;
     WORD wcode_ = 0;
+    WORD wreserved_ = 0;
     ULONG line_ = 0;
     LONG col_ = 0;
     bool has_source_ = false;
@@ -6445,9 +6448,10 @@ public:
                          const std::u16string &desc, bool has_desc,
                          const std::u16string &help_file = {}, DWORD help_ctx = 0,
                          const std::u16string &src_line = {}, ULONG line = 0, LONG col = 0,
-                         DWORD src_ctx = 0, WORD wcode = 0, bool has_src_line = false)
+                         DWORD src_ctx = 0, WORD wcode = 0, bool has_src_line = false, WORD wreserved = 0)
         : source_(src), desc_(desc), help_file_(help_file), src_line_(src_line),
-          help_ctx_(help_ctx), src_ctx_(src_ctx), scode_(scode), wcode_(wcode), line_(line), col_(col),
+          help_ctx_(help_ctx), src_ctx_(src_ctx), scode_(scode), wcode_(wcode), wreserved_(wreserved),
+          line_(line), col_(col),
           has_source_(has_src), has_desc_(has_desc), has_src_line_(has_src_line || !src_line.empty()) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6475,6 +6479,7 @@ public:
         if (!help_file_.empty()) pexcepinfo->bstrHelpFile = alloc_bstr(help_file_);
         pexcepinfo->dwHelpContext = help_ctx_;
         pexcepinfo->wCode = wcode_;
+        pexcepinfo->wReserved = wreserved_;
         pexcepinfo->scode = scode_;
         return S_OK;
     }
@@ -7001,7 +7006,9 @@ struct ScriptRuntimeState {
     bool closed = false;
     bool uninitialized = false;
     bool is_vbscript = false;
+    bool is_encoded = false;
     bool option_explicit = false;
+    std::u16string last_undef_ident;
     uint32_t errors_reported = 0;   /* errors the site took (under mu): ParseScriptText then returns SCRIPT_E_REPORTED */
     uint32_t errors_raised = 0;     /* script_raise_error / script_raise_compile_error calls (under mu) */
     uint32_t invoke_version = 0;
@@ -7019,6 +7026,9 @@ struct ScriptRuntimeState {
     ULONG cur_start_line = 0;
     ULONG cur_exec_line = 0;
     LONG cur_exec_col = 0;
+    std::u16string cur_exec_src;
+    bool has_pending_throw = false;
+    VarBox pending_throw_val;
     uint32_t vbs_rnd_seed = 0x50000u; /* 327680: VBScript initial Rnd state */
     DWORD exec_tid = 0;
     int exec_depth = 0;
@@ -7038,32 +7048,39 @@ struct ScriptRuntimeState {
     std::vector<ScriptNamedItem> named_items;
     std::vector<VbsClassDef> vbs_classes;
     std::vector<ScriptDispatchObj *> vbs_live_instances; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
+    std::vector<ScriptDispatchObj *> js_live_objects; /* non-owning, guarded by mu; unregistered in ~ScriptDispatchObj */
     std::vector<const std::unordered_map<std::u16string, VarBox> *> vbs_unit_consts_stack; /* guarded by mu */
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
-    ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto, enum_proto;
+    ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto, enum_proto, vbarray_proto;
     std::vector<ComBox<ScriptDispatchObj>> sub_protos;
+    std::vector<ComBox<IDispatch>> js_with_stack;
+    bool cc_on = false;
+    std::unordered_map<std::u16string, std::pair<bool, double>> cc_vars;
 
     ~ScriptRuntimeState()
     {
         ComBox<IActiveScriptSite_> s;
         ComBox<IInternetHostSecurityManager_> sm;
         std::vector<ScriptNamedItem> items;
-        ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8, p9;
+        ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10;
         std::vector<ComBox<ScriptDispatchObj>> sp;
+        std::vector<ComBox<IDispatch>> ws;
         s.swap(site);
         sm.swap(secmgr);
         items.swap(named_items);
         p0.swap(obj_proto); p1.swap(arr_proto); p2.swap(fn_proto);
         p3.swap(str_proto); p4.swap(num_proto); p5.swap(bool_proto);
-        p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto); p9.swap(enum_proto);
+        p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto); p9.swap(enum_proto); p10.swap(vbarray_proto);
         sp.swap(sub_protos);
+        ws.swap(js_with_stack);
+        ws.clear();
         sm.reset();
         s.reset();
         items.clear();
         sp.clear();
         p0.reset(); p1.reset(); p2.reset(); p3.reset(); p4.reset();
-        p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset();
+        p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset(); p10.reset();
         pthread_mutex_destroy(&mu);
     }
 };
@@ -7173,11 +7190,12 @@ enum JsBuiltinId {
     JSB_MATH_MAX, JSB_MATH_MIN, JSB_MATH_ABS, JSB_MATH_FLOOR, JSB_MATH_CEIL, JSB_MATH_ROUND,
     JSB_MATH_POW, JSB_MATH_SQRT, JSB_MATH_SIN, JSB_MATH_COS, JSB_MATH_TAN,
     JSB_MATH_ASIN, JSB_MATH_ACOS, JSB_MATH_ATAN, JSB_MATH_ATAN2, JSB_MATH_EXP, JSB_MATH_LOG, JSB_MATH_RANDOM,
-    JSB_OBJ_CTOR, JSB_ARR_CTOR, JSB_STR_CTOR, JSB_NUM_CTOR, JSB_BOOL_CTOR, JSB_ERR_CTOR, JSB_DATE_CTOR, JSB_FN_CTOR, JSB_ENUM_CTOR, JSB_RE_CTOR,
+    JSB_OBJ_CTOR, JSB_ARR_CTOR, JSB_STR_CTOR, JSB_NUM_CTOR, JSB_BOOL_CTOR, JSB_ERR_CTOR, JSB_DATE_CTOR, JSB_FN_CTOR, JSB_ENUM_CTOR, JSB_RE_CTOR, JSB_ACTIVEX_CTOR, JSB_VBARRAY_CTOR,
     JSB_ENUM_ATEND, JSB_ENUM_ITEM, JSB_ENUM_MOVENEXT, JSB_ENUM_MOVEFIRST,
+    JSB_VBARRAY_DIMS, JSB_VBARRAY_LBOUND, JSB_VBARRAY_UBOUND, JSB_VBARRAY_GETITEM, JSB_VBARRAY_TOARRAY,
     JSB_OBJ_TOSTRING, JSB_OBJ_VALUEOF, JSB_OBJ_TOLOCALESTR, JSB_OBJ_HASOWNPROP, JSB_OBJ_ISPROTOOF, JSB_OBJ_PROPISENUM,
     JSB_FN_CALL, JSB_FN_APPLY, JSB_FN_TOSTRING,
-    JSB_ARR_PUSH, JSB_ARR_POP, JSB_ARR_SHIFT, JSB_ARR_UNSHIFT, JSB_ARR_JOIN, JSB_ARR_TOSTRING,
+    JSB_ARR_PUSH, JSB_ARR_POP, JSB_ARR_SHIFT, JSB_ARR_UNSHIFT, JSB_ARR_JOIN, JSB_ARR_TOSTRING, JSB_ARR_TOLOCALESTR,
     JSB_ARR_SLICE, JSB_ARR_SPLICE, JSB_ARR_CONCAT, JSB_ARR_REVERSE, JSB_ARR_SORT, JSB_ARR_INDEXOF, JSB_ARR_LASTINDEXOF,
     JSB_STR_CHARAT, JSB_STR_CHARCODEAT, JSB_STR_INDEXOF, JSB_STR_LASTINDEXOF, JSB_STR_SUBSTRING, JSB_STR_SUBSTR,
     JSB_STR_SLICE, JSB_STR_SPLIT, JSB_STR_TOLOWER, JSB_STR_TOUPPER, JSB_STR_TRIM, JSB_STR_CONCAT,
@@ -7198,7 +7216,8 @@ enum JsBuiltinId {
     JSB_DATE_SETDATE, JSB_DATE_SETUTCDATE, JSB_DATE_SETMONTH, JSB_DATE_SETUTCMONTH,
     JSB_DATE_SETFULLYEAR, JSB_DATE_SETUTCFULLYEAR, JSB_DATE_SETYEAR,
     JSB_DATE_UTC, JSB_DATE_PARSE,
-    JSB_RE_EXEC, JSB_RE_TEST, JSB_RE_TOSTRING
+    JSB_RE_EXEC, JSB_RE_TEST, JSB_RE_TOSTRING,
+    JSB_NOOP, JSB_GETOBJECT, JSB_JSON_STRINGIFY, JSB_JSON_PARSE, JSB_COLLECTGARBAGE
 };
 
 struct ScriptVbsErrorScope {
@@ -7243,22 +7262,35 @@ struct ScriptFlow {
     enum Kind { NONE = 0, RETURN, BREAK, CONTINUE, THROW } kind = NONE;
     VARIANT val;
     HRESULT throw_hr = S_OK;
+    std::u16string label;
     ScriptFlow() { tt_VariantInit(&val); }
     ~ScriptFlow() { tt_VariantClear(&val); }
-    void reset() { kind = NONE; tt_VariantClear(&val); throw_hr = S_OK; }
+    void reset() { kind = NONE; tt_VariantClear(&val); throw_hr = S_OK; label.clear(); }
+    void copy_from(const ScriptFlow &o) {
+        kind = o.kind; tt_VariantClear(&val); tt_VariantCopy(&val, &o.val); throw_hr = o.throw_hr; label = o.label;
+    }
     ScriptFlow(const ScriptFlow &) = delete;
     ScriptFlow &operator=(const ScriptFlow &) = delete;
 };
 
+static thread_local ScriptDispatchObj *g_js_cur_args = nullptr;
+
 static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                  const std::u16string &code, bool is_expr, VARIANT *out, int depth, ULONG line_offset = 0);
+static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
+                                const std::u16string &raw, std::u16string *out_code);
+static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt, const std::u16string &code, bool raise_error = true);
 static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
-                                      const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset = 0);
+                                      const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset = 0, LONG col_offset = 0);
 static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line_num);
 static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT scode,
                                   const std::u16string &src, bool has_src,
                                   const std::u16string &desc, bool has_desc,
-                                  const std::u16string &help_file = {}, DWORD help_ctx = 0);
+                                  const std::u16string &help_file = {}, DWORD help_ctx = 0,
+                                  WORD wreserved = 0);
+static void script_js_normalize_var(VARIANT *v);
+static const char16_t *script_hresult_err_name(HRESULT hr);
+static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st);
 static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                 const std::u16string &expr, VARIANT *out, int depth);
 /* JScript Number.prototype.toString(radix) for radix != 10: integer and fraction digits up to 64 characters; a
@@ -7316,7 +7348,8 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
                                          IDispatch *disp, const VARIANT *this_val,
                                          const std::vector<VARIANT> &args, WORD wFlags,
                                          VARIANT *out, IServiceProvider_ *ext_sp,
-                                         LCID lcid = 0, EXCEPINFO *ext_ei = nullptr);
+                                         LCID lcid = 0, EXCEPINFO *ext_ei = nullptr,
+                                         bool pass_this = true, bool allow_default_sp = true);
 
 class ScriptDispatchObj final : public IDispatchEx_ {
     struct Prop {
@@ -7330,6 +7363,8 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         int dim_arr_kind = 0; /* 0=none, 1=Dim a(), 2=Dim a(N) */
         bool is_declared = false;
         bool enumerable = true;
+        bool dont_delete = false;
+        bool readonly = false;
         std::vector<std::u16string> params;
         ComBox<ScriptDispatchObj> prop_let_fn;
         ComBox<ScriptDispatchObj> prop_set_fn;
@@ -7353,6 +7388,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     uint8_t vbs_terminated_ = 0;
     std::u16string context_item_;
     std::u16string proc_body_;
+    std::u16string proc_raw_src_;
     std::u16string proc_name_;
     std::vector<std::u16string> proc_params_;
     std::vector<bool> proc_byval_;
@@ -7360,16 +7396,20 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     bool proc_is_sub_ = false;
     ULONG proc_start_line_ = 0;
     ULONG proc_end_line_ = 0;
+    LONG proc_start_col_ = 0;
     int builtin_id_ = JSB_NONE;
     bool is_builtin_native_ = false;
     bool has_prim_ = false;
     VarBox prim_val_;
     ComBox<ScriptDispatchObj> eval_scope_;
     ComBox<ScriptDispatchObj> closure_scope_;
+    ComBox<ScriptDispatchObj> args_alias_;
+    std::vector<std::u16string> alias_names_;
     ComBox<IEnumVARIANT_> enum_var_;
     VarBox enum_cur_;
     bool enum_at_end_ = true;
     double date_ms_ = NAN;
+    uint32_t js_tracked_ = 0;
 
     ~ScriptDispatchObj()
     {
@@ -7381,14 +7421,23 @@ class ScriptDispatchObj final : public IDispatchEx_ {
             }
             pthread_mutex_unlock(&state_->mu);
         }
+        if (js_tracked_ && state_) {
+            pthread_mutex_lock(&state_->mu);
+            auto &v = state_->js_live_objects;
+            for (size_t i = 0; i < v.size(); i++) {
+                if (v[i] == this) { v[i] = v.back(); v.pop_back(); break; }
+            }
+            pthread_mutex_unlock(&state_->mu);
+        }
         std::vector<Prop> trash;
-        ComBox<ScriptDispatchObj> tp, te, tc;
+        ComBox<ScriptDispatchObj> tp, te, tc, ta;
         ComBox<IEnumVARIANT_> tev;
         VarBox pv, ecv;
         trash.swap(props_);
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
+        ta.swap(args_alias_);
         tev.swap(enum_var_);
         pv.swap(prim_val_);
         ecv.swap(enum_cur_);
@@ -7443,7 +7492,46 @@ class ScriptDispatchObj final : public IDispatchEx_ {
 
 public:
     explicit ScriptDispatchObj(std::shared_ptr<ScriptRuntimeState> st = {}, std::u16string kind = u"Object")
-        : state_(std::move(st)), kind_(std::move(kind)) {}
+        : state_(std::move(st)), kind_(std::move(kind))
+    {
+        if (state_ && !state_->is_vbscript) {
+            pthread_mutex_lock(&state_->mu);
+            state_->js_live_objects.push_back(this);
+            js_tracked_ = 1;
+            pthread_mutex_unlock(&state_->mu);
+        }
+    }
+
+    LONG ref_count() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
+
+    void collect_sd_refs(std::vector<ScriptDispatchObj *> *out)
+    {
+        std::vector<VarBox> vals;
+        ComBox<ScriptDispatchObj> pr, cl, ev;
+        pthread_mutex_lock(&mu_);
+        vals.reserve(props_.size() + 1);
+        for (const auto &p : props_) {
+            if (!p.deleted && p.val) vals.push_back(p.val);
+        }
+        if (prim_val_) vals.push_back(prim_val_);
+        pr = proto_;
+        cl = closure_scope_;
+        ev = eval_scope_;
+        pthread_mutex_unlock(&mu_);
+        if (pr) out->push_back(pr->ptr);
+        if (cl) out->push_back(cl->ptr);
+        if (ev) out->push_back(ev->ptr);
+        for (const auto &vb : vals) {
+            if (vb && vb->v.vt == VT_DISPATCH && vb->v.pdispVal && probe_com_vtable(vb->v.pdispVal, 3)) {
+                void *raw = nullptr;
+                if (SUCCEEDED(vb->v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                    out->push_back(sd);
+                    sd->Release();
+                }
+            }
+        }
+    }
 
     void enum_step_next(bool do_reset)
     {
@@ -7462,9 +7550,8 @@ public:
         if (do_reset) (void)ev->ptr->Reset();
         VARIANT nv;
         tt_VariantInit(&nv);
-        ULONG fetched = 0;
-        HRESULT hr = ev->ptr->Next(1, &nv, &fetched);
-        bool at_end = (hr != S_OK || fetched == 0);
+        HRESULT hr = ev->ptr->Next(1, &nv, nullptr);
+        bool at_end = (hr != S_OK);
         VarBox next_v;
         if (at_end) {
             tt_VariantClear(&nv);
@@ -7520,7 +7607,7 @@ public:
 
     void set_proc(const std::u16string &body, std::vector<std::u16string> params, bool is_expr,
                   std::u16string proc_name = u"", bool is_sub = false, ScriptDispatchObj *closure = nullptr,
-                  ULONG start_line = 0, ULONG end_line = 0, std::vector<bool> byval = {})
+                  ULONG start_line = 0, ULONG end_line = 0, std::vector<bool> byval = {}, LONG start_col = 0)
     {
         size_t arity = params.size();
         ComBox<ScriptDispatchObj> cbox;
@@ -7535,12 +7622,17 @@ public:
         proc_is_sub_ = is_sub;
         proc_start_line_ = start_line;
         proc_end_line_ = end_line ? end_line : start_line;
+        proc_start_col_ = start_col;
         old_c.swap(closure_scope_);
         closure_scope_ = std::move(cbox);
         pthread_mutex_unlock(&mu_);
         if (!is_vbs() && kind_ == u"Function") {
             VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)arity;
             set_member(u"length", lv, false, false, false, {}, false);
+            set_member_flags(u"length", true, true);
+            VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_NULL;
+            set_member_force(u"arguments", nv, false, false, false, {}, false);
+            set_member_flags(u"arguments", true, true);
         }
     }
 
@@ -7556,12 +7648,16 @@ public:
         if (!is_vbs() && kind_ == u"Function") {
             VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)arity;
             set_member(u"length", lv, false, false, false, {}, false);
+            set_member_flags(u"length", true, true);
         }
     }
     void set_date_ms(double ms) { pthread_mutex_lock(&mu_); date_ms_ = ms; pthread_mutex_unlock(&mu_); }
     double date_ms() { pthread_mutex_lock(&mu_); double d = date_ms_; pthread_mutex_unlock(&mu_); return d; }
     std::u16string proc_name_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_name_; pthread_mutex_unlock(&mu_); return s; }
     std::u16string proc_body_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_body_; pthread_mutex_unlock(&mu_); return s; }
+    void set_proc_raw_src(std::u16string s) { pthread_mutex_lock(&mu_); proc_raw_src_ = std::move(s); pthread_mutex_unlock(&mu_); }
+    std::u16string proc_raw_src_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_raw_src_; pthread_mutex_unlock(&mu_); return s; }
+    LONG refcount() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
     void set_builtin_math_max() { builtin_id_ = JSB_MATH_MAX; is_builtin_native_ = true; }
     void set_builtin_native() { is_builtin_native_ = true; }
     void set_builtin_eval(ScriptDispatchObj *target = nullptr)
@@ -7657,6 +7753,15 @@ public:
             }
         }
         tt_VariantClear(&fn);
+    }
+    void set_closure_scope(ScriptDispatchObj *closure)
+    {
+        ComBox<ScriptDispatchObj> cbox, old_c;
+        if (closure) { closure->AddRef(); cbox = adopt_com(closure); }
+        pthread_mutex_lock(&mu_);
+        old_c.swap(closure_scope_);
+        closure_scope_ = std::move(cbox);
+        pthread_mutex_unlock(&mu_);
     }
     void set_context_item(std::u16string nm)
     {
@@ -7805,9 +7910,67 @@ public:
         VarBox old;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, is_vbs());
-        if (idx >= 0) delete_prop_at_locked((size_t)idx, old);
+        if (idx >= 0) {
+            if (props_[(size_t)idx].dont_delete) {
+                pthread_mutex_unlock(&mu_);
+                return false;
+            }
+            delete_prop_at_locked((size_t)idx, old);
+        }
         pthread_mutex_unlock(&mu_);
         return true;
+    }
+    void set_member_flags(const std::u16string &nm, bool dont_delete, bool readonly)
+    {
+        pthread_mutex_lock(&mu_);
+        int idx = find_prop_locked(nm, is_vbs());
+        if (idx >= 0) {
+            props_[(size_t)idx].dont_delete = dont_delete;
+            props_[(size_t)idx].readonly = readonly;
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+    void link_arguments(ScriptDispatchObj *aobj, const std::vector<std::u16string> &params, size_t argc)
+    {
+        if (!aobj) return;
+        std::vector<std::u16string> mapped(argc);
+        for (size_t k = 0; k < params.size() && k < argc; k++) {
+            bool shadowed = false;
+            for (size_t j = k + 1; j < params.size(); j++) {
+                if (params[j] == params[k]) { shadowed = true; break; }
+            }
+            if (!shadowed) mapped[k] = params[k];
+        }
+        aobj->AddRef();
+        ComBox<ScriptDispatchObj> abox = adopt_com(aobj);
+        this->AddRef();
+        ComBox<ScriptDispatchObj> fbox = adopt_com(this);
+        ComBox<ScriptDispatchObj> old_a, old_f;
+        pthread_mutex_lock(&mu_);
+        old_a.swap(args_alias_);
+        args_alias_ = std::move(abox);
+        alias_names_ = mapped;
+        pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&aobj->mu_);
+        old_f.swap(aobj->args_alias_);
+        aobj->args_alias_ = std::move(fbox);
+        aobj->alias_names_ = std::move(mapped);
+        pthread_mutex_unlock(&aobj->mu_);
+    }
+    void detach_arguments()
+    {
+        ComBox<ScriptDispatchObj> a;
+        pthread_mutex_lock(&mu_);
+        a.swap(args_alias_);
+        alias_names_.clear();
+        pthread_mutex_unlock(&mu_);
+        if (a && a->ptr) {
+            ComBox<ScriptDispatchObj> f;
+            pthread_mutex_lock(&a->ptr->mu_);
+            f.swap(a->ptr->args_alias_);
+            a->ptr->alias_names_.clear();
+            pthread_mutex_unlock(&a->ptr->mu_);
+        }
     }
     bool is_proto_of(ScriptDispatchObj *other)
     {
@@ -7823,7 +7986,7 @@ public:
     void clear_props()
     {
         std::vector<Prop> trash;
-        ComBox<ScriptDispatchObj> tp, te, tc;
+        ComBox<ScriptDispatchObj> tp, te, tc, ta;
         ComBox<IEnumVARIANT_> tev;
         VarBox pv, ec;
         pthread_mutex_lock(&mu_);
@@ -7833,6 +7996,8 @@ public:
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
+        ta.swap(args_alias_);
+        alias_names_.clear();
         pv.swap(prim_val_);
         tev.swap(enum_var_);
         ec.swap(enum_cur_);
@@ -7890,10 +8055,18 @@ public:
         pthread_mutex_unlock(&mu_);
         return ok;
     }
+    void clear_declared(const std::u16string &nm)
+    {
+        bool ci = is_vbs();
+        pthread_mutex_lock(&mu_);
+        int idx = find_prop_locked(nm, ci);
+        if (idx >= 0) props_[(size_t)idx].is_declared = false;
+        pthread_mutex_unlock(&mu_);
+    }
 
-    void set_member(const std::u16string &nm, const VARIANT &val, bool declared,
-                    bool is_func = false, bool is_sub = false, std::vector<std::u16string> params = {},
-                    bool enumerable = true)
+    void set_member_impl(const std::u16string &nm, const VARIANT &val, bool declared,
+                         bool is_func, bool is_sub, std::vector<std::u16string> params,
+                         bool enumerable, bool force, bool sync_alias)
     {
         VARIANT copy;
         tt_VariantInit(&copy);
@@ -7901,10 +8074,16 @@ public:
         VarBox vb = adopt_var(copy);
         VarBox old;
         bool ci = is_vbs();
+        ComBox<ScriptDispatchObj> mirror_target;
+        std::u16string mirror_key;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
         if (idx >= 0) {
             Prop &pr = props_[(size_t)idx];
+            if (pr.readonly && !force) {
+                pthread_mutex_unlock(&mu_);
+                return;
+            }
             old.swap(pr.val);
             pr.val = std::move(vb);
             pr.gen = ++write_seq_;
@@ -7924,7 +8103,48 @@ public:
             props_.push_back(std::move(pr));
             name_index_[index_key(nm)] = props_.size() - 1;
         }
+        if (sync_alias && args_alias_ && !alias_names_.empty()) {
+            if (kind_ == u"CallFrame") {
+                for (size_t k = 0; k < alias_names_.size(); k++) {
+                    if (!alias_names_[k].empty() && alias_names_[k] == nm) {
+                        char kb[32]; snprintf(kb, sizeof kb, "%zu", k);
+                        mirror_key = tt_ascii_to_u16(kb);
+                        mirror_target = args_alias_;
+                        break;
+                    }
+                }
+            } else if (kind_ == u"Arguments" && !nm.empty()) {
+                bool digits = true;
+                size_t k = 0;
+                for (char16_t ch : nm) {
+                    if (ch < '0' || ch > '9') { digits = false; break; }
+                    k = k * 10 + (size_t)(ch - '0');
+                    if (k >= alias_names_.size()) { digits = false; break; }
+                }
+                if (digits && (nm.size() == 1 || nm[0] != '0') && k < alias_names_.size() && !alias_names_[k].empty()) {
+                    mirror_key = alias_names_[k];
+                    mirror_target = args_alias_;
+                }
+            }
+        }
         pthread_mutex_unlock(&mu_);
+        if (mirror_target && mirror_target->ptr && !mirror_key.empty()) {
+            mirror_target->ptr->set_member_impl(mirror_key, val, false, false, false, {}, false, true, false);
+        }
+    }
+
+    void set_member(const std::u16string &nm, const VARIANT &val, bool declared,
+                    bool is_func = false, bool is_sub = false, std::vector<std::u16string> params = {},
+                    bool enumerable = true)
+    {
+        set_member_impl(nm, val, declared, is_func, is_sub, std::move(params), enumerable, false, true);
+    }
+
+    void set_member_force(const std::u16string &nm, const VARIANT &val, bool declared,
+                          bool is_func = false, bool is_sub = false, std::vector<std::u16string> params = {},
+                          bool enumerable = true)
+    {
+        set_member_impl(nm, val, declared, is_func, is_sub, std::move(params), enumerable, true, true);
     }
 
     /* a variable of this scope itself (not a function, not inherited, not a builtin such as Err: those are not
@@ -8092,6 +8312,13 @@ public:
         pr = proto_;
         pthread_mutex_unlock(&mu_);
 
+        if (!is_vbs() && state_) {
+            pthread_mutex_lock(&state_->mu);
+            bool uninit = state_->uninitialized;
+            pthread_mutex_unlock(&state_->mu);
+            if (uninit) return E_UNEXPECTED_;
+        }
+
         if (pr) {
             VARIANT tmp;
             tt_VariantInit(&tmp);
@@ -8132,16 +8359,20 @@ public:
                 return script_raise_error(state_, (HRESULT)0x800A001Cu /* MAKE_VBSERROR(28) */,
                                           u"Microsoft VBScript runtime error", true,
                                           u"Out of stack space", true);
-            return E_FAIL;
+            return (HRESULT)0x800A001Cu; /* JS_E_STACK_OVERFLOW */
         }
         if (builtin_id_ != JSB_NONE) {
             return script_invoke_builtin(this, builtin_id_, this_val, args, pvarRes, pspCaller);
+        }
+        if (!is_vbs() && kind_ != u"Function") {
+            return (HRESULT)0x800A138Au; /* TypeError: Function expected */
         }
         std::u16string body, pname, def_mem;
         std::vector<std::u16string> params;
         std::vector<bool> byval;
         bool is_expr = false, is_sub = false;
         ULONG pstart_line = 0, pend_line = 0;
+        LONG pstart_col = 0;
         ComBox<ScriptDispatchObj> closure;
         pthread_mutex_lock(&mu_);
         body = proc_body_;
@@ -8153,6 +8384,7 @@ public:
         is_sub = proc_is_sub_;
         pstart_line = proc_start_line_;
         pend_line = proc_end_line_;
+        pstart_col = proc_start_col_;
         closure = closure_scope_;
         pthread_mutex_unlock(&mu_);
         /* VBScript class instance called directly (e.g. `idxObj(0)` or `Me(0)`): forward to Public Default member */
@@ -8217,7 +8449,16 @@ public:
                         }
                     }
                 }
+                VARIANT prev_fn_args; tt_VariantInit(&prev_fn_args);
+                bool had_prev_fn_args = false;
+                ScriptDispatchObj *saved_cur_args = g_js_cur_args;
+                struct JsArgsGuard {
+                    ScriptDispatchObj *prev;
+                    bool active;
+                    ~JsArgsGuard() { if (active) g_js_cur_args = prev; }
+                } js_args_guard{ saved_cur_args, !is_vbs() };
                 if (!is_vbs()) {
+                    had_prev_fn_args = has_own_member(u"arguments") && get_member(u"arguments", &prev_fn_args);
                     auto *aobj = new (std::nothrow) ScriptDispatchObj(state_, u"Arguments");
                     if (aobj) {
                         if (state_) {
@@ -8235,27 +8476,61 @@ public:
                         aobj->set_member(u"length", lv, false, false, false, {}, false);
                         VARIANT cv; tt_VariantInit(&cv); cv.vt = VT_DISPATCH; cv.pdispVal = static_cast<IDispatch *>(this);
                         aobj->set_member(u"callee", cv, false, false, false, {}, false);
+                        VARIANT clrv; tt_VariantInit(&clrv);
+                        if (saved_cur_args) { clrv.vt = VT_DISPATCH; clrv.pdispVal = static_cast<IDispatch *>(saved_cur_args); }
+                        else clrv.vt = VT_NULL;
+                        aobj->set_member(u"caller", clrv, false, false, false, {}, false);
                         VARIANT av; tt_VariantInit(&av); av.vt = VT_DISPATCH; av.pdispVal = static_cast<IDispatch *>(aobj);
                         frame->set_member(u"arguments", av, true, false, false, {}, false);
+                        frame->set_member_flags(u"arguments", true, false);
+                        this->set_member_force(u"arguments", av, false, false, false, {}, false);
+                        g_js_cur_args = aobj;
+                        for (size_t k = 0; k < params.size(); k++) {
+                            if (k < args.size()) frame->set_member_impl(params[k], args[k], true, false, false, {}, true, false, false);
+                            else { VARIANT ev; tt_VariantInit(&ev); frame->set_member_impl(params[k], ev, true, false, false, {}, true, false, false); }
+                            frame->set_member_flags(params[k], true, false);
+                        }
+                        frame->link_arguments(aobj, params, args.size());
                         aobj->Release();
                     }
-                }
-                for (size_t k = 0; k < params.size(); k++) {
-                    if (k < args.size()) {
-                        frame->set_member(params[k], args[k], true);
-                        if (is_vbs() && arg_arr_kinds && k < arg_arr_kinds->size() && (*arg_arr_kinds)[k] > 0 &&
-                            !(k < byval.size() && byval[k]))
-                            frame->set_dim_arr_kind(params[k], (*arg_arr_kinds)[k]);
-                    } else { VARIANT ev; tt_VariantInit(&ev); frame->set_member(params[k], ev, true); }
+                } else {
+                    for (size_t k = 0; k < params.size(); k++) {
+                        if (k < args.size()) {
+                            frame->set_member(params[k], args[k], true);
+                            if (arg_arr_kinds && k < arg_arr_kinds->size() && (*arg_arr_kinds)[k] > 0 &&
+                                !(k < byval.size() && byval[k]))
+                                frame->set_dim_arr_kind(params[k], (*arg_arr_kinds)[k]);
+                        } else { VARIANT ev; tt_VariantInit(&ev); frame->set_member(params[k], ev, true); }
+                    }
                 }
                 if (is_vbs() && !is_sub && !pname.empty()) {
                     VARIANT ev; tt_VariantInit(&ev);
                     frame->set_member(pname, ev, true);
                 }
+                std::vector<ComBox<IDispatch>> saved_with_stack;
+                if (!is_vbs() && state_) {
+                    pthread_mutex_lock(&state_->mu);
+                    saved_with_stack.swap(state_->js_with_stack);
+                    pthread_mutex_unlock(&state_->mu);
+                }
                 ScriptFlow flow;
                 ScriptCallerGuard caller_guard(true, pspCaller);
                 ScriptVbsErrorScope vbs_err_scope(state_, enter_script, false);
-                hr = script_eval_block_flow(frame, state_, body, is_expr, pvarRes, &flow, 0, pstart_line);
+                hr = script_eval_block_flow(frame, state_, body, is_expr, is_expr ? pvarRes : nullptr, &flow, 0, pstart_line, pstart_col);
+                if (!is_vbs() && state_) {
+                    pthread_mutex_lock(&state_->mu);
+                    state_->js_with_stack.swap(saved_with_stack);
+                    pthread_mutex_unlock(&state_->mu);
+                    saved_with_stack.clear();
+                }
+                if (!is_vbs()) {
+                    g_js_cur_args = saved_cur_args;
+                    js_args_guard.active = false;
+                    frame->detach_arguments();
+                    if (had_prev_fn_args) this->set_member_force(u"arguments", prev_fn_args, false, false, false, {}, false);
+                    else { VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_NULL; this->set_member_force(u"arguments", nv, false, false, false, {}, false); }
+                    tt_VariantClear(&prev_fn_args);
+                }
                 bool was_int = state_ && __atomic_load_n(&state_->script_interrupted, __ATOMIC_ACQUIRE);
                 if (SUCCEEDED(hr) && is_vbs() && was_int) {
                     hr = script_raise_interrupt(state_, pend_line);
@@ -8273,9 +8548,25 @@ public:
                             tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val);
                         }
                     } else if (flow.kind == ScriptFlow::THROW) {
-                        hr = script_raise_error(state_, flow.throw_hr ? flow.throw_hr : E_FAIL,
-                                                u"Microsoft JScript runtime error", true,
-                                                u"Exception thrown and not caught", true);
+                        HRESULT thr_hr = flow.throw_hr ? flow.throw_hr : (HRESULT)0x800A139Eu;
+                        if (enter_script || is_vbs()) {
+                            hr = script_raise_error(state_, thr_hr,
+                                                    u"Microsoft JScript runtime error", true,
+                                                    u"Exception thrown and not caught", true);
+                        } else {
+                            if (state_) {
+                                VARIANT tv; tt_VariantInit(&tv);
+                                tt_VariantCopy(&tv, &flow.val);
+                                VarBox tb = adopt_var(tv);
+                                VarBox old_tb;
+                                pthread_mutex_lock(&state_->mu);
+                                old_tb.swap(state_->pending_throw_val);
+                                state_->pending_throw_val = std::move(tb);
+                                state_->has_pending_throw = true;
+                                pthread_mutex_unlock(&state_->mu);
+                            }
+                            hr = thr_hr;
+                        }
                     } else if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                         tt_VariantClear(pvarRes);
                         frame->get_member(pname, pvarRes);
@@ -8293,7 +8584,7 @@ public:
                         } else tt_VariantClear(&out_p);
                     }
                 }
-                frame->clear_props();
+                if (is_vbs() || frame->refcount() == 1) frame->clear_props();
                 frame->Release();
             }
         }
@@ -8332,22 +8623,19 @@ public:
             }
             tt_VariantClear(&dfn);
         }
-        if (kind_ == u"Date") {
-            pvarRes->vt = VT_BSTR;
-            pvarRes->bstrVal = alloc_bstr(u"Thu Dec 10 2026 00:00:00 UTC");
-            return S_OK;
-        }
-        if (get_prim(pvarRes)) return S_OK;
         VARIANT self_v; tt_VariantInit(&self_v);
         self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
-        VARIANT fn;
-        tt_VariantInit(&fn);
-        if (get_member(u"valueOf", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
+        auto try_method = [&](const std::u16string &mname, bool skip_obj_valueof) -> bool {
+            VARIANT fn; tt_VariantInit(&fn);
+            if (!get_member(mname, &fn) || fn.vt != VT_DISPATCH || !fn.pdispVal) {
+                tt_VariantClear(&fn);
+                return false;
+            }
             void *raw = nullptr;
             HRESULT hr = E_FAIL;
             if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
                 auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                if (sd->builtin_id() != JSB_OBJ_VALUEOF)
+                if (!skip_obj_valueof || sd->builtin_id() != JSB_OBJ_VALUEOF)
                     hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, enter_script);
                 sd->Release();
             } else {
@@ -8355,28 +8643,21 @@ public:
                 hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
             }
             tt_VariantClear(&fn);
-            if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY && pvarRes->vt != VT_DISPATCH) return S_OK;
+            if (SUCCEEDED(hr) && pvarRes->vt != VT_DISPATCH) return true;
             tt_VariantClear(pvarRes);
-        } else {
-            tt_VariantClear(&fn);
+            return false;
+        };
+        if (kind_ == u"Date") {
+            if (try_method(u"toString", false)) return S_OK;
+            if (try_method(u"valueOf", true)) return S_OK;
+            pvarRes->vt = VT_BSTR;
+            pvarRes->bstrVal = alloc_bstr(u"Thu Dec 10 2026 00:00:00 UTC");
+            return S_OK;
         }
-        if (get_member(u"toString", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
-            void *raw = nullptr;
-            HRESULT hr = E_FAIL;
-            if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
-                auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, enter_script);
-                sd->Release();
-            } else {
-                DISPPARAMS dp0 = {};
-                hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
-            }
-            tt_VariantClear(&fn);
-            if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY) return S_OK;
-            tt_VariantClear(pvarRes);
-        } else {
-            tt_VariantClear(&fn);
-        }
+        if (try_method(u"valueOf", true)) return S_OK;
+        if (try_method(u"toString", false)) return S_OK;
+        if (get_prim(pvarRes)) return S_OK;
+        if (!is_vbs()) return DISP_E_MEMBERNOTFOUND;
         pvarRes->vt = VT_BSTR;
         pvarRes->bstrVal = alloc_bstr(u"[object Object]");
         return S_OK;
@@ -8390,12 +8671,15 @@ public:
             tt_VariantInit(pvarRes);
         }
         if (is_closed() && !(wFlags == DISPATCH_PROPERTYGET_ && id != 0 && !is_vbs())) return E_UNEXPECTED_;
+        if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
 
         if (id == 0 /* DISPID_VALUE */) {
             ScriptDepthGuard dg;
             if (!dg.ok) return E_FAIL;
             std::u16string vdef = vbs_default_member();
             if (is_vbs() && !custom_type_name().empty() && vdef.empty())
+                return DISP_E_MEMBERNOTFOUND;
+            if (!is_vbs() && (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)))
                 return DISP_E_MEMBERNOTFOUND;
             if (is_vbs() && !vdef.empty() && (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_))) {
                 if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg)
@@ -8452,7 +8736,7 @@ public:
                 }
                 tt_VariantClear(&dfn);
             }
-            if (wFlags & DISPATCH_METHOD_) {
+            if (wFlags & (DISPATCH_METHOD_ | 0x4000u /* DISPATCH_CONSTRUCT */)) {
                 std::vector<VARIANT> args;
                 const VARIANT *this_val = nullptr;
                 VARIANT this_copy;
@@ -8472,7 +8756,12 @@ public:
                         }
                         for (UINT k = start_rev; k > end_rev; k--) {
                             VARIANT v; tt_VariantInit(&v);
-                            tt_VariantCopy(&v, &pdp->rgvarg[k - 1]);
+                            const VARIANT *src_v = &pdp->rgvarg[k - 1];
+                            if (!is_vbs() && src_v->vt == (VT_BYREF | VT_VARIANT) && src_v->pvarVal &&
+                                tt_mem_readable(src_v->pvarVal, sizeof(VARIANT)))
+                                src_v = src_v->pvarVal;
+                            tt_VariantCopy(&v, src_v);
+                            if (!is_vbs()) script_js_normalize_var(&v);
                             args.push_back(v);
                         }
                     } else if (builtin_id_ == JSB_EVAL) {
@@ -8580,8 +8869,38 @@ public:
             }
             VARIANT copy;
             tt_VariantInit(&copy);
-            HRESULT hr = tt_VariantCopy(&copy, &pdp->rgvarg[0]);
-            if (hr < 0) return hr;
+            const VARIANT *src_put = &pdp->rgvarg[0];
+            if (!is_vbs() && (wFlags & DISPATCH_PROPERTYPUT_) && !(wFlags & DISPATCH_PROPERTYPUTREF_) &&
+                src_put->vt == VT_DISPATCH && src_put->pdispVal && probe_com_vtable(src_put->pdispVal, 7)) {
+                void *raw_sd = nullptr;
+                if (FAILED(src_put->pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_sd)) || !raw_sd) {
+                    IDispatchEx_ *vdex = nullptr;
+                    if (SUCCEEDED(src_put->pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&vdex)) && vdex && probe_com_vtable(vdex, 9)) {
+                        DISPPARAMS dp0 = {}; EXCEPINFO ei0 = {};
+                        VARIANT gv; tt_VariantInit(&gv);
+                        auto *csp = new (std::nothrow) ScriptCallerSP(state_, true, pspCaller);
+                        HRESULT ghr = vdex->InvokeEx(0, lcid, DISPATCH_PROPERTYGET_, &dp0, &gv, &ei0, csp);
+                        if (csp) csp->Release();
+                        if (ei0.bstrSource) tt_SysFreeString(ei0.bstrSource);
+                        if (ei0.bstrDescription) tt_SysFreeString(ei0.bstrDescription);
+                        if (ei0.bstrHelpFile) tt_SysFreeString(ei0.bstrHelpFile);
+                        vdex->Release();
+                        if (SUCCEEDED(ghr)) { copy = gv; }
+                        else { tt_VariantClear(&gv); HRESULT chr = tt_VariantCopy(&copy, src_put); if (chr < 0) return chr; }
+                    } else {
+                        if (vdex && probe_com_ptr(vdex)) vdex->Release();
+                        HRESULT chr = tt_VariantCopy(&copy, src_put);
+                        if (chr < 0) return chr;
+                    }
+                } else {
+                    static_cast<ScriptDispatchObj *>(raw_sd)->Release();
+                    HRESULT chr = tt_VariantCopy(&copy, src_put);
+                    if (chr < 0) return chr;
+                }
+            } else {
+                HRESULT hr = tt_VariantCopy(&copy, src_put);
+                if (hr < 0) return hr;
+            }
             if (is_vbs_cls && (wFlags & DISPATCH_PROPERTYPUT_) && !(wFlags & DISPATCH_PROPERTYPUTREF_) &&
                 copy.vt == VT_DISPATCH && copy.pdispVal && probe_com_vtable(copy.pdispVal, 7)) {
                 VARIANT defv; tt_VariantInit(&defv);
@@ -8658,7 +8977,8 @@ public:
             return DISP_E_MEMBERNOTFOUND;
         }
         if ((is_vbs_cls && is_prop_get) ||
-            ((wFlags & DISPATCH_METHOD_) && (!(wFlags & DISPATCH_PROPERTYGET_) || is_func || use_dp->cArgs > 0))) {
+            ((wFlags & (DISPATCH_METHOD_ | 0x4000u /* DISPATCH_CONSTRUCT */)) &&
+             (!(wFlags & DISPATCH_PROPERTYGET_) || is_func || use_dp->cArgs > 0))) {
             if (vb->v.vt == VT_DISPATCH && vb->v.pdispVal && probe_com_vtable(vb->v.pdispVal, 7)) {
                 void *raw = nullptr;
                 if (SUCCEEDED(vb->v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
@@ -8686,7 +9006,33 @@ public:
                             hr = (HRESULT)0x80020009u; /* DISP_E_EXCEPTION */
                         }
                     } else {
-                        hr = sd->InvokeEx(0, lcid, DISPATCH_METHOD_, use_dp, pvarRes, pei, pspCaller);
+                        bool has_named_this = (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
+                                               tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
+                                               use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */);
+                        if (!is_vbs() && !has_named_this && !(wFlags & 0x4000u) && kind_ != u"Global") {
+                            std::vector<VARIANT> fwd_args;
+                            if (use_dp->cArgs > 0 && use_dp->rgvarg) {
+                                size_t abytes = 0;
+                                if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
+                                    tt_mem_readable(use_dp->rgvarg, abytes)) {
+                                    for (UINT k = use_dp->cArgs; k > 0; k--) {
+                                        VARIANT v; tt_VariantInit(&v);
+                                        const VARIANT *sv = &use_dp->rgvarg[k - 1];
+                                        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && tt_mem_readable(sv->pvarVal, sizeof(VARIANT)))
+                                            sv = sv->pvarVal;
+                                        tt_VariantCopy(&v, sv);
+                                        script_js_normalize_var(&v);
+                                        fwd_args.push_back(v);
+                                    }
+                                }
+                            }
+                            VARIANT this_v; tt_VariantInit(&this_v);
+                            this_v.vt = VT_DISPATCH; this_v.pdispVal = static_cast<IDispatch *>(this);
+                            hr = sd->call_with_this(&this_v, fwd_args, pvarRes, pspCaller, true);
+                            for (auto &a : fwd_args) tt_VariantClear(&a);
+                        } else {
+                            hr = sd->InvokeEx(0, lcid, (wFlags & 0x4000u) ? 0x4000u : DISPATCH_METHOD_, use_dp, pvarRes, pei, pspCaller);
+                        }
                     }
                     sd->Release();
                     return hr;
@@ -8712,7 +9058,7 @@ public:
                     }
                 }
                 return script_call_external_disp(state_, vb->v.pdispVal, &this_v, fwd_args,
-                                                 DISPATCH_METHOD_, pvarRes, pspCaller, lcid, pei);
+                                                 DISPATCH_METHOD_, pvarRes, pspCaller, lcid, pei, true, false);
             }
             return S_OK;
         }
@@ -8729,11 +9075,15 @@ public:
         if (!safe_read_wstr(bstrName, &nm, false)) return E_INVALIDARG;
         bool ci = ((grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0) || is_vbs();
         VarBox old;
+        bool deleted_ok = true;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
-        if (idx >= 0) delete_prop_at_locked((size_t)idx, old);
+        if (idx >= 0) {
+            if (props_[(size_t)idx].dont_delete) deleted_ok = false;
+            else delete_prop_at_locked((size_t)idx, old);
+        }
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return deleted_ok ? S_OK : S_FALSE;
     }
     HRESULT WINAPI DeleteMemberByDispID(DISPID id) override
     {
@@ -8744,14 +9094,14 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD, DWORD *pgrfdex) override
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) override
     {
         if (!pgrfdex || !tt_mem_writable(pgrfdex, sizeof(DWORD))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         int idx = find_id_locked(id);
         pthread_mutex_unlock(&mu_);
         if (idx < 0) return DISP_E_MEMBERNOTFOUND;
-        *pgrfdex = 0x1F;
+        *pgrfdex = 0x1Fu & grfdexFetch;
         return S_OK;
     }
     HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) override
@@ -8781,6 +9131,7 @@ public:
         }
         for (size_t i = start; i < props_.size(); i++) {
             if (props_[i].deleted) continue;
+            if (!is_vbs() && !props_[i].enumerable) continue;
             *pid = props_[i].id;
             pthread_mutex_unlock(&mu_);
             return S_OK;
@@ -8802,7 +9153,7 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
                                          IDispatch *disp, const VARIANT *this_val,
                                          const std::vector<VARIANT> &args, WORD wFlags,
                                          VARIANT *out, IServiceProvider_ *ext_sp,
-                                         LCID lcid, EXCEPINFO *ext_ei)
+                                         LCID lcid, EXCEPINFO *ext_ei, bool pass_this, bool allow_default_sp)
 {
     if (!disp || !probe_com_vtable(disp, 7)) return E_FAIL;
     VARIANT tmp_res;
@@ -8816,13 +9167,15 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
     if (SUCCEEDED(disp->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
         ComBox<ScriptDispatchObj> gs;
         IDispatch *this_disp = nullptr;
-        if (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) {
-            this_disp = this_val->pdispVal;
-        } else if (st) {
-            pthread_mutex_lock(&st->mu);
-            gs = st->global_scope.lock();
-            pthread_mutex_unlock(&st->mu);
-            if (gs) this_disp = static_cast<IDispatch *>(gs->ptr);
+        if (pass_this) {
+            if (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) {
+                this_disp = this_val->pdispVal;
+            } else if (st) {
+                pthread_mutex_lock(&st->mu);
+                gs = st->global_scope.lock();
+                pthread_mutex_unlock(&st->mu);
+                if (gs) this_disp = static_cast<IDispatch *>(gs->ptr);
+            }
         }
         std::vector<VARIANT> rev;
         rev.reserve(args.size() + 1);
@@ -8846,7 +9199,7 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
         }
         ScriptCallerSP *owned_sp = nullptr;
         IServiceProvider_ *use_sp = ext_sp;
-        if (!use_sp) {
+        if (!use_sp && allow_default_sp) {
             owned_sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
             use_sp = owned_sp;
         }
@@ -8870,6 +9223,7 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
         if (local_ei.bstrHelpFile) tt_SysFreeString(local_ei.bstrHelpFile);
     }
     if (!out) tt_VariantClear(&tmp_res);
+    else if (SUCCEEDED(hr) && st && !st->is_vbscript) script_js_normalize_var(out);
     return hr;
 }
 
@@ -8877,19 +9231,39 @@ static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeStat
 
 static inline std::u16string script_trim(const std::u16string &s)
 {
+    auto is_ws = [](char16_t c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' || c == 0xFEFF || c == 0x00A0;
+    };
     size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n' || s[a] == '\v' || s[a] == '\f')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n' || s[b - 1] == '\v' || s[b - 1] == '\f')) b--;
+    while (a < b && is_ws(s[a])) a++;
+    while (b > a && is_ws(s[b - 1])) b--;
     return s.substr(a, b - a);
 }
 
 static inline bool script_is_ident_start(char16_t c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$';
+    if (c < 0x80) return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$';
+    int8_t t = u_charType((UChar32)c);
+    return t == U_UPPERCASE_LETTER || t == U_LOWERCASE_LETTER || t == U_TITLECASE_LETTER ||
+           t == U_MODIFIER_LETTER || t == U_OTHER_LETTER || t == U_LETTER_NUMBER;
 }
 static inline bool script_is_ident_char(char16_t c)
 {
-    return script_is_ident_start(c) || (c >= '0' && c <= '9');
+    if (c < 0x80) return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+    int8_t t = u_charType((UChar32)c);
+    switch (t) {
+    case U_UPPERCASE_LETTER: case U_LOWERCASE_LETTER: case U_TITLECASE_LETTER:
+    case U_MODIFIER_LETTER: case U_OTHER_LETTER: case U_LETTER_NUMBER:
+    case U_NON_SPACING_MARK: case U_ENCLOSING_MARK: case U_COMBINING_SPACING_MARK:
+    case U_DECIMAL_DIGIT_NUMBER:
+    case U_CONNECTOR_PUNCTUATION: case U_DASH_PUNCTUATION: case U_START_PUNCTUATION:
+    case U_END_PUNCTUATION: case U_INITIAL_PUNCTUATION: case U_FINAL_PUNCTUATION:
+    case U_OTHER_PUNCTUATION: case U_MATH_SYMBOL: case U_CURRENCY_SYMBOL:
+    case U_MODIFIER_SYMBOL: case U_OTHER_SYMBOL:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* VBScript passes a plain variable argument of a host (external IDispatch) call by reference: the host gets
@@ -9169,18 +9543,163 @@ static DWORD script_host_grfdex(const std::shared_ptr<ScriptRuntimeState> &st, D
     return base | ((iv & 0xFu) << 28);
 }
 
-/* the site took the error: VBScript only counts S_OK; JScript counts S_OK or E_NOTIMPL */
+/* the site took the error: both VBScript and JScript only return SCRIPT_E_REPORTED when OnScriptError returned S_OK */
 static bool script_note_reported(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT ohr)
 {
-    if (st && st->is_vbscript) {
-        if (ohr != S_OK) return false;
-    } else {
-        if (ohr != S_OK && ohr != E_NOTIMPL) return false;
-    }
+    if (ohr != S_OK) return false;
     pthread_mutex_lock(&st->mu);
     st->errors_reported++;
     pthread_mutex_unlock(&st->mu);
     return true;
+}
+
+static void script_js_normalize_var(VARIANT *v)
+{
+    if (!v) return;
+    switch (v->vt) {
+    case VT_I1: { LONG x = (LONG)v->cVal; v->vt = VT_I4; v->lVal = x; break; }
+    case VT_UI1: { LONG x = (LONG)v->bVal; v->vt = VT_I4; v->lVal = x; break; }
+    case VT_I2: { LONG x = (LONG)v->iVal; v->vt = VT_I4; v->lVal = x; break; }
+    case VT_UI2: { LONG x = (LONG)v->uiVal; v->vt = VT_I4; v->lVal = x; break; }
+    case VT_INT: { LONG x = (LONG)v->intVal; v->vt = VT_I4; v->lVal = x; break; }
+    case VT_UI4:
+    case VT_UINT: {
+        ULONG u = (v->vt == VT_UI4) ? v->ulVal : (ULONG)v->uintVal;
+        if (u <= (ULONG)INT32_MAX) { v->vt = VT_I4; v->lVal = (LONG)u; }
+        else { v->vt = VT_R8; v->dblVal = (double)u; }
+        break;
+    }
+    case VT_R4: { double d = (double)v->fltVal; v->vt = VT_R8; v->dblVal = d; break; }
+    case VT_CY: { double d = (double)v->cyVal.int64 / 10000.0; v->vt = VT_R8; v->dblVal = d; break; }
+    case VT_UNKNOWN: {
+        if (!v->punkVal) {
+            v->vt = VT_DISPATCH;
+            v->pdispVal = nullptr;
+        } else if (probe_com_vtable(v->punkVal, 3)) {
+            IDispatch *d = nullptr;
+            if (SUCCEEDED(v->punkVal->QueryInterface(IID_IDispatch_, (void **)&d)) && d) {
+                v->punkVal->Release();
+                v->vt = VT_DISPATCH;
+                v->pdispVal = d;
+            }
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+static std::u16string script_js_error_desc(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT hr)
+{
+    switch ((uint32_t)hr) {
+    case 0x800A01BDu: return u"Object doesn't support this action";
+    case 0x800A01B6u: return u"Object doesn't support this property or method";
+    case 0x800A03EAu: return u"Syntax error";
+    case 0x800A03ECu: return u"Expected ';'";
+    case 0x800A03EEu: return u"Expected ')'";
+    case 0x800A03FAu: return u"'return' statement outside of function";
+    case 0x800A138Fu: return u"Object expected";
+    case 0x800A139Eu: return u"Exception thrown and not caught";
+    case 0x800A1391u: {
+        std::u16string nm;
+        if (st) {
+            pthread_mutex_lock(&st->mu);
+            nm = st->last_undef_ident;
+            pthread_mutex_unlock(&st->mu);
+        }
+        if (!nm.empty()) return u"'" + nm + u"' is undefined";
+        return u"Variable is undefined";
+    }
+    default: return script_hresult_err_name(hr);
+    }
+}
+
+/* Mark-and-sweep cycle collector for JS ScriptDispatchObj heap (supports cross-engine cycles too) */
+static void script_collect_garbage(const std::shared_ptr<ScriptRuntimeState> &st)
+{
+    if (!st || st->is_vbscript) return;
+    std::vector<ComBox<ScriptDispatchObj>> pinned;
+    ComBox<ScriptDispatchObj> gs;
+    ComBox<ScriptDispatchObj> protos[11];
+    std::vector<ComBox<ScriptDispatchObj>> subs;
+    pthread_mutex_lock(&st->mu);
+    gs = st->global_scope.lock();
+    protos[0] = st->obj_proto; protos[1] = st->arr_proto; protos[2] = st->fn_proto;
+    protos[3] = st->str_proto; protos[4] = st->num_proto; protos[5] = st->bool_proto;
+    protos[6] = st->err_proto; protos[7] = st->date_proto; protos[8] = st->regexp_proto;
+    protos[9] = st->enum_proto; protos[10] = st->vbarray_proto;
+    subs = st->sub_protos;
+    pinned.reserve(st->js_live_objects.size());
+    for (ScriptDispatchObj *o : st->js_live_objects) {
+        if (o && o->try_addref()) pinned.push_back(adopt_com(o));
+    }
+    pthread_mutex_unlock(&st->mu);
+
+    std::unordered_map<ScriptDispatchObj *, size_t> idx_of;
+    std::vector<ScriptDispatchObj *> nodes;
+    for (auto &b : pinned) {
+        if (b && b->ptr && !idx_of.count(b->ptr)) {
+            idx_of[b->ptr] = nodes.size();
+            nodes.push_back(b->ptr);
+        }
+    }
+    for (size_t qi = 0; qi < nodes.size(); qi++) {
+        std::vector<ScriptDispatchObj *> refs;
+        nodes[qi]->collect_sd_refs(&refs);
+        for (ScriptDispatchObj *r : refs) {
+            if (r && !idx_of.count(r) && r->try_addref()) {
+                idx_of[r] = nodes.size();
+                nodes.push_back(r);
+                pinned.push_back(adopt_com(r));
+            }
+        }
+    }
+
+    std::vector<LONG> in_deg(nodes.size(), 0);
+    std::vector<std::vector<size_t>> adj(nodes.size());
+    for (size_t i = 0; i < nodes.size(); i++) {
+        std::vector<ScriptDispatchObj *> refs;
+        nodes[i]->collect_sd_refs(&refs);
+        for (ScriptDispatchObj *r : refs) {
+            auto it = idx_of.find(r);
+            if (it != idx_of.end()) {
+                in_deg[it->second]++;
+                adj[i].push_back(it->second);
+            }
+        }
+    }
+
+    std::vector<bool> alive(nodes.size(), false);
+    std::vector<size_t> q;
+    auto mark = [&](ScriptDispatchObj *o) {
+        if (!o) return;
+        auto it = idx_of.find(o);
+        if (it != idx_of.end() && !alive[it->second]) {
+            alive[it->second] = true;
+            q.push_back(it->second);
+        }
+    };
+    if (gs) mark(gs->ptr);
+    for (int i = 0; i < 11; i++) if (protos[i]) mark(protos[i]->ptr);
+    for (auto &s : subs) if (s) mark(s->ptr);
+    std::unordered_map<ScriptDispatchObj *, LONG> local_holds;
+    for (auto &b : pinned) if (b && b->ptr) local_holds[b->ptr]++;
+    if (gs) local_holds[gs->ptr]++;
+    for (int i = 0; i < 11; i++) if (protos[i]) local_holds[protos[i]->ptr]++;
+    for (auto &s : subs) if (s) local_holds[s->ptr]++;
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (alive[i]) continue;
+        LONG ext = nodes[i]->ref_count() - local_holds[nodes[i]] - in_deg[i];
+        if (ext > 0) { alive[i] = true; q.push_back(i); }
+    }
+    for (size_t qi = 0; qi < q.size(); qi++) {
+        for (size_t nxt : adj[q[qi]]) {
+            if (!alive[nxt]) { alive[nxt] = true; q.push_back(nxt); }
+        }
+    }
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (!alive[i]) nodes[i]->clear_props();
+    }
 }
 
 static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> &st, ULONG line_num)
@@ -9221,7 +9740,7 @@ static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> 
 static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT scode,
                                   const std::u16string &src, bool has_src,
                                   const std::u16string &desc, bool has_desc,
-                                  const std::u16string &help_file, DWORD help_ctx)
+                                  const std::u16string &help_file, DWORD help_ctx, WORD wreserved)
 {
     ComBox<IActiveScriptSite_> site_ref;
     bool resume_next = false;
@@ -9258,7 +9777,7 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
     if (resume_next) return S_OK;
     if (outer_resume) return scode;
     if (site_ref) {
-        auto *err = new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx, {}, err_line, err_col, src_ctx);
+        auto *err = new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx, {}, err_line, err_col, src_ctx, 0, false, wreserved);
         if (err) {
             script_note_reported(st, site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err)));
             err->Release();
@@ -9420,7 +9939,7 @@ static bool script_host_check_ctx_member(const std::shared_ptr<ScriptRuntimeStat
     bool use_unk = has_unk && ((flags & 0x200u) == 0 || reinit_p);
     if (!use_unk && !allow_lazy) return false;
     ComBox<IUnknown> unk;
-    if (allow_lazy && !ctx_bound && site_ref) {
+    if (allow_lazy && (st->is_vbscript || !has_unk) && !ctx_bound && site_ref) {
         IUnknown *raw_unk = nullptr;
         if (SUCCEEDED(site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(canonical_name.c_str()),
                                                  1u /* SCRIPTINFO_IUNKNOWN */, &raw_unk, nullptr)) &&
@@ -9485,6 +10004,145 @@ static void script_collect_host_candidates(const std::shared_ptr<ScriptRuntimeSt
         }
     }
     pthread_mutex_unlock(&st->mu);
+}
+
+static bool script_host_check_global_member(const std::shared_ptr<ScriptRuntimeState> &st,
+                                            const std::u16string &member_name)
+{
+    if (!st || member_name.empty()) return false;
+    std::vector<std::pair<std::u16string, bool>> cands;
+    script_collect_host_candidates(st, u"", true, &cands);
+    for (const auto &cand : cands) {
+        ComBox<IUnknown> unk = script_fetch_item_unk(st, cand.first, cand.second);
+        if (!unk) continue;
+        IDispatchEx_ *dex = nullptr;
+        IDispatch *disp = nullptr;
+        if (FAILED(unk->ptr->QueryInterface(IID_IDispatchEx_, (void **)&dex)) || !dex || !probe_com_vtable(dex, 9)) {
+            if (dex && probe_com_ptr(dex)) dex->Release();
+            dex = nullptr;
+            if (FAILED(unk->ptr->QueryInterface(IID_IDispatch_, (void **)&disp)) || !disp || !probe_com_vtable(disp, 7)) {
+                if (disp && probe_com_ptr(disp)) disp->Release();
+                continue;
+            }
+        }
+        DISPID id = -1;
+        bool found = script_resolve_host_dispid(st, cand.first, dex, disp, member_name, &id);
+        if (dex) dex->Release();
+        if (disp) disp->Release();
+        if (found) return true;
+    }
+    return false;
+}
+
+static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeState> &st,
+                                            const std::u16string &progid,
+                                            VARIANT *out)
+{
+    auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
+    auto co_create = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    auto co_free = lookup_fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    GUID clsid = {};
+    if (!clsid_from || !co_create ||
+        FAILED(clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid)))
+        return (HRESULT)0x800A01ADu;
+
+    DWORD safety = 0;
+    ComBox<IActiveScriptSite_> site_box;
+    ComBox<IInternetHostSecurityManager_> secmgr_box;
+    if (st) {
+        pthread_mutex_lock(&st->mu);
+        safety = st->safety_opts;
+        site_box = st->site;
+        secmgr_box = st->secmgr;
+        pthread_mutex_unlock(&st->mu);
+    }
+    const bool use_secmgr = (safety & 0x8u /* INTERFACE_USES_SECURITY_MANAGER */) != 0;
+    const bool untrusted  = (safety & 0x2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */) != 0;
+    if (untrusted && !use_secmgr)
+        return (HRESULT)0x800A01ADu;
+
+    if (use_secmgr) {
+        if (!secmgr_box) {
+            if (!site_box || !site_box->ptr)
+                return (HRESULT)0x800A01ADu;
+            IServiceProvider_ *sp = nullptr;
+            if (FAILED(site_box->ptr->QueryInterface(IID_IServiceProvider_, (void **)&sp)) || !sp)
+                return (HRESULT)0x800A01ADu;
+            IInternetHostSecurityManager_ *sm = nullptr;
+            HRESULT qhr = sp->QueryService(IID_IInternetHostSecurityManager_, IID_IInternetHostSecurityManager_, (void **)&sm);
+            sp->Release();
+            if (FAILED(qhr) || !sm)
+                return (HRESULT)0x800A01ADu;
+            secmgr_box = adopt_com(sm);
+            if (st) {
+                ComBox<IInternetHostSecurityManager_> discard;
+                pthread_mutex_lock(&st->mu);
+                if (!st->secmgr && !st->closed) st->secmgr = secmgr_box;
+                else discard = secmgr_box;
+                pthread_mutex_unlock(&st->mu);
+                discard.reset();
+            }
+        }
+        DWORD policy = 3 /* URLPOLICY_DISALLOW */;
+        HRESULT phr = secmgr_box->ptr->ProcessUrlAction(0x1200u /* URLACTION_ACTIVEX_RUN */,
+            reinterpret_cast<BYTE *>(&policy), sizeof(policy),
+            reinterpret_cast<BYTE *>(&clsid), sizeof(clsid), 0, 0);
+        if (FAILED(phr) || policy != 0 /* URLPOLICY_ALLOW */)
+            return (HRESULT)0x800A01ADu;
+    }
+
+    IUnknown *unk = nullptr;
+    if (FAILED(co_create(&clsid, nullptr, 0x17, &IID_IUnknown, (void **)&unk)) || !unk)
+        return (HRESULT)0x800A01ADu;
+
+    if (use_secmgr) {
+        struct ConfirmSafety_ { GUID clsid; IUnknown *pUnk; DWORD dwFlags; } cs{};
+        cs.clsid = clsid;
+        cs.pUnk = unk;
+        cs.dwFlags = 0;
+        BYTE *pbuf = nullptr;
+        DWORD psize = 0;
+        HRESULT qhr = secmgr_box->ptr->QueryCustomPolicy(GUID_CUSTOM_CONFIRMOBJECTSAFETY_,
+            &pbuf, &psize, reinterpret_cast<BYTE *>(&cs), sizeof(cs), 0);
+        DWORD cpol = 3 /* URLPOLICY_DISALLOW */;
+        bool ok_pol = SUCCEEDED(qhr) && pbuf && psize >= sizeof(DWORD) && tt_mem_readable(pbuf, sizeof(DWORD));
+        if (ok_pol) {
+            memcpy(&cpol, pbuf, sizeof(DWORD));
+            ok_pol = (cpol == 0 /* URLPOLICY_ALLOW */);
+        }
+        if (pbuf && co_free) co_free(pbuf);
+        if (!ok_pol) {
+            unk->Release();
+            return (HRESULT)0x800A01ADu;
+        }
+    }
+
+    IObjectWithSite_ *ows = nullptr;
+    if (SUCCEEDED(unk->QueryInterface(IID_IObjectWithSite_, (void **)&ows)) && ows) {
+        HRESULT shr = S_OK;
+        if (st && !st->is_vbscript) {
+            auto *site_sp = new (std::nothrow) ScriptCallerSP(st, false, nullptr);
+            shr = ows->SetSite(site_sp ? static_cast<IUnknown *>(site_sp) : (site_box ? static_cast<IUnknown *>(site_box->ptr) : nullptr));
+            if (site_sp) site_sp->Release();
+        } else {
+            shr = ows->SetSite(site_box ? static_cast<IUnknown *>(site_box->ptr) : nullptr);
+        }
+        ows->Release();
+        if (FAILED(shr)) {
+            unk->Release();
+            return (HRESULT)0x800A01ADu;
+        }
+    }
+
+    IDispatch *disp = nullptr;
+    HRESULT dhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp);
+    unk->Release();
+    if (SUCCEEDED(dhr) && disp) {
+        if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; }
+        else disp->Release();
+        return S_OK;
+    }
+    return (HRESULT)0x800A01ADu;
 }
 
 static HRESULT vbs_map_host_hr(HRESULT hr)
@@ -9580,12 +10238,13 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
         *found = true;
         std::vector<VARIANT> rev(args.size());
         for (size_t i = 0; i < args.size(); i++) rev[i] = args[args.size() - 1 - i];
+        VARIANT dummy_arg; tt_VariantInit(&dummy_arg);
         DISPPARAMS dp = {};
-        dp.rgvarg = rev.empty() ? nullptr : rev.data();
+        dp.rgvarg = rev.empty() ? (st->is_vbscript ? nullptr : &dummy_arg) : rev.data();
         dp.cArgs = (UINT)rev.size();
         EXCEPINFO ei = {};
         HRESULT hr = S_OK;
-        WORD call_flags = out ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+        WORD call_flags = (out && (st->is_vbscript || !args.empty())) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
         if (dex) {
             auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
             if (!sp) {
@@ -9600,6 +10259,10 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
             disp->Release();
         }
         if (hr == DISP_E_EXCEPTION_) {
+            if (ei.pfnDeferredFillIn) {
+                auto defer_fn = reinterpret_cast<HRESULT (WINAPI *)(EXCEPINFO *)>(ei.pfnDeferredFillIn);
+                (void)defer_fn(&ei);
+            }
             HRESULT sc = ei.scode ? ei.scode : E_FAIL;
             std::u16string s_src, s_desc, s_help;
             bool has_src = ei.bstrSource != nullptr;
@@ -9616,16 +10279,27 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
                 has_desc = true;
                 if (!has_src) { s_src = u"Microsoft VBScript runtime error"; has_src = true; }
             }
+            if (!st->is_vbscript && ((uint32_t)sc & 0xFFFF0000u) == 0x800A0000u) {
+                if (!has_src) { s_src = u"Microsoft JScript runtime error"; has_src = true; }
+                if (!has_desc) { s_desc = script_js_error_desc(st, sc); has_desc = true; }
+            }
             return script_raise_error(st, sc, s_src, has_src, s_desc, has_desc, s_help, ei.dwHelpContext);
         }
         if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
         if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
         if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+        if (SUCCEEDED(hr) && !st->is_vbscript && out) script_js_normalize_var(out);
         if (FAILED(hr) && st->is_vbscript) {
             HRESULT mapped = vbs_map_host_hr(hr);
             bool is_vb = ((uint32_t)mapped & 0xFFFF0000u) == 0x800A0000u;
             return script_raise_error(st, mapped, u"Microsoft VBScript runtime error", is_vb,
                                       u"Runtime error", is_vb);
+        }
+        if (FAILED(hr) && !st->is_vbscript) {
+            bool is_js = ((uint32_t)hr & 0xFFFF0000u) == 0x800A0000u;
+            WORD wres = is_js ? 0 : (WORD)0x409u;
+            return script_raise_error(st, hr, u"Microsoft JScript runtime error", is_js,
+                                      is_js ? script_js_error_desc(st, hr) : u"", is_js, {}, 0, wres);
         }
         return hr;
     }
@@ -9644,7 +10318,9 @@ static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> 
     std::vector<std::pair<std::u16string, bool>> cands;
     script_collect_host_candidates(st, ctx_item, include_globals, &cands);
 
-    WORD put_flag = is_putref ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
+    WORD put_flag = is_putref
+        ? (st->is_vbscript ? DISPATCH_PROPERTYPUTREF_ : (WORD)(DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_))
+        : DISPATCH_PROPERTYPUT_;
     for (const auto &cand : cands) {
         ComBox<IUnknown> unk = script_fetch_item_unk(st, cand.first, cand.second);
         if (!unk) continue;
@@ -9784,7 +10460,10 @@ static bool script_get_host_ident(const std::shared_ptr<ScriptRuntimeState> &st,
         if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
         if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
         if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-        if (SUCCEEDED(hr)) return true;
+        if (SUCCEEDED(hr)) {
+            if (!st->is_vbscript) script_js_normalize_var(out);
+            return true;
+        }
         tt_VariantClear(out);
     }
     return false;
@@ -9822,7 +10501,7 @@ static bool script_is_numeric_vt(VARTYPE vt)
     }
 }
 
-static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0)
+static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0, bool vbs = false)
 {
     tt_VariantInit(out);
     if (v.vt != VT_DISPATCH || !v.pdispVal || depth > 4) {
@@ -9839,15 +10518,16 @@ static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0)
     } else {
         DISPPARAMS dp = {};
         EXCEPINFO ei = {};
+        WORD pf = vbs ? (DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_) : DISPATCH_PROPERTYGET_;
         IDispatchEx_ *dex = nullptr;
         if (SUCCEEDED(v.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
             auto *sp = new (std::nothrow) ScriptCallerSP({}, g_script_has_caller, g_script_ext_caller);
-            hr = dex->InvokeEx(0, 0, DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_, &dp, &res, &ei, sp);
+            hr = dex->InvokeEx(0, 0, pf, &dp, &res, &ei, sp);
             if (sp) sp->Release();
             dex->Release();
         } else {
             if (dex && probe_com_ptr(dex)) dex->Release();
-            hr = v.pdispVal->Invoke(0, IID_NULL_, 0, DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_, &dp, &res, &ei, nullptr);
+            hr = v.pdispVal->Invoke(0, IID_NULL_, 0, pf, &dp, &res, &ei, nullptr);
         }
         if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
         if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
@@ -9859,6 +10539,30 @@ static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0)
     }
     tt_VariantClear(&res);
     return false;
+}
+
+static double script_utc_from_parts(double y, double m, double d, double H, double M, double S, double MS);
+static double script_local_to_utc(double local_ms);
+static bool script_date_parts(double ms, bool utc, int *y, int *mon, int *mday, int *wday, int *H, int *M, int *S, int *MS);
+
+static double script_ole_date_to_js_ms(double ole_date)
+{
+    if (!std::isfinite(ole_date)) return NAN;
+    double days = trunc(ole_date);
+    double frac = fabs(ole_date - days);
+    double local_ms = (days - 25569.0) * 86400000.0 + floor(frac * 86400000.0 + 0.5);
+    return script_local_to_utc(local_ms);
+}
+
+static std::u16string script_format_js_date_local(double ms)
+{
+    int y = 0, mon = 0, mday = 0, wday = 0, H = 0, M = 0, S = 0, MS = 0;
+    if (!script_date_parts(ms, false, &y, &mon, &mday, &wday, &H, &M, &S, &MS)) return u"NaN";
+    static const char *wdays[7] = { "Sun","Mon","Tue","Wed","Thu","Fri","Sat" };
+    static const char *mons[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+    char buf[128];
+    snprintf(buf, sizeof buf, "%s %s %d %02d:%02d:%02d UTC %04d", wdays[wday], mons[mon], mday, H, M, S, y);
+    return tt_ascii_to_u16(buf);
 }
 
 static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0)
@@ -9912,6 +10616,7 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
         return tt_ascii_to_u16(buf);
     }
     case VT_DATE: {
+        if (!vbs) return script_format_js_date_local(script_ole_date_to_js_ms(v.date));
         auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
         if (vct) {
             VARIANT s; tt_VariantInit(&s);
@@ -9928,7 +10633,7 @@ static std::u16string script_to_string(const VARIANT &v, bool vbs, int depth = 0
     case VT_DISPATCH: {
         if (!v.pdispVal) return vbs ? u"" : u"null";
         VARIANT pr;
-        if (script_to_primitive(v, &pr, depth + 1)) {
+        if (script_to_primitive(v, &pr, depth + 1, vbs)) {
             std::u16string r = script_to_string(pr, vbs, depth + 1);
             tt_VariantClear(&pr);
             return r;
@@ -9958,7 +10663,7 @@ static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth)
     case VT_UINT:  *out = (double)v.uintVal; return true;
     case VT_R4:    *out = (double)v.fltVal; return true;
     case VT_R8:    *out = v.dblVal; return true;
-    case VT_DATE:  *out = v.date; return true;
+    case VT_DATE:  *out = vbs ? v.date : script_ole_date_to_js_ms(v.date); return true;
     case VT_CY:    *out = (double)v.cyVal.int64 / 10000.0; return true;
     case VT_BSTR: {
         std::u16string us;
@@ -9989,8 +10694,20 @@ static bool script_to_number(const VARIANT &v, double *out, bool vbs, int depth)
     }
     case VT_DISPATCH: {
         if (!v.pdispVal) { *out = 0.0; return true; }
+        if (!vbs && probe_com_vtable(v.pdispVal, 7)) {
+            void *raw = nullptr;
+            if (SUCCEEDED(v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                if (sd->kind() == u"Date") {
+                    *out = sd->date_ms();
+                    sd->Release();
+                    return true;
+                }
+                sd->Release();
+            }
+        }
         VARIANT pr;
-        if (script_to_primitive(v, &pr, depth + 1)) {
+        if (script_to_primitive(v, &pr, depth + 1, vbs)) {
             bool ok = script_to_number(pr, out, vbs, depth + 1);
             tt_VariantClear(&pr);
             return ok;
@@ -10116,6 +10833,7 @@ static void script_set_number(VARIANT *out, double r, bool prefer_i2 = false, bo
 
 static bool script_strict_eq(const VARIANT &a, const VARIANT &b)
 {
+    if (a.vt == VT_DATE || b.vt == VT_DATE) return false;
     if (a.vt == VT_EMPTY && b.vt == VT_EMPTY) return true;
     if (a.vt == VT_NULL && b.vt == VT_NULL) return true;
     if (a.vt == VT_NULL && b.vt == VT_DISPATCH && !b.pdispVal) return true;
@@ -10454,7 +11172,36 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
         pthread_mutex_unlock(&st->mu);
         if (fp) fn->set_proto(fp->ptr);
     }
-    fn->set_proc(script_trim(t.substr(lb + 1, t.size() - lb - 2)), std::move(params), false, u"", false, closure);
+    std::u16string fname = script_trim(t.substr(8, lp - 8));
+    std::u16string body_raw = t.substr(lb + 1, t.size() - lb - 2);
+    size_t body_lead = 0;
+    while (body_lead < body_raw.size() && (body_raw[body_lead] == ' ' || body_raw[body_lead] == '\t' || body_raw[body_lead] == '\r' || body_raw[body_lead] == '\n'))
+        body_lead++;
+    ULONG fn_line = 0;
+    LONG fn_col = 0;
+    if (st) {
+        std::u16string src;
+        ULONG cur_ln = 0;
+        pthread_mutex_lock(&st->mu);
+        src = st->cur_exec_src;
+        cur_ln = st->cur_exec_line;
+        pthread_mutex_unlock(&st->mu);
+        fn_line = cur_ln;
+        if (!src.empty()) {
+            size_t pos = src.find(t);
+            if (pos != std::u16string::npos) {
+                size_t bpos = pos + lb + 1 + body_lead;
+                ULONG ln = 0; size_t ls = 0;
+                for (size_t k = 0; k < bpos && k < src.size(); k++) {
+                    if (src[k] == '\n') { ln++; ls = k + 1; }
+                }
+                fn_line = ln;
+                fn_col = (LONG)(bpos - ls);
+            }
+        }
+    }
+    fn->set_proc(script_trim(body_raw), std::move(params), false, fname, false, closure, fn_line, fn_line, {}, fn_col);
+    fn->set_proc_raw_src(t);
     auto *proto = new (std::nothrow) ScriptDispatchObj(st, u"Object");
     if (!proto) { fn->Release(); return false; }
     if (st) {
@@ -10501,7 +11248,9 @@ static void script_arr_set_len(ScriptDispatchObj *arr, size_t len)
     if (len > 0x7FFFFFFFu) len = 0x7FFFFFFFu;
     VARIANT lv; tt_VariantInit(&lv);
     lv.vt = VT_I4; lv.lVal = (LONG)len;
-    arr->set_member(u"length", lv, false, false, false, {}, false);
+    bool is_arr = (arr->kind() == u"Array");
+    arr->set_member(u"length", lv, false, false, false, {}, !is_arr);
+    if (is_arr) arr->set_member_flags(u"length", true, false);
 }
 
 static double script_time_clip(double ms)
@@ -10604,9 +11353,9 @@ static const char16_t *script_hresult_err_name(HRESULT hr)
         return u"ReferenceError";
     case 0x800A1389u: case 0x800A138Au: case 0x800A138Du: case 0x800A138Eu:
     case 0x800A138Fu: case 0x800A1391u: case 0x800A1392u: case 0x800A1394u:
-    case 0x800A1396u: case 0x800A1397u: case 0x800A1398u: case 0x800A13A7u:
-    case 0x800A01B6u: case 0x800A01C1u: case 0x800A01A8u: case 0x800A01BDu:
-    case 0x800A0005u:
+    case 0x800A1395u: case 0x800A1396u: case 0x800A1397u: case 0x800A1398u:
+    case 0x800A13A7u: case 0x800A01B6u: case 0x800A01C1u: case 0x800A01A8u:
+    case 0x800A01BDu: case 0x800A0005u:
         return u"TypeError";
     default:
         if (code >= 0x800A03EAu && code <= 0x800A0415u) return u"SyntaxError";
@@ -10629,6 +11378,7 @@ static ScriptDispatchObj *script_make_js_obj(const std::shared_ptr<ScriptRuntime
     else if (kind == u"Date") pr = st->date_proto;
     else if (kind == u"RegExp") pr = st->regexp_proto;
     else if (kind == u"Enumerator") pr = st->enum_proto;
+    else if (kind == u"VBArray") pr = st->vbarray_proto;
     else pr = st->obj_proto;
     pthread_mutex_unlock(&st->mu);
     if (pr) obj->set_proto(pr->ptr);
@@ -10708,12 +11458,14 @@ static void script_update_regexp_statics(const std::shared_ptr<ScriptRuntimeStat
     tt_VariantClear(&rcv);
     auto set_s = [&](const char16_t *k, const std::u16string &v) {
         VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(v);
-        rc->set_member(k, sv, false, false, false, {}, false);
+        rc->set_member_force(k, sv, false, false, false, {}, false);
+        rc->set_member_flags(k, true, true);
         tt_VariantClear(&sv);
     };
     auto set_i = [&](const char16_t *k, LONG v) {
         VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = v;
-        rc->set_member(k, iv, false, false, false, {}, false);
+        rc->set_member_force(k, iv, false, false, false, {}, false);
+        rc->set_member_flags(k, true, true);
     };
     set_s(u"input", input);
     set_s(u"$_", input);
@@ -10748,14 +11500,189 @@ static bool script_re_props(ScriptDispatchObj *sd, std::u16string &pat, bool &g,
     ic = sd->get_member(u"ignoreCase", &v) && script_to_bool(v, false); tt_VariantClear(&v);
     ml = sd->get_member(u"multiline", &v) && script_to_bool(v, false); tt_VariantClear(&v);
     double d = 0.0;
-    if (sd->get_member(u"lastIndex", &v)) script_to_number(v, &d, false);
+    if (sd->get_member(u"lastIndex", &v)) {
+        if (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) d = 0.0;
+        else if (!script_to_number(v, &d, false)) d = 0.0;
+    }
     tt_VariantClear(&v);
-    li = (std::isfinite(d) && d >= 0.0) ? (int64_t)trunc(d) : 0;
+    li = std::isfinite(d) ? (int64_t)trunc(d) : 0;
     return true;
 }
 
-static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
-                                    const std::u16string &input, size_t start_u16, JsReMatchInfo &out)
+static double script_date_parse(const std::u16string &raw)
+{
+    std::string s = tt_u16_to_utf8(script_trim(raw));
+    if (s.empty()) return NAN;
+    static const char *const mons[12] = {
+        "january","february","march","april","may","june",
+        "july","august","september","october","november","december"
+    };
+    static const char *const wdays[7] = {
+        "sunday","monday","tuesday","wednesday","thursday","friday","saturday"
+    };
+    auto to_lo = [](const std::string &w) {
+        std::string r = w;
+        for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        return r;
+    };
+    int year = -1, month = -1, day = -1, hour = 0, min = 0, sec = 0;
+    bool has_year = false, has_month = false, has_day = false, has_time = false;
+    bool has_tz = false, is_bc = false;
+    int ampm = 0; /* 1=AM, 2=PM */
+    double tz_min = 0.0;
+    std::vector<int> nums;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        char c = s[i];
+        if (c == ' ' || c == '\t' || c == ',' || c == '\r' || c == '\n') { i++; continue; }
+        if (c == '(') {
+            int d = 1; i++;
+            while (i < n && d > 0) { if (s[i] == '(') d++; else if (s[i] == ')') d--; i++; }
+            continue;
+        }
+        /* Bare timezone offset +HHMM / -HHMM / +H */
+        if ((c == '+' || c == '-') && i + 1 < n && s[i + 1] >= '0' && s[i + 1] <= '9') {
+            int sign = (c == '-') ? -1 : 1;
+            size_t j = i + 1;
+            int val = 0, digs = 0;
+            while (j < n && s[j] >= '0' && s[j] <= '9') { if (val < 100000000) val = val * 10 + (s[j] - '0'); j++; digs++; }
+            double off_m = (digs <= 2) ? (val * 60.0) : ((val / 100) * 60.0 + (val % 100));
+            if (j < n && s[j] == ':') {
+                j++;
+                int mv = 0;
+                while (j < n && s[j] >= '0' && s[j] <= '9') { if (mv < 100000000) mv = mv * 10 + (s[j] - '0'); j++; }
+                off_m = val * 60.0 + mv;
+            }
+            tz_min = sign * off_m;
+            has_tz = true;
+            i = j;
+            continue;
+        }
+        /* Word token */
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            size_t j = i;
+            while (j < n && ((s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= 'a' && s[j] <= 'z'))) j++;
+            std::string w = to_lo(s.substr(i, j - i));
+            i = j;
+            if (w == "utc" || w == "gmt") {
+                has_tz = true; tz_min = 0.0;
+                if (i < n && (s[i] == '+' || s[i] == '-')) {
+                    int sign = (s[i] == '-') ? -1 : 1;
+                    i++;
+                    int val = 0, digs = 0;
+                    while (i < n && s[i] >= '0' && s[i] <= '9') { if (val < 100000000) val = val * 10 + (s[i] - '0'); i++; digs++; }
+                    double off_m = (digs <= 2) ? (val * 60.0) : ((val / 100) * 60.0 + (val % 100));
+                    if (i < n && s[i] == ':') {
+                        i++;
+                        int mv = 0;
+                        while (i < n && s[i] >= '0' && s[i] <= '9') { if (mv < 100000000) mv = mv * 10 + (s[i] - '0'); i++; }
+                        off_m = val * 60.0 + mv;
+                    }
+                    tz_min = sign * off_m;
+                }
+                continue;
+            }
+            if (w == "am") { if (ampm) return NAN; ampm = 1; continue; }
+            if (w == "pm") { if (ampm) return NAN; ampm = 2; continue; }
+            if (w == "bc" || w == "bce") { is_bc = true; continue; }
+            if (w == "ad" || w == "ce") { continue; }
+            /* Check month (JScript prefix match: "ju" -> July because reverse/last match or check July before June) */
+            int matched_m = -1;
+            if (w.size() >= 2) {
+                for (int m = 11; m >= 0; m--) {
+                    if (strncmp(mons[m], w.c_str(), w.size()) == 0) { matched_m = m; break; }
+                }
+            }
+            if (matched_m >= 0) {
+                if (has_month) return NAN;
+                month = matched_m; has_month = true;
+                continue;
+            }
+            bool is_wd = false;
+            if (w.size() >= 2) {
+                for (int d = 0; d < 7; d++) {
+                    if (strncmp(wdays[d], w.c_str(), w.size()) == 0) { is_wd = true; break; }
+                }
+            }
+            if (is_wd) continue;
+            return NAN;
+        }
+        /* Number (possibly slash date a/b/c or time h:m[:s]) */
+        if (c >= '0' && c <= '9') {
+            auto read_num = [&]() {
+                int v = 0;
+                while (i < n && s[i] >= '0' && s[i] <= '9') { if (v < 100000000) v = v * 10 + (s[i] - '0'); i++; }
+                return v;
+            };
+            int n1 = read_num();
+            if (i < n && s[i] == ':') {
+                if (has_time) return NAN;
+                has_time = true;
+                hour = n1;
+                while (i < n && s[i] == ':') i++;
+                if (i < n && s[i] >= '0' && s[i] <= '9') min = read_num();
+                while (i < n && s[i] == ':') i++;
+                if (i < n && s[i] >= '0' && s[i] <= '9') sec = read_num();
+                continue;
+            }
+            if (i < n && (s[i] == '/' || s[i] == '-')) {
+                char sep = s[i++];
+                if (i >= n || s[i] < '0' || s[i] > '9') return NAN;
+                int n2 = read_num();
+                int n3 = -1;
+                if (i < n && s[i] == sep) {
+                    i++;
+                    if (i >= n || s[i] < '0' || s[i] > '9') return NAN;
+                    n3 = read_num();
+                }
+                if (has_month || has_day || has_year) return NAN;
+                if (n3 < 0) return NAN;
+                if (n1 >= 70) { year = n1; month = n2 - 1; day = n3; }
+                else { month = n1 - 1; day = n2; year = n3; }
+                has_year = has_month = has_day = true;
+                continue;
+            }
+            nums.push_back(n1);
+            continue;
+        }
+        return NAN;
+    }
+    if (!has_year && !has_day) {
+        if (!has_month || nums.size() < 2) return NAN;
+        /* Pick year vs day from nums (e.g. "71 ... Dec 12" or "12 Au 91" or "Se 001 70") */
+        if (nums.size() == 2) {
+            if (nums[0] >= 70) { year = nums[0]; day = nums[1]; }
+            else { day = nums[0]; year = nums[1]; }
+            has_year = has_day = true;
+        } else {
+            return NAN;
+        }
+    } else if (!has_year && nums.size() == 1) {
+        year = nums[0]; has_year = true;
+    } else if (!has_day && nums.size() == 1) {
+        day = nums[0]; has_day = true;
+    } else if (!nums.empty()) {
+        return NAN;
+    }
+    if (!has_year || !has_month || !has_day) return NAN;
+    if (is_bc) {
+        year = 1 - year;
+    } else if (year >= 0 && year <= 99) {
+        year += 1900;
+    }
+    if (ampm == 1) {
+        if (hour == 12) hour = 0;
+    } else if (ampm == 2) {
+        if (hour < 12) hour += 12;
+    }
+    double ms = script_utc_from_parts((double)year, (double)month, (double)day, (double)hour, (double)min, (double)sec, 0.0);
+    if (!std::isfinite(ms)) return NAN;
+    if (has_tz) return script_time_clip(ms - tz_min * 60000.0);
+    return script_local_to_utc(ms);
+}
+
+static HRESULT script_js_re_exec_single(const std::u16string &pat, bool ic, bool ml,
+                                        const std::u16string &input, size_t start_u16, JsReMatchInfo &out)
 {
     out = JsReMatchInfo{};
     if (start_u16 > input.size()) return S_OK;
@@ -10785,8 +11712,51 @@ static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
     return S_OK;
 }
 
-static std::u16string script_uri_encode(const std::u16string &in, bool is_comp)
+static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
+                                    const std::u16string &input, size_t start_u16, JsReMatchInfo &out)
 {
+    /* Split top-level '|' branches so JS ordered-alternation (first branch wins at equal start) beats POSIX leftmost-longest */
+    std::vector<std::u16string> alts;
+    {
+        int par = 0; bool in_cls = false; size_t seg = 0;
+        for (size_t k = 0; k < pat.size(); k++) {
+            char16_t c = pat[k];
+            if (c == '\\' && k + 1 < pat.size()) { k++; continue; }
+            if (in_cls) { if (c == ']') in_cls = false; continue; }
+            if (c == '[') { in_cls = true; continue; }
+            if (c == '(') par++;
+            else if (c == ')' && par > 0) par--;
+            else if (c == '|' && par == 0) { alts.push_back(pat.substr(seg, k - seg)); seg = k + 1; }
+        }
+        if (!alts.empty()) alts.push_back(pat.substr(seg));
+    }
+    /* Only split when branches have no capturing groups (preserves group numbering cleanly when captures exist) */
+    bool has_cap = (pat.find('(') != std::u16string::npos);
+    if (alts.size() <= 1 || has_cap) return script_js_re_exec_single(pat, ic, ml, input, start_u16, out);
+    out = JsReMatchInfo{};
+    for (const auto &br : alts) {
+        JsReMatchInfo cand;
+        HRESULT hr = script_js_re_exec_single(br, ic, ml, input, start_u16, cand);
+        if (FAILED(hr)) return hr;
+        if (cand.matched && (!out.matched || cand.start_u16 < out.start_u16)) {
+            out = std::move(cand);
+            if (out.start_u16 == start_u16) break;
+        }
+    }
+    return S_OK;
+}
+
+static bool script_uri_encode(const std::u16string &in, bool is_comp, std::u16string *res_out)
+{
+    for (size_t i = 0; i < in.size(); i++) {
+        char16_t c = in[i];
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= in.size() || in[i + 1] < 0xDC00 || in[i + 1] > 0xDFFF) return false;
+            i++;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return false;
+        }
+    }
     std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
     out.reserve(utf8.size() * 2);
@@ -10800,10 +11770,11 @@ static std::u16string script_uri_encode(const std::u16string &in, bool is_comp)
         if (safe) out.push_back((char)c);
         else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
     }
-    return tt_utf8_to_u16(out);
+    *res_out = tt_utf8_to_u16(out);
+    return true;
 }
 
-static std::u16string script_uri_decode(const std::u16string &in)
+static bool script_uri_decode(const std::u16string &in, std::u16string *res_out)
 {
     std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
@@ -10814,23 +11785,53 @@ static std::u16string script_uri_decode(const std::u16string &in)
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
-    for (size_t i = 0; i < utf8.size(); i++) {
-        if (utf8[i] == '%' && i + 2 < utf8.size()) {
-            int h1 = hv(utf8[i + 1]), h2 = hv(utf8[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                out.push_back((char)((h1 << 4) | h2));
-                i += 2;
-                continue;
+    auto read_pct = [&](size_t &idx, uint8_t &b) -> bool {
+        if (idx + 2 >= utf8.size() || utf8[idx] != '%') return false;
+        int h1 = hv(utf8[idx + 1]), h2 = hv(utf8[idx + 2]);
+        if (h1 < 0 || h2 < 0) return false;
+        b = (uint8_t)((h1 << 4) | h2);
+        idx += 3;
+        return true;
+    };
+    for (size_t i = 0; i < utf8.size(); ) {
+        if (utf8[i] == '%') {
+            uint8_t b0 = 0;
+            if (!read_pct(i, b0)) return false;
+            if (b0 < 0x80) {
+                out.push_back((char)b0);
+            } else {
+                int extra = 0;
+                uint32_t cp = 0;
+                if ((b0 & 0xE0) == 0xC0) { extra = 1; cp = b0 & 0x1F; }
+                else if ((b0 & 0xF0) == 0xE0) { extra = 2; cp = b0 & 0x0F; }
+                else if ((b0 & 0xF8) == 0xF0) { extra = 3; cp = b0 & 0x07; }
+                else return false;
+                uint8_t seq[4] = { b0, 0, 0, 0 };
+                for (int k = 1; k <= extra; k++) {
+                    if (!read_pct(i, seq[k]) || (seq[k] & 0xC0) != 0x80) return false;
+                    cp = (cp << 6) | (seq[k] & 0x3F);
+                }
+                if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) || (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+                    (cp >= 0xD800 && cp <= 0xDFFF))
+                    return false;
+                for (int k = 0; k <= extra; k++) out.push_back((char)seq[k]);
             }
+        } else {
+            out.push_back(utf8[i++]);
         }
-        out.push_back(utf8[i]);
     }
-    return tt_utf8_to_u16(out);
+    *res_out = tt_utf8_to_u16(out);
+    return true;
 }
 
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
                                      const std::vector<VARIANT> &args, VARIANT *out, IServiceProvider_ *sp)
 {
+    VARIANT *orig_out = out;
+    VARIANT scratch_out;
+    tt_VariantInit(&scratch_out);
+    struct ScratchGuard { VARIANT *v; ~ScratchGuard() { if (v) tt_VariantClear(v); } } sg{ out ? nullptr : &scratch_out };
+    if (!out) out = &scratch_out;
     auto st = fn ? fn->state() : std::shared_ptr<ScriptRuntimeState>();
     auto arg_num = [&](size_t idx, double def = NAN) -> double {
         if (idx >= args.size()) return def;
@@ -10858,6 +11859,11 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         std::u16string code;
         if (!safe_read_wstr(args[0].bstrVal, &code, true)) return E_INVALIDARG;
+        std::u16string cc_code;
+        HRESULT cchr = js_preprocess_cc(st, code, &cc_code);
+        if (FAILED(cchr)) return cchr;
+        HRESULT vhr = js_validate_compile(st, cc_code, false);
+        if (FAILED(vhr)) return vhr;
         ComBox<ScriptDispatchObj> tgt = fn->get_eval_scope();
         if (!tgt && st) {
             pthread_mutex_lock(&st->mu);
@@ -10866,7 +11872,18 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         if (!tgt) return S_OK;
         ScriptCallerGuard caller_guard(true, sp);
-        return script_eval_block(tgt->ptr, st, code, false, out, 0);
+        if (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) {
+            auto *ef = new (std::nothrow) ScriptDispatchObj(st, u"CallFrame");
+            if (ef) {
+                ef->set_proto(tgt->ptr);
+                ef->set_member(u"this", *this_val, true, false, false, {}, false);
+                HRESULT ehr = script_eval_block(ef, st, cc_code, false, out, 0);
+                if (ef->refcount() == 1) ef->clear_props();
+                ef->Release();
+                return ehr;
+            }
+        }
+        return script_eval_block(tgt->ptr, st, cc_code, false, out, 0);
     }
     case JSB_ISNAN:
         if (out) { out->vt = VT_BOOL; out->boolVal = std::isnan(arg_num(0, NAN)) ? VARIANT_TRUE : VARIANT_FALSE; }
@@ -10909,13 +11926,21 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_ENCODEURI:
-    case JSB_ENCODEURICOMP:
-        if (out) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_uri_encode(arg_str(0, u"undefined"), bid == JSB_ENCODEURICOMP)); }
+    case JSB_ENCODEURICOMP: {
+        std::u16string enc;
+        if (!script_uri_encode(arg_str(0, u"undefined"), bid == JSB_ENCODEURICOMP, &enc))
+            return (HRESULT)0x800A13A0u; /* URIError: invalid char */
+        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(enc);
         return S_OK;
+    }
     case JSB_DECODEURI:
-    case JSB_DECODEURICOMP:
-        if (out) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_uri_decode(arg_str(0, u"undefined"))); }
+    case JSB_DECODEURICOMP: {
+        std::u16string dec;
+        if (!script_uri_decode(arg_str(0, u"undefined"), &dec))
+            return (HRESULT)0x800A13A1u; /* URIError: invalid coding */
+        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(dec);
         return S_OK;
+    }
     case JSB_ESCAPE: {
         if (!out) return S_OK;
         std::u16string s = arg_str(0, u"undefined"), r;
@@ -10979,19 +12004,19 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (std::isnan(d)) { best = NAN; break; }
             if (d > best || (d == 0.0 && best == 0.0 && !std::signbit(d))) best = d;
         }
-        script_set_number(out, best, false, true);
+        script_set_number(out, best);
         return S_OK;
     }
     case JSB_MATH_MIN: {
         if (!out) return S_OK;
-        if (args.empty()) { script_set_number(out, INFINITY, false, true); return S_OK; }
+        if (args.empty()) { script_set_number(out, INFINITY); return S_OK; }
         double best = INFINITY;
         for (size_t i = 0; i < args.size(); i++) {
             double d = arg_num(i);
             if (std::isnan(d)) { best = NAN; break; }
             if (d < best || (d == 0.0 && best == 0.0 && std::signbit(d))) best = d;
         }
-        script_set_number(out, best, false, true);
+        script_set_number(out, best);
         return S_OK;
     }
     case JSB_MATH_ABS:    if (out) script_set_number(out, fabs(arg_num(0))); return S_OK;
@@ -11043,7 +12068,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         auto *o = script_make_js_obj(st, okind);
         if (!o) return E_OUTOFMEMORY;
-        if (!args.empty() && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL) {
+        if (!args.empty() && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL &&
+            !(args[0].vt == VT_DISPATCH && !args[0].pdispVal)) {
             o->set_prim(args[0]);
             if (args[0].vt == VT_BSTR) {
                 std::u16string s;
@@ -11102,7 +12128,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (enm.empty()) enm = u"Error";
         VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(msg);
         e->set_member(u"message", mv, false, false, false, {}, true);
-        e->set_member(u"description", mv, false, false, false, {}, true);
+        e->set_member(u"description", mv, false, false, false, {}, false);
         tt_VariantClear(&mv);
         VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(enm);
         e->set_member(u"name", nv, false, false, false, {}, false);
@@ -11118,20 +12144,28 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_FN_CTOR: {
         if (!out) return S_OK;
         std::vector<std::u16string> params;
-        std::u16string body;
+        std::u16string body, raw_params;
         if (!args.empty()) {
             body = arg_str(args.size() - 1);
             for (size_t i = 0; i + 1 < args.size(); i++) {
+                std::u16string ai = arg_str(i);
+                if (i > 0) raw_params += u", ";
+                raw_params += ai;
                 std::vector<std::u16string> ps;
-                script_split_top(arg_str(i), ',', ps);
+                script_split_top(ai, ',', ps);
                 for (auto &p : ps) { auto tp = script_trim(p); if (!tp.empty()) params.push_back(std::move(tp)); }
             }
         }
         auto *f = script_make_js_obj(st, u"Function");
         if (!f) return E_OUTOFMEMORY;
         f->set_proc(body, std::move(params), false);
+        f->set_proc_raw_src(u"function anonymous(" + raw_params + u") {\n" + body + u"\n}");
         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(f);
         return S_OK;
+    }
+    case JSB_ACTIVEX_CTOR: {
+        if (args.empty() || args[0].vt != VT_BSTR) return (HRESULT)0x800A01ADu;
+        return script_create_activex_object(st, arg_str(0), out);
     }
 
     case JSB_OBJ_TOLOCALESTR: {
@@ -11139,18 +12173,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             VARIANT ts; tt_VariantInit(&ts);
             bool got = sd->get_member(u"toString", &ts);
             sd->Release();
-            if (got && ts.vt == VT_DISPATCH && ts.pdispVal) {
-                void *raw = nullptr;
-                if (SUCCEEDED(ts.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
-                    auto *fn_ts = static_cast<ScriptDispatchObj *>(raw);
-                    if (fn_ts->builtin_id() != JSB_OBJ_TOLOCALESTR) {
-                        HRESULT ihr = fn_ts->call_with_this(this_val, {}, out, nullptr);
-                        fn_ts->Release();
-                        tt_VariantClear(&ts);
-                        return ihr;
-                    }
+            if (!got || ts.vt != VT_DISPATCH || !ts.pdispVal) {
+                tt_VariantClear(&ts);
+                return (HRESULT)0x800A01B6u; /* Object doesn't support this property or method */
+            }
+            void *raw = nullptr;
+            if (SUCCEEDED(ts.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *fn_ts = static_cast<ScriptDispatchObj *>(raw);
+                if (fn_ts->builtin_id() != JSB_OBJ_TOLOCALESTR) {
+                    HRESULT ihr = fn_ts->call_with_this(this_val, {}, out, nullptr);
                     fn_ts->Release();
+                    tt_VariantClear(&ts);
+                    return ihr;
                 }
+                fn_ts->Release();
             }
             tt_VariantClear(&ts);
         }
@@ -11165,7 +12201,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         else if (script_is_numeric_vt(this_val->vt)) tag = u"Number";
         else if (auto *sd = get_this_sd()) {
             tag = sd->kind();
-            if (tag == u"CallFrame" || tag == u"Global" || tag == u"Arguments" || tag == u"Enumerator") tag = u"Object";
+            if (tag == u"CallFrame" || tag == u"Global" || tag == u"Arguments" || tag == u"Enumerator" || tag == u"VBArray") tag = u"Object";
             sd->Release();
         }
         out->vt = VT_BSTR;
@@ -11183,27 +12219,29 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         return S_OK;
     case JSB_OBJ_HASOWNPROP: {
-        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A1396u;
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A138Fu;
         if (!out) return S_OK;
         bool has = false;
-        std::u16string k = arg_str(0);
-        if (auto *sd = get_this_sd()) {
-            has = sd->has_own_member(k);
-            sd->Release();
-        } else if (this_val->vt == VT_DISPATCH && this_val->pdispVal && probe_com_vtable(this_val->pdispVal, 7)) {
-            IDispatchEx_ *dex = nullptr;
-            if (SUCCEEDED(this_val->pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex) {
-                if (probe_com_vtable(dex, 9)) {
-                    BSTR bn = alloc_bstr(k);
+        if (!args.empty()) {
+            std::u16string k = arg_str(0);
+            if (auto *sd = get_this_sd()) {
+                has = sd->has_own_member(k);
+                sd->Release();
+            } else if (this_val->vt == VT_DISPATCH && this_val->pdispVal && probe_com_vtable(this_val->pdispVal, 7)) {
+                IDispatchEx_ *dex = nullptr;
+                if (SUCCEEDED(this_val->pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex) {
+                    if (probe_com_vtable(dex, 9)) {
+                        BSTR bn = alloc_bstr(k);
+                        DISPID did = -1;
+                        if (bn && SUCCEEDED(dex->GetDispID(bn, script_host_grfdex(st, 0x1u), &did))) has = true;
+                        if (bn) tt_SysFreeString(bn);
+                    }
+                    dex->Release();
+                } else {
+                    WCHAR *nm = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(k.c_str()));
                     DISPID did = -1;
-                    if (bn && SUCCEEDED(dex->GetDispID(bn, 0, &did))) has = true;
-                    if (bn) tt_SysFreeString(bn);
+                    if (SUCCEEDED(this_val->pdispVal->GetIDsOfNames(IID_NULL_, &nm, 1, 0, &did))) has = true;
                 }
-                dex->Release();
-            } else {
-                WCHAR *nm = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(k.c_str()));
-                DISPID did = -1;
-                if (SUCCEEDED(this_val->pdispVal->GetIDsOfNames(IID_NULL_, &nm, 1, 0, &did))) has = true;
             }
         }
         out->vt = VT_BOOL; out->boolVal = has ? VARIANT_TRUE : VARIANT_FALSE;
@@ -11237,6 +12275,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_FN_CALL:
     case JSB_FN_APPLY: {
+        if (this_val && this_val->vt == VT_DISPATCH && !this_val->pdispVal) return (HRESULT)0x800A01A8u; /* E_OBJECT_REQUIRED */
         auto *target = get_this_sd();
         if (target && target->kind() != u"Function") { target->Release(); return (HRESULT)0x800A138Au; }
         IDispatch *ext_target = (!target && this_val && this_val->vt == VT_DISPATCH &&
@@ -11244,28 +12283,86 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                                     ? this_val->pdispVal : nullptr;
         if (!target && !ext_target) return (HRESULT)0x800A138Au;
         const VARIANT *t_arg = !args.empty() ? &args[0] : nullptr;
+        VARIANT boxed_this; tt_VariantInit(&boxed_this);
+        bool target_is_script_fn = (target && !target->is_builtin_native()) || ext_target != nullptr;
+        if (target_is_script_fn) {
+            if (!t_arg || t_arg->vt == VT_EMPTY || t_arg->vt == VT_NULL) {
+                if (st) {
+                    ComBox<IUnknown> host_unk;
+                    ComBox<ScriptDispatchObj> gs;
+                    pthread_mutex_lock(&st->mu);
+                    gs = st->global_scope.lock();
+                    for (const auto &ni : st->named_items) {
+                        if ((ni.flags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */) && !(ni.flags & 0x200u) && ni.unk) {
+                            host_unk = ni.unk;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                    if (host_unk) {
+                        IDispatch *hd = nullptr;
+                        if (SUCCEEDED(host_unk->ptr->QueryInterface(IID_IDispatch_, (void **)&hd)) && hd) {
+                            boxed_this.vt = VT_DISPATCH; boxed_this.pdispVal = hd;
+                            t_arg = &boxed_this;
+                        }
+                    } else if (gs) {
+                        gs->ptr->AddRef();
+                        boxed_this.vt = VT_DISPATCH; boxed_this.pdispVal = static_cast<IDispatch *>(gs->ptr);
+                        t_arg = &boxed_this;
+                    }
+                }
+            } else if (t_arg->vt != VT_DISPATCH && t_arg->vt != VT_UNKNOWN) {
+                std::u16string okind = u"Object";
+                if (script_is_numeric_vt(t_arg->vt)) okind = u"Number";
+                else if (t_arg->vt == VT_BSTR) okind = u"String";
+                else if (t_arg->vt == VT_BOOL) okind = u"Boolean";
+                if (auto *bo = script_make_js_obj(st, okind)) {
+                    bo->set_prim(*t_arg);
+                    if (t_arg->vt == VT_BSTR) {
+                        std::u16string bs;
+                        if (t_arg->bstrVal) safe_read_wstr(t_arg->bstrVal, &bs, true);
+                        VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)bs.size();
+                        bo->set_member(u"length", lv, false, false, false, {}, false);
+                    }
+                    boxed_this.vt = VT_DISPATCH; boxed_this.pdispVal = static_cast<IDispatch *>(bo);
+                    t_arg = &boxed_this;
+                }
+            }
+        }
         std::vector<VARIANT> call_args;
         if (bid == JSB_FN_CALL) {
             for (size_t i = 1; i < args.size(); i++) {
                 VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &args[i]); call_args.push_back(c);
             }
-        } else if (args.size() >= 2 && args[1].vt == VT_DISPATCH && args[1].pdispVal) {
-            void *raw = nullptr;
-            if (SUCCEEDED(args[1].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
-                auto *a = static_cast<ScriptDispatchObj *>(raw);
-                size_t al = script_arr_len(a);
-                for (size_t i = 0; i < al && i < 256; i++) {
-                    char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
-                    VARIANT ev; tt_VariantInit(&ev);
-                    a->get_member(tt_ascii_to_u16(ib), &ev);
-                    call_args.push_back(ev);
+        } else if (args.size() >= 2 && args[1].vt != VT_EMPTY && args[1].vt != VT_NULL) {
+            bool valid_apply_arr = false;
+            if (args[1].vt == VT_DISPATCH && args[1].pdispVal) {
+                void *raw = nullptr;
+                if (SUCCEEDED(args[1].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    auto *a = static_cast<ScriptDispatchObj *>(raw);
+                    if (a->kind() == u"Array" || a->kind() == u"Arguments") {
+                        valid_apply_arr = true;
+                        size_t al = script_arr_len(a);
+                        for (size_t i = 0; i < al && i < 256; i++) {
+                            char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
+                            VARIANT ev; tt_VariantInit(&ev);
+                            a->get_member(tt_ascii_to_u16(ib), &ev);
+                            call_args.push_back(ev);
+                        }
+                    }
+                    a->Release();
                 }
-                a->Release();
+            }
+            if (!valid_apply_arr) {
+                tt_VariantClear(&boxed_this);
+                if (target) target->Release();
+                return (HRESULT)0x800A1396u; /* E_JSCRIPT_EXPECTED */
             }
         }
         HRESULT hr = target
-            ? target->call_with_this(t_arg, call_args, out, sp)
-            : script_call_external_disp(st, ext_target, t_arg, call_args, DISPATCH_METHOD_, out, sp);
+            ? target->call_with_this(t_arg, call_args, orig_out, sp)
+            : script_call_external_disp(st, ext_target, t_arg, call_args, DISPATCH_METHOD_, orig_out, sp);
+        tt_VariantClear(&boxed_this);
         for (auto &v : call_args) tt_VariantClear(&v);
         if (target) target->Release();
         return hr;
@@ -11282,10 +12379,15 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (target->is_builtin_native()) {
                 r = u"\nfunction " + nm + u"() {\n    [native code]\n}\n";
             } else {
-                std::vector<std::u16string> ps = target->proc_params_copy();
-                r = u"function " + (nm.empty() ? u"anonymous" : nm) + u"(";
-                for (size_t i = 0; i < ps.size(); i++) { if (i > 0) r += u", "; r += ps[i]; }
-                r += u") {\n" + target->proc_body_copy() + u"\n}";
+                std::u16string raw_s = target->proc_raw_src_copy();
+                if (!raw_s.empty()) {
+                    r = raw_s;
+                } else {
+                    std::vector<std::u16string> ps = target->proc_params_copy();
+                    r = u"function " + (nm.empty() ? u"anonymous" : nm) + u"(";
+                    for (size_t i = 0; i < ps.size(); i++) { if (i > 0) r += u", "; r += ps[i]; }
+                    r += u") {\n" + target->proc_body_copy() + u"\n}";
+                }
             }
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(r);
         }
@@ -11295,7 +12397,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
 
     case JSB_ARR_PUSH: {
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a);
         for (const auto &v : args) {
             char ib[32]; snprintf(ib, sizeof ib, "%zu", len++);
@@ -11308,7 +12410,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ARR_POP: {
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a);
         if (len > 0) {
             len--;
@@ -11317,13 +12419,15 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (out) a->get_member(k, out);
             a->delete_member(k);
             script_arr_set_len(a, len);
+        } else {
+            script_arr_set_len(a, 0);
         }
         a->Release();
         return S_OK;
     }
     case JSB_ARR_SHIFT: {
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a);
         if (len > 0) {
             if (out) a->get_member(u"0", out);
@@ -11346,7 +12450,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ARR_UNSHIFT: {
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a), add = args.size();
         size_t lim = std::min(len, SCRIPT_ARR_LOOP_CAP);
         for (size_t i = lim; i > 0; i--) {
@@ -11363,7 +12467,119 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         script_arr_set_len(a, len + add);
         a->Release();
-        if (out) script_set_number(out, (double)(len + add));
+        uint32_t iv = st ? __atomic_load_n(&st->invoke_version, __ATOMIC_ACQUIRE) : 0u;
+        if (out && iv >= 2) script_set_number(out, (double)(len + add));
+        return S_OK;
+    }
+    case JSB_ARR_TOLOCALESTR: {
+        auto *a = get_this_sd();
+        if (!a || a->kind() != u"Array") {
+            if (a) a->Release();
+            return (HRESULT)0x800A13A7u; /* TypeError: Array object expected */
+        }
+        if (!out) { a->Release(); return S_OK; }
+        std::u16string sep = u", ";
+        {
+            auto gudi = lookup_fn<LCID (WINAPI *)()>("kernel32", "GetUserDefaultLCID");
+            auto gli = lookup_fn<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+            WCHAR sb[16] = {};
+            if (gudi && gli && gli(gudi(), 0x0000000Cu /* LOCALE_SLIST */, sb, 16) > 0 && sb[0]) {
+                sep = std::u16string(reinterpret_cast<const char16_t *>(sb)) + u" ";
+            }
+        }
+        size_t len = script_arr_len(a);
+        std::u16string res;
+        for (size_t i = 0; i < len && i < 10000; i++) {
+            if (i > 0) res.append(sep);
+            char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
+            VARIANT v; tt_VariantInit(&v);
+            if (a->get_member(tt_ascii_to_u16(ib), &v) && v.vt != VT_EMPTY && v.vt != VT_NULL) {
+                bool got_ls = false;
+                if (v.vt == VT_DISPATCH && v.pdispVal && probe_com_vtable(v.pdispVal, 7)) {
+                    void *raw = nullptr;
+                    if (SUCCEEDED(v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                        auto *esd = static_cast<ScriptDispatchObj *>(raw);
+                        VARIANT lfn; tt_VariantInit(&lfn);
+                        bool has_lfn = esd->get_member(u"toLocaleString", &lfn);
+                        esd->Release();
+                        if (!has_lfn || lfn.vt != VT_DISPATCH || !lfn.pdispVal) {
+                            tt_VariantClear(&lfn); tt_VariantClear(&v); a->Release();
+                            return (HRESULT)0x800A01B6u;
+                        }
+                        void *rf = nullptr;
+                        if (SUCCEEDED(lfn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rf)) && rf) {
+                            VARIANT ls; tt_VariantInit(&ls);
+                            HRESULT lhr = static_cast<ScriptDispatchObj *>(rf)->call_with_this(&v, {}, &ls, sp);
+                            static_cast<ScriptDispatchObj *>(rf)->Release();
+                            tt_VariantClear(&lfn);
+                            if (FAILED(lhr)) { tt_VariantClear(&ls); tt_VariantClear(&v); a->Release(); return lhr; }
+                            res.append(script_to_string(ls, false));
+                            tt_VariantClear(&ls);
+                            got_ls = true;
+                        } else {
+                            tt_VariantClear(&lfn);
+                        }
+                    } else {
+                        IDispatchEx_ *dex = nullptr;
+                        if (SUCCEEDED(v.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                            BSTR bn = alloc_bstr(u"toLocaleString");
+                            DISPID pid = -1;
+                            if (bn && SUCCEEDED(dex->GetDispID(bn, script_host_grfdex(st, 0x1u), &pid))) {
+                                DISPPARAMS dp = {};
+                                EXCEPINFO ei = {};
+                                VARIANT ls; tt_VariantInit(&ls);
+                                auto *csp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                if (SUCCEEDED(dex->InvokeEx(pid, 0, DISPATCH_METHOD_, &dp, &ls, &ei, csp))) {
+                                    res.append(script_to_string(ls, false));
+                                    got_ls = true;
+                                }
+                                if (csp) csp->Release();
+                                tt_VariantClear(&ls);
+                                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                            }
+                            if (bn) tt_SysFreeString(bn);
+                            dex->Release();
+                        } else if (dex && probe_com_ptr(dex)) {
+                            dex->Release();
+                        }
+                    }
+                } else if (st) {
+                    ComBox<ScriptDispatchObj> pr;
+                    pthread_mutex_lock(&st->mu);
+                    if (script_is_numeric_vt(v.vt)) pr = st->num_proto;
+                    else if (v.vt == VT_BSTR) pr = st->str_proto;
+                    else if (v.vt == VT_BOOL) pr = st->bool_proto;
+                    pthread_mutex_unlock(&st->mu);
+                    if (pr) {
+                        VARIANT lfn; tt_VariantInit(&lfn);
+                        bool has_lfn = pr->ptr->get_member(u"toLocaleString", &lfn);
+                        if (!has_lfn || lfn.vt != VT_DISPATCH || !lfn.pdispVal) {
+                            tt_VariantClear(&lfn); tt_VariantClear(&v); a->Release();
+                            return (HRESULT)0x800A01B6u;
+                        }
+                        void *rf = nullptr;
+                        if (SUCCEEDED(lfn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rf)) && rf) {
+                            VARIANT ls; tt_VariantInit(&ls);
+                            HRESULT lhr = static_cast<ScriptDispatchObj *>(rf)->call_with_this(&v, {}, &ls, sp);
+                            static_cast<ScriptDispatchObj *>(rf)->Release();
+                            tt_VariantClear(&lfn);
+                            if (FAILED(lhr)) { tt_VariantClear(&ls); tt_VariantClear(&v); a->Release(); return lhr; }
+                            res.append(script_to_string(ls, false));
+                            tt_VariantClear(&ls);
+                            got_ls = true;
+                        } else {
+                            tt_VariantClear(&lfn);
+                        }
+                    }
+                }
+                if (!got_ls) res.append(script_to_string(v, false));
+            }
+            tt_VariantClear(&v);
+        }
+        a->Release();
+        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
         return S_OK;
     }
     case JSB_ARR_JOIN:
@@ -11373,8 +12589,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (a) a->Release();
             return (HRESULT)0x800A13A7u; /* TypeError: Array object expected */
         }
-        if (!out) { if (a) a->Release(); return S_OK; }
-        if (!a) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u""); return S_OK; }
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         std::u16string sep = (bid == JSB_ARR_JOIN && !args.empty() && args[0].vt != VT_EMPTY) ? arg_str(0) : u",";
         size_t len = script_arr_len(a);
         std::u16string res;
@@ -11391,8 +12606,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_ARR_SLICE: {
-        if (!out) return S_OK;
         auto *a = get_this_sd();
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         auto *r = script_make_js_obj(st, u"Array");
         if (!r) { if (a) a->Release(); return E_OUTOFMEMORY; }
         size_t len = a ? script_arr_len(a) : 0;
@@ -11416,7 +12631,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ARR_REVERSE: {
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         size_t len = script_arr_len(a);
         size_t half = std::min(len / 2, SCRIPT_ARR_LOOP_CAP);
         for (size_t i = 0; i < half; i++) {
@@ -11468,22 +12683,62 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_ARR_SORT: {
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A138Fu;
         auto *a = get_this_sd();
-        if (!a) return S_OK;
+        if (!a) return (this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A13A7u;
+        if (args.size() > 1) { a->Release(); return (HRESULT)0x800A138Au; }
+        ScriptDispatchObj *cmp_fn = nullptr;
+        if (args.size() == 1 && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL) {
+            if (args[0].vt == VT_DISPATCH && args[0].pdispVal && probe_com_vtable(args[0].pdispVal, 7)) {
+                void *raw = nullptr;
+                if (SUCCEEDED(args[0].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    cmp_fn = static_cast<ScriptDispatchObj *>(raw);
+                    if (cmp_fn->kind() != u"Function") { cmp_fn->Release(); cmp_fn = nullptr; }
+                }
+            }
+            if (!cmp_fn) { a->Release(); return (HRESULT)0x800A1396u; }
+        }
         size_t len = script_arr_len(a);
-        std::vector<std::pair<std::u16string, VARIANT>> items;
+        struct SortElem { bool present; bool is_undef; std::u16string str; VARIANT v; };
+        std::vector<SortElem> items;
+        items.reserve(std::min<size_t>(len, 4096));
         for (size_t i = 0; i < len && i < 4096; i++) {
             char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
             VARIANT v; tt_VariantInit(&v);
-            a->get_member(tt_ascii_to_u16(sk), &v);
-            items.push_back({ script_to_string(v, false), v });
+            bool pres = a->get_member(tt_ascii_to_u16(sk), &v);
+            bool undef = (!pres || v.vt == VT_EMPTY);
+            items.push_back({ pres, undef, undef ? u"" : script_to_string(v, false), v });
         }
-        std::stable_sort(items.begin(), items.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
-        for (size_t i = 0; i < items.size(); i++) {
-            char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
-            a->set_member(tt_ascii_to_u16(dk), items[i].second, false);
-            tt_VariantClear(&items[i].second);
+        HRESULT sort_hr = S_OK;
+        std::stable_sort(items.begin(), items.end(), [&](const SortElem &x, const SortElem &y) {
+            if (FAILED(sort_hr)) return false;
+            if (!x.present || !y.present) return x.present && !y.present;
+            if (x.is_undef || y.is_undef) return !x.is_undef && y.is_undef;
+            if (cmp_fn) {
+                VARIANT cv; tt_VariantInit(&cv);
+                std::vector<VARIANT> ca(2);
+                tt_VariantInit(&ca[0]); tt_VariantInit(&ca[1]);
+                tt_VariantCopy(&ca[0], &x.v); tt_VariantCopy(&ca[1], &y.v);
+                HRESULT chr = cmp_fn->call_with_this(nullptr, ca, &cv, sp);
+                tt_VariantClear(&ca[0]); tt_VariantClear(&ca[1]);
+                if (FAILED(chr)) { sort_hr = chr; tt_VariantClear(&cv); return false; }
+                double cd = 0.0;
+                script_to_number(cv, &cd, false);
+                tt_VariantClear(&cv);
+                return std::isfinite(cd) && cd < 0.0;
+            }
+            return x.str < y.str;
+        });
+        if (cmp_fn) cmp_fn->Release();
+        if (SUCCEEDED(sort_hr)) {
+            for (size_t i = 0; i < items.size(); i++) {
+                char dk[32]; snprintf(dk, sizeof dk, "%zu", i);
+                if (items[i].present) a->set_member(tt_ascii_to_u16(dk), items[i].v, false);
+                else a->delete_member(tt_ascii_to_u16(dk));
+            }
         }
+        for (auto &it : items) tt_VariantClear(&it.v);
+        if (FAILED(sort_hr)) { a->Release(); return sort_hr; }
         if (out) { a->AddRef(); out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a); }
         a->Release();
         return S_OK;
@@ -11519,16 +12774,33 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ARR_SPLICE: {
         auto *a = get_this_sd();
+        if (!a) return (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) ? (HRESULT)0x800A1396u : (HRESULT)0x800A138Fu;
         auto *rem = script_make_js_obj(st, u"Array");
         if (!rem) { if (a) a->Release(); return E_OUTOFMEMORY; }
         if (a) {
             size_t len = std::min(script_arr_len(a), SCRIPT_ARR_LOOP_CAP);
-            int64_t start = !args.empty() ? (int64_t)script_to_int32(arg_num(0, 0.0)) : 0;
-            if (start < 0) start = std::max<int64_t>(0, (int64_t)len + start);
-            if (start > (int64_t)len) start = (int64_t)len;
-            int64_t delc = (args.size() >= 2) ? (int64_t)script_to_int32(arg_num(1, 0.0)) : ((int64_t)len - start);
-            if (delc < 0) delc = 0;
-            if (start + delc > (int64_t)len) delc = (int64_t)len - start;
+            double sd = !args.empty() ? arg_num(0, 0.0) : 0.0;
+            if (std::isnan(sd)) sd = 0.0; else sd = std::trunc(sd);
+            int64_t start = 0;
+            if (sd < 0.0) {
+                double adj = (double)len + sd;
+                start = (adj <= 0.0) ? 0 : (int64_t)std::min<double>(adj, (double)len);
+            } else {
+                start = (int64_t)std::min<double>(sd, (double)len);
+            }
+            int64_t delc = 0;
+            if (args.size() >= 2) {
+                double dd = arg_num(1, 0.0);
+                if (std::isnan(dd) || dd <= 0.0) delc = 0;
+                else delc = (int64_t)std::min<double>(std::trunc(dd), (double)((int64_t)len - start));
+            }
+            if (args.size() < 2) {
+                script_arr_set_len(rem, 0);
+                a->Release();
+                if (out) { out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(rem); }
+                else rem->Release();
+                return S_OK;
+            }
             std::vector<VARIANT> tail;
             for (int64_t i = 0; i < delc; i++) {
                 char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)(start + i)); snprintf(dk, sizeof dk, "%lld", (long long)i);
@@ -11624,14 +12896,23 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             return S_OK;
         }
         if (bid == JSB_STR_SEARCH) {
-            if (!args.empty() && args[0].vt == VT_DISPATCH && args[0].pdispVal) {
+            if (args.empty() || args[0].vt == VT_EMPTY) {
+                out->vt = VT_NULL;
+                return S_OK;
+            }
+            if (args[0].vt == VT_DISPATCH && args[0].pdispVal) {
                 ScriptDispatchObj *rsd = nullptr;
                 if (SUCCEEDED(args[0].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, reinterpret_cast<void **>(&rsd))) && rsd) {
                     std::u16string rpat; bool rg = false, ric = false, rml = false; int64_t rli = 0;
                     if (script_re_props(rsd, rpat, rg, ric, rml, rli)) {
-                        rsd->Release();
                         JsReMatchInfo mi;
                         HRESULT rhr = script_js_re_exec_at(rpat, ric, rml, s, 0, mi);
+                        if (SUCCEEDED(rhr)) {
+                            VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4;
+                            lv.lVal = mi.matched ? (LONG)(mi.end_u16 == mi.start_u16 ? mi.end_u16 + 1 : mi.end_u16) : 0;
+                            rsd->set_member(u"lastIndex", lv, false);
+                        }
+                        rsd->Release();
                         if (FAILED(rhr)) return rhr;
                         if (mi.matched) script_update_regexp_statics(st, s, mi);
                         out->vt = VT_I4; out->lVal = mi.matched ? (LONG)mi.start_u16 : -1;
@@ -11640,13 +12921,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     rsd->Release();
                 }
             }
-            std::u16string pat = args.empty() ? u"" : arg_str(0);
-            size_t f = s.find(pat);
-            out->vt = VT_I4; out->lVal = (f == std::u16string::npos) ? -1 : (LONG)f;
+            std::u16string pat = arg_str(0);
+            JsReMatchInfo mi;
+            HRESULT rhr = script_js_re_exec_at(pat, false, false, s, 0, mi);
+            if (FAILED(rhr)) return rhr;
+            if (mi.matched) script_update_regexp_statics(st, s, mi);
+            out->vt = VT_I4; out->lVal = mi.matched ? (LONG)mi.start_u16 : -1;
             return S_OK;
         }
         if (bid == JSB_STR_MATCH) {
-            if (!args.empty() && args[0].vt == VT_DISPATCH && args[0].pdispVal) {
+            if (args.empty() || args[0].vt == VT_EMPTY) {
+                out->vt = VT_NULL;
+                return S_OK;
+            }
+            if (args[0].vt == VT_DISPATCH && args[0].pdispVal) {
                 ScriptDispatchObj *rsd = nullptr;
                 if (SUCCEEDED(args[0].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, reinterpret_cast<void **>(&rsd))) && rsd) {
                     std::u16string rpat; bool rg = false, ric = false, rml = false; int64_t rli = 0;
@@ -11654,6 +12942,11 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         if (!rg) {
                             JsReMatchInfo mi;
                             HRESULT rhr = script_js_re_exec_at(rpat, ric, rml, s, 0, mi);
+                            if (SUCCEEDED(rhr)) {
+                                VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4;
+                                lv.lVal = mi.matched ? (LONG)(mi.end_u16 == mi.start_u16 ? mi.end_u16 + 1 : mi.end_u16) : 0;
+                                rsd->set_member(u"lastIndex", lv, false);
+                            }
                             rsd->Release();
                             if (FAILED(rhr)) return rhr;
                             if (!mi.matched) { out->vt = VT_NULL; return S_OK; }
@@ -11663,7 +12956,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             for (size_t k = 0; k < mi.groups.size(); k++) {
                                 char dk[32]; snprintf(dk, sizeof dk, "%zu", k);
                                 VARIANT sv; tt_VariantInit(&sv);
-                                if (mi.groups[k].first) { sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].second); }
+                                sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].first ? mi.groups[k].second : u"");
                                 a->set_member(tt_ascii_to_u16(dk), sv, false);
                                 tt_VariantClear(&sv);
                             }
@@ -11692,53 +12985,81 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             a->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
                             pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                         }
-                        VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = (LONG)(last_m.matched ? last_m.end_u16 : 0);
+                        VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4;
+                        zv.lVal = (LONG)(last_m.matched ? (last_m.end_u16 == last_m.start_u16 ? last_m.end_u16 + 1 : last_m.end_u16) : 0);
                         rsd->set_member(u"lastIndex", zv, false);
                         rsd->Release();
                         if (cnt == 0) { a->Release(); out->vt = VT_NULL; return S_OK; }
                         script_update_regexp_statics(st, s, last_m);
                         script_arr_set_len(a, cnt);
+                        VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = (LONG)last_m.start_u16;
+                        a->set_member(u"index", iv, false);
+                        iv.lVal = (LONG)last_m.end_u16; a->set_member(u"lastIndex", iv, false);
+                        VARIANT inv; tt_VariantInit(&inv); inv.vt = VT_BSTR; inv.bstrVal = alloc_bstr(s);
+                        a->set_member(u"input", inv, false); tt_VariantClear(&inv);
                         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a);
                         return S_OK;
                     }
                     rsd->Release();
                 }
             }
-            std::u16string pat = args.empty() ? u"" : arg_str(0);
-            size_t f = s.find(pat);
-            if (f == std::u16string::npos) { out->vt = VT_NULL; return S_OK; }
+            std::u16string pat = arg_str(0);
+            JsReMatchInfo mi;
+            HRESULT rhr = script_js_re_exec_at(pat, false, false, s, 0, mi);
+            if (FAILED(rhr)) return rhr;
+            if (!mi.matched) { out->vt = VT_NULL; return S_OK; }
+            script_update_regexp_statics(st, s, mi);
             auto *a = script_make_js_obj(st, u"Array");
             if (!a) return E_OUTOFMEMORY;
-            VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(pat);
-            a->set_member(u"0", mv, false);
-            tt_VariantClear(&mv);
-            script_arr_set_len(a, 1);
-            VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = (LONG)f;
+            for (size_t k = 0; k < mi.groups.size(); k++) {
+                char dk[32]; snprintf(dk, sizeof dk, "%zu", k);
+                VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR;
+                mv.bstrVal = alloc_bstr(mi.groups[k].first ? mi.groups[k].second : u"");
+                a->set_member(tt_ascii_to_u16(dk), mv, false);
+                tt_VariantClear(&mv);
+            }
+            script_arr_set_len(a, mi.groups.size());
+            VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = (LONG)mi.start_u16;
             a->set_member(u"index", iv, false);
+            iv.lVal = (LONG)mi.end_u16; a->set_member(u"lastIndex", iv, false);
+            VARIANT inv; tt_VariantInit(&inv); inv.vt = VT_BSTR; inv.bstrVal = alloc_bstr(s);
+            a->set_member(u"input", inv, false); tt_VariantClear(&inv);
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a);
             return S_OK;
         }
         if (bid == JSB_STR_CHARAT) {
-            int32_t idx = !args.empty() ? script_to_int32(arg_num(0, 0.0)) : 0;
-            std::u16string r = (idx >= 0 && (size_t)idx < s.size()) ? s.substr((size_t)idx, 1) : u"";
+            double idx = !args.empty() ? arg_num(0, 0.0) : 0.0;
+            if (std::isnan(idx)) idx = 0.0; else idx = std::trunc(idx);
+            std::u16string r = (std::isfinite(idx) && idx >= 0.0 && idx < (double)s.size()) ? s.substr((size_t)idx, 1) : u"";
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(r);
             return S_OK;
         }
         if (bid == JSB_STR_CHARCODEAT) {
-            int32_t idx = !args.empty() ? script_to_int32(arg_num(0, 0.0)) : 0;
-            if (idx >= 0 && (size_t)idx < s.size()) { out->vt = VT_I4; out->lVal = (LONG)s[(size_t)idx]; }
+            double idx = !args.empty() ? arg_num(0, 0.0) : 0.0;
+            if (std::isnan(idx)) idx = 0.0; else idx = std::trunc(idx);
+            if (std::isfinite(idx) && idx >= 0.0 && idx < (double)s.size()) { out->vt = VT_I4; out->lVal = (LONG)s[(size_t)idx]; }
             else script_set_number(out, NAN);
             return S_OK;
         }
         if (bid == JSB_STR_INDEXOF || bid == JSB_STR_LASTINDEXOF) {
             std::u16string needle = arg_str(0, u"undefined");
             if (bid == JSB_STR_INDEXOF) {
-                int32_t pos = args.size() >= 2 ? script_to_int32(arg_num(1, 0.0)) : 0;
-                if (pos < 0) pos = 0;
-                size_t f = ((size_t)pos <= s.size()) ? s.find(needle, (size_t)pos) : std::u16string::npos;
+                double pd = args.size() >= 2 ? arg_num(1, 0.0) : 0.0;
+                if (std::isnan(pd)) pd = 0.0; else pd = std::trunc(pd);
+                size_t f = std::u16string::npos;
+                if (pd <= (double)s.size()) {
+                    size_t pos = (pd < 0.0) ? 0 : (size_t)pd;
+                    f = s.find(needle, pos);
+                }
                 out->vt = VT_I4; out->lVal = (f == std::u16string::npos) ? -1 : (LONG)f;
             } else {
-                size_t pos = args.size() >= 2 ? (size_t)std::max<int32_t>(0, script_to_int32(arg_num(1, (double)s.size()))) : s.size();
+                double pd = (args.size() >= 2 && args[1].vt != VT_EMPTY) ? arg_num(1, (double)s.size()) : (double)s.size();
+                size_t pos = s.size();
+                if (!std::isnan(pd)) {
+                    pd = std::trunc(pd);
+                    if (pd < 0.0) pos = 0;
+                    else if (pd < (double)s.size()) pos = (size_t)pd;
+                }
                 size_t f = s.rfind(needle, pos);
                 out->vt = VT_I4; out->lVal = (f == std::u16string::npos) ? -1 : (LONG)f;
             }
@@ -11754,8 +13075,9 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             return S_OK;
         }
         if (bid == JSB_STR_SUBSTR) {
-            int64_t a = !args.empty() ? (int64_t)script_to_int32(arg_num(0, 0.0)) : 0;
-            if (a < 0) a = std::max<int64_t>(0, (int64_t)s.size() + a);
+            double ad = !args.empty() ? arg_num(0, 0.0) : 0.0;
+            if (std::isnan(ad)) ad = 0.0; else ad = std::trunc(ad);
+            int64_t a = (ad < 0.0) ? 0 : (int64_t)std::min<double>(ad, (double)s.size());
             int64_t n = (args.size() >= 2 && args[1].vt != VT_EMPTY) ? (int64_t)script_to_int32(arg_num(1, (double)s.size())) : ((int64_t)s.size() - a);
             if (a >= (int64_t)s.size() || n <= 0) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u""); }
             else { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s.substr((size_t)a, (size_t)std::min<int64_t>(n, (int64_t)s.size() - a))); }
@@ -11783,24 +13105,34 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     std::u16string rpat; bool rg = false, ric = false, rml = false; int64_t rli = 0;
                     if (script_re_props(rsd, rpat, rg, ric, rml, rli)) {
                         handled_re = true;
-                        rsd->Release();
                         size_t pos = 0, search_pos = 0;
+                        bool any_match = false;
+                        JsReMatchInfo last_m;
                         while (n < lim && search_pos <= s.size()) {
                             JsReMatchInfo mi;
                             if (FAILED(script_js_re_exec_at(rpat, ric, rml, s, search_pos, mi)) || !mi.matched) break;
-                            if (mi.end_u16 == mi.start_u16 && mi.end_u16 == pos) {
+                            any_match = true;
+                            last_m = mi;
+                            if (mi.end_u16 == mi.start_u16 && mi.start_u16 == pos) {
+                                if (search_pos == s.size()) break;
                                 search_pos++;
                                 continue;
                             }
-                            char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
-                            VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
-                            sv.bstrVal = alloc_bstr(s.substr(pos, mi.start_u16 - pos));
-                            arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            if (mi.start_u16 > pos) {
+                                char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
+                                VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
+                                sv.bstrVal = alloc_bstr(s.substr(pos, mi.start_u16 - pos));
+                                arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                            }
                             pos = mi.end_u16;
                             search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
-                            if (mi.end_u16 == mi.start_u16 && pos == s.size()) break;
                         }
-                        if (n < lim && pos <= s.size()) {
+                        VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4;
+                        lv.lVal = last_m.matched ? (LONG)(last_m.end_u16 == last_m.start_u16 ? last_m.end_u16 + 1 : last_m.end_u16) : 0;
+                        rsd->set_member(u"lastIndex", lv, false);
+                        rsd->Release();
+                        if (last_m.matched) script_update_regexp_statics(st, s, last_m);
+                        if (n < lim && (pos < s.size() || !any_match)) {
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
                             VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
                             sv.bstrVal = alloc_bstr(s.substr(pos));
@@ -11812,10 +13144,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 }
             }
             if (!handled_re) {
-                if (args.empty() || args[0].vt == VT_EMPTY) {
+                if (args.empty()) {
                     if (lim > 0) { VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(s); arr->set_member(u"0", sv, false); tt_VariantClear(&sv); n = 1; }
                 } else {
-                    std::u16string sep = arg_str(0);
+                    std::u16string sep = arg_str(0, u"undefined");
                     if (sep.empty()) {
                         for (size_t i = 0; i < s.size() && n < lim; i++) {
                             char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
@@ -11888,9 +13220,19 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         if (nc == '&') { if (!mi.groups.empty() && mi.groups[0].first) r += mi.groups[0].second; i++; continue; }
                         if (nc == '`') { r += s.substr(0, mi.start_u16); i++; continue; }
                         if (nc == '\'') { if (mi.end_u16 <= s.size()) r += s.substr(mi.end_u16); i++; continue; }
-                        if (nc >= '1' && nc <= '9') {
-                            size_t gi = (size_t)(nc - '0');
-                            if (gi < mi.groups.size()) { if (mi.groups[gi].first) r += mi.groups[gi].second; i++; continue; }
+                        if (nc >= '0' && nc <= '9') {
+                            if (i + 2 < rep_str.size() && rep_str[i + 2] >= '0' && rep_str[i + 2] <= '9') {
+                                size_t gi2 = (size_t)(nc - '0') * 10 + (size_t)(rep_str[i + 2] - '0');
+                                if (gi2 >= 1 && gi2 < mi.groups.size()) {
+                                    if (mi.groups[gi2].first) r += mi.groups[gi2].second;
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            if (nc >= '1') {
+                                size_t gi = (size_t)(nc - '0');
+                                if (gi < mi.groups.size()) { if (mi.groups[gi].first) r += mi.groups[gi].second; i++; continue; }
+                            }
                         }
                     }
                     r.push_back(rep_str[i]);
@@ -11909,7 +13251,6 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             JsReMatchInfo mi;
                             if (FAILED(script_js_re_exec_at(rpat, ric, rml, s, search_pos, mi)) || !mi.matched) break;
                             last_m = mi;
-                            script_update_regexp_statics(st, s, mi);
                             res_s += s.substr(pos, mi.start_u16 - pos);
                             res_s += eval_rep(mi);
                             pos = mi.end_u16;
@@ -11917,7 +13258,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                             search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                         }
                         if (pos <= s.size()) res_s += s.substr(pos);
-                        if (rg) { VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = 0; rsd->set_member(u"lastIndex", zv, false); }
+                        if (last_m.matched) script_update_regexp_statics(st, s, last_m);
+                        VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4;
+                        zv.lVal = last_m.matched ? (LONG)(last_m.end_u16 == last_m.start_u16 ? last_m.end_u16 + 1 : last_m.end_u16) : 0;
+                        rsd->set_member(u"lastIndex", zv, false);
                         rsd->Release();
                         if (rep_fn) rep_fn->Release();
                         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res_s); return S_OK;
@@ -11925,12 +13269,18 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                     rsd->Release();
                 }
             }
-            std::u16string pat = arg_str(0, u"undefined");
-            size_t f = s.find(pat);
-            if (f != std::u16string::npos) {
-                JsReMatchInfo mi; mi.matched = true; mi.start_u16 = f; mi.end_u16 = f + pat.size();
-                mi.groups.push_back({ true, pat });
-                s.replace(f, pat.size(), eval_rep(mi));
+            if (!args.empty()) {
+                std::u16string pat = arg_str(0, u"undefined");
+                size_t f = s.find(pat);
+                if (f != std::u16string::npos) {
+                    if (rep_is_fn) {
+                        JsReMatchInfo mi; mi.matched = true; mi.start_u16 = f; mi.end_u16 = f + pat.size();
+                        mi.groups.push_back({ true, pat });
+                        s.replace(f, pat.size(), eval_rep(mi));
+                    } else {
+                        s.replace(f, pat.size(), rep_str);
+                    }
+                }
             }
             if (rep_fn) rep_fn->Release();
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK;
@@ -11959,6 +13309,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         double d = 0.0;
         if (this_val) script_to_number(*this_val, &d, false);
         if (bid == JSB_NUM_VALUEOF) { if (out) script_set_number(out, d); return S_OK; }
+        auto strip_exp_zero = [](std::string &es) {
+            size_t ep = es.find('e');
+            if (ep == std::string::npos) ep = es.find('E');
+            if (ep != std::string::npos && ep + 2 < es.size() && (es[ep + 1] == '+' || es[ep + 1] == '-')) {
+                while (ep + 3 < es.size() && es[ep + 2] == '0') es.erase(ep + 2, 1);
+            }
+        };
         if (bid == JSB_NUM_TOFIXED) {
             double dv = (!args.empty() && args[0].vt != VT_EMPTY) ? arg_num(0, 0.0) : 0.0;
             if (std::isnan(dv)) dv = 0.0;
@@ -11967,8 +13324,55 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             int dig = (int)dv;
             if (!out) return S_OK;
             if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
-            char buf[128]; snprintf(buf, sizeof buf, "%.*f", dig, d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
+            /* JS rounds half away from zero and formats up to 17 significant digits then zero-pads */
+            double ad = fabs(d);
+            bool neg = (d < 0.0);
+            char sig[64]; snprintf(sig, sizeof sig, dig < 15 ? "%.15e" : "%.16e", ad);
+            int exp10 = 0;
+            std::string digs;
+            {
+                const char *ep = strchr(sig, 'e');
+                if (ep) exp10 = atoi(ep + 1);
+                for (const char *p = sig; *p && *p != 'e'; p++) if (*p >= '0' && *p <= '9') digs.push_back(*p);
+            }
+            /* Round digs at position (exp10 + 1 + dig) using round-half-away-from-zero */
+            int keep = exp10 + 1 + dig;
+            std::string res;
+            if (keep < 0) {
+                res = "0";
+                if (dig > 0) { res.push_back('.'); res.append((size_t)dig, '0'); }
+            } else {
+                while ((int)digs.size() <= keep) digs.push_back('0');
+                if (digs[(size_t)keep] >= '5') {
+                    int k = keep - 1;
+                    while (k >= 0 && digs[(size_t)k] == '9') { digs[(size_t)k] = '0'; k--; }
+                    if (k < 0) { digs.insert(digs.begin(), '1'); exp10++; keep++; }
+                    else digs[(size_t)k]++;
+                }
+                digs.resize((size_t)keep);
+                if (exp10 < 0) {
+                    if (dig == 0) {
+                        res = "0";
+                    } else {
+                        res = "0.";
+                        res.append((size_t)(-exp10 - 1), '0');
+                        res += digs;
+                        if ((int)res.size() - 2 < dig) res.append((size_t)(dig - ((int)res.size() - 2)), '0');
+                    }
+                } else {
+                    int int_len = exp10 + 1;
+                    while ((int)digs.size() < int_len) digs.push_back('0');
+                    res = digs.substr(0, (size_t)int_len);
+                    if (dig > 0) {
+                        res.push_back('.');
+                        std::string frac = digs.substr((size_t)int_len);
+                        if ((int)frac.size() < dig) frac.append((size_t)(dig - (int)frac.size()), '0');
+                        res += frac.substr(0, (size_t)dig);
+                    }
+                }
+            }
+            if (neg && res != "0" && res.find_first_not_of("0.") != std::string::npos) res.insert(res.begin(), '-');
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(res.c_str()));
             return S_OK;
         }
         if (bid == JSB_NUM_TOEXPONENTIAL) {
@@ -11982,23 +13386,58 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             }
             if (!out) return S_OK;
             if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
-            char buf[128];
-            if (dig < 0) snprintf(buf, sizeof buf, "%e", d);
-            else snprintf(buf, sizeof buf, "%.*e", dig, d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
+            std::string es;
+            if (dig < 0) {
+                char buf[128]; snprintf(buf, sizeof buf, "%.15e", d);
+                es = buf;
+                size_t ep = es.find('e');
+                if (ep != std::string::npos) {
+                    size_t p = ep;
+                    while (p > 0 && es[p - 1] == '0') p--;
+                    if (p > 0 && es[p - 1] == '.') p--;
+                    es.erase(p, ep - p);
+                }
+            } else {
+                char sig[64]; snprintf(sig, sizeof sig, "%.16e", fabs(d));
+                int exp10 = 0;
+                std::string digs;
+                const char *ep = strchr(sig, 'e');
+                if (ep) exp10 = atoi(ep + 1);
+                for (const char *p = sig; *p && *p != 'e'; p++) if (*p >= '0' && *p <= '9') digs.push_back(*p);
+                int keep = dig + 1;
+                while ((int)digs.size() <= keep) digs.push_back('0');
+                if (digs[(size_t)keep] >= '5') {
+                    int k = keep - 1;
+                    while (k >= 0 && digs[(size_t)k] == '9') { digs[(size_t)k] = '0'; k--; }
+                    if (k < 0) { digs.insert(digs.begin(), '1'); exp10++; }
+                    else digs[(size_t)k]++;
+                }
+                digs.resize((size_t)keep);
+                if (d < 0.0) es.push_back('-');
+                es.push_back(digs[0]);
+                if (dig > 0) { es.push_back('.'); es += digs.substr(1); }
+                char eb[32]; snprintf(eb, sizeof eb, "e%+d", exp10);
+                es += eb;
+            }
+            strip_exp_zero(es);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(es.c_str()));
             return S_OK;
         }
         if (bid == JSB_NUM_TOPRECISION) {
-            if (!args.empty() && args[0].vt != VT_EMPTY) {
-                double dv = arg_num(0, 0.0);
+            uint32_t iv = st ? __atomic_load_n(&st->invoke_version, __ATOMIC_ACQUIRE) : 0u;
+            if (!args.empty() && (iv < 2 || args[0].vt != VT_EMPTY)) {
+                double dv = arg_num(0, NAN);
                 if (!std::isfinite(dv)) return (HRESULT)0x800A13A3u;
                 dv = std::trunc(dv);
                 if (dv < 1.0 || dv > 21.0) return (HRESULT)0x800A13A3u; /* RangeError */
                 int p = (int)dv;
                 if (!out) return S_OK;
                 if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
-                char buf[128]; snprintf(buf, sizeof buf, "%.*g", p, d);
-                out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
+                char buf[128]; snprintf(buf, sizeof buf, "%#.*g", p, d);
+                std::string es(buf);
+                if (!es.empty() && es.back() == '.') es.pop_back();
+                strip_exp_zero(es);
+                out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(es.c_str()));
                 return S_OK;
             }
             if (!out) return S_OK;
@@ -12010,16 +13449,28 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (!out) return S_OK;
             if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128]; snprintf(buf, sizeof buf, "%.2f", d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(buf));
+            std::string raw_s(buf);
+            size_t dot = raw_s.find('.');
+            size_t start = (!raw_s.empty() && raw_s[0] == '-') ? 1 : 0;
+            size_t int_end = (dot == std::string::npos) ? raw_s.size() : dot;
+            std::string grouped;
+            if (start) grouped.push_back('-');
+            size_t ilen = int_end - start;
+            for (size_t k = 0; k < ilen; k++) {
+                if (k > 0 && ((ilen - k) % 3) == 0) grouped.push_back(',');
+                grouped.push_back(raw_s[start + k]);
+            }
+            if (dot != std::string::npos) grouped.append(raw_s.substr(dot));
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(tt_ascii_to_u16(grouped));
             return S_OK;
         }
         if (!out) return S_OK;
         int radix = 10;
-        if (!args.empty() && args[0].vt != VT_EMPTY) {
-            double rv = arg_num(0, 10.0);
-            if (!std::isfinite(rv)) return (HRESULT)0x800A13A5u;
+        if (!args.empty()) {
+            double rv = arg_num(0, NAN);
+            if (!std::isfinite(rv)) return (HRESULT)0x800A0005u;
             rv = std::trunc(rv);
-            if (rv < 2.0 || rv > 36.0) return (HRESULT)0x800A13A5u;
+            if (rv < 2.0 || rv > 36.0) return (HRESULT)0x800A0005u;
             radix = (int)rv;
         }
         if (radix == 10 || !std::isfinite(d)) {
@@ -12060,16 +13511,22 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ERR_TOSTRING: {
         if (!out) return S_OK;
-        std::u16string nm = u"Error", msg;
-        if (auto *sd = get_this_sd()) {
-            VARIANT v; tt_VariantInit(&v);
-            if (sd->get_member(u"name", &v) && v.vt != VT_EMPTY) nm = script_to_string(v, false);
-            tt_VariantClear(&v);
-            if (sd->get_member(u"message", &v) && v.vt != VT_EMPTY) msg = script_to_string(v, false);
-            tt_VariantClear(&v);
-            sd->Release();
+        uint32_t iv = st ? __atomic_load_n(&st->invoke_version, __ATOMIC_ACQUIRE) : 0u;
+        auto *sd = get_this_sd();
+        if (iv < 2 || !sd) {
+            if (sd) sd->Release();
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u"[object Error]");
+            return S_OK;
         }
-        std::u16string res = msg.empty() ? nm : (nm + u": " + msg);
+        std::u16string nm, msg;
+        bool has_nm = false, has_msg = false;
+        VARIANT v; tt_VariantInit(&v);
+        if (sd->get_member(u"name", &v) && v.vt != VT_EMPTY) { nm = script_to_string(v, false); has_nm = true; }
+        tt_VariantClear(&v);
+        if (sd->get_member(u"message", &v) && v.vt != VT_EMPTY) { msg = script_to_string(v, false); has_msg = true; }
+        tt_VariantClear(&v);
+        sd->Release();
+        std::u16string res = (!has_nm && !has_msg) ? u"[object Error]" : (nm.empty() ? msg : (msg.empty() ? nm : (nm + u": " + msg)));
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
         return S_OK;
     }
@@ -12085,7 +13542,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_DATE_PARSE: {
-        if (out) script_set_number(out, NAN);
+        if (out) {
+            double ms = args.empty() ? NAN : script_date_parse(arg_str(0));
+            script_set_number(out, ms);
+        }
         return S_OK;
     }
     case JSB_DATE_GETTIME:
@@ -12257,20 +13717,24 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             sd->Release();
             if (out) {
                 std::u16string ts = u"/" + (pat.empty() ? u"(?:)" : pat) + u"/";
-                if (g) ts.push_back('g');
                 if (ic) ts.push_back('i');
+                if (g) ts.push_back('g');
                 if (ml) ts.push_back('m');
                 out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ts);
             }
             return S_OK;
         }
         std::u16string inp = args.empty() ? u"undefined" : arg_str(0);
-        size_t start_pos = g ? (li < 0 ? 0 : (size_t)li) : 0;
         JsReMatchInfo mi;
-        HRESULT rhr = (start_pos <= inp.size()) ? script_js_re_exec_at(pat, ic, ml, inp, start_pos, mi) : S_OK;
+        HRESULT rhr = S_OK;
+        if (!g || (li >= 0 && (size_t)li <= inp.size())) {
+            size_t start_pos = g ? (size_t)li : 0;
+            rhr = script_js_re_exec_at(pat, ic, ml, inp, start_pos, mi);
+        }
         if (FAILED(rhr)) { sd->Release(); return rhr; }
-        {   /* JScript sets lastIndex on every exec/test, global or not: the match end, 0 without a match */
-            VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = mi.matched ? (LONG)mi.end_u16 : 0;
+        {   /* JScript sets lastIndex on every exec/test, global or not: match end (+1 on 0-length), 0 without a match */
+            VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4;
+            lv.lVal = mi.matched ? (LONG)(mi.end_u16 == mi.start_u16 ? mi.end_u16 + 1 : mi.end_u16) : 0;
             sd->set_member(u"lastIndex", lv, false);
         }
         sd->Release();
@@ -12286,7 +13750,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 for (size_t k = 0; k < mi.groups.size(); k++) {
                     char dk[32]; snprintf(dk, sizeof dk, "%zu", k);
                     VARIANT sv; tt_VariantInit(&sv);
-                    if (mi.groups[k].first) { sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].second); }
+                    sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(mi.groups[k].first ? mi.groups[k].second : u"");
                     a->set_member(tt_ascii_to_u16(dk), sv, false);
                     tt_VariantClear(&sv);
                 }
@@ -12328,6 +13792,472 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (!sd || sd->kind() != u"Enumerator") { if (sd) sd->Release(); return (HRESULT)0x800A1397u; }
         sd->enum_step_next(true);
         sd->Release();
+        return S_OK;
+    }
+    case JSB_VBARRAY_CTOR: {
+        if (args.empty() || !(args[0].vt & VT_ARRAY) || !args[0].parray)
+            return (HRESULT)0x800A1395u; /* JS_E_VBARRAY_EXPECTED */
+        if (out) tt_VariantCopy(out, &args[0]);
+        return S_OK;
+    }
+    case JSB_VBARRAY_DIMS: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"VBArray") { if (sd) sd->Release(); return (HRESULT)0x800A1395u; }
+        VARIANT sv; tt_VariantInit(&sv);
+        LONG d = 0;
+        if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
+            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+            if (sgd) d = (LONG)sgd(sv.parray);
+        }
+        tt_VariantClear(&sv);
+        sd->Release();
+        if (out) { out->vt = VT_I4; out->lVal = d; }
+        return S_OK;
+    }
+    case JSB_VBARRAY_LBOUND:
+    case JSB_VBARRAY_UBOUND: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"VBArray") { if (sd) sd->Release(); return (HRESULT)0x800A1395u; }
+        UINT dim = args.empty() ? 1u : (UINT)script_to_int32(arg_num(0, 1.0));
+        VARIANT sv; tt_VariantInit(&sv);
+        HRESULT hr = (HRESULT)0x800A0009u; /* JS_E_SUBSCRIPT_OUT_OF_RANGE */
+        LONG bnd = 0;
+        if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
+            auto sgb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(
+                "oleaut32", bid == JSB_VBARRAY_LBOUND ? "SafeArrayGetLBound" : "SafeArrayGetUBound");
+            if (sgb && SUCCEEDED(sgb(sv.parray, dim, &bnd))) hr = S_OK;
+        }
+        tt_VariantClear(&sv);
+        sd->Release();
+        if (FAILED(hr)) return hr;
+        if (out) { out->vt = VT_I4; out->lVal = bnd; }
+        return S_OK;
+    }
+    case JSB_VBARRAY_GETITEM: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"VBArray") { if (sd) sd->Release(); return (HRESULT)0x800A1395u; }
+        VARIANT sv; tt_VariantInit(&sv);
+        HRESULT hr = (HRESULT)0x800A0009u;
+        if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
+            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+            UINT dims = sgd ? sgd(sv.parray) : 0;
+            if (dims > 0 && args.size() >= dims) {
+                std::vector<LONG> idxs(dims);
+                for (UINT k = 0; k < dims; k++) idxs[k] = script_to_int32(arg_num(k, 0.0));
+                hr = script_sa_get_var(sv.parray, sv.vt, idxs, out);
+                if (FAILED(hr)) hr = (HRESULT)0x800A0009u;
+            }
+        }
+        tt_VariantClear(&sv);
+        sd->Release();
+        return hr;
+    }
+    case JSB_VBARRAY_TOARRAY: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"VBArray") { if (sd) sd->Release(); return (HRESULT)0x800A1395u; }
+        auto *arr = script_make_js_obj(st, u"Array");
+        if (!arr) { sd->Release(); return E_OUTOFMEMORY; }
+        VARIANT sv; tt_VariantInit(&sv);
+        size_t out_idx = 0;
+        if (sd->get_prim(&sv) && (sv.vt & VT_ARRAY) && sv.parray) {
+            auto sgd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
+            auto sgl = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
+            auto sgu = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
+            UINT dims = sgd ? sgd(sv.parray) : 0;
+            if (dims > 0 && dims <= 8 && sgl && sgu) {
+                std::vector<LONG> lb(dims), ub(dims), cur(dims);
+                bool ok_b = true;
+                for (UINT d = 0; d < dims; d++) {
+                    if (FAILED(sgl(sv.parray, d + 1, &lb[d])) || FAILED(sgu(sv.parray, d + 1, &ub[d])) || ub[d] < lb[d]) {
+                        ok_b = false; break;
+                    }
+                    cur[d] = lb[d];
+                }
+                while (ok_b && out_idx < 65536) {
+                    VARIANT el; tt_VariantInit(&el);
+                    if (SUCCEEDED(script_sa_get_var(sv.parray, sv.vt, cur, &el))) {
+                        char ib[32]; snprintf(ib, sizeof ib, "%zu", out_idx++);
+                        arr->set_member(tt_ascii_to_u16(ib), el, false);
+                    }
+                    tt_VariantClear(&el);
+                    /* VBArray.toArray flattens in column-major (dim 0 fastest) order */
+                    bool advanced = false;
+                    for (UINT d = 0; d < dims; d++) {
+                        if (cur[d] < ub[d]) { cur[d]++; advanced = true; break; }
+                        cur[d] = lb[d];
+                    }
+                    if (!advanced) break;
+                }
+            }
+        }
+        script_arr_set_len(arr, out_idx);
+        tt_VariantClear(&sv);
+        sd->Release();
+        if (out) { out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(arr); }
+        else arr->Release();
+        return S_OK;
+    }
+    case JSB_NOOP:
+        return S_OK;
+    case JSB_COLLECTGARBAGE:
+        script_collect_garbage(st);
+        return S_OK;
+    case JSB_GETOBJECT:
+        return (HRESULT)0x800A01ADu;
+    case JSB_JSON_STRINGIFY: {
+        if (!out || args.empty()) return S_OK;
+        ScriptDispatchObj *replacer = nullptr;
+        if (args.size() >= 2 && args[1].vt == VT_DISPATCH && args[1].pdispVal) {
+            void *raw = nullptr;
+            if (SUCCEEDED(args[1].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *r = static_cast<ScriptDispatchObj *>(raw);
+                if (r->kind() == u"Function") replacer = r;
+                else r->Release();
+            }
+        }
+        std::u16string gap;
+        if (args.size() >= 3) {
+            if (args[2].vt == VT_BSTR) gap = arg_str(2).substr(0, 10);
+            else if (script_is_numeric_vt(args[2].vt)) {
+                int gc = std::max(0, std::min(10, script_to_int32(arg_num(2, 0.0))));
+                gap.assign((size_t)gc, ' ');
+            }
+        }
+        auto esc_json = [](const std::u16string &s) -> std::u16string {
+            std::u16string r = u"\"";
+            for (char16_t c : s) {
+                if (c == '"') r += u"\\\"";
+                else if (c == '\\') r += u"\\\\";
+                else if (c == '\b') r += u"\\b";
+                else if (c == '\f') r += u"\\f";
+                else if (c == '\n') r += u"\\n";
+                else if (c == '\r') r += u"\\r";
+                else if (c == '\t') r += u"\\t";
+                else if (c < 0x20) { char b[16]; snprintf(b, sizeof b, "\\u%04x", (unsigned)c); r += tt_ascii_to_u16(b); }
+                else r.push_back(c);
+            }
+            r.push_back('"');
+            return r;
+        };
+        std::function<bool(ScriptDispatchObj *, const std::u16string &, const VARIANT &, const std::u16string &, std::u16string &, int)> ser;
+        ser = [&](ScriptDispatchObj *holder, const std::u16string &key, const VARIANT &in_v, const std::u16string &indent, std::u16string &res, int depth) -> bool {
+            if (depth > 32) return false;
+            VARIANT v; tt_VariantInit(&v);
+            if (replacer && holder) {
+                VARIANT hv, kv, cv; tt_VariantInit(&hv); tt_VariantInit(&kv); tt_VariantInit(&cv);
+                hv.vt = VT_DISPATCH; hv.pdispVal = static_cast<IDispatch *>(holder);
+                kv.vt = VT_BSTR; kv.bstrVal = alloc_bstr(key);
+                std::vector<VARIANT> ca(2);
+                tt_VariantInit(&ca[0]); tt_VariantInit(&ca[1]);
+                tt_VariantCopy(&ca[0], &kv); tt_VariantCopy(&ca[1], &in_v);
+                (void)replacer->call_with_this(&hv, ca, &cv, sp);
+                tt_VariantClear(&ca[0]); tt_VariantClear(&ca[1]); tt_VariantClear(&kv);
+                v = cv;
+            } else {
+                tt_VariantCopy(&v, &in_v);
+            }
+            bool ok = true;
+            if (v.vt == VT_EMPTY || (v.vt == VT_DISPATCH && !v.pdispVal)) {
+                ok = false;
+            } else if (v.vt == VT_NULL) {
+                res = u"null";
+            } else if (v.vt == VT_BOOL) {
+                res = v.boolVal ? u"true" : u"false";
+            } else if (script_is_numeric_vt(v.vt)) {
+                double d = 0.0; script_to_number(v, &d, false);
+                res = std::isfinite(d) ? script_to_string(v, false) : u"null";
+            } else if (v.vt == VT_BSTR) {
+                res = esc_json(script_to_string(v, false));
+            } else if (v.vt == VT_DISPATCH && v.pdispVal) {
+                void *raw = nullptr;
+                if (SUCCEEDED(v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                    if (sd->kind() == u"Function") {
+                        ok = false;
+                    } else if (sd->kind() == u"Number" || sd->kind() == u"String" || sd->kind() == u"Boolean") {
+                        VARIANT pv; tt_VariantInit(&pv);
+                        if (sd->get_prim(&pv)) {
+                            if (pv.vt == VT_BOOL) res = pv.boolVal ? u"true" : u"false";
+                            else if (pv.vt == VT_BSTR) res = esc_json(script_to_string(pv, false));
+                            else { double d = 0.0; script_to_number(pv, &d, false); res = std::isfinite(d) ? script_to_string(pv, false) : u"null"; }
+                        } else ok = false;
+                        tt_VariantClear(&pv);
+                    } else if (sd->kind() == u"Array") {
+                        size_t len = script_arr_len(sd);
+                        std::u16string step = indent + gap;
+                        std::vector<std::u16string> parts;
+                        for (size_t i = 0; i < len && i < 4096; i++) {
+                            char kb[32]; snprintf(kb, sizeof kb, "%zu", i);
+                            std::u16string ks = tt_ascii_to_u16(kb);
+                            VARIANT ev; tt_VariantInit(&ev);
+                            sd->get_member(ks, &ev);
+                            std::u16string er;
+                            if (!ser(sd, ks, ev, step, er, depth + 1)) er = u"null";
+                            tt_VariantClear(&ev);
+                            parts.push_back(std::move(er));
+                        }
+                        if (parts.empty()) res = u"[]";
+                        else if (gap.empty()) {
+                            res = u"[";
+                            for (size_t i = 0; i < parts.size(); i++) { if (i) res.push_back(','); res += parts[i]; }
+                            res.push_back(']');
+                        } else {
+                            res = u"[\n";
+                            for (size_t i = 0; i < parts.size(); i++) {
+                                if (i) res += u",\n";
+                                res += step + parts[i];
+                            }
+                            res += u"\n" + indent + u"]";
+                        }
+                    } else {
+                        auto keys = sd->list_enumerable_keys();
+                        std::u16string step = indent + gap;
+                        std::vector<std::u16string> parts;
+                        for (const auto &k : keys) {
+                            VARIANT ev; tt_VariantInit(&ev);
+                            sd->get_member(k, &ev);
+                            std::u16string er;
+                            if (ser(sd, k, ev, step, er, depth + 1)) {
+                                parts.push_back(esc_json(k) + (gap.empty() ? u":" : u": ") + er);
+                            }
+                            tt_VariantClear(&ev);
+                        }
+                        if (parts.empty()) res = u"{}";
+                        else if (gap.empty()) {
+                            res = u"{";
+                            for (size_t i = 0; i < parts.size(); i++) { if (i) res.push_back(','); res += parts[i]; }
+                            res.push_back('}');
+                        } else {
+                            res = u"{\n";
+                            for (size_t i = 0; i < parts.size(); i++) {
+                                if (i) res += u",\n";
+                                res += step + parts[i];
+                            }
+                            res += u"\n" + indent + u"}";
+                        }
+                    }
+                    sd->Release();
+                } else {
+                    ok = false; /* external host object like testObj -> undefined */
+                }
+            } else {
+                ok = false;
+            }
+            tt_VariantClear(&v);
+            return ok;
+        };
+        auto *wrapper = script_make_js_obj(st, u"Object");
+        if (wrapper) wrapper->set_member(u"", args[0], false);
+        std::u16string out_s;
+        bool ok = ser(wrapper, u"", args[0], u"", out_s, 0);
+        if (wrapper) wrapper->Release();
+        if (replacer) replacer->Release();
+        if (ok) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(out_s); }
+        return S_OK;
+    }
+    case JSB_JSON_PARSE: {
+        if (args.empty()) return (HRESULT)0x800A03EAu;
+        std::u16string src = arg_str(0);
+        size_t pos = 0, n = src.size();
+        auto skip_ws = [&]() {
+            while (pos < n && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) pos++;
+        };
+        std::function<HRESULT(VARIANT *, int)> parse_val;
+        auto parse_str = [&](std::u16string &s) -> HRESULT {
+            if (pos >= n || src[pos] != '"') return (HRESULT)0x800A03EAu;
+            pos++;
+            while (pos < n && src[pos] != '"') {
+                char16_t c = src[pos++];
+                if (c == '\\') {
+                    if (pos >= n) return (HRESULT)0x800A03EAu;
+                    char16_t e = src[pos++];
+                    if (e == '"' || e == '\\' || e == '/' || e == '\'') s.push_back(e);
+                    else if (e == 'b') s.push_back('\b');
+                    else if (e == 'f') s.push_back('\f');
+                    else if (e == 'n') s.push_back('\n');
+                    else if (e == 'r') s.push_back('\r');
+                    else if (e == 't') s.push_back('\t');
+                    else if (e == 'u' && pos + 4 <= n) {
+                        uint32_t cp = 0;
+                        for (int k = 0; k < 4; k++) {
+                            char16_t h = src[pos + k];
+                            int v = (h >= '0' && h <= '9') ? (h - '0') : (h >= 'a' && h <= 'f') ? (h - 'a' + 10) : (h >= 'A' && h <= 'F') ? (h - 'A' + 10) : -1;
+                            if (v < 0) return (HRESULT)0x800A03EAu;
+                            cp = (cp << 4) | (uint32_t)v;
+                        }
+                        pos += 4;
+                        s.push_back((char16_t)cp);
+                    } else if (e == 'x' && pos + 2 <= n) {
+                        uint32_t cp = 0;
+                        for (int k = 0; k < 2; k++) {
+                            char16_t h = src[pos + k];
+                            int v = (h >= '0' && h <= '9') ? (h - '0') : (h >= 'a' && h <= 'f') ? (h - 'a' + 10) : (h >= 'A' && h <= 'F') ? (h - 'A' + 10) : -1;
+                            if (v < 0) return (HRESULT)0x800A03EAu;
+                            cp = (cp << 4) | (uint32_t)v;
+                        }
+                        pos += 2;
+                        s.push_back((char16_t)cp);
+                    } else if (e >= '0' && e <= '7') {
+                        uint32_t cp = (uint32_t)(e - '0');
+                        for (int k = 0; k < 2 && pos < n && src[pos] >= '0' && src[pos] <= '7'; k++)
+                            cp = (cp << 3) | (uint32_t)(src[pos++] - '0');
+                        s.push_back((char16_t)cp);
+                    } else s.push_back(e);
+                } else s.push_back(c);
+            }
+            if (pos >= n || src[pos] != '"') return (HRESULT)0x800A03EAu;
+            pos++;
+            return S_OK;
+        };
+        parse_val = [&](VARIANT *v, int depth) -> HRESULT {
+            if (depth > 32) return (HRESULT)0x800A03EAu;
+            skip_ws();
+            if (pos >= n) return (HRESULT)0x800A03EAu;
+            char16_t c = src[pos];
+            if (c == '"') {
+                std::u16string s;
+                HRESULT hr = parse_str(s);
+                if (FAILED(hr)) return hr;
+                v->vt = VT_BSTR; v->bstrVal = alloc_bstr(s);
+                return S_OK;
+            }
+            if (c == '{') {
+                pos++;
+                auto *o = script_make_js_obj(st, u"Object");
+                if (!o) return E_OUTOFMEMORY;
+                skip_ws();
+                if (pos < n && src[pos] == '}') { pos++; v->vt = VT_DISPATCH; v->pdispVal = static_cast<IDispatch *>(o); return S_OK; }
+                for (;;) {
+                    skip_ws();
+                    std::u16string k;
+                    HRESULT hr = parse_str(k);
+                    if (FAILED(hr)) { o->Release(); return hr; }
+                    skip_ws();
+                    if (pos >= n || src[pos] != ':') { o->Release(); return (HRESULT)0x800A03EAu; }
+                    pos++;
+                    VARIANT ev; tt_VariantInit(&ev);
+                    hr = parse_val(&ev, depth + 1);
+                    if (FAILED(hr)) { tt_VariantClear(&ev); o->Release(); return hr; }
+                    o->set_member(k, ev, false);
+                    tt_VariantClear(&ev);
+                    skip_ws();
+                    if (pos < n && src[pos] == ',') { pos++; continue; }
+                    if (pos < n && src[pos] == '}') { pos++; break; }
+                    o->Release(); return (HRESULT)0x800A03EAu;
+                }
+                v->vt = VT_DISPATCH; v->pdispVal = static_cast<IDispatch *>(o);
+                return S_OK;
+            }
+            if (c == '[') {
+                pos++;
+                auto *a = script_make_js_obj(st, u"Array");
+                if (!a) return E_OUTOFMEMORY;
+                size_t idx = 0;
+                skip_ws();
+                if (pos < n && src[pos] == ']') { pos++; script_arr_set_len(a, 0); v->vt = VT_DISPATCH; v->pdispVal = static_cast<IDispatch *>(a); return S_OK; }
+                for (;;) {
+                    VARIANT ev; tt_VariantInit(&ev);
+                    HRESULT hr = parse_val(&ev, depth + 1);
+                    if (FAILED(hr)) { tt_VariantClear(&ev); a->Release(); return hr; }
+                    char kb[32]; snprintf(kb, sizeof kb, "%zu", idx++);
+                    a->set_member(tt_ascii_to_u16(kb), ev, false);
+                    tt_VariantClear(&ev);
+                    skip_ws();
+                    if (pos < n && src[pos] == ',') { pos++; continue; }
+                    if (pos < n && src[pos] == ']') { pos++; break; }
+                    a->Release(); return (HRESULT)0x800A03EAu;
+                }
+                script_arr_set_len(a, idx);
+                v->vt = VT_DISPATCH; v->pdispVal = static_cast<IDispatch *>(a);
+                return S_OK;
+            }
+            if (pos + 4 <= n && src.compare(pos, 4, u"true") == 0) { pos += 4; v->vt = VT_BOOL; v->boolVal = VARIANT_TRUE; return S_OK; }
+            if (pos + 5 <= n && src.compare(pos, 5, u"false") == 0) { pos += 5; v->vt = VT_BOOL; v->boolVal = VARIANT_FALSE; return S_OK; }
+            if (pos + 4 <= n && src.compare(pos, 4, u"null") == 0) { pos += 4; v->vt = VT_NULL; return S_OK; }
+            if (c == '-' || c == '.' || (c >= '0' && c <= '9')) {
+                std::string num;
+                if (c == '-') { num.push_back('-'); pos++; skip_ws(); }
+                size_t ns = pos;
+                while (pos < n && ((src[pos] >= '0' && src[pos] <= '9') || src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E' || src[pos] == '+' || src[pos] == '-')) {
+                    if ((src[pos] == '+' || src[pos] == '-') && pos > ns && src[pos - 1] != 'e' && src[pos - 1] != 'E') break;
+                    num.push_back((char)src[pos++]);
+                }
+                if (pos == ns) return (HRESULT)0x800A03EAu;
+                char *ep = nullptr;
+                double d = strtod(num.c_str(), &ep);
+                if (!ep || *ep != 0) return (HRESULT)0x800A03EAu;
+                script_set_number(v, d);
+                return S_OK;
+            }
+            return (HRESULT)0x800A03EAu;
+        };
+        VARIANT root; tt_VariantInit(&root);
+        HRESULT phr = parse_val(&root, 0);
+        skip_ws();
+        if (FAILED(phr) || pos != n) { tt_VariantClear(&root); return (HRESULT)0x800A03EAu; }
+        if (args.size() >= 2 && args[1].vt == VT_DISPATCH && args[1].pdispVal) {
+            void *raw = nullptr;
+            if (SUCCEEDED(args[1].pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *rev = static_cast<ScriptDispatchObj *>(raw);
+                if (rev->kind() == u"Function") {
+                    std::function<HRESULT(ScriptDispatchObj *, const std::u16string &, VARIANT *, int)> walk;
+                    walk = [&](ScriptDispatchObj *holder, const std::u16string &name, VARIANT *res, int depth) -> HRESULT {
+                        if (depth > 32) return S_OK;
+                        VARIANT val; tt_VariantInit(&val);
+                        holder->get_member(name, &val);
+                        if (val.vt == VT_DISPATCH && val.pdispVal) {
+                            void *rw = nullptr;
+                            if (SUCCEEDED(val.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rw)) && rw) {
+                                auto *sd = static_cast<ScriptDispatchObj *>(rw);
+                                if (sd->kind() == u"Array") {
+                                    size_t len = script_arr_len(sd);
+                                    for (size_t i = 0; i < len && i < 4096; i++) {
+                                        char kb[32]; snprintf(kb, sizeof kb, "%zu", i);
+                                        std::u16string ks = tt_ascii_to_u16(kb);
+                                        VARIANT nv; tt_VariantInit(&nv);
+                                        HRESULT whr = walk(sd, ks, &nv, depth + 1);
+                                        if (FAILED(whr)) { tt_VariantClear(&nv); sd->Release(); tt_VariantClear(&val); return whr; }
+                                        if (nv.vt == VT_EMPTY) sd->delete_member(ks);
+                                        else sd->set_member(ks, nv, false);
+                                        tt_VariantClear(&nv);
+                                    }
+                                } else {
+                                    auto keys = sd->list_enumerable_keys();
+                                    for (const auto &k : keys) {
+                                        VARIANT nv; tt_VariantInit(&nv);
+                                        HRESULT whr = walk(sd, k, &nv, depth + 1);
+                                        if (FAILED(whr)) { tt_VariantClear(&nv); sd->Release(); tt_VariantClear(&val); return whr; }
+                                        if (nv.vt == VT_EMPTY) sd->delete_member(k);
+                                        else sd->set_member(k, nv, false);
+                                        tt_VariantClear(&nv);
+                                    }
+                                }
+                                sd->Release();
+                            }
+                        }
+                        VARIANT hv, kv; tt_VariantInit(&hv); tt_VariantInit(&kv);
+                        hv.vt = VT_DISPATCH; hv.pdispVal = static_cast<IDispatch *>(holder);
+                        kv.vt = VT_BSTR; kv.bstrVal = alloc_bstr(name);
+                        std::vector<VARIANT> ca(2);
+                        tt_VariantInit(&ca[0]); tt_VariantInit(&ca[1]);
+                        tt_VariantCopy(&ca[0], &kv); tt_VariantCopy(&ca[1], &val);
+                        HRESULT chr = rev->call_with_this(&hv, ca, res, sp);
+                        tt_VariantClear(&ca[0]); tt_VariantClear(&ca[1]); tt_VariantClear(&kv); tt_VariantClear(&val);
+                        return chr;
+                    };
+                    auto *wrapper = script_make_js_obj(st, u"Object");
+                    if (wrapper) {
+                        wrapper->set_member(u"", root, false);
+                        tt_VariantClear(&root);
+                        phr = walk(wrapper, u"", &root, 0);
+                        wrapper->Release();
+                    }
+                }
+                rev->Release();
+                if (FAILED(phr)) { tt_VariantClear(&root); return phr; }
+            }
+        }
+        if (out) *out = root; else tt_VariantClear(&root);
         return S_OK;
     }
     default:
@@ -13964,105 +15894,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         return vbs_err(5, u"Invalid procedure call or argument");
     }
     if (script_ieq(name, u"createobject") && args.size() >= 1) {
-        std::u16string progid = a_str(0);
-        auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
-        auto co_create = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-        auto co_free = lookup_fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-        GUID clsid = {};
-        if (!clsid_from || !co_create ||
-            FAILED(clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid)))
-            return vbs_err(429, u"ActiveX component can't create object");
-
-        DWORD safety = 0;
-        ComBox<IActiveScriptSite_> site_box;
-        ComBox<IInternetHostSecurityManager_> secmgr_box;
-        if (st) {
-            pthread_mutex_lock(&st->mu);
-            safety = st->safety_opts;
-            site_box = st->site;
-            secmgr_box = st->secmgr;
-            pthread_mutex_unlock(&st->mu);
-        }
-        const bool use_secmgr = (safety & 0x8u /* INTERFACE_USES_SECURITY_MANAGER */) != 0;
-        const bool untrusted  = (safety & 0x2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */) != 0;
-        if (untrusted && !use_secmgr)
-            return vbs_err(429, u"ActiveX component can't create object");
-
-        if (use_secmgr) {
-            if (!secmgr_box) {
-                if (!site_box || !site_box->ptr)
-                    return vbs_err(429, u"ActiveX component can't create object");
-                IServiceProvider_ *sp = nullptr;
-                if (FAILED(site_box->ptr->QueryInterface(IID_IServiceProvider_, (void **)&sp)) || !sp)
-                    return vbs_err(429, u"ActiveX component can't create object");
-                IInternetHostSecurityManager_ *sm = nullptr;
-                HRESULT qhr = sp->QueryService(IID_IInternetHostSecurityManager_, IID_IInternetHostSecurityManager_, (void **)&sm);
-                sp->Release();
-                if (FAILED(qhr) || !sm)
-                    return vbs_err(429, u"ActiveX component can't create object");
-                secmgr_box = adopt_com(sm);
-                if (st) {
-                    ComBox<IInternetHostSecurityManager_> discard;
-                    pthread_mutex_lock(&st->mu);
-                    if (!st->secmgr && !st->closed) st->secmgr = secmgr_box;
-                    else discard = secmgr_box;
-                    pthread_mutex_unlock(&st->mu);
-                    discard.reset();
-                }
-            }
-            DWORD policy = 3 /* URLPOLICY_DISALLOW */;
-            HRESULT phr = secmgr_box->ptr->ProcessUrlAction(0x1200u /* URLACTION_ACTIVEX_RUN */,
-                reinterpret_cast<BYTE *>(&policy), sizeof(policy),
-                reinterpret_cast<BYTE *>(&clsid), sizeof(clsid), 0, 0);
-            if (FAILED(phr) || policy != 0 /* URLPOLICY_ALLOW */)
-                return vbs_err(429, u"ActiveX component can't create object");
-        }
-
-        IUnknown *unk = nullptr;
-        if (FAILED(co_create(&clsid, nullptr, 0x17, &IID_IUnknown, (void **)&unk)) || !unk)
-            return vbs_err(429, u"ActiveX component can't create object");
-
-        if (use_secmgr) {
-            VbsConfirmSafety_ cs{};
-            cs.clsid = clsid;
-            cs.pUnk = unk;
-            cs.dwFlags = 0;
-            BYTE *pbuf = nullptr;
-            DWORD psize = 0;
-            HRESULT qhr = secmgr_box->ptr->QueryCustomPolicy(GUID_CUSTOM_CONFIRMOBJECTSAFETY_,
-                &pbuf, &psize, reinterpret_cast<BYTE *>(&cs), sizeof(cs), 0);
-            DWORD cpol = 3 /* URLPOLICY_DISALLOW */;
-            bool ok_pol = SUCCEEDED(qhr) && pbuf && psize >= sizeof(DWORD) && tt_mem_readable(pbuf, sizeof(DWORD));
-            if (ok_pol) {
-                memcpy(&cpol, pbuf, sizeof(DWORD));
-                ok_pol = (cpol == 0 /* URLPOLICY_ALLOW */);
-            }
-            if (pbuf && co_free) co_free(pbuf);
-            if (!ok_pol) {
-                unk->Release();
-                return vbs_err(429, u"ActiveX component can't create object");
-            }
-        }
-
-        IObjectWithSite_ *ows = nullptr;
-        if (SUCCEEDED(unk->QueryInterface(IID_IObjectWithSite_, (void **)&ows)) && ows) {
-            HRESULT shr = ows->SetSite(site_box ? static_cast<IUnknown *>(site_box->ptr) : nullptr);
-            ows->Release();
-            if (FAILED(shr)) {
-                unk->Release();
-                return vbs_err(429, u"ActiveX component can't create object");
-            }
-        }
-
-        IDispatch *disp = nullptr;
-        HRESULT dhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp);
-        unk->Release();
-        if (SUCCEEDED(dhr) && disp) {
-            if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; }
-            else disp->Release();
-            return true;
-        }
-        return vbs_err(429, u"ActiveX component can't create object");
+        HRESULT chr = script_create_activex_object(st, a_str(0), out);
+        if (FAILED(chr)) return vbs_err(429, u"ActiveX component can't create object");
+        return true;
     }
     if (script_ieq(name, u"getobject") && args.size() >= 1) {
         DWORD safety = 0;
@@ -14279,7 +16113,7 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
     if (!vbs && (base.vt == VT_EMPTY || base.vt == VT_NULL)) return (HRESULT)0x800A138Fu;
     if (!vbs && base.vt == VT_BSTR) {
         if (prop == u"length") {
-            std::u16string s; if (base.bstrVal) safe_read_wstr(base.bstrVal, &s, true);
+            std::u16string s = script_to_string(base, false);
             out->vt = VT_I4; out->lVal = (LONG)s.size();
             return S_OK;
         }
@@ -14303,6 +16137,15 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
         return S_OK;
     }
     if (base.vt == VT_DISPATCH && base.pdispVal && probe_com_vtable(base.pdispVal, 7)) {
+        if (!vbs) {
+            void *raw_sd = nullptr;
+            if (SUCCEEDED(base.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_sd)) && raw_sd) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw_sd);
+                (void)sd->get_member(prop, out);
+                sd->Release();
+                return S_OK;
+            }
+        }
         IDispatchEx_ *dex = nullptr;
         if (SUCCEEDED(base.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
             BSTR pn = alloc_bstr(prop);
@@ -14326,6 +16169,16 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
             if (vbs && (FAILED(ghr) || ihr == DISP_E_MEMBERNOTFOUND))
                 return script_raise_error(st, vbs_map_host_hr(FAILED(ghr) ? ghr : ihr), u"Microsoft VBScript runtime error", true,
                                           u"Object doesn't support this property or method", true);
+            if (!vbs) {
+                if (FAILED(ghr) && ghr != DISP_E_UNKNOWNNAME) return ghr;
+                if (SUCCEEDED(ghr) && ihr == DISP_E_MEMBERNOTFOUND) {
+                    tt_VariantClear(out);
+                    out->vt = VT_UNKNOWN;
+                    out->punkVal = nullptr;
+                } else if (SUCCEEDED(ghr) && SUCCEEDED(ihr)) {
+                    script_js_normalize_var(out);
+                }
+            }
             return (vbs && FAILED(ihr)) ? ihr : S_OK;
         }
         if (dex && probe_com_ptr(dex)) dex->Release();
@@ -14344,6 +16197,10 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
     } else if (vbs) {
         return script_raise_error(st, (HRESULT)0x800A01A8u /* MAKE_VBSERROR(424) */,
                                   u"Microsoft VBScript runtime error", true, u"Object required", true);
+    } else if (base.vt == VT_DISPATCH && !base.pdispVal) {
+        return (HRESULT)0x800A01A8u; /* E_OBJECT_REQUIRED (nullDisp.prop) */
+    } else if (base.vt == VT_EMPTY || base.vt == VT_NULL) {
+        return (HRESULT)0x800A138Fu; /* E_OBJECT_EXPECTED (undefined.prop / null.prop) */
     }
     return S_OK;
 }
@@ -14377,6 +16234,33 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
                                           u"Object doesn't support this property or method", true);
             }
         }
+        if (sd->kind() == u"Array" && prop == u"length") {
+            double nld = NAN;
+            script_to_number(val, &nld, false);
+            if (!std::isfinite(nld) || nld < 0.0 || nld > 4294967295.0 || std::floor(nld) != nld) {
+                sd->Release();
+                return (HRESULT)0x800A13A5u; /* RangeError: Array length must be a finite positive integer */
+            }
+            size_t new_len = (size_t)nld;
+            size_t old_len = script_arr_len(sd);
+            if (new_len < old_len) {
+                auto keys = sd->list_enumerable_keys();
+                for (const auto &k : keys) {
+                    if (k.empty()) continue;
+                    bool is_num = true;
+                    uint64_t ki = 0;
+                    for (char16_t ch : k) {
+                        if (ch < '0' || ch > '9') { is_num = false; break; }
+                        ki = ki * 10u + (uint64_t)(ch - '0');
+                        if (ki > 0xFFFFFFFFu) { is_num = false; break; }
+                    }
+                    if (is_num && ki >= (uint64_t)new_len) sd->delete_member(k);
+                }
+            }
+            script_arr_set_len(sd, new_len);
+            sd->Release();
+            return S_OK;
+        }
         sd->set_member(prop, val, false);
         if (sd->kind() == u"Array") {
             /* Update Array.length if prop is a non-negative integer index >= length */
@@ -14402,10 +16286,15 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
         BSTR pn = alloc_bstr(prop);
         DISPID pid = -1;
         DWORD grfdex = script_host_grfdex(st, (vbs ? 0x8u : 0x1u) | 2u /* fdexNameEnsure */);
-        if (pn && SUCCEEDED(dex->GetDispID(pn, grfdex, &pid))) {
+        HRESULT ghr = pn ? dex->GetDispID(pn, grfdex, &pid) : E_OUTOFMEMORY;
+        if (SUCCEEDED(ghr)) {
             auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
-            hr = dex->InvokeEx(pid, 0, DISPATCH_PROPERTYPUT_, &dp, nullptr, nullptr, sp);
+            WORD pf = (!vbs && (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN))
+                ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
+            hr = dex->InvokeEx(pid, 0, pf, &dp, nullptr, nullptr, sp);
             if (sp) sp->Release();
+        } else if (!vbs && ghr != DISP_E_UNKNOWNNAME) {
+            hr = ghr;
         }
         if (pn) tt_SysFreeString(pn);
         dex->Release();
@@ -14428,6 +16317,32 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     std::u16string t = script_trim(raw);
     if (t.empty()) return S_OK;
     bool vbs = st && st->is_vbscript;
+    /* Strip inline JS block comments inside expressions (e.g. throwEI(-2147467259 / * E_FAIL * /, false)) */
+    if (!vbs && t.find(u"/*") != std::u16string::npos) {
+        std::u16string cleaned;
+        cleaned.reserve(t.size());
+        char16_t q = 0;
+        for (size_t ci = 0; ci < t.size(); ci++) {
+            char16_t ch = t[ci];
+            if (q) {
+                cleaned.push_back(ch);
+                if (ch == '\\' && ci + 1 < t.size()) { cleaned.push_back(t[++ci]); continue; }
+                if (ch == q) q = 0;
+                continue;
+            }
+            if (ch == '"' || ch == '\'') { q = ch; cleaned.push_back(ch); continue; }
+            if (ch == '/' && ci + 1 < t.size() && t[ci + 1] == '*') {
+                size_t end_c = t.find(u"*/", ci + 2);
+                cleaned.push_back(' ');
+                if (end_c == std::u16string::npos) break;
+                ci = end_c + 1;
+                continue;
+            }
+            cleaned.push_back(ch);
+        }
+        t = script_trim(cleaned);
+        if (t.empty()) return S_OK;
+    }
 
     /* Unqualified leading `.ident` outside any With block -> VBScript runtime error 505 */
     if (vbs && t.size() >= 2 && t[0] == '.' && (script_is_ident_start(t[1]) || t[1] == '[')) {
@@ -14479,8 +16394,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         if (parts.size() > 1) {
             HRESULT hr = S_OK;
             for (size_t i = 0; i < parts.size(); i++) {
-                tt_VariantClear(out);
-                hr = script_eval_expr(scope, st, parts[i], out, depth + 1);
+                bool need_val = want_res && (i + 1 == parts.size());
+                if (need_val) tt_VariantClear(out);
+                hr = script_eval_expr(scope, st, parts[i], need_val ? out : nullptr, depth + 1);
                 if (FAILED(hr)) return hr;
             }
             return hr;
@@ -14490,6 +16406,17 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     /* Helper to assign a value to an lvalue expression (ident, base.prop, base[key]) */
     auto assign_lval = [&](const std::u16string &lhs_raw, const VARIANT &val) -> HRESULT {
         std::u16string lhs = script_trim(lhs_raw);
+        while (!vbs && lhs.size() >= 2 && lhs.front() == '(' && lhs.back() == ')') {
+            int p = 0; bool wraps = true; char16_t q = 0;
+            for (size_t k = 0; k + 1 < lhs.size(); k++) {
+                char16_t c = lhs[k];
+                if (q) { if (c == '\\' && k + 1 < lhs.size()) { k++; continue; } if (c == q) q = 0; continue; }
+                if (c == '"' || c == '\'') { q = c; continue; }
+                if (c == '(') p++; else if (c == ')') { if (--p == 0) { wraps = false; break; } }
+            }
+            if (!wraps) break;
+            lhs = script_trim(lhs.substr(1, lhs.size() - 2));
+        }
         /* Check trailing [key] */
         if (!vbs && !lhs.empty() && lhs.back() == ']') {
             int brk = 0; char16_t q = 0; size_t lb = std::u16string::npos;
@@ -14529,15 +16456,97 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             return hr;
         }
         if (scope && !lhs.empty()) {
+            if (!vbs) {
+                bool valid_id = script_is_ident_start(lhs[0]);
+                for (size_t k = 1; valid_id && k < lhs.size(); k++) if (!script_is_ident_char(lhs[k])) valid_id = false;
+                if (!valid_id || lhs == u"true" || lhs == u"false" || lhs == u"null" || lhs == u"this") {
+                    return (HRESULT)0x800A1390u; /* ReferenceError: Illegal assignment */
+                }
+                if (st) {
+                    bool is_named_item = false;
+                    pthread_mutex_lock(&st->mu);
+                    for (const auto &ni : st->named_items) {
+                        if ((ni.flags & 0x2u /* SCRIPTITEM_ISVISIBLE */) && ni.name == lhs) { is_named_item = true; break; }
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                    if (is_named_item && !scope->has_own_member(lhs)) return (HRESULT)0x800A1390u;
+                }
+            }
+            /* Check active JS `with` objects first */
+            if (!vbs && st) {
+                std::vector<ComBox<IDispatch>> wstack;
+                pthread_mutex_lock(&st->mu);
+                wstack = st->js_with_stack;
+                pthread_mutex_unlock(&st->mu);
+                for (size_t wi = wstack.size(); wi > 0; wi--) {
+                    IDispatch *wd = wstack[wi - 1]->ptr;
+                    void *raw_w = nullptr;
+                    if (SUCCEEDED(wd->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_w)) && raw_w) {
+                        auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
+                        VARIANT dummy; tt_VariantInit(&dummy);
+                        bool has_w = wsd->get_member(lhs, &dummy);
+                        tt_VariantClear(&dummy);
+                        if (has_w) { wsd->set_member(lhs, val, false); wsd->Release(); return S_OK; }
+                        wsd->Release();
+                    } else {
+                        IDispatchEx_ *wdex = nullptr;
+                        if (SUCCEEDED(wd->QueryInterface(IID_IDispatchEx_, (void **)&wdex)) && wdex && probe_com_vtable(wdex, 9)) {
+                            BSTR bn = alloc_bstr(lhs);
+                            DISPID pid = -1;
+                            HRESULT ghr = bn ? wdex->GetDispID(bn, script_host_grfdex(st, 0x5u), &pid) : E_OUTOFMEMORY;
+                            if (bn) tt_SysFreeString(bn);
+                            if (SUCCEEDED(ghr)) {
+                                VARIANT vcopy; tt_VariantInit(&vcopy); tt_VariantCopy(&vcopy, &val);
+                                DISPID putid = -3;
+                                DISPPARAMS dp = {}; dp.rgvarg = &vcopy; dp.cArgs = 1; dp.rgdispidNamedArgs = &putid; dp.cNamedArgs = 1;
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                WORD pf = (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN)
+                                    ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
+                                HRESULT ihr = wdex->InvokeEx(pid, 0, pf, &dp, nullptr, nullptr, sp);
+                                if (sp) sp->Release();
+                                tt_VariantClear(&vcopy);
+                                wdex->Release();
+                                return ihr;
+                            }
+                            wdex->Release();
+                        } else if (wdex && probe_com_ptr(wdex)) {
+                            wdex->Release();
+                        }
+                    }
+                }
+            }
             bool is_fn = false, is_nat = false;
             std::vector<std::u16string> fparams;
             script_extract_fn_meta(val, &is_fn, &is_nat, &fparams);
             ScriptDispatchObj *dst = scope;
             ComBox<ScriptDispatchObj> gs;
-            if (!vbs && !scope->has_own_member(lhs) && st) {
+            ComBox<ScriptDispatchObj> closure_hit;
+            if (!vbs && !scope->has_own_member(lhs)) {
+                /* Walk enclosing CallFrame closure chain BEFORE falling back to global scope */
+                ComBox<ScriptDispatchObj> cur = scope->get_proto();
+                for (int hop = 0; cur && cur->ptr->kind() == u"CallFrame" && hop < 16; hop++) {
+                    if (cur->ptr->has_own_member(lhs)) { closure_hit = cur; dst = cur->ptr; break; }
+                    cur = cur->ptr->get_proto();
+                }
+            }
+            if (!vbs && !closure_hit && !scope->has_own_member(lhs) && st) {
+                bool is_putref = (val.vt == VT_DISPATCH || val.vt == VT_UNKNOWN);
+                VARIANT vcopy; tt_VariantInit(&vcopy); tt_VariantCopy(&vcopy, &val);
+                std::u16string ctx_item = scope->context_item();
+                bool host_put = false;
+                if (!ctx_item.empty()) {
+                    HRESULT hhr = script_put_host_global(st, lhs, vcopy, is_putref, &host_put, nullptr, ctx_item, false);
+                    if (host_put) { tt_VariantClear(&vcopy); return hhr; }
+                }
                 pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
-                if (gs && gs->ptr != scope && (scope->kind() == u"CallFrame" || gs->ptr->has_own_member(lhs)))
+                if (gs && gs->ptr != scope && gs->ptr->has_own_member(lhs)) {
                     dst = gs->ptr;
+                } else {
+                    HRESULT hhr = script_put_host_global(st, lhs, vcopy, is_putref, &host_put, nullptr, u"", true);
+                    if (host_put) { tt_VariantClear(&vcopy); return hhr; }
+                    if (gs && gs->ptr != scope && scope->kind() == u"CallFrame") dst = gs->ptr;
+                }
+                tt_VariantClear(&vcopy);
             }
             bool decl = (dst != scope);
             dst->set_member(lhs, val, decl && !is_nat, is_fn && !is_nat, false, std::move(fparams));
@@ -14563,7 +16572,226 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 std::u16string lhs = script_trim(t.substr(0, op_s));
                 std::u16string rhs = script_trim(t.substr(i + 1));
                 if (lhs.empty()) continue;
+                /* Indexed host property assignment: foo(a1, a2) = rhs  or  obj.foo(a1, a2) op= rhs */
+                if (!lhs.empty() && lhs.back() == ')') {
+                    int cp = 0; char16_t cq = 0; size_t lp = std::u16string::npos;
+                    for (size_t k = lhs.size(); k > 0; k--) {
+                        char16_t c = lhs[k - 1];
+                        if (cq) { if (c == cq) cq = 0; continue; }
+                        if (c == '"' || c == '\'') { cq = c; continue; }
+                        if (c == ')') cp++;
+                        else if (c == '(') { if (--cp == 0) { lp = k - 1; break; } }
+                    }
+                    if (lp != std::u16string::npos && lp > 0) {
+                        std::u16string target = script_trim(lhs.substr(0, lp));
+                        std::u16string arg_s = lhs.substr(lp + 1, lhs.size() - lp - 2);
+                        std::vector<std::u16string> raw_a;
+                        script_split_top(arg_s, ',', raw_a, false);
+                        std::vector<VARIANT> avals;
+                        HRESULT ahr = S_OK;
+                        for (const auto &ra : raw_a) {
+                            auto tr = script_trim(ra);
+                            if (tr.empty() && raw_a.size() == 1) break;
+                            VARIANT av; tt_VariantInit(&av);
+                            ahr = script_eval_expr(scope, st, tr, &av, depth + 1);
+                            if (FAILED(ahr)) { tt_VariantClear(&av); break; }
+                            avals.push_back(av);
+                        }
+                        if (FAILED(ahr)) { for (auto &a : avals) tt_VariantClear(&a); return ahr; }
+
+                        /* Resolve target to (IDispatchEx or IDispatch, DISPID) */
+                        IDispatchEx_ *tdex = nullptr;
+                        IDispatch *tdisp = nullptr;
+                        DISPID tid = -1;
+                        size_t dot = std::u16string::npos;
+                        {
+                            int dp2 = 0, db2 = 0, dc2 = 0; char16_t dq2 = 0;
+                            for (size_t k = 0; k < target.size(); k++) {
+                                if (script_scan_step(target, k, dp2, db2, dc2, dq2, false)) continue;
+                                if (target[k] == '.') dot = k;
+                            }
+                        }
+                        VARIANT base_hold; tt_VariantInit(&base_hold);
+                        if (dot != std::u16string::npos && dot > 0 && dot + 1 < target.size()) {
+                            std::u16string prop = script_trim(target.substr(dot + 1));
+                            HRESULT bhr = script_eval_expr(scope, st, target.substr(0, dot), &base_hold, depth + 1);
+                            if (SUCCEEDED(bhr) && base_hold.vt == VT_DISPATCH && base_hold.pdispVal && probe_com_vtable(base_hold.pdispVal, 7)) {
+                                if (SUCCEEDED(base_hold.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&tdex)) && tdex && probe_com_vtable(tdex, 9)) {
+                                    BSTR bn = alloc_bstr(prop);
+                                    if (!bn || FAILED(tdex->GetDispID(bn, script_host_grfdex(st, 0x3u /* fdexNameCaseSensitive | fdexNameEnsure */), &tid))) { tdex->Release(); tdex = nullptr; }
+                                    if (bn) tt_SysFreeString(bn);
+                                } else {
+                                    if (tdex && probe_com_ptr(tdex)) { tdex->Release(); tdex = nullptr; }
+                                    WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(prop.c_str()));
+                                    if (SUCCEEDED(base_hold.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &tid))) {
+                                        tdisp = base_hold.pdispVal; tdisp->AddRef();
+                                    }
+                                }
+                            }
+                        } else if (st) {
+                            std::vector<std::pair<std::u16string, bool>> cands;
+                            std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
+                            script_collect_host_candidates(st, ctx_item, true, &cands);
+                            for (const auto &cand : cands) {
+                                ComBox<IUnknown> unk = script_fetch_item_unk(st, cand.first, cand.second);
+                                if (!unk) continue;
+                                if (SUCCEEDED(unk->ptr->QueryInterface(IID_IDispatchEx_, (void **)&tdex)) && tdex && probe_com_vtable(tdex, 9)) {
+                                    if (script_resolve_host_dispid(st, cand.first, tdex, nullptr, target, &tid)) break;
+                                    tdex->Release(); tdex = nullptr;
+                                } else {
+                                    if (tdex && probe_com_ptr(tdex)) { tdex->Release(); tdex = nullptr; }
+                                    if (SUCCEEDED(unk->ptr->QueryInterface(IID_IDispatch_, (void **)&tdisp)) && tdisp && probe_com_vtable(tdisp, 7)) {
+                                        if (script_resolve_host_dispid(st, cand.first, nullptr, tdisp, target, &tid)) break;
+                                        tdisp->Release(); tdisp = nullptr;
+                                    }
+                                }
+                            }
+                        }
+                        if (tdex || tdisp) {
+                            VARIANT final_v; tt_VariantInit(&final_v);
+                            HRESULT hr = S_OK;
+                            if (aop == u"=") {
+                                hr = script_eval_expr(scope, st, rhs, &final_v, depth + 1);
+                            } else {
+                                VARIANT cur_v, rv; tt_VariantInit(&cur_v); tt_VariantInit(&rv);
+                                std::vector<VARIANT> grev(avals.size());
+                                for (size_t k = 0; k < avals.size(); k++) grev[k] = avals[avals.size() - 1 - k];
+                                DISPPARAMS gdp = {}; gdp.rgvarg = grev.empty() ? nullptr : grev.data(); gdp.cArgs = (UINT)grev.size();
+                                EXCEPINFO gei = {};
+                                if (tdex) {
+                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                    hr = tdex->InvokeEx(tid, 0, DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_, &gdp, &cur_v, &gei, sp);
+                                    if (sp) sp->Release();
+                                } else {
+                                    hr = tdisp->Invoke(tid, IID_NULL_, 0, DISPATCH_PROPERTYGET_ | DISPATCH_METHOD_, &gdp, &cur_v, &gei, nullptr);
+                                }
+                                if (gei.bstrSource) tt_SysFreeString(gei.bstrSource);
+                                if (gei.bstrDescription) tt_SysFreeString(gei.bstrDescription);
+                                if (gei.bstrHelpFile) tt_SysFreeString(gei.bstrHelpFile);
+                                if (SUCCEEDED(hr)) hr = script_eval_expr(scope, st, rhs, &rv, depth + 1);
+                                if (SUCCEEDED(hr)) {
+                                    if (aop == u"+=" && (cur_v.vt == VT_BSTR || rv.vt == VT_BSTR)) {
+                                        final_v.vt = VT_BSTR;
+                                        final_v.bstrVal = alloc_bstr(script_to_string(cur_v, false) + script_to_string(rv, false));
+                                    } else {
+                                        double dl = 0.0, dr = 0.0;
+                                        script_to_number(cur_v, &dl, false);
+                                        script_to_number(rv, &dr, false);
+                                        if (aop == u"+=") script_set_number(&final_v, dl + dr);
+                                        else if (aop == u"-=") script_set_number(&final_v, dl - dr);
+                                        else if (aop == u"*=") script_set_number(&final_v, dl * dr);
+                                        else if (aop == u"/=") script_set_number(&final_v, dl / dr);
+                                        else if (aop == u"%=") script_set_number(&final_v, fmod(dl, dr));
+                                        else if (aop == u"&=") { final_v.vt = VT_I4; final_v.lVal = script_to_int32(dl) & script_to_int32(dr); }
+                                        else if (aop == u"|=") { final_v.vt = VT_I4; final_v.lVal = script_to_int32(dl) | script_to_int32(dr); }
+                                        else if (aop == u"^=") { final_v.vt = VT_I4; final_v.lVal = script_to_int32(dl) ^ script_to_int32(dr); }
+                                        else if (aop == u"<<=") { final_v.vt = VT_I4; final_v.lVal = (LONG)((uint32_t)script_to_int32(dl) << (script_to_uint32(dr) & 31u)); }
+                                        else if (aop == u">>=") { final_v.vt = VT_I4; final_v.lVal = script_to_int32(dl) >> (script_to_uint32(dr) & 31u); }
+                                        else if (aop == u">>>=") script_set_number(&final_v, (double)(script_to_uint32(dl) >> (script_to_uint32(dr) & 31u)));
+                                    }
+                                }
+                                tt_VariantClear(&cur_v); tt_VariantClear(&rv);
+                            }
+                            if (SUCCEEDED(hr)) {
+                                std::vector<VARIANT> prev(avals.size() + 1);
+                                prev[0] = final_v;
+                                for (size_t k = 0; k < avals.size(); k++) prev[k + 1] = avals[avals.size() - 1 - k];
+                                DISPID putid = -3 /* DISPID_PROPERTYPUT */;
+                                DISPPARAMS pdp = {}; pdp.rgvarg = prev.data(); pdp.cArgs = (UINT)prev.size();
+                                pdp.rgdispidNamedArgs = &putid; pdp.cNamedArgs = 1;
+                                EXCEPINFO pei = {};
+                                WORD pf = (final_v.vt == VT_DISPATCH || final_v.vt == VT_UNKNOWN)
+                                    ? (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_) : DISPATCH_PROPERTYPUT_;
+                                if (tdex) {
+                                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                    hr = tdex->InvokeEx(tid, 0, pf, &pdp, nullptr, &pei, sp);
+                                    if (sp) sp->Release();
+                                } else {
+                                    hr = tdisp->Invoke(tid, IID_NULL_, 0, pf, &pdp, nullptr, &pei, nullptr);
+                                }
+                                if (pei.bstrSource) tt_SysFreeString(pei.bstrSource);
+                                if (pei.bstrDescription) tt_SysFreeString(pei.bstrDescription);
+                                if (pei.bstrHelpFile) tt_SysFreeString(pei.bstrHelpFile);
+                                if (SUCCEEDED(hr) && out) tt_VariantCopy(out, &final_v);
+                            }
+                            tt_VariantClear(&final_v);
+                            if (tdex) tdex->Release();
+                            if (tdisp) tdisp->Release();
+                            tt_VariantClear(&base_hold);
+                            for (auto &a : avals) tt_VariantClear(&a);
+                            return hr;
+                        }
+                        tt_VariantClear(&base_hold);
+                        for (auto &a : avals) tt_VariantClear(&a);
+                    }
+                }
                 if (aop == u"=") {
+                    /* Check whether LHS (after stripping balanced parens) is a valid assignable lvalue */
+                    std::u16string ulhs = lhs;
+                    while (ulhs.size() >= 2 && ulhs.front() == '(' && ulhs.back() == ')') {
+                        int pp = 0; bool wraps = true; char16_t qq = 0;
+                        for (size_t k = 0; k + 1 < ulhs.size(); k++) {
+                            char16_t cc = ulhs[k];
+                            if (qq) { if (cc == '\\' && k + 1 < ulhs.size()) { k++; continue; } if (cc == qq) qq = 0; continue; }
+                            if (cc == '"' || cc == '\'') { qq = cc; continue; }
+                            if (cc == '(') pp++; else if (cc == ')') { if (--pp == 0) { wraps = false; break; } }
+                        }
+                        if (!wraps) break;
+                        ulhs = script_trim(ulhs.substr(1, ulhs.size() - 2));
+                    }
+                    bool is_valid_lval = false;
+                    if (!ulhs.empty()) {
+                        if (ulhs.back() == ']') is_valid_lval = true;
+                        else {
+                            bool pure_id = script_is_ident_start(ulhs[0]);
+                            for (size_t k = 1; pure_id && k < ulhs.size(); k++) if (!script_is_ident_char(ulhs[k])) pure_id = false;
+                            if (pure_id && ulhs != u"true" && ulhs != u"false" && ulhs != u"null" && ulhs != u"this") {
+                                is_valid_lval = true;
+                            } else {
+                                int pp = 0, pb = 0, pc = 0; char16_t qq = 0;
+                                bool has_dot = false, has_op = false;
+                                for (size_t k = 0; k < ulhs.size(); k++) {
+                                    if (script_scan_step(ulhs, k, pp, pb, pc, qq, false)) continue;
+                                    if (ulhs[k] == '.') has_dot = true;
+                                    else if (ulhs[k] == '=' || ulhs[k] == '+' || ulhs[k] == '-' || ulhs[k] == '*' ||
+                                             ulhs[k] == '?' || ulhs[k] == '&' || ulhs[k] == '|' || ulhs[k] == ',') has_op = true;
+                                }
+                                if (has_dot && !has_op) is_valid_lval = true;
+                            }
+                        }
+                    }
+                    if (!is_valid_lval) {
+                        VARIANT lv_tmp; tt_VariantInit(&lv_tmp);
+                        HRESULT lhr = script_eval_expr(scope, st, lhs, &lv_tmp, depth + 1);
+                        tt_VariantClear(&lv_tmp);
+                        if (FAILED(lhr)) return lhr;
+                        HRESULT rhr = script_eval_expr(scope, st, rhs, out, depth + 1);
+                        if (FAILED(rhr)) return rhr;
+                        return (HRESULT)0x800A1390u; /* ReferenceError: Illegal assignment */
+                    }
+                    /* Evaluate bracket base & key (including ToString) BEFORE rhs per ES3 */
+                    if (ulhs.back() == ']') {
+                        size_t lb = std::u16string::npos;
+                        int pp = 0, pb = 0, pc = 0; char16_t qq = 0;
+                        for (size_t k = 0; k < ulhs.size(); k++) {
+                            if (!qq && pp == 0 && pb == 0 && pc == 0 && ulhs[k] == '[') lb = k;
+                            script_scan_step(ulhs, k, pp, pb, pc, qq, false);
+                        }
+                        if (lb != std::u16string::npos && lb > 0) {
+                            VARIANT base_v, key_v; tt_VariantInit(&base_v); tt_VariantInit(&key_v);
+                            HRESULT bhr = script_eval_expr(scope, st, ulhs.substr(0, lb), &base_v, depth + 1);
+                            if (FAILED(bhr)) { tt_VariantClear(&base_v); return bhr; }
+                            HRESULT khr = script_eval_expr(scope, st, ulhs.substr(lb + 1, ulhs.size() - lb - 2), &key_v, depth + 1);
+                            if (FAILED(khr)) { tt_VariantClear(&base_v); tt_VariantClear(&key_v); return khr; }
+                            std::u16string key_s = script_to_string(key_v, false);
+                            tt_VariantClear(&key_v);
+                            HRESULT rhr = script_eval_expr(scope, st, rhs, out, depth + 1);
+                            if (FAILED(rhr)) { tt_VariantClear(&base_v); return rhr; }
+                            HRESULT shr = script_set_prop_val(base_v, key_s, *out, st, false);
+                            tt_VariantClear(&base_v);
+                            return shr;
+                        }
+                    }
                     HRESULT hr = script_eval_expr(scope, st, rhs, out, depth + 1);
                     if (FAILED(hr)) return hr;
                     return assign_lval(lhs, *out);
@@ -14789,7 +17017,25 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         res = (kind == 1) ? (cmp < 0) : (kind == 2) ? (cmp > 0) : (kind == 3) ? (cmp <= 0) : (cmp >= 0);
                     }
                 } else if (kind == 5 /* instanceof */) {
-                    if (lv.vt == VT_DISPATCH && lv.pdispVal && rv.vt == VT_DISPATCH && rv.pdispVal) {
+                    bool r_is_fn = false;
+                    if (rv.vt == VT_DISPATCH && rv.pdispVal) {
+                        void *rr = nullptr;
+                        if (SUCCEEDED(rv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rr)) && rr) {
+                            r_is_fn = (static_cast<ScriptDispatchObj *>(rr)->kind() == u"Function");
+                            static_cast<ScriptDispatchObj *>(rr)->Release();
+                        } else {
+                            r_is_fn = true;
+                        }
+                    }
+                    if (!r_is_fn) {
+                        tt_VariantClear(&lv); tt_VariantClear(&rv);
+                        return (HRESULT)0x800A138Au; /* TypeError: Function expected */
+                    }
+                    if (lv.vt == VT_DISPATCH && !lv.pdispVal) {
+                        tt_VariantClear(&lv); tt_VariantClear(&rv);
+                        return (HRESULT)0x800A138Fu; /* TypeError: Object expected (nullDisp) */
+                    }
+                    if (lv.vt == VT_DISPATCH && lv.pdispVal) {
                         VARIANT pv; tt_VariantInit(&pv);
                         script_get_prop_val(rv, u"prototype", st, false, &pv);
                         if (pv.vt == VT_DISPATCH && pv.pdispVal) {
@@ -14804,8 +17050,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         tt_VariantClear(&pv);
                     }
                 } else if (kind == 6 /* in */) {
+                    if (rv.vt != VT_DISPATCH || !rv.pdispVal) {
+                        tt_VariantClear(&lv); tt_VariantClear(&rv);
+                        return (HRESULT)0x800A138Fu; /* TypeError: Object expected */
+                    }
                     std::u16string k = script_to_string(lv, false);
-                    if (rv.vt == VT_DISPATCH && rv.pdispVal) {
+                    {
                         void *raw = nullptr;
                         if (SUCCEEDED(rv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
                             VARIANT tmp; tt_VariantInit(&tmp);
@@ -14813,9 +17063,19 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             tt_VariantClear(&tmp);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
-                            WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(k.c_str()));
-                            DISPID did = -1;
-                            res = SUCCEEDED(rv.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &did));
+                            IDispatchEx_ *dex = nullptr;
+                            if (SUCCEEDED(rv.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                                BSTR bn = alloc_bstr(k);
+                                DISPID did = -1;
+                                res = (bn && SUCCEEDED(dex->GetDispID(bn, script_host_grfdex(st, 0x1u), &did)));
+                                if (bn) tt_SysFreeString(bn);
+                                dex->Release();
+                            } else {
+                                if (dex && probe_com_ptr(dex)) dex->Release();
+                                WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(k.c_str()));
+                                DISPID did = -1;
+                                res = SUCCEEDED(rv.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &did));
+                            }
                         }
                     }
                 }
@@ -15132,6 +17392,18 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
                 return S_OK;
             }
+            if (op == '+') {
+                if (lv.vt == VT_DISPATCH && lv.pdispVal) {
+                    VARIANT pv; tt_VariantInit(&pv);
+                    if (script_to_primitive(lv, &pv)) { tt_VariantClear(&lv); lv = pv; }
+                    else tt_VariantClear(&pv);
+                }
+                if (rv.vt == VT_DISPATCH && rv.pdispVal) {
+                    VARIANT pv; tt_VariantInit(&pv);
+                    if (script_to_primitive(rv, &pv)) { tt_VariantClear(&rv); rv = pv; }
+                    else tt_VariantClear(&pv);
+                }
+            }
             if (op == '+' && (lv.vt == VT_BSTR || rv.vt == VT_BSTR)) {
                 out->vt = VT_BSTR;
                 out->bstrVal = alloc_bstr(script_to_string(lv, false) + script_to_string(rv, false));
@@ -15140,7 +17412,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 script_to_number(lv, &dl, false);
                 script_to_number(rv, &dr, false);
                 double r = (op == '+') ? (dl + dr) : (dl - dr);
-                script_set_number(out, r, false, lv.vt == VT_R8 || rv.vt == VT_R8);
+                script_set_number(out, r);
             }
             tt_VariantClear(&lv); tt_VariantClear(&rv);
             return S_OK;
@@ -15179,8 +17451,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 double dl = 0.0, dr = 0.0;
                 script_to_number(lv, &dl, false);
                 script_to_number(rv, &dr, false);
-                if (kind == 1) script_set_number(out, dl * dr, false, lv.vt == VT_R8 || rv.vt == VT_R8);
-                else if (kind == 2) script_set_number(out, dl / dr, false, lv.vt == VT_R8 || rv.vt == VT_R8);
+                if (kind == 1) script_set_number(out, dl * dr);
+                else if (kind == 2) script_set_number(out, dl / dr);
                 else script_set_number(out, fmod(dl, dr));
             }
             tt_VariantClear(&lv); tt_VariantClear(&rv);
@@ -15235,8 +17507,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         double d = 0.0; script_to_number(v, &d, false);
         tt_VariantClear(&v);
         script_set_number(out, d + (t[0] == '+' ? 1.0 : -1.0));
-        assign_lval(lval, *out);
-        return S_OK;
+        return assign_lval(lval, *out);
     }
     if (t.size() > 1 && (t[0] == '+' || t[0] == '-')) {
         VARIANT v; tt_VariantInit(&v);
@@ -15253,7 +17524,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         double d = 0.0; script_to_number(v, &d, false);
         double r = (t[0] == '-') ? -d : d;
-        bool force_r8 = (v.vt == VT_R8) || (r == 0.0 && std::signbit(r));
+        bool force_r8 = (v.vt == VT_R8) || (v.vt == VT_DATE) || (r == 0.0 && std::signbit(r));
         tt_VariantClear(&v);
         script_set_number(out, r, false, force_r8);
         return S_OK;
@@ -15280,14 +17551,67 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     }
     if (!vbs && t.size() > 6 && t.compare(0, 6, u"delete") == 0 && !script_is_ident_char(t[6])) {
         std::u16string target = script_trim(t.substr(6));
+        while (target.size() >= 2 && target.front() == '(' && target.back() == ')') {
+            int pp = 0; bool wraps = true; char16_t qq = 0;
+            for (size_t k = 0; k + 1 < target.size(); k++) {
+                char16_t cc = target[k];
+                if (qq) { if (cc == '\\' && k + 1 < target.size()) { k++; continue; } if (cc == qq) qq = 0; continue; }
+                if (cc == '"' || cc == '\'') { qq = cc; continue; }
+                if (cc == '(') pp++; else if (cc == ')') { if (--pp == 0) { wraps = false; break; } }
+            }
+            if (!wraps) break;
+            target = script_trim(target.substr(1, target.size() - 2));
+        }
         bool ok = true;
         size_t dot = std::u16string::npos;
-        int par = 0, brk = 0, brc = 0; char16_t q = 0;
-        for (size_t i = 0; i < target.size(); i++) {
-            if (script_scan_step(target, i, par, brk, brc, q, false)) continue;
-            if (target[i] == '.') dot = i;
+        size_t lbrk = std::u16string::npos;
+        bool has_top_op = false;
+        {
+            int par = 0, brk = 0, brc = 0; char16_t q = 0;
+            for (size_t i = 0; i < target.size(); i++) {
+                if (!q && par == 0 && brk == 0 && brc == 0 && target[i] == '[') lbrk = i;
+                if (script_scan_step(target, i, par, brk, brc, q, false)) continue;
+                char16_t c = target[i];
+                if (c == '.') dot = i;
+                else if (c == '?' || c == ':' || c == '=' || c == '+' || c == '-' || c == '*' ||
+                         c == '&' || c == '|' || c == ',' || c == ' ') has_top_op = true;
+            }
         }
-        if (dot != std::u16string::npos && dot > 0 && dot + 1 < target.size()) {
+        bool pure_id = !target.empty() && script_is_ident_start(target[0]);
+        for (size_t k = 1; pure_id && k < target.size(); k++) if (!script_is_ident_char(target[k])) pure_id = false;
+        if (pure_id && (target == u"true" || target == u"false" || target == u"null" || target == u"this")) pure_id = false;
+        bool is_bracket_ref = (!has_top_op && lbrk != std::u16string::npos && lbrk > 0 && target.back() == ']');
+        bool is_dot_ref = (!has_top_op && dot != std::u16string::npos && dot > 0 && dot + 1 < target.size());
+        if (!is_dot_ref && !is_bracket_ref && !pure_id) {
+            VARIANT tmp_d; tt_VariantInit(&tmp_d);
+            HRESULT ehr = script_eval_expr(scope, st, target, &tmp_d, depth + 1);
+            tt_VariantClear(&tmp_d);
+            if (FAILED(ehr)) return ehr;
+            return (HRESULT)0x800A1394u; /* TypeError: E_INVALID_DELETE */
+        }
+        if (is_bracket_ref && (dot == std::u16string::npos || lbrk > dot)) {
+            VARIANT base, kv; tt_VariantInit(&base); tt_VariantInit(&kv);
+            HRESULT bhr = script_eval_expr(scope, st, target.substr(0, lbrk), &base, depth + 1);
+            if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
+            HRESULT khr = script_eval_expr(scope, st, target.substr(lbrk + 1, target.size() - lbrk - 2), &kv, depth + 1);
+            if (FAILED(khr)) { tt_VariantClear(&base); tt_VariantClear(&kv); return khr; }
+            std::u16string pn_s = script_to_string(kv, false);
+            tt_VariantClear(&kv);
+            if (base.vt == VT_DISPATCH && base.pdispVal) {
+                IDispatchEx_ *dex = nullptr;
+                if (SUCCEEDED(base.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                    BSTR pn = alloc_bstr(pn_s);
+                    HRESULT dhr = S_OK;
+                    if (pn) { dhr = dex->DeleteMemberByName(pn, script_host_grfdex(st, 0x1u)); tt_SysFreeString(pn); }
+                    dex->Release();
+                    if (FAILED(dhr)) { tt_VariantClear(&base); return dhr; }
+                    ok = (dhr == S_OK);
+                } else if (dex && probe_com_ptr(dex)) {
+                    dex->Release();
+                }
+            }
+            tt_VariantClear(&base);
+        } else if (is_dot_ref) {
             VARIANT base; tt_VariantInit(&base);
             if (SUCCEEDED(script_eval_expr(scope, st, target.substr(0, dot), &base, depth + 1)) &&
                 base.vt == VT_DISPATCH && base.pdispVal) {
@@ -15295,23 +17619,77 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 IDispatchEx_ *dex = nullptr;
                 if (SUCCEEDED(base.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
                     BSTR pn = alloc_bstr(pn_s);
+                    HRESULT dhr = S_OK;
                     if (pn) {
-                        ok = SUCCEEDED(dex->DeleteMemberByName(pn, script_host_grfdex(st, 0x1u)));
+                        dhr = dex->DeleteMemberByName(pn, script_host_grfdex(st, 0x1u));
                         tt_SysFreeString(pn);
                     }
                     dex->Release();
+                    if (FAILED(dhr)) { tt_VariantClear(&base); return dhr; }
+                    ok = (dhr == S_OK);
                 } else {
                     if (dex && probe_com_ptr(dex)) dex->Release();
-                    ok = false;
+                    WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(pn_s.c_str()));
+                    DISPID did = -1;
+                    HRESULT ghr = base.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &did);
+                    ok = FAILED(ghr);
                 }
             }
             tt_VariantClear(&base);
         } else if (scope && !target.empty()) {
-            if (scope->has_own_member(target)) ok = scope->delete_member(target);
+            bool deleted_in_with = false;
+            if (st) {
+                std::vector<ComBox<IDispatch>> wstack;
+                pthread_mutex_lock(&st->mu); wstack = st->js_with_stack; pthread_mutex_unlock(&st->mu);
+                for (size_t wi = wstack.size(); wi > 0; wi--) {
+                    IDispatch *wd = wstack[wi - 1]->ptr;
+                    void *raw_w = nullptr;
+                    if (SUCCEEDED(wd->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_w)) && raw_w) {
+                        auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
+                        if (wsd->has_own_member(target)) {
+                            ok = wsd->delete_member(target);
+                            deleted_in_with = true;
+                            wsd->Release();
+                            break;
+                        }
+                        wsd->Release();
+                    }
+                }
+            }
+            if (deleted_in_with) {
+                /* handled by active with object */
+            } else if (scope->has_own_member(target)) ok = scope->delete_member(target);
             else if (st) {
                 ComBox<ScriptDispatchObj> gs;
                 pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
-                if (gs && gs->ptr->has_own_member(target)) ok = gs->ptr->delete_member(target);
+                if (gs && gs->ptr->has_own_member(target)) {
+                    ok = gs->ptr->delete_member(target);
+                } else {
+                    std::vector<std::pair<std::u16string, bool>> cands;
+                    std::u16string ctx_item = scope->context_item();
+                    script_collect_host_candidates(st, ctx_item, true, &cands);
+                    for (const auto &cand : cands) {
+                        ComBox<IUnknown> unk = script_fetch_item_unk(st, cand.first, cand.second);
+                        if (!unk) continue;
+                        IDispatchEx_ *dex = nullptr;
+                        if (SUCCEEDED(unk->ptr->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                            BSTR pn = alloc_bstr(target);
+                            DISPID did = -1;
+                            HRESULT ghr = pn ? dex->GetDispID(pn, script_host_grfdex(st, 0x1u), &did) : E_OUTOFMEMORY;
+                            if (pn) tt_SysFreeString(pn);
+                            if (SUCCEEDED(ghr)) {
+                                HRESULT dhr = dex->DeleteMemberByDispID(did);
+                                dex->Release();
+                                if (FAILED(dhr)) return dhr;
+                                ok = (dhr == S_OK);
+                                break;
+                            }
+                            dex->Release();
+                        } else if (dex && probe_com_ptr(dex)) {
+                            dex->Release();
+                        }
+                    }
+                }
             }
         }
         out->vt = VT_BOOL; out->boolVal = ok ? VARIANT_TRUE : VARIANT_FALSE;
@@ -15327,9 +17705,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         tt_VariantClear(&oldv);
         script_set_number(out, d);
         script_set_number(&newv, d + (t.back() == '+' ? 1.0 : -1.0));
-        assign_lval(lval, newv);
+        HRESULT ahr = assign_lval(lval, newv);
         tt_VariantClear(&newv);
-        return S_OK;
+        return ahr;
     }
 
     /* 11. Primitives & literals */
@@ -15337,7 +17715,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (script_ieq(t, u"false")) { out->vt = VT_BOOL; out->boolVal = VARIANT_FALSE; return S_OK; }
     if ((!vbs && t == u"null") || (vbs && script_ieq(t, u"null"))) { out->vt = VT_NULL; return S_OK; }
     if (vbs && script_ieq(t, u"nothing")) { out->vt = VT_DISPATCH; out->pdispVal = nullptr; return S_OK; }
-    if ((!vbs && t == u"undefined") || (vbs && script_ieq(t, u"empty"))) { out->vt = VT_EMPTY; return S_OK; }
+    if (vbs && script_ieq(t, u"empty")) { out->vt = VT_EMPTY; return S_OK; }
     if (vbs && t.size() >= 2 && t.front() == '#' && t.back() == '#') {
         std::u16string ds = script_trim(t.substr(1, t.size() - 2));
         auto vdfs = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, LCID, ULONG, double *)>("oleaut32", "VarDateFromStr");
@@ -15347,8 +17725,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         return script_raise_error(st, (HRESULT)0x800A03EEu, u"Microsoft VBScript compilation error", true, u"Syntax error", true);
     }
-    if (!vbs && t == u"Infinity") { out->vt = VT_R8; out->dblVal = INFINITY; return S_OK; }
-    if (!vbs && t == u"NaN") { out->vt = VT_R8; out->dblVal = NAN; return S_OK; }
+    if (!vbs && !scope && t == u"undefined") { out->vt = VT_EMPTY; return S_OK; }
+    if (!vbs && !scope && t == u"Infinity") { out->vt = VT_R8; out->dblVal = INFINITY; return S_OK; }
+    if (!vbs && !scope && t == u"NaN") { out->vt = VT_R8; out->dblVal = NAN; return S_OK; }
     if (vbs && script_ieq(t, u"me") && scope) {
         if (scope->kind() == u"CallFrame") {
             ComBox<ScriptDispatchObj> pr = scope->proto_ref();
@@ -15432,8 +17811,15 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     else if (n == 't') un.push_back('\t');
                     else if (n == 'b') un.push_back('\b');
                     else if (n == 'f') un.push_back('\f');
-                    else if (n == 'v') un.push_back('\v');
-                    else if (n == '0') un.push_back('\0');
+                    else if (n >= '0' && n <= '7') {
+                        int oct = (int)(n - '0');
+                        if (i + 1 < t.size() - 1 && t[i + 1] >= '0' && t[i + 1] <= '7') {
+                            oct = oct * 8 + (int)(t[++i] - '0');
+                            if (oct < 32 && i + 1 < t.size() - 1 && t[i + 1] >= '0' && t[i + 1] <= '7')
+                                oct = oct * 8 + (int)(t[++i] - '0');
+                        }
+                        un.push_back((char16_t)oct);
+                    }
                     else if (n == 'x' && i + 2 < t.size() - 1) {
                         int h1 = hv(t[i + 1]), h2 = hv(t[i + 2]);
                         if (h1 >= 0 && h2 >= 0) { un.push_back((char16_t)((h1 << 4) | h2)); i += 2; }
@@ -15514,8 +17900,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             auto inner = script_trim(t.substr(1, t.size() - 2));
             if (!inner.empty()) script_split_top(inner, ',', elems, false);
             for (size_t i = 0; i < elems.size(); i++) {
+                auto te = script_trim(elems[i]);
+                if (te.empty()) continue;
                 VARIANT val; tt_VariantInit(&val);
-                script_eval_expr(scope, st, elems[i], &val, depth + 1);
+                HRESULT ehr = script_eval_expr(scope, st, te, &val, depth + 1);
+                if (FAILED(ehr)) { tt_VariantClear(&val); arr->Release(); return ehr; }
                 char idxbuf[32]; snprintf(idxbuf, sizeof idxbuf, "%zu", i);
                 arr->set_member(tt_ascii_to_u16(idxbuf), val, false);
                 tt_VariantClear(&val);
@@ -15545,16 +17934,32 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
         }
         size_t lp = std::u16string::npos;
+        size_t rp = std::u16string::npos;
         {
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             for (size_t i = 0; i < rest.size(); i++) {
-                if (rest[i] == '(' && par == 0 && brk == 0 && brc == 0 && !q) { lp = i; break; }
+                if (rest[i] == '(' && par == 0 && brk == 0 && brc == 0 && !q) {
+                    lp = i;
+                    int dp = 0; char16_t dq = 0;
+                    for (size_t j = i; j < rest.size(); j++) {
+                        char16_t ch = rest[j];
+                        if (dq) { if (ch == '\\' && j + 1 < rest.size()) { j++; continue; } if (ch == dq) dq = 0; continue; }
+                        if (ch == '"' || ch == '\'') { dq = ch; continue; }
+                        if (ch == '(') dp++;
+                        else if (ch == ')') { if (--dp == 0) { rp = j; break; } }
+                    }
+                    break;
+                }
                 script_scan_step(rest, i, par, brk, brc, q, vbs);
             }
         }
+        if (!vbs && lp != std::u16string::npos && rp != std::u16string::npos && rp + 1 < rest.size()) {
+            std::u16string wrapped = u"(new " + rest.substr(0, rp + 1) + u")" + rest.substr(rp + 1);
+            return script_eval_expr_impl(scope, st, wrapped, out, want_res, depth + 1);
+        }
         std::u16string cexpr = script_trim(lp == std::u16string::npos ? rest : rest.substr(0, lp));
         std::vector<VARIANT> nargs;
-        if (lp != std::u16string::npos && rest.back() == ')') {
+        if (lp != std::u16string::npos && rp == rest.size() - 1) {
             std::u16string as = script_trim(rest.substr(lp + 1, rest.size() - lp - 2));
             if (!as.empty()) {
                 std::vector<std::u16string> ra;
@@ -15597,6 +18002,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 pv.vt = VT_BSTR; pv.bstrVal = alloc_bstr(sv);
                 VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)sv.size();
                 inst->set_member(u"length", lv, false, false, false, {}, false);
+                inst->set_member_flags(u"length", true, true);
             } else if (cexpr == u"Number") {
                 double d = 0.0;
                 if (!nargs.empty()) script_to_number(nargs[0], &d, false);
@@ -15643,9 +18049,13 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (nargs.empty()) {
                 ms = script_now_ms();
             } else if (nargs.size() == 1) {
-                double d = NAN;
-                script_to_number(nargs[0], &d, false);
-                ms = script_time_clip(d);
+                if (nargs[0].vt == VT_BSTR) {
+                    ms = script_date_parse(script_to_string(nargs[0], false));
+                } else {
+                    double d = NAN;
+                    script_to_number(nargs[0], &d, false);
+                    ms = script_time_clip(d);
+                }
             } else {
                 auto narg = [&](size_t i, double def) {
                     if (i >= nargs.size()) return def;
@@ -15661,6 +18071,18 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
             return S_OK;
         }
+        if (!vbs && cexpr == u"VBArray") {
+            if (nargs.empty() || !(nargs[0].vt & VT_ARRAY) || !nargs[0].parray) {
+                for (auto &a : nargs) tt_VariantClear(&a);
+                return (HRESULT)0x800A1395u; /* JS_E_VBARRAY_EXPECTED */
+            }
+            auto *inst = script_make_js_obj(st, u"VBArray");
+            if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
+            inst->set_prim(nargs[0]);
+            for (auto &a : nargs) tt_VariantClear(&a);
+            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
+            return S_OK;
+        }
         if (!vbs && cexpr == u"Enumerator") {
             auto *inst = script_make_js_obj(st, u"Enumerator");
             if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
@@ -15669,26 +18091,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 VARIANT ev_res;
                 tt_VariantInit(&ev_res);
                 DISPPARAMS dp0 = {};
-                EXCEPINFO ei = {};
-                HRESULT ehr = E_FAIL;
-                IDispatchEx_ *dex = nullptr;
-                if (SUCCEEDED(nargs[0].pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) &&
-                    dex && probe_com_vtable(dex, 9)) {
-                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
-                    ehr = dex->InvokeEx(-4 /* DISPID_NEWENUM */, 0, DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
-                                        &dp0, &ev_res, &ei, sp);
-                    if (sp) sp->Release();
-                    dex->Release();
-                } else {
-                    if (dex && probe_com_ptr(dex)) dex->Release();
-                    UINT arg_err = 0;
-                    ehr = nargs[0].pdispVal->Invoke(-4 /* DISPID_NEWENUM */, IID_NULL_, 0,
-                                                    DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
-                                                    &dp0, &ev_res, &ei, &arg_err);
-                }
-                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
-                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
-                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                HRESULT ehr = nargs[0].pdispVal->Invoke(-4 /* DISPID_NEWENUM */, IID_NULL_, 0,
+                                                        DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
+                                                        &dp0, &ev_res, nullptr, nullptr);
                 if (SUCCEEDED(ehr)) {
                     IUnknown *eu = (ev_res.vt == VT_UNKNOWN) ? ev_res.punkVal
                                  : (ev_res.vt == VT_DISPATCH) ? static_cast<IUnknown *>(ev_res.pdispVal) : nullptr;
@@ -15818,29 +18223,83 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         if (!vbs && scope) {
             VARIANT ctor; tt_VariantInit(&ctor);
-            if (SUCCEEDED(script_eval_expr(scope, st, cexpr, &ctor, depth + 1)) &&
-                ctor.vt == VT_DISPATCH && ctor.pdispVal) {
-                VARIANT pv; tt_VariantInit(&pv);
-                script_get_prop_val(ctor, u"prototype", st, false, &pv);
-                if (pv.vt == VT_DISPATCH && pv.pdispVal) {
-                    void *raw_proto = nullptr;
-                    if (SUCCEEDED(pv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_proto)) && raw_proto) {
-                        auto *sd_proto = static_cast<ScriptDispatchObj *>(raw_proto);
-                        inst->set_proto(sd_proto);
-                        sd_proto->Release();
-                    }
-                }
-                tt_VariantClear(&pv);
-                /* Call user constructor body with this = inst */
+            HRESULT ehr = script_eval_expr(scope, st, cexpr, &ctor, depth + 1);
+            if (FAILED(ehr)) {
+                inst->Release();
+                tt_VariantClear(&ctor);
+                for (auto &a : nargs) tt_VariantClear(&a);
+                return ehr;
+            }
+            if (ctor.vt == VT_EMPTY || ctor.vt == VT_NULL) {
+                inst->Release();
+                tt_VariantClear(&ctor);
+                for (auto &a : nargs) tt_VariantClear(&a);
+                return (HRESULT)0x800A138Fu; /* JS_E_OBJECT_EXPECTED */
+            }
+            if (ctor.vt == VT_DISPATCH && !ctor.pdispVal) {
+                inst->Release();
+                tt_VariantClear(&ctor);
+                for (auto &a : nargs) tt_VariantClear(&a);
+                return (HRESULT)0x800A01B6u; /* E_NO_PROPERTY (new nullDisp) */
+            }
+            if (ctor.vt != VT_DISPATCH) {
+                inst->Release();
+                tt_VariantClear(&ctor);
+                for (auto &a : nargs) tt_VariantClear(&a);
+                return (HRESULT)0x800A01BDu; /* JS_E_INVALID_ACTION */
+            }
+            if (ctor.vt == VT_DISPATCH && ctor.pdispVal) {
+                /* Call user constructor body or external IDispatchEx DISPATCH_CONSTRUCT */
                 void *raw_c = nullptr;
                 if (SUCCEEDED(ctor.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_c)) && raw_c) {
                     auto *sd_c = static_cast<ScriptDispatchObj *>(raw_c);
+                    VARIANT pv; tt_VariantInit(&pv);
+                    script_get_prop_val(ctor, u"prototype", st, false, &pv);
+                    if (pv.vt == VT_DISPATCH && pv.pdispVal) {
+                        void *raw_proto = nullptr;
+                        if (SUCCEEDED(pv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_proto)) && raw_proto) {
+                            auto *sd_proto = static_cast<ScriptDispatchObj *>(raw_proto);
+                            inst->set_proto(sd_proto);
+                            sd_proto->Release();
+                        }
+                    }
+                    tt_VariantClear(&pv);
                     int cbid = sd_c->builtin_id();
-                    if (cbid == JSB_NONE || (cbid == JSB_OBJ_CTOR && sd_c->proc_name_copy() == u"Object") || cbid == JSB_ERR_CTOR) {
+                    bool is_ctor_builtin = (cbid == JSB_NONE || cbid == JSB_OBJ_CTOR || cbid == JSB_ARR_CTOR ||
+                                            cbid == JSB_STR_CTOR || cbid == JSB_NUM_CTOR || cbid == JSB_BOOL_CTOR ||
+                                            cbid == JSB_ERR_CTOR || cbid == JSB_DATE_CTOR || cbid == JSB_FN_CTOR ||
+                                            cbid == JSB_ENUM_CTOR || cbid == JSB_RE_CTOR || cbid == JSB_ACTIVEX_CTOR ||
+                                            cbid == JSB_VBARRAY_CTOR);
+                    if (!is_ctor_builtin) {
+                        sd_c->Release();
+                        inst->Release();
+                        tt_VariantClear(&ctor);
+                        for (auto &a : nargs) tt_VariantClear(&a);
+                        return (HRESULT)0x800A01BDu; /* E_UNSUPPORTED_ACTION (new Math.max) */
+                    }
+                    if (cbid == JSB_NONE || (cbid == JSB_OBJ_CTOR && sd_c->proc_name_copy() == u"Object") ||
+                        cbid == JSB_ERR_CTOR || cbid == JSB_FN_CTOR || cbid == JSB_ACTIVEX_CTOR || cbid == JSB_VBARRAY_CTOR) {
                         VARIANT this_v, cres; tt_VariantInit(&this_v); tt_VariantInit(&cres);
                         this_v.vt = VT_DISPATCH; this_v.pdispVal = static_cast<IDispatch *>(inst);
-                        sd_c->call_with_this(&this_v, nargs, &cres, nullptr);
+                        HRESULT chr = sd_c->call_with_this(&this_v, nargs, &cres, nullptr);
+                        if (FAILED(chr)) {
+                            tt_VariantClear(&cres);
+                            sd_c->Release();
+                            inst->Release();
+                            tt_VariantClear(&ctor);
+                            for (auto &a : nargs) tt_VariantClear(&a);
+                            return chr;
+                        }
                         if (cres.vt == VT_DISPATCH && cres.pdispVal) {
+                            if (cbid == JSB_FN_CTOR && scope && !scope->context_item().empty()) {
+                                void *raw_fn = nullptr;
+                                if (SUCCEEDED(cres.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_fn)) && raw_fn) {
+                                    auto *sfn = static_cast<ScriptDispatchObj *>(raw_fn);
+                                    sfn->set_context_item(scope->context_item());
+                                    sfn->set_closure_scope(scope);
+                                    sfn->Release();
+                                }
+                            }
                             if (cbid == JSB_ERR_CTOR) {
                                 void *raw_e = nullptr;
                                 if (SUCCEEDED(cres.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_e)) && raw_e) {
@@ -15868,6 +18327,15 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         tt_VariantClear(&cres);
                     }
                     sd_c->Release();
+                } else {
+                    VARIANT cres; tt_VariantInit(&cres);
+                    HRESULT chr = script_call_external_disp(st, ctor.pdispVal, nullptr, nargs, 0x4000u /* DISPATCH_CONSTRUCT */, &cres, nullptr, 0, nullptr, false);
+                    inst->Release();
+                    tt_VariantClear(&ctor);
+                    for (auto &a : nargs) tt_VariantClear(&a);
+                    if (FAILED(chr)) { tt_VariantClear(&cres); return chr; }
+                    *out = cres;
+                    return S_OK;
                 }
             }
             tt_VariantClear(&ctor);
@@ -15947,7 +18415,13 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 std::u16string mname = script_trim(callee.substr(mdot + 1));
                 /* Try ScriptDispatchObj / primitive prototype method first (passes `this = base`) */
                 bool handled = false;
-                if (!vbs && (base.vt == VT_BSTR || script_is_numeric_vt(base.vt) || base.vt == VT_BOOL)) {
+                if (!vbs && (base.vt == VT_EMPTY || base.vt == VT_NULL)) {
+                    hr = (HRESULT)0x800A138Fu; /* E_OBJECT_EXPECTED */
+                    handled = true;
+                } else if (!vbs && base.vt == VT_DISPATCH && !base.pdispVal) {
+                    hr = (HRESULT)0x800A01A8u; /* E_OBJECT_REQUIRED */
+                    handled = true;
+                } else if (!vbs && (base.vt == VT_BSTR || script_is_numeric_vt(base.vt) || base.vt == VT_BOOL)) {
                     VARIANT mfn; tt_VariantInit(&mfn);
                     script_get_prop_val(base, mname, st, vbs, &mfn);
                     if (mfn.vt == VT_DISPATCH && mfn.pdispVal) {
@@ -15958,7 +18432,33 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             handled = true;
                         }
                     }
+                    if (!handled) {
+                        hr = (mfn.vt == VT_EMPTY) ? (HRESULT)0x800A01B6u : (HRESULT)0x800A138Au;
+                        handled = true;
+                    }
                     tt_VariantClear(&mfn);
+                } else if (!vbs && (base.vt & VT_ARRAY) && base.parray) {
+                    if (auto *vba = script_make_js_obj(st, u"VBArray")) {
+                        vba->set_prim(base);
+                        VARIANT vba_this; tt_VariantInit(&vba_this);
+                        vba_this.vt = VT_DISPATCH; vba_this.pdispVal = static_cast<IDispatch *>(vba);
+                        VARIANT mfn; tt_VariantInit(&mfn);
+                        bool got_mfn = vba->get_member(mname, &mfn);
+                        if (got_mfn && mfn.vt == VT_DISPATCH && mfn.pdispVal) {
+                            void *raw_f = nullptr;
+                            if (SUCCEEDED(mfn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_f)) && raw_f) {
+                                hr = static_cast<ScriptDispatchObj *>(raw_f)->call_with_this(&vba_this, args, want_res ? out : nullptr, nullptr);
+                                static_cast<ScriptDispatchObj *>(raw_f)->Release();
+                                handled = true;
+                            }
+                        }
+                        if (!handled) {
+                            hr = got_mfn ? (HRESULT)0x800A138Au : (HRESULT)0x800A01B6u;
+                            handled = true;
+                        }
+                        tt_VariantClear(&mfn);
+                        vba->Release();
+                    }
                 } else if (base.vt == VT_DISPATCH && base.pdispVal && probe_com_vtable(base.pdispVal, 7)) {
                     void *raw_b = nullptr;
                     if (SUCCEEDED(base.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_b)) && raw_b) {
@@ -15972,8 +18472,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             handled = true;
                         } else {
                             VARIANT mfn; tt_VariantInit(&mfn);
-                            if ((!vbs || bsd->custom_type_name().empty() || bsd->has_declared_var(mname)) &&
-                                bsd->get_member(mname, &mfn) && mfn.vt == VT_DISPATCH && mfn.pdispVal) {
+                            bool got_mfn = (!vbs || bsd->custom_type_name().empty() || bsd->has_declared_var(mname)) &&
+                                           bsd->get_member(mname, &mfn);
+                            if (got_mfn && mfn.vt == VT_DISPATCH && mfn.pdispVal) {
                                 void *raw_f = nullptr;
                                 if (SUCCEEDED(mfn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_f)) && raw_f) {
                                     std::vector<int> aak = vbs ? hrefs.arg_arr_kinds(args.size()) : std::vector<int>();
@@ -15989,6 +18490,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                     hrefs.write_back(args);
                                     handled = true;
                                 }
+                            } else if (!vbs) {
+                                hr = got_mfn ? (HRESULT)0x800A138Au : (HRESULT)0x800A01B6u;
+                                handled = true;
                             }
                             tt_VariantClear(&mfn);
                             bsd->Release();
@@ -16068,7 +18572,30 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
 
             /* Simple callee(args) */
-            if (callee == u"CollectGarbage") { for (auto &a : args) tt_VariantClear(&a); return S_OK; }
+            if (callee == u"CollectGarbage") {
+                for (auto &a : args) tt_VariantClear(&a);
+                script_collect_garbage(st);
+                return S_OK;
+            }
+            if (!vbs && callee == u"eval" && scope && scope->kind() == u"CallFrame" && !scope->has_own_member(u"eval")) {
+                HRESULT ehr = S_OK;
+                if (!args.empty()) {
+                    if (args[0].vt != VT_BSTR) {
+                        if (want_res && out) ehr = tt_VariantCopy(out, &args[0]);
+                    } else {
+                        std::u16string ecode;
+                        if (!safe_read_wstr(args[0].bstrVal, &ecode, true)) ehr = E_INVALIDARG;
+                        else {
+                            std::u16string cc_code;
+                            ehr = js_preprocess_cc(st, ecode, &cc_code);
+                            if (SUCCEEDED(ehr)) ehr = js_validate_compile(st, cc_code, false);
+                            if (SUCCEEDED(ehr)) ehr = script_eval_block(scope, st, cc_code, false, want_res ? out : nullptr, depth + 1);
+                        }
+                    }
+                }
+                for (auto &a : args) tt_VariantClear(&a);
+                return ehr;
+            }
             if (vbs) {
                 HRESULT bhr = S_OK;
                 if (script_eval_vbs_builtin(scope, st, callee, args, want_res ? out : nullptr, &bhr, depth)) {
@@ -16077,15 +18604,89 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
             std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
+            bool callee_is_ident = !callee.empty() && script_is_ident_start(callee[0]);
+            for (size_t ci = 1; callee_is_ident && ci < callee.size(); ci++)
+                if (!script_is_ident_char(callee[ci])) callee_is_ident = false;
             bool host_found = false;
             HRESULT hr = S_OK;
             bool handled_local = false;
-            if (vbs && scope) {
+            /* Check active JS `with` objects before lexical scope */
+            if (!vbs && callee_is_ident && st) {
+                std::vector<ComBox<IDispatch>> wstack;
+                pthread_mutex_lock(&st->mu);
+                wstack = st->js_with_stack;
+                pthread_mutex_unlock(&st->mu);
+                for (size_t wi = wstack.size(); wi > 0 && !handled_local; wi--) {
+                    IDispatch *wd = wstack[wi - 1]->ptr;
+                    VARIANT wself; tt_VariantInit(&wself); wself.vt = VT_DISPATCH; wself.pdispVal = wd;
+                    void *raw_w = nullptr;
+                    if (SUCCEEDED(wd->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_w)) && raw_w) {
+                        auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
+                        VARIANT wfn; tt_VariantInit(&wfn);
+                        if (wsd->get_member(callee, &wfn)) {
+                            handled_local = true;
+                            if (wfn.vt == VT_DISPATCH && wfn.pdispVal && probe_com_vtable(wfn.pdispVal, 7)) {
+                                void *rf = nullptr;
+                                if (SUCCEEDED(wfn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rf)) && rf) {
+                                    hr = static_cast<ScriptDispatchObj *>(rf)->call_with_this(&wself, args, want_res ? out : nullptr, nullptr, false);
+                                    static_cast<ScriptDispatchObj *>(rf)->Release();
+                                } else {
+                                    WORD cf = (want_res && !args.empty()) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                                    hr = script_call_external_disp(st, wfn.pdispVal, &wself, args, cf, want_res ? out : nullptr, nullptr);
+                                }
+                            } else {
+                                hr = (HRESULT)0x800A138Au;
+                            }
+                            tt_VariantClear(&wfn);
+                        }
+                        wsd->Release();
+                    } else {
+                        IDispatchEx_ *wdex = nullptr;
+                        if (SUCCEEDED(wd->QueryInterface(IID_IDispatchEx_, (void **)&wdex)) && wdex && probe_com_vtable(wdex, 9)) {
+                            BSTR bn = alloc_bstr(callee);
+                            DISPID pid = -1;
+                            HRESULT ghr = bn ? wdex->GetDispID(bn, script_host_grfdex(st, 0x5u), &pid) : E_OUTOFMEMORY;
+                            if (bn) tt_SysFreeString(bn);
+                            if (SUCCEEDED(ghr)) {
+                                handled_local = true;
+                                std::vector<VARIANT> rev(args.size());
+                                for (size_t k = 0; k < args.size(); k++) rev[k] = args[args.size() - 1 - k];
+                                DISPPARAMS dp = {}; dp.rgvarg = rev.empty() ? nullptr : rev.data(); dp.cArgs = (UINT)rev.size();
+                                EXCEPINFO ei = {};
+                                WORD cf = (want_res && !args.empty()) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                hr = wdex->InvokeEx(pid, 0, cf, &dp, want_res ? out : nullptr, &ei, sp);
+                                if (sp) sp->Release();
+                                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                            }
+                            wdex->Release();
+                        } else if (wdex && probe_com_ptr(wdex)) {
+                            wdex->Release();
+                        }
+                    }
+                }
+            }
+            if (!handled_local && scope && callee_is_ident) {
                 VARIANT fn; tt_VariantInit(&fn);
                 bool got = scope->get_member(callee, &fn);
+                if (!got && !vbs && st) {
+                    if (!ctx_item.empty()) {
+                        std::vector<VARIANT> ha = hrefs.pass(args);
+                        hr = script_invoke_host_global(st, callee, ha, want_res ? out : nullptr, &host_found, ctx_item, false);
+                        if (host_found) { hrefs.write_back(args); handled_local = true; }
+                        else hrefs.restore_features();
+                    }
+                    if (!handled_local) {
+                        ComBox<ScriptDispatchObj> gs;
+                        pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
+                        if (gs && gs->ptr != scope) got = gs->ptr->get_member(callee, &fn);
+                    }
+                }
                 if (got) {
                     handled_local = true;
-                    if (fn.vt & VT_ARRAY) {
+                    if (vbs && (fn.vt & VT_ARRAY)) {
                         std::vector<LONG> idxs(args.size());
                         for (size_t i = 0; i < args.size(); i++) {
                             double d = 0.0; script_to_number(args[i], &d, true);
@@ -16112,24 +18713,29 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
-                            WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                            WORD cf = (want_res && (vbs || !args.empty())) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
                             std::vector<VARIANT> ha = hrefs.pass(args);
-                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, ha, cf, want_res ? out : nullptr, nullptr);
+                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, ha, cf, want_res ? out : nullptr, nullptr, 0, nullptr, callee_is_ident);
                             hrefs.write_back(args);
                         }
+                    } else if (!vbs) {
+                        hr = (HRESULT)0x800A138Au; /* TypeError: Function expected */
                     }
                     tt_VariantClear(&fn);
                 }
             }
-            if (!handled_local) {
+            if (!handled_local && callee_is_ident) {
                 std::vector<VARIANT> ha = hrefs.pass(args);
-                hr = script_invoke_host_global(st, callee, ha, want_res ? out : nullptr, &host_found, ctx_item);
+                hr = script_invoke_host_global(st, callee, ha, want_res ? out : nullptr, &host_found, vbs ? ctx_item : u"", true);
                 if (host_found) hrefs.write_back(args);
                 else hrefs.restore_features();
             }
             if (!handled_local && !host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
-                if (SUCCEEDED(script_eval_expr(scope, st, callee, &fn, depth + 1))) {
+                HRESULT fhr = script_eval_expr(scope, st, callee, &fn, depth + 1);
+                if (FAILED(fhr)) {
+                    hr = (!vbs && callee_is_ident && fhr == (HRESULT)0x800A1391u) ? (HRESULT)0x800A138Fu : fhr;
+                } else {
                     if (vbs && (fn.vt & VT_ARRAY)) {
                         /* VBScript SafeArray indexing: arr(i) */
                         std::vector<LONG> idxs(args.size());
@@ -16158,9 +18764,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             if (vbs) hrefs.write_back(args);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
-                            WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                            WORD cf = (want_res && (vbs || !args.empty())) ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
                             std::vector<VARIANT> ha = hrefs.pass(args);
-                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, ha, cf, want_res ? out : nullptr, nullptr);
+                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, ha, cf, want_res ? out : nullptr, nullptr, 0, nullptr, callee_is_ident);
                             hrefs.write_back(args);
                         }
                     } else if (vbs) {
@@ -16186,9 +18792,19 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             HRESULT hr = S_OK;
             if (base.vt == VT_BSTR) {
                 std::u16string s = script_to_string(base, false);
-                double idx = 0.0;
-                if (script_to_number(kv, &idx, false) && std::isfinite(idx) && idx >= 0.0 && idx < (double)s.size()) {
-                    out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s.substr((size_t)idx, 1));
+                std::u16string ks = script_to_string(kv, false);
+                int iv = st ? st->invoke_version : 0;
+                bool is_canon_idx = (iv >= 2 && !ks.empty() && (ks.size() == 1 || ks[0] != '0'));
+                size_t idx = 0;
+                for (size_t ki = 0; is_canon_idx && ki < ks.size(); ki++) {
+                    if (ks[ki] < '0' || ks[ki] > '9') { is_canon_idx = false; break; }
+                    idx = idx * 10u + (size_t)(ks[ki] - '0');
+                    if (idx >= s.size()) { is_canon_idx = false; break; }
+                }
+                if (is_canon_idx) {
+                    out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s.substr(idx, 1));
+                } else {
+                    hr = script_get_prop_val(base, ks, st, false, out);
                 }
             } else {
                 hr = script_get_prop_val(base, script_to_string(kv, false), st, false, out);
@@ -16213,8 +18829,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     /* 13. Identifier lookup (including VBScript bracketed identifiers `[my var]`, `[]`) */
     if (scope && (script_is_ident_start(t[0]) || (vbs && t.size() >= 2 && t.front() == '[' && t.back() == ']'))) {
         std::u16string id_t = vbs ? vbs_norm_ident(t) : t;
-        if (!vbs && id_t == u"eval" && scope->kind() == u"CallFrame") {
-            auto *ev = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+        if (!vbs && id_t == u"eval" && scope->kind() == u"CallFrame" && !scope->has_own_member(u"eval")) {
+            auto *ev = script_make_js_obj(st, u"Function");
             if (!ev) return E_OUTOFMEMORY;
             ev->set_builtin_eval(scope);
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(ev);
@@ -16231,6 +18847,45 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             pthread_mutex_unlock(&st->mu);
             if (cbox) { tt_VariantInit(out); tt_VariantCopy(out, &cbox->v); return S_OK; }
         }
+        if (!vbs && st) {
+            std::vector<ComBox<IDispatch>> wstack;
+            pthread_mutex_lock(&st->mu);
+            wstack = st->js_with_stack;
+            pthread_mutex_unlock(&st->mu);
+            for (size_t wi = wstack.size(); wi > 0; wi--) {
+                IDispatch *wd = wstack[wi - 1]->ptr;
+                void *raw_w = nullptr;
+                if (SUCCEEDED(wd->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_w)) && raw_w) {
+                    auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
+                    bool got_w = wsd->get_member(id_t, out);
+                    wsd->Release();
+                    if (got_w) return S_OK;
+                } else {
+                    IDispatchEx_ *wdex = nullptr;
+                    if (SUCCEEDED(wd->QueryInterface(IID_IDispatchEx_, (void **)&wdex)) && wdex && probe_com_vtable(wdex, 9)) {
+                        BSTR bn = alloc_bstr(id_t);
+                        DISPID pid = -1;
+                        HRESULT ghr = bn ? wdex->GetDispID(bn, script_host_grfdex(st, 0x5u), &pid) : E_OUTOFMEMORY;
+                        if (bn) tt_SysFreeString(bn);
+                        if (SUCCEEDED(ghr)) {
+                            DISPPARAMS dp = {}; EXCEPINFO ei = {};
+                            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                            HRESULT ihr = wdex->InvokeEx(pid, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, sp);
+                            if (sp) sp->Release();
+                            if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                            if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                            if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                            wdex->Release();
+                            if (ihr == DISP_E_MEMBERNOTFOUND) { tt_VariantClear(out); out->vt = VT_UNKNOWN; out->punkVal = nullptr; }
+                            return S_OK;
+                        }
+                        wdex->Release();
+                    } else if (wdex && probe_com_ptr(wdex)) {
+                        wdex->Release();
+                    }
+                }
+            }
+        }
         if (scope->get_member(id_t, out)) return S_OK;
         if (st) {
             ComBox<ScriptDispatchObj> gs;
@@ -16238,7 +18893,42 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             gs = st->global_scope.lock();
             pthread_mutex_unlock(&st->mu);
             if (!vbs && id_t == u"this") {
-                ScriptDispatchObj *self = gs ? gs->ptr : scope;
+                std::u16string ctx_item = scope ? scope->context_item() : std::u16string();
+                ComBox<IUnknown> host_unk;
+                if (!ctx_item.empty()) {
+                    bool allow_lazy = false, use_unk = false;
+                    std::u16string cname;
+                    pthread_mutex_lock(&st->mu);
+                    for (const auto &ni : st->named_items) {
+                        if (ni.name == ctx_item) {
+                            allow_lazy = (ni.flags & 0x200u /* SCRIPTITEM_CODEONLY */) == 0;
+                            use_unk = (bool)ni.unk && ((ni.flags & 0x200u) == 0 || ni.reinit_persistent);
+                            cname = ni.name;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                    if (use_unk || allow_lazy) host_unk = script_fetch_item_unk(st, cname, allow_lazy);
+                } else {
+                    std::u16string gname;
+                    pthread_mutex_lock(&st->mu);
+                    for (const auto &ni : st->named_items) {
+                        if ((ni.flags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */) && !(ni.flags & 0x200u) && ni.unk) {
+                            gname = ni.name;
+                            host_unk = ni.unk;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                }
+                if (host_unk) {
+                    IDispatch *hd = nullptr;
+                    if (SUCCEEDED(host_unk->ptr->QueryInterface(IID_IDispatch_, (void **)&hd)) && hd) {
+                        out->vt = VT_DISPATCH; out->pdispVal = hd;
+                        return S_OK;
+                    }
+                }
+                ScriptDispatchObj *self = (!ctx_item.empty() && scope) ? scope : (gs ? gs->ptr : scope);
                 self->AddRef();
                 out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(self);
                 return S_OK;
@@ -16280,7 +18970,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             for (size_t k = 1; pure_ident && k < t.size(); k++) if (!script_is_ident_char(t[k])) pure_ident = false;
         }
         if (pure_ident) {
-            if (!vbs) return (HRESULT)0x800A1391u;   /* JS_E_UNDEFINED */
+            if (!vbs) {
+                if (st) {
+                    pthread_mutex_lock(&st->mu);
+                    st->last_undef_ident = id_t;
+                    pthread_mutex_unlock(&st->mu);
+                }
+                return (HRESULT)0x800A1391u;   /* JS_E_UNDEFINED */
+            }
             bool oe = false;
             if (st) { pthread_mutex_lock(&st->mu); oe = st->option_explicit; pthread_mutex_unlock(&st->mu); }
             if (oe) {
@@ -16312,8 +19009,13 @@ static void js_skip_ws_comments(const std::u16string &code, size_t &i)
 {
     size_t n = code.size();
     while (i < n) {
-        while (i < n && (code[i] == ' ' || code[i] == '\t' || code[i] == '\r' || code[i] == '\n' || code[i] == ';')) i++;
+        while (i < n && (code[i] == ' ' || code[i] == '\t' || code[i] == '\r' || code[i] == '\n' ||
+                         code[i] == ';' || code[i] == 0xFEFF || code[i] == 0x00A0)) i++;
         if (i + 1 < n && code[i] == '/' && code[i + 1] == '/') {
+            while (i < n && code[i] != '\n') i++;
+            continue;
+        }
+        if (i + 3 < n && code[i] == '<' && code[i + 1] == '!' && code[i + 2] == '-' && code[i + 3] == '-') {
             while (i < n && code[i] != '\n') i++;
             continue;
         }
@@ -16387,29 +19089,67 @@ static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int de
     }
     int par = 0, brk = 0, brc = 0;
     char16_t q = 0;
+    std::u16string out_s;
+    auto check_eol_done = [&]() -> bool {
+        size_t p = out_s.size();
+        while (p > 0 && (out_s[p - 1] == ' ' || out_s[p - 1] == '\t' || out_s[p - 1] == '\r')) p--;
+        bool cont = false;
+        if (p > 0) {
+            char16_t lc = out_s[p - 1];
+            if (lc == '=' || lc == ',' || lc == '?' || lc == ':' || lc == '.' || lc == '!' || lc == '~' ||
+                lc == '*' || lc == '/' || lc == '%' || lc == '&' || lc == '|' || lc == '^' || lc == '<' || lc == '>')
+                cont = true;
+            else if ((lc == '+' || lc == '-') && !(p >= 2 && out_s[p - 2] == lc))
+                cont = true;
+        }
+        return !cont;
+    };
     while (i < n) {
         char16_t c = code[i];
-        if (q) { if (c == '\\' && i + 1 < n) { i += 2; continue; } if (c == q) q = 0; i++; continue; }
-        if (c == '"' || c == '\'') { q = c; i++; continue; }
-        if (c == '/' && i + 1 < n && code[i + 1] == '/') { while (i < n && code[i] != '\n') i++; continue; }
-        if (c == '/' && i + 1 < n && code[i + 1] == '*') { i += 2; while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++; i = (i + 1 < n) ? i + 2 : n; continue; }
+        if (q) {
+            if (c == '\\' && i + 1 < n) { out_s.push_back(c); out_s.push_back(code[i + 1]); i += 2; continue; }
+            if (c == q) q = 0;
+            out_s.push_back(c); i++; continue;
+        }
+        if (c == '"' || c == '\'') { q = c; out_s.push_back(c); i++; continue; }
+        if (c == '/' && i + 1 < n && code[i + 1] == '/') {
+            while (i < n && code[i] != '\n') i++;
+            out_s.push_back(' ');
+            continue;
+        }
+        if (c == '/' && i + 1 < n && code[i + 1] == '*') {
+            bool had_nl = false;
+            i += 2;
+            while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) { if (code[i] == '\n') had_nl = true; i++; }
+            i = (i + 1 < n) ? i + 2 : n;
+            out_s.push_back(' ');
+            if (had_nl && par == 0 && brk == 0 && brc == 0 && check_eol_done())
+                return script_trim(out_s);
+            continue;
+        }
         if (c == '/') {   /* brackets and quotes inside a regex literal are not structure */
             size_t p = i;
             while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
             size_t r = script_skip_js_regex(code, i, p > 0 && p - 1 == cond_close);
-            if (r != std::u16string::npos) { i = r + 1; continue; }
+            if (r != std::u16string::npos) { out_s.append(code, i, r - i + 1); i = r + 1; continue; }
         }
         if (c == '(') par++; else if (c == ')' && par > 0) par--;
         else if (c == '[') brk++; else if (c == ']' && brk > 0) brk--;
         else if (c == '{') brc++; else if (c == '}' && brc > 0) brc--;
-        else if ((c == ';' || c == '\n') && par == 0 && brk == 0 && brc == 0) {
-            std::u16string res = script_trim(code.substr(start, i - start));
+        else if (c == ';' && par == 0 && brk == 0 && brc == 0) {
             i++;
-            return res;
+            return script_trim(out_s);
         }
+        else if (c == '\n' && par == 0 && brk == 0 && brc == 0) {
+            if (check_eol_done()) {
+                i++;
+                return script_trim(out_s);
+            }
+        }
+        out_s.push_back(c);
         i++;
     }
-    return script_trim(code.substr(start, i - start));
+    return script_trim(out_s);
 }
 
 static void vbs_split_lines(const std::u16string &code, std::vector<std::u16string> &lines,
@@ -18765,11 +21505,10 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
 }
 
 static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
-                                      const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset)
+                                      const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth, ULONG line_offset, LONG col_offset)
 {
-    if (out) tt_VariantInit(out);
     ScriptDepthGuard dg;
-    if (!dg.ok) return E_FAIL;
+    if (!dg.ok) return (st && !st->is_vbscript) ? (HRESULT)0x800A001Cu : E_FAIL;
     if (depth > 32 || !scope) return S_OK;
     bool vbs = st && st->is_vbscript;
     if (is_expr) {
@@ -18795,69 +21534,214 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         return vbs_eval_lines(scope, st, lines, 0, lines.size(), flow, depth + 1, &line_nums, &stmt_cols);
     }
 
-    /* JScript: hoist top-level function declarations first so forward calls work */
+    /* JScript: hoist function declarations AND IE-legacy named function expressions (outside nested function bodies) */
     size_t n = code.size();
     {
         size_t hi = 0;
-        int brc = 0; char16_t q = 0;
+        char16_t q = 0;
         while (hi < n) {
             char16_t c = code[hi];
             if (q) { if (c == '\\' && hi + 1 < n) { hi += 2; continue; } if (c == q) q = 0; hi++; continue; }
             if (c == '"' || c == '\'') { q = c; hi++; continue; }
             if (c == '/' && hi + 1 < n && code[hi + 1] == '/') { while (hi < n && code[hi] != '\n') hi++; continue; }
             if (c == '/' && hi + 1 < n && code[hi + 1] == '*') { hi += 2; while (hi + 1 < n && !(code[hi] == '*' && code[hi + 1] == '/')) hi++; hi = (hi + 1 < n) ? hi + 2 : n; continue; }
-            if (brc == 0 && hi + 9 <= n && code.compare(hi, 8, u"function") == 0 &&
-                (code[hi + 8] == ' ' || code[hi + 8] == '\t') && (hi == 0 || !script_is_ident_char(code[hi - 1]))) {
-                size_t lp = code.find('(', hi + 9);
-                size_t rp = (lp != std::u16string::npos) ? code.find(')', lp + 1) : std::u16string::npos;
-                size_t lb = (rp != std::u16string::npos) ? code.find('{', rp + 1) : std::u16string::npos;
-                std::u16string fname = (lp != std::u16string::npos) ? script_trim(code.substr(hi + 9, lp - (hi + 9))) : u"";
-                bool valid_fn = !fname.empty() && script_is_ident_start(fname[0]);
-                for (char16_t ch : fname) if (!script_is_ident_char(ch)) { valid_fn = false; break; }
-                if (valid_fn && lb != std::u16string::npos) {
-                    size_t bi = lb; std::u16string body;
-                    if (js_read_balanced(code, bi, '{', '}', &body)) {
-                        std::vector<std::u16string> raw_p, params;
-                        script_split_top(code.substr(lp + 1, rp - lp - 1), ',', raw_p, false);
-                        for (auto &p : raw_p) { auto tp = script_trim(p); if (!tp.empty()) params.push_back(std::move(tp)); }
-                        auto *fn = script_make_js_obj(st, u"Function");
-                        if (fn) {
-                            fn->set_proc(script_trim(body), params, false, fname, false,
-                                         scope->kind() == u"CallFrame" ? scope : nullptr);
-                            auto *proto = script_make_js_obj(st, u"Object");
-                            if (proto) {
-                                VARIANT pv; tt_VariantInit(&pv); pv.vt = VT_DISPATCH; pv.pdispVal = static_cast<IDispatch *>(proto);
-                                fn->set_member(u"prototype", pv, false, false, false, {}, false);
-                                VARIANT fv0; tt_VariantInit(&fv0); fv0.vt = VT_DISPATCH; fv0.pdispVal = static_cast<IDispatch *>(fn);
-                                proto->set_member(u"constructor", fv0, false, false, false, {}, false);
-                                proto->Release();
+            if (c == '/') {
+                size_t r = script_skip_js_regex(code, hi, false);
+                if (r != std::u16string::npos) { hi = r + 1; continue; }
+            }
+            if (hi + 8 <= n && code.compare(hi, 8, u"function") == 0 &&
+                (hi == 0 || !script_is_ident_char(code[hi - 1])) &&
+                (hi + 8 == n || !script_is_ident_char(code[hi + 8]))) {
+                size_t k = hi + 8;
+                js_skip_ws_comments(code, k);
+                std::u16string fname;
+                if (k < n && script_is_ident_start(code[k])) {
+                    size_t ns = k;
+                    while (k < n && script_is_ident_char(code[k])) k++;
+                    fname = code.substr(ns, k - ns);
+                    js_skip_ws_comments(code, k);
+                }
+                if (k < n && code[k] == '(') {
+                    std::u16string pstr, body;
+                    size_t pk = k;
+                    if (js_read_balanced(code, pk, '(', ')', &pstr)) {
+                        js_skip_ws_comments(code, pk);
+                        size_t lb_pos = pk;
+                        if (pk < n && code[pk] == '{' && js_read_balanced(code, pk, '{', '}', &body)) {
+                            if (!fname.empty()) {
+                                std::vector<std::u16string> raw_p, params;
+                                script_split_top(pstr, ',', raw_p, false);
+                                for (auto &p : raw_p) { auto tp = script_trim(p); if (!tp.empty()) params.push_back(std::move(tp)); }
+                                auto *fn = script_make_js_obj(st, u"Function");
+                                if (fn) {
+                                    size_t bl = 0;
+                                    while (bl < body.size() && (body[bl] == ' ' || body[bl] == '\t' || body[bl] == '\r' || body[bl] == '\n')) bl++;
+                                    size_t bpos = lb_pos + 1 + bl;
+                                    ULONG fn_ln = line_offset; size_t ls = 0;
+                                    for (size_t z = 0; z < bpos && z < n; z++) if (code[z] == '\n') { fn_ln++; ls = z + 1; }
+                                    LONG fn_col = (LONG)(bpos - ls) + (fn_ln == line_offset ? col_offset : 0);
+                                    fn->set_proc(script_trim(body), params, false, fname, false,
+                                                 scope->kind() == u"CallFrame" ? scope : nullptr, fn_ln, fn_ln, {}, fn_col);
+                                    fn->set_proc_raw_src(code.substr(hi, pk - hi));
+                                    auto *proto = script_make_js_obj(st, u"Object");
+                                    if (proto) {
+                                        VARIANT pv; tt_VariantInit(&pv); pv.vt = VT_DISPATCH; pv.pdispVal = static_cast<IDispatch *>(proto);
+                                        fn->set_member(u"prototype", pv, false, false, false, {}, false);
+                                        VARIANT fv0; tt_VariantInit(&fv0); fv0.vt = VT_DISPATCH; fv0.pdispVal = static_cast<IDispatch *>(fn);
+                                        proto->set_member(u"constructor", fv0, false, false, false, {}, false);
+                                        proto->Release();
+                                    }
+                                    VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(fn);
+                                    scope->set_member(fname, fv, true, true, false, std::move(params));
+                                    fn->Release();
+                                }
                             }
-                            VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(fn);
-                            scope->set_member(fname, fv, true, true, false, std::move(params));
-                            fn->Release();
+                            hi = pk;
+                            continue;
                         }
-                        hi = bi;
-                        continue;
                     }
                 }
             }
-            if (c == '{') brc++; else if (c == '}' && brc > 0) brc--;
             hi++;
+        }
+        /* Pass 2: hoist `var` declarations at function/global scope (skipping nested function bodies) */
+        if (depth == 0) {
+            size_t vi = 0;
+            char16_t vq0 = 0;
+            while (vi < n) {
+                char16_t c = code[vi];
+                if (vq0) { if (c == '\\' && vi + 1 < n) { vi += 2; continue; } if (c == vq0) vq0 = 0; vi++; continue; }
+                if (c == '"' || c == '\'') { vq0 = c; vi++; continue; }
+                if (c == '/' && vi + 1 < n && code[vi + 1] == '/') { while (vi < n && code[vi] != '\n') vi++; continue; }
+                if (c == '/' && vi + 1 < n && code[vi + 1] == '*') { vi += 2; while (vi + 1 < n && !(code[vi] == '*' && code[vi + 1] == '/')) vi++; vi = (vi + 1 < n) ? vi + 2 : n; continue; }
+                if (c == '/') { size_t r = script_skip_js_regex(code, vi, false); if (r != std::u16string::npos) { vi = r + 1; continue; } }
+                if (vi + 8 <= n && code.compare(vi, 8, u"function") == 0 &&
+                    (vi == 0 || !script_is_ident_char(code[vi - 1])) &&
+                    (vi + 8 == n || !script_is_ident_char(code[vi + 8]))) {
+                    size_t fk = vi + 8;
+                    js_skip_ws_comments(code, fk);
+                    if (fk < n && script_is_ident_start(code[fk])) {
+                        while (fk < n && script_is_ident_char(code[fk])) fk++;
+                        js_skip_ws_comments(code, fk);
+                    }
+                    std::u16string fp, fb;
+                    if (fk < n && code[fk] == '(' && js_read_balanced(code, fk, '(', ')', &fp)) {
+                        js_skip_ws_comments(code, fk);
+                        if (fk < n && code[fk] == '{' && js_read_balanced(code, fk, '{', '}', &fb)) { vi = fk; continue; }
+                    }
+                }
+                if (vi + 3 <= n && code.compare(vi, 3, u"var") == 0 &&
+                    (vi == 0 || !script_is_ident_char(code[vi - 1])) &&
+                    (vi + 3 == n || !script_is_ident_char(code[vi + 3]))) {
+                    size_t k = vi + 3;
+                    js_skip_ws_comments(code, k);
+                    int vp = 0, vb = 0, vc = 0; char16_t vq = 0;
+                    bool expect_name = true;
+                    while (k < n) {
+                        char16_t ch = code[k];
+                        if (vq) { if (ch == '\\' && k + 1 < n) { k += 2; continue; } if (ch == vq) vq = 0; k++; continue; }
+                        if (ch == '"' || ch == '\'') { vq = ch; expect_name = false; k++; continue; }
+                        if (ch == '/' && k + 1 < n && code[k + 1] == '/') { while (k < n && code[k] != '\n') k++; continue; }
+                        if (ch == '/' && k + 1 < n && code[k + 1] == '*') { k += 2; while (k + 1 < n && !(code[k] == '*' && code[k + 1] == '/')) k++; k = (k + 1 < n) ? k + 2 : n; continue; }
+                        if (vp == 0 && vb == 0 && vc == 0) {
+                            if (ch == ';' || ch == '\n' || ch == '}' || ch == ')') break;
+                            if (expect_name && script_is_ident_start(ch)) {
+                                size_t vs = k;
+                                while (k < n && script_is_ident_char(code[k])) k++;
+                                std::u16string vname = code.substr(vs, k - vs);
+                                if (vname != u"in" && !scope->has_own_member(vname)) {
+                                    if (st && scope->kind() == u"Global") {
+                                        std::u16string ctx_item = scope->context_item();
+                                        if (!ctx_item.empty()) (void)script_host_check_ctx_member(st, ctx_item, vname);
+                                        else (void)script_host_check_global_member(st, vname);
+                                    }
+                                    VARIANT ev; tt_VariantInit(&ev);
+                                    scope->set_member(vname, ev, true, false, false, {});
+                                    scope->set_member_flags(vname, true, false);
+                                }
+                                expect_name = false;
+                                continue;
+                            }
+                            if (ch == ',') { expect_name = true; k++; continue; }
+                            if (ch == ' ' || ch == '\t' || ch == '\r') { k++; continue; }
+                            if (ch == '=') { expect_name = false; k++; continue; }
+                        }
+                        if (ch == '(') vp++; else if (ch == ')' && vp > 0) vp--;
+                        else if (ch == '[') vb++; else if (ch == ']' && vb > 0) vb--;
+                        else if (ch == '{') vc++; else if (ch == '}' && vc > 0) vc--;
+                        k++;
+                    }
+                    vi += 3;
+                    continue;
+                }
+                vi++;
+            }
         }
     }
 
+    auto set_pos = [&](size_t idx) {
+        if (!st || depth > 1) return;
+        ULONG ln = line_offset;
+        size_t ls = 0;
+        for (size_t k = 0; k < idx && k < n; k++) {
+            if (code[k] == '\n') { ln++; ls = k + 1; }
+        }
+        pthread_mutex_lock(&st->mu);
+        st->cur_exec_line = ln;
+        st->cur_exec_col = (LONG)(idx - ls) + (ln == line_offset ? col_offset : 0);
+        pthread_mutex_unlock(&st->mu);
+    };
     size_t i = 0;
     while (i < n) {
         if (flow && flow->kind != ScriptFlow::NONE) return S_OK;
         js_skip_ws_comments(code, i);
         if (i >= n) break;
+        set_pos(i);
+
+        /* Optional statement label prefix(es): label1: label2: stmt */
+        std::vector<std::u16string> stmt_labels;
+        for (;;) {
+            js_skip_ws_comments(code, i);
+            if (i >= n || !script_is_ident_start(code[i])) break;
+            size_t ls = i, le = i;
+            while (le < n && script_is_ident_char(code[le])) le++;
+            size_t col_p = le;
+            js_skip_ws_comments(code, col_p);
+            if (col_p < n && code[col_p] == ':' && (col_p + 1 >= n || code[col_p + 1] != ':')) {
+                std::u16string lname = code.substr(ls, le - ls);
+                if (lname != u"case" && lname != u"default") {
+                    stmt_labels.push_back(std::move(lname));
+                    i = col_p + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (i >= n) break;
+        set_pos(i);
+        auto label_matches = [&](const std::u16string &lbl) -> bool {
+            for (const auto &s : stmt_labels) if (s == lbl) return true;
+            return false;
+        };
 
         /* Compound block { ... } */
         if (code[i] == '{') {
             std::u16string blk;
             if (js_read_balanced(code, i, '{', '}', &blk)) {
-                HRESULT hr = script_eval_block_flow(scope, st, blk, false, out, flow, depth + 1);
-                if (FAILED(hr)) return hr;
+                if (stmt_labels.empty()) {
+                    HRESULT hr = script_eval_block_flow(scope, st, blk, false, out, flow, depth + 1);
+                    if (FAILED(hr)) return hr;
+                } else {
+                    ScriptFlow bf;
+                    HRESULT hr = script_eval_block_flow(scope, st, blk, false, out, &bf, depth + 1);
+                    if (FAILED(hr)) return hr;
+                    if (bf.kind == ScriptFlow::BREAK && !bf.label.empty() && label_matches(bf.label)) {
+                        /* break matched this labeled block */
+                    } else if (bf.kind != ScriptFlow::NONE) {
+                        if (flow) flow->copy_from(bf);
+                        return S_OK;
+                    }
+                }
                 continue;
             }
             break;
@@ -18867,13 +21751,54 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             return i + len <= n && code.compare(i, len, kw, len) == 0 && (i + len == n || !script_is_ident_char(code[i + len]));
         };
 
-        /* Function declaration (already hoisted — skip over) */
+        /* Function declaration (already hoisted — or obj::event automagic handler) */
         if (match_kw(u"function", 8)) {
             size_t save = i;
             i += 8;
             js_skip_ws_comments(code, i);
             if (i < n && script_is_ident_start(code[i])) {
+                size_t id1_s = i;
                 while (i < n && script_is_ident_char(code[i])) i++;
+                std::u16string id1 = code.substr(id1_s, i - id1_s);
+                if (i + 1 < n && code[i] == ':' && code[i + 1] == ':') {
+                    i += 2;
+                    size_t id2_s = i;
+                    while (i < n && script_is_ident_char(code[i])) i++;
+                    std::u16string ev_name = code.substr(id2_s, i - id2_s);
+                    std::u16string ph, bh;
+                    if (!ev_name.empty() && js_read_balanced(code, i, '(', ')', &ph) && js_read_balanced(code, i, '{', '}', &bh)) {
+                        VARIANT target_v; tt_VariantInit(&target_v);
+                        if (SUCCEEDED(script_eval_expr(scope, st, id1, &target_v, depth + 1)) &&
+                            target_v.vt == VT_DISPATCH && target_v.pdispVal && probe_com_vtable(target_v.pdispVal, 3)) {
+                            static constexpr GUID IID_IBindEventHandler_ = { 0x63CDBCB0, 0xC1B1, 0x11D0, { 0x93, 0x36, 0x00, 0xA0, 0xC9, 0x0D, 0xCA, 0xA9 } };
+                            IUnknown *beh = nullptr;
+                            if (SUCCEEDED(target_v.pdispVal->QueryInterface(IID_IBindEventHandler_, (void **)&beh)) && beh && probe_com_vtable(beh, 4)) {
+                                std::vector<std::u16string> raw_p, params;
+                                script_split_top(ph, ',', raw_p, false);
+                                for (auto &p : raw_p) { auto tp = script_trim(p); if (!tp.empty()) params.push_back(std::move(tp)); }
+                                auto *fn = script_make_js_obj(st, u"Function");
+                                if (fn) {
+                                    fn->set_proc(script_trim(bh), params, false, ev_name, false,
+                                                 scope->kind() == u"CallFrame" ? scope : nullptr);
+                                    using BindHandlerFn = HRESULT (WINAPI *)(IUnknown *, const WCHAR *, IDispatch *);
+                                    auto bind_fn = reinterpret_cast<BindHandlerFn>((*reinterpret_cast<void ***>(beh))[3]);
+                                    if (bind_fn) (void)bind_fn(beh, reinterpret_cast<const WCHAR *>(ev_name.c_str()), static_cast<IDispatch *>(fn));
+                                    fn->Release();
+                                }
+                                beh->Release();
+                            } else if (beh && probe_com_ptr(beh)) {
+                                beh->Release();
+                            }
+                        }
+                        tt_VariantClear(&target_v);
+                        continue;
+                    }
+                } else {
+                    std::u16string ph, bh;
+                    if (js_read_balanced(code, i, '(', ')', &ph) && js_read_balanced(code, i, '{', '}', &bh))
+                        continue;
+                }
+            } else if (i < n && code[i] == '(') {
                 std::u16string ph, bh;
                 if (js_read_balanced(code, i, '(', ')', &ph) && js_read_balanced(code, i, '{', '}', &bh))
                     continue;
@@ -18922,9 +21847,18 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     ScriptFlow lf;
                     hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
                     if (FAILED(hr)) return hr;
-                    if (lf.kind == ScriptFlow::BREAK) break;
+                    if (lf.kind == ScriptFlow::BREAK) {
+                        if (lf.label.empty() || label_matches(lf.label)) break;
+                        if (flow) flow->copy_from(lf);
+                        return S_OK;
+                    }
+                    if (lf.kind == ScriptFlow::CONTINUE) {
+                        if (lf.label.empty() || label_matches(lf.label)) continue;
+                        if (flow) flow->copy_from(lf);
+                        return S_OK;
+                    }
                     if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
-                        if (flow) { flow->kind = lf.kind; tt_VariantCopy(&flow->val, &lf.val); flow->throw_hr = lf.throw_hr; }
+                        if (flow) flow->copy_from(lf);
                         return S_OK;
                     }
                 }
@@ -18937,17 +21871,29 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 2;
             std::u16string body_s = js_read_stmt(code, i);
             js_skip_ws_comments(code, i);
+            size_t while_pos = i;
             std::u16string cond_s;
             if (match_kw(u"while", 5)) { i += 5; js_read_balanced(code, i, '(', ')', &cond_s); }
             for (int iter = 0; iter < 100000; iter++) {
                 ScriptFlow lf;
                 HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
                 if (FAILED(hr)) return hr;
-                if (lf.kind == ScriptFlow::BREAK) break;
-                if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
-                    if (flow) { flow->kind = lf.kind; tt_VariantCopy(&flow->val, &lf.val); flow->throw_hr = lf.throw_hr; }
+                if (lf.kind == ScriptFlow::BREAK) {
+                    if (lf.label.empty() || label_matches(lf.label)) break;
+                    if (flow) flow->copy_from(lf);
                     return S_OK;
                 }
+                if (lf.kind == ScriptFlow::CONTINUE) {
+                    if (!lf.label.empty() && !label_matches(lf.label)) {
+                        if (flow) flow->copy_from(lf);
+                        return S_OK;
+                    }
+                }
+                if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
+                    if (flow) flow->copy_from(lf);
+                    return S_OK;
+                }
+                set_pos(while_pos);
                 VARIANT cv; tt_VariantInit(&cv);
                 hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
                 if (FAILED(hr)) { tt_VariantClear(&cv); return hr; }
@@ -18961,20 +21907,35 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         /* for (init; cond; step) stmt  OR  for ([var] k in obj) stmt */
         if (match_kw(u"for", 3)) {
             i += 3;
+            js_skip_ws_comments(code, i);
+            size_t hdr_start = (i < n && code[i] == '(') ? i + 1 : i;
             std::u16string hdr;
             if (js_read_balanced(code, i, '(', ')', &hdr)) {
                 std::u16string body_s = js_read_stmt(code, i, 0, i - 1);
                 std::vector<std::u16string> hparts;
                 script_split_top(hdr, ';', hparts, false);
                 if (hparts.size() == 3) {
-                    if (!script_trim(hparts[0]).empty()) {
-                        HRESULT hr = script_eval_block_flow(scope, st, hparts[0], false, nullptr, flow, depth + 1);
+                    auto trim_off = [&](size_t base_off, const std::u16string &part) {
+                        size_t lead = 0;
+                        while (lead < part.size() && (part[lead] == ' ' || part[lead] == '\t' || part[lead] == '\r' || part[lead] == '\n')) lead++;
+                        return base_off + lead;
+                    };
+                    size_t p0_off = trim_off(hdr_start, hparts[0]);
+                    size_t p1_off = trim_off(hdr_start + hparts[0].size() + 1, hparts[1]);
+                    size_t p2_off = trim_off(hdr_start + hparts[0].size() + 1 + hparts[1].size() + 1, hparts[2]);
+                    std::u16string init_s = script_trim(hparts[0]);
+                    if (!init_s.empty()) {
+                        set_pos(p0_off);
+                        HRESULT hr = (init_s.size() > 3 && init_s.compare(0, 3, u"var") == 0 && !script_is_ident_char(init_s[3]))
+                            ? script_eval_block_flow(scope, st, init_s, false, nullptr, flow, depth + 2)
+                            : script_eval_expr(scope, st, init_s, nullptr, depth + 1);
                         if (FAILED(hr)) return hr;
                     }
                     std::u16string cond_s = script_trim(hparts[1]);
                     std::u16string step_s = script_trim(hparts[2]);
                     for (int iter = 0; iter < 100000; iter++) {
                         if (!cond_s.empty()) {
+                            set_pos(p1_off);
                             VARIANT cv; tt_VariantInit(&cv);
                             HRESULT hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
                             if (FAILED(hr)) { tt_VariantClear(&cv); return hr; }
@@ -18985,12 +21946,26 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         ScriptFlow lf;
                         HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
                         if (FAILED(hr)) return hr;
-                        if (lf.kind == ScriptFlow::BREAK) break;
-                        if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
-                            if (flow) { flow->kind = lf.kind; tt_VariantCopy(&flow->val, &lf.val); flow->throw_hr = lf.throw_hr; }
+                        if (lf.kind == ScriptFlow::BREAK) {
+                            if (lf.label.empty() || label_matches(lf.label)) break;
+                            if (flow) flow->copy_from(lf);
                             return S_OK;
                         }
-                        if (!step_s.empty()) script_eval_expr(scope, st, step_s, nullptr, depth + 1);
+                        if (lf.kind == ScriptFlow::CONTINUE) {
+                            if (!lf.label.empty() && !label_matches(lf.label)) {
+                                if (flow) flow->copy_from(lf);
+                                return S_OK;
+                            }
+                        }
+                        if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
+                            if (flow) flow->copy_from(lf);
+                            return S_OK;
+                        }
+                        if (!step_s.empty()) {
+                            set_pos(p2_off);
+                            HRESULT shr = script_eval_expr(scope, st, step_s, nullptr, depth + 1);
+                            if (FAILED(shr)) return shr;
+                        }
                     }
                 } else {
                     /* for ([var] k in obj) */
@@ -19012,8 +21987,36 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                             void *raw = nullptr;
                             if (SUCCEEDED(obj.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
                                 auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                                keys = sd->list_enumerable_keys();
+                                std::unordered_set<std::u16string> seen;
+                                auto own_k = sd->list_enumerable_keys();
+                                for (auto &k : own_k) if (seen.insert(k).second) keys.push_back(std::move(k));
+                                ComBox<ScriptDispatchObj> cur = sd->get_proto();
+                                for (int hop = 0; cur && hop < 16; hop++) {
+                                    auto pk = cur->ptr->list_enumerable_keys();
+                                    for (auto &k : pk) if (seen.insert(k).second) keys.push_back(std::move(k));
+                                    cur = cur->ptr->get_proto();
+                                }
                                 sd->Release();
+                            } else {
+                                IDispatchEx_ *dex = nullptr;
+                                if (SUCCEEDED(obj.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 12)) {
+                                    DISPID cur_id = -1 /* DISPID_STARTENUM */;
+                                    for (size_t guard = 0; guard < 10000; guard++) {
+                                        DISPID next_id = -1;
+                                        HRESULT nhr = dex->GetNextDispID(script_host_grfdex(st, 1u /* fdexEnumDefault */), cur_id, &next_id);
+                                        if (nhr != S_OK) break;
+                                        BSTR bname = nullptr;
+                                        if (SUCCEEDED(dex->GetMemberName(next_id, &bname)) && bname) {
+                                            std::u16string kn;
+                                            if (safe_read_wstr(bname, &kn, true)) keys.push_back(std::move(kn));
+                                            tt_SysFreeString(bname);
+                                        }
+                                        cur_id = next_id;
+                                    }
+                                    dex->Release();
+                                } else if (dex && probe_com_ptr(dex)) {
+                                    dex->Release();
+                                }
                             }
                         }
                         tt_VariantClear(&obj);
@@ -19024,14 +22027,64 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                             ScriptFlow lf;
                             HRESULT hr = script_eval_block_flow(scope, st, body_s, false, nullptr, &lf, depth + 1);
                             if (FAILED(hr)) return hr;
-                            if (lf.kind == ScriptFlow::BREAK) break;
+                            if (lf.kind == ScriptFlow::BREAK) {
+                                if (lf.label.empty() || label_matches(lf.label)) break;
+                                if (flow) flow->copy_from(lf);
+                                return S_OK;
+                            }
+                            if (lf.kind == ScriptFlow::CONTINUE) {
+                                if (lf.label.empty() || label_matches(lf.label)) continue;
+                                if (flow) flow->copy_from(lf);
+                                return S_OK;
+                            }
                             if (lf.kind == ScriptFlow::RETURN || lf.kind == ScriptFlow::THROW) {
-                                if (flow) { flow->kind = lf.kind; tt_VariantCopy(&flow->val, &lf.val); flow->throw_hr = lf.throw_hr; }
+                                if (flow) flow->copy_from(lf);
                                 return S_OK;
                             }
                         }
                     }
                 }
+                continue;
+            }
+        }
+
+        /* with (expr) stmt */
+        if (match_kw(u"with", 4)) {
+            i += 4;
+            std::u16string wexpr;
+            if (js_read_balanced(code, i, '(', ')', &wexpr)) {
+                size_t wclose = i - 1;
+                std::u16string body_s = js_read_stmt(code, i, depth + 1, wclose);
+                VARIANT wobj; tt_VariantInit(&wobj);
+                HRESULT whr = script_eval_expr(scope, st, wexpr, &wobj, depth + 1);
+                if (FAILED(whr)) { tt_VariantClear(&wobj); return whr; }
+                if (wobj.vt == VT_EMPTY || wobj.vt == VT_NULL) {
+                    tt_VariantClear(&wobj);
+                    return (HRESULT)0x800A138Fu; /* TypeError: Object required */
+                }
+                bool pushed = false;
+                if (st && wobj.vt == VT_DISPATCH && wobj.pdispVal && probe_com_vtable(wobj.pdispVal, 7)) {
+                    wobj.pdispVal->AddRef();
+                    ComBox<IDispatch> wb = adopt_com(wobj.pdispVal);
+                    pthread_mutex_lock(&st->mu);
+                    st->js_with_stack.push_back(std::move(wb));
+                    pthread_mutex_unlock(&st->mu);
+                    pushed = true;
+                }
+                tt_VariantClear(&wobj);
+                HRESULT hr = script_eval_block_flow(scope, st, body_s, false, out, flow, depth + 1);
+                if (pushed) {
+                    ComBox<IDispatch> popped;
+                    pthread_mutex_lock(&st->mu);
+                    if (!st->js_with_stack.empty()) {
+                        popped = std::move(st->js_with_stack.back());
+                        st->js_with_stack.pop_back();
+                    }
+                    pthread_mutex_unlock(&st->mu);
+                    popped.reset();
+                }
+                if (FAILED(hr)) return hr;
+                if (flow && flow->kind != ScriptFlow::NONE) return S_OK;
                 continue;
             }
         }
@@ -19052,17 +22105,32 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                 } else i = save;
                 save = i;
                 js_skip_ws_comments(code, i);
+                size_t fin_pos = 0;
                 if (match_kw(u"finally", 7)) {
+                    fin_pos = i;
                     i += 7;
                     has_fin = js_read_balanced(code, i, '{', '}', &fin_blk);
                 } else i = save;
 
                 ScriptFlow tf;
-                HRESULT hr = script_eval_block_flow(scope, st, try_blk, false, nullptr, &tf, depth + 1);
+                HRESULT hr = script_eval_block_flow(scope, st, try_blk, false, out, &tf, depth + 1);
                 if (has_catch && (FAILED(hr) || tf.kind == ScriptFlow::THROW)) {
+                    VarBox pending_tv;
+                    bool had_pending = false;
+                    if (st) {
+                        pthread_mutex_lock(&st->mu);
+                        if (st->has_pending_throw) {
+                            had_pending = true;
+                            st->has_pending_throw = false;
+                            pending_tv.swap(st->pending_throw_val);
+                        }
+                        pthread_mutex_unlock(&st->mu);
+                    }
                     if (!catch_var.empty()) {
                         if (tf.kind == ScriptFlow::THROW) {
                             scope->set_member(catch_var, tf.val, true);
+                        } else if (had_pending && pending_tv) {
+                            scope->set_member(catch_var, pending_tv->v, true);
                         } else {
                             auto *eo = script_make_js_obj(st, u"Error");
                             if (eo) {
@@ -19082,20 +22150,32 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         }
                     }
                     tf.reset();
-                    hr = script_eval_block_flow(scope, st, catch_blk, false, nullptr, &tf, depth + 1);
+                    hr = script_eval_block_flow(scope, st, catch_blk, false, out, &tf, depth + 1);
                 }
                 if (has_fin) {
+                    LONG saved_col = 0;
+                    if (st) { pthread_mutex_lock(&st->mu); saved_col = st->cur_exec_col; pthread_mutex_unlock(&st->mu); }
+                    ULONG fin_ln = line_offset;
+                    for (size_t k = 0; k < fin_pos && k < n; k++) if (code[k] == '\n') fin_ln++;
                     ScriptFlow ff;
-                    HRESULT fhr = script_eval_block_flow(scope, st, fin_blk, false, nullptr, &ff, depth + 1);
+                    HRESULT fhr = script_eval_block_flow(scope, st, fin_blk, false, out, &ff, depth + 1, fin_ln);
                     if (FAILED(fhr)) return fhr;
                     if (ff.kind != ScriptFlow::NONE) {
-                        if (flow) { flow->kind = ff.kind; tt_VariantCopy(&flow->val, &ff.val); flow->throw_hr = ff.throw_hr; }
+                        if (ff.kind == ScriptFlow::BREAK && !ff.label.empty() && label_matches(ff.label)) continue;
+                        if (flow) flow->copy_from(ff);
                         return S_OK;
+                    }
+                    if (st && (FAILED(hr) || tf.kind == ScriptFlow::THROW)) {
+                        pthread_mutex_lock(&st->mu);
+                        st->cur_exec_line = fin_ln;
+                        st->cur_exec_col = saved_col;
+                        pthread_mutex_unlock(&st->mu);
                     }
                 }
                 if (FAILED(hr)) return hr;
                 if (tf.kind != ScriptFlow::NONE) {
-                    if (flow) { flow->kind = tf.kind; tt_VariantCopy(&flow->val, &tf.val); flow->throw_hr = tf.throw_hr; }
+                    if (tf.kind == ScriptFlow::BREAK && !tf.label.empty() && label_matches(tf.label)) continue;
+                    if (flow) flow->copy_from(tf);
                     return S_OK;
                 }
                 continue;
@@ -19106,16 +22186,25 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         if (match_kw(u"switch", 6)) {
             i += 6;
             std::u16string expr_s, blk;
-            if (js_read_balanced(code, i, '(', ')', &expr_s) && js_read_balanced(code, i, '{', '}', &blk)) {
+            size_t blk_start = 0;
+            bool ok_sw = js_read_balanced(code, i, '(', ')', &expr_s);
+            if (ok_sw) {
+                js_skip_ws_comments(code, i);
+                blk_start = (i < n && code[i] == '{') ? i + 1 : i;
+                ok_sw = js_read_balanced(code, i, '{', '}', &blk);
+            }
+            if (ok_sw) {
                 VARIANT sv; tt_VariantInit(&sv);
-                script_eval_expr(scope, st, expr_s, &sv, depth + 1);
+                HRESULT ehr = script_eval_expr(scope, st, expr_s, &sv, depth + 1);
+                if (FAILED(ehr)) { tt_VariantClear(&sv); return ehr; }
                 /* Simple case/default scanner */
-                struct SwCase { bool is_def; std::u16string val_expr; std::u16string body; };
+                struct SwCase { bool is_def; std::u16string val_expr; std::u16string body; size_t kw_off; };
                 std::vector<SwCase> cases;
                 size_t si = 0, sn = blk.size();
                 while (si < sn) {
                     js_skip_ws_comments(blk, si);
                     if (si >= sn) break;
+                    size_t kw_off = blk_start + si;
                     bool is_c = (si + 4 <= sn && blk.compare(si, 4, u"case") == 0 && (si + 4 == sn || !script_is_ident_char(blk[si + 4])));
                     bool is_d = (!is_c && si + 7 <= sn && blk.compare(si, 7, u"default") == 0 && (si + 7 == sn || !script_is_ident_char(blk[si + 7])));
                     if (!is_c && !is_d) { si++; continue; }
@@ -19135,13 +22224,15 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         script_scan_step(blk, si, bp, bb, bc, bq, false);
                         si++;
                     }
-                    cases.push_back({ is_d, ve, blk.substr(bstart, si - bstart) });
+                    cases.push_back({ is_d, ve, blk.substr(bstart, si - bstart), kw_off });
                 }
                 size_t match_idx = cases.size(), def_idx = cases.size();
                 for (size_t ci = 0; ci < cases.size(); ci++) {
                     if (cases[ci].is_def) { def_idx = ci; continue; }
+                    set_pos(cases[ci].kw_off);
                     VARIANT cv; tt_VariantInit(&cv);
-                    script_eval_expr(scope, st, cases[ci].val_expr, &cv, depth + 1);
+                    HRESULT chr = script_eval_expr(scope, st, cases[ci].val_expr, &cv, depth + 1);
+                    if (FAILED(chr)) { tt_VariantClear(&cv); tt_VariantClear(&sv); return chr; }
                     bool eq = script_strict_eq(sv, cv);
                     tt_VariantClear(&cv);
                     if (eq) { match_idx = ci; break; }
@@ -19152,9 +22243,13 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     ScriptFlow lf;
                     HRESULT hr = script_eval_block_flow(scope, st, cases[ci].body, false, nullptr, &lf, depth + 1);
                     if (FAILED(hr)) return hr;
-                    if (lf.kind == ScriptFlow::BREAK) break;
+                    if (lf.kind == ScriptFlow::BREAK) {
+                        if (lf.label.empty() || label_matches(lf.label)) break;
+                        if (flow) flow->copy_from(lf);
+                        return S_OK;
+                    }
                     if (lf.kind != ScriptFlow::NONE) {
-                        if (flow) { flow->kind = lf.kind; tt_VariantCopy(&flow->val, &lf.val); flow->throw_hr = lf.throw_hr; }
+                        if (flow) flow->copy_from(lf);
                         return S_OK;
                     }
                 }
@@ -19163,11 +22258,22 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         }
 
         /* Read simple statement up to top-level ';' or '\n' */
+        size_t stmt_start = i;
         std::u16string stmt = js_read_stmt(code, i);
         if (stmt.empty()) continue;
+        set_pos(stmt_start);
 
-        if (stmt == u"break") { if (flow) flow->kind = ScriptFlow::BREAK; return S_OK; }
-        if (stmt == u"continue") { if (flow) flow->kind = ScriptFlow::CONTINUE; return S_OK; }
+        if (stmt == u"break" || (stmt.size() > 6 && stmt.compare(0, 6, u"break ") == 0)) {
+            std::u16string lbl = stmt.size() > 6 ? script_trim(stmt.substr(6)) : u"";
+            if (!lbl.empty() && label_matches(lbl)) continue;
+            if (flow) { flow->kind = ScriptFlow::BREAK; flow->label = std::move(lbl); }
+            return S_OK;
+        }
+        if (stmt == u"continue" || (stmt.size() > 9 && stmt.compare(0, 9, u"continue ") == 0)) {
+            std::u16string lbl = stmt.size() > 9 ? script_trim(stmt.substr(9)) : u"";
+            if (flow) { flow->kind = ScriptFlow::CONTINUE; flow->label = std::move(lbl); }
+            return S_OK;
+        }
         if (stmt == u"return" || (stmt.size() > 7 && stmt.compare(0, 7, u"return ") == 0)) {
             VARIANT rv; tt_VariantInit(&rv);
             if (stmt.size() > 7) {
@@ -19199,11 +22305,43 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
                 }
                 if (!vn.empty()) {
-                    bool is_fn = false, is_nat = false;
-                    std::vector<std::u16string> fparams;
-                    script_extract_fn_meta(vv, &is_fn, &is_nat, &fparams);
-                    if (eq != std::u16string::npos || !scope->has_own_member(vn))
-                        scope->set_member(vn, vv, !is_nat, is_fn && !is_nat, false, std::move(fparams));
+                    bool assigned_in_with = false;
+                    if (eq != std::u16string::npos && st) {
+                        std::vector<ComBox<IDispatch>> wstack;
+                        pthread_mutex_lock(&st->mu); wstack = st->js_with_stack; pthread_mutex_unlock(&st->mu);
+                        for (size_t wi = wstack.size(); wi > 0; wi--) {
+                            IDispatch *wd = wstack[wi - 1]->ptr;
+                            void *raw_w = nullptr;
+                            if (SUCCEEDED(wd->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_w)) && raw_w) {
+                                auto *wsd = static_cast<ScriptDispatchObj *>(raw_w);
+                                VARIANT wtmp; tt_VariantInit(&wtmp);
+                                bool has_w = wsd->get_member(vn, &wtmp);
+                                tt_VariantClear(&wtmp);
+                                if (has_w) {
+                                    wsd->set_member(vn, vv, false);
+                                    assigned_in_with = true;
+                                    wsd->Release();
+                                    break;
+                                }
+                                wsd->Release();
+                            }
+                        }
+                    }
+                    if (!assigned_in_with) {
+                        if (st && scope->kind() == u"Global" && !scope->has_own_member(vn)) {
+                            std::u16string ctx_item = scope->context_item();
+                            if (!ctx_item.empty()) (void)script_host_check_ctx_member(st, ctx_item, vn);
+                            else (void)script_host_check_global_member(st, vn);
+                        }
+                        bool is_fn = false, is_nat = false;
+                        std::vector<std::u16string> fparams;
+                        script_extract_fn_meta(vv, &is_fn, &is_nat, &fparams);
+                        if (eq != std::u16string::npos || !scope->has_own_member(vn)) {
+                            scope->set_member(vn, vv, !is_nat, is_fn && !is_nat, false, std::move(fparams));
+                            if (is_nat) scope->clear_declared(vn);
+                            scope->set_member_flags(vn, true, false);
+                        }
+                    }
                 }
                 tt_VariantClear(&vv);
             }
@@ -19225,32 +22363,796 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
         tt_VariantClear(out);
         tt_VariantCopy(out, &flow.val);
     } else if (SUCCEEDED(hr) && flow.kind == ScriptFlow::THROW) {
-        return script_raise_error(st, flow.throw_hr ? flow.throw_hr : E_FAIL,
-                                  u"Microsoft JScript runtime error", true,
-                                  u"Exception thrown and not caught", true);
+        HRESULT sc = flow.throw_hr ? flow.throw_hr : (HRESULT)0x800A139Eu;
+        std::u16string src = u"Microsoft JScript runtime error";
+        bool has_src = true;
+        std::u16string desc = u"Exception thrown and not caught";
+        bool has_desc = true;
+        WORD wres = 0;
+        if (flow.val.vt == VT_DISPATCH && flow.val.pdispVal && probe_com_vtable(flow.val.pdispVal, 3)) {
+            void *raw = nullptr;
+            if (SUCCEEDED(flow.val.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                if (sd->kind() == u"Error") {
+                    VARIANT nv, dv; tt_VariantInit(&nv); tt_VariantInit(&dv);
+                    double num = 0.0;
+                    bool has_num = sd->get_member(u"number", &nv) && script_to_number(nv, &num, false) && std::isfinite(num) && num != 0.0;
+                    sc = has_num ? (HRESULT)(int32_t)num : E_FAIL;
+                    bool is_js = ((uint32_t)sc & 0xFFFF0000u) == 0x800A0000u;
+                    has_src = is_js;
+                    if (!is_js) src.clear();
+                    if (sd->has_own_member(u"description") && sd->get_member(u"description", &dv)) {
+                        desc = script_to_string(dv, false);
+                    } else {
+                        desc.clear();
+                    }
+                    has_desc = true;
+                    wres = 0x409u;
+                    tt_VariantClear(&nv); tt_VariantClear(&dv);
+                }
+                sd->Release();
+            }
+        }
+        return script_raise_error(st, sc, src, has_src, desc, has_desc, {}, 0, wres);
     }
     return hr;
 }
 
+/* JScript conditional compilation preprocessor (@cc_on, @set, @if/@elif/@else/@end, @var) */
+static HRESULT js_preprocess_cc(const std::shared_ptr<ScriptRuntimeState> &rt,
+                                const std::u16string &raw, std::u16string *out_code)
+{
+    if (!out_code) return E_POINTER;
+    /* Fast path: if no '@', no BOM, no '<!--', and no '\u' anywhere in source, pass through directly */
+    if (raw.find(u'@') == std::u16string::npos && raw.find((char16_t)0xFEFF) == std::u16string::npos &&
+        raw.find(u"<!--") == std::u16string::npos && raw.find(u"\\u") == std::u16string::npos) {
+        *out_code = raw;
+        return S_OK;
+    }
+
+    struct CcVal { bool is_bool = false; double num = NAN; };
+    auto get_var = [&](const std::u16string &nm) -> CcVal {
+        if (rt) {
+            pthread_mutex_lock(&rt->mu);
+            auto it = rt->cc_vars.find(nm);
+            if (it != rt->cc_vars.end()) {
+                CcVal v{ it->second.first, it->second.second };
+                pthread_mutex_unlock(&rt->mu);
+                return v;
+            }
+            pthread_mutex_unlock(&rt->mu);
+        }
+        if (nm == u"_jscript") return { true, 1.0 };
+        if (nm == u"_jscript_version") return { false, 5.8 };
+        if (nm == u"_jscript_build") return { false, 16384.0 };
+#if defined(__x86_64__)
+        if (nm == u"_win64" || nm == u"_amd64") return { true, 1.0 };
+#else
+        if (nm == u"_win32" || nm == u"_x86") return { true, 1.0 };
+#endif
+        return { false, NAN };
+    };
+    auto set_var = [&](const std::u16string &nm, CcVal v) {
+        if (!rt) return;
+        pthread_mutex_lock(&rt->mu);
+        rt->cc_vars[nm] = { v.is_bool, v.num };
+        pthread_mutex_unlock(&rt->mu);
+    };
+    auto enable_cc = [&]() {
+        if (!rt) return;
+        pthread_mutex_lock(&rt->mu);
+        rt->cc_on = true;
+        pthread_mutex_unlock(&rt->mu);
+    };
+    auto is_cc_on = [&]() -> bool {
+        if (!rt) return false;
+        pthread_mutex_lock(&rt->mu);
+        bool on = rt->cc_on;
+        pthread_mutex_unlock(&rt->mu);
+        return on;
+    };
+
+    /* Recursive-descent CC expression parser */
+    auto cc_to_bool = [](CcVal v) -> bool { return !std::isnan(v.num) && v.num != 0.0; };
+    auto cc_to_num = [](CcVal v) -> double { return v.num; };
+    struct CcParser {
+        const std::u16string &s;
+        size_t pos;
+        const std::shared_ptr<ScriptRuntimeState> &rt;
+        HRESULT err = S_OK;
+        int depth = 0;
+
+        CcVal lookup(const std::u16string &nm) const {
+            if (rt) {
+                pthread_mutex_lock(&rt->mu);
+                auto it = rt->cc_vars.find(nm);
+                if (it != rt->cc_vars.end()) {
+                    CcVal v{ it->second.first, it->second.second };
+                    pthread_mutex_unlock(&rt->mu);
+                    return v;
+                }
+                pthread_mutex_unlock(&rt->mu);
+            }
+            if (nm == u"_jscript") return { true, 1.0 };
+            if (nm == u"_jscript_version") return { false, 5.8 };
+            if (nm == u"_jscript_build") return { false, 16384.0 };
+#if defined(__x86_64__)
+            if (nm == u"_win64" || nm == u"_amd64") return { true, 1.0 };
+#else
+            if (nm == u"_win32" || nm == u"_x86") return { true, 1.0 };
+#endif
+            return { false, NAN };
+        }
+
+        void skip_ws() {
+            while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n' || s[pos] == 0xFEFF))
+                pos++;
+        }
+        bool match(const char16_t *op, size_t len) {
+            skip_ws();
+            if (pos + len <= s.size() && s.compare(pos, len, op, len) == 0) {
+                pos += len;
+                return true;
+            }
+            return false;
+        }
+        CcVal parse_or() {
+            CcVal l = parse_and();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos + 1 < s.size() && s[pos] == '|' && s[pos + 1] == '|') {
+                    pos += 2;
+                    CcVal r = parse_and();
+                    l = { true, (!std::isnan(l.num) && l.num != 0.0) || (!std::isnan(r.num) && r.num != 0.0) ? 1.0 : 0.0 };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_and() {
+            CcVal l = parse_bitor();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos + 1 < s.size() && s[pos] == '&' && s[pos + 1] == '&') {
+                    pos += 2;
+                    CcVal r = parse_bitor();
+                    l = { true, (!std::isnan(l.num) && l.num != 0.0) && (!std::isnan(r.num) && r.num != 0.0) ? 1.0 : 0.0 };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_bitor() {
+            CcVal l = parse_bitxor();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '|' && (pos + 1 >= s.size() || s[pos + 1] != '|')) {
+                    pos++;
+                    CcVal r = parse_bitxor();
+                    l = { false, (double)(script_to_int32(l.num) | script_to_int32(r.num)) };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_bitxor() {
+            CcVal l = parse_bitand();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '^') {
+                    pos++;
+                    CcVal r = parse_bitand();
+                    l = { false, (double)(script_to_int32(l.num) ^ script_to_int32(r.num)) };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_bitand() {
+            CcVal l = parse_eq();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '&' && (pos + 1 >= s.size() || s[pos + 1] != '&')) {
+                    pos++;
+                    CcVal r = parse_eq();
+                    l = { false, (double)(script_to_int32(l.num) & script_to_int32(r.num)) };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_eq() {
+            CcVal l = parse_rel();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos + 2 < s.size() && s[pos] == '=' && s[pos + 1] == '=' && s[pos + 2] == '=') {
+                    pos += 3; CcVal r = parse_rel();
+                    l = { true, (l.is_bool == r.is_bool && !std::isnan(l.num) && !std::isnan(r.num) && l.num == r.num) ? 1.0 : 0.0 };
+                } else if (pos + 2 < s.size() && s[pos] == '!' && s[pos + 1] == '=' && s[pos + 2] == '=') {
+                    pos += 3; CcVal r = parse_rel();
+                    l = { true, (l.is_bool == r.is_bool && !std::isnan(l.num) && !std::isnan(r.num) && l.num == r.num) ? 0.0 : 1.0 };
+                } else if (pos + 1 < s.size() && s[pos] == '=' && s[pos + 1] == '=') {
+                    pos += 2; CcVal r = parse_rel();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num == r.num) ? 1.0 : 0.0 };
+                } else if (pos + 1 < s.size() && s[pos] == '!' && s[pos + 1] == '=') {
+                    pos += 2; CcVal r = parse_rel();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num == r.num) ? 0.0 : 1.0 };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_rel() {
+            CcVal l = parse_shift();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos + 1 < s.size() && s[pos] == '<' && s[pos + 1] == '=') {
+                    pos += 2; CcVal r = parse_shift();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num <= r.num) ? 1.0 : 0.0 };
+                } else if (pos + 1 < s.size() && s[pos] == '>' && s[pos + 1] == '=') {
+                    pos += 2; CcVal r = parse_shift();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num >= r.num) ? 1.0 : 0.0 };
+                } else if (pos < s.size() && s[pos] == '<' && (pos + 1 >= s.size() || s[pos + 1] != '<')) {
+                    pos++; CcVal r = parse_shift();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num < r.num) ? 1.0 : 0.0 };
+                } else if (pos < s.size() && s[pos] == '>' && (pos + 1 >= s.size() || s[pos + 1] != '>')) {
+                    pos++; CcVal r = parse_shift();
+                    l = { true, (!std::isnan(l.num) && !std::isnan(r.num) && l.num > r.num) ? 1.0 : 0.0 };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_shift() {
+            CcVal l = parse_add();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos + 2 < s.size() && s[pos] == '>' && s[pos + 1] == '>' && s[pos + 2] == '>') {
+                    pos += 3; CcVal r = parse_add();
+                    l = { false, (double)(script_to_uint32(l.num) >> (script_to_uint32(r.num) & 31u)) };
+                } else if (pos + 1 < s.size() && s[pos] == '<' && s[pos + 1] == '<') {
+                    pos += 2; CcVal r = parse_add();
+                    l = { false, (double)(LONG)((uint32_t)script_to_int32(l.num) << (script_to_uint32(r.num) & 31u)) };
+                } else if (pos + 1 < s.size() && s[pos] == '>' && s[pos + 1] == '>') {
+                    pos += 2; CcVal r = parse_add();
+                    l = { false, (double)(script_to_int32(l.num) >> (script_to_uint32(r.num) & 31u)) };
+                } else break;
+            }
+            return l;
+        }
+        CcVal parse_add() {
+            CcVal l = parse_mul();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '+') { pos++; CcVal r = parse_mul(); l = { false, l.num + r.num }; }
+                else if (pos < s.size() && s[pos] == '-') { pos++; CcVal r = parse_mul(); l = { false, l.num - r.num }; }
+                else break;
+            }
+            return l;
+        }
+        CcVal parse_mul() {
+            CcVal l = parse_unary();
+            while (SUCCEEDED(err)) {
+                skip_ws();
+                if (pos < s.size() && s[pos] == '*') { pos++; CcVal r = parse_unary(); l = { false, l.num * r.num }; }
+                else if (pos < s.size() && s[pos] == '/') { pos++; CcVal r = parse_unary(); l = { false, l.num / r.num }; }
+                else if (pos < s.size() && s[pos] == '%') { pos++; CcVal r = parse_unary(); l = { false, fmod(l.num, r.num) }; }
+                else break;
+            }
+            return l;
+        }
+        CcVal parse_unary() {
+            if (++depth > 64) { err = (HRESULT)0x800A03EAu; return {}; }
+            skip_ws();
+            CcVal v;
+            if (pos < s.size() && s[pos] == '!') {
+                pos++; CcVal r = parse_unary();
+                v = { true, (std::isnan(r.num) || r.num == 0.0) ? 1.0 : 0.0 };
+            } else if (pos < s.size() && s[pos] == '~') {
+                pos++; CcVal r = parse_unary();
+                v = { false, (double)(~script_to_int32(r.num)) };
+            } else if (pos < s.size() && s[pos] == '+') {
+                pos++; CcVal r = parse_unary();
+                v = { false, r.num };
+            } else if (pos < s.size() && s[pos] == '-') {
+                pos++; CcVal r = parse_unary();
+                v = { false, -r.num };
+            } else if (pos < s.size() && s[pos] == '(') {
+                pos++;
+                v = parse_or();
+                skip_ws();
+                if (pos < s.size() && s[pos] == ')') pos++;
+                else err = (HRESULT)0x800A03EEu;
+            } else if (pos < s.size() && s[pos] == '@') {
+                pos++;
+                size_t st2 = pos;
+                if (pos < s.size() && script_is_ident_start(s[pos])) {
+                    while (pos < s.size() && script_is_ident_char(s[pos])) pos++;
+                    v = lookup(s.substr(st2, pos - st2));
+                } else {
+                    err = (HRESULT)0x800A03F2u; /* JS_E_EXPECTED_IDENTIFIER */
+                }
+            } else if (pos + 4 <= s.size() && s.compare(pos, 4, u"true") == 0 &&
+                       (pos + 4 >= s.size() || !script_is_ident_char(s[pos + 4]))) {
+                pos += 4; v = { true, 1.0 };
+            } else if (pos + 5 <= s.size() && s.compare(pos, 5, u"false") == 0 &&
+                       (pos + 5 >= s.size() || !script_is_ident_char(s[pos + 5]))) {
+                pos += 5; v = { true, 0.0 };
+            } else if (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.')) {
+                size_t st2 = pos;
+                if (s[pos] == '0' && pos + 1 < s.size() && (s[pos + 1] == 'x' || s[pos + 1] == 'X')) {
+                    pos += 2;
+                    while (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || (s[pos] >= 'a' && s[pos] <= 'f') || (s[pos] >= 'A' && s[pos] <= 'F'))) pos++;
+                } else {
+                    while (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.')) pos++;
+                    if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+                        pos++;
+                        if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) pos++;
+                        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') pos++;
+                    }
+                }
+                std::string ns = tt_u16_to_utf8(s.substr(st2, pos - st2));
+                char *ep = nullptr;
+                double d = (ns.size() >= 2 && ns[0] == '0' && (ns[1] == 'x' || ns[1] == 'X'))
+                    ? (double)strtoull(ns.c_str() + 2, &ep, 16) : strtod(ns.c_str(), &ep);
+                v = { false, d };
+            } else {
+                err = (HRESULT)0x800A03EAu;
+            }
+            depth--;
+            return v;
+        }
+    };
+    auto fmt_cc = [](CcVal v) -> std::u16string {
+        if (v.is_bool) return v.num != 0.0 ? u"true" : u"false";
+        if (std::isnan(v.num)) return u"(0/0)";
+        char buf[64];
+        snprintf(buf, sizeof buf, "%.15g", v.num);
+        return tt_ascii_to_u16(buf);
+    };
+
+    struct IfFrame { bool parent_active; bool active; bool matched; bool saw_else; };
+    std::vector<IfFrame> if_stack;
+    auto is_active = [&]() -> bool { return if_stack.empty() || if_stack.back().active; };
+    auto is_parent_active = [&]() -> bool { return if_stack.size() <= 1 || if_stack[if_stack.size() - 2].active; };
+
+    std::u16string out;
+    out.reserve(raw.size());
+    size_t n = raw.size();
+    bool in_cc_comment = false;
+    for (size_t i = 0; i < n; ) {
+        char16_t c = raw[i];
+        /* Inside an inactive @if branch: only scan for @if/@elif/@else/@end (even across quotes!) */
+        if (!is_active()) {
+            if (c == '@') {
+                size_t j = i + 1;
+                while (j < n && script_is_ident_char(raw[j])) j++;
+                std::u16string kw = raw.substr(i + 1, j - (i + 1));
+                if (kw == u"if") {
+                    if_stack.push_back({ false, false, true, false });
+                    i = j; continue;
+                }
+                if (kw == u"elif") {
+                    if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                    auto &top = if_stack.back();
+                    i = j;
+                    if (top.parent_active && !top.matched && !top.saw_else) {
+                        while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n' || raw[i] == 0xFEFF)) i++;
+                        if (i >= n || raw[i] != '(') return (HRESULT)0x800A03EDu; /* JS_E_MISSING_LBRACKET */
+                        CcParser p{ raw, i, rt };
+                        CcVal cv = p.parse_unary();
+                        if (FAILED(p.err)) return p.err;
+                        i = p.pos;
+                        if (cc_to_bool(cv)) { top.active = true; top.matched = true; }
+                    }
+                    continue;
+                }
+                if (kw == u"else") {
+                    if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                    auto &top = if_stack.back();
+                    i = j;
+                    if (top.parent_active && !top.matched && !top.saw_else) {
+                        top.active = true; top.matched = true;
+                    }
+                    top.saw_else = true;
+                    continue;
+                }
+                if (kw == u"end") {
+                    if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                    if_stack.pop_back();
+                    i = j; continue;
+                }
+            }
+            if (c == '\n') out.push_back('\n');
+            i++;
+            continue;
+        }
+
+        /* Active branch */
+        if (c == 0xFEFF) { out.push_back(' '); i++; continue; }
+        /* String literals */
+        if (c == '"' || c == '\'') {
+            out.push_back(c); i++;
+            while (i < n) {
+                char16_t sc = raw[i++];
+                out.push_back(sc);
+                if (sc == '\\' && i < n) { out.push_back(raw[i++]); continue; }
+                if (sc == c || sc == '\n') break;
+            }
+            continue;
+        }
+        /* HTML line comment <!-- */
+        if (c == '<' && i + 3 < n && raw[i + 1] == '!' && raw[i + 2] == '-' && raw[i + 3] == '-') {
+            while (i < n && raw[i] != '\n') i++;
+            continue;
+        }
+        /* Line comment // or //@ */
+        if (c == '/' && i + 1 < n && raw[i + 1] == '/') {
+            if (i + 2 < n && raw[i + 2] == '@') {
+                size_t k = i + 3;
+                bool starts_cc_on = (k + 5 <= n && raw.compare(k, 5, u"cc_on") == 0 && (k + 5 >= n || !script_is_ident_char(raw[k + 5])));
+                if (starts_cc_on || is_cc_on()) {
+                    enable_cc();
+                    out.push_back(' ');
+                    i += 2; /* leave '@' to be processed next */
+                    continue;
+                }
+            }
+            out.push_back('/'); out.push_back('/'); i += 2;
+            while (i < n && raw[i] != '\n') out.push_back(raw[i++]);
+            continue;
+        }
+        /* Block comment slash-star or slash-star-at */
+        if (c == '/' && i + 1 < n && raw[i + 1] == '*') {
+            if (i + 2 < n && raw[i + 2] == '@') {
+                size_t k = i + 3;
+                bool starts_cc_on = (k + 5 <= n && raw.compare(k, 5, u"cc_on") == 0 && (k + 5 >= n || !script_is_ident_char(raw[k + 5])));
+                if (starts_cc_on || is_cc_on()) {
+                    enable_cc();
+                    in_cc_comment = true;
+                    out.push_back(' ');
+                    i += 2; /* leave '@' to be processed next (or space if followed by space) */
+                    if (i + 1 < n && !script_is_ident_start(raw[i + 1])) i++;
+                    continue;
+                }
+            }
+            out.push_back('/'); out.push_back('*'); i += 2;
+            while (i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/')) out.push_back(raw[i++]);
+            if (i + 1 < n) { out.push_back('*'); out.push_back('/'); i += 2; }
+            continue;
+        }
+        /* Inside CC block comment: at-star-slash closes it, plain star-slash without at is a syntax error */
+        if (in_cc_comment && c == '*' && i + 1 < n && raw[i + 1] == '/') {
+            return (HRESULT)0x800A03EAu; /* syntax error: unclosed CC block comment */
+        }
+        if (c == '@' && i + 2 < n && raw[i + 1] == '*' && raw[i + 2] == '/') {
+            in_cc_comment = false;
+            out.push_back(' ');
+            i += 3;
+            continue;
+        }
+        if (c == '@') {
+            size_t j = i + 1;
+            while (j < n && script_is_ident_char(raw[j])) j++;
+            std::u16string kw = raw.substr(i + 1, j - (i + 1));
+            if (kw == u"cc_on") {
+                enable_cc();
+                out.push_back(' ');
+                i = j; continue;
+            }
+            if (!is_cc_on()) {
+                if (kw == u"if" || kw == u"set") {
+                    enable_cc();
+                } else {
+                    out.push_back('@');
+                    i++; continue;
+                }
+            }
+            if (kw == u"set") {
+                i = j;
+                while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n' || raw[i] == 0xFEFF)) i++;
+                if (i >= n || raw[i] != '@') return (HRESULT)0x800A0408u; /* JS_E_EXPECTED_AT */
+                i++;
+                if (i >= n || !script_is_ident_start(raw[i])) return (HRESULT)0x800A03F2u; /* JS_E_EXPECTED_IDENTIFIER */
+                size_t vs = i;
+                while (i < n && script_is_ident_char(raw[i])) i++;
+                std::u16string vname = raw.substr(vs, i - vs);
+                while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n' || raw[i] == 0xFEFF)) i++;
+                if (i >= n || raw[i] != '=') return (HRESULT)0x800A03F3u; /* JS_E_EXPECTED_ASSIGN */
+                i++;
+                CcParser p{ raw, i, rt };
+                CcVal val = p.parse_unary();
+                if (FAILED(p.err)) return p.err;
+                set_var(vname, val);
+                i = p.pos;
+                out.push_back(' ');
+                continue;
+            }
+            if (kw == u"if") {
+                i = j;
+                while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n' || raw[i] == 0xFEFF)) i++;
+                if (i >= n || raw[i] != '(') return (HRESULT)0x800A03EDu; /* JS_E_MISSING_LBRACKET */
+                CcParser p{ raw, i, rt };
+                CcVal cv = p.parse_unary();
+                if (FAILED(p.err)) return p.err;
+                i = p.pos;
+                bool cond = cc_to_bool(cv);
+                if_stack.push_back({ true, cond, cond, false });
+                out.push_back(' ');
+                continue;
+            }
+            if (kw == u"elif") {
+                if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                auto &top = if_stack.back();
+                top.active = false;
+                i = j;
+                /* Skip the condition of elif in an already-matched @if (may even not parse) */
+                continue;
+            }
+            if (kw == u"else") {
+                if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                auto &top = if_stack.back();
+                top.active = false;
+                top.saw_else = true;
+                i = j; continue;
+            }
+            if (kw == u"end") {
+                if (if_stack.empty()) return (HRESULT)0x800A03EAu;
+                if_stack.pop_back();
+                i = j; out.push_back(' '); continue;
+            }
+            if (!kw.empty() && script_is_ident_start(kw[0])) {
+                out.append(fmt_cc(get_var(kw)));
+                i = j; continue;
+            }
+            out.push_back(' ');
+            i++; continue;
+        }
+        out.push_back(c);
+        i++;
+    }
+    if (!if_stack.empty()) return (HRESULT)0x800A0405u; /* JS_E_EXPECTED_CCEND */
+    if (in_cc_comment) return (HRESULT)0x800A03EAu;
+    (void)is_parent_active; (void)cc_to_num;
+    /* Decode & validate ES3 \uXXXX Unicode escapes inside JS identifiers */
+    if (out.find(u"\\u") != std::u16string::npos) {
+        auto hv4 = [](char16_t ch) -> int {
+            if (ch >= '0' && ch <= '9') return (int)(ch - '0');
+            if (ch >= 'a' && ch <= 'f') return (int)(ch - 'a' + 10);
+            if (ch >= 'A' && ch <= 'F') return (int)(ch - 'A' + 10);
+            return -1;
+        };
+        auto is_kw_res = [](const std::u16string &w) -> bool {
+            return w == u"var" || w == u"const" || w == u"function" || w == u"if" || w == u"else" ||
+                   w == u"for" || w == u"while" || w == u"do" || w == u"return" || w == u"break" ||
+                   w == u"continue" || w == u"switch" || w == u"case" || w == u"default" ||
+                   w == u"try" || w == u"catch" || w == u"finally" || w == u"throw" || w == u"with" ||
+                   w == u"new" || w == u"delete" || w == u"typeof" || w == u"void" || w == u"in" ||
+                   w == u"instanceof" || w == u"this" || w == u"true" || w == u"false" || w == u"null";
+        };
+        std::u16string dec;
+        dec.reserve(out.size());
+        size_t j = 0, m = out.size();
+        while (j < m) {
+            char16_t ch = out[j];
+            if (ch == '"' || ch == '\'') {
+                dec.push_back(ch); j++;
+                while (j < m && out[j] != ch && out[j] != '\n') {
+                    if (out[j] == '\\' && j + 1 < m) { dec.push_back(out[j]); dec.push_back(out[j + 1]); j += 2; continue; }
+                    dec.push_back(out[j++]);
+                }
+                if (j < m) dec.push_back(out[j++]);
+                continue;
+            }
+            if (ch == '/' && j + 1 < m && out[j + 1] == '/') {
+                while (j < m && out[j] != '\n') dec.push_back(out[j++]);
+                continue;
+            }
+            if (ch == '/' && j + 1 < m && out[j + 1] == '*') {
+                dec.push_back('/'); dec.push_back('*'); j += 2;
+                while (j + 1 < m && !(out[j] == '*' && out[j + 1] == '/')) dec.push_back(out[j++]);
+                if (j + 1 < m) { dec.push_back('*'); dec.push_back('/'); j += 2; }
+                continue;
+            }
+            if (ch == '/') {
+                size_t r = script_skip_js_regex(out, j, false);
+                if (r != std::u16string::npos) { dec.append(out, j, r - j + 1); j = r + 1; continue; }
+            }
+            if (script_is_ident_start(ch) || (ch == '\\' && j + 1 < m && out[j + 1] == 'u')) {
+                std::u16string tok;
+                bool had_esc = false;
+                while (j < m) {
+                    if (out[j] == '\\' && j + 1 < m && out[j + 1] == 'u') {
+                        if (j + 5 >= m) return (HRESULT)0x800A03EAu;
+                        int h1 = hv4(out[j + 2]), h2 = hv4(out[j + 3]), h3 = hv4(out[j + 4]), h4 = hv4(out[j + 5]);
+                        if (h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0) return (HRESULT)0x800A03EAu;
+                        char16_t ucp = (char16_t)((h1 << 12) | (h2 << 8) | (h3 << 4) | h4);
+                        if (tok.empty() ? !script_is_ident_start(ucp) : !script_is_ident_char(ucp))
+                            return (HRESULT)0x800A03EAu;
+                        tok.push_back(ucp);
+                        had_esc = true;
+                        j += 6;
+                    } else if (tok.empty() ? script_is_ident_start(out[j]) : script_is_ident_char(out[j])) {
+                        tok.push_back(out[j++]);
+                    } else {
+                        break;
+                    }
+                }
+                if (had_esc && is_kw_res(tok)) return (HRESULT)0x800A03EAu;
+                dec.append(tok);
+                continue;
+            }
+            dec.push_back(ch);
+            j++;
+        }
+        out = std::move(dec);
+    }
+    *out_code = std::move(out);
+    return S_OK;
+}
+
+/* Microsoft Script Encoder (#@~^...==^#~@) decoder for JScript.Encode */
+static HRESULT js_decode_encoded_script(const std::u16string &raw, std::u16string *out)
+{
+    if (!out) return E_POINTER;
+    size_t first = raw.find(u"#@~^");
+    if (first == std::u16string::npos) { *out = raw; return S_OK; }
+
+    static const uint8_t kPick[64] = {
+        1,2,0,1,2,0,2,0,0,2,0,2,1,0,2,0,1,0,2,0,1,1,2,0,0,2,1,0,2,0,0,2,
+        1,1,0,2,0,2,0,1,0,1,1,2,0,1,0,2,1,0,2,0,1,1,2,0,0,1,1,2,0,1,0,2
+    };
+    static const uint8_t kTbl[3][128] = {
+        {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x7B,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,0x32,0x30,0x21,0x29,0x5B,0x38,0x33,0x3D,0x58,0x3A,0x35,0x65,0x39,0x5C,0x56,0x73,0x66,0x4E,0x45,0x6B,0x62,0x59,0x78,0x5E,0x7D,0x4A,0x6D,0x71,0x3C,0x60,0x3E,0x53,0x40,0x42,0x27,0x48,0x72,0x75,0x31,0x37,0x4D,0x52,0x22,0x54,0x6A,0x47,0x64,0x2D,0x20,0x7F,0x2E,0x4C,0x5D,0x7E,0x6C,0x6F,0x79,0x74,0x43,0x26,0x76,0x25,0x24,0x2B,0x28,0x23,0x41,0x34,0x09,0x2A,0x44,0x3F,0x77,0x3B,0x55,0x69,0x61,0x63,0x50,0x67,0x51,0x49,0x4F,0x46,0x68,0x7C,0x36,0x70,0x6E,0x7A,0x2F,0x5F,0x4B,0x5A,0x2C,0x57},
+        {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x57,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,0x2E,0x47,0x7A,0x56,0x42,0x6A,0x2F,0x26,0x49,0x41,0x34,0x32,0x5B,0x76,0x72,0x43,0x38,0x39,0x70,0x45,0x68,0x71,0x4F,0x09,0x62,0x44,0x23,0x75,0x3C,0x7E,0x3E,0x5E,0x40,0x77,0x4A,0x61,0x5D,0x22,0x4B,0x6F,0x4E,0x3B,0x4C,0x50,0x67,0x2A,0x7D,0x74,0x54,0x2B,0x2D,0x2C,0x30,0x6E,0x6B,0x66,0x35,0x25,0x21,0x64,0x4D,0x52,0x63,0x3F,0x7B,0x78,0x29,0x28,0x73,0x59,0x33,0x7F,0x6D,0x55,0x53,0x7C,0x3A,0x5F,0x65,0x46,0x58,0x31,0x69,0x6C,0x5A,0x48,0x27,0x5C,0x3D,0x24,0x79,0x37,0x60,0x51,0x20,0x36},
+        {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x6E,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,0x2D,0x75,0x52,0x60,0x71,0x5E,0x49,0x5C,0x62,0x7D,0x29,0x36,0x20,0x7C,0x7A,0x7F,0x6B,0x63,0x33,0x2B,0x68,0x51,0x66,0x76,0x31,0x64,0x54,0x43,0x3C,0x3A,0x3E,0x7E,0x40,0x45,0x2C,0x2A,0x74,0x27,0x37,0x44,0x79,0x59,0x2F,0x6F,0x26,0x72,0x6A,0x39,0x7B,0x3F,0x38,0x77,0x67,0x53,0x47,0x34,0x78,0x5D,0x30,0x23,0x5A,0x5B,0x6C,0x48,0x55,0x70,0x69,0x2E,0x4C,0x21,0x24,0x4E,0x50,0x09,0x56,0x73,0x35,0x61,0x4B,0x58,0x3B,0x57,0x22,0x6D,0x4D,0x25,0x28,0x46,0x4A,0x32,0x41,0x3D,0x5F,0x4F,0x42,0x65},
+    };
+    auto b64v = [](char16_t c) -> int {
+        if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+        if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+        if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    auto dec_u32 = [&](size_t pos, uint32_t *val) -> bool {
+        if (pos + 6 > raw.size()) return false;
+        int d[6];
+        for (int k = 0; k < 6; k++) { d[k] = b64v(raw[pos + (size_t)k]); if (d[k] < 0) return false; }
+        uint32_t b0 = (uint32_t)((d[0] << 2) | (d[1] >> 4));
+        uint32_t b1 = (uint32_t)(((d[1] & 0xF) << 4) | (d[2] >> 2));
+        uint32_t b2 = (uint32_t)(((d[2] & 0x3) << 6) | d[3]);
+        uint32_t b3 = (uint32_t)((d[4] << 2) | (d[5] >> 4));
+        if ((d[5] & 0xF) != 0) return false;
+        *val = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        return true;
+    };
+
+    std::u16string res;
+    size_t i = 0, n = raw.size();
+    while (i < n) {
+        size_t m = raw.find(u"#@~^", i);
+        if (m == std::u16string::npos) { res.append(raw, i, n - i); break; }
+        res.append(raw, i, m - i);
+        size_t p = m + 4;
+        uint32_t enc_len = 0;
+        if (!dec_u32(p, &enc_len)) return (HRESULT)0x800A03F6u; /* JS_E_INVALID_CHAR */
+        p += 6;
+        if (p + 2 > n || raw[p] != '=' || raw[p + 1] != '=') return (HRESULT)0x800A03F6u;
+        p += 2;
+        if (enc_len > n - p) return (HRESULT)0x800A03F6u;
+        size_t end_p = p + enc_len;
+        uint32_t sum = 0;
+        size_t idx = 0;
+        while (p < end_p) {
+            char16_t c = raw[p++];
+            char16_t dc = c;
+            if (c == '@') {
+                if (p >= end_p) return (HRESULT)0x800A03F6u;
+                char16_t e = raw[p++];
+                if (e == '#') dc = '\r';
+                else if (e == '&') dc = '\n';
+                else if (e == '!') dc = '<';
+                else if (e == '*') dc = '>';
+                else if (e == '$') dc = '@';
+                else return (HRESULT)0x800A03F6u;
+            } else if (c < 128) {
+                dc = (char16_t)kTbl[kPick[idx & 63u]][c];
+            }
+            sum += (uint32_t)dc;
+            res.push_back(dc);
+            idx++;
+        }
+        uint32_t want_chk = 0;
+        if (!dec_u32(p, &want_chk) || want_chk != sum) return (HRESULT)0x800A03F6u;
+        p += 6;
+        if (p + 6 > n || raw.compare(p, 6, u"==^#~@") != 0) return (HRESULT)0x800A03F6u;
+        i = p + 6;
+    }
+    *out = std::move(res);
+    return S_OK;
+}
+
 /* JScript compile check: brackets that never close or close the wrong one, an unterminated string or comment are a
  * syntax error, reported as Windows' compiler does (JS_E_SYNTAX 1002, JS_E_UNTERMINATED_STR 1015) */
-static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt, const std::u16string &code)
+static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt, const std::u16string &code, bool raise_error)
 {
     std::u16string open;
     size_t cond_close = std::u16string::npos;
     ULONG line = 0;
     size_t line_start = 0;
-    auto fail = [&](uint32_t code_no, size_t at) {
+    auto fail = [&](uint32_t code_no, size_t at) -> HRESULT {
+        HRESULT hr_code = (HRESULT)(0x800A0000u | code_no);
+        if (!raise_error) return hr_code;
         size_t e = code.find_first_of(u"\r\n", line_start);
-        return script_raise_compile_error(rt, (HRESULT)(0x800A0000u | code_no), u"Microsoft JScript compilation error",
-                                          code_no == 1015 ? u"Unterminated string constant" : u"Syntax error",
+        const char16_t *msg = u"Syntax error";
+        if (code_no == 1015) msg = u"Unterminated string constant";
+        else if (code_no == 1004) msg = u"Expected ';'";
+        else if (code_no == 1005) msg = u"Expected '('";
+        else if (code_no == 1006) msg = u"Expected ')'";
+        else if (code_no == 1018) msg = u"'return' statement outside of function";
+        else if (code_no == 1019) msg = u"Can't have 'break' outside of loop";
+        else if (code_no == 1020) msg = u"Can't have 'continue' outside of loop";
+        else if (code_no == 1025) msg = u"Label redefined";
+        else if (code_no == 1026) msg = u"Label not found";
+        else if (code_no == 1030) msg = u"Conditional compilation is turned off";
+        return script_raise_compile_error(rt, hr_code, u"Microsoft JScript compilation error",
+                                          msg,
                                           code.substr(line_start, e == std::u16string::npos ? std::u16string::npos : e - line_start),
                                           line, (LONG)(at - line_start));
     };
+    bool prev_was_nonkw_ident = false;
+    bool prev_saw_hws = false;
+    bool at_line_start = true;
+    char16_t prev_sig = 0;
+    int fn_brace_depth = 0;
+    std::vector<int> fn_depths;
+    bool next_brace_is_fn = false;
+    int brace_depth = 0;
+    bool had_html_comment_cut = false;
+    ULONG html_cut_line = 0;
+    size_t html_cut_ls = 0, html_cut_at = 0;
+    /* Track open for(...) header semicolon count, loop/switch depth, and active labels */
+    struct ForFrame { size_t open_idx; int semis; bool has_in; };
+    std::vector<ForFrame> for_stack;
+    struct LoopScope { int brace_depth; bool single_stmt; bool is_switch; int fn_depth; };
+    std::vector<LoopScope> loop_stack;
+    struct LabelEntry { std::u16string name; int brace_depth; bool is_loop; bool pending_stmt; int fn_depth; };
+    std::vector<LabelEntry> label_stack;
+    bool next_stmt_is_loop = false;
+    bool next_stmt_is_switch = false;
+    bool prev_was_var = false;
+    auto skip_ws_c = [&](size_t pos) {
+        while (pos < code.size()) {
+            char16_t ch = code[pos];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == 0xFEFF || ch == 0x00A0) { pos++; continue; }
+            if (ch == '/' && pos + 1 < code.size() && code[pos + 1] == '/') { while (pos < code.size() && code[pos] != '\n') pos++; continue; }
+            if (ch == '/' && pos + 1 < code.size() && code[pos + 1] == '*') {
+                size_t ce = code.find(u"*/", pos + 2);
+                if (ce == std::u16string::npos) return code.size();
+                pos = ce + 2; continue;
+            }
+            break;
+        }
+        return pos;
+    };
+    auto pop_single_scopes = [&]() {
+        while (!loop_stack.empty() && loop_stack.back().single_stmt && loop_stack.back().brace_depth == brace_depth)
+            loop_stack.pop_back();
+        while (!label_stack.empty() && label_stack.back().pending_stmt && label_stack.back().brace_depth == brace_depth)
+            label_stack.pop_back();
+    };
+    auto is_prefix_kw = [](const std::u16string_view &w) -> bool {
+        return w == u"var" || w == u"function" || w == u"return" || w == u"throw" || w == u"new" ||
+               w == u"delete" || w == u"typeof" || w == u"void" || w == u"in" || w == u"instanceof" ||
+               w == u"case" || w == u"else" || w == u"do" || w == u"try" || w == u"catch" || w == u"finally" ||
+               w == u"break" || w == u"continue";
+    };
     for (size_t i = 0; i < code.size(); i++) {
         char16_t c = code[i];
-        if (c == '\n') { line++; line_start = i + 1; continue; }
+        if (c == '\n') { line++; line_start = i + 1; prev_was_nonkw_ident = false; prev_saw_hws = false; at_line_start = true; continue; }
+        if (c == ' ' || c == '\t' || c == '\r' || c == 0xFEFF || c == 0x00A0) { prev_saw_hws = true; continue; }
+        if (at_line_start && c == '-' && i + 2 < code.size() && code[i + 1] == '-' && code[i + 2] == '>') {
+            if (!had_html_comment_cut) { had_html_comment_cut = true; html_cut_line = line; html_cut_ls = line_start; html_cut_at = i; }
+            while (i + 1 < code.size() && code[i + 1] != '\n') i++;
+            continue;
+        }
+        at_line_start = false;
         if (c == '"' || c == '\'') {
+            prev_was_nonkw_ident = false; prev_saw_hws = false; prev_sig = 's';
             size_t k = i + 1;
             while (k < code.size() && code[k] != c && code[k] != '\n') k += code[k] == '\\' ? 2 : 1;
             if (k >= code.size() || code[k] != c) return fail(1015, i);
@@ -19261,32 +23163,230 @@ static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt
         if (c == '/' && i + 1 < code.size() && code[i + 1] == '*') {
             size_t e = code.find(u"*/", i + 2);
             if (e == std::u16string::npos) break;   /* runs to the end of the text (no evidence Windows refuses it) */
-            for (size_t k = i; k < e; k++) if (code[k] == '\n') { line++; line_start = k + 1; }
+            for (size_t k = i; k < e; k++) if (code[k] == '\n') { line++; line_start = k + 1; prev_was_nonkw_ident = false; at_line_start = true; }
+            prev_saw_hws = true;
             i = e + 1;
             continue;
         }
         if (c == '/') {
+            prev_was_nonkw_ident = false; prev_saw_hws = false; prev_sig = '/';
             size_t p = i;
             while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
             size_t r = script_skip_js_regex(code, i, p > 0 && p - 1 == cond_close);
             if (r != std::u16string::npos) { i = r; continue; }
         }
+        if (c == '@') return fail(1030, i);
+        /* Numeric literal validation: reject malformed octal-float (001.5) and trailing ident chars (0a, 01a, 0x1r, 1a, 1_) */
+        if (c >= '0' && c <= '9') {
+            if (prev_was_var) return fail(1010, i);
+            size_t ns = i;
+            if (c == '0' && i + 1 < code.size() && (code[i + 1] == 'x' || code[i + 1] == 'X')) {
+                i += 2;
+                while (i < code.size() && ((code[i] >= '0' && code[i] <= '9') || (code[i] >= 'a' && code[i] <= 'f') || (code[i] >= 'A' && code[i] <= 'F'))) i++;
+                if (i < code.size() && script_is_ident_char(code[i])) return fail(1004, i);
+                i--;
+            } else {
+                bool leading_zero_digits = (c == '0' && i + 1 < code.size() && code[i + 1] >= '0' && code[i + 1] <= '9');
+                while (i + 1 < code.size() && code[i + 1] >= '0' && code[i + 1] <= '9') i++;
+                if (i + 1 < code.size() && code[i + 1] == '.') {
+                    if (leading_zero_digits) return fail(1004, i + 1);
+                    i++;
+                    while (i + 1 < code.size() && code[i + 1] >= '0' && code[i + 1] <= '9') i++;
+                }
+                if (i + 1 < code.size() && (code[i + 1] == 'e' || code[i + 1] == 'E')) {
+                    size_t ep = i + 2;
+                    if (ep < code.size() && (code[ep] == '+' || code[ep] == '-')) ep++;
+                    if (ep < code.size() && code[ep] >= '0' && code[ep] <= '9') {
+                        i = ep;
+                        while (i + 1 < code.size() && code[i + 1] >= '0' && code[i + 1] <= '9') i++;
+                    }
+                }
+                if (i + 1 < code.size() && script_is_ident_start(code[i + 1])) return fail(1004, i + 1);
+            }
+            (void)ns;
+            prev_was_nonkw_ident = true; prev_saw_hws = false; prev_sig = '0';
+            continue;
+        }
+        if (script_is_ident_start(c)) {
+            size_t st2 = i;
+            while (i + 1 < code.size() && script_is_ident_char(code[i + 1])) i++;
+            std::u16string_view w(code.data() + st2, i - st2 + 1);
+            auto is_reserved_decl = [](const std::u16string_view &kw) {
+                return kw == u"var" || kw == u"const" || kw == u"function" || kw == u"if" || kw == u"else" ||
+                       kw == u"for" || kw == u"while" || kw == u"do" || kw == u"return" || kw == u"break" ||
+                       kw == u"continue" || kw == u"switch" || kw == u"case" || kw == u"default" ||
+                       kw == u"try" || kw == u"catch" || kw == u"finally" || kw == u"throw" || kw == u"with" ||
+                       kw == u"new" || kw == u"delete" || kw == u"typeof" || kw == u"void" || kw == u"in" ||
+                       kw == u"instanceof" || kw == u"this" || kw == u"true" || kw == u"false" || kw == u"null";
+            };
+            if (prev_was_var && is_reserved_decl(w)) return fail(1010, st2);
+            if (prev_sig != '.' && w == u"const") {
+                size_t aw = skip_ws_c(i + 1);
+                if (aw >= code.size() || code[aw] != ':') return fail(1002, st2);
+            }
+            prev_was_var = (prev_sig != '.' && w == u"var");
+            if (!for_stack.empty() && open.size() == for_stack.back().open_idx && w == u"in") {
+                for_stack.back().has_in = true;
+            }
+            if (w == u"return" && fn_brace_depth == 0 && prev_sig != '.') {
+                return fail(1018, st2);
+            }
+            if (prev_sig != '.') {
+                /* Check for label: ident ':' at statement start */
+                size_t after_w = skip_ws_c(i + 1);
+                if (after_w < code.size() && code[after_w] == ':' &&
+                    (prev_sig == 0 || prev_sig == ';' || prev_sig == '{' || prev_sig == '}' || prev_sig == ':') &&
+                    w != u"default" && w != u"case") {
+                    std::u16string lname(w);
+                    for (const auto &le : label_stack) {
+                        if (le.fn_depth == fn_brace_depth && le.name == lname) return fail(1025, st2);
+                    }
+                    size_t probe = skip_ws_c(after_w + 1);
+                    bool lbl_loop = false;
+                    while (probe < code.size() && script_is_ident_start(code[probe])) {
+                        size_t ke = probe;
+                        while (ke < code.size() && script_is_ident_char(code[ke])) ke++;
+                        std::u16string_view kw2(code.data() + probe, ke - probe);
+                        if (kw2 == u"for" || kw2 == u"while" || kw2 == u"do") { lbl_loop = true; break; }
+                        size_t ac2 = skip_ws_c(ke);
+                        if (ac2 < code.size() && code[ac2] == ':') { probe = skip_ws_c(ac2 + 1); continue; }
+                        break;
+                    }
+                    label_stack.push_back({ std::move(lname), brace_depth, lbl_loop, true, fn_brace_depth });
+                } else if (w == u"if" || w == u"while" || w == u"for" || w == u"with" || w == u"switch") {
+                    if (after_w >= code.size() || code[after_w] != '(') return fail(1005, after_w);
+                    if (w == u"while" || w == u"for") next_stmt_is_loop = true;
+                    if (w == u"switch") next_stmt_is_switch = true;
+                } else if (w == u"do") {
+                    if (after_w < code.size() && code[after_w] == '{') next_stmt_is_loop = true;
+                    else loop_stack.push_back({ brace_depth, true, false, fn_brace_depth });
+                } else if (w == u"function") {
+                    next_brace_is_fn = true;
+                    size_t p2 = after_w;
+                    if (p2 < code.size() && script_is_ident_start(code[p2])) {
+                        while (p2 < code.size() && script_is_ident_char(code[p2])) p2++;
+                        if (p2 + 1 < code.size() && code[p2] == ':' && code[p2 + 1] == ':') {
+                            p2 += 2;
+                            while (p2 < code.size() && script_is_ident_char(code[p2])) p2++;
+                        }
+                        p2 = skip_ws_c(p2);
+                    }
+                    if (p2 >= code.size() || code[p2] != '(') return fail(1005, p2);
+                } else if (w == u"break" || w == u"continue") {
+                    bool is_brk = (w == u"break");
+                    /* Check optional label on same line */
+                    size_t lp = i + 1;
+                    while (lp < code.size() && (code[lp] == ' ' || code[lp] == '\t' || code[lp] == '\r')) lp++;
+                    if (lp < code.size() && script_is_ident_start(code[lp])) {
+                        size_t le2 = lp;
+                        while (le2 < code.size() && script_is_ident_char(code[le2])) le2++;
+                        std::u16string tgt(code.data() + lp, le2 - lp);
+                        const LabelEntry *found = nullptr;
+                        for (size_t li = label_stack.size(); li > 0; li--) {
+                            if (label_stack[li - 1].fn_depth == fn_brace_depth && label_stack[li - 1].name == tgt) {
+                                found = &label_stack[li - 1]; break;
+                            }
+                        }
+                        if (!found) return fail(1026, lp);
+                        if (!is_brk && !found->is_loop) return fail(1020, st2);
+                    } else {
+                        bool in_valid = false;
+                        for (size_t li = loop_stack.size(); li > 0; li--) {
+                            if (loop_stack[li - 1].fn_depth != fn_brace_depth) break;
+                            if (is_brk || !loop_stack[li - 1].is_switch) { in_valid = true; break; }
+                        }
+                        if (!in_valid) return fail(is_brk ? 1019 : 1020, st2);
+                    }
+                }
+            }
+            if (prev_was_nonkw_ident && prev_saw_hws && !is_prefix_kw(w)) {
+                return fail(1004, st2);
+            }
+            prev_was_nonkw_ident = !is_prefix_kw(w);
+            prev_saw_hws = false;
+            prev_sig = 'a';
+            continue;
+        }
+        if ((c == '?' || c == '*') && (prev_sig == 0 || prev_sig == ';' || prev_sig == '{' || prev_sig == '(' || prev_sig == ',')) {
+            return fail(1002, i);
+        }
+        if (c == ',' && !open.empty() && open.back() == u'(' && (prev_sig == ',' || prev_sig == '(')) {
+            return fail(1002, i);
+        }
+        if (c == ';') {
+            if (!for_stack.empty() && open.size() == for_stack.back().open_idx) {
+                for_stack.back().semis++;
+            } else {
+                pop_single_scopes();
+            }
+        }
+        if (c == '}' && prev_sig == ',' && (!rt || rt->invoke_version < 2)) {
+            return fail(1028, i);
+        }
+        prev_was_nonkw_ident = false; prev_saw_hws = false; prev_sig = c;
         if (c == '(') {   /* 'c': the condition of if/while/for/with, after whose ')' a '/' starts a regex */
             size_t p = i, w;
             while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
             for (w = p; w > 0 && script_is_ident_char(code[w - 1]); w--) {}
             std::u16string_view kw(code.data() + w, p - w);
             open.push_back(kw == u"if" || kw == u"while" || kw == u"for" || kw == u"with" ? u'c' : u'(');
-        } else if (c == '[' || c == '{') open.push_back(c);
-        else if (c == ')' || c == ']' || c == '}') {
+            if (kw == u"for") for_stack.push_back({ open.size(), 0, false });
+        } else if (c == '[') {
+            open.push_back(c);
+        } else if (c == '{') {
+            bool in_expr_group = !open.empty() && open.back() != u'{';
+            open.push_back(c);
+            brace_depth++;
+            if (next_brace_is_fn) { fn_depths.push_back(brace_depth); fn_brace_depth++; next_brace_is_fn = false; }
+            if (!in_expr_group) {
+                if (next_stmt_is_loop || next_stmt_is_switch) {
+                    loop_stack.push_back({ brace_depth, false, next_stmt_is_switch, fn_brace_depth });
+                    next_stmt_is_loop = false; next_stmt_is_switch = false;
+                }
+                for (auto &le : label_stack) if (le.pending_stmt && le.brace_depth == brace_depth - 1) { le.brace_depth = brace_depth; le.pending_stmt = false; }
+            }
+        } else if (c == ')' || c == ']' || c == '}') {
             char16_t want = c == ')' ? '(' : c == ']' ? '[' : '{';
             char16_t got = open.empty() ? 0 : open.back() == u'c' ? u'(' : open.back();
             if (got != want) return fail(1002, i);
-            if (open.back() == u'c') cond_close = i;
+            if (c == ')' && !for_stack.empty() && open.size() == for_stack.back().open_idx) {
+                ForFrame ff = for_stack.back();
+                for_stack.pop_back();
+                if (!ff.has_in && ff.semis != 2) return fail(1002, i);
+            }
+            if (open.back() == u'c') {
+                cond_close = i;
+                if (next_stmt_is_loop || next_stmt_is_switch) {
+                    size_t nb = skip_ws_c(i + 1);
+                    if (nb >= code.size() || code[nb] != '{') {
+                        loop_stack.push_back({ brace_depth, true, next_stmt_is_switch, fn_brace_depth });
+                        next_stmt_is_loop = false; next_stmt_is_switch = false;
+                    }
+                }
+            }
             open.pop_back();
+            if (c == '}') {
+                while (!loop_stack.empty() && loop_stack.back().brace_depth >= brace_depth) loop_stack.pop_back();
+                while (!label_stack.empty() && label_stack.back().brace_depth >= brace_depth) label_stack.pop_back();
+                if (!fn_depths.empty() && fn_depths.back() == brace_depth) { fn_depths.pop_back(); fn_brace_depth--; }
+                if (brace_depth > 0) brace_depth--;
+            }
         }
     }
-    return open.empty() ? S_OK : fail(1002, code.size());
+    if (!open.empty()) {
+        if (had_html_comment_cut && (open.back() == u'(' || open.back() == u'c')) {
+            line = html_cut_line; line_start = html_cut_ls;
+            return fail(1006, html_cut_at);
+        }
+        if (!for_stack.empty() && open.size() == for_stack.back().open_idx && !for_stack.back().has_in && for_stack.back().semis < 2) {
+            return fail(1004, code.size());
+        }
+        if ((open.back() == u'(' || open.back() == u'c') && prev_sig == '(') {
+            return fail(1002, code.size());
+        }
+        return fail((open.back() == u'(' || open.back() == u'c') ? 1006 : 1002, code.size());
+    }
+    return S_OK;
 }
 
 class ActiveScriptEngineObj final : public IActiveScript_ {
@@ -19430,13 +23530,44 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 switch (pvarValue->vt) {
                 case VT_I4:  if (pvarValue->lVal < 0 || pvarValue->lVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->lVal; break;
                 case VT_UI4: if (pvarValue->ulVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->ulVal; break;
-                case VT_I2:  if (pvarValue->iVal < 0 || pvarValue->iVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->iVal; break;
-                case VT_UI2: if (pvarValue->uiVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->uiVal; break;
                 case VT_INT: if (pvarValue->intVal < 0 || pvarValue->intVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->intVal; break;
                 case VT_UINT:if (pvarValue->uintVal > 15) return E_INVALIDARG; ver = (uint32_t)pvarValue->uintVal; break;
                 default: return E_INVALIDARG;
                 }
                 __atomic_store_n(&p_->rt_->invoke_version, ver, __ATOMIC_RELEASE);
+                if (!p_->rt_->is_vbscript) {
+                    ComBox<ScriptDispatchObj> gs, op, fp;
+                    pthread_mutex_lock(&p_->rt_->mu);
+                    gs = p_->rt_->global_scope.lock();
+                    op = p_->rt_->obj_proto;
+                    fp = p_->rt_->fn_proto;
+                    pthread_mutex_unlock(&p_->rt_->mu);
+                    if (gs) {
+                        if (ver >= 2) {
+                            if (!gs->ptr->has_own_member(u"JSON")) {
+                                if (auto *json_obj = new (std::nothrow) ScriptDispatchObj(p_->rt_, u"JSON")) {
+                                    if (op) json_obj->set_proto(op->ptr);
+                                    auto add_jf = [&](const std::u16string &nm, int bid, int arity) {
+                                        if (auto *f = new (std::nothrow) ScriptDispatchObj(p_->rt_, u"Function")) {
+                                            f->set_builtin(bid, arity, nm);
+                                            if (fp) f->set_proto(fp->ptr);
+                                            VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(f);
+                                            json_obj->set_member(nm, fv, false, false, false, {}, false);
+                                            f->Release();
+                                        }
+                                    };
+                                    add_jf(u"stringify", JSB_JSON_STRINGIFY, 3);
+                                    add_jf(u"parse", JSB_JSON_PARSE, 2);
+                                    VARIANT jv; tt_VariantInit(&jv); jv.vt = VT_DISPATCH; jv.pdispVal = static_cast<IDispatch *>(json_obj);
+                                    gs->ptr->set_member(u"JSON", jv, false, false, false, {}, false);
+                                    json_obj->Release();
+                                }
+                            }
+                        } else {
+                            gs->ptr->delete_member(u"JSON");
+                        }
+                    }
+                }
                 return S_OK;
             }
             return S_OK;
@@ -19450,7 +23581,11 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        HRESULT WINAPI CollectGarbage(LONG) override { return S_OK; }
+        HRESULT WINAPI CollectGarbage(LONG) override
+        {
+            if (p_->rt_ && !p_->rt_->is_vbscript) script_collect_garbage(p_->rt_);
+            return S_OK;
+        }
     };
 
     class VariantChangeTypeTearOff final : public IVariantChangeType_ {
@@ -19648,16 +23783,16 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     void clear_runtime_protos()
     {
         if (!rt_) return;
-        ComBox<ScriptDispatchObj> p[10];
+        ComBox<ScriptDispatchObj> p[11];
         std::vector<ComBox<ScriptDispatchObj>> sp;
         pthread_mutex_lock(&rt_->mu);
         p[0].swap(rt_->obj_proto); p[1].swap(rt_->arr_proto); p[2].swap(rt_->fn_proto);
         p[3].swap(rt_->str_proto); p[4].swap(rt_->num_proto); p[5].swap(rt_->bool_proto);
         p[6].swap(rt_->err_proto); p[7].swap(rt_->date_proto); p[8].swap(rt_->regexp_proto);
-        p[9].swap(rt_->enum_proto);
+        p[9].swap(rt_->enum_proto); p[10].swap(rt_->vbarray_proto);
         sp.swap(rt_->sub_protos);
         pthread_mutex_unlock(&rt_->mu);
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 11; i++) {
             if (p[i]) p[i]->ptr->clear_props();
         }
         for (auto &s : sp) {
@@ -19872,8 +24007,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         auto *date_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"Date");
         auto *re_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"RegExp");
         auto *enum_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"Enumerator");
+        auto *vba_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"VBArray");
         if (!obj_proto || !fn_proto || !arr_proto || !str_proto || !num_proto ||
-            !bool_proto || !err_proto || !date_proto || !re_proto || !enum_proto) {
+            !bool_proto || !err_proto || !date_proto || !re_proto || !enum_proto || !vba_proto) {
             if (obj_proto) obj_proto->Release();
             if (fn_proto) fn_proto->Release();
             if (arr_proto) arr_proto->Release();
@@ -19884,6 +24020,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             if (date_proto) date_proto->Release();
             if (re_proto) re_proto->Release();
             if (enum_proto) enum_proto->Release();
+            if (vba_proto) vba_proto->Release();
             return {};
         }
         fn_proto->set_proto(obj_proto);
@@ -19895,6 +24032,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         date_proto->set_proto(obj_proto);
         re_proto->set_proto(obj_proto);
         enum_proto->set_proto(obj_proto);
+        vba_proto->set_proto(obj_proto);
 
         /* Object.prototype methods */
         add_fn(obj_proto, u"toString", JSB_OBJ_TOSTRING, fn_proto, 0);
@@ -19905,10 +24043,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(obj_proto, u"propertyIsEnumerable", JSB_OBJ_PROPISENUM, fn_proto, 1);
 
         /* Function.prototype methods */
+        fn_proto->set_builtin(JSB_NOOP, 0, u"prototype");
         add_fn(fn_proto, u"call", JSB_FN_CALL, fn_proto, 1);
         add_fn(fn_proto, u"apply", JSB_FN_APPLY, fn_proto, 2);
         add_fn(fn_proto, u"toString", JSB_FN_TOSTRING, fn_proto, 0);
-        { VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = 0; fn_proto->set_member(u"length", zv, false, false, false, {}, false); }
 
         /* Array.prototype methods */
         add_fn(arr_proto, u"push", JSB_ARR_PUSH, fn_proto, 1);
@@ -19917,7 +24055,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(arr_proto, u"unshift", JSB_ARR_UNSHIFT, fn_proto, 1);
         add_fn(arr_proto, u"join", JSB_ARR_JOIN, fn_proto, 1);
         add_fn(arr_proto, u"toString", JSB_ARR_TOSTRING, fn_proto, 0);
-        add_fn(arr_proto, u"toLocaleString", JSB_ARR_TOSTRING, fn_proto, 0);
+        add_fn(arr_proto, u"toLocaleString", JSB_ARR_TOLOCALESTR, fn_proto, 0);
         add_fn(arr_proto, u"slice", JSB_ARR_SLICE, fn_proto, 2);
         add_fn(arr_proto, u"splice", JSB_ARR_SPLICE, fn_proto, 2);
         add_fn(arr_proto, u"concat", JSB_ARR_CONCAT, fn_proto, 1);
@@ -19935,7 +24073,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(str_proto, u"lastIndexOf", JSB_STR_LASTINDEXOF, fn_proto, 2);
         add_fn(str_proto, u"substring", JSB_STR_SUBSTRING, fn_proto, 2);
         add_fn(str_proto, u"substr", JSB_STR_SUBSTR, fn_proto, 2);
-        add_fn(str_proto, u"slice", JSB_STR_SLICE, fn_proto, 2);
+        add_fn(str_proto, u"slice", JSB_STR_SLICE, fn_proto, 0);
         add_fn(str_proto, u"split", JSB_STR_SPLIT, fn_proto, 2);
         add_fn(str_proto, u"toLowerCase", JSB_STR_TOLOWER, fn_proto, 0);
         add_fn(str_proto, u"toLocaleLowerCase", JSB_STR_TOLOWER, fn_proto, 0);
@@ -19943,12 +24081,12 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(str_proto, u"toLocaleUpperCase", JSB_STR_TOUPPER, fn_proto, 0);
         add_fn(str_proto, u"trim", JSB_STR_TRIM, fn_proto, 0);
         add_fn(str_proto, u"concat", JSB_STR_CONCAT, fn_proto, 1);
-        add_fn(str_proto, u"replace", JSB_STR_REPLACE, fn_proto, 2);
+        add_fn(str_proto, u"replace", JSB_STR_REPLACE, fn_proto, 1);
         add_fn(str_proto, u"localeCompare", JSB_STR_LOCALECOMPARE, fn_proto, 1);
         add_fn(str_proto, u"toString", JSB_STR_TOSTRING, fn_proto, 0);
         add_fn(str_proto, u"valueOf", JSB_STR_VALUEOF, fn_proto, 0);
         add_fn(str_proto, u"match", JSB_STR_MATCH, fn_proto, 1);
-        add_fn(str_proto, u"search", JSB_STR_SEARCH, fn_proto, 1);
+        add_fn(str_proto, u"search", JSB_STR_SEARCH, fn_proto, 0);
         add_fn(str_proto, u"anchor", JSB_STR_HTML, fn_proto, 1);
         add_fn(str_proto, u"big", JSB_STR_HTML, fn_proto, 0);
         add_fn(str_proto, u"blink", JSB_STR_HTML, fn_proto, 0);
@@ -19964,6 +24102,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(str_proto, u"sup", JSB_STR_HTML, fn_proto, 0);
 
         /* Number / Boolean / Error / Date / RegExp / Enumerator prototypes */
+        { VARIANT zp; tt_VariantInit(&zp); zp.vt = VT_I4; zp.lVal = 0; num_proto->set_prim(zp); }
+        date_proto->set_date_ms(0.0);
         add_fn(num_proto, u"toString", JSB_NUM_TOSTRING, fn_proto, 1);
         add_fn(num_proto, u"valueOf", JSB_NUM_VALUEOF, fn_proto, 0);
         add_fn(num_proto, u"toFixed", JSB_NUM_TOFIXED, fn_proto, 1);
@@ -20044,6 +24184,11 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(enum_proto, u"item", JSB_ENUM_ITEM, fn_proto, 0);
         add_fn(enum_proto, u"moveNext", JSB_ENUM_MOVENEXT, fn_proto, 0);
         add_fn(enum_proto, u"moveFirst", JSB_ENUM_MOVEFIRST, fn_proto, 0);
+        add_fn(vba_proto, u"dimensions", JSB_VBARRAY_DIMS, fn_proto, 0);
+        add_fn(vba_proto, u"lbound", JSB_VBARRAY_LBOUND, fn_proto, 0);
+        add_fn(vba_proto, u"ubound", JSB_VBARRAY_UBOUND, fn_proto, 0);
+        add_fn(vba_proto, u"getItem", JSB_VBARRAY_GETITEM, fn_proto, 1);
+        add_fn(vba_proto, u"toArray", JSB_VBARRAY_TOARRAY, fn_proto, 0);
 
         auto bind_ctor = [&](const std::u16string &nm, int bid, ScriptDispatchObj *proto, int arity = 1) -> ScriptDispatchObj * {
             auto *c = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
@@ -20058,7 +24203,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             return c;
         };
 
-        if (auto *c = bind_ctor(u"Object", JSB_OBJ_CTOR, obj_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"Object", JSB_OBJ_CTOR, obj_proto, 0)) c->Release();
         if (auto *c = bind_ctor(u"Function", JSB_FN_CTOR, fn_proto, 1)) c->Release();
         if (auto *c = bind_ctor(u"Array", JSB_ARR_CTOR, arr_proto, 1)) c->Release();
         if (auto *c = bind_ctor(u"String", JSB_STR_CTOR, str_proto, 1)) {
@@ -20103,11 +24248,20 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             static const char16_t *const statics[] = { u"input", u"$_", u"leftContext", u"$`", u"rightContext", u"$'",
                 u"lastMatch", u"$&", u"lastParen", u"$+", u"$1", u"$2", u"$3", u"$4", u"$5", u"$6", u"$7", u"$8", u"$9" };
             VARIANT ev; tt_VariantInit(&ev); ev.vt = VT_BSTR; ev.bstrVal = alloc_bstr(u"");
-            for (const char16_t *k : statics) c->set_member(k, ev, false, false, false, {}, false);
+            for (const char16_t *k : statics) {
+                c->set_member_force(k, ev, false, false, false, {}, false);
+                c->set_member_flags(k, true, true);
+            }
             tt_VariantClear(&ev);
             c->Release();
         }
-        if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto, 7)) c->Release();
+        if (auto *c = bind_ctor(u"VBArray", JSB_VBARRAY_CTOR, vba_proto, 1)) c->Release();
+        if (auto *ax_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"ActiveXObject")) {
+            ax_proto->set_proto(obj_proto);
+            if (auto *c = bind_ctor(u"ActiveXObject", JSB_ACTIVEX_CTOR, ax_proto, 1)) c->Release();
+            new_subs.push_back(adopt_com(ax_proto));
+        }
 
         /* Math object */
         if (auto *math_obj = new (std::nothrow) ScriptDispatchObj(rt_, u"Math")) {
@@ -20130,20 +24284,30 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             add_fn(math_obj, u"exp", JSB_MATH_EXP, fn_proto, 1);
             add_fn(math_obj, u"log", JSB_MATH_LOG, fn_proto, 1);
             add_fn(math_obj, u"random", JSB_MATH_RANDOM, fn_proto, 0);
-            add_num(math_obj, u"PI", 3.14159265358979323846);
-            add_num(math_obj, u"E", 2.71828182845904523536);
-            add_num(math_obj, u"LN2", 0.69314718055994530942);
-            add_num(math_obj, u"LN10", 2.30258509299404568402);
-            add_num(math_obj, u"LOG2E", 1.44269504088896340736);
-            add_num(math_obj, u"LOG10E", 0.43429448190325182765);
-            add_num(math_obj, u"SQRT2", 1.41421356237309504880);
-            add_num(math_obj, u"SQRT1_2", 0.70710678118654752440);
+            auto add_math_const = [&](const char16_t *nm, double val) {
+                add_num(math_obj, nm, val);
+                math_obj->set_member_flags(nm, true, true);
+            };
+            add_math_const(u"PI", 3.14159265358979323846);
+            add_math_const(u"E", 2.71828182845904523536);
+            add_math_const(u"LN2", 0.69314718055994530942);
+            add_math_const(u"LN10", 2.30258509299404568402);
+            add_math_const(u"LOG2E", 1.44269504088896340736);
+            add_math_const(u"LOG10E", 0.43429448190325182765);
+            add_math_const(u"SQRT2", 1.41421356237309504880);
+            add_math_const(u"SQRT1_2", 0.70710678118654752440);
             VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_DISPATCH; mv.pdispVal = static_cast<IDispatch *>(math_obj);
             gd->set_member(u"Math", mv, false, false, false, {}, false);
             math_obj->Release();
         }
 
-        /* Global functions */
+        /* Global properties & functions */
+        {
+            VARIANT uv; tt_VariantInit(&uv);
+            gd->set_member(u"undefined", uv, false, false, false, {}, false);
+            add_num(gd, u"NaN", NAN);
+            add_num(gd, u"Infinity", INFINITY);
+        }
         add_fn(gd, u"isNaN", JSB_ISNAN, fn_proto, 1);
         add_fn(gd, u"isFinite", JSB_ISFINITE, fn_proto, 1);
         add_fn(gd, u"parseInt", JSB_PARSEINT, fn_proto, 2);
@@ -20159,9 +24323,11 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(gd, u"ScriptEngineMajorVersion", JSB_SCRIPTENGINE_MAJOR, fn_proto, 0);
         add_fn(gd, u"ScriptEngineMinorVersion", JSB_SCRIPTENGINE_MINOR, fn_proto, 0);
         add_fn(gd, u"ScriptEngineBuildVersion", JSB_SCRIPTENGINE_BUILD, fn_proto, 0);
+        add_fn(gd, u"CollectGarbage", JSB_COLLECTGARBAGE, fn_proto, 0);
+        add_fn(gd, u"GetObject", JSB_GETOBJECT, fn_proto, 2);
 
         /* Save prototypes on runtime state (transferring local refs via adopt_com) */
-        ComBox<ScriptDispatchObj> old_p[10];
+        ComBox<ScriptDispatchObj> old_p[11];
         std::vector<ComBox<ScriptDispatchObj>> old_subs;
         pthread_mutex_lock(&rt_->mu);
         old_p[0].swap(rt_->obj_proto); rt_->obj_proto = adopt_com(obj_proto);
@@ -20174,9 +24340,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         old_p[7].swap(rt_->date_proto); rt_->date_proto = adopt_com(date_proto);
         old_p[8].swap(rt_->regexp_proto); rt_->regexp_proto = adopt_com(re_proto);
         old_p[9].swap(rt_->enum_proto); rt_->enum_proto = adopt_com(enum_proto);
+        old_p[10].swap(rt_->vbarray_proto); rt_->vbarray_proto = adopt_com(vba_proto);
         old_subs.swap(rt_->sub_protos); rt_->sub_protos = std::move(new_subs);
         pthread_mutex_unlock(&rt_->mu);
-        for (int i = 0; i < 10; i++) if (old_p[i]) old_p[i]->ptr->clear_props();
+        for (int i = 0; i < 11; i++) if (old_p[i]) old_p[i]->ptr->clear_props();
         for (auto &s : old_subs) if (s) s->ptr->clear_props();
         return next;
     }
@@ -20220,6 +24387,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ComBox<ScriptDispatchObj> gd;
         gd.swap(global_disp_);
         if (gd) gd->ptr->clear_tree();
+        gd.reset();
+        if (rt_ && !rt_->is_vbscript) script_collect_garbage(rt_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -21260,11 +25429,13 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ULONG prev_sl = rt_->cur_start_line;
         ULONG prev_el = rt_->cur_exec_line;
         LONG prev_ec = rt_->cur_exec_col;
+        std::u16string prev_src = std::move(rt_->cur_exec_src);
         DWORD prev_tid = rt_->exec_tid;
         rt_->cur_src_ctx = src_ctx;
         rt_->cur_start_line = start_line;
         rt_->cur_exec_line = 0;
         rt_->cur_exec_col = 0;
+        rt_->cur_exec_src.clear();
         rt_->exec_tid = cur_tid;
         rt_->exec_depth++;
         pthread_mutex_unlock(&rt_->mu);
@@ -21278,16 +25449,32 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             bool is_expr = (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0;
             bool is_global_scope = !detached && (item_name.empty() || gd->ptr->context_item().empty());
-            hr = rt_->is_vbscript ? vbs_validate_compile(rt_, c, is_expr, is_global_scope) : js_validate_compile(rt_, c);
+            std::u16string js_src;
+            if (!rt_->is_vbscript) {
+                std::u16string dec_c;
+                if (rt_->is_encoded) hr = js_decode_encoded_script(c, &dec_c);
+                else dec_c = c;
+                if (SUCCEEDED(hr)) hr = js_preprocess_cc(rt_, dec_c, &js_src);
+                if (SUCCEEDED(hr)) hr = js_validate_compile(rt_, js_src);
+            } else {
+                hr = vbs_validate_compile(rt_, c, is_expr, is_global_scope);
+            }
             if (SUCCEEDED(hr)) {
-                hr = script_eval_block(gd->ptr, rt_, c, is_expr, pvarResult, 0);
+                if (!rt_->is_vbscript) {
+                    pthread_mutex_lock(&rt_->mu);
+                    rt_->cur_exec_src = js_src;
+                    pthread_mutex_unlock(&rt_->mu);
+                }
+                VARIANT *eval_out = (rt_->is_vbscript || is_expr) ? pvarResult : nullptr;
+                hr = script_eval_block(gd->ptr, rt_, rt_->is_vbscript ? c : js_src, is_expr, eval_out, 0);
                 if (FAILED(hr) && !rt_->is_vbscript) {
                     pthread_mutex_lock(&rt_->mu);
                     bool already_raised = (rt_->errors_raised != raised_before);
                     pthread_mutex_unlock(&rt_->mu);
                     if (!already_raised) {
-                        hr = script_raise_error(rt_, hr, u"Microsoft JScript runtime error", true,
-                                                script_hresult_err_name(hr), true);
+                        bool is_js = ((uint32_t)hr & 0xFFFF0000u) == 0x800A0000u;
+                        hr = script_raise_error(rt_, hr, u"Microsoft JScript runtime error", is_js,
+                                                is_js ? script_js_error_desc(rt_, hr) : u"", is_js, {}, 0, is_js ? 0 : (WORD)0x409u);
                     }
                 }
             }
@@ -21299,6 +25486,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         rt_->cur_start_line = prev_sl;
         rt_->cur_exec_line = prev_el;
         rt_->cur_exec_col = prev_ec;
+        rt_->cur_exec_src = std::move(prev_src);
         rt_->exec_depth--;
         rt_->exec_tid = (rt_->exec_depth > 0) ? prev_tid : 0;
         if (rt_->exec_depth <= 0) {
@@ -21418,7 +25606,14 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             rt_->cur_src_ctx = src_ctx;
             rt_->cur_start_line = start_line;
             pthread_mutex_unlock(&rt_->mu);
-            HRESULT hr = rt_->is_vbscript ? vbs_validate_compile(rt_, c, false, false) : js_validate_compile(rt_, c);
+            std::u16string js_q;
+            HRESULT hr = S_OK;
+            if (!rt_->is_vbscript) {
+                hr = js_preprocess_cc(rt_, c, &js_q);
+                if (SUCCEEDED(hr)) hr = js_validate_compile(rt_, js_q);
+            } else {
+                hr = vbs_validate_compile(rt_, c, false, false);
+            }
             pthread_mutex_lock(&rt_->mu);
             rt_->cur_src_ctx = prev_ctx;
             rt_->cur_start_line = prev_sl;
@@ -21447,10 +25642,11 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     }
 
 public:
-    explicit ActiveScriptEngineObj(const char *lang) : lang_name_(tt_ascii_to_u16(lang))
+    explicit ActiveScriptEngineObj(const char *lang, bool encoded = false) : lang_name_(tt_ascii_to_u16(lang))
     {
         rt_ = std::make_shared<ScriptRuntimeState>();
         rt_->is_vbscript = script_ieq(lang_name_, u"VBScript");
+        rt_->is_encoded = encoded;
         rt_->vct = &vct_;
         rt_->vct_refs = &refs_;
         init_global_builtins();
@@ -21684,6 +25880,7 @@ public:
             for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
             dropped_items.clear();
             old_gd.reset();
+            if (!rt_->is_vbscript) script_collect_garbage(rt_);
             next_gd.reset();
             if (old_site) {
                 if (prev_state == 2 /* CONNECTED */) old_site->ptr->OnStateChange(3 /* DISCONNECTED */);
@@ -21725,11 +25922,22 @@ public:
         rt_->interrupt_has_custom_ei = false;
         pthread_mutex_unlock(&rt_->mu);
         if (!notify) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
-        state_ = ss;
+        bool js_defer_state = !rt_->is_vbscript && (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */) && !pending_scripts_.empty();
+        if (!js_defer_state) state_ = ss;
         if (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */)
             to_run.swap(pending_scripts_);
         pthread_mutex_unlock(&mu_);
 
+        if (js_defer_state) {
+            for (const auto &qs : to_run) {
+                exec_script_chunk(qs.code, qs.item_name, qs.flags, nullptr, qs.src_ctx, qs.start_line, qs.detached);
+            }
+            pthread_mutex_lock(&mu_);
+            if (state_ != 4 /* CLOSED */) state_ = ss;
+            pthread_mutex_unlock(&mu_);
+            if (notify) notify->ptr->OnStateChange(ss);
+            return S_OK;
+        }
         if (notify) {
             if (ss == 5 /* INITIALIZED */ && prev_state == 2 /* CONNECTED */)
                 notify->ptr->OnStateChange(3 /* DISCONNECTED */);
@@ -21790,10 +25998,10 @@ public:
         }
         old_items.clear();
         clear_runtime_protos();
-        if (gd) gd->ptr->clear_tree();
+        if (gd && rt_->is_vbscript) gd->ptr->clear_tree();
         if (old) {
             if (prev_state == 2 /* CONNECTED */) old->ptr->OnStateChange(3 /* DISCONNECTED */);
-            if (prev_state == 1 /* STARTED */ || prev_state == 2 || prev_state == 3)
+            if (prev_state == 2 || prev_state == 3 || (rt_->is_vbscript && prev_state == 1 /* STARTED */))
                 old->ptr->OnStateChange(5 /* INITIALIZED */);
             old->ptr->OnStateChange(4 /* CLOSED */);
         }
@@ -29639,7 +33847,16 @@ static HRESULT create_vbscript(const GUID &iid, void **out)
 static HRESULT create_jscript(const GUID &iid, void **out)
 {
     ensure_dll_loaded("jscript.dll");
-    ActiveScriptEngineObj *obj = new (std::nothrow) ActiveScriptEngineObj("JScript");
+    ActiveScriptEngineObj *obj = new (std::nothrow) ActiveScriptEngineObj("JScript", false);
+    if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+static HRESULT create_jscript_encode(const GUID &iid, void **out)
+{
+    ensure_dll_loaded("jscript.dll");
+    ActiveScriptEngineObj *obj = new (std::nothrow) ActiveScriptEngineObj("JScript", true);
     if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
@@ -29731,7 +33948,7 @@ TT_COM_CLASS(vbscript_SubMatches,      CLSID_SubMatches_,        create_vbscript
 /* jscript (3) + jscript9 (1) */
 TT_COM_CLASS(jscript_JScript,          CLSID_JScript_,           create_jscript);
 TT_COM_CLASS(jscript_JScriptAuthor,    CLSID_JScriptAuthor_,     create_jscript);
-TT_COM_CLASS(jscript_JScriptEncode,    CLSID_JScriptEncode_,     create_jscript);
+TT_COM_CLASS(jscript_JScriptEncode,    CLSID_JScriptEncode_,     create_jscript_encode);
 TT_COM_CLASS(jscript9_JScript9,        CLSID_JScript9_,          create_jscript9);
 
 /* msscript.ocx (6) — 32-bit only on Windows 11 */
