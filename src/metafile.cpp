@@ -685,10 +685,6 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
     grow(dc, x, y); grow(dc, x + (int)w - 1, y + (int)h - 1);
     return true;
 }
-void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
-{
-    tt_mf_setdibits_checked(dc, x, y, w, h, sx, sy, start, lines, bits, bih, usage);
-}
 void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx, const RECT *bounds)
 {
     gdi_mf *m = dc->mf; size_t s;

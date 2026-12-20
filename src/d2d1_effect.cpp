@@ -1955,12 +1955,14 @@ public:
         }
         if (n > 65536u) return E_INVALIDARG;
         std::vector<BYTE> tmp(n, 0);
+        BYTE dummy = 0;
+        BYTE *dst = n ? tmp.data() : &dummy;
         HRESULT hr;
         {
             FLock l(dev->factory);
-            hr = PropsT<ID2D1Effect>::GetValue(i, type, tmp.data(), n);
+            hr = PropsT<ID2D1Effect>::GetValue(i, type, dst, n);
         }
-        if (n) memcpy(v, tmp.data(), n);
+        if (n && (SUCCEEDED(hr) || hr == E_INVALIDARG)) memcpy(v, tmp.data(), n);
         return hr;
     }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override

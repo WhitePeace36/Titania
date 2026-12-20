@@ -684,12 +684,13 @@ template <class D, class I> struct AttrT : tt::Com<D, I>, AttrBase {
 template <class T> static HRESULT vec_update(Factory *f, std::vector<T> &v, const T *src, UINT32 n, UINT32 start)
 {
     if (n && !src) return E_INVALIDARG;
-    if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+    if (n > MAX_ITEMS) return E_OUTOFMEMORY;
     if (n && !tt_mem_readable(src, (size_t)n * sizeof(T))) return E_INVALIDARG;
     std::vector<T> tmp(n);
     if (n) memcpy(tmp.data(), src, (size_t)n * sizeof(T));
     FLock l(f);
     if (start > v.size()) return E_INVALIDARG;
+    if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
     if ((size_t)start + n > v.size()) v.resize((size_t)start + n);
     if (n) memcpy(v.data() + start, tmp.data(), (size_t)n * sizeof(T));
     return S_OK;
@@ -760,7 +761,7 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     HRESULT WINAPI UpdateDashesL(const D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override
     {
         if (n && !d) return E_INVALIDARG;
-        if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (n && !tt_mem_readable(d, (size_t)n * sizeof *d)) return E_INVALIDARG;
         std::vector<D2D1_SVG_LENGTH> in(n);
         if (n) memcpy(in.data(), d, (size_t)n * sizeof *d);
@@ -768,6 +769,7 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
             if (!(in[i].value >= 0) || !isfinite(in[i].value) || in[i].units > 1) return E_INVALIDARG;
         FLock l(life->f);
         if (start > val.size()) return E_INVALIDARG;
+        if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
         if ((size_t)start + n > val.size()) val.resize((size_t)start + n);
         if (n) memcpy(val.data() + start, in.data(), (size_t)n * sizeof *d);
         return S_OK;
@@ -817,13 +819,14 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
     HRESULT WINAPI UpdateCommands(const UINT32 *c, UINT32 n, UINT32 start) override
     {
         if (n && !c) return E_INVALIDARG;
-        if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (n && !tt_mem_readable(c, (size_t)n * sizeof *c)) return E_INVALIDARG;
         std::vector<UINT32> in(n);
         if (n) memcpy(in.data(), c, (size_t)n * sizeof *c);
         for (UINT32 i = 0; i < n; i++) if (in[i] > CMD_MAX) return E_INVALIDARG;
         FLock l(life->f);
         if (start > val.c.size()) return E_INVALIDARG;
+        if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
         if ((size_t)start + n > val.c.size()) val.c.resize((size_t)start + n);
         if (n) memcpy(val.c.data() + start, in.data(), (size_t)n * sizeof *c);
         return S_OK;

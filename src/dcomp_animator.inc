@@ -98,12 +98,15 @@ bool animator_switch(Target *t)
     {
         Lock l;
         if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
-        t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
-        pthread_cond_broadcast(&idle_cv);
     }
     rel(chain);
     if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
     rel(dev);
+    {
+        Lock l;
+        t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
+        pthread_cond_broadcast(&idle_cv);
+    }
     return true;
 }
 /* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */

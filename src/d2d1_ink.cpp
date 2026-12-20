@@ -120,8 +120,8 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
     HRESULT WINAPI AddSegments(const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
         if (!n) return S_OK;
-        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         std::vector<D2D1_INK_BEZIER_SEGMENT> tmp(n);
         memcpy(tmp.data(), s, (size_t)n * sizeof *s);
         FLock l(factory);
@@ -372,25 +372,12 @@ struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
         return (!dst || readable(dst, n, ds, sizeof *dst)) && (!src || readable(src, n, ss, sizeof *src)) &&
                (!col || readable(col, n, cs, sizeof *col)) && (!xf || readable(xf, n, xs, sizeof *xf));
     }
-    /* the given arrays into sprites [at, at + n) */
-    void put(size_t at, UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
-             UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs)
-    {
-        for (size_t i = 0; i < n; i++) {
-            Sprite &s = sprites[at + i];
-            /* memcpy: the application's strides need not keep the alignment */
-            if (dst) memcpy(&s.dst, (const BYTE *)dst + i * ds, sizeof s.dst);
-            if (src) memcpy(&s.src, (const BYTE *)src + i * ss, sizeof s.src);
-            if (col) memcpy(&s.color, (const BYTE *)col + i * cs, sizeof s.color);
-            if (xf) memcpy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf);
-        }
-    }
     HRESULT WINAPI AddSprites(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
                               UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
         if (!n || !dst) return S_OK;
-        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         std::vector<Sprite> tmp(n, Sprite{ {}, SPRITE_WHOLE, { 1, 1, 1, 1 }, IDENTITY });
         for (size_t i = 0; i < n; i++) {
             Sprite &s = tmp[i];

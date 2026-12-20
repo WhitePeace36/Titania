@@ -5523,13 +5523,13 @@ TT_COM_CLASS(VirtualDesktopManager, CLSID_VirtualDesktopManager_, create_virtual
  * STARTF_TITLEISAPPID (0x1000) | 0x4000 in WindowFlags, matching Windows' shell32/shcore. */
 static pthread_mutex_t appid_lock = PTHREAD_MUTEX_INITIALIZER;
 static WCHAR *explicit_appid_owned;
-static RTL_USER_PROCESS_PARAMETERS *process_params(void)
+static RTL_USER_PROCESS_PARAMETERS *process_params(bool need_write = false)
 {
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
     if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return nullptr;
     RTL_USER_PROCESS_PARAMETERS *p = nullptr;
     memcpy(&p, peb + PEB_ProcessParameters, sizeof p);
-    if (!p || !tt_mem_readable(p, sizeof *p)) return nullptr;
+    if (!p || !(need_write ? tt_mem_writable(p, sizeof *p) : tt_mem_readable(p, sizeof *p))) return nullptr;
     return p;
 }
 static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id)
@@ -5543,7 +5543,7 @@ static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id
     pthread_mutex_lock(&appid_lock);
     WCHAR *old = explicit_appid_owned;
     explicit_appid_owned = copy;
-    if (RTL_USER_PROCESS_PARAMETERS *p = process_params()) {
+    if (RTL_USER_PROCESS_PARAMETERS *p = process_params(true)) {
         p->WindowTitle.Buffer = copy;
         p->WindowTitle.Length = (USHORT)(n * sizeof(WCHAR));
         p->WindowTitle.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));

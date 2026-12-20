@@ -4,6 +4,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d2d1_1.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -570,11 +571,166 @@ static void test_d2d1_lock_probes(void)
 
         GUID fake = { 1, 2, 3, { 4, 5, 6, 7, 8, 9, 10, 11 } };
         CHECK(GetProps(fac, &fake, (void **)noacc) == E_POINTER, "GetEffectProperties(noaccess out)");
+
+        /* Headless WIC render target -> ID2D1DeviceContext5: SVG start > v.size() & CustomEffect::GetValue(n=0 / fail) */
+        HMODULE ole = LoadLibraryA("ole32.dll");
+        if (ole) {
+            typedef HRESULT (WINAPI *pCoInit)(void *, DWORD);
+            typedef HRESULT (WINAPI *pCoCreate)(const GUID *, void *, DWORD, const GUID *, void **);
+            typedef HRESULT (WINAPI *pQI)(void *, const GUID *, void **);
+            pCoInit ci = (pCoInit)GetProcAddress(ole, "CoInitializeEx");
+            pCoCreate cc = (pCoCreate)GetProcAddress(ole, "CoCreateInstance");
+            if (ci) ci(NULL, 0);
+            static const GUID CLSID_WIC_ = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+            static const GUID IID_WIC_   = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+            static const GUID PF_PBGRA_  = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10 } };
+            static const GUID IID_DC5_   = { 0x7836d248, 0x68cc, 0x4df6, { 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
+            void *wf = NULL;
+            if (cc && SUCCEEDED(cc(&CLSID_WIC_, NULL, 1, &IID_WIC_, &wf)) && wf) {
+                void **wvt = *(void ***)wf;
+                /* IWICImagingFactory::CreateBitmap is slot 17 */
+                typedef HRESULT (WINAPI *pCreateBmp)(void *, UINT, UINT, const GUID *, UINT, void **);
+                void *wb = NULL;
+                if (SUCCEEDED(((pCreateBmp)wvt[17])(wf, 16, 16, &PF_PBGRA_, 2 /* WICBitmapCacheOnLoad */, &wb)) && wb) {
+                    /* ID2D1Factory::CreateWicBitmapRenderTarget is slot 13 */
+                    typedef HRESULT (WINAPI *pCreateWicRT)(void *, void *, const D2D1_RENDER_TARGET_PROPERTIES *, void **);
+                    D2D1_RENDER_TARGET_PROPERTIES rp;
+                    memset(&rp, 0, sizeof(rp));
+                    rp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    rp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+                    void *rt = NULL;
+                    if (SUCCEEDED(((pCreateWicRT)vt[13])(fac, wb, &rp, &rt)) && rt) {
+                        void **rvt = *(void ***)rt;
+                        void *dc5 = NULL;
+                        if (SUCCEEDED(((pQI)rvt[0])(rt, &IID_DC5_, &dc5)) && dc5) {
+                            void **dcvt = *(void ***)dc5;
+                            int dc_base = (int)(sizeof(ID2D1DeviceContextVtbl) / sizeof(void *));
+                            /* 1) SVG: start > v.size() must return E_INVALIDARG (even when start + n > MAX_ITEMS) */
+                            typedef HRESULT (WINAPI *pCreateSvg)(void *, void *, D2D1_SIZE_F, void **);
+                            D2D1_SIZE_F vp = { 16.0f, 16.0f };
+                            void *doc = NULL;
+                            HRESULT shr = ((pCreateSvg)dcvt[dc_base + 23])(dc5, NULL, vp, &doc);
+                            CHECK(SUCCEEDED(shr) && doc != NULL, "CreateSvgDocument headless hr=0x%lx", (unsigned long)shr);
+                            if (SUCCEEDED(shr) && doc) {
+                                void **svt = *(void ***)doc;
+                                typedef HRESULT (WINAPI *pMakeArr)(void *, const void *, UINT32, void **);
+                                typedef HRESULT (WINAPI *pMakePath)(void *, const FLOAT *, UINT32, const UINT32 *, UINT32, void **);
+                                typedef HRESULT (WINAPI *pUpd)(void *, const void *, UINT32, UINT32);
+                                struct { FLOAT v; UINT32 u; } dl = { 2.0f, 0 };
+                                void *da = NULL, *pc = NULL, *pd = NULL;
+                                if (SUCCEEDED(((pMakeArr)svt[12])(doc, NULL, 0, &da)) && da) {
+                                    void **avt = *(void ***)da;
+                                    CHECK(((pUpd)avt[7])(da, &dl, 1, 0x10000000u) == E_INVALIDARG, "SVG UpdateDashesL(start > size) E_INVALIDARG");
+                                    CHECK(((pUpd)avt[7])(da, &dl, 1, 1) == E_INVALIDARG, "SVG UpdateDashesL(start=1 > 0) E_INVALIDARG");
+                                    ((pRel)avt[2])(da);
+                                }
+                                D2D1_POINT_2F pt = { 1.0f, 2.0f };
+                                if (SUCCEEDED(((pMakeArr)svt[13])(doc, NULL, 0, &pc)) && pc) {
+                                    void **pvt = *(void ***)pc;
+                                    CHECK(((pUpd)pvt[7])(pc, &pt, 1, 0x10000000u) == E_INVALIDARG, "SVG UpdatePoints(start > size) E_INVALIDARG");
+                                    CHECK(((pUpd)pvt[7])(pc, &pt, 1, 1) == E_INVALIDARG, "SVG UpdatePoints(start=1 > 0) E_INVALIDARG");
+                                    ((pRel)pvt[2])(pc);
+                                }
+                                UINT32 cmd = 0;
+                                if (SUCCEEDED(((pMakePath)svt[14])(doc, NULL, 0, NULL, 0, &pd)) && pd) {
+                                    void **pdt = *(void ***)pd;
+                                    CHECK(((pUpd)pdt[11])(pd, &cmd, 1, 0x10000000u) == E_INVALIDARG, "SVG UpdateCommands(start > size) E_INVALIDARG");
+                                    ((pRel)pdt[2])(pd);
+                                }
+                                ((pRel)svt[2])(doc);
+                            }
+
+                            /* 2) CustomEffect::GetValue(n=0) & failed GetValue must not clobber output buffer */
+                            static const GUID CLSID_FX1377_ = { 0x1377a001, 0x1377, 0x4377, { 0x80, 0x01, 0x13, 0x77, 0x00, 0x00, 0x00, 0x01 } };
+                            typedef HRESULT (WINAPI *pRegStr)(void *, const GUID *, const WCHAR *, const void *, UINT32, void *);
+                            typedef HRESULT (WINAPI *pUnreg)(void *, const GUID *);
+                            typedef HRESULT (WINAPI *pCreateFx)(void *, const GUID *, void **);
+                            typedef HRESULT (WINAPI *pGetVal)(void *, UINT32, UINT32, BYTE *, UINT32);
+                            extern HRESULT WINAPI fx1377_factory(void **out);
+                            static const WCHAR fx_xml[] =
+                                L"<?xml version='1.0'?><Effect>"
+                                L"<Property name='DisplayName' type='string' value='FX1377'/>"
+                                L"<Property name='Author' type='string' value='TT'/>"
+                                L"<Property name='Category' type='string' value='Test'/>"
+                                L"<Property name='Description' type='string' value='Test'/>"
+                                L"<Inputs/></Effect>";
+                            HRESULT rhr = ((pRegStr)vt[23])(fac, &CLSID_FX1377_, fx_xml, NULL, 0, (void *)fx1377_factory);
+                            CHECK(SUCCEEDED(rhr), "RegisterEffectFromString hr=0x%lx", (unsigned long)rhr);
+                            if (SUCCEEDED(rhr)) {
+                                int rt_base = (int)(sizeof(ID2D1RenderTargetVtbl) / sizeof(void *));
+                                void *fx = NULL;
+                                HRESULT fhr = ((pCreateFx)dcvt[rt_base + 6])(dc5, &CLSID_FX1377_, &fx);
+                                CHECK(SUCCEEDED(fhr) && fx != NULL, "CreateEffect(custom) hr=0x%lx", (unsigned long)fhr);
+                                if (SUCCEEDED(fhr) && fx) {
+                                    void **fxvt = *(void ***)fx;
+                                    /* ID2D1Properties::GetValue is slot 11 */
+                                    BYTE dummy = 0xEE;
+                                    HRESULT g0 = ((pGetVal)fxvt[11])(fx, 0x80000001u /* D2D1_PROPERTY_DISPLAYNAME */, 0, &dummy, 0);
+                                    CHECK(g0 == (HRESULT)0x8007007Au /* D2DERR_INSUFFICIENT_BUFFER */ && dummy == 0xEE,
+                                          "CustomEffect::GetValue(n=0) insufficient buffer hr=0x%lx", (unsigned long)g0);
+                                    BYTE sent[4] = { 0x5A, 0xA5, 0x3C, 0xC3 };
+                                    HRESULT gbad = ((pGetVal)fxvt[11])(fx, 0x8000FFFFu, 0, sent, 4);
+                                    CHECK(gbad == (HRESULT)0x88990029u /* D2DERR_INVALID_PROPERTY */,
+                                          "CustomEffect::GetValue(invalid prop) hr=0x%lx", (unsigned long)gbad);
+                                    CHECK(sent[0] == 0x5A && sent[1] == 0xA5 && sent[2] == 0x3C && sent[3] == 0xC3,
+                                          "CustomEffect::GetValue(invalid prop) did not clobber out buffer");
+                                    ((pRel)fxvt[2])(fx);
+                                }
+                                ((pUnreg)vt[24])(fac, &CLSID_FX1377_);
+                            }
+                            ((pRel)dcvt[2])(dc5);
+                        }
+                        ((pRel)rvt[2])(rt);
+                    }
+                    void **bvt = *(void ***)wb;
+                    ((pRel)bvt[2])(wb);
+                }
+                ((pRel)wvt[2])(wf);
+            }
+            FreeLibrary(ole);
+        }
         VirtualFree(ro, 0, MEM_RELEASE);
         VirtualFree(noacc, 0, MEM_RELEASE);
         ((pRel)vt[2])(fac);
     }
     FreeLibrary(d2d);
+}
+
+/* Minimal ID2D1EffectImpl for CustomEffect::GetValue regression test */
+typedef struct { void **vtbl; LONG refs; } Fx1377Impl;
+static HRESULT WINAPI fx1377_qi(void *self, const GUID *iid, void **out)
+{
+    static const GUID IID_IUnk_ = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID IID_Impl_ = { 0xa248fd3f, 0x3e6c, 0x4e63, { 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9 } };
+    if (!out) return E_POINTER;
+    if (memcmp(iid, &IID_IUnk_, 16) == 0 || memcmp(iid, &IID_Impl_, 16) == 0) {
+        InterlockedIncrement(&((Fx1377Impl *)self)->refs);
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fx1377_addref(void *self) { return (ULONG)InterlockedIncrement(&((Fx1377Impl *)self)->refs); }
+static ULONG WINAPI fx1377_release(void *self)
+{
+    LONG r = InterlockedDecrement(&((Fx1377Impl *)self)->refs);
+    if (r == 0) free(self);
+    return (ULONG)r;
+}
+static HRESULT WINAPI fx1377_init(void *s, void *ctx, void *g) { (void)s; (void)ctx; (void)g; return S_OK; }
+static HRESULT WINAPI fx1377_prep(void *s, UINT32 t) { (void)s; (void)t; return S_OK; }
+static HRESULT WINAPI fx1377_setg(void *s, void *g) { (void)s; (void)g; return S_OK; }
+static void *fx1377_vtbl[6] = { (void *)fx1377_qi, (void *)fx1377_addref, (void *)fx1377_release,
+                                (void *)fx1377_init, (void *)fx1377_prep, (void *)fx1377_setg };
+HRESULT WINAPI fx1377_factory(void **out)
+{
+    Fx1377Impl *p = (Fx1377Impl *)malloc(sizeof(*p));
+    if (!p) return E_OUTOFMEMORY;
+    p->vtbl = fx1377_vtbl;
+    p->refs = 1;
+    *out = p;
+    return S_OK;
 }
 
 /* ---- 7. DWrite, WIC, OLEAUT32, PropSys, ShellLink lock-held guest pointer probes ---- */
@@ -732,32 +888,78 @@ static void test_misc_siblings(void)
     void *noacc = alloc_noaccess_page();
     void *ro = alloc_ro_page_with_dword(0);
 
-    /* LZRead with read-only buffer -> LZERROR_BADVALUE (-5), no fault under slots_lock */
+    /* LZRead: invalid handle precedence + RO buffer + chunked read > 8192 bytes */
     HMODULE lz = LoadLibraryA("lz32.dll");
     if (lz) {
         typedef int (WINAPI *pLZRead)(int, char *, int);
+        typedef int (WINAPI *pLZOpenA)(char *, OFSTRUCT *, WORD);
+        typedef void (WINAPI *pLZClose)(int);
         pLZRead lz_read = (pLZRead)GetProcAddress(lz, "LZRead");
+        pLZOpenA lz_open = (pLZOpenA)GetProcAddress(lz, "LZOpenFileA");
+        pLZClose lz_close = (pLZClose)GetProcAddress(lz, "LZClose");
         CHECK(lz_read != NULL, "LZRead export");
         if (lz_read) {
+            CHECK(lz_read(-1, NULL, 10) == -1 /* LZERROR_BADINHANDLE */, "LZRead(-1, NULL, 10) == LZERROR_BADINHANDLE");
             int r = lz_read(0, (char *)ro, 16);
             CHECK(r == -7 /* LZERROR_BADVALUE */, "LZRead(ro) got %d", r);
+            if (lz_open && lz_close) {
+                char tmpdir[MAX_PATH], tmpfile[MAX_PATH];
+                if (GetTempPathA(MAX_PATH, tmpdir) && GetTempFileNameA(tmpdir, "lz7", 0, tmpfile)) {
+                    HANDLE hf = CreateFileA(tmpfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        enum { BIG_N = 20000 };
+                        BYTE *src = (BYTE *)malloc(BIG_N);
+                        BYTE *dst = (BYTE *)calloc(1, BIG_N);
+                        if (src && dst) {
+                            for (int i = 0; i < BIG_N; i++) src[i] = (BYTE)((i * 37 + 11) & 0xFF);
+                            DWORD wr = 0;
+                            WriteFile(hf, src, BIG_N, &wr, NULL);
+                            CloseHandle(hf);
+                            OFSTRUCT ofs;
+                            memset(&ofs, 0, sizeof(ofs));
+                            int lh = lz_open(tmpfile, &ofs, OF_READ);
+                            CHECK(lh >= 0, "LZOpenFileA lh=%d", lh);
+                            if (lh >= 0) {
+                                int got = lz_read(lh, (char *)dst, BIG_N);
+                                CHECK(got == BIG_N && memcmp(src, dst, BIG_N) == 0, "LZRead chunked 20000 bytes got=%d", got);
+                                lz_close(lh);
+                            }
+                        } else {
+                            CloseHandle(hf);
+                        }
+                        free(src);
+                        free(dst);
+                    }
+                    DeleteFileA(tmpfile);
+                }
+            }
         }
         FreeLibrary(lz);
     }
 
-    /* SetupDefaultQueueCallbackA SPFILENOTIFY_NEEDMEDIA with NULL p1/p2 and NULL SourcePath */
+    /* SetupDefaultQueueCallbackA/W SPFILENOTIFY_NEEDMEDIA with NULL & unmapped SourcePath */
     HMODULE sa = LoadLibraryA("setupapi.dll");
     if (sa) {
-        typedef UINT (WINAPI *pDefCbA)(void *, UINT, UINT_PTR, UINT_PTR);
-        pDefCbA cbA = (pDefCbA)GetProcAddress(sa, "SetupDefaultQueueCallbackA");
-        CHECK(cbA != NULL, "SetupDefaultQueueCallbackA export");
+        typedef UINT (WINAPI *pDefCb)(void *, UINT, UINT_PTR, UINT_PTR);
+        pDefCb cbA = (pDefCb)GetProcAddress(sa, "SetupDefaultQueueCallbackA");
+        pDefCb cbW = (pDefCb)GetProcAddress(sa, "SetupDefaultQueueCallbackW");
+        CHECK(cbA != NULL && cbW != NULL, "SetupDefaultQueueCallbackA/W exports");
         if (cbA) {
             CHECK(cbA(NULL, 14 /* SPFILENOTIFY_NEEDMEDIA */, 0, 0) == 1 /* FILEOP_DOIT */,
                   "SetupDefaultQueueCallbackA(NEEDMEDIA, NULL, NULL)");
-            struct { const char *a, *b, *src, *d; DWORD f; } m = { NULL, NULL, NULL, NULL, 0 };
+            struct { const char *res, *tag, *desc, *src, *file; DWORD f; } m = { NULL, NULL, NULL, NULL, NULL, 0 };
             char out[MAX_PATH] = "orig";
             CHECK(cbA(NULL, 14, (UINT_PTR)&m, (UINT_PTR)out) == 1,
                   "SetupDefaultQueueCallbackA(NEEDMEDIA, SourcePath=NULL)");
+        }
+        if (cbW) {
+            struct { const WCHAR *res, *tag, *desc, *src, *file; DWORD f; } mw = { NULL, NULL, NULL, (const WCHAR *)noacc, NULL, 0 };
+            WCHAR wout[MAX_PATH] = L"keep";
+            CHECK(cbW(NULL, 14, (UINT_PTR)&mw, (UINT_PTR)wout) == 1 && wcscmp(wout, L"keep") == 0,
+                  "SetupDefaultQueueCallbackW(NEEDMEDIA, SourcePath=noaccess)");
+            mw.src = NULL;
+            CHECK(cbW(NULL, 14, (UINT_PTR)&mw, (UINT_PTR)wout) == 1 && wout[0] == 0,
+                  "SetupDefaultQueueCallbackW(NEEDMEDIA, SourcePath=NULL)");
         }
         FreeLibrary(sa);
     }

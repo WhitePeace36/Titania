@@ -306,15 +306,26 @@ static WINAPI void tt_LZClose(int h)
 }
 static WINAPI int tt_LZRead(int h, char *buf, int n)
 {
+    if (h < 0) return LZERROR_BADINHANDLE;
     if (n < 0) return LZERROR_BADVALUE;
-    if (n > 0 && (!buf || !tt_mem_writable(buf, (size_t)n))) return LZERROR_BADVALUE;
-    char *tmp = n > 0 ? (char *)malloc((size_t)n) : nullptr;
-    if (n > 0 && !tmp) return LZERROR_READ;
-    int r;
-    { LZLock g; r = lz_read(h, tmp, n); }
-    if (r > 0) memcpy(buf, tmp, (size_t)r);
-    free(tmp);
-    return r;
+    if (n == 0) { LZLock g; return lz_read(h, nullptr, 0); }
+    if (!buf || !tt_mem_writable(buf, (size_t)n)) return LZERROR_BADVALUE;
+    static constexpr int CHUNK = 8192;
+    char tmp[CHUNK];
+    int total = 0;
+    while (total < n) {
+        int want = n - total;
+        if (want > CHUNK) want = CHUNK;
+        int r;
+        { LZLock g; r = lz_read(h, tmp, want); }
+        if (r < 0) return total > 0 ? total : r;
+        if (r > 0) {
+            memcpy(buf + total, tmp, (size_t)r);
+            total += r;
+        }
+        if (r < want) break;
+    }
+    return total;
 }
 static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
 {

@@ -2170,9 +2170,14 @@ UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
             if (wide) {
                 const SOURCE_MEDIA_W *m = (const SOURCE_MEDIA_W *)p1;
                 if (tt_mem_readable(m, sizeof *m)) {
-                    ustr s = wz(m->SourcePath);
-                    if (s.size() < MAX_PATH_ && tt_mem_writable((WCHAR *)p2, (s.size() + 1) * 2))
-                        memcpy((WCHAR *)p2, s.c_str(), (s.size() + 1) * 2);
+                    if (m->SourcePath) {
+                        size_t len = 0;
+                        if (tt_safe_cwcsnlen(m->SourcePath, MAX_PATH_, &len) && len < MAX_PATH_ && tt_mem_writable((WCHAR *)p2, (len + 1) * 2))
+                            memcpy((WCHAR *)p2, m->SourcePath, (len + 1) * 2);
+                    } else if (tt_mem_writable((WCHAR *)p2, 2)) {
+                        WCHAR z = 0;
+                        memcpy((WCHAR *)p2, &z, 2);
+                    }
                 }
             } else {
                 const SOURCE_MEDIA_A *m = (const SOURCE_MEDIA_A *)p1;
