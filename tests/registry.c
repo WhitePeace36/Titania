@@ -2627,16 +2627,16 @@ static void test_keys_588b(void)
 
     /* L7: RtlpNtCreateKey and RtlCreateRegistryKey require existing parent keys */
     {
-        LONG (WINAPI *rtlp_create)(HANDLE *, DWORD, OA588 *, ULONG, US588 *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "RtlpNtCreateKey");
+        LONG (WINAPI *rtlp_create)(HANDLE *, DWORD, OA588 *, ULONG, US588 *, ULONG *) = (void *)GetProcAddress(nt, "RtlpNtCreateKey");
         LONG (WINAPI *rtl_create)(ULONG, WCHAR *) = (void *)GetProcAddress(nt, "RtlCreateRegistryKey");
         if (rtlp_create) {
             oa.root = k; oa.attrs = 0x40;
             NAME("noparent7\\leaf");
-            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
+            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, NULL);
             CHECK(r == (LONG)0xC0000034 && !h, "RtlpNtCreateKey missing parent %lx", r);
             CHECK(RegOpenKeyW(k, L"noparent7", &k2) == ERROR_FILE_NOT_FOUND, "RtlpNtCreateKey did not create parent");
             NAME("rtlleaf7");
-            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
+            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, NULL);
             CHECK(r == 0 && h, "RtlpNtCreateKey existing parent %lx", r);
             if (h) CloseHandle(h);
             RegDeleteKeyW(k, L"rtlleaf7");

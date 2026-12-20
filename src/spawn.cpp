@@ -20,6 +20,8 @@
 #include "console_session.h"
 #include "proclist.h"
 #include "display.h"
+#include "fingerprint.h"
+#include "util/filetime.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -28,12 +30,14 @@
 #include <sys/epoll.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <linux/futex.h>
 #include <unistd.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 
@@ -182,10 +186,58 @@ static uint8_t probe_pe_wow64(const std::string &path)
 namespace {
 std::vector<tt_object *> process_objects;   /* process_objects_lock */
 pthread_mutex_t process_objects_lock = PTHREAD_MUTEX_INITIALIZER;
+struct proc_times_rec {
+    uint64_t create_ft = 0;
+    uint64_t exit_ft = 0;
+    uint64_t kernel_100ns = 0;
+    uint64_t user_100ns = 0;
+};
+pthread_mutex_t proc_times_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const tt_object *, proc_times_rec> proc_times_map;
+
+bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return false;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')');
+    if (!p || !p[1]) return false;
+    unsigned long long ut = 0, st = 0, start_ticks = 0;
+    if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d %*d %*d %llu",
+               &ut, &st, &start_ticks) != 3)
+        return false;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    if (ut_100ns) *ut_100ns = ut * 10000000ull / (unsigned long long)hz;
+    if (kt_100ns) *kt_100ns = st * 10000000ull / (unsigned long long)hz;
+    if (create_ft) {
+        struct timespec now, boot;
+        clock_gettime(CLOCK_REALTIME, &now);
+        clock_gettime(CLOCK_BOOTTIME, &boot);
+        uint64_t real_ft = tt_unix_timespec_to_ft100(now);
+        uint64_t up_100ns = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100ull;
+        uint64_t start_100ns = start_ticks * 10000000ull / (unsigned long long)hz;
+        *create_ft = real_ft >= up_100ns ? real_ft - up_100ns + start_100ns : start_100ns;
+    }
+    return true;
+}
+
 tt_object *process_object(pid_t pid)
 {
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);   /* NULL: out of memory */
-    if (o) { o->u.process.pid = pid; o->u.process.pidfd = -1; }
+    if (o) {
+        o->u.process.pid = pid;
+        o->u.process.pidfd = -1;
+        uint64_t cft = 0, ut = 0, kt = 0;
+        if (!read_pid_stat_times(pid, &ut, &kt, &cft)) cft = tt_now_ft100();
+        tt::ScopedLock lk(proc_times_lock);
+        proc_times_map[o] = { cft, 0, kt, ut };
+    }
     return o;
 }
 /* once everything about it is set: from here on find_process gives it to other threads (bug: they got a host process's before `host` was set) */
@@ -1057,9 +1109,12 @@ static void process_finish(tt_object *o, bool from_monitor)
         tt_object_release(o);
         return;
     }
+    uint64_t stat_ut = 0, stat_kt = 0, stat_cft = 0;
+    bool have_stat = read_pid_stat_times(o->u.process.pid, &stat_ut, &stat_kt, &stat_cft);
     siginfo_t si = {};
+    struct rusage ru = {};
     int wr;
-    do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG); } while (wr < 0 && errno == EINTR);
+    do { wr = (int)syscall(SYS_waitid, (idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG, &ru); } while (wr < 0 && errno == EINTR);
     bool woke_reap = false;
     if (wr == 0 && si.si_pid == 0) {
         /* pidfd is already POLLIN (dying multi-threaded child whose sibling threads are still tearing
@@ -1068,7 +1123,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         o->u.process.reaping = true;
         woke_reap = true;
         tt_obj_unlock(o);
-        do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED); } while (wr < 0 && errno == EINTR);
+        do { wr = (int)syscall(SYS_waitid, (idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED, &ru); } while (wr < 0 && errno == EINTR);
         tt_obj_lock(o);
         o->u.process.reaping = false;
         if (o->u.process.exited) {
@@ -1081,6 +1136,22 @@ static void process_finish(tt_object *o, bool from_monitor)
     }
     bool have = wr == 0 && si.si_pid != 0;
     DWORD code = exit_code_of(o, &si, have);
+    {
+        uint64_t exit_ft = tt_now_ft100();
+        uint64_t ru_ut = (uint64_t)ru.ru_utime.tv_sec * 10000000ull + (uint64_t)ru.ru_utime.tv_usec * 10ull;
+        uint64_t ru_kt = (uint64_t)ru.ru_stime.tv_sec * 10000000ull + (uint64_t)ru.ru_stime.tv_usec * 10ull;
+        tt::ScopedLock lk(proc_times_lock);
+        proc_times_rec &rec = proc_times_map[o];
+        if (!rec.create_ft) rec.create_ft = have_stat && stat_cft ? stat_cft : exit_ft;
+        rec.exit_ft = exit_ft >= rec.create_ft ? exit_ft : rec.create_ft;
+        if (have) {
+            rec.user_100ns = ru_ut >= stat_ut ? ru_ut : stat_ut;
+            rec.kernel_100ns = ru_kt >= stat_kt ? ru_kt : stat_kt;
+        } else if (have_stat) {
+            if (stat_ut > rec.user_100ns) rec.user_100ns = stat_ut;
+            if (stat_kt > rec.kernel_100ns) rec.kernel_100ns = stat_kt;
+        }
+    }
     o->u.process.status = code;
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
     if (woke_reap) __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
@@ -1140,11 +1211,48 @@ static void monitor_add_thread(tt_object *t)
     }
 }
 
+void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns)
+{
+    if (!o) return;
+    tt::ScopedLock lk(proc_times_lock);
+    proc_times_rec &rec = proc_times_map[o];
+    if (create_ft && !rec.create_ft) rec.create_ft = create_ft;
+    if (kernel_100ns > rec.kernel_100ns) rec.kernel_100ns = kernel_100ns;
+    if (user_100ns > rec.user_100ns) rec.user_100ns = user_100ns;
+}
+
+bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns)
+{
+    if (!o) return false;
+    tt_spawn_sync_obj(o);
+    bool exited = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE);
+    tt::ScopedLock lk(proc_times_lock);
+    auto it = proc_times_map.find(o);
+    if (it == proc_times_map.end()) {
+        if (!exited) return false;
+        uint64_t now = tt_now_ft100();
+        if (create_ft) *create_ft = now;
+        if (exit_ft) *exit_ft = now;
+        if (kernel_100ns) *kernel_100ns = 0;
+        if (user_100ns) *user_100ns = 0;
+        return true;
+    }
+    if (create_ft) *create_ft = it->second.create_ft;
+    if (exit_ft) *exit_ft = exited ? (it->second.exit_ft ? it->second.exit_ft : tt_now_ft100()) : 0;
+    if (kernel_100ns) *kernel_100ns = it->second.kernel_100ns;
+    if (user_100ns) *user_100ns = it->second.user_100ns;
+    return exited;
+}
+
 void tt_process_object_destroy(tt_object *o)
 {
     {
         tt::ScopedLock l(process_objects_lock);
         for (tt_object *&p : process_objects) if (p == o) { p = process_objects.back(); process_objects.pop_back(); break; }
+    }
+    {
+        tt::ScopedLock lk(proc_times_lock);
+        proc_times_map.erase(o);
     }
     free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
@@ -4225,19 +4333,10 @@ NTSTATUS nt_image_path_to_win32(const ws &in, ws &out)
         else if (istarts_ascii(n, "\\GLOBAL??\\")) { n = n.substr(10); had_nt_prefix = true; }
         else if (istarts_ascii(n, "\\Device\\HarddiskVolume")) {
             size_t pos = 22, end = pos;
-            unsigned long vol = 0;
-            while (end < n.size() && n[end] >= u'0' && n[end] <= u'9') {
-                vol = vol * 10 + (unsigned long)(n[end] - u'0');
-                if (vol > 100) return UP_OBJECT_PATH_NOT_FOUND;
-                end++;
-            }
-            if (end == pos || (end < n.size() && n[end] != u'\\')) return UP_OBJECT_PATH_NOT_FOUND;
-            char16_t drive = 0;
-            if (vol == 1) drive = u'C';
-            else if (vol == 2) drive = u'Z';
-            else if (vol >= 3 && vol <= 28) drive = (char16_t)(u'A' + (vol - 3));
-            else return UP_OBJECT_PATH_NOT_FOUND;
-            out = ws(1, drive) + u":" + n.substr(end);
+            while (end < n.size() && n[end] != u'\\') end++;
+            char drive = tt_fp::nt_volume_letter(n.data() + pos, end - pos);
+            if (!drive) return UP_OBJECT_PATH_NOT_FOUND;
+            out = ws(1, (char16_t)drive) + u":" + n.substr(end);
             return UP_SUCCESS;
         } else if (istarts_ascii(n, "\\Device\\")) {
             return UP_OBJECT_PATH_NOT_FOUND;

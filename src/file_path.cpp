@@ -1587,22 +1587,26 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
 {
     int d;
     if (!volume_root(r, &d)) return FALSE;
-    if (name && nl) {
-        name[0] = 0;
-        extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
-        char root_key[4] = { (char)('a' + d), ':', '\\', 0 };
-        std::u16string lbl;
-        if (tt_lookup_custom_vol_label(root_key, lbl) && !lbl.empty()) {
-            size_t copy_n = lbl.size() < (size_t)(nl - 1) ? lbl.size() : (size_t)(nl - 1);
-            memcpy(name, lbl.c_str(), copy_n * sizeof(WCHAR));
-            name[copy_n] = 0;
-        }
+    extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
+    char root_key[4] = { (char)('a' + d), ':', '\\', 0 };
+    std::u16string lbl;
+    tt_lookup_custom_vol_label(root_key, lbl);
+    if (fs && fl < 5) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && !tt_mem_writable(name, (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_mem_writable(fs, 5 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (name) {
+        if (!lbl.empty()) memcpy(name, lbl.c_str(), lbl.size() * sizeof(WCHAR));
+        name[lbl.size()] = 0;
     }
     if (serial) *serial = drive_serial(d);
     /* NTFS volume flags: CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | UNICODE_ON_DISK | PERSISTENT_ACLS |
      * SUPPORTS_SPARSE_FILES | SUPPORTS_REPARSE_POINTS | SUPPORTS_OBJECT_IDS | NAMED_STREAMS | SUPPORTS_HARD_LINKS | SUPPORTS_OPEN_BY_FILE_ID */
     if (maxc) *maxc = 255; if (flags) *flags = 0x014500CFu;
-    if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    if (fs) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }
 

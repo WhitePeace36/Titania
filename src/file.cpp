@@ -1983,12 +1983,34 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st;
     if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+    std::u16string lbl;
+    if (fp) {
+        char *wp = tt_unix_to_win(fp);
+        if (wp) {
+            if (((wp[0] >= 'A' && wp[0] <= 'Z') || (wp[0] >= 'a' && wp[0] <= 'z')) && wp[1] == ':') {
+                extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
+                char root_key[4] = { (char)tolower((unsigned char)wp[0]), ':', '\\', 0 };
+                tt_lookup_custom_vol_label(root_key, lbl);
+            }
+            free(wp);
+        }
+    }
     if (fs && fl < 5) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
-    if (name && nl) name[0] = 0;
-    if (serial) { tt::Malloc<char> fp(tt_file_path_dup(o.get())); *serial = tt_fp::volume_serial(st.st_dev, fd, fp); }
+    if (name && (size_t)nl < lbl.size() + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && !tt_mem_writable(name, (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_mem_writable(fs, 5 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (name) {
+        if (!lbl.empty()) memcpy(name, lbl.c_str(), lbl.size() * sizeof(WCHAR));
+        name[lbl.size()] = 0;
+    }
+    if (serial) *serial = tt_fp::volume_serial(st.st_dev, fd, fp);
     if (maxc) *maxc = 255;
     if (flags) *flags = 0x014500CFu;   /* NTFS flags (as GetVolumeInformationW / FileFsAttributeInformation: object IDs + open-by-FileId for Go ReadDir) */
-    if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    if (fs) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }
 /* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,

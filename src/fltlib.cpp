@@ -264,12 +264,12 @@ bool resolve_volume_to_drive(const std::u16string &in, char &drive_out, std::u16
     tail_out.clear();
     if (in.empty()) return false;
 
+    /* Scan only the leading ASCII span so non-ASCII characters in trailing path components work. */
+    size_t ascii_len = 0;
+    while (ascii_len < in.size() && in[ascii_len] <= 0x7F) ascii_len++;
     std::string u8;
-    u8.reserve(in.size());
-    for (char16_t c : in) {
-        if (c > 0x7F) return false;   /* drive/device prefixes are ASCII; preserve non-ASCII tail below */
-        u8.push_back((char)c);
-    }
+    u8.reserve(ascii_len);
+    for (size_t i = 0; i < ascii_len; i++) u8.push_back((char)in[i]);
 
     auto has_drive = [](char d) -> bool {
         char u = (char)toupper((unsigned char)d);
@@ -281,19 +281,17 @@ bool resolve_volume_to_drive(const std::u16string &in, char &drive_out, std::u16
     if (!strncasecmp(u8.c_str(), "\\\\?\\GLOBALROOT\\", 15) || !strncasecmp(u8.c_str(), "\\??\\GLOBALROOT\\", 15)) pos = 14;
     else if (!strncasecmp(u8.c_str(), "\\GLOBAL??\\GLOBALROOT\\", 21)) pos = 20;
 
-    if (!strncasecmp(u8.c_str() + pos, "\\Device\\HarddiskVolume", 22)) {
+    if (u8.size() > pos + 22 && !strncasecmp(u8.c_str() + pos, "\\Device\\HarddiskVolume", 22)) {
         size_t num_start = pos + 22;
         size_t num_end = num_start;
-        while (num_end < u8.size() && isdigit((unsigned char)u8[num_end])) num_end++;
-        if (num_end > num_start && (num_end == u8.size() || u8[num_end] == '\\')) {
-            std::string dev = u8.substr(pos, num_end - pos);
-            for (char d : logical_drives()) {
-                if (!strcasecmp(tt_fp::nt_volume(d).c_str(), dev.c_str())) {
-                    drive_out = d;
-                    if (num_end < in.size() && !(num_end + 1 == in.size() && in[num_end] == u'\\'))
-                        tail_out = in.substr(num_end);
-                    return true;
-                }
+        while (num_end < u8.size() && u8[num_end] != '\\') num_end++;
+        if (num_end == in.size() || (num_end < u8.size() && u8[num_end] == '\\')) {
+            char d = tt_fp::nt_volume_letter(u8.data() + num_start, num_end - num_start);
+            if (d && has_drive(d)) {
+                drive_out = d;
+                if (num_end < in.size() && !(num_end + 1 == in.size() && in[num_end] == u'\\'))
+                    tail_out = in.substr(num_end);
+                return true;
             }
         }
         return false;
@@ -307,7 +305,7 @@ bool resolve_volume_to_drive(const std::u16string &in, char &drive_out, std::u16
     else if (!strncasecmp(u8.c_str(), "\\GLOBAL??\\Volume{", 17)) vpos = 16;
     if (vpos != std::string::npos && u8.size() >= vpos + 38) {
         size_t after = vpos + 38;
-        if (after == u8.size() || u8[after] == '\\') {
+        if (after == in.size() || (after < u8.size() && u8[after] == '\\')) {
             char d = tt_fp::volume_letter(u8.substr(vpos, 38));
             if (d && has_drive(d)) {
                 drive_out = (char)toupper((unsigned char)d);
@@ -325,7 +323,7 @@ bool resolve_volume_to_drive(const std::u16string &in, char &drive_out, std::u16
     else if (!strncasecmp(u8.c_str(), "\\DosDevices\\", 12)) dpos = 12;
     else if (!strncasecmp(u8.c_str(), "\\GLOBAL??\\", 10)) dpos = 10;
     if (dpos + 2 <= u8.size() && isalpha((unsigned char)u8[dpos]) && u8[dpos + 1] == ':' &&
-        (dpos + 2 == u8.size() || u8[dpos + 2] == '\\')) {
+        (dpos + 2 == in.size() || (dpos + 2 < u8.size() && u8[dpos + 2] == '\\'))) {
         if (has_drive(u8[dpos])) {
             drive_out = (char)toupper((unsigned char)u8[dpos]);
             size_t after = dpos + 2;
@@ -337,20 +335,9 @@ bool resolve_volume_to_drive(const std::u16string &in, char &drive_out, std::u16
     return false;
 }
 
-/* Re-run resolve allowing non-ASCII characters in the trailing path portion after an ASCII device prefix. */
 bool resolve_volume_path(const std::u16string &in, char &drive_out, std::u16string &tail_out)
 {
-    size_t ascii_prefix = 0;
-    while (ascii_prefix < in.size() && in[ascii_prefix] <= 0x7F) ascii_prefix++;
-    if (ascii_prefix == in.size()) return resolve_volume_to_drive(in, drive_out, tail_out);
-    /* Split at the last backslash inside the ASCII prefix */
-    size_t split = in.rfind(u'\\', ascii_prefix);
-    if (split == std::u16string::npos) return false;
-    std::u16string head = in.substr(0, split);
-    std::u16string sub_tail;
-    if (!resolve_volume_to_drive(head, drive_out, sub_tail)) return false;
-    tail_out = sub_tail + in.substr(split);
-    return true;
+    return resolve_volume_to_drive(in, drive_out, tail_out);
 }
 
 /* ---- In-process Filter Manager state & handle registry ---- */

@@ -2210,6 +2210,13 @@ struct TPM_DEVICE_INFO_ {
 };
 pthread_mutex_t g_tbs_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<void *> g_tbs_contexts;
+uintptr_t g_tbs_next = 0x7B500001u;
+bool tbs_valid_ctx(void *h)
+{
+    if (!h) return false;
+    tt::ScopedLock l(g_tbs_lock);
+    return g_tbs_contexts.find(h) != g_tbs_contexts.end();
+}
 }
 
 static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextParams, void **phContext)
@@ -2217,17 +2224,32 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
     if (!pContextParams || !tt_mem_readable(pContextParams, sizeof(*pContextParams)))
         return TBS_E_INVALID_CTX_PARAM_;
     UINT32 ver = pContextParams->version;
+    UINT32 flags = 0;
     if (ver == 2) {
         if (!tt_mem_readable(pContextParams, sizeof(TBS_CONTEXT_PARAMS2_)))
             return TBS_E_INVALID_CTX_PARAM_;
+        TBS_CONTEXT_PARAMS2_ p2 = {};
+        memcpy(&p2, pContextParams, sizeof p2);
+        flags = p2.flags;
     } else if (ver != 1) {
         return TBS_E_INVALID_CTX_PARAM_;
     }
     if (!phContext || !tt_mem_writable(phContext, sizeof(*phContext)))
         return TBS_E_BAD_PARAMETER_;
     *phContext = nullptr;
-    /* No hardware TPM exposed to guest prefix */
-    return TBS_E_TPM_NOT_FOUND_;
+    const tt_tpm_info &tpm = tt_host_tpm();
+    if (!tpm.present) return TBS_E_TPM_NOT_FOUND_;
+    /* Win11 TBS_CONTEXT_VERSION_TWO matches the host TPM generation via includeTpm12 (0x2) / includeTpm20 (0x4);
+     * legacy TBS_CONTEXT_VERSION_ONE (ver == 1) is not exposed without a raw TPM 1.2 device. */
+    if (ver != 2) return TBS_E_TPM_NOT_FOUND_;
+    bool want_match = (tpm.version_major == 2 && (flags & 0x4u)) || (tpm.version_major == 1 && (flags & 0x2u));
+    if (!want_match) return TBS_E_TPM_NOT_FOUND_;
+    tt::ScopedLock l(g_tbs_lock);
+    if (g_tbs_contexts.size() >= 1024) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
+    void *ctx = (void *)(g_tbs_next += 4u);
+    g_tbs_contexts.insert(ctx);
+    *phContext = ctx;
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
@@ -2269,7 +2291,7 @@ static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UI
     UINT32 rlen = *pcbResult;
     if (rlen > 0 && (!pabResult || !tt_mem_writable(pabResult, rlen)))
         return TBS_E_BAD_PARAMETER_;
-    return TBS_E_INVALID_CONTEXT_;
+    return tbs_valid_ctx(hContext) ? 0x80284001u /* TBS_E_INTERNAL_ERROR */ : TBS_E_INVALID_CONTEXT_;
 }
 
 static WINAPI UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 Locality, UINT32 Priority,

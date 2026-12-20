@@ -165,7 +165,16 @@ static void test_nt_query_info_token(void)
     CHECK(qtok(tok, 13, buf, 256, &rl) == ST_BUF_SMALL && rl > 256 && rl <= sizeof(buf));
     ULONG need13 = rl;
     rl = SENTINEL;
-    CHECK(qtok(tok, 13, buf, sizeof(buf), &rl) == ST_OK && rl == need13);
+    CHECK(qtok(tok, 13, buf, sizeof(buf), &rl) == ST_OK);
+#ifdef _WIN64
+    CHECK(rl == need13);
+#else
+    {
+        /* Win11 26100 WoW64: size query asks for 64-bit layout (16B wider header + 8B per SID_AND_ATTRIBUTES) */
+        const TOKEN_GROUPS_AND_PRIVILEGES *g13 = (const TOKEN_GROUPS_AND_PRIVILEGES *)buf;
+        CHECK(need13 == rl + 16u + 8u * (g13->SidCount + g13->RestrictedSidCount));
+    }
+#endif
 
     rl = SENTINEL;
     CHECK(qtok(tok, 22, buf, 256, &rl) == ST_BUF_SMALL && rl > 256 && rl <= sizeof(buf));

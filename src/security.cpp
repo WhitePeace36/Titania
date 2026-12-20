@@ -861,8 +861,9 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         };
         const DWORD P = sizeof(void *);
         tok_gp_hdr *hdr = (tok_gp_hdr *)reserve(o, sizeof(tok_gp_hdr), P);
-        std::vector<group_def> g(MAX_GROUPS), rg;
-        int ng = token_groups(tk, g.data());
+        std::vector<group_def> g(MAX_GROUPS + 1), rg;
+        g[0] = { (kind & IMP_ANONYMOUS) ? make_sid(5, { 7 }) : user_sid(), (tk->deny_only & 0x80000000u) ? 0x10u : 0u };
+        int ng = 1 + token_groups(tk, g.data() + 1);
         int nrg = 0, np = 0;
         struct { DWORD luid, attrs; } ps[MAX_PRIVS];
         {
@@ -938,17 +939,43 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         sid_hash_ *sh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
         sid_hash_ *rh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
         sid_hash_ *ch = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
-        int np = 0;
+        std::vector<group_def> g(MAX_GROUPS + 1), rg;
+        g[0] = { (kind & IMP_ANONYMOUS) ? make_sid(5, { 7 }) : user_sid(), (tk->deny_only & 0x80000000u) ? 0x10u : 0u };
+        int ng = 1 + token_groups(tk, g.data() + 1);
+        int nrg = 0, np = 0;
         struct { DWORD luid, attrs; } ps[MAX_PRIVS];
         {
             tt::ScopedLock l(tk->lock);
+            nrg = tk->nrestrict;
+            rg.resize(nrg);
+            for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
             np = tk->nprivs;
             if (np > MAX_PRIVS) np = MAX_PRIVS;
             for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
         }
+        auto fill_sid_hash = [&](sid_hash_ *dst, const group_def *list, int count) {
+            void **slots = count ? (void **)reserve(o, 2 * P * (DWORD)count, P) : nullptr;
+            if (dst) {
+                memset(dst, 0, sizeof *dst);
+                dst->SidCount = (DWORD)count;
+                dst->SidAttr = slots;
+            }
+            constexpr unsigned kBits = (unsigned)(sizeof(ULONG_PTR) * 8);
+            for (int i = 0; i < count; i++) {
+                void *s = put_sid(o, list[i].sid);
+                if (slots && s) { slots[2 * i] = s; slots[2 * i + 1] = nullptr; *(DWORD *)&slots[2 * i + 1] = list[i].attrs; }
+                if (dst) {
+                    const BYTE *sb = list[i].sid.b;
+                    BYTE sc = sb[1];
+                    DWORD rid = sc ? tt_rd32_le(sb + 8 + 4u * (sc - 1)) : (DWORD)sb[7];
+                    unsigned bit = (unsigned)i < kBits ? (unsigned)i : (kBits - 1u);
+                    dst->Hash[rid & 31u] |= (ULONG_PTR)1u << bit;
+                }
+            }
+        };
+        fill_sid_hash(sh, g.data(), ng);
+        fill_sid_hash(rh, rg.data(), nrg);
         DWORD *pbuf = (DWORD *)reserve(o, 4 + 12u * (DWORD)np, 4);
-        if (sh) memset(sh, 0, sizeof *sh);
-        if (rh) memset(rh, 0, sizeof *rh);
         if (ch) memset(ch, 0, sizeof *ch);
         if (pbuf) {
             pbuf[0] = (DWORD)np;

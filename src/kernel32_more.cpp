@@ -55,29 +55,33 @@ std::string volume_name(char d)
     return g.empty() ? g : "\\\\?\\Volume" + g + "\\";
 }
 using tt_fp::nt_volume;   /* bug: every drive but C: was HarddiskVolume2 here, and HarddiskVolume1 in ntdll */
-bool copy_w(const std::string &s, WCHAR *out, DWORD n)
+bool copy_w(const std::string &s, WCHAR *out, DWORD n, DWORD *err_out = nullptr)
 {
-    if (!out || n <= s.size()) return false;
+    if (!out || n <= s.size()) { if (err_out) *err_out = ERROR_FILENAME_EXCED_RANGE_; return false; }
+    if (!tt_mem_writable(out, (s.size() + 1) * sizeof(WCHAR))) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
     for (size_t i = 0; i <= s.size(); i++) out[i] = (WCHAR)(unsigned char)s[i];
     return true;
+}
+std::vector<std::string> all_volume_names()
+{
+    std::vector<std::string> vols;
+    for (char c : drives()) {
+        std::string v = volume_name(c);
+        if (!v.empty()) vols.push_back(std::move(v));
+    }
+    return vols;
 }
 struct vol_iter { DWORD magic; int next; };
 pthread_mutex_t g_vol_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<vol_iter *> g_vol_iters;
-vol_iter *as_vol(HANDLE h)
-{
-    if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
-    vol_iter *it = (vol_iter *)h;
-    tt::ScopedLock l(g_vol_lock);
-    return g_vol_iters.count(it) && it->magic == 0x564F4C49 ? it : nullptr;
-}
 }
 
 static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
 {
-    std::string d = drives();
-    if (d.empty() || volume_name(d[0]).empty()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return INVALID_HANDLE_VALUE; }
-    if (!copy_w(volume_name(d[0]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
+    std::vector<std::string> vols = all_volume_names();
+    if (vols.empty()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return INVALID_HANDLE_VALUE; }
+    DWORD err = ERROR_FILENAME_EXCED_RANGE_;
+    if (!copy_w(vols[0], out, n, &err)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
     vol_iter *it = new (std::nothrow) vol_iter{ 0x564F4C49, 1 };
     if (!it) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     { tt::ScopedLock l(g_vol_lock); g_vol_iters.insert(it); }
@@ -85,12 +89,14 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
 }
 static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
 {
-    vol_iter *it = as_vol(h);
-    if (!it) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    std::string d = drives();   /* every volume: each drive's (as of this call) */
-    while (it->next < (int)d.size() && volume_name(d[it->next]).empty()) it->next++;
-    if (it->next >= (int)d.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
-    if (!copy_w(volume_name(d[it->next]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
+    if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    std::vector<std::string> vols = all_volume_names();   /* gather outside g_vol_lock (may query registry) */
+    vol_iter *it = (vol_iter *)h;
+    tt::ScopedLock l(g_vol_lock);
+    if (!g_vol_iters.count(it) || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    if (it->next >= (int)vols.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
+    DWORD err = ERROR_FILENAME_EXCED_RANGE_;
+    if (!copy_w(vols[(size_t)it->next], out, n, &err)) { tt_set_last_error(err); return FALSE; }
     it->next++;
     return TRUE;
 }

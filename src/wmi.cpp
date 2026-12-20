@@ -1818,7 +1818,15 @@ static bool collect_tpm_ns(const std::string &cls, std::vector<object> &out)
     if (tpm.version_major == 2) add_s(o, "ManufacturerVersionFull20", tpm.manufacturer_version);
     add_s(o, "ManufacturerVersionInfo", "");
     add_i(o, "ManufacturerId", (long long)tpm.manufacturer_id, CIM_UINT32);
-    add_s(o, "ManufacturerIdTxt", "");
+    std::string mfg_txt;
+    if (tpm.manufacturer_id) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            unsigned char ch = (unsigned char)((tpm.manufacturer_id >> shift) & 0xFFu);
+            if (ch >= 0x20 && ch <= 0x7E) mfg_txt.push_back((char)ch);
+        }
+        while (!mfg_txt.empty() && mfg_txt.back() == ' ') mfg_txt.pop_back();
+    }
+    add_s(o, "ManufacturerIdTxt", mfg_txt);
     add_s(o, "PhysicalPresenceVersionInfo", tpm.ppi_version);
     out.push_back(std::move(o));
     return true;

@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/guid.h"
+#include "util/secureboot.h"
 #include "nt_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
@@ -2277,38 +2278,21 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
     /* Try reading Linux efivarfs (/sys/firmware/efi/efivars/<Name>-<GUID>) if present */
     char *u8 = tt_w2u((const WCHAR *)s.data(), (int)s.size());
     if (!u8) return ST_NO_MEMORY;
-    struct G_ { DWORD d1; WORD d2, d3; BYTE d4[8]; } g{};
-    memcpy(&g, vendor_guid, 16);
-    char gstr[64];
-    snprintf(gstr, sizeof gstr, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    std::string path = std::string("/sys/firmware/efi/efivars/") + u8 + "-" + gstr;
+    std::vector<uint8_t> data;
+    uint32_t attr_v = 0;
+    int rd_err = 0;
+    bool ok = tt_efi_read_var(u8, vendor_guid, data, &attr_v, 1024 * 1024, &rd_err);
     free(u8);
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return errno == EACCES ? ST_PRIVILEGE_NOT_HELD : ST_VARIABLE_NOT_FOUND;
-    struct stat fst{};
-    if (fstat(fd, &fst) != 0 || fst.st_size < 4 || fst.st_size > 1024 * 1024) {
-        close(fd);
+    if (!ok) {
+        if (rd_err == EACCES) return ST_PRIVILEGE_NOT_HELD;
+        if (rd_err == EINVAL) return ST_INVALID_PARAMETER;
         return ST_VARIABLE_NOT_FOUND;
     }
-    std::vector<BYTE> raw((size_t)fst.st_size);
-    size_t got = 0;
-    while (got < raw.size()) {
-        ssize_t r = read(fd, raw.data() + got, raw.size() - got);
-        if (r < 0) { if (errno == EINTR) continue; got = 0; break; }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    close(fd);
-    if (got < 4) return ST_VARIABLE_NOT_FOUND;
-    ULONG attr_v = 0;
-    memcpy(&attr_v, raw.data(), 4);
-    ULONG data_sz = (ULONG)(got - 4);
+    ULONG data_sz = (ULONG)data.size();
     if (attribs) memcpy(attribs, &attr_v, sizeof attr_v);
     memcpy(len, &data_sz, sizeof data_sz);
     if (!buf || blen < data_sz) return ST_BUFFER_TOO_SMALL;
-    if (data_sz) memcpy(buf, raw.data() + 4, data_sz);
+    if (data_sz) memcpy(buf, data.data(), data_sz);
     return ST_OK;
 }
 

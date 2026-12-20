@@ -3066,8 +3066,9 @@ using LCID = DWORD;
 using SYSTEMTIME = SYSTEMTIME_K2;
 
 static WINAPI int tt_GetDateFormatAWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
-                                          const char *fmt, char *buf, int cch)
+                                          const char *fmt, char *buf, int cch, DWORD unused)
 {
+    (void)unused;
     static void *slot_;
     auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const char *, char *, int))
         tt_cached_builtin(&slot_, "kernel32", "GetDateFormatA");
@@ -3076,8 +3077,9 @@ static WINAPI int tt_GetDateFormatAWorker(LCID lcid, DWORD flags, const SYSTEMTI
 }
 
 static WINAPI int tt_GetDateFormatWWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
-                                          const WCHAR *fmt, WCHAR *buf, int cch)
+                                          const WCHAR *fmt, WCHAR *buf, int cch, DWORD unused)
 {
+    (void)unused;
     static void *slot_;
     auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const WCHAR *, WCHAR *, int))
         tt_cached_builtin(&slot_, "kernel32", "GetDateFormatW");
@@ -3086,8 +3088,9 @@ static WINAPI int tt_GetDateFormatWWorker(LCID lcid, DWORD flags, const SYSTEMTI
 }
 
 static WINAPI int tt_GetTimeFormatAWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
-                                          const char *fmt, char *buf, int cch)
+                                          const char *fmt, char *buf, int cch, DWORD unused)
 {
+    (void)unused;
     static void *slot_;
     auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const char *, char *, int))
         tt_cached_builtin(&slot_, "kernel32", "GetTimeFormatA");

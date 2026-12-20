@@ -2,9 +2,11 @@
 #include "kernel32_internal.h"
 #include "util/filetime.h"
 #include "util/endian.h"
+#include "util/secureboot.h"
 #include "nt_hook_call.h"
 #include <limits.h>
 #include <sys/auxv.h>
+#include <unordered_map>
 
 /* ------------------------------------------------------------------ system information */
 
@@ -84,11 +86,20 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
 #endif
     m |= 1ull << 23;                                       /* FASTFAIL */
     if ((c >> 30) & 1) m |= 1ull << 28;                    /* RDRAND */
+    bool vmx = ((c >> 5) & 1) != 0;
+    bool svm = false, npt = false;
     if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
         unsigned ea, eb, ec, ed; __cpuid(0x80000001u, ea, eb, ec, ed);
         if ((ed >> 27) & 1) m |= 1ull << 32;               /* RDTSCP */
         if ((ec >> 29) & 1) m |= 1ull << 35;               /* PF_MONITORX_INSTRUCTION_AVAILABLE */
+        svm = ((ec >> 2) & 1) != 0;
+        if (svm && __get_cpuid_max(0x80000000u, NULL) >= 0x8000000Au) {
+            unsigned sa, sb, sc, sd; __cpuid(0x8000000Au, sa, sb, sc, sd);
+            npt = (sd & 1u) != 0;
+        }
     }
+    if ((vmx && ((c >> 20) & 1)) || npt) m |= 1ull << 20;  /* PF_SECOND_LEVEL_ADDRESS_TRANSLATION */
+    if (vmx || svm) m |= 1ull << 21;                       /* PF_VIRT_FIRMWARE_ENABLED */
     if ((c7 >> 22) & 1) m |= 1ull << 33;                   /* RDPID */
     if ((c >> 9) & 1) m |= 1ull << 36;                     /* SSSE3 */
     if ((c >> 19) & 1) m |= 1ull << 37;                    /* SSE4_1 */
@@ -97,6 +108,8 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     if (ymm && ((b7 >> 5) & 1)) m |= 1ull << 40;           /* AVX2 */
     if (zmm && ((b7 >> 16) & 1)) m |= 1ull << 41;          /* AVX512F */
     if ((b7 >> 9) & 1) m |= 1ull << 42;                    /* ERMS */
+    if ((b7 >> 8) & 1) m |= 1ull << 60;                    /* PF_BMI2_INSTRUCTIONS_AVAILABLE */
+    if ((c7 >> 28) & 1) m |= 1ull << 61;                   /* PF_MOVDIR64B_INSTRUCTION_AVAILABLE */
     __atomic_store_n(&proc_feature_mask, m, __ATOMIC_RELEASE);
     return m;
 }
@@ -687,24 +700,62 @@ static uint64_t boot_to_filetime(uint64_t since_boot)
     uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
     return real - up + since_boot;
 }
+static pthread_mutex_t thread_exit_ft_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, uint64_t> thread_exit_ft_map;
+
+static uint64_t finished_thread_exit_ft(const tt_thread *thr, uint64_t cft)
+{
+    uint64_t key = ((uint64_t)(uintptr_t)thr) ^ (cft * 0x9E3779B97F4A7C15ull);
+    tt::ScopedLock lk(thread_exit_ft_lock);
+    auto it = thread_exit_ft_map.find(key);
+    if (it != thread_exit_ft_map.end()) return it->second;
+    if (thread_exit_ft_map.size() >= 4096) thread_exit_ft_map.clear();
+    uint64_t now = tt_now_ft100();
+    uint64_t eft = now >= cft ? now : cft;
+    thread_exit_ft_map[key] = eft;
+    return eft;
+}
+
 static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
     DWORD pid;
-    if (h == (HANDLE)(LONG_PTR)-1) pid = (DWORD)getpid();
+    tt::Ref proc_ref;
+    bool is_self = (h == (HANDLE)(LONG_PTR)-1);
+    if (is_self) pid = (DWORD)getpid();
     else {
-        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        proc_ref = tt::handle(h, TT_OBJ_PROCESS);
+        if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
         }
-        pid = tt_process_is_self(o.get()) ? (DWORD)getpid() : (DWORD)o->u.process.pid;
+        is_self = tt_process_is_self(proc_ref.get());
+        pid = is_self ? (DWORD)getpid() : (DWORD)proc_ref->u.process.pid;
     }
     if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    uint64_t cft = 0, eft = 0, ut = 0, kt = 0, start = 0;
+    if (!is_self && proc_ref) {
+        extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
+        extern void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
+        if (tt_spawn_get_times(proc_ref.get(), &cft, &eft, &kt, &ut)) {
+            put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
+            return TRUE;
+        }
+        char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
+        bool alive = proc_stat_times(path, &ut, &kt, &start);
+        extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+        if (alive) {
+            uint64_t live_cft = tt_proclist_create_time_ft(pid);
+            if (!live_cft) live_cft = boot_to_filetime(start);
+            cft = live_cft;
+            tt_spawn_note_times(proc_ref.get(), cft, kt, ut);
+        }
+        put_ft(c, cft); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+        return TRUE;
+    }
     char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
-    uint64_t ut = 0, kt = 0, start = 0;
     bool alive = proc_stat_times(path, &ut, &kt, &start);
-    if (pid == (DWORD)getpid()) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    if (is_self) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     extern uint64_t tt_proclist_create_time_ft(DWORD pid);
     put_ft(c, alive ? tt_proclist_create_time_ft(pid) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
@@ -714,6 +765,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD tid;
     bool self = h == (HANDLE)(LONG_PTR)-2;
+    tt_thread *thr = self ? tt_current() : nullptr;
     if (self) tid = (DWORD)syscall(SYS_gettid);
     else {
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
@@ -721,14 +773,21 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
-            uint64_t ut = 0, kt = 0, start = 0;
+            uint64_t cft = 0, eft = 0, ut = 0, kt = 0, start = 0;
             DWORD rtid = tt_rthread_tid(o.get());
             char path[80]; snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)o->u.thread.proc->u.process.pid, (unsigned)rtid);
             bool alive = rtid && proc_stat_times(path, &ut, &kt, &start);
-            put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+            if (alive) {
+                cft = boot_to_filetime(start);
+            } else if (o->u.thread.proc) {
+                extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
+                tt_spawn_get_times(o->u.thread.proc, &cft, &eft, &kt, &ut);
+            }
+            put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
             return TRUE;
         }
-        tid = (DWORD)__atomic_load_n(&o->u.thread.t->tid, __ATOMIC_ACQUIRE);
+        thr = o->u.thread.t;
+        tid = (DWORD)__atomic_load_n(&thr->tid, __ATOMIC_ACQUIRE);
         if (tid == (DWORD)syscall(SYS_gettid)) self = true;
     }
     uint64_t ut = 0, kt = 0, start = 0;
@@ -739,7 +798,9 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
         start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
     }
     if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
-    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    uint64_t cft = (thr && thr->create_time) ? thr->create_time : (alive ? boot_to_filetime(start) : 0);
+    uint64_t eft = (!self && thr && __atomic_load_n(&thr->finished, __ATOMIC_ACQUIRE)) ? finished_thread_exit_ft(thr, cft) : 0;
+    put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;
@@ -778,7 +839,7 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
 static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
 {
     if (!type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *type = access("/sys/firmware/efi", F_OK) == 0 ? 2 : 1;
+    *type = tt_efi_is_uefi() ? 2u : 1u;
     return TRUE;
 }
 /* QueryIdleProcessorCycleTime(Ex): each logical processor's idle time (/proc/stat idle + iowait, as

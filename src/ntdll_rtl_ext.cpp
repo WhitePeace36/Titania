@@ -826,9 +826,9 @@ static WINAPI BOOLEAN tt_RtlIsValidIndexHandle(const RTL_HANDLE_TABLE_ *tab, ULO
 /* ================================================================== Registry helpers */
 
 static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA_ *attr,
-    ULONG title_idx, const UNICODE_STRING *cls, ULONG options, ULONG *dispos)
+    ULONG title_idx, const UNICODE_STRING *cls, ULONG *dispos)
 {
-    (void)title_idx; (void)cls; (void)options;
+    (void)title_idx; (void)cls;
     NTSTATUS st = ST_SUCCESS;
     if (!tt_probe_write_range(retkey, sizeof(HANDLE), &st)) return st;
     if (dispos && !tt_probe_write_range(dispos, sizeof(ULONG), &st)) return st;
@@ -855,8 +855,9 @@ static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA
     return ret;
 }
 
-static WINAPI NTSTATUS tt_RtlpNtOpenKey(HANDLE *retkey, DWORD access, OA_ *attr)
+static WINAPI NTSTATUS tt_RtlpNtOpenKey(HANDLE *retkey, DWORD access, OA_ *attr, ULONG unused)
 {
+    (void)unused;
     NTSTATUS st = ST_SUCCESS;
     if (attr) {
         if (!tt_probe_write_range(attr, sizeof(OA_), &st)) return st;
@@ -872,8 +873,9 @@ static WINAPI NTSTATUS tt_RtlpNtMakeTemporaryKey(HANDLE hkey)
     return fn ? fn(hkey) : ST_NOT_IMPLEMENTED;
 }
 
-static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out, ULONG index)
+static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out, ULONG index, ULONG unused)
 {
+    (void)unused;
     NTSTATUS st = ST_SUCCESS;
     if (!out) return ST_INVALID_PARAMETER;
     UNICODE_STRING u = {};

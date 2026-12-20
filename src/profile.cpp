@@ -75,7 +75,64 @@ static bool ieq(const ws &a, const ws &b)
     return true;
 }
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
-static ws from_a(const char *s) { if (!s) return ws(); WCHAR *w = tt_acp2w(s, -1); ws r((const char16_t *)w); free(w); return r; }   /* the ANSI code page */
+static bool safe_from_w(const WCHAR *s, ws &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, 65536, &len)) return false;
+    out.assign((const char16_t *)s, len);
+    return true;
+}
+static bool safe_from_a(const char *s, ws &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, 65536, &len)) return false;
+    std::string tmp(s, len);
+    WCHAR *w = tt_acp2w(tmp.c_str(), -1);
+    if (!w) return false;
+    out.assign((const char16_t *)w);
+    free(w);
+    return true;
+}
+static bool safe_list_w(const WCHAR *list, std::vector<WCHAR> &out)
+{
+    out.clear();
+    if (!list) return true;
+    const WCHAR *p = list;
+    while (out.size() < (1u << 20)) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(p, 65536, &n)) return false;
+        out.insert(out.end(), p, p + n);
+        out.push_back(0);
+        if (n == 0) return true;
+        p += n + 1;
+    }
+    out.push_back(0);
+    return true;
+}
+static bool safe_list_a(const char *list, ws &out)
+{
+    out.clear();
+    if (!list) return true;
+    const char *p = list;
+    while (out.size() < (1u << 20)) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(p, 1, 65536, &n)) return false;
+        if (n == 0) { out += u'\0'; return true; }
+        std::string seg(p, n);
+        WCHAR *w = tt_acp2w(seg.c_str(), -1);
+        if (!w) return false;
+        out.append((const char16_t *)w);
+        free(w);
+        out += u'\0';
+        p += n + 1;
+    }
+    out += u'\0';
+    return true;
+}
 
 /* The file as Windows opens it: writes with GENERIC_READ | GENERIC_WRITE sharing read and write
  * (through kernel32), reads with GENERIC_READ sharing read, write and delete; a program holding the
@@ -793,56 +850,87 @@ static UINT to_int(const ws &v, int def, bool found)
 
 /* ------------------------------------------------------------------ exports: Unicode */
 
-static void put_w(const ws &v, WCHAR *buf) { if (buf && !v.empty()) memcpy(buf, v.data(), v.size() * 2); }
+static bool put_w(const ws &v, WCHAR *buf)
+{
+    if (!buf || v.empty()) return true;
+    if (!tt_mem_writable(buf, v.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    memcpy(buf, v.data(), v.size() * 2);
+    return true;
+}
 static WINAPI DWORD tt_GetPrivateProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR def, LPWSTR buf, DWORD size, LPCWSTR file)
 {
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ws s = from_w(sec), k = from_w(key), d = from_w(def), out;
-    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, size, file ? from_w(file) : u"win.ini");
-    put_w(out, buf);
-    return r;
+    ws s, k, d, f, out;
+    if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(def, d) || !safe_from_w(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return 0;
+    }
+    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, size, file ? f : ws(u"win.ini"));
+    return put_w(out, buf) ? r : 0;
 }
 static WINAPI UINT tt_GetPrivateProfileIntW(LPCWSTR sec, LPCWSTR key, INT def, LPCWSTR file)
 {
     /* GetPrivateProfileString with an empty default: nothing (a missing or empty value) is the default;
      * a NULL section or key reads the first name of the list (no number: 0) */
-    ws s = from_w(sec), k = from_w(key), empty, out;
-    DWORD n = get_string(sec ? &s : nullptr, key ? &k : nullptr, &empty, &out, 1024, file ? from_w(file) : u"win.ini");
+    ws s, k, f, empty, out;
+    if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return (UINT)def;
+    }
+    DWORD n = get_string(sec ? &s : nullptr, key ? &k : nullptr, &empty, &out, 1024, file ? f : ws(u"win.ini"));
     if (!n) return (UINT)def;
     return to_int(out.substr(0, n), def, true);
 }
 static WINAPI BOOL tt_WritePrivateProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR val, LPCWSTR file)
 {
-    ws s = from_w(sec), k = from_w(key), v = from_w(val);
-    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? from_w(file) : u"win.ini");
+    ws s, k, v, f;
+    if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(val, v) || !safe_from_w(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionW(LPCWSTR sec, LPWSTR buf, DWORD size, LPCWSTR file)
 {
     if (!sec || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ws out; DWORD r = get_section(from_w(sec), &out, size, file ? from_w(file) : u"win.ini");
-    put_w(out, buf);
-    return r;
+    ws s, f, out;
+    if (!safe_from_w(sec, s) || !safe_from_w(file, f)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    DWORD r = get_section(s, &out, size, file ? f : ws(u"win.ini"));
+    return put_w(out, buf) ? r : 0;
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPCWSTR file)
 {
     if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }   /* both NULL: the cache flush, FALSE */
-    return write_section(from_w(sec), list, file ? from_w(file) : u"win.ini");
+    ws s, f;
+    std::vector<WCHAR> lcopy;
+    if (!safe_from_w(sec, s) || !safe_from_w(file, f) || !safe_list_w(list, lcopy)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    return write_section(s, list ? lcopy.data() : nullptr, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesW(LPWSTR buf, DWORD size, LPCWSTR file)
 {
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 */
     if (!buf) return 0;
-    ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, size, file ? from_w(file) : u"win.ini");
-    put_w(out, buf);
-    return r;
+    ws f, out;
+    if (!safe_from_w(file, f)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    DWORD r = get_string(nullptr, nullptr, nullptr, &out, size, file ? f : ws(u"win.ini"));
+    return put_w(out, buf) ? r : 0;
 }
 static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *data, UINT size, LPCWSTR file)
 {
     if (!sec || !key || !data) return FALSE;
-    ws s = from_w(sec), k = from_w(key), out;
+    ws s, k, f, out;
+    if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    constexpr UINT MAX_STRUCT_BYTES = 1u << 20;
+    if (size > MAX_STRUCT_BYTES) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if (size && !tt_mem_writable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    uint64_t need_chars = (uint64_t)size * 2ull + 2ull;
+    DWORD cap = (DWORD)((uint64_t)size * 4ull + 8ull);
     tt_set_last_error(0);
-    DWORD n = get_string(&s, &k, nullptr, &out, 4 * size + 8, file ? from_w(file) : u"win.ini");
-    if (tt_get_last_error() == ERROR_FILE_NOT_FOUND || n != 2 * size + 2) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    DWORD n = get_string(&s, &k, nullptr, &out, cap, file ? f : ws(u"win.ini"));
+    if (tt_get_last_error() == ERROR_FILE_NOT_FOUND || (uint64_t)n != need_chars || out.size() < need_chars) {
+        tt_set_last_error(ERROR_BAD_LENGTH); return FALSE;
+    }
     auto hex = [](char16_t c) -> int { return c >= u'0' && c <= u'9' ? c - u'0' : (c | 0x20) >= u'a' && (c | 0x20) <= u'f' ? (c | 0x20) - u'a' + 10 : -1; };
     BYTE sum = 0, *d = (BYTE *)data;
     std::vector<BYTE> tmp(size);
@@ -853,19 +941,26 @@ static WINAPI BOOL tt_GetPrivateProfileStructW(LPCWSTR sec, LPCWSTR key, void *d
         if (i < size) { tmp[i] = v; sum = (BYTE)(sum + v); }
         else if (v != sum) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     }
-    memcpy(d, tmp.data(), size);
+    if (size) memcpy(d, tmp.data(), size);
     return TRUE;
 }
 static WINAPI BOOL tt_WritePrivateProfileStructW(LPCWSTR sec, LPCWSTR key, const void *data, UINT size, LPCWSTR file)
 {
     if (!sec || !key) return FALSE;
-    ws s = from_w(sec), k = from_w(key);
-    if (!data) return write_string(&s, &k, nullptr, file ? from_w(file) : u"win.ini");
+    ws s, k, f;
+    if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    if (!data) return write_string(&s, &k, nullptr, file ? f : ws(u"win.ini"));
+    constexpr UINT MAX_STRUCT_BYTES = 1u << 20;
+    if (size > MAX_STRUCT_BYTES) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if (size && !tt_mem_readable(data, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static const char16_t hx[] = u"0123456789ABCDEF";
     ws v; BYTE sum = 0;
+    v.reserve((size_t)size * 2 + 2);
     for (UINT i = 0; i < size; i++) { BYTE b = ((const BYTE *)data)[i]; v += hx[b >> 4]; v += hx[b & 15]; sum = (BYTE)(sum + b); }
     v += hx[sum >> 4]; v += hx[sum & 15];
-    return write_string(&s, &k, &v, file ? from_w(file) : u"win.ini");
+    return write_string(&s, &k, &v, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR def, LPWSTR buf, DWORD size) { return tt_GetPrivateProfileStringW(sec, key, def, buf, size, (LPCWSTR)u"win.ini"); }
 static WINAPI UINT tt_GetProfileIntW(LPCWSTR sec, LPCWSTR key, INT def) { return tt_GetPrivateProfileIntW(sec, key, def, (LPCWSTR)u"win.ini"); }
@@ -890,61 +985,89 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list, 
         i = e + 1;
     }
     (void)wret;
+    size_t write_len = s.size() <= size ? s.size() : (size_t)size;
+    if (write_len && !tt_mem_writable(buf, write_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (update_err && !list) tt_set_last_error(size <= s.size() ? 234 /* ERROR_MORE_DATA */ : 0);
-    if (s.size() <= size) { memcpy(buf, s.data(), s.size()); }
+    if (s.size() <= size) { if (write_len) memcpy(buf, s.data(), write_len); }
     else { memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0; return list ? (size >= 2 ? size - 2 : 0) : size - 1; }
     size_t n = s.size();
     while (n && s[n - 1] == 0) n--;   /* chars before the terminator(s) */
-    if (list) return (DWORD)(n ? n + 1 : 0) > size - 2 ? size - 2 : (DWORD)(n ? n + 1 : 0);
+    if (list) {
+        if (size < 2) return 0;
+        DWORD r = (DWORD)(n ? n + 1 : 0);
+        return r > size - 2 ? size - 2 : r;
+    }
     return (DWORD)n;
 }
 static WINAPI DWORD tt_GetPrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR def, LPSTR buf, DWORD size, LPCSTR file)
 {
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ws s = from_a(sec), k = from_a(key), d = from_a(def), out;
-    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
+    ws s, k, d, f, out;
+    if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(def, d) || !safe_from_a(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return 0;
+    }
+    DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, a_size(size), file ? f : ws(u"win.ini"));
     return put_a(out, r, buf, size, !sec || !key, sec && key && tt_get_last_error() != ERROR_FILE_NOT_FOUND);
 }
 static WINAPI UINT tt_GetPrivateProfileIntA(LPCSTR sec, LPCSTR key, INT def, LPCSTR file)
 {
-    ws s = from_a(sec), k = from_a(key), f = file ? from_a(file) : ws(u"win.ini");
+    ws s, k, f;
+    if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return (UINT)def;
+    }
+    if (!file) f = u"win.ini";
     return tt_GetPrivateProfileIntW(sec ? (LPCWSTR)s.c_str() : nullptr, key ? (LPCWSTR)k.c_str() : nullptr, def, (LPCWSTR)f.c_str());
 }
 static WINAPI BOOL tt_WritePrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR val, LPCSTR file)
 {
-    ws s = from_a(sec), k = from_a(key), v = from_a(val);
-    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? from_a(file) : u"win.ini");
+    ws s, k, v, f;
+    if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(val, v) || !safe_from_a(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionA(LPCSTR sec, LPSTR buf, DWORD size, LPCSTR file)
 {
     if (!sec || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    ws out; DWORD r = get_section(from_a(sec), &out, a_size(size), file ? from_a(file) : u"win.ini");
+    ws s, f, out;
+    if (!safe_from_a(sec, s) || !safe_from_a(file, f)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    DWORD r = get_section(s, &out, a_size(size), file ? f : ws(u"win.ini"));
     return put_a(out, r, buf, size, true);
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCSTR file)
 {
     if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    if (!list) return write_section(from_a(sec), nullptr, file ? from_a(file) : u"win.ini");
-    ws w;
-    for (const char *p = list; *p; p += strlen(p) + 1) { w += from_a(p); w += u'\0'; }
-    w += u'\0';
-    return write_section(from_a(sec), (const WCHAR *)w.c_str(), file ? from_a(file) : u"win.ini");
+    ws s, f, w;
+    if (!safe_from_a(sec, s) || !safe_from_a(file, f) || !safe_list_a(list, w)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    return write_section(s, list ? (const WCHAR *)w.c_str() : nullptr, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesA(LPSTR buf, DWORD size, LPCSTR file)
 {
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 */
     if (!buf) return 0;
-    ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
+    ws f, out;
+    if (!safe_from_a(file, f)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    DWORD r = get_string(nullptr, nullptr, nullptr, &out, a_size(size), file ? f : ws(u"win.ini"));
     return put_a(out, r, buf, size, true);
 }
 static WINAPI BOOL tt_GetPrivateProfileStructA(LPCSTR sec, LPCSTR key, void *data, UINT size, LPCSTR file)
 {
-    ws s = from_a(sec), k = from_a(key), f = file ? from_a(file) : ws(u"win.ini");
+    ws s, k, f;
+    if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    if (!file) f = u"win.ini";
     return tt_GetPrivateProfileStructW(sec ? (LPCWSTR)s.c_str() : nullptr, key ? (LPCWSTR)k.c_str() : nullptr, data, size, (LPCWSTR)f.c_str());
 }
 static WINAPI BOOL tt_WritePrivateProfileStructA(LPCSTR sec, LPCSTR key, const void *data, UINT size, LPCSTR file)
 {
-    ws s = from_a(sec), k = from_a(key), f = file ? from_a(file) : ws(u"win.ini");
+    ws s, k, f;
+    if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(file, f)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    if (!file) f = u"win.ini";
     return tt_WritePrivateProfileStructW(sec ? (LPCWSTR)s.c_str() : nullptr, key ? (LPCWSTR)k.c_str() : nullptr, data, size, (LPCWSTR)f.c_str());
 }
 static WINAPI DWORD tt_GetProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR def, LPSTR buf, DWORD size) { return tt_GetPrivateProfileStringA(sec, key, def, buf, size, "win.ini"); }
@@ -959,11 +1082,27 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
 {
     typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
     static gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
-    ws r = from_a(root);
+    ws r;
+    if (!safe_from_a(root, r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WCHAR wn[MAX_PATH + 1] = {}, wf[MAX_PATH + 1] = {};
-    if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, serial, maxc, flags, wf, MAX_PATH + 1)) return FALSE;
-    if (name && nl) { char *u = tt_w2acp(wn, -1); snprintf(name, nl, "%s", u); free(u); }
-    if (fs && fl) { char *u = tt_w2acp(wf, -1); snprintf(fs, fl, "%s", u); free(u); }
+    DWORD s_tmp = 0, mc_tmp = 0, fl_tmp = 0;
+    if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, &s_tmp, &mc_tmp, &fl_tmp, wf, MAX_PATH + 1)) return FALSE;
+    tt::Malloc<char> un(name ? tt_w2acp(wn, -1) : nullptr);
+    tt::Malloc<char> uf(fs ? tt_w2acp(wf, -1) : nullptr);
+    size_t un_len = un ? strlen(un) : 0;
+    size_t uf_len = uf ? strlen(uf) : 0;
+    if (fs && (size_t)fl < uf_len + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && (size_t)nl < un_len + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }
+    if (name && !tt_mem_writable(name, un_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_mem_writable(fs, uf_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (name) memcpy(name, un.get(), un_len + 1);
+    if (fs) memcpy(fs, uf.get(), uf_len + 1);
+    if (serial) *serial = s_tmp;
+    if (maxc) *maxc = mc_tmp;
+    if (flags) *flags = fl_tmp;
     return TRUE;
 }
 static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
@@ -971,18 +1110,20 @@ static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
     if (!v) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
     struct OSVERSIONINFOEXA_ { DWORD size, major, minor, build, platform; char csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
     struct OSVERSIONINFOEXW_ { DWORD size, major, minor, build, platform; WCHAR csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
-    const OSVERSIONINFOEXA_ *a = (const OSVERSIONINFOEXA_ *)v;
+    if (!tt_mem_readable(v, sizeof(OSVERSIONINFOEXA_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    OSVERSIONINFOEXA_ a = {};
+    memcpy(&a, v, sizeof a);
     OSVERSIONINFOEXW_ w = {};
     w.size = sizeof w;
-    w.major = a->major;
-    w.minor = a->minor;
-    w.build = a->build;
-    w.platform = a->platform;
-    w.sp_major = a->sp_major;
-    w.sp_minor = a->sp_minor;
-    w.suite = a->suite;
-    w.product = a->product;
-    w.reserved = a->reserved;
+    w.major = a.major;
+    w.minor = a.minor;
+    w.build = a.build;
+    w.platform = a.platform;
+    w.sp_major = a.sp_major;
+    w.sp_minor = a.sp_minor;
+    w.suite = a.suite;
+    w.product = a.product;
+    w.reserved = a.reserved;
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
     static vvi_t f = (vvi_t)tt_builtin_lookup("kernel32", "VerifyVersionInfoW");
     return f ? f(&w, t, c) : TRUE;

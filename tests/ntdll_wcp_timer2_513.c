@@ -77,7 +77,7 @@ typedef NTSTATUS (WINAPI *pNtCreateWaitCompletionPacket)(HANDLE *, ACCESS_MASK, 
 typedef NTSTATUS (WINAPI *pNtAssociateWaitCompletionPacket)(HANDLE, HANDLE, HANDLE, void *, void *, NTSTATUS, ULONG_PTR, BOOLEAN *);
 typedef NTSTATUS (WINAPI *pNtCancelWaitCompletionPacket)(HANDLE, BOOLEAN);
 typedef NTSTATUS (WINAPI *pNtCreateTimer2)(HANDLE *, void *, OA_ *, ULONG, ACCESS_MASK);
-typedef NTSTATUS (WINAPI *pNtCreateIRTimer)(HANDLE *, ACCESS_MASK);
+typedef NTSTATUS (WINAPI *pNtCreateIRTimer)(HANDLE *, void *, ACCESS_MASK);
 typedef NTSTATUS (WINAPI *pNtSetTimer2)(HANDLE, const LARGE_INTEGER *, const LARGE_INTEGER *, const T2_SET_PARAMETERS_ *);
 typedef NTSTATUS (WINAPI *pNtCancelTimer2)(HANDLE, const T2_CANCEL_PARAMETERS_ *);
 typedef NTSTATUS (WINAPI *pNtFlushWriteBuffer)(void);
@@ -405,8 +405,8 @@ static void test_timer2(void *ro_page, void *guard_page)
     /* Probe & parameter validation on NtCreateTimer2 / NtCreateIRTimer */
     CHECKX(fnCreateTimer2(NULL, NULL, NULL, 0, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
     CHECKX(fnCreateTimer2((HANDLE *)ro_page, NULL, NULL, 0, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
-    CHECKX(fnCreateIRTimer(NULL, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
-    CHECKX(fnCreateIRTimer((HANDLE *)ro_page, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
+    CHECKX(fnCreateIRTimer(NULL, NULL, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
+    CHECKX(fnCreateIRTimer((HANDLE *)ro_page, NULL, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
 
     DWORD oldp = 0;
     CHECK(VirtualProtect(guard_page, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
@@ -438,8 +438,8 @@ static void test_timer2(void *ro_page, void *guard_page)
 
     /* Type isolation: IRTimer vs legacy Timer */
     HANDLE hIr = NULL, hNotif = NULL, hLeg = NULL;
-    CHECKX(fnCreateIRTimer(&hIr, TIMER_ALL_ACCESS), ST_SUCCESS);
-    CHECKX(fnZwCreateIRTimer(&hNotif, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(fnCreateIRTimer(&hIr, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(fnZwCreateIRTimer(&hNotif, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
     CloseHandle(hNotif);
     CHECKX(fnCreateTimer2(&hNotif, NULL, NULL, EX_TIMER_NOTIF, TIMER_ALL_ACCESS), ST_SUCCESS);
     CHECKX(fnCreateTimer(&hLeg, TIMER_ALL_ACCESS, NULL, 0), ST_SUCCESS);
@@ -541,15 +541,15 @@ static void test_timer2(void *ro_page, void *guard_page)
     CloseHandle(hIocp);
     CloseHandle(hSyncT2);
 
-    /* Raw syscalls for all 4 Timer2 / IRTimer syscalls (NtCreateIRTimer = 2 args!) */
+    /* Raw syscalls for all 4 Timer2 / IRTimer syscalls (NtCreateIRTimer = 3 args) */
     pNtCreateTimer2 rawCreateT2 = (pNtCreateTimer2)emit_raw(3, N_CREATE_TIMER2, 5);
-    pNtCreateIRTimer rawCreateIR = (pNtCreateIRTimer)emit_raw(4, N_CREATE_IRTMR, 2);
+    pNtCreateIRTimer rawCreateIR = (pNtCreateIRTimer)emit_raw(4, N_CREATE_IRTMR, 3);
     pNtSetTimer2 rawSetT2 = (pNtSetTimer2)emit_raw(5, N_SET_TIMER2, 4);
     pNtCancelTimer2 rawCancelT2 = (pNtCancelTimer2)emit_raw(6, N_CANCEL_TIMER2, 2);
 
     HANDLE hRaw1 = NULL, hRaw2 = NULL;
     CHECKX(rawCreateT2(&hRaw1, NULL, NULL, EX_TIMER_NOTIF | EX_TIMER_HIGH_RES, TIMER_ALL_ACCESS), ST_SUCCESS);
-    CHECKX(rawCreateIR(&hRaw2, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(rawCreateIR(&hRaw2, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
     due.QuadPart = -150000LL;
     CHECKX(rawSetT2(hRaw1, &due, NULL, &ok_sp), ST_SUCCESS);
     CHECKX(fnWaitSingle(hRaw1, FALSE, &to2s), ST_SUCCESS);

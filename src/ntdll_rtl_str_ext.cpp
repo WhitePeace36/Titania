@@ -530,19 +530,8 @@ static WINAPI NTSTATUS tt_RtlNtPathNameToDosPathName(ULONG flags, RTL_UNICODE_ST
         disp = (res.size() >= 2 && res[1] == ':') ? 3u : 1u;
     } else if (wstr_ieq_prefix(s, n, "\\Device\\HarddiskVolume")) {
         size_t pos = 22, end = pos;
-        unsigned long vol = 0;
-        while (end < n && s[end] >= '0' && s[end] <= '9') {
-            if (vol > 1000000ul) { vol = 0; break; }
-            vol = vol * 10 + (unsigned long)(s[end] - '0');
-            end++;
-        }
-        char letter = 0;
-        if (end > pos && vol && (end == n || s[end] == '\\')) {
-            std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
-            for (char l = 'A'; l <= 'Z'; l++) {
-                if (tt_fp::nt_volume(l) == want) { letter = l; break; }
-            }
-        }
+        while (end < n && s[end] != u'\\') end++;
+        char letter = tt_fp::nt_volume_letter((const char16_t *)s + pos, end - pos);
         if (letter) {
             res.push_back((char16_t)letter); res.push_back(':');
             if (end < n) res.append(s + end, s + n);

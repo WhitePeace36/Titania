@@ -990,11 +990,18 @@ static void test_tbs_eat_and_apis(void)
         CHECK(fCreate(tail4, &hctx) == TBS_E_TPM_NOT_FND && hctx == NULL, "TBS v1 at page end -> TPM_NOT_FOUND");
         *tail4 = 2;
         CHECK(fCreate(tail4, &hctx) == TBS_E_INVALID_PARM, "TBS v2 truncated (4 bytes) -> TBS_E_INVALID_CTX_PARAM");
-        /* Full 8-byte v2 struct -> TBS_E_TPM_NOT_FOUND */
+        /* Full 8-byte v2 struct: opens context when TPM 2.0 is present, else TBS_E_TPM_NOT_FOUND */
         UINT32 *tail8 = (UINT32 *)(pages + 0x1000 - 8);
         tail8[0] = 2; tail8[1] = 0x4; /* includeTpm20 */
         hctx = (void *)0x5678;
-        CHECK(fCreate(tail8, &hctx) == TBS_E_TPM_NOT_FND && hctx == NULL, "TBS v2 full 8 bytes -> TPM_NOT_FOUND");
+        BOOL (WINAPI *fPres0)(void) = (BOOL (WINAPI *)(void))(void *)GetProcAddress(tbs, "Tbsi_Is_Tpm_Present");
+        UINT32 (WINAPI *fClose0)(void *) = (UINT32 (WINAPI *)(void *))(void *)GetProcAddress(tbs, "Tbsip_Context_Close");
+        if (fPres0 && fPres0()) {
+            CHECK(fCreate(tail8, &hctx) == 0u && hctx != NULL, "TBS v2 full 8 bytes -> TBS_SUCCESS (TPM present)");
+            if (hctx && fClose0) CHECK(fClose0(hctx) == 0u, "TBS v2 close context");
+        } else {
+            CHECK(fCreate(tail8, &hctx) == TBS_E_TPM_NOT_FND && hctx == NULL, "TBS v2 full 8 bytes -> TPM_NOT_FOUND");
+        }
         VirtualFree(pages, 0, MEM_RELEASE);
     }
 

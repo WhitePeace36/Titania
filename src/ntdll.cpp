@@ -238,32 +238,18 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             return ST_SUCCESS;
         }
         if (istarts(n, "\\Device\\HarddiskVolume")) {
-            size_t pos = 22;
-            if (pos < n.size() && n[pos] >= u'1' && n[pos] <= u'9') {
-                unsigned long vol = 0;
-                size_t end = pos;
-                while (end < n.size() && n[end] >= u'0' && n[end] <= u'9') {
-                    if (vol > 1000000ul) { vol = 0; break; }
-                    vol = vol * 10 + (unsigned long)(n[end] - u'0');
-                    end++;
+            size_t pos = 22, end = pos;
+            while (end < n.size() && n[end] != u'\\') end++;
+            char letter = tt_fp::nt_volume_letter(n.data() + pos, end - pos);
+            if (letter) {
+                if (end == n.size()) {
+                    out = u"\\\\.\\"; out += (char16_t)letter; out += u':';
+                    return ST_SUCCESS;
                 }
-                if (vol && (end == n.size() || n[end] == u'\\')) {
-                    std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
-                    char letter = 0;
-                    for (char l = 'A'; l <= 'Z'; l++) {
-                        if (tt_fp::nt_volume(l) == want) { letter = l; break; }
-                    }
-                    if (letter) {
-                        if (end == n.size()) {
-                            out = u"\\\\.\\"; out += (char16_t)letter; out += u':';
-                            return ST_SUCCESS;
-                        }
-                        n = std::u16string(1, (char16_t)letter) + u":" + n.substr(end);
-                        had_nt_prefix = true;
-                        resolved = true;
-                        break;
-                    }
-                }
+                n = std::u16string(1, (char16_t)letter) + u":" + n.substr(end);
+                had_nt_prefix = true;
+                resolved = true;
+                break;
             }
             return ST_OBJECT_PATH_NOT_FOUND;
         }
@@ -2109,7 +2095,18 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         memcpy(b, &vct, 8);
         *(ULONG *)(b + 8) = vol_serial(h, fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
         b[16] = 1; /* SupportsObjects = TRUE (NTFS) */
-        static const char16_t label[] = u"";   /* GetVolumeInformation's label (was "Titania" here only) */
+        std::u16string label;
+        if (!fi.path.empty()) {
+            char *wp = tt_unix_to_win(fi.path.c_str());
+            if (wp) {
+                if (((wp[0] >= 'A' && wp[0] <= 'Z') || (wp[0] >= 'a' && wp[0] <= 'z')) && wp[1] == ':') {
+                    extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
+                    char root_key[4] = { (char)tolower((unsigned char)wp[0]), ':', '\\', 0 };
+                    tt_lookup_custom_vol_label(root_key, label);
+                }
+                free(wp);
+            }
+        }
         ULONG w; NTSTATUS_ s = put_name(label, b + 18, len - 18, (ULONG *)(b + 12), &w);
         io->Information = 18 + w;
         return io->Status = s;
@@ -3690,8 +3687,14 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             if (cls == 51) {
                 if (!TT_64 && !self_process(h)) return (NTSTATUS_)0xC0000231;
-                if (!self_process(h)) { set_rl(8u); return ST_SUCCESS; }
                 if (NTSTATUS_ s = probe_out(len)) return s;
+                if (!self_process(h)) {
+                    constexpr ULONG hdr_sz = 16u; /* x64 PROCESS_HANDLE_SNAPSHOT_INFORMATION header */
+                    set_rl(hdr_sz);
+                    if (!buf || len < hdr_sz) return ST_INFO_LENGTH_MISMATCH;
+                    memset(buf, 0, hdr_sz);
+                    return ST_SUCCESS;
+                }
                 return process_handle_snapshot(buf, len, ret);
             }
             if (cls == 85) {
@@ -3800,6 +3803,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             SIZE_T szf = len;
             memcpy(b, &szf, sizeof szf);
             memcpy(b + sizeof(SIZE_T), &o, sizeof o);
+            extern int tt_process_is_32bit(HANDLE h);
+            ULONG flags = (tt_process_is_32bit(h) > 0 ? 2u : 0u) | (o.ExitStatus != 0x103 ? 4u : 0u);
+            memcpy(b + sizeof(SIZE_T) + sizeof o, &flags, sizeof flags);
             if (ret) memcpy(ret, &len, sizeof len);
         } else {
             memcpy(b, &o, sizeof o);
@@ -4109,22 +4115,34 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
         bool is_self = self_process(h);
         if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
-        uint64_t ut = 0, kt = 0, start_boot = 0, create_ft = 0;
-        if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
-            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-            uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
-            create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
-        } else if (is_self) {
-            create_ft = (uint64_t)proc_start_ft;
-        }
+        uint64_t ut = 0, kt = 0, start_boot = 0, create_ft = 0, exit_ft = 0;
         if (is_self) {
+            if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
+                struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+                uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
+                create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
+            } else {
+                create_ft = (uint64_t)proc_start_ft;
+            }
             struct rusage r;
             if (!getrusage(RUSAGE_SELF, &r)) {
                 ut = (uint64_t)r.ru_utime.tv_sec * 10000000ull + (uint64_t)r.ru_utime.tv_usec * 10ull;
                 kt = (uint64_t)r.ru_stime.tv_sec * 10000000ull + (uint64_t)r.ru_stime.tv_usec * 10ull;
             }
+        } else {
+            tt::Ref po = tt::handle(h, TT_OBJ_PROCESS);
+            extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
+            extern void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
+            if (po && tt_spawn_get_times(po.get(), &create_ft, &exit_ft, &kt, &ut)) {
+                /* Process exited: persisted create/exit/cpu times populated above. */
+            } else if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
+                struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+                uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
+                create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
+                if (po) tt_spawn_note_times(po.get(), create_ft, kt, ut);
+            }
         }
-        int64_t q[4] = { (int64_t)create_ft, 0, (int64_t)kt, (int64_t)ut };
+        int64_t q[4] = { (int64_t)create_ft, (int64_t)exit_ft, (int64_t)kt, (int64_t)ut };
         memcpy(b, q, sizeof q);
         return ST_SUCCESS;
     }
@@ -4870,7 +4888,14 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
                         * invalid one or one with only THREAD_QUERY_LIMITED_INFORMATION succeeds, Win11) */
         if (probe_guest && len) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
         else if (!buf) return ST_ACCESS_VIOLATION;
-        ULONG v = 0; memcpy(buf, &v, 4); set_rl(4u);
+        int active = 0;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *th = tt_threads; th; th = th->next) {
+            if (!__atomic_load_n(&th->finished, __ATOMIC_ACQUIRE) && ++active >= 2) break;
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        ULONG v = (active <= 1) ? 1u : 0u;
+        memcpy(buf, &v, 4); set_rl(4u);
         return ST_SUCCESS;
     }
     /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */

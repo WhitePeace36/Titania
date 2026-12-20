@@ -178,12 +178,8 @@ static void test_sysinfo_modules_and_debug_align(void)
         CHECK(mods->NumberOfModules == expected_count, "cls=11 NumberOfModules=%lu want %lu", (unsigned long)mods->NumberOfModules, (unsigned long)expected_count);
         for (ULONG i = 0; i < mods->NumberOfModules; i++) {
             const RTL_PROCESS_MODULE_INFO_T *m = &mods->Modules[i];
-            ULONG_PTR ib = (ULONG_PTR)m->ImageBase;
-#ifdef _WIN64
-            CHECK(ib >= (ULONG_PTR)0xFFFF800000000000ULL, "mod[%lu] non-kernel base %p", (unsigned long)i, m->ImageBase);
-#else
-            CHECK(ib >= (ULONG_PTR)0x80000000u, "mod[%lu] non-kernel base %p", (unsigned long)i, m->ImageBase);
-#endif
+            /* Win11 24H2 KASLR restriction: ImageBase is NULL without SeDebugPrivilege */
+            CHECK(m->ImageBase == NULL, "mod[%lu] leaked base %p without SeDebugPrivilege", (unsigned long)i, m->ImageBase);
             CHECK(m->ImageSize >= 0x1000u, "mod[%lu] ImageSize=%#lx", (unsigned long)i, (unsigned long)m->ImageSize);
             CHECK(m->LoadOrderIndex == (USHORT)i && m->LoadCount >= 1, "mod[%lu] idx=%u lc=%u", (unsigned long)i, m->LoadOrderIndex, m->LoadCount);
             size_t plen = strnlen(m->FullPathName, sizeof m->FullPathName);
@@ -199,6 +195,31 @@ static void test_sysinfo_modules_and_debug_align(void)
         }
         CHECK(_stricmp(mods->Modules[0].FullPathName + mods->Modules[0].OffsetToFileName, "ntoskrnl.exe") == 0,
               "Modules[0] is '%s' want ntoskrnl.exe", mods->Modules[0].FullPathName);
+
+        /* Enable SeDebugPrivilege and verify real kernel bases appear */
+        HANDLE hTok = NULL;
+        TOKEN_PRIVILEGES tp = { 0 };
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok) &&
+            LookupPrivilegeValueA(NULL, "SeDebugPrivilege", &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof tp, NULL, NULL);
+            if (GetLastError() == ERROR_SUCCESS) {
+                ULONG got_dbg = 0;
+                CHECK(pQsi(11, buf, need, &got_dbg) == 0 && got_dbg == need, "cls=11(SeDebugPrivilege) failed");
+                for (ULONG i = 0; i < mods->NumberOfModules; i++) {
+                    ULONG_PTR ib = (ULONG_PTR)mods->Modules[i].ImageBase;
+#ifdef _WIN64
+                    CHECK(ib >= (ULONG_PTR)0xFFFF800000000000ULL, "mod[%lu] non-kernel base %p", (unsigned long)i, mods->Modules[i].ImageBase);
+#else
+                    CHECK(ib >= (ULONG_PTR)0x80000000u, "mod[%lu] non-kernel base %p", (unsigned long)i, mods->Modules[i].ImageBase);
+#endif
+                }
+                tp.Privileges[0].Attributes = 0;
+                AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof tp, NULL, NULL);
+            }
+            CloseHandle(hTok);
+        }
         free(buf);
     }
 

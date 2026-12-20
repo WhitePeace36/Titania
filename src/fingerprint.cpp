@@ -831,6 +831,29 @@ std::string nt_volume(char d)
     d = (char)toupper((unsigned char)d);
     return "\\Device\\HarddiskVolume" + std::to_string(d == 'C' ? 1 : d == 'Z' ? 2 : 3 + (d - 'A'));
 }
+char nt_volume_letter(const char *digits, size_t len)
+{
+    if (!digits || !len || len > 2 || digits[0] < '1' || digits[0] > '9') return 0;
+    unsigned vol = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (digits[i] < '0' || digits[i] > '9') return 0;
+        vol = vol * 10u + (unsigned)(digits[i] - '0');
+    }
+    if (vol == 1u) return 'C';
+    if (vol == 2u) return 'Z';
+    if (vol >= 3u && vol <= 27u && vol != 5u) return (char)('A' + (vol - 3u));
+    return 0;
+}
+char nt_volume_letter(const char16_t *digits, size_t len)
+{
+    if (!digits || !len || len > 2) return 0;
+    char tmp[2];
+    for (size_t i = 0; i < len; i++) {
+        if (digits[i] < u'0' || digits[i] > u'9') return 0;
+        tmp[i] = (char)digits[i];
+    }
+    return nt_volume_letter(tmp, len);
+}
 std::u16string nt_path(const std::u16string &w)
 {
     if (w.size() < 2 || w[1] != u':' || !((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z')) return w;

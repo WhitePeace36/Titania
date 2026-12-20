@@ -1859,9 +1859,8 @@ static WINAPI BOOL tt_BackupWriteEx(HANDLE hFile, BYTE *lpBuffer, DWORD nToWrite
 }
 
 static WINAPI DWORD tt_DuplicateEncryptionInfoFileExt(const WCHAR *src, const WCHAR *dst, DWORD disp,
-                                                      DWORD attr, const void *sa, DWORD flags)
+                                                      DWORD attr, const void *sa)
 {
-    (void)flags;
     std::u16string s1, s2;
     if (!pvc_read_wstr(src, s1, 4096) || !pvc_read_wstr(dst, s2, 4096)) return ERROR_INVALID_PARAMETER;
     static void *slot_;

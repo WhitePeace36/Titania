@@ -5625,7 +5625,7 @@ static void test_toolhelp_heap_and_k32(void)
     }
     if (pEdd && pEpfW && pEpfA && pDdbA && pDdbW && pDdfA && pDdfW && pGws && pGwsEx) {
         void *drv[4]; DWORD need = 99;
-        CHECK(pEdd(drv, sizeof drv, &need) && need == 0);
+        CHECK(pEdd(drv, sizeof drv, &need) && need > 0 && (need % sizeof(void *)) == 0);
         SetLastError(0xdead);
         CHECK(!pEdd(drv, sizeof drv, NULL) && GetLastError() == ERROR_NOACCESS);
 

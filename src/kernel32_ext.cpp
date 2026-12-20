@@ -1462,33 +1462,29 @@ static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src
 static const WCHAR *base_name(const WCHAR *p) { const WCHAR *b = p; for (; p && *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
 static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)src[i]; dst[i] = 0; }
 
-static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
+struct remote_mod {
+    MODULEENTRY32W_ me;
+    void *entry_point;
+};
+
+static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mod> &out, DWORD *err_out)
 {
-    int scope = tt_process_scope(pid);
-    if (scope == TT_SCOPE_NONE) { *err_out = tt_system_process(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER; return false; }   /* (System: as OpenProcess(4)) */
-    if (scope == TT_SCOPE_HOST) { *err_out = ERROR_ACCESS_DENIED; return false; }
-    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    K32(pOP, op_t, "OpenProcess");
     K32(pRPM, rpm_t, "ReadProcessMemory");
-    K32(pCH, ch_t, "CloseHandle");
-    if (!pOP || !pRPM || !pCH) { *err_out = ERROR_ACCESS_DENIED; return false; }
-    HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid);
-    if (!hp) { *err_out = tt_get_last_error(); if (!*err_out) *err_out = ERROR_ACCESS_DENIED; return false; }
+    if (!pRPM) { *err_out = ERROR_ACCESS_DENIED; return false; }
     extern int tt_process_is_32bit(HANDLE h);
-    if (tt_process_is_32bit(hp) != (TT_64 ? 0 : 1)) { pCH(hp); *err_out = 299 /* ERROR_PARTIAL_COPY */; return false; }
+    if (tt_process_is_32bit(hp) != (TT_64 ? 0 : 1)) { *err_out = 299 /* ERROR_PARTIAL_COPY */; return false; }
     struct PBI_ { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
-    if (tt_nt_query_info_process_internal(hp, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    if (tt_nt_query_info_process_internal(hp, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) { *err_out = ERROR_PARTIAL_COPY; return false; }
     auto rread = [&](uintptr_t addr, void *buf, size_t len) -> bool {
         SIZE_T got = 0;
         return addr && pRPM(hp, (const void *)addr, buf, len, &got) && got == len;
     };
     ULONG_PTR ldr = 0;
-    if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { *err_out = ERROR_PARTIAL_COPY; return false; }
     uintptr_t head = (uintptr_t)ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
     LIST_ENTRY le = {};
-    if (!rread(head, &le, sizeof le)) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    if (!rread(head, &le, sizeof le)) { *err_out = ERROR_PARTIAL_COPY; return false; }
     size_t steps = 0;
     for (uintptr_t cur = (uintptr_t)le.Flink; cur && cur != head && out.size() < 4096 && steps++ < 4096;) {
         LDR_DATA_TABLE_ENTRY ent = {};
@@ -1497,7 +1493,8 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
         if (next == cur) break;
         cur = next;
         if (!ent.DllBase) continue;
-        MODULEENTRY32W_ m = {};
+        remote_mod rm = {};
+        MODULEENTRY32W_ &m = rm.me;
         m.dwSize = sizeof m;
         m.th32ModuleID = 1;
         m.th32ProcessID = pid;
@@ -1505,6 +1502,7 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
         m.modBaseAddr = (BYTE *)ent.DllBase;
         m.modBaseSize = ent.SizeOfImage;
         m.hModule = (HMODULE)ent.DllBase;
+        rm.entry_point = ent.EntryPoint;
         if (ent.FullDllName.Length && ent.FullDllName.Buffer) {
             size_t cnt = std::min<size_t>(ent.FullDllName.Length / 2, 259);
             WCHAR tmp[260] = {};
@@ -1523,10 +1521,31 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
             }
         }
         if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
-        out.push_back(m);
+        out.push_back(rm);
     }
-    pCH(hp);
     return true;
+}
+
+static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
+{
+    int scope = tt_process_scope(pid);
+    if (scope == TT_SCOPE_NONE) { *err_out = tt_system_process(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER; return false; }   /* (System: as OpenProcess(4)) */
+    if (scope == TT_SCOPE_HOST) { *err_out = ERROR_ACCESS_DENIED; return false; }
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    K32(pOP, op_t, "OpenProcess");
+    K32(pCH, ch_t, "CloseHandle");
+    if (!pOP || !pCH) { *err_out = ERROR_ACCESS_DENIED; return false; }
+    HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid);
+    if (!hp) { *err_out = tt_get_last_error(); if (!*err_out) *err_out = ERROR_ACCESS_DENIED; return false; }
+    std::vector<remote_mod> rmods;
+    bool ok = collect_remote_modules_h(hp, pid, rmods, err_out);
+    pCH(hp);
+    if (ok) {
+        out.reserve(out.size() + rmods.size());
+        for (const auto &rm : rmods) out.push_back(rm.me);
+    }
+    return ok;
 }
 
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
@@ -1854,22 +1873,49 @@ static bool psapi_check_proc(HANDLE p, DWORD need = 0x0410u, bool any_of = false
     }
     return true;
 }
+static bool psapi_is_remote(HANDLE p, DWORD *pid_out = nullptr)
+{
+    if (p == (HANDLE)(LONG_PTR)-1) return false;
+    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o || tt_process_is_self(o.get())) return false;
+    if (pid_out) *pid_out = (DWORD)o->u.process.pid;
+    return true;
+}
+static const remote_mod *psapi_find_remote_mod(const std::vector<remote_mod> &rmods, HMODULE h)
+{
+    if (!h) return rmods.empty() ? nullptr : &rmods[0];
+    for (const auto &rm : rmods) if (rm.me.hModule == h) return &rm;
+    return nullptr;
+}
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!psapi_check_proc(p)) return 0;
     std::u16string name;
-    auto copy_base = [&](tt_module *m) -> bool {
-        if (!m) return false;
-        if (m->win_path) {
-            name.assign((const char16_t *)base_name(m->win_path));
-        } else {
-            WCHAR tmp[256];
-            wide_from_ascii(tmp, m->name, 256);
-            name.assign((const char16_t *)tmp);
+    DWORD rpid = 0;
+    bool found = false;
+    if (psapi_is_remote(p, &rpid)) {
+        std::vector<remote_mod> rmods;
+        DWORD err = ERROR_ACCESS_DENIED;
+        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
+        if (const remote_mod *rm = psapi_find_remote_mod(rmods, h)) {
+            const WCHAR *bn = rm->me.szModule[0] ? rm->me.szModule : base_name(rm->me.szExePath);
+            name.assign((const char16_t *)bn);
+            found = true;
         }
-        return true;
-    };
-    bool found = h ? tt::with_module_by_addr(h, copy_base) : copy_base(tt_main_module);
+    } else {
+        auto copy_base = [&](tt_module *m) -> bool {
+            if (!m) return false;
+            if (m->win_path) {
+                name.assign((const char16_t *)base_name(m->win_path));
+            } else {
+                WCHAR tmp[256];
+                wide_from_ascii(tmp, m->name, 256);
+                name.assign((const char16_t *)tmp);
+            }
+            return true;
+        };
+        found = h ? tt::with_module_by_addr(h, copy_base) : copy_base(tt_main_module);
+    }
     if (!found) return set_error_ret(ERROR_INVALID_HANDLE, 0);
     size_t l = name.size();
     if (!len) return 0;
@@ -1901,17 +1947,30 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
 }
 static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
-    extern DWORD tt_spawn_pid(HANDLE h);
-    DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
-    if (pid && pid != (DWORD)getpid() && !h) {   /* another process's main image */
-        extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);
-        WCHAR *img = tt_image_of_handle(p, false, nullptr);
-        if (!img) return set_error_ret(ERROR_ACCESS_DENIED, 0);
-        size_t n = tt_wcslen(img);
-        if (!len) { free(img); return 0; }
-        if (!buf) { free(img); return set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+    DWORD rpid = 0;
+    if (psapi_is_remote(p, &rpid)) {
+        if (!h) {   /* another process's main image (also called with PROCESS_QUERY_LIMITED_INFORMATION) */
+            extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);
+            WCHAR *img = tt_image_of_handle(p, false, nullptr);
+            if (img) {
+                size_t n = tt_wcslen(img);
+                if (!len) { free(img); return 0; }
+                if (!buf) { free(img); return set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+                if (n >= len) n = len - 1;
+                memcpy(buf, img, n * 2); buf[n] = 0; free(img);
+                return (DWORD)n;
+            }
+        }
+        std::vector<remote_mod> rmods;
+        DWORD err = ERROR_ACCESS_DENIED;
+        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
+        const remote_mod *rm = psapi_find_remote_mod(rmods, h);
+        if (!rm || !rm->me.szExePath[0]) return set_error_ret(ERROR_INVALID_HANDLE, 0);
+        size_t n = tt_wcslen(rm->me.szExePath);
+        if (!len) return 0;
+        if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
         if (n >= len) n = len - 1;
-        memcpy(buf, img, n * 2); buf[n] = 0; free(img);
+        memcpy(buf, rm->me.szExePath, n * 2); buf[n] = 0;
         return (DWORD)n;
     }
     typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
@@ -2021,7 +2080,19 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
     if (TT_64 && filter != 0 && (filter & 3u) == 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     std::vector<HMODULE> list;
-    {
+    const bool skip_64_only_32 = TT_64 && (filter & 3u) == 1u; /* LIST_MODULES_32BIT on a 64-bit process: 0 modules */
+    DWORD rpid = 0;
+    if (psapi_is_remote(p, &rpid)) {
+        extern int tt_process_is_32bit(HANDLE h);
+        if (tt_process_is_32bit(p) != (TT_64 ? 0 : 1)) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+        if (!skip_64_only_32) {
+            std::vector<remote_mod> rmods;
+            DWORD err = ERROR_ACCESS_DENIED;
+            if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
+            list.reserve(rmods.size());
+            for (const auto &rm : rmods) list.push_back(rm.me.hModule);
+        }
+    } else if (!skip_64_only_32) {
         tt::ModListRead rd;   /* not the loader lock: that would wait for a DllMain on another thread */
         TT_FOR_EACH_MODULE(m) list.push_back((HMODULE)m->base);
     }
@@ -2041,15 +2112,30 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
     if (cb < sizeof *mi) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     MODULEINFO_ info = {};
-    auto copy_info = [&](tt_module *m) -> bool {
-        if (!m) return false;
-        info.lpBaseOfDll = m->base;
-        info.SizeOfImage = tt_module_size(m);
-        info.EntryPoint = tt_module_entry(m);
-        return true;
-    };
-    bool found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
+    DWORD rpid = 0;
+    bool found = false;
+    if (psapi_is_remote(p, &rpid)) {
+        std::vector<remote_mod> rmods;
+        DWORD err = ERROR_ACCESS_DENIED;
+        if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
+        if (const remote_mod *rm = psapi_find_remote_mod(rmods, h)) {
+            info.lpBaseOfDll = rm->me.modBaseAddr;
+            info.SizeOfImage = rm->me.modBaseSize;
+            info.EntryPoint = rm->entry_point;
+            found = true;
+        }
+    } else {
+        auto copy_info = [&](tt_module *m) -> bool {
+            if (!m) return false;
+            info.lpBaseOfDll = m->base;
+            info.SizeOfImage = tt_module_size(m);
+            info.EntryPoint = tt_module_entry(m);
+            return true;
+        };
+        found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
+    }
     if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_HANDLE, FALSE);
+    if (!tt_mem_writable(mi, sizeof *mi)) return set_error_ret(ERROR_NOACCESS, FALSE);
     *mi = info;
     return TRUE;
 }
@@ -2205,34 +2291,114 @@ static_assert(sizeof(ENUM_PAGE_FILE_INFORMATION_) == (TT_64 ? 32 : 20), "ENUM_PA
 static_assert(sizeof(PSAPI_WS_WATCH_INFORMATION_) == (TT_64 ? 16 : 8), "PSAPI_WS_WATCH_INFORMATION");
 static_assert(sizeof(PSAPI_WS_WATCH_INFORMATION_EX_) == (TT_64 ? 32 : 16), "PSAPI_WS_WATCH_INFORMATION_EX");
 
-/* User-mode runtime: no Windows kernel .sys drivers loaded. */
+struct RTL_PROCESS_MODULE_INFO_PSAPI_ {
+    HANDLE Section;
+    void *MappedBase;
+    void *ImageBase;
+    ULONG ImageSize;
+    ULONG Flags;
+    USHORT LoadOrderIndex;
+    USHORT InitOrderIndex;
+    USHORT LoadCount;
+    USHORT OffsetToFileName;
+    char FullPathName[256];
+};
+struct RTL_PROCESS_MODULES_PSAPI_ {
+    ULONG NumberOfModules;
+    RTL_PROCESS_MODULE_INFO_PSAPI_ Modules[1];
+};
+static_assert(sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_) == (TT_64 ? 296 : 284), "RTL_PROCESS_MODULE_INFO");
+
+static bool query_sys_drivers(std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> &out)
+{
+    out.clear();
+    typedef NTSTATUS (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
+    static void *qsi_slot;
+    qsi_t qsi = (qsi_t)tt_cached_builtin(&qsi_slot, "ntdll", "NtQuerySystemInformation");
+    if (!qsi) return false;
+    ULONG need = 0;
+    NTSTATUS st = qsi(11 /* SystemModuleInformation */, nullptr, 0, &need);
+    if (st != (NTSTATUS)0xC0000004u && st != 0) return false;
+    if (need < offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules) || need > 16u * 1024u * 1024u) return false;
+    std::vector<uint8_t> buf(need);
+    ULONG got = 0;
+    st = qsi(11, buf.data(), need, &got);
+    if (st != 0) return false;
+    ULONG count = 0;
+    memcpy(&count, buf.data(), sizeof count);
+    size_t hdr = offsetof(RTL_PROCESS_MODULES_PSAPI_, Modules);
+    size_t max_n = (buf.size() - hdr) / sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_);
+    if (count > max_n) count = (ULONG)max_n;
+    out.resize(count);
+    for (ULONG i = 0; i < count; i++)
+        memcpy(&out[i], buf.data() + hdr + (size_t)i * sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_), sizeof(RTL_PROCESS_MODULE_INFO_PSAPI_));
+    return true;
+}
 static WINAPI BOOL tt_K32EnumDeviceDrivers(void **bases, DWORD cb, DWORD *needed)
 {
-    (void)bases; (void)cb;
     if (!needed || !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
-    *needed = 0;
+    std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> mods;
+    if (!query_sys_drivers(mods)) { *needed = 0; return TRUE; }
+    DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(void *), (DWORD)mods.size());
+    if (fill) {
+        if (!bases || !tt_mem_writable(bases, (size_t)fill * sizeof(void *))) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000005u);
+            return FALSE;
+        }
+        for (DWORD i = 0; i < fill; i++) bases[i] = mods[i].ImageBase;
+    }
+    *needed = (DWORD)(mods.size() * sizeof(void *));
     return TRUE;
 }
-static WINAPI DWORD tt_K32GetDeviceDriverBaseNameW(void *base, WCHAR *buf, DWORD len)
+static bool find_sys_driver_name(void *base, bool base_only, std::string &out)
 {
-    (void)base;
-    if (buf && len && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
-    return set_error_ret(ERROR_INVALID_HANDLE, 0);
+    if (!base) return false;
+    std::vector<RTL_PROCESS_MODULE_INFO_PSAPI_> mods;
+    if (!query_sys_drivers(mods)) return false;
+    for (const auto &m : mods) {
+        if (m.ImageBase == base) {
+            size_t plen = strnlen(m.FullPathName, sizeof m.FullPathName);
+            size_t off = (base_only && m.OffsetToFileName < plen) ? m.OffsetToFileName : 0;
+            out.assign(m.FullPathName + off, plen - off);
+            return true;
+        }
+    }
+    return false;
 }
-static WINAPI DWORD tt_K32GetDeviceDriverBaseNameA(void *base, char *buf, DWORD len)
+static DWORD device_driver_name_w(void *base, WCHAR *buf, DWORD len, bool base_only)
 {
-    (void)base;
-    if (buf && len && tt_mem_writable(buf, sizeof(char))) buf[0] = 0;
-    return set_error_ret(ERROR_INVALID_HANDLE, 0);
+    std::string s;
+    if (!find_sys_driver_name(base, base_only, s)) {
+        if (buf && len && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
+        return set_error_ret(ERROR_INVALID_HANDLE, 0);
+    }
+    if (!len) return 0;
+    if (!buf || !tt_mem_writable(buf, (size_t)std::min<DWORD>((DWORD)s.size() + 1, len) * sizeof(WCHAR)))
+        return set_error_ret(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER, 0);
+    size_t cp = s.size() < (size_t)len ? s.size() : (size_t)(len - 1);
+    for (size_t i = 0; i < cp; i++) buf[i] = (WCHAR)(unsigned char)s[i];
+    buf[cp] = 0;
+    return (DWORD)cp;
 }
-static WINAPI DWORD tt_K32GetDeviceDriverFileNameW(void *base, WCHAR *buf, DWORD len)
+static DWORD device_driver_name_a(void *base, char *buf, DWORD len, bool base_only)
 {
-    return tt_K32GetDeviceDriverBaseNameW(base, buf, len);
+    std::string s;
+    if (!find_sys_driver_name(base, base_only, s)) {
+        if (buf && len && tt_mem_writable(buf, sizeof(char))) buf[0] = 0;
+        return set_error_ret(ERROR_INVALID_HANDLE, 0);
+    }
+    if (!len) return 0;
+    if (!buf || !tt_mem_writable(buf, (size_t)std::min<DWORD>((DWORD)s.size() + 1, len)))
+        return set_error_ret(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER, 0);
+    size_t cp = s.size() < (size_t)len ? s.size() : (size_t)(len - 1);
+    if (cp) memcpy(buf, s.data(), cp);
+    buf[cp] = 0;
+    return (DWORD)cp;
 }
-static WINAPI DWORD tt_K32GetDeviceDriverFileNameA(void *base, char *buf, DWORD len)
-{
-    return tt_K32GetDeviceDriverBaseNameA(base, buf, len);
-}
+static WINAPI DWORD tt_K32GetDeviceDriverBaseNameW(void *base, WCHAR *buf, DWORD len) { return device_driver_name_w(base, buf, len, true); }
+static WINAPI DWORD tt_K32GetDeviceDriverBaseNameA(void *base, char *buf, DWORD len) { return device_driver_name_a(base, buf, len, true); }
+static WINAPI DWORD tt_K32GetDeviceDriverFileNameW(void *base, WCHAR *buf, DWORD len) { return device_driver_name_w(base, buf, len, false); }
+static WINAPI DWORD tt_K32GetDeviceDriverFileNameA(void *base, char *buf, DWORD len) { return device_driver_name_a(base, buf, len, false); }
 static WINAPI BOOL tt_K32EnumPageFilesW(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE_INFORMATION_ *, const WCHAR *), void *ctx)
 {
     if (!cb) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);

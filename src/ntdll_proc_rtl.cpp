@@ -863,6 +863,7 @@ struct WnfStateEntry {
     ULONG change_stamp = 0;
     std::vector<uint8_t> data;
 };
+constexpr size_t MAX_WNF_ENTRIES = 4096;
 pthread_mutex_t g_wnf_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, WnfStateEntry> g_wnf_store;
 ULONG g_wnf_serial_group = 1;
@@ -1219,9 +1220,13 @@ static WINAPI NTSTATUS tt_RtlPublishWnfStateData(ULONG64 state_name, const void 
     if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
     if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
     tt::ScopedLock l(g_wnf_mu);
-    auto &e = g_wnf_store[state_name];
-    e.change_stamp++;
-    e.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
+    auto it = g_wnf_store.find(state_name);
+    if (it == g_wnf_store.end()) {
+        if (g_wnf_store.size() >= MAX_WNF_ENTRIES) return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+        it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
+    }
+    it->second.change_stamp++;
+    it->second.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
     return ST_SUCCESS;
 }
 
@@ -1233,10 +1238,15 @@ static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, cons
     if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : ST_INVALID_PARAMETER;
     if (len > 4096u) return ST_BUFFER_TOO_SMALL_P;
     tt::ScopedLock l(g_wnf_mu);
-    auto &e = g_wnf_store[state_name];
-    if (e.change_stamp != match_stamp) return ST_UNSUCCESSFUL;
-    e.change_stamp++;
-    e.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
+    auto it = g_wnf_store.find(state_name);
+    ULONG cur_stamp = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
+    if (cur_stamp != match_stamp) return ST_UNSUCCESSFUL;
+    if (it == g_wnf_store.end()) {
+        if (g_wnf_store.size() >= MAX_WNF_ENTRIES) return (NTSTATUS)0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+        it = g_wnf_store.emplace(state_name, WnfStateEntry{}).first;
+    }
+    it->second.change_stamp++;
+    it->second.data.assign((const uint8_t *)buf, (const uint8_t *)buf + len);
     return ST_SUCCESS;
 }
 

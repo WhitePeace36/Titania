@@ -331,8 +331,16 @@ static void test_psapi(void)
     SetLastError(0);
     CHECK(!pEpmx((HANDLE)(uintptr_t)0xfff4, mods, sizeof mods, &mneed, 0x7f55aa55u) && GetLastError() == ERROR_INVALID_HANDLE,
           "EnumProcessModulesEx filter=0x7f55aa55 passes filter check -> GLE=6");
+#ifdef _WIN64
+    /* Low 2 bits = 1 (LIST_MODULES_32BIT): 0 modules on a 64-bit process; 0x7f55aa56/57 return 64-bit modules */
+    CHECK(pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x7f55aa55u) == TRUE && mneed == 0,
+          "EnumProcessModulesEx filter=0x7f55aa55 (LIST_MODULES_32BIT) returns 0 on x64");
+    CHECK(pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x7f55aa56u) == TRUE && mneed >= sizeof(HMODULE),
+          "EnumProcessModulesEx filter=0x7f55aa56 (LIST_MODULES_64BIT) succeeds on x64");
+#else
     CHECK(pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x7f55aa55u) == TRUE && mneed >= sizeof(HMODULE),
           "EnumProcessModulesEx filter=0x7f55aa55 succeeds on current process");
+#endif
     SetLastError(0);
     CHECK(!pGpmi(NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
           "GetProcessMemoryInfo(NULL, NULL, 0) -> GLE=87");

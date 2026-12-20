@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "util/secureboot.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -314,37 +315,19 @@ bool freeze_active_locked(void)
 /* ---- UEFI variables (efivarfs) ---- */
 
 constexpr const char *EFI_GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+constexpr uint8_t EFI_GLOBAL_GUID_BYTES[16] = {
+    0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+    0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
+};
 constexpr const char *EFIVARS = "/sys/firmware/efi/efivars";
 constexpr size_t EFI_VAR_MAX = 65536;
 
-bool uefi(void) { return access("/sys/firmware/efi", F_OK) == 0; }
+bool uefi(void) { return tt_efi_is_uefi(); }
 
 /* the data of an EFI global variable (without its attributes); false: missing or unreadable */
 bool efi_read(const char *name, std::vector<uint8_t> &data)
 {
-    data.clear();
-    std::string path = std::string(EFIVARS) + "/" + name + "-" + EFI_GLOBAL_GUID;
-    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat fst = {};
-    bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode);
-    std::vector<uint8_t> raw;
-    if (ok) {
-        raw.resize(EFI_VAR_MAX + 4);
-        size_t got = 0;
-        while (got < raw.size()) {
-            ssize_t n = read(fd, raw.data() + got, raw.size() - got);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            got += (size_t)n;
-        }
-        ok = got >= 4 && got <= EFI_VAR_MAX + 4;
-        raw.resize(got);
-    }
-    close(fd);
-    if (!ok) return false;
-    data.assign(raw.begin() + 4, raw.end());
-    return true;
+    return tt_efi_read_var(name, EFI_GLOBAL_GUID_BYTES, data, nullptr, EFI_VAR_MAX);
 }
 
 /* the ids of BootOrder / DriverOrder (UINT16 each) */

@@ -3011,6 +3011,20 @@ run "wave_1356_hunt1_net_pipe_reg (Wave 1356: Hunt-1 ws2 Dekker/AcceptEx, pipe D
 run "wave_1360_hunt1_safety_unify_abi (Wave 1360: Hunt-1 shlwapi/setupapi memory safety, i386 COM/OLE/RPC ABI, WinRT contract v19, util guest_probe/str_conv/pe_view/filetime/guid/base64 unification, ETW STATUS_BUFFER_OVERFLOW)" "WAVE_1360_HUNT1_SAFETY_UNIFY_ABI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1360_hunt1_safety_unify_abi.exe
 run "wave_1355_hunt1_core_perf_locks (Wave 1355: Hunt-1 tt_nosuspend/tt_ns_blocked locks, TEB PID/rdtscp CPU/NtDelayExecution, dosdev mask, lock-free native GPA + modtab lname hash, timer min-heaps, hidden spans/lazy export bailout, RtlCreateActivationContext @24, dynamic >64 TLS, file-backed datafile/image-res)" "WAVE_1355_HUNT1_CORE_PERF_LOCKS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1355_hunt1_core_perf_locks.exe
 run "wave_1358_hunt1_media_audio_kmt (Wave 1358: Hunt-1 MMIO mu/probes, VideoDeviceHandles off-lock QI, MFPlay off-lock IO, DPlay off-lock join + DirectPlayVoiceCreate@12, WinMM MIDI teardown, DMusic off-lock AddRef, ScopedLock guest-AV parity, D3DKMT futex/stack wait, XAudio2/MSACM probes)" "WAVE_1358_HUNT1_MEDIA_AUDIO_KMT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1358_hunt1_media_audio_kmt.exe
+run "wave_1359_hunt1_win11_nt_psapi (Wave 1359: Hunt-1 Win11 26100 parity — remote PSAPI, drivers/KASLR, ProcessHandleInfo/PEBI/LastThread, UEFI, nt_volume_letter, Token 13/22, Volume/Profile, Process/Thread times, PF 20/21/60/61, i386 stdcall ABI, WNF, TPM/TBS)" "WAVE_1359_ALL OK" sh -c '
+    ok=1
+    o0=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1359_hunt1_win11_nt_psapi.exe)
+    printf "%s\n" "$o0" | grep -q "WAVE_1359_HUNT1_WIN11_NT_PSAPI OK" || ok=0
+    td=$(mktemp -d) || exit 1
+    trap "rm -rf \"$td\"" EXIT
+    mkdir -p "$td/sys/class/tpm/tpm0/ppi"
+    printf "2\n" > "$td/sys/class/tpm/tpm0/tpm_version_major"
+    printf "Manufacturer: 0x414d4400\nFirmware version: 3.92\n" > "$td/sys/class/tpm/tpm0/caps"
+    printf "1.3\n" > "$td/sys/class/tpm/tpm0/ppi/version"
+    o1=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_FP_ROOT="$td" ../titania wave_1359_hunt1_win11_nt_psapi.exe --tpm-mfg)
+    printf "%s\n" "$o1" | grep -q "WAVE_1359_TPM_MFG OK" || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1359_ALL OK"; else printf "o0:\n%s\no1:\n%s\n" "$o0" "$o1"; fi
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

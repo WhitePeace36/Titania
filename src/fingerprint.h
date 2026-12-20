@@ -102,6 +102,9 @@ std::string volume_guid(char letter);
  * API that names a volume uses it (QueryDosDevice, GetFinalPathNameByHandle, NtQueryObject, process image names,
  * GetMappedFileName), so an NT name maps back to its drive through QueryDosDevice */
 std::string nt_volume(char d);
+/* inverse of nt_volume: digits after "\Device\HarddiskVolume" -> 'A'..'Z', or 0 on invalid (leading '0', 5, 28, non-digits) */
+char nt_volume_letter(const char *digits, size_t len);
+char nt_volume_letter(const char16_t *digits, size_t len);
 std::u16string nt_path(const std::u16string &win);   /* "D:\x" -> nt_volume('D') + "\x"; anything else unchanged */
 /* the drive whose volume GUID is `guid` (with or without braces, any case), 0 for none */
 char volume_letter(const std::string &guid);

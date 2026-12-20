@@ -32,6 +32,7 @@
 #include "util/pe_view.h"
 #include "util/secureboot.h"
 extern int tt_process_is_32bit(HANDLE h);
+extern bool tt_privilege_enabled(DWORD luid);
 #include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -288,10 +289,11 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
         memcpy(buf, &count, sizeof count);
         ULONG fit = (len - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
         if (fit > count) fit = count;
+        const bool show_bases = tt_privilege_enabled(20 /* SeDebugPrivilege */);
         uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
         for (ULONG i = 0; i < fit; i++) {
             RTL_PROCESS_MODULE_INFO_ e;
-            fill_kmod_entry(e, i, base);
+            fill_kmod_entry(e, i, show_bases ? base : 0);
             memcpy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e);
             base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
         }
@@ -335,13 +337,14 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
 #endif
         return ST_INFO_LENGTH_MISMATCH;
     }
+    const bool show_bases = tt_privilege_enabled(20 /* SeDebugPrivilege */);
     uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
     for (ULONG i = 0; i < count; i++) {
         RTL_PROCESS_MODULE_INFO_EX_ ex = {};
         ex.NextOffset = (USHORT)sizeof(RTL_PROCESS_MODULE_INFO_EX_);
-        fill_kmod_entry(ex.BaseInfo, i, base);
+        fill_kmod_entry(ex.BaseInfo, i, show_bases ? base : 0);
         kmod_pe_meta(k_sys_modules[i].path, ex.ImageChecksum, ex.TimeDateStamp);
-        ex.DefaultBase = (void *)base;
+        ex.DefaultBase = show_bases ? (void *)base : nullptr;
         memcpy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex);
         base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
     }
@@ -418,7 +421,7 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
         if (tt_guid_parse_a(id, strcspn(id, "\r\n"), &g, TT_GUID_BARE_ONLY))
             memcpy(b, g, 16);
     }
-    tt_wr32_le(b + 16, access("/sys/firmware/efi", F_OK) == 0 ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);
+    tt_wr32_le(b + 16, tt_efi_is_uefi() ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);
     memcpy(buf, b, n);
     return ST_SUCCESS;
 }
@@ -717,7 +720,11 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         ULONG sz = 12;
         if (ret) memcpy(ret, &sz, sizeof sz);
         if (len != 12) return ST_INFO_LENGTH_MISMATCH;
-        ULONG o[3] = { 156250, 156250, 1 };   /* no adjustment in effect (Enable at byte 8 = 1) */
+        extern void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
+        DWORD adj = 156250u;
+        BOOL dis = TRUE;
+        tt_get_system_time_adjustment_state(&adj, &dis);
+        ULONG o[3] = { adj, 156250u, dis ? 1u : 0u };
         memcpy(buf, o, sizeof o);
         return ST_SUCCESS;
     }
@@ -1112,48 +1119,71 @@ static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG 
 
 /* ================================================================== firmware */
 
-static bool uefi(void) { return access("/sys/firmware/efi", F_OK) == 0; }
 static WINAPI BOOL tt_IsSystemResumeAutomatic(void) { return FALSE; }
 /* EFI variables: BIOS machines have none (ERROR_INVALID_FUNCTION); reading needs
  * SE_SYSTEM_ENVIRONMENT_NAME enabled in the token (an elevated process holds it, disabled until
  * AdjustTokenPrivileges); then efivarfs answers */
-bool tt_privilege_enabled(DWORD luid);
 static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size, DWORD *attrs)
 {
-    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return 0; }
+    if (!tt_efi_is_uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return 0; }
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return 0; }
     if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    tt::U8 n(name), g(guid);
-    std::string gs = g.c_str();
-    if (gs.size() == 38 && gs[0] == '{' && gs[37] == '}') gs = gs.substr(1, 36);
-    if (gs.size() != 36) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    for (char &c : gs) c = (char)tolower((unsigned char)c);
-    if (!*n.c_str() || strchr(n.c_str(), '/')) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    std::string path = std::string("/sys/firmware/efi/efivars/") + n.c_str() + "-" + gs;
-    FILE *f = fopen(path.c_str(), "rbe");
-    if (!f) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    std::vector<unsigned char> data(4);
-    size_t got = fread(data.data(), 1, 4, f);
-    unsigned char chunk[4096]; size_t r;
-    while ((r = fread(chunk, 1, sizeof chunk, f)) > 0) data.insert(data.end(), chunk, chunk + r);
-    fclose(f);
-    if (got != 4) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    DWORD len = (DWORD)(data.size() - 4);
+    size_t nlen = 0, glen = 0;
+    if (!tt_safe_wcsnlen(name, 4096, &nlen) || !tt_safe_wcsnlen(guid, 128, &glen)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    if (nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::vector<WCHAR> nbuf(nlen + 1);
+    if (nlen) memcpy(nbuf.data(), name, nlen * sizeof(WCHAR));
+    nbuf[nlen] = 0;
+    WCHAR gbuf[128] = {};
+    memcpy(gbuf, guid, glen * sizeof(WCHAR));
+    gbuf[glen] = 0;
+    uint8_t g16[16];
+    if (!tt_guid_parse_w(gbuf, glen, &g16, TT_GUID_BRACES_OPT)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (attrs && !tt_mem_writable(attrs, sizeof *attrs)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (buf && size && !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    tt::U8 n(nbuf.data());
+    std::vector<uint8_t> data;
+    uint32_t attr_v = 0;
+    int rd_err = 0;
+    if (!tt_efi_read_var(n.c_str(), g16, data, &attr_v, 1024 * 1024, &rd_err)) {
+        tt_set_last_error(rd_err == EACCES ? ERROR_ACCESS_DENIED : ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    }
+    DWORD len = (DWORD)data.size();
     if (!buf || size < len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, data.data() + 4, len);
-    if (attrs) *attrs = *(DWORD *)data.data();
+    if (len) memcpy(buf, data.data(), len);
+    if (attrs) *attrs = attr_v;
     tt_set_last_error(0);
     return len;
 }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size, DWORD *attrs) { return fw_get(name, guid, buf, size, attrs); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableW(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size) { return fw_get(name, guid, buf, size, NULL); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const char *guid, void *buf, DWORD size, DWORD *attrs)
-{ tt::A16 n(name), g(guid); return fw_get(n, g, buf, size, attrs); }
+{
+    if (!tt_efi_is_uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return 0; }
+    if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return 0; }
+    if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t nlen = 0, glen = 0;
+    if (!tt_safe_strnlen(name, 1, 4096, &nlen) || !tt_safe_strnlen(guid, 1, 128, &glen)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    if (nlen >= 4096 || glen == 0 || glen >= 128) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::string ns(name, nlen), gs(guid, glen);
+    tt::A16 nw(ns.c_str()), gw(gs.c_str());
+    return fw_get(nw, gw, buf, size, attrs);
+}
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableA(const char *name, const char *guid, void *buf, DWORD size) { return tt_GetFirmwareEnvironmentVariableExA(name, guid, buf, size, NULL); }
 /* writing EFI variables is the host's business: validate UEFI, privilege, and arguments in Windows order, then refuse */
 static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD size)
 {
-    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!tt_efi_is_uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t nlen = 0, glen = 0;
@@ -1164,16 +1194,11 @@ static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD 
         tt_set_last_error(val ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<WCHAR> nbuf(nlen + 1), gbuf(glen + 1);
-    memcpy(nbuf.data(), name, nlen * sizeof(WCHAR));
-    nbuf[nlen] = 0;
-    memcpy(gbuf.data(), guid, glen * sizeof(WCHAR));
+    WCHAR gbuf[128] = {};
+    memcpy(gbuf, guid, glen * sizeof(WCHAR));
     gbuf[glen] = 0;
-    tt::U8 n(nbuf.data()), g(gbuf.data());
-    if (!*n.c_str() || !*g.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string gs = g.c_str();
-    if (gs.size() == 38 && gs.front() == '{' && gs.back() == '}') gs = gs.substr(1, 36);
-    if (gs.size() != 36 || gs[8] != '-' || gs[13] != '-' || gs[18] != '-' || gs[23] != '-') {
+    uint8_t g16[16];
+    if (!tt_guid_parse_w(gbuf, glen, &g16, TT_GUID_BRACES_OPT)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1183,7 +1208,7 @@ static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD 
 static WINAPI BOOL tt_SetFirmwareEnvironmentVariableW(const WCHAR *n, const WCHAR *g, void *v, DWORD s) { return fw_set(n, g, v, s); }
 static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char *g, void *v, DWORD s)
 {
-    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!tt_efi_is_uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     if (!n || !g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t nlen = 0, glen = 0;

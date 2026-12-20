@@ -2238,8 +2238,9 @@ static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA 
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer2", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
-static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, ACCESS_MASK access)
+static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, void *timer_id, ACCESS_MASK access)
 {
+    (void)timer_id;
     return nt_create_timer2_impl(out, NULL, NULL, 0, access);
 }
 static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)

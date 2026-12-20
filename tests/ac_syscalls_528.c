@@ -767,7 +767,7 @@ static void test_private_namespaces(void)
 
 static void test_timers(void)
 {
-    typedef NTSTATUS (WINAPI *cir_t)(HANDLE *, ACCESS_MASK);
+    typedef NTSTATUS (WINAPI *cir_t)(HANDLE *, void *, ACCESS_MASK);
     typedef NTSTATUS (WINAPI *sir_t)(HANDLE, const LARGE_INTEGER *);
     typedef NTSTATUS (WINAPI *ct_t)(HANDLE *, ACCESS_MASK, OA_ *, int);
     typedef NTSTATUS (WINAPI *ste_t)(HANDLE, ULONG, void *, ULONG);
@@ -778,7 +778,7 @@ static void test_timers(void)
     ste_t ste = (ste_t)ntn("SetTimerEx"), zste = (ste_t)zwp("SetTimerEx");
     wso_t wso = (wso_t)ntp("NtWaitForSingleObject");
     HANDLE ir = NULL, t = NULL;
-    CHECKX(cir(&ir, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(cir(&ir, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
     CHECKX(ct(&t, TIMER_ALL_ACCESS, NULL, 0 /* NotificationTimer */), ST_SUCCESS);
     LARGE_INTEGER soon = { .QuadPart = -100000 }, later = { .QuadPart = -100000000 }, wait2s = { .QuadPart = -20000000 },
                   wait50 = { .QuadPart = -500000 };
