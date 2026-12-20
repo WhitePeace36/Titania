@@ -170,6 +170,7 @@ static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 
 extern "C" void tt_gdi_icm_mode_erase(HDC h);
 extern "C" void tt_gdi_ext_dc_erase(HDC h);
+extern "C" void tt_gl_dc_erase(HDC h);
 void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
@@ -185,6 +186,7 @@ void tt_gdi::destroy(gdi_obj *o)
         tt_gdi_icm_mode_erase((HDC)o->handle);
         tt_gdi_ext_dc_erase((HDC)o->handle);
         tt_mf_dc_erase((HDC)o->handle);
+        tt_gl_dc_erase((HDC)o->handle);
     }
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {

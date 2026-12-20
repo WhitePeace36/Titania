@@ -628,6 +628,51 @@ public:
     HRESULT WINAPI GetAspectRatioMode(DWORD *m) override;
     HRESULT WINAPI SetAspectRatioMode(DWORD m) override;
 };
+struct VrwState {
+    std::atomic<LONG> refs{ 1 };
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    VideoRenderer *r = nullptr;
+    std::vector<DWORD> active_tids;
+    void addref() { refs.fetch_add(1, std::memory_order_acq_rel); }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            pthread_cond_destroy(&cv);
+            pthread_mutex_destroy(&mu);
+            delete this;
+        }
+    }
+};
+struct VrwPin {
+    VrwState *st = nullptr;
+    VideoRenderer *r = nullptr;
+    DWORD tid = 0;
+    explicit VrwPin(VrwState *s) : st(s)
+    {
+        if (!st) return;
+        st->addref();
+        tt::ScopedLock l(st->mu);
+        if (st->r) {
+            r = st->r;
+            tid = w32.GetCurrentThreadId();
+            st->active_tids.push_back(tid);
+        }
+    }
+    ~VrwPin()
+    {
+        if (!st) return;
+        if (r) {
+            tt::ScopedLock l(st->mu);
+            for (size_t i = st->active_tids.size(); i-- > 0; ) {
+                if (st->active_tids[i] == tid) { st->active_tids.erase(st->active_tids.begin() + (ptrdiff_t)i); break; }
+            }
+            pthread_cond_broadcast(&st->cv);
+        }
+        st->release();
+    }
+};
+
 struct Notify9State {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -879,6 +924,7 @@ public:
     /* windowed */
     HWND hwnd_ = nullptr, drain_ = nullptr, owner_ = nullptr;
     DWORD wtid_ = 0;
+    VrwState *wstate_ = nullptr;
     pthread_mutex_t wlock_ = PTHREAD_MUTEX_INITIALIZER;   /* window lifecycle */
     LONG autoshow_ = -1, palette_ = 0, cursor_hidden_ = 0;
     /* windowless */
@@ -1540,56 +1586,112 @@ public:
             if (tt_load_library("quartz.dll", nullptr))
                 __atomic_store_n(&quartz_loaded, true, __ATOMIC_RELEASE);
         }
+        {
+            tt::ScopedLock l(wlock_);
+            if (hwnd_) return;
+        }
+        VrwState *st = new (std::nothrow) VrwState();
+        if (!st) return;
+        st->r = this;
         if (dshow_in_threaded_graph()) {
             HWND ui = ensure_quartz_ui_thread();
             if (ui) {
-                HWND created = (HWND)w32.SendMessageW(ui, WM_DSHOW_CREATE_, 0, (LPARAM)this);
-                bool adopted = false;
-                {
-                    tt::ScopedLock l(wlock_);
-                    if (!hwnd_ && created) {
-                        hwnd_ = created;
-                        wtid_ = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
-                        adopted = true;
+                st->addref();   /* HWND reference, released on WM_NCDESTROY (or on failed create) */
+                HWND created = (HWND)w32.SendMessageW(ui, WM_DSHOW_CREATE_, 0, (LPARAM)st);
+                if (!created) {
+                    st->release();
+                } else {
+                    bool adopted = false;
+                    {
+                        tt::ScopedLock l(wlock_);
+                        if (!hwnd_) {
+                            hwnd_ = created;
+                            wtid_ = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
+                            wstate_ = st;
+                            adopted = true;
+                        }
                     }
+                    if (adopted) return;
+                    {
+                        tt::ScopedLock l(st->mu);
+                        st->r = nullptr;
+                    }
+                    w32.SendMessageW(created, WM_DSHOW_DESTROY_, 0, 0);
+                    st->release();
+                    return;
                 }
-                if (adopted) return;
-                if (created) w32.SendMessageW(created, WM_DSHOW_DESTROY_, 0, 0);
             }
         }
-        tt::ScopedLock l(wlock_);
-        if (hwnd_) return;
         pthread_once(&class_once, register_class);
-        hwnd_ = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW("ActiveMovie Window"), WS_OVERLAPPEDWINDOW_ | WS_CLIPCHILDREN_ | WS_CLIPSIBLINGS_,
-                                    (int)0x80000000, (int)0x80000000, 320, 240, nullptr, nullptr, nullptr, this);
-        wtid_ = w32.GetCurrentThreadId();
+        st->addref();   /* HWND reference, released on WM_NCDESTROY (or on failed create) */
+        HWND created = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW("ActiveMovie Window"),
+                                           WS_OVERLAPPEDWINDOW_ | WS_CLIPCHILDREN_ | WS_CLIPSIBLINGS_,
+                                           (int)0x80000000, (int)0x80000000, 320, 240, nullptr, nullptr, nullptr, st);
+        if (!created) {
+            st->release();   /* HWND ref */
+            st->release();   /* owner ref */
+            return;
+        }
+        bool adopted = false;
+        {
+            tt::ScopedLock l(wlock_);
+            if (!hwnd_) {
+                hwnd_ = created;
+                wtid_ = w32.GetCurrentThreadId();
+                wstate_ = st;
+                adopted = true;
+            }
+        }
+        if (!adopted) {
+            {
+                tt::ScopedLock l(st->mu);
+                st->r = nullptr;
+            }
+            w32.DestroyWindow(created);
+            st->release();
+        }
     }
     void destroy_window()
     {
         HWND h = nullptr;
         DWORD tid = 0;
+        VrwState *st = nullptr;
         {
             tt::ScopedLock l(wlock_);
             h = hwnd_;
             tid = wtid_;
+            st = wstate_;
             hwnd_ = nullptr;
             wtid_ = 0;
+            wstate_ = nullptr;
         }
-        if (!h) return;
-        w32.SetWindowLongPtrW(h, GWLP_USERDATA_, 0);
-        if (tid && w32.GetCurrentThreadId() != tid) {
-            DWORD ui_tid = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
-            if (ui_tid && tid == ui_tid)
-                w32.SendMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
-            else
-                w32.PostMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
-        } else {
-            w32.ShowWindow(h, 0);
-            LONG st = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
-            if (st & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(st & ~WS_CHILD_));
-            if (w32.GetParent(h)) w32.SetParent(h, nullptr);
-            w32.DestroyWindow(h);
+        DWORD self_tid = w32.GetCurrentThreadId();
+        if (st) {
+            tt::ScopedLock l(st->mu);
+            st->r = nullptr;
+            for (;;) {
+                bool busy = false;
+                for (DWORD t : st->active_tids) if (t != self_tid) { busy = true; break; }
+                if (!busy) break;
+                pthread_cond_wait(&st->cv, &st->mu);
+            }
         }
+        if (h) {
+            if (tid && self_tid != tid) {
+                DWORD ui_tid = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
+                if (ui_tid && tid == ui_tid)
+                    w32.SendMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
+                else
+                    w32.PostMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
+            } else {
+                w32.ShowWindow(h, 0);
+                LONG style = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
+                if (style & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(style & ~WS_CHILD_));
+                if (w32.GetParent(h)) w32.SetParent(h, nullptr);
+                w32.DestroyWindow(h);
+            }
+        }
+        if (st) st->release();
     }
     void size_window()
     {
@@ -2020,11 +2122,20 @@ HRESULT VmrAllocator::SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERT
 
 LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    VideoRenderer *r = (VideoRenderer *)w32.GetWindowLongPtrW(h, GWLP_USERDATA_);
-    switch (m) {
-    case 0x0001: /* WM_CREATE */
-        w32.SetWindowLongPtrW(h, GWLP_USERDATA_, (LONG_PTR)*(void **)l);   /* CREATESTRUCT.lpCreateParams */
+    if (m == 0x0001 /* WM_CREATE */) {
+        w32.SetWindowLongPtrW(h, GWLP_USERDATA_, (LONG_PTR)*(void **)l);   /* CREATESTRUCT.lpCreateParams -> VrwState* */
         return 0;
+    }
+    if (m == 0x0082 /* WM_NCDESTROY */) {
+        VrwState *st = (VrwState *)w32.GetWindowLongPtrW(h, GWLP_USERDATA_);
+        w32.SetWindowLongPtrW(h, GWLP_USERDATA_, 0);
+        if (st) st->release();
+        return w32.DefWindowProcW(h, m, w, l);
+    }
+    VrwState *st = (VrwState *)w32.GetWindowLongPtrW(h, GWLP_USERDATA_);
+    VrwPin pin(st);
+    VideoRenderer *r = pin.r;
+    switch (m) {
     case 0x000F: { /* WM_PAINT */
         PAINTSTRUCT_ ps;
         HDC dc = w32.BeginPaint(h, &ps);
@@ -2042,8 +2153,8 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     case WM_DSHOW_DESTROY_: {
         w32.ShowWindow(h, 0);
-        LONG st = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
-        if (st & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(st & ~WS_CHILD_));
+        LONG style = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
+        if (style & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(style & ~WS_CHILD_));
         if (w32.GetParent(h)) w32.SetParent(h, nullptr);
         w32.DestroyWindow(h);
         return 0;

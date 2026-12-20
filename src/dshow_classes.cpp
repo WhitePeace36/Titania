@@ -7538,9 +7538,12 @@ struct AMQueuedSample {
     virtual HRESULT update_buffer(BYTE **buf, DWORD *len) { *buf = nullptr; *len = 0; return S_OK; }
     /* pin lock held */
     virtual void finished() {}
-    virtual HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp)
+    virtual void pin_addref() {}
+    virtual void pin_release() {}
+    virtual void snapshot_rect(RECT &rc) const { rc = {}; }
+    virtual HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp, const RECT &rc)
     {
-        (void)src; (void)stride; (void)w; (void)h; (void)bpp;
+        (void)src; (void)stride; (void)w; (void)h; (void)bpp; (void)rc;
         return E_NOTIMPL;
     }
 protected:
@@ -8337,6 +8340,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     if (h < 0) h = h == INT32_MIN ? 0 : -h;
     int64_t stride = (((int64_t)w * bpp + 31) & ~31) / 8;
     if (stride > 0 && (int64_t)h * stride > avail) h = (LONG)(avail / stride);   /* never read past the buffer */
+    AMQueuedSample *release_s = nullptr;
     for (;;) {
         if (state_ == State_Stopped) { hr = S_OK; break; }
         if (flushing_) { hr = S_FALSE; break; }
@@ -8345,27 +8349,41 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
             if (!cand->checked_out_) { s = cand; break; }
         }
         if (!s) { pthread_cond_wait(&cv_, lock_); continue; }
+        RECT rc{};
+        s->snapshot_rect(rc);
+        s->checked_out_ = true;
+        s->pin_addref();
+        pthread_mutex_unlock(lock_);
         HRESULT chr = S_OK;
         if (w > 0 && h > 0 && stride > 0) {
             const BYTE *src = top_down ? p : p + (h - 1) * stride;
-            chr = s->copy_frame(src, (LONG)(top_down ? stride : -stride), w, h, bpp);
+            chr = s->copy_frame(src, (LONG)(top_down ? stride : -stride), w, h, bpp, rc);
         }
-        if (chr >= 0) {
-            s->start_ = st + seg_start_;
-            s->end_ = en + seg_start_;
-            delivered = true;
-            peer_snap = peer_;
-        }
-        if (s->continuous_ && chr >= 0) {
-            updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
-            updates_.push_back(s);
-            s->update_hr_ = chr;
+        pthread_mutex_lock(lock_);
+        s->checked_out_ = false;
+        release_s = s;
+        if (s->pending_) {
+            if (chr >= 0) {
+                s->start_ = st + seg_start_;
+                s->end_ = en + seg_start_;
+                delivered = true;
+                peer_snap = peer_;
+            }
+            if (s->continuous_ && chr >= 0) {
+                updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
+                updates_.push_back(s);
+                s->update_hr_ = chr;
+                pthread_cond_broadcast(&cv_);
+            } else {
+                complete_locked(s, chr);
+            }
         } else {
-            complete_locked(s, chr);
+            pthread_cond_broadcast(&cv_);
         }
         break;
     }
     pthread_mutex_unlock(lock_);
+    if (release_s) release_s->pin_release();
     if (delivered && f && thr >= 0 && peer_snap) {
         REFERENCE_TIME now = 0;
         if (f->GetCurrentStreamTime(&now) == S_OK) {
@@ -8453,7 +8471,7 @@ AudioStreamSampleImpl::~AudioStreamSampleImpl()
     if (stream_) stream_->Release();
 }
 /* the sample times, and the stream time now (0: not running) */
-static HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
+[[gnu::noinline]] static WINAPI HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
 {
     if (st && !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
     if (en && !tt_mem_writable(en, sizeof(*en))) return E_POINTER;
@@ -8472,7 +8490,7 @@ static HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_
     pthread_mutex_unlock(q->qpin_->lock_);
     return S_OK;
 }
-static HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
+[[gnu::noinline]] static WINAPI HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
 {
     if (st && !tt_mem_readable(st, sizeof(*st))) return E_POINTER;
     if (en && !tt_mem_readable(en, sizeof(*en))) return E_POINTER;
@@ -8930,10 +8948,13 @@ public:
     HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override { return am_set_sample_times(this, st, en); }
     HRESULT WINAPI Update(DWORD flags, HANDLE ev, void *apc, DWORD) override { return qpin_->update(this, flags, ev, apc); }
     HRESULT WINAPI CompletionStatus(DWORD flags, DWORD ms) override { return qpin_->completion_status(this, flags, ms); }
-    /* pin lock held: one frame (rows top-down, `stride` apart) into the sample's rectangle */
-    HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp) override
+    void pin_addref() override { ref_internal(); }
+    void pin_release() override { Release(); }
+    void snapshot_rect(RECT &rc) const override { rc = rect_; }
+    /* called unlocked: one frame (rows top-down, `stride` apart) into the snapshotted rectangle */
+    HRESULT copy_frame(const BYTE *src, LONG stride, LONG w, LONG h, LONG bpp, const RECT &rc_in) override
     {
-        RECT rc = rect_;
+        RECT rc = rc_in;
         DDSD2_VMR d{};
         d.dwSize = kDdsdV1Size;
         HRESULT hr = surf_->Lock(&rc, &d, 1 /* DDLOCK_WAIT */, nullptr);
@@ -8955,13 +8976,19 @@ public:
             *ppSurf = static_cast<tt::IUnknown *>(surf_);
             if (surf_) surf_->AddRef();
         }
-        if (pRect) *pRect = rect_;
+        if (pRect) {
+            pthread_mutex_lock(qpin_->lock_);
+            *pRect = rect_;
+            pthread_mutex_unlock(qpin_->lock_);
+        }
         return S_OK;
     }
     HRESULT WINAPI SetRect(const RECT *pRect) override
     {
         if (!pRect || !tt_mem_readable(pRect, sizeof(RECT))) return E_POINTER;
+        pthread_mutex_lock(qpin_->lock_);
         rect_ = *pRect;
+        pthread_mutex_unlock(qpin_->lock_);
         return S_OK;
     }
 };

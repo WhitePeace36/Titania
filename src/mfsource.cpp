@@ -1136,12 +1136,17 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
                                            tt::IUnknown *state, tt::IUnknown **cancel)
 {
     if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    if (cancel) *cancel = nullptr;
+    if (cancel) {
+        if (!tt_mem_writable(cancel, sizeof(*cancel))) return E_POINTER;
+        *cancel = nullptr;
+    }
     if (!url || !cb) return E_INVALIDARG;
+    size_t ulen = 0;
+    if (!tt_safe_wcsnlen(url, 32768, &ulen) || ulen >= 32768) return E_INVALIDARG;
     IMFAsyncResult_ *r = nullptr;
     HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &r);
     if (hr < 0) return hr;
-    size_t n = tt_wcslen(url) + 1;
+    size_t n = ulen + 1;
     WCHAR *path = (WCHAR *)malloc(n * 2);
     if (!path) { r->Release(); return E_OUTOFMEMORY; }
     CreateFileJob *j = new (std::nothrow) CreateFileJob{ r, nullptr, access, mode, flags, path, false, false };

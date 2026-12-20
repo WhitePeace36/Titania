@@ -76,7 +76,13 @@ extern "C" WINAPI BSTR tt_SysAllocStringLen(const WCHAR *s, UINT n)
     if (n > 0x7FFFFFFFu || (size_t)n > (SIZE_MAX - BSTR_HDR - 2) / 2) return NULL;
     return tt_SysAllocStringByteLen((const char *)s, n * 2);
 }
-extern "C" WINAPI BSTR tt_SysAllocString(const WCHAR *s) { return s ? tt_SysAllocStringLen(s, (UINT)tt_wcslen(s)) : NULL; }
+extern "C" WINAPI BSTR tt_SysAllocString(const WCHAR *s)
+{
+    if (!s) return NULL;
+    size_t n = 0;
+    while (s[n]) n++;
+    return tt_SysAllocStringLen(s, (UINT)n);
+}
 /* SysAddRefString pins: a pinned string's SysFreeString is deferred to the SysReleaseString that unpins it
  * (Windows 10+). The count of pinned strings keeps SysFreeString at one load when nothing is pinned. */
 struct BstrPin { uint32_t refs; bool freed; };
@@ -135,7 +141,12 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
     tt_SysFreeString(*old); *old = b;
     return TRUE;
 }
-static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s) { return tt_SysReAllocStringLen(old, s, s ? (UINT)tt_wcslen(s) : 0); }
+static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
+{
+    size_t n = 0;
+    if (s) while (s[n]) n++;
+    return tt_SysReAllocStringLen(old, s, (UINT)n);
+}
 static WINAPI HRESULT tt_SysAddRefString(BSTR s)
 {
     if (!s) return E_INVALIDARG;

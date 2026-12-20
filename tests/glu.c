@@ -343,7 +343,7 @@ static void test_no_context(void)
 {
     static const GLubyte px[16] = {0};
     CHECK(glGetString(GL_VERSION) == NULL);
-    CHECK(glGetError() == GL_NO_ERROR);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
     glBegin(GL_TRIANGLES); glVertex3f(0, 0, 0); glEnd();
     gluPerspective(60, 1, 1, 10);
     gluLookAt(0, 0, 1, 0, 0, 0, 0, 1, 0);

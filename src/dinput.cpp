@@ -197,7 +197,20 @@ const struct { BYTE dik; const char *name; } dik_names[] = {
 };
 
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
-DWORD now_ms() { return (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000ULL); }   /* dwTimeStamp matches GetTickCount */
+DWORD now_ms()
+{
+    uint64_t v = tt_qpc_fast_100ns() + tt_tick_offset_100ns;
+#if TT_64
+    return (DWORD)(v / 10000ULL);
+#else
+    uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
+    uint32_t rh = hi % 10000u;
+    uint32_t mid = (rh << 16) | (lo >> 16);
+    uint32_t qm = mid / 10000u, rm = mid % 10000u;
+    uint32_t low = (rm << 16) | (lo & 0xFFFFu);
+    return (DWORD)((qm << 16) | (low / 10000u));
+#endif
+}   /* dwTimeStamp matches GetTickCount */
 void copy_name(WCHAR *d, const char *s, size_t n) { tt_utf8_to_utf16(s, -1, d, (int)n); }
 void copy_name(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); }
 } // namespace

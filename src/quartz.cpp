@@ -20,6 +20,7 @@
  */
 #include "dshow.h"
 #include "com_server.h"
+#include "util/guid.h"
 #include <optional>
 #include <deque>
 #include <math.h>
@@ -1316,23 +1317,11 @@ public:
     }
     static bool parse_guid_ascii(const char *s, GUID *out)
     {
-        if (!s || !out) return false;
-        if (*s == '{') s++;
-        unsigned int d1 = 0, d2 = 0, d3 = 0, b[8] = {};
-        if (sscanf(s, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
-                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
-            return false;
-        GUID g = { d1, (WORD)d2, (WORD)d3, { (BYTE)b[0], (BYTE)b[1], (BYTE)b[2], (BYTE)b[3], (BYTE)b[4], (BYTE)b[5], (BYTE)b[6], (BYTE)b[7] } };
-        *out = g;
-        return true;
+        return tt_guid_parse_a(s, out, TT_GUID_BRACES_OPT);
     }
     static bool parse_guid_w(const WCHAR *ws, GUID *out)
     {
-        char buf[64];
-        size_t i = 0;
-        while (ws[i] && i + 1 < sizeof(buf)) { buf[i] = (char)ws[i]; i++; }
-        buf[i] = 0;
-        return parse_guid_ascii(buf, out);
+        return tt_guid_parse_w(ws, out, TT_GUID_BRACES_OPT);
     }
     static bool match_check_bytes_rule(const char *rule, HANDLE fh, LONGLONG file_size)
     {
@@ -1363,19 +1352,13 @@ public:
             if (!w32.SetFilePointerEx(fh, pos, nullptr, 0 /* FILE_BEGIN */)) return false;
             DWORD got = 0;
             if (!w32.ReadFile(fh, buf, (DWORD)cb, &got, nullptr) || got < (DWORD)cb) return false;
-            auto hex_nibble = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-                return -1;
-            };
             for (long long i = 0; i < cb; i++) {
-                int vh = hex_nibble(val_start[i * 2]), vl = hex_nibble(val_start[i * 2 + 1]);
+                int vh = tt_hex_val((unsigned char)val_start[i * 2]), vl = tt_hex_val((unsigned char)val_start[i * 2 + 1]);
                 if (vh < 0 || vl < 0) return false;
                 BYTE vb = (BYTE)((vh << 4) | vl);
                 BYTE mb = 0xff;
                 if (mask_len >= (size_t)(i * 2 + 2)) {
-                    int mh = hex_nibble(mask_start[i * 2]), ml = hex_nibble(mask_start[i * 2 + 1]);
+                    int mh = tt_hex_val((unsigned char)mask_start[i * 2]), ml = tt_hex_val((unsigned char)mask_start[i * 2 + 1]);
                     if (mh >= 0 && ml >= 0) mb = (BYTE)((mh << 4) | ml);
                 }
                 if ((buf[i] & mb) != (vb & mb)) return false;

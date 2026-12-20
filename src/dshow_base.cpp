@@ -1369,9 +1369,9 @@ HRESULT RendererPin::query_extra(const GUID &iid, void **out)
 }
 
 Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id)
-    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_, this), position_(this, &seeking_)
+    : BaseFilter(clsid), in_(new (std::nothrow) RendererPin(this, pin_name, pin_id)), seeking_(this, in_, this), position_(this, &seeking_)
 {
-    pins_.push_back(in_);
+    if (in_) pins_.push_back(in_);
 }
 HRESULT Renderer::create_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
 HRESULT Renderer::notify_allocator(IMemAllocator_ *alloc, BOOL readonly) { return in_->InputPin::notify_allocator(alloc, readonly); }

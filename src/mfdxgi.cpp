@@ -256,7 +256,13 @@ TtTexturePool *tt_mf_texture_pool_create(void) { return new TtTexturePool; }
 void tt_mf_texture_pool_release(TtTexturePool *p)
 {
     if (!p) return;
-    { tt::ScopedLock l(p->lock); p->owner_gone = true; p->clear(); }
+    std::vector<void *> drop;
+    {
+        tt::ScopedLock l(p->lock);
+        p->owner_gone = true;
+        drop.swap(p->idle);
+    }
+    for (void *t : drop) tt_d3d::unk(t)->Release();
     p->unref();
 }
 
@@ -693,11 +699,17 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, 0 };
     void *tex = nullptr;
+    std::vector<void *> stale;
     {
         tt::ScopedLock l(p->lock);
-        if (p->device != device || memcmp(&d, &p->desc, sizeof d)) { p->clear(); p->device = device; p->desc = d; }
+        if (p->device != device || memcmp(&d, &p->desc, sizeof d)) {
+            stale.swap(p->idle);
+            p->device = device;
+            p->desc = d;
+        }
         if (!p->idle.empty()) { tex = p->idle.back(); p->idle.pop_back(); }
     }
+    for (void *t : stale) tt_d3d::unk(t)->Release();
     if (!tex) { HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex); if (hr < 0) return hr; }
     HRESULT hr = tt_mf_d3d11_write(tex, 0, data, pitch);
     if (hr < 0) { tt_d3d::unk(tex)->Release(); return hr; }

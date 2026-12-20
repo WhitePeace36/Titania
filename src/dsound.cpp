@@ -260,7 +260,9 @@ static void resample_catmull(float *t, const BYTE *mem, uint64_t n, unsigned ch,
     for (; produced < frames; produced++) {
         if (p >= endfp) {
             if (!looping) { ended = true; break; }
-            p %= endfp;
+            uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
+            hi = (hi - nf < nf) ? hi - nf : hi % nf;
+            p = ((uint64_t)hi << 32) | (uint32_t)p;
         }
         uint64_t idx = p >> 32;
         float *o = t + (size_t)produced * ch;
@@ -657,15 +659,19 @@ void Buffer::mix(float *acc, UINT32 frames)
     auto frame_ptr = [&](int64_t j) -> const BYTE * {   /* nullptr: silence (outside a one-shot buffer) */
         if (j >= 0 && (uint64_t)j < n) return mem + (size_t)j * block;
         if (!looping) return nullptr;
-        j %= (int64_t)n;
-        if (j < 0) j += (int64_t)n;
-        return mem + (size_t)j * block;
+        int32_t nf = (int32_t)n, jj = (int32_t)j;
+        if (jj < 0) jj += nf;
+        else if (jj >= nf) jj -= nf;
+        if (jj < 0 || jj >= nf) { jj %= nf; if (jj < 0) jj += nf; }
+        return mem + (size_t)jj * block;
     };
     if (step == ONE) {
         while (produced < frames) {
             if (p >= endfp) {
                 if (!looping) { ended = true; break; }
-                p %= endfp;
+                uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
+                hi = (hi - nf < nf) ? hi - nf : hi % nf;
+                p = ((uint64_t)hi << 32) | (uint32_t)p;
             }
             uint64_t idx = p >> 32;
             uint64_t avail = n - idx;
@@ -729,7 +735,12 @@ void Buffer::mix(float *acc, UINT32 frames)
         return;
     }
     fire_range(dev, notifies, (DWORD)((start >> 32) * block), adv * block, len);
-    pos = p >= endfp ? (looping ? p % endfp : p) : p;
+    if (p >= endfp && looping) {
+        uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
+        hi = (hi - nf < nf) ? hi - nf : hi % nf;
+        p = ((uint64_t)hi << 32) | (uint32_t)p;
+    }
+    pos = p;
     if (!looping && pos >= endfp) {   /* consumed exactly to the end */
         pos = 0;
         playing = false;

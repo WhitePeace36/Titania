@@ -5487,3 +5487,19 @@ src/syslink.cpp           ^wave_1334_comctl32_quartz_user32_closure\b
 src/tab.cpp               ^wave_1334_comctl32_quartz_user32_closure\b
 src/toolbar.cpp           ^wave_1334_comctl32_quartz_user32_closure\b
 src/tooltips.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+# wave_1335_track4_pass4_opengl32: Track 4 Pass-4 audit fixes + opengl32 Win11 26100 parity
+tests/wave_1335_track4_pass4_opengl32.c ^wave_1335_track4_pass4_opengl32\b
+src/opengl.cpp            ^(opengl|glu|wave_1335_track4_pass4_opengl32)\b
+src/dshow_render.cpp      ^(dshow|wave_1328_amstream_quartz_conformance|wave_1335_track4_pass4_opengl32)\b
+src/dshow_classes.cpp     ^(dshow|wave_1328_amstream_quartz_conformance|wave_1335_track4_pass4_opengl32)\b
+src/dshow_base.cpp        ^(dshow|wave_1328_amstream_quartz_conformance|wave_1335_track4_pass4_opengl32)\b
+src/quartz.cpp            ^(dshow|wave_1328_amstream_quartz_conformance|wave_1335_track4_pass4_opengl32)\b
+src/mfdxgi.cpp            ^(mfplat|mfsession|wave_1335_track4_pass4_opengl32)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_1335_track4_pass4_opengl32)\b
+src/mftransform.cpp       ^(mfplat|mfsession|wave_1335_track4_pass4_opengl32)\b
+src/oleaut32.cpp          ^(oleaut32|wave_1335_track4_pass4_opengl32)\b
+src/dsound.cpp            ^(dsound|wave_1335_track4_pass4_opengl32)\b
+src/dinput.cpp            ^(dinput|wave_1335_track4_pass4_opengl32)\b
+src/audio.cpp             ^(audio|wave_1335_track4_pass4_opengl32)\b
+src/winmm_wave.cpp        ^(winmm|wave_1335_track4_pass4_opengl32)\b
+src/winmm_midi.cpp        ^(midi|wave_1335_track4_pass4_opengl32)\b

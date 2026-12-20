@@ -2155,8 +2155,8 @@ private:
     bool null_stalled() const
     {
         if (!stall_on_) return false;
-        uint64_t t = (tt_monotonic_100ns() - created_) / 10000;
-        return t >= stall_start_ms_ && t < stall_end_ms_;
+        uint64_t t = tt_monotonic_100ns() - created_;
+        return t >= stall_start_ms_ * 10000ULL && t < stall_end_ms_ * 10000ULL;
     }
     bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false, was_started_ = false, rate_adjust_ = false;
     REFERENCE_TIME latency_ = 0;

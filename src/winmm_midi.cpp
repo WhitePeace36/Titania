@@ -515,7 +515,7 @@ DWORD WINAPI render_thread(void *)
     }
     close_session(ss);
     if (dump >= 0) close(dump);
-    if (stats_on || tt_debug)
+    if (__builtin_expect(stats_on || tt_debug, 0))
         tt_log("midi: %s synthesiser: %llu render callbacks, %llu frames, average %.1f us, max %.1f us (synthesis average %.1f us, max %.1f us); latency %.1f ms, %llu late events\n",
                e->name(), (unsigned long long)st.calls, (unsigned long long)st.frames, st.calls ? st.total / 10.0 / st.calls : 0.0, st.max / 10.0,
                st.calls ? st.synth_total / 10.0 / st.calls : 0.0, st.synth_max / 10.0, 1000.0 * lat / rate, (unsigned long long)st.late);

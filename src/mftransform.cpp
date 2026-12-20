@@ -3327,13 +3327,11 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
         if (enumk(cat, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
         char *u = tt_w2u(name, -1);
         Candidate c;
-        unsigned d[11];
-        bool ok = sscanf(u, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], &d[9], &d[10]) == 11;
+        bool ok = tt_guid_parse_w(name, &c.clsid, TT_GUID_BRACED_ONLY);
         char tpath[160];
         snprintf(tpath, sizeof tpath, "Software\\Classes\\MediaFoundation\\Transforms\\%s", u);
         free(u);
         if (!ok) continue;
-        c.clsid = { d[0], (WORD)d[1], (WORD)d[2], { (BYTE)d[3], (BYTE)d[4], (BYTE)d[5], (BYTE)d[6], (BYTE)d[7], (BYTE)d[8], (BYTE)d[9], (BYTE)d[10] } };
         c.category = category;
         c.flags = 1 /* MFT_ENUM_FLAG_SYNCMFT */;
         WCHAR *wt = tt_u2w(tpath, -1);

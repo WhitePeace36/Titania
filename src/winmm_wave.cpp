@@ -259,11 +259,46 @@ MMRESULT prepare(WAVEHDR_ *hdr)
 }
 /* waveOut/waveInGetPosition: a short MMTIME is MMSYSERR_ERROR, and TIME_MS is answered in
  * TIME_BYTES like every other type but samples (Windows; bug: MMSYSERR_INVALPARAM, and milliseconds) */
+static inline uint64_t div_u64_u16(uint64_t v, uint16_t d)
+{
+    if (!d) return 0;
+#if TT_64
+    return v / d;
+#else
+    if ((d & (d - 1)) == 0) return v >> __builtin_ctz((unsigned)d);
+    uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
+    uint32_t qh = hi / d, rh = hi % d;
+    uint32_t mid = (rh << 16) | (lo >> 16);
+    uint32_t qm = mid / d, rm = mid % d;
+    uint32_t low = (rm << 16) | (lo & 0xFFFFu);
+    return ((uint64_t)qh << 32) | ((uint64_t)qm << 16) | (low / d);
+#endif
+}
+static inline uint64_t div_u64_u32(uint64_t v, uint32_t d)
+{
+    if (!d) return 0;
+#if TT_64
+    return v / d;
+#else
+    int tz = __builtin_ctz(d);
+    v >>= tz;
+    d >>= tz;
+    if (d <= 65535u) return div_u64_u16(v, (uint16_t)d);
+    uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
+    uint32_t qh = hi / d, rem = hi % d, ql = 0;
+    for (int i = 31; i >= 0; i--) {
+        uint32_t carry = rem >> 31;
+        rem = (rem << 1) | ((lo >> i) & 1u);
+        if (carry || rem >= d) { rem -= d; ql |= (1u << i); }
+    }
+    return ((uint64_t)qh << 32) | ql;
+#endif
+}
 MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX_ &f, uint64_t samples = ~0ull)
 {
     if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
-    if (t->wType == 2) t->u.sample = (DWORD)(samples != ~0ull ? samples : bytes / f.nBlockAlign);   /* TIME_SAMPLES */
+    if (t->wType == 2) t->u.sample = (DWORD)(samples != ~0ull ? samples : div_u64_u16(bytes, f.nBlockAlign));   /* TIME_SAMPLES */
     else { t->wType = 4; t->u.cb = (DWORD)bytes; }                     /* TIME_BYTES */
     return MMSYSERR_NOERROR;
 }
@@ -776,10 +811,16 @@ static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
         tt::ScopedLock l(w->lock);
         UINT32 pad = 0;
         w->client->GetCurrentPadding(&pad);
-        frames = w->copied_bytes / w->ep_align - pad;
+        frames = div_u64_u16(w->copied_bytes, (uint16_t)w->ep_align) - pad;
     }
     /* a decoded format counts in its own bytes: frames at its average byte rate, as Wine's mapper does */
-    uint64_t bytes = w->codec ? frames * w->fmt.nAvgBytesPerSec / w->fmt.nSamplesPerSec : frames * w->fmt.nBlockAlign;
+    uint64_t bytes;
+    if (w->codec) {
+        uint64_t num = frames * w->fmt.nAvgBytesPerSec;
+        bytes = div_u64_u32(num, w->fmt.nSamplesPerSec);
+    } else {
+        bytes = frames * w->fmt.nBlockAlign;
+    }
     return fill_position(t, size, bytes, w->fmt, frames);
 }
 static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
