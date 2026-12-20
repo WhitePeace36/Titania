@@ -5159,3 +5159,6 @@ src/ws2_32.cpp            ^wave_1310_net_crypto_conformance\b
 src/ws2_32_sock.cpp       ^wave_1310_net_crypto_conformance\b
 src/ws2_32_ext.cpp        ^wave_1310_net_crypto_conformance\b
 src/ws2_32_internal.h     ^wave_1310_net_crypto_conformance\b
+# wave_1311: Win11 26100 d3d10:effect & d3d10_1 conformance burn-down
+tests/wave_1311_d3d_vulkan_conformance.c ^wave_1311_d3d_vulkan_conformance\b
+src/d3d10.cpp             ^(d3d10|wave_855|wave_928|wave_1012_audit15_18|wave_1144_sweep96_asn1_etw_dcomp|wave_1163_p1_core_net_gfx_stubs|wave_1180_s98_winrt_storage_d3d|wave_1311_d3d_vulkan_conformance)\b
