@@ -226,19 +226,11 @@ static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1,
     }
     if (!tt_trace_syscalls) return;
     thread_local uint32_t count;
-    static uint32_t total_count;
     constexpr uint32_t TRACE_LIMIT = 15000;
-    constexpr uint32_t GLOBAL_TRACE_LIMIT = 50000;
     if (count > TRACE_LIMIT) return;
     uint32_t n = count++;
     if (n >= TRACE_LIMIT) {
         if (n == TRACE_LIMIT) tt_log("syscall: trace limit (%u) reached on this thread, suppressing further syscall lines\n", TRACE_LIMIT);
-        return;
-    }
-    if (__atomic_load_n(&total_count, __ATOMIC_RELAXED) > GLOBAL_TRACE_LIMIT) return;
-    uint32_t gn = __atomic_fetch_add(&total_count, 1, __ATOMIC_RELAXED);
-    if (gn >= GLOBAL_TRACE_LIMIT) {
-        if (gn == GLOBAL_TRACE_LIMIT) tt_log("syscall: global trace limit (%u) reached, suppressing further syscall lines\n", GLOBAL_TRACE_LIMIT);
         return;
     }
     void tt_code_name(const void *pc, char *out, size_t n);
