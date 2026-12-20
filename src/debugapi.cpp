@@ -148,24 +148,34 @@ int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
     *got_fd = -1;
     iovec v = { m, sizeof *m };
     msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))];
+    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
     h.msg_control = ctl; h.msg_controllen = sizeof ctl;
     ssize_t r;
     /* a peer that closed with records of ours unread makes the next recv ECONNRESET (Linux) though what it sent first is
      * still queued: read on (bug: DebugActiveProcessStop's DETACH was lost, the debuggee took it for a dead debugger) */
     for (bool reset = false;;) {
+        h.msg_controllen = sizeof ctl;
+        h.msg_flags = 0;
         r = recvmsg(fd, &h, MSG_CMSG_CLOEXEC | flags);
         if (r >= 0 || (errno != EINTR && (errno != ECONNRESET || reset))) break;
         reset |= errno == ECONNRESET;
     }
+    int saved_errno = (r < 0) ? errno : 0;
+    bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
     for (cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        if (c->cmsg_len < CMSG_LEN(0)) continue;
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (size_t k = 0; k < n; k++) { int f; memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f); if (*got_fd < 0) *got_fd = f; else close(f); }
+        for (size_t k = 0; k < n; k++) {
+            int f = -1;
+            memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f);
+            if (!ctrunc && *got_fd < 0) *got_fd = f;
+            else if (f >= 0) close(f);
+        }
     }
-    if (r == 0) return 0;
-    if (r < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? -2 : -1;
-    if (r != (ssize_t)sizeof *m) { if (*got_fd >= 0) close(*got_fd); *got_fd = -1; return -1; }
+    if (r == 0) { if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; } return 0; }
+    if (r < 0) { if (*got_fd >= 0) { close(*got_fd); *got_fd = -1; } errno = saved_errno; return saved_errno == EAGAIN || saved_errno == EWOULDBLOCK ? -2 : -1; }
+    if (ctrunc || r != (ssize_t)sizeof *m) { if (*got_fd >= 0) close(*got_fd); *got_fd = -1; return -1; }
     m->path[sizeof m->path - 1] = 0;
     return 1;
 }

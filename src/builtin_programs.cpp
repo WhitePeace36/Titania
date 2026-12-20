@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "builtin_image.h"
+#include "util/pe_view.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -629,14 +630,7 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint32_t *)(sh + 36) = 0x40000040;                           /* INITIALIZED_DATA | MEM_READ */
     memcpy(b + rsrc_off, rs.data(), rs.size());
     /* Standard Windows PE CheckSum (CheckSumMappedFile: 16-bit one's complement sum + file length; CheckSum field is 0 here) */
-    uint32_t sum = 0;
-    for (size_t i = 0; i < v.size(); i += 2) {
-        uint16_t w = (uint16_t)b[i] | ((i + 1 < v.size()) ? ((uint16_t)b[i + 1] << 8) : 0);
-        sum += w;
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    sum = (sum & 0xFFFFu) + (sum >> 16);
-    *(uint32_t *)(oh + 64) = (sum & 0xFFFFu) + (uint32_t)v.size();
+    *(uint32_t *)(oh + 64) = tt_pe_checksum(v.data(), v.size());
     return v;
 }
 /* the stub file name of a builtin: "msiexec.exe", "mscoree.dll" */

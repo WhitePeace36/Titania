@@ -918,7 +918,7 @@ static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, 
 /* TITANIA_DEBUG=3: what goes over stream sockets, printable */
 static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET h, const char *b, long n)
 {
-    if (tt_debug < 3 || n <= 0) return;
+    if (__builtin_expect(tt_debug < 3, 1) || n <= 0) return;
     char out[310]; int o = 0;
     for (long i = 0; i < n && o < 300; i++) { unsigned char c = (unsigned char)b[i]; out[o++] = c >= 32 && c < 127 ? (char)c : c == '\n' ? '|' : '.'; }
     out[o] = 0;

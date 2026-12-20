@@ -234,6 +234,10 @@ struct Registry {
     Key *network_service = nullptr;
     Key *user_classes_link = nullptr;
     bool loaded = false;
+    bool init_busy = false;
+    pthread_t init_owner = {};
+    pthread_mutex_t init_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t init_cv = PTHREAD_COND_INITIALIZER;
     bool no_seed = false;                /* titania --check-prefix: the registry as it is, no defaults written */
     bool loading = false;                /* building a tree from files, applying other processes' changes, seeding volatile keys: nothing logged */
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
@@ -250,6 +254,9 @@ struct Registry {
         bool wrote = false;              /* this process appended to the log since the last compaction */
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
+        bool flock_busy = false;         /* true while hive_lock/hive_unlock drops reg.lock for blocking flock */
+        bool ex_owner_valid = false;
+        pthread_t ex_owner = {};
         pthread_mutex_t compact_mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t compact_cv = PTHREAD_COND_INITIALIZER;
         std::string pending;             /* records of the current write, appended when it ends */
@@ -982,8 +989,8 @@ int lock_fd(int hive)
 }
 static inline void flock_retry_ns(int fd, int op)
 {
-    /* reg.lock (wrlock) is already held (tt_nosuspend >= 1): enter a nested nosuspend level so
-     * suspend_handler uses susp_in=4 (immediate ack, deferred stop) instead of freezing while holding reg.lock. */
+    /* Called with reg.lock dropped; keep nested nosuspend_enter around tt_ns_blocked++ so any
+     * outer lock held by a caller still defers stop in suspend_handler instead of freezing under it. */
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
     while (flock(fd, op) < 0 && errno == EINTR) {}
@@ -993,27 +1000,90 @@ static inline void flock_retry_ns(int fd, int op)
 void hive_lock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (exclusive) {
-        while (h.compacting) {
-            reg_unlock();
+    const pthread_t self = pthread_self();
+    for (;;) {
+        bool foreign_ex = h.ex_owner_valid && !pthread_equal(h.ex_owner, self);
+        if ((exclusive && h.compacting) || h.flock_busy || foreign_ex) {
+            tt_nosuspend_enter();
             pthread_mutex_lock(&h.compact_mu);
-            while (h.compacting) pthread_cond_wait(&h.compact_cv, &h.compact_mu);
+            reg_unlock();
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            while ((exclusive && h.compacting) || h.flock_busy ||
+                   (h.ex_owner_valid && !pthread_equal(h.ex_owner, self)))
+                pthread_cond_wait(&h.compact_cv, &h.compact_mu);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             pthread_mutex_unlock(&h.compact_mu);
+            tt_nosuspend_leave();
             reg_wrlock();
+            continue;
         }
+        if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
+        if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
+        int fd = lock_fd(hive);
+        if (fd >= 0) {
+            int op = exclusive ? LOCK_EX : LOCK_SH;
+            if (flock(fd, op | LOCK_NB) != 0) {
+                /* Drop reg.lock across blocking cross-process flock so readers and the other hive never stall.
+                 * Hold an extra tt_nosuspend_enter() across the whole flock_busy span so tt_nosuspend >= 2
+                 * inside flock_retry_ns() (deferred stop rather than freezing while holding flock_busy/hv[0]). */
+                tt_nosuspend_enter();
+                pthread_mutex_lock(&h.compact_mu);
+                h.flock_busy = true;
+                pthread_mutex_unlock(&h.compact_mu);
+                reg_unlock();
+                flock_retry_ns(fd, op);
+                reg_wrlock();
+                pthread_mutex_lock(&h.compact_mu);
+                h.flock_busy = false;
+                pthread_cond_broadcast(&h.compact_cv);
+                pthread_mutex_unlock(&h.compact_mu);
+                tt_nosuspend_leave();
+            }
+        }
+        if (exclusive) {
+            pthread_mutex_lock(&h.compact_mu);
+            h.ex_owner = self;
+            h.ex_owner_valid = true;
+            pthread_mutex_unlock(&h.compact_mu);
+            h.ex_depth++;
+        } else {
+            h.sh_depth++;
+        }
+        return;
     }
-    if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
-    if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
-    int fd = lock_fd(hive);
-    if (fd >= 0) flock_retry_ns(fd, exclusive ? LOCK_EX : LOCK_SH);
-    if (exclusive) h.ex_depth++; else h.sh_depth++;
 }
 void hive_unlock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (exclusive) h.ex_depth--; else h.sh_depth--;
+    if (exclusive) {
+        h.ex_depth--;
+        if (!h.ex_depth) {
+            pthread_mutex_lock(&h.compact_mu);
+            h.ex_owner_valid = false;
+            pthread_cond_broadcast(&h.compact_cv);
+            pthread_mutex_unlock(&h.compact_mu);
+        }
+    } else {
+        h.sh_depth--;
+    }
     if (h.ex_depth || h.sh_depth) {
-        if (!h.ex_depth && exclusive && h.lock_fd >= 0) flock_retry_ns(h.lock_fd, LOCK_SH);   /* back to the shared lock held around it */
+        if (!h.ex_depth && exclusive && h.lock_fd >= 0) {
+            int fd = h.lock_fd;
+            if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
+                tt_nosuspend_enter();
+                pthread_mutex_lock(&h.compact_mu);
+                h.flock_busy = true;
+                pthread_mutex_unlock(&h.compact_mu);
+                reg_unlock();
+                flock_retry_ns(fd, LOCK_SH);
+                reg_wrlock();
+                pthread_mutex_lock(&h.compact_mu);
+                h.flock_busy = false;
+                pthread_cond_broadcast(&h.compact_cv);
+                pthread_mutex_unlock(&h.compact_mu);
+                tt_nosuspend_leave();
+            }
+        }
         return;
     }
     if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);
@@ -1115,16 +1185,13 @@ void catch_up(int hive, bool force = false)
 void refresh(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
-    uint64_t g = 0;
-    if (reg.gen) {
-        g = __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE);
-        if (g == h.seen_gen) return;
-    }
+    if (reg.gen && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
     if (h.ex_depth || h.compacting) return;   /* a write/compaction caught up when it started, and nobody else writes now */
     hive_lock(hive, false);
+    uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
     catch_up(hive);
+    if (reg.gen && g > h.seen_gen) h.seen_gen = g;
     hive_unlock(hive, false);
-    h.seen_gen = g;
 }
 void refresh_all();
 
@@ -2557,8 +2624,27 @@ void seed_defaults()
 void make_top();
 void ensure_loaded()
 {
-    if (__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
-    __atomic_store_n(&reg.loaded, true, __ATOMIC_RELEASE);
+    const pthread_t self = pthread_self();
+    for (;;) {
+        if (__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
+        if (!reg.init_busy) {
+            pthread_mutex_lock(&reg.init_mu);
+            reg.init_owner = self;
+            reg.init_busy = true;
+            pthread_mutex_unlock(&reg.init_mu);
+            break;
+        }
+        if (pthread_equal(reg.init_owner, self)) return;
+        tt_nosuspend_enter();
+        pthread_mutex_lock(&reg.init_mu);
+        reg_unlock();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        while (reg.init_busy) pthread_cond_wait(&reg.init_cv, &reg.init_mu);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        pthread_mutex_unlock(&reg.init_mu);
+        tt_nosuspend_leave();
+        reg_wrlock();
+    }
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.hive = 1;
     make_top();
@@ -2615,15 +2701,22 @@ void ensure_loaded()
     seed_volatile_user(reg.current_user);
     reg.loading = false;
     for (int h = 0; h < 2; h++) {
-        if (reg.gen) reg.hv[h].seen_gen = __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE);
         hive_lock(h, false);
+        uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE) : 0;
         reload(h);
+        if (reg.gen) reg.hv[h].seen_gen = g;
         hive_unlock(h, false);
     }
     /* the defaults go into the log only where they are missing */
-    if (reg.no_seed) return;
-    Txn t0(0), t1(1);
-    seed_defaults();
+    if (!reg.no_seed) {
+        Txn t0(0), t1(1);
+        seed_defaults();
+    }
+    __atomic_store_n(&reg.loaded, true, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&reg.init_mu);
+    reg.init_busy = false;
+    pthread_cond_broadcast(&reg.init_cv);
+    pthread_mutex_unlock(&reg.init_mu);
 }
 void refresh_all() { ensure_loaded(); refresh(0); refresh(1); }
 

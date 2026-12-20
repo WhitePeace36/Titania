@@ -335,6 +335,7 @@ static void peb_init(void)
 {
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     *(HANDLE *)(tt_peb + PEB_Mutant) = (HANDLE)(LONG_PTR)-1;
+    *(uint8_t *)(tt_peb + PEB_BitField) = 0x80u;   /* IsLongPathAwareProcess */
     *(uint32_t *)(tt_peb + PEB_CrossProcessFlags) = PEB_CPF_INITIALIZING;
     *(void **)(tt_peb + PEB_FastPebLock) = tt_fast_peb_lock_ptr();
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = TT_WIN_MAJOR;
@@ -599,7 +600,12 @@ static void process_params_fill(void)
                 d->Buffer = NULL; d->Length = 0; d->MaximumLength = 0;
             }
         }
-        /* Free temporary malloc buffers (keep tt_cmdline_w which is owned separately). */
+        /* Free temporary malloc buffers; point tt_cmdline_w at the packed PEB CommandLine.Buffer
+         * so GetCommandLineW() == PEB->ProcessParameters->CommandLine.Buffer (Win11 parity). */
+        if (packed->CommandLine.Buffer && (size_t)pp->CommandLine.Length == tt_wcslen(tt_cmdline_w) * 2) {
+            free(tt_cmdline_w);
+            tt_cmdline_w = packed->CommandLine.Buffer;
+        }
         if (pp->ImagePathName.Buffer) free(pp->ImagePathName.Buffer);
         if (pp->WindowTitle.Buffer) free(pp->WindowTitle.Buffer);
         if (pp->DesktopInfo.Buffer) free(pp->DesktopInfo.Buffer);

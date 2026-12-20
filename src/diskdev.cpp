@@ -214,12 +214,13 @@ HANDLE tt_disk_open(const char *path, DWORD access)
     o->u.file.access = which < 0x100 ? tt_file_access(access) : (access & 0x1F0180u);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
+    if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
     tt_set_last_error(0);
     return h;
 }
 
 /* DeviceIoControl on a disk or volume handle; false with the Win32 error set */
-BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)
+BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)
 {
     struct OVL_ { ULONG_PTR ih[2]; DWORD off[2]; HANDLE ev; };
     NTSTATUS pst = 0;   /* the I/O manager probes the buffers before the driver sees them (bug: DeviceIoControl faulted in here) */
@@ -350,8 +351,9 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
         dn = d->number;
     }
     uint8_t *ob = (uint8_t *)out;
+    DWORD acc = access ? access : o->u.file.access;
     DWORD need_access = (code >> 14) & 3;   /* FILE_READ_ACCESS 1, FILE_WRITE_ACCESS 2 */
-    if (((need_access & 1) && !(o->u.file.access & 1)) || ((need_access & 2) && !(o->u.file.access & 2))) err = E_ACCESS_DENIED;
+    if (((need_access & 1) && !(acc & 1)) || ((need_access & 2) && !(acc & 2))) err = E_ACCESS_DENIED;
     else if (code == 0x2D1400) {   /* IOCTL_STORAGE_QUERY_PROPERTY */
         uint32_t prop = 0, type = 0;
         if (!in || inl < 12) err = E_BAD_LENGTH;   /* < sizeof(STORAGE_PROPERTY_QUERY): STATUS_INFO_LENGTH_MISMATCH */
@@ -482,4 +484,9 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     if (ov) tt_overlapped_complete(o, ov, 0, n, true);
     tt_set_last_error(0);
     return TRUE;
+}
+
+BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov)
+{
+    return tt_disk_ioctl_access(o, o->u.file.access, code, in, inl, out, outl, ret, ov);
 }

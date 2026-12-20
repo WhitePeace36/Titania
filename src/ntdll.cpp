@@ -2504,15 +2504,18 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     if (o->type == TT_OBJ_FILE && o->u.file.nsi) {   /* \\.\Nsi / \Device\Nsi (nsi.cpp) */
         extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
         DWORD saved = tt_get_last_error();
+        DWORD acc = tt_handle_access(h);
+        if (!acc) acc = o->u.file.access;
         NTSTATUS st = 0; ULONG n = 0;
-        tt_nsi_ioctl(code, o->u.file.access, in, inl, out, outl, &st, nullptr, &n);
+        tt_nsi_ioctl(code, acc, in, inl, out, outl, &st, nullptr, &n);
         tt_set_last_error(saved);
         if (st == (NTSTATUS)0x00000103u) return (NTSTATUS_)st;
         return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
     }
     if (o->type == TT_OBJ_FILE && o->u.file.ksecdd) {
         DWORD ctl_acc = (code >> 14) & 3u;
-        DWORD acc = o->u.file.access;
+        DWORD acc = tt_handle_access(h);
+        if (!acc) acc = o->u.file.access;
         NTSTATUS_ st = (((ctl_acc & 1u) && !(acc & 0x0001u)) ||
                         ((ctl_acc & 2u) && !(acc & 0x0002u)))
                            ? ST_ACCESS_DENIED : ST_INVALID_DEVICE_REQUEST;
@@ -2524,9 +2527,12 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, ST_INVALID_DEVICE_REQUEST, 0);
     }
     if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+        extern BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
         DWORD n = 0, saved = tt_get_last_error();
+        DWORD acc = tt_handle_access(h);
+        if (!acc) acc = o->u.file.access;
         NTSTATUS_ st = 0;
-        if (!tt_disk_ioctl(o.get(), code, in, inl, out, outl, &n, NULL)) {
+        if (!tt_disk_ioctl_access(o.get(), acc, code, in, inl, out, outl, &n, NULL)) {
             switch (tt_get_last_error()) {
             case ERROR_ACCESS_DENIED: st = (NTSTATUS_)0xC0000022; break;
             case 998: st = (NTSTATUS_)0xC0000005; break;                /* STATUS_ACCESS_VIOLATION */
@@ -2995,7 +3001,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, UniqueProcessId) == (TT_64 ? 0x50 : 0x44), "UniqueProcessId offset");
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
-        struct thr_rec { DWORD tid; void *start, *win32_start, *teb; uint64_t create_time; };
+        struct thr_rec { DWORD tid; void *start, *win32_start, *teb, *stack_base, *stack_limit; uint64_t create_time; };
         struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; bool kernel = false; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
@@ -3031,7 +3037,13 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 if (!w32) w32 = (void *)t->start;
                 if (w32 && tt_code_is_titania(w32)) w32 = tt_ntdll_svc_thread_start() ?: fallback_start;
                 if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
-                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, ct });
+                void *sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+                void *sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+                if ((!sb || !sl) && t->teb && tt_mem_readable(t->teb + TEB_StackBase, 2 * sizeof(void *))) {
+                    if (!sb) sb = *(void **)(t->teb + TEB_StackBase);
+                    if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
+                }
+                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, sb, sl, ct });
             }
             pthread_mutex_unlock(&tt_threads_lock);
             /* tt_threads is LIFO: creation order (main thread first), as Windows' thread list and toolhelp's */
@@ -3039,7 +3051,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (min_ct) self_p.create_time = min_ct;
             for (const tt_procinfo &pi : visible)
                 if (pi.pid == self_pid && pi.create_time) self_p.create_time = pi.create_time;   /* as others see it */
-            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, self_p.create_time });
+            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, nullptr, nullptr, self_p.create_time });
         }
         for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
@@ -3058,7 +3070,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 }
             }
             void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, start, start, nullptr, ct });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, start, start, nullptr, nullptr, nullptr, ct });
             procs.push_back(std::move(pr));
         }
 
@@ -3218,6 +3230,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 if (ext) {
                     SYS_EXT_THREAD_INFO_ eti = {};
                     eti.ThreadInfo = sti;
+                    eti.StackBase = pr.threads[j].stack_base;
+                    eti.StackLimit = pr.threads[j].stack_limit;
                     eti.Win32StartAddress = pr.threads[j].win32_start;
                     eti.TebBase = pr.threads[j].teb;
                     memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_EXT_THREAD_INFO_), &eti, sizeof eti);
@@ -4011,7 +4025,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
     }
-    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
+    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x2u | 0x8u; return ST_SUCCESS; }   /* ProcessExecuteFlags: MEM_EXECUTE_OPTION_DISABLE | PERMANENT */
     case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
@@ -4840,6 +4854,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         }
         return ST_INVALID_INFO_CLASS;
     }
+    struct TTI { void *TebInformation; ULONG TebOffset; ULONG BytesToRead; };
+    static_assert(sizeof(TTI) == (TT_64 ? 16 : 12), "THREAD_TEB_INFORMATION");
+    TTI ti_snap = {};
+    bool have_ti_snap = false;
     ULONG fixed_need = 0;
     switch (cls) {
     case 0:  fixed_need = TT_64 ? 48u : 28u; break;
@@ -4853,12 +4871,15 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (!TT_64) {
             if (probe_guest) {
                 NTSTATUS pst = 0;
-                struct { void *p; ULONG off, bytes; } ti_hdr = {};
-                if (!tt_probe_read_range(buf, sizeof ti_hdr, &pst)) return (NTSTATUS_)pst;
-                memcpy(&ti_hdr, buf, sizeof ti_hdr);
-                if (ti_hdr.p && !tt_probe_write_range(ti_hdr.p, 1u, &pst)) return (NTSTATUS_)pst;
+                if (!tt_probe_read_range(buf, sizeof ti_snap, &pst)) return (NTSTATUS_)pst;
+                memcpy(&ti_snap, buf, sizeof ti_snap);
+                have_ti_snap = true;
+                if (ti_snap.TebInformation && !tt_probe_write_range(ti_snap.TebInformation, 1u, &pst)) return (NTSTATUS_)pst;
             } else if (!buf) {
                 return ST_ACCESS_VIOLATION;
+            } else {
+                memcpy(&ti_snap, buf, sizeof ti_snap);
+                have_ti_snap = true;
             }
             if (len != 12u) return ST_INVALID_PARAMETER;
         } else if (len != 16u) {
@@ -4902,10 +4923,19 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         memcpy(buf, &v, 4); set_rl(4u);
         return ST_SUCCESS;
     }
-    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
+    /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle.
+     * ThreadTebInformation (26) only reads buf (input descriptor) and writes to ti.TebInformation. */
     if (len && cls != 38 && buf && probe_guest) {
         NTSTATUS pst = 0;
-        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        if (cls == 26) {
+            if (!have_ti_snap) {
+                if (!tt_probe_read_range(buf, sizeof ti_snap, &pst)) return (NTSTATUS_)pst;
+                memcpy(&ti_snap, buf, sizeof ti_snap);
+                have_ti_snap = true;
+            }
+        } else if (!tt_probe_write_range(buf, len, &pst)) {
+            return (NTSTATUS_)pst;
+        }
     }
     tt::Ref href;
     tt_thread *t = NULL;
@@ -5050,10 +5080,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         return ST_SUCCESS;
     }
     case 26: {   /* ThreadTebInformation: read BytesToRead bytes from target TEB at TebOffset */
-        struct TTI { void *TebInformation; ULONG TebOffset; ULONG BytesToRead; };
-        static_assert(sizeof(TTI) == (TT_64 ? 16 : 12), "THREAD_TEB_INFORMATION");
-        TTI ti = {};
-        memcpy(&ti, b, sizeof ti);
+        if (!have_ti_snap) memcpy(&ti_snap, b, sizeof ti_snap);
+        const TTI ti = ti_snap;
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE))
             return (NTSTATUS_)0xC000004Bu;   /* STATUS_THREAD_IS_TERMINATING */
         uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
@@ -5117,7 +5145,16 @@ static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, in
         snprintf(d, sizeof d, "cls=%d len=%u", cls, (unsigned)len);
         tt_diag_note_fail_slow("thdinfo", d, (uint32_t)st, caller);
     }
-    if (st == 0 && tt_code_is_titania(caller)) return;
+    if (st == 0) {
+        if (tt_code_is_titania(caller)) return;
+        thread_local unsigned ok_n;
+        if (ok_n >= 200u) return;
+        if (++ok_n == 200u) { TT_TRACE("NtQueryInformationThread: further success lines suppressed on this thread\n"); return; }
+    } else {
+        thread_local unsigned fail_n;
+        if (fail_n >= 200u) return;
+        if (++fail_n == 200u) { TT_TRACE("NtQueryInformationThread: further failure lines suppressed on this thread\n"); return; }
+    }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96]; tt_code_name(caller, c, sizeof c);
     if (st == 0 && buf && (cls == 9 || len == sizeof(void *) || len == 4 || len == 1)) {
@@ -5578,8 +5615,8 @@ static ULONG handle_granted_access(HANDLE h, const tt_object *o)
     }
     return granted;
 }
-/* this process's handles: value, object, granted access, ObjectTypes index, attributes */
-struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; };
+/* this process's handles: value, object, granted access, ObjectTypes index, NT attributes, counts */
+struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; ULONG_PTR hcnt, pcnt; };
 static std::vector<hrec> live_handles()
 {
     std::vector<hrec> live;
@@ -5592,8 +5629,15 @@ static std::vector<hrec> live_handles()
             tt::Ref r = tt::handle(hs[i], 0);
             if (!r) continue;
             int idx = find_obj_type_index(object_type_name(r.get()));
+            uint8_t fl = tt_handle_flags(hs[i]);
+            BYTE nt_attrs = (BYTE)(((fl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((fl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u));
+            ULONG_PTR hcnt = (ULONG_PTR)__atomic_load_n(&r->handles, __ATOMIC_ACQUIRE);
+            if (!hcnt) hcnt = 1u;
+            ULONG_PTR pcnt = (ULONG_PTR)__atomic_load_n(&r->refs, __ATOMIC_ACQUIRE);
+            if (pcnt > 1u) pcnt--;   /* exclude our temporary tt::Ref */
+            if (pcnt < hcnt) pcnt = hcnt;
             live.push_back({ hs[i], r.get(), handle_granted_access(hs[i], r.get()),
-                             (USHORT)(idx >= 0 ? idx + 2 : 0), tt_handle_flags(hs[i]) });
+                             (USHORT)(idx >= 0 ? idx + 2 : 0), nt_attrs, hcnt, pcnt });
         }
     }
     return live;
@@ -5612,7 +5656,7 @@ static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret)
     ULONG_PTR hdr[2] = { (ULONG_PTR)live.size(), 0 };
     memcpy(b, hdr, sizeof hdr);
     for (size_t i = 0; i < live.size(); i++) {
-        PHTE e = { live[i].h, 1, 1, live[i].access, live[i].type_idx, live[i].attrs, 0 };   /* (counts: this handle's) */
+        PHTE e = { live[i].h, live[i].hcnt, live[i].pcnt, live[i].access, live[i].type_idx, live[i].attrs, 0 };
         memcpy(b + offsetof(PHSI, Handles) + i * sizeof e, &e, sizeof e);
     }
     return ST_SUCCESS;
@@ -5773,6 +5817,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
     if (pre_probe && b && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
     bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
+    bool is_self_thr = (h == (HANDLE)(LONG_PTR)-2);
     bool is_ptok = tt_is_pseudo_token(h);
     tt::Ref o;
     bool is_user = false, user_desktop = false; char user_name[96]; DWORD user_access = 0; int user_refs = 0;
@@ -5787,7 +5832,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         if (is_ptok) {
             if (h == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
                 return wow_fail_rl((NTSTATUS_)0xC000007C);   /* STATUS_NO_TOKEN */
-        } else if (!is_self_proc) {
+        } else if (!is_self_proc && !is_self_thr) {
             o = tt::handle(h, 0);
             /* window stations and desktops are objects too: every class answers (bug: STATUS_INVALID_HANDLE) */
             if (!o) is_user = tt_user_object_name(h, &user_desktop, user_name, sizeof user_name, &user_access, &user_refs);
@@ -5803,13 +5848,13 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         if (ret) memcpy(ret, &sz, sizeof sz);
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
-        ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
-        ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
+        ULONG granted = (is_self_proc || is_self_thr) ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
+        ULONG refs = (is_self_proc || is_self_thr || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
         extern bool tt_object_is_permanent(tt_object *o);
-        uint8_t hfl = (is_self_proc || is_ptok || is_user) ? 0u : tt_handle_flags(h);
+        uint8_t hfl = (is_self_proc || is_self_thr || is_ptok || is_user) ? 0u : tt_handle_flags(h);
         ULONG obj_attr = ((hfl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((hfl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u) |
                          ((o && tt_object_is_permanent(o.get())) ? 0x10u /* OBJ_PERMANENT */ : 0u);
-        ULONG hcnt = (is_self_proc || is_ptok) ? 1u : is_user ? refs : (ULONG)__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
+        ULONG hcnt = (is_self_proc || is_self_thr || is_ptok) ? 1u : is_user ? refs : (ULONG)__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
         if (!hcnt) hcnt = 1u;
         ULONG hdr[4] = { obj_attr, granted, hcnt, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
@@ -5817,7 +5862,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
-        const char *tname = cls != 2 ? nullptr : is_self_proc ? "Process" : is_ptok ? "Token" :
+        const char *tname = cls != 2 ? nullptr : is_self_proc ? "Process" : is_self_thr ? "Thread" : is_ptok ? "Token" :
                             is_user ? (user_desktop ? "Desktop" : "WindowStation") : object_type_name(o.get());
         if (cls == 2) s = wide(tname);
         else if (is_user) {
@@ -5981,7 +6026,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         ULONG sz = 2;
         if (ret) memcpy(ret, &sz, sizeof sz);
         if (len < 2 || !b) return ST_INFO_LENGTH_MISMATCH;
-        uint8_t fl = (is_self_proc || is_ptok || is_user) ? 0 : tt_handle_flags(h);
+        uint8_t fl = (is_self_proc || is_self_thr || is_ptok || is_user) ? 0 : tt_handle_flags(h);
         b[0] = (fl & 1u) ? 1 : 0;
         b[1] = (fl & 2u) ? 1 : 0;
         return ST_SUCCESS;
@@ -8830,40 +8875,36 @@ static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlIsProcessorFeatu
  *   0x10 <-> SEM_FAILCRITICALERRORS (0x0001)
  *   0x20 <-> SEM_NOGPFAULTERRORBOX  (0x0002)
  *   0x40 <-> SEM_NOOPENFILEERRORBOX (0x8000) */
-static DWORD win32_err_to_rtl(DWORD w)
+/* Live TEB->HardErrorMode (+0x16B0 x64 / +0x0F28 x86) is the single source of truth; kernel32 wraps these. */
+DWORD tt_rtl_get_thread_error_mode(void)
 {
-    DWORD r = 0;
-    if (w & 0x0001u) r |= 0x10u;
-    if (w & 0x0002u) r |= 0x20u;
-    if (w & 0x8000u) r |= 0x40u;
-    return r;
+    return tt_thread_has_teb() ? *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : 0u;
 }
-static DWORD rtl_err_to_win32(DWORD r)
+NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out)
 {
-    DWORD w = 0;
-    if (r & 0x10u) w |= 0x0001u;
-    if (r & 0x20u) w |= 0x0002u;
-    if (r & 0x40u) w |= 0x8000u;
-    return w;
+    if (mode & ~0x70u) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
+    DWORD prev = 0;
+    if (tt_thread_has_teb()) {
+        volatile DWORD *p = (volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28));
+        prev = *p;
+        *p = mode;
+    }
+    if (old_out) *old_out = prev;
+    return 0;
 }
 static WINAPI DWORD tt_RtlGetThreadErrorMode(void)
 {
-    FN(gtem, "kernel32", GetThreadErrorMode, DWORD (WINAPI *GetThreadErrorMode_t)(void));
-    return gtem ? win32_err_to_rtl(gtem()) : 0;
+    return tt_rtl_get_thread_error_mode();
 }
 static WINAPI NTSTATUS_ tt_RtlSetThreadErrorMode(DWORD mode, DWORD *old)
 {
     if (mode & ~0x70u) return (NTSTATUS_)0xC00000EF; /* STATUS_INVALID_PARAMETER_1 */
     NTSTATUS pst = 0;
     if (old && !tt_probe_write_range(old, sizeof(DWORD), &pst)) return (NTSTATUS_)pst;
-    FN(stem, "kernel32", SetThreadErrorMode, BOOL (WINAPI *SetThreadErrorMode_t)(DWORD, DWORD *));
-    DWORD prev_w = 0;
-    if (stem) stem(rtl_err_to_win32(mode), &prev_w);
-    if (tt_thread_has_teb()) TEB_FIELD(DWORD, TT_64 ? 0x16B0 : 0x0F28) = mode;
-    if (old) {
-        DWORD prev_r = win32_err_to_rtl(prev_w);
-        memcpy(old, &prev_r, sizeof prev_r);
-    }
+    DWORD prev = 0;
+    NTSTATUS st = tt_rtl_set_thread_error_mode(mode, &prev);
+    if (st < 0) return (NTSTATUS_)st;
+    if (old) memcpy(old, &prev, sizeof prev);
     return ST_SUCCESS;
 }
 
@@ -9363,10 +9404,12 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadPreferredUILanguages(DWORD flags, const W
     return ST_SUCCESS;
 }
 
-/* RtlQueryProcessPlaceholderCompatibilityMode: PHCM_APPLICATION_DEFAULT (0) */
+/* RtlQueryProcessPlaceholderCompatibilityMode: live PEB.PlaceholderCompatibilityMode (+0x7B0 x64 / +0x468 x86) */
 static WINAPI signed char tt_RtlQueryProcessPlaceholderCompatibilityMode(void)
 {
-    return 0;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t v = 0;
+    return (peb && tt_peek_u8(peb + (TT_64 ? 0x7B0 : 0x468), &v)) ? (signed char)v : 0;
 }
 
 /* LdrShutdownThread / LdrShutdownProcess: invoke thread/process FLS exit and DLL detach
@@ -9423,10 +9466,12 @@ static WINAPI HANDLE tt_CsrGetProcessId(void)
 {
     return (HANDLE)(ULONG_PTR)400u;
 }
-/* RtlAreLongPathsEnabled (Win10 1607+): Titania supports long paths transparently. */
+/* RtlAreLongPathsEnabled (Win10 1607+): live PEB.BitField bit 7 (IsLongPathAwareProcess) */
 static WINAPI BOOLEAN tt_RtlAreLongPathsEnabled(void)
 {
-    return TRUE;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t v = 0;
+    return (peb && tt_peek_u8(peb + PEB_BitField, &v)) ? (BOOLEAN)((v >> 7) & 1u) : FALSE;
 }
 
 TT_EXPORTS("ntdll", ntdll_nt,

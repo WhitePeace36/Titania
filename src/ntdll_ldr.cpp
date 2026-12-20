@@ -669,25 +669,7 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_gu
 
 uint32_t compute_pe_checksum(const tt_pe_view &pe)
 {
-    uint32_t sum = 0;
-    const uint8_t *p = pe.base;
-    size_t n = pe.len;
-    for (size_t i = 0; i + 1 < n; i += 2) {
-        sum += (uint32_t)p[i] | ((uint32_t)p[i + 1] << 8);
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    if (n & 1u) {
-        sum += p[n - 1];
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    uint32_t stored = pe.checksum;
-    for (int w = 0; w < 2; w++) {
-        uint32_t v = w ? (stored >> 16) : (stored & 0xFFFFu);
-        if (sum < v) sum -= 1;
-        sum -= v;
-        sum &= 0xFFFFu;
-    }
-    return (sum & 0xFFFFu) + (uint32_t)n;
+    return tt_pe_checksum(pe.base, pe.len, pe.checksum);
 }
 
 bool read_file_cstr(const tt_pe_view &pe, uint32_t rva, std::string *out, size_t max_len = 512)

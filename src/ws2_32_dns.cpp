@@ -1157,18 +1157,33 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (not_started()) return WSANOTINITIALISED;
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (name && !tt_safe_cwcsnlen(name, 4096, nullptr)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (service && !tt_safe_cwcsnlen(service, 4096, nullptr)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+    ws_addrinfoexw hints_snap = {};
+    if (hints) {
+        if (!user_readable(hints, sizeof *hints)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+        memcpy(&hints_snap, hints, sizeof hints_snap);
+    }
+    WS_GAI_TIMEVAL to_snap = {};
+    if (timeout) {
+        if (!user_readable(timeout, sizeof *timeout)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+        memcpy(&to_snap, timeout, sizeof to_snap);
+    }
+    if (cancel && !user_writable(cancel, sizeof *cancel)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
         *result = nullptr;
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
         return 10108;
     }
     if (!ov) {
-        int r = gai_ex(name, service, hints, result);
+        int r = gai_ex(name, service, hints ? &hints_snap : nullptr, result);
         set_wsa(r);   /* 0 on success, as Windows */
         return r;
     }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (cb && ov->hEvent) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
+    HANDLE ov_ev = ov->hEvent;
+    if (cb && ov_ev) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
     if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
     ov->Pointer = result;   /* as Windows leaves it */
     gai_req *q = new (std::nothrow) gai_req();
@@ -1176,9 +1191,9 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     q->has_name = name; q->has_service = service; q->has_hints = hints;
     if (name) q->name = (const char16_t *)name;
     if (service) q->service = (const char16_t *)service;
-    if (hints) q->hints = *hints;
+    if (hints) q->hints = hints_snap;
     q->result = result; q->ov = ov; q->cb = cb;
-    q->timeout_ms = timeout ? (int64_t)timeout->tv_sec * 1000 + timeout->tv_usec / 1000 : -1;
+    q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
     *result = nullptr;
     if (!cb) tt_overlapped_start(ov);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
@@ -1221,15 +1236,23 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     if (not_started()) return WSANOTINITIALISED;
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     *result = nullptr;
     if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    if (name && !tt_safe_cstrnlen(name, 4096, nullptr)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (service && !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    ws_addrinfoexw hints_snap = {};
+    if (hints) {
+        if (!user_readable(hints, sizeof *hints)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+        memcpy(&hints_snap, hints, sizeof hints_snap);
+    }
     if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
         return 10108;
     }
     tt::A16 n(name), s(service);
     ws_addrinfoexw *w = nullptr;
-    int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints, &w);
+    int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints ? &hints_snap : nullptr, &w);
     if (r) { set_wsa(r); return r; }
     for (ws_addrinfoexw *a = w; a; a = a->ai_next)   /* each node owns its name: rewrite it in place as UTF-8 */
         if (a->ai_canonname) { tt::A8 u(a->ai_canonname); snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str()); }

@@ -148,6 +148,47 @@ static inline size_t tt_pe_rva_to_off(const tt_pe_view *v, uint32_t rva, uint32_
     return TT_PE_NO_OFF;
 }
 
+/* Standard Windows PE CheckSum (CheckSumMappedFile): 16-bit one's complement fold-with-carry + file length. */
+static inline uint32_t tt_pe_checksum_update(uint32_t sum, size_t off, const void *data, size_t len)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    size_t i = 0;
+    if ((off & 1u) && len) {
+        sum += static_cast<uint32_t>(p[0]) << 8;
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+        i = 1;
+    }
+    for (; i + 1 < len; i += 2) {
+        sum += static_cast<uint32_t>(p[i]) | (static_cast<uint32_t>(p[i + 1]) << 8);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    if (i < len) {
+        sum += static_cast<uint32_t>(p[i]);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return sum;
+}
+
+static inline uint32_t tt_pe_checksum_finalize(uint32_t sum, size_t file_size, uint32_t skip_checksum = 0)
+{
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    if (skip_checksum) {
+        for (int w = 0; w < 2; w++) {
+            uint32_t v = w ? (skip_checksum >> 16) : (skip_checksum & 0xFFFFu);
+            if (sum < v) sum -= 1u;
+            sum -= v;
+            sum &= 0xFFFFu;
+        }
+    }
+    return (sum & 0xFFFFu) + static_cast<uint32_t>(file_size);
+}
+
+static inline uint32_t tt_pe_checksum(const void *data, size_t len, uint32_t skip_checksum = 0)
+{
+    return tt_pe_checksum_finalize(tt_pe_checksum_update(0u, 0u, data, len), len, skip_checksum);
+}
+
 #ifdef TT_64
 /* Fault-safe guest-memory PE header probers (never probe full SizeOfImage). */
 static inline const uint8_t *tt_pe_probe_nt(const void *base)

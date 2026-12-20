@@ -288,28 +288,34 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     /* no data or a buffer smaller than the header: ERROR_INVALID_PARAMETER (Wine's clipping.c tests) */
     if (!hd || size < sizeof *hd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt_mem_readable(hd, sizeof *hd) || (x && !tt_mem_readable(x, sizeof *x))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    RGNDATAHEADER_ hdr = {};
+    memcpy(&hdr, hd, sizeof hdr);
+    XFORM_ xf = {};
+    if (x) memcpy(&xf, x, sizeof xf);
     /* a header smaller than RGNDATAHEADER, or more rectangles than the buffer holds past it, fail without touching
      * the last error. The rectangles start at dwSize (a larger dwSize is accepted, as by Wine; how Windows treats
      * one is unverified). iType is not checked: NT ignores it (Wine: "XP doesn't care about the type"); nRgnSize
      * and rcBound are not used either (Wine's tests pass 0 / an empty bound). */
-    if (hd->dwSize < sizeof *hd || hd->dwSize > size || hd->nCount > (size - hd->dwSize) / sizeof(RECT)) return nullptr;
-    const RECT *rc = (const RECT *)((const uint8_t *)hd + hd->dwSize);
-    DWORD n = hd->nCount;
+    if (hdr.dwSize < sizeof hdr || hdr.dwSize > size || hdr.nCount > (size - hdr.dwSize) / sizeof(RECT)) return nullptr;
+    const RECT *rc = (const RECT *)((const uint8_t *)hd + hdr.dwSize);
+    DWORD n = hdr.nCount;
     if (n > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (n && !tt_mem_readable(rc, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::vector<RECT> rects(n);
+    if (n) memcpy(rects.data(), rc, (size_t)n * sizeof(RECT));
     std::vector<pixman_box32_t> boxes;
-    if (x && (x->eM12 != 0 || x->eM21 != 0)) {
+    if (x && (xf.eM12 != 0 || xf.eM21 != 0)) {
         /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;
          * pixman unions the overlapping spans in one pass below */
         long long rows = 0;   /* one box per row: all parallelograms together stay within the single-shape limit */
         for (DWORD i = 0; i < n; i++) {
-            const RECT &r = rc[i];
+            const RECT &r = rects[i];
             if (r.left == r.right || r.top == r.bottom) continue;
             double px[4] = { (double)r.left, (double)r.right, (double)r.right, (double)r.left }, py[4] = { (double)r.top, (double)r.top, (double)r.bottom, (double)r.bottom };
             double tx[4], ty[4];
             for (int k = 0; k < 4; k++) {
-                tx[k] = (double)rnd(xf_coord(px[k] * x->eM11 + py[k] * x->eM21 + x->eDx));
-                ty[k] = (double)rnd(xf_coord(px[k] * x->eM12 + py[k] * x->eM22 + x->eDy));
+                tx[k] = (double)rnd(xf_coord(px[k] * xf.eM11 + py[k] * xf.eM21 + xf.eDx));
+                ty[k] = (double)rnd(xf_coord(px[k] * xf.eM12 + py[k] * xf.eM22 + xf.eDy));
             }
             rows += (long long)(std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3])) - std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3])));
             if (rows > (1 << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -319,10 +325,10 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     } else {
         boxes.reserve(n);
         for (DWORD i = 0; i < n; i++) {
-            RECT r = rc[i];
+            RECT r = rects[i];
             if (x) {
-                r.left = (LONG)rnd(xf_coord(r.left * (double)x->eM11 + x->eDx)); r.right = (LONG)rnd(xf_coord(r.right * (double)x->eM11 + x->eDx));
-                r.top = (LONG)rnd(xf_coord(r.top * (double)x->eM22 + x->eDy)); r.bottom = (LONG)rnd(xf_coord(r.bottom * (double)x->eM22 + x->eDy));
+                r.left = (LONG)rnd(xf_coord(r.left * (double)xf.eM11 + xf.eDx)); r.right = (LONG)rnd(xf_coord(r.right * (double)xf.eM11 + xf.eDx));
+                r.top = (LONG)rnd(xf_coord(r.top * (double)xf.eM22 + xf.eDy)); r.bottom = (LONG)rnd(xf_coord(r.bottom * (double)xf.eM22 + xf.eDy));
                 /* a negative scale mirrors the rectangle; untransformed inverted rectangles are skipped */
                 if (r.left > r.right) std::swap(r.left, r.right);
                 if (r.top > r.bottom) std::swap(r.top, r.bottom);

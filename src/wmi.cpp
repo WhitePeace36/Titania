@@ -418,15 +418,8 @@ static std::string cpu_vendor()
 }
 static std::string cpu_brand()
 {
-    unsigned r[12] = {};
-    if (__get_cpuid_max(0x80000000, nullptr) < 0x80000004) return cpu_vendor();
-    for (unsigned i = 0; i < 3; i++) __get_cpuid(0x80000002 + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
-    std::string s((const char *)r, 48);
-    s = s.c_str();
-    size_t i = 0; while (i < s.size() && s[i] == ' ') i++;
-    s = s.substr(i);
-    while (!s.empty() && s.back() == ' ') s.pop_back();
-    return s;
+    std::string s = tt_fp::cpu_brand();
+    return s.empty() ? cpu_vendor() : s;
 }
 static unsigned cores(void)
 {
@@ -789,7 +782,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Workgroup", "WORKGROUP");
         add_s(o, "SystemType", "x64-based PC");   /* the machine's, also for a WOW64 caller (bug: "X86-based PC" there) */
         char *user = tt_env_get("USERNAME");
-        add_s(o, "UserName", hostname_upper() + "\\" + (user ? user : "user"));
+        add_s(o, "UserName", hostname_upper() + "\\" + (user && *user ? user : tt_user_name()));
         free(user);
         add_u64(o, "TotalPhysicalMemory", total);
         add_i(o, "NumberOfProcessors", 1);
@@ -5013,7 +5006,7 @@ public:
             if (gun && gun(ubuf, &ulen) && ubuf[0]) user = u8(ubuf);
             else {
                 const char *eu = getenv("USER");
-                user = (eu && *eu) ? eu : "user";
+                user = (eu && *eu) ? eu : tt_user_name();
             }
             std::string dom = hostname_upper();
             add_i(out, "ReturnValue", 0, CIM_UINT32);

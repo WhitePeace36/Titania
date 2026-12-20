@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include <time.h>
+#include "util/filetime.h"
 
 /* 100 ns from now until v (0: due already); unsigned, so INT64_MIN ("forever") has its positive counterpart */
 static inline uint64_t tt_due_100ns(int64_t v, uint64_t ft_now)
@@ -40,7 +41,7 @@ uint32_t tt_clock_set_seq(void);
 static inline uint32_t tt_nt_timeout_val_ms(int64_t v)
 {
     uint64_t ft = 0;
-    if (v > 0) { struct timespec n; clock_gettime(CLOCK_REALTIME, &n); ft = (uint64_t)n.tv_sec * 10000000 + (uint64_t)n.tv_nsec / 100 + 116444736000000000ULL; }
+    if (v > 0) ft = tt_now_ft100();
     return tt_due_ms(tt_due_100ns(v, ft), 0xFFFFFFFEu);   /* (bug, audit2 9.14: -INT64_MIN overflowed) */
 }
 static inline uint32_t tt_nt_timeout_ms(const int64_t *t)

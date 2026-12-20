@@ -457,7 +457,7 @@ void fill_ndis_ifinfo(const ifc &i, ULONG64 *key, NSI_NDIS_IFINFO_RW *rw,
         memset(rw, 0, sizeof *rw);
         rw->network_guid = tt_net::guid_of(i.name + "/network");
         rw->admin_status = (i.flags & IFF_UP) ? 1 : 2;
-        init_counted_str(&rw->alias, i.name);
+        init_counted_str(&rw->alias, i.alias.empty() ? i.name : i.alias);
         rw->phys_addr.Length = (USHORT)i.maclen;
         if (i.maclen) memcpy(rw->phys_addr.Address, i.mac, (size_t)i.maclen);
     }
@@ -915,6 +915,16 @@ DWORD do_enumerate(uint32_t mod, UINT table, const table_spec &sp,
 
     bool want = key_sz || rw_sz || dyn_sz || stat_sz;
     size_t cap = want ? (size_t)*count : 0;
+    if (want && cap) {
+        auto out_ok = [&](void *p, UINT sz) -> bool {
+            if (!sz) return true;
+            size_t tot = 0;
+            return tt::checked_mul(cap, (size_t)sz, &tot) && tt_mem_writable(p, tot);
+        };
+        if (!out_ok(key_p, key_sz) || !out_ok(rw_p, rw_sz) ||
+            !out_ok(dyn_p, dyn_sz) || !out_ok(stat_p, stat_sz))
+            return NSI_ERR_NOACCESS;
+    }
     BYTE *kp = (BYTE *)key_p, *rp = (BYTE *)rw_p, *dp = (BYTE *)dyn_p, *st = (BYTE *)stat_p;
     size_t n = 0;
 
@@ -1520,20 +1530,26 @@ static WINAPI DWORD tt_NsiEnumerateObjectsAllParametersEx(NSI_ENUM_EX *params)
     if (!tt_mem_readable(params, sizeof(*params)) ||
         !tt_mem_writable(&params->count, sizeof(params->count)))
         return NSI_ERR_NOACCESS;
-    if (!params->module || !tt_mem_readable(params->module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
-    if (params->first_arg > 3 || params->second_arg > 2) return NSI_ERR_INVALID_PARAM;
-    if (params->module->Type != 1 /* MIT_GUID */) return NSI_ERR_INVALID_PARAM;
-    uint32_t mod = identify_module(params->module);
+    NSI_ENUM_EX ps = {};
+    memcpy(&ps, params, sizeof ps);
+    if (!ps.module || !tt_mem_readable(ps.module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    NPI_MODULEID_ mod_id = {};
+    memcpy(&mod_id, ps.module, sizeof mod_id);
+    if (ps.first_arg > 3 || ps.second_arg > 2) return NSI_ERR_INVALID_PARAM;
+    if (mod_id.Type != 1 /* MIT_GUID */) return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(&mod_id);
     if (!mod) return NSI_ERR_NOT_SUPPORTED;
     table_spec sp;
-    if (params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (ps.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)ps.table, &sp))
         return NSI_ERR_INVALID_PARAM;
-    return do_enumerate(mod, (UINT)params->table, sp,
-                        params->key_data, params->key_size,
-                        params->rw_data, params->rw_size,
-                        params->dynamic_data, params->dynamic_size,
-                        params->static_data, params->static_size,
-                        &params->count);
+    DWORD err = do_enumerate(mod, (UINT)ps.table, sp,
+                             ps.key_data, ps.key_size,
+                             ps.rw_data, ps.rw_size,
+                             ps.dynamic_data, ps.dynamic_size,
+                             ps.static_data, ps.static_size,
+                             &ps.count);
+    params->count = ps.count;
+    return err;
 }
 
 static WINAPI DWORD tt_NsiEnumerateObjectsAllParameters(
@@ -1643,31 +1659,35 @@ static WINAPI DWORD tt_NsiGetAllParametersEx(NSI_GET_ALL_EX *params)
     tt_set_last_error(0);
     if (!params) return NSI_ERR_INVALID_PARAM;
     if (!tt_mem_readable(params, sizeof(*params))) return NSI_ERR_NOACCESS;
-    if (!params->module || !tt_mem_readable(params->module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
-    if ((params->key_size && params->key && !tt_mem_readable(params->key, params->key_size)) ||
-        (params->rw_size && params->rw_data && !tt_mem_writable(params->rw_data, params->rw_size)) ||
-        (params->dynamic_size && params->dynamic_data && !tt_mem_writable(params->dynamic_data, params->dynamic_size)) ||
-        (params->static_size && params->static_data && !tt_mem_writable(params->static_data, params->static_size)))
+    NSI_GET_ALL_EX ps = {};
+    memcpy(&ps, params, sizeof ps);
+    if (!ps.module || !tt_mem_readable(ps.module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    NPI_MODULEID_ mod_id = {};
+    memcpy(&mod_id, ps.module, sizeof mod_id);
+    if ((ps.key_size && ps.key && !tt_mem_readable(ps.key, ps.key_size)) ||
+        (ps.rw_size && ps.rw_data && !tt_mem_writable(ps.rw_data, ps.rw_size)) ||
+        (ps.dynamic_size && ps.dynamic_data && !tt_mem_writable(ps.dynamic_data, ps.dynamic_size)) ||
+        (ps.static_size && ps.static_data && !tt_mem_writable(ps.static_data, ps.static_size)))
         return NSI_ERR_NOACCESS;
-    if (params->first_arg > 3) return NSI_ERR_INVALID_PARAM;
-    uint32_t mod = identify_module(params->module);
+    if (ps.first_arg > 3) return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(&mod_id);
     if (!mod) return NSI_ERR_NOT_SUPPORTED;
     table_spec sp;
-    if (params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (ps.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)ps.table, &sp))
         return NSI_ERR_INVALID_PARAM;
-    DWORD err = do_get_all(mod, (UINT)params->table, sp,
-                           params->key, params->key_size,
-                           params->rw_data, params->rw_size,
-                           params->dynamic_data, params->dynamic_size,
-                           params->static_data, params->static_size);
-    if (err == NSI_ERR_SUCCESS && params->rw_data && params->rw_size) {
-        if (apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
-                                     params->rw_data, params->rw_size, true) == RW_OV_BAD_BUF)
+    DWORD err = do_get_all(mod, (UINT)ps.table, sp,
+                           ps.key, ps.key_size,
+                           ps.rw_data, ps.rw_size,
+                           ps.dynamic_data, ps.dynamic_size,
+                           ps.static_data, ps.static_size);
+    if (err == NSI_ERR_SUCCESS && ps.rw_data && ps.rw_size) {
+        if (apply_active_rw_override(mod, (UINT)ps.table, ps.key, ps.key_size,
+                                     ps.rw_data, ps.rw_size, true) == RW_OV_BAD_BUF)
             return NSI_ERR_INVALID_PARAM;
-    } else if ((err == NSI_ERR_NOT_FOUND || err == NSI_ERR_FILE_NOT_FOUND) && params->rw_data && params->rw_size &&
-               !params->dynamic_size && !params->static_size) {
-        rw_override_res r = apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
-                                                     params->rw_data, params->rw_size, true);
+    } else if ((err == NSI_ERR_NOT_FOUND || err == NSI_ERR_FILE_NOT_FOUND) && ps.rw_data && ps.rw_size &&
+               !ps.dynamic_size && !ps.static_size) {
+        rw_override_res r = apply_active_rw_override(mod, (UINT)ps.table, ps.key, ps.key_size,
+                                                     ps.rw_data, ps.rw_size, true);
         if (r == RW_OV_APPLIED) err = NSI_ERR_SUCCESS;
         else if (r == RW_OV_BAD_BUF) err = NSI_ERR_INVALID_PARAM;
     }
@@ -1697,19 +1717,23 @@ static WINAPI DWORD tt_NsiGetParameterEx(NSI_GET_PARAM_EX *params)
     tt_set_last_error(0);
     if (!params) return NSI_ERR_INVALID_PARAM;
     if (!tt_mem_readable(params, sizeof(*params))) return NSI_ERR_NOACCESS;
-    if (!params->module || !tt_mem_readable(params->module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
-    if ((params->key_size && params->key && !tt_mem_readable(params->key, params->key_size)) ||
-        (params->data_size && params->data && !tt_mem_writable(params->data, params->data_size)))
+    NSI_GET_PARAM_EX ps = {};
+    memcpy(&ps, params, sizeof ps);
+    if (!ps.module || !tt_mem_readable(ps.module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    NPI_MODULEID_ mod_id = {};
+    memcpy(&mod_id, ps.module, sizeof mod_id);
+    if ((ps.key_size && ps.key && !tt_mem_readable(ps.key, ps.key_size)) ||
+        (ps.data_size && ps.data && !tt_mem_writable(ps.data, ps.data_size)))
         return NSI_ERR_NOACCESS;
-    if (params->first_arg > 3 || params->param_type > NSI_PARAM_STATIC) return NSI_ERR_INVALID_PARAM;
-    uint32_t mod = identify_module(params->module);
+    if (ps.first_arg > 3 || ps.param_type > NSI_PARAM_STATIC) return NSI_ERR_INVALID_PARAM;
+    uint32_t mod = identify_module(&mod_id);
     if (!mod) return NSI_ERR_NOT_SUPPORTED;
     table_spec sp;
-    if (params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (ps.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)ps.table, &sp))
         return NSI_ERR_INVALID_PARAM;
-    return do_get_param(mod, (UINT)params->table, sp,
-                        params->key, params->key_size, params->param_type,
-                        params->data, params->data_size, params->data_offset);
+    return do_get_param(mod, (UINT)ps.table, sp,
+                        ps.key, ps.key_size, ps.param_type,
+                        ps.data, ps.data_size, ps.data_offset);
 }
 
 static WINAPI DWORD tt_NsiGetParameter(
@@ -1737,15 +1761,19 @@ static WINAPI DWORD tt_NsiRequestChangeNotificationEx(NSI_REQ_NOTIF_EX *params)
     tt_set_last_error(0);
     if (!params) return NSI_ERR_INVALID_PARAM;
     if (!tt_mem_readable(params, sizeof(*params))) return NSI_ERR_NOACCESS;
-    if (!params->module || !tt_mem_readable(params->module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
-    uint32_t mod = identify_module(params->module);
+    NSI_REQ_NOTIF_EX ps = {};
+    memcpy(&ps, params, sizeof ps);
+    if (!ps.module || !tt_mem_readable(ps.module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    NPI_MODULEID_ mod_id = {};
+    memcpy(&mod_id, ps.module, sizeof mod_id);
+    uint32_t mod = identify_module(&mod_id);
     if (!mod) return NSI_ERR_NOT_SUPPORTED;
     table_spec sp;
-    if (params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+    if (ps.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)ps.table, &sp))
         return NSI_ERR_INVALID_PARAM;
-    if (mod == tt_net::NSI_MOD_NDIS && params->table == NSI_NDIS_INDEX_LUID_TABLE)
+    if (mod == tt_net::NSI_MOD_NDIS && ps.table == NSI_NDIS_INDEX_LUID_TABLE)
         return NSI_ERR_INVALID_PARAM;
-    return tt_net::nsi_request_change(mod, (uint32_t)params->table, params->ovr, params->handle);
+    return tt_net::nsi_request_change(mod, (uint32_t)ps.table, ps.ovr, ps.handle);
 }
 
 static WINAPI DWORD tt_NsiRequestChangeNotification(

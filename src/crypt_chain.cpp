@@ -452,7 +452,7 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
 {
     constexpr size_t MAX = 64 * 1024;
     out.clear();
-    if (tt_debug >= 2) TT_TRACE("fetch_root_file: %s\n", url0.c_str());
+    if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("fetch_root_file: %s\n", url0.c_str());
     if (!strncasecmp(url0.c_str(), "http://", 7) || !strncasecmp(url0.c_str(), "https://", 8)) {
         std::string url = url0, origin = url_host(url0);
         for (int hop = 0; hop < 3; hop++) {
@@ -1143,37 +1143,47 @@ again:
 
 static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void **out)
 {
-    if (!cfg || !out) {
+    if (!cfg || !out || !tt_mem_writable(out, sizeof(*out))) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: invalid arg (cfg=%p out=%p)\n", (void *)cfg, (void *)out);
         return fail(E_INVALIDARG_);
     }
+    if (!tt_mem_readable(cfg, sizeof(DWORD))) {
+        *out = nullptr;
+        return fail(E_INVALIDARG_);
+    }
+    DWORD cb = 0;
+    memcpy(&cb, cfg, sizeof cb);
     /* the pre-Windows 7, Windows 7 (up to hExclusiveTrustedPeople) and Windows 8 sizes (bug: the Windows 7 size was rejected) */
-    if (cfg->cbSize != ENGINE_CONFIG_V1 && cfg->cbSize != offsetof(ENGINE_CONFIG, dwExclusiveFlags) && cfg->cbSize != sizeof(ENGINE_CONFIG)) {
+    if ((cb != ENGINE_CONFIG_V1 && cb != offsetof(ENGINE_CONFIG, dwExclusiveFlags) && cb != sizeof(ENGINE_CONFIG)) ||
+        !tt_mem_readable(cfg, cb)) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertCreateCertificateChainEngine: unsupported cbSize=%u (expected %zu/%zu/%zu)\n",
-                               (unsigned)cfg->cbSize, (size_t)ENGINE_CONFIG_V1,
+                               (unsigned)cb, (size_t)ENGINE_CONFIG_V1,
                                (size_t)offsetof(ENGINE_CONFIG, dwExclusiveFlags), sizeof(ENGINE_CONFIG));
         *out = nullptr;
         return fail(E_INVALIDARG_);
     }
-    if (cfg->hRestrictedRoot && store_is(cfg->hRestrictedRoot)) {
-        void *sys_root = system_store_open_loc("Root", cfg->dwFlags & 8);
+    ENGINE_CONFIG snap = {};
+    memcpy(&snap, cfg, cb);
+    snap.cbSize = cb;
+    if (snap.hRestrictedRoot && store_is(snap.hRestrictedRoot)) {
+        void *sys_root = system_store_open_loc("Root", snap.dwFlags & 8);
         typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
         auto en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
         bool missing = false;
         if (sys_root && en) {
             const CERT_CONTEXT *c = nullptr;
-            while ((c = en(cfg->hRestrictedRoot, c))) {
+            while ((c = en(snap.hRestrictedRoot, c))) {
                 if (!store_has_cert(sys_root, c)) { cert_free(c); missing = true; break; }
             }
         }
         if (sys_root) store_close(sys_root);
         if (missing) { *out = nullptr; return fail(ERROR_FILE_NOT_FOUND); }
     }
-    engine *e = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
+    engine *e = make_engine(snap.dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, &snap);
     engine_register(e);
     *out = e;
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
-                                *out, (unsigned)cfg->cbSize, (unsigned)cfg->dwFlags);
+                                *out, (unsigned)snap.cbSize, (unsigned)snap.dwFlags);
     return TRUE;
 }
 static WINAPI void tt_CertFreeCertificateChainEngine(void *h)

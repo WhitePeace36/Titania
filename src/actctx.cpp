@@ -1860,38 +1860,48 @@ static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXW_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    size_t probe_sz = a->cbSize < sizeof(ACTCTXW_) ? a->cbSize : sizeof(ACTCTXW_);
+    ULONG cb = 0;
+    memcpy(&cb, a, sizeof cb);
+    if (cb < offsetof(ACTCTXW_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    size_t probe_sz = cb < sizeof(ACTCTXW_) ? cb : sizeof(ACTCTXW_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if ((a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || a->cbSize < actctx_min_size<ACTCTXW_>(a->dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
-    if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (a->lpSource && !tt_safe_cwcsnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    LPCWSTR adir = (a->dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && a->cbSize >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(a->lpAssemblyDirectory) ? a->lpAssemblyDirectory : nullptr;
+    ACTCTXW_ snap = {};
+    memcpy(&snap, a, probe_sz);
+    snap.cbSize = cb;
+    if ((snap.dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || cb < actctx_min_size<ACTCTXW_>(snap.dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    bool mod = cb >= sizeof(ACTCTXW_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
+    if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (snap.lpSource && !tt_safe_cwcsnlen(snap.lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    LPCWSTR adir = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
     if (adir && !tt_safe_cwcsnlen(adir, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    LPCWSTR res = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize >= offsetof(ACTCTXW_, lpResourceName) + sizeof(a->lpResourceName) ? a->lpResourceName : nullptr;
+    LPCWSTR res = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXW_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if (res && ((uintptr_t)res >> 16) && !tt_safe_cwcsnlen(res, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    return create(a->lpSource, mod, mod ? a->hModule : nullptr, res, adir, (a->dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
+    return create(snap.lpSource, mod, mod ? snap.hModule : nullptr, res, adir, (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXA_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    size_t probe_sz = a->cbSize < sizeof(ACTCTXA_) ? a->cbSize : sizeof(ACTCTXA_);
+    ULONG cb = 0;
+    memcpy(&cb, a, sizeof cb);
+    if (cb < offsetof(ACTCTXA_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    size_t probe_sz = cb < sizeof(ACTCTXA_) ? cb : sizeof(ACTCTXA_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if ((a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || a->cbSize < actctx_min_size<ACTCTXA_>(a->dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
-    if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (a->lpSource && !tt_safe_cstrnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    LPCSTR adira = (a->dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && a->cbSize >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(a->lpAssemblyDirectory) ? a->lpAssemblyDirectory : nullptr;
+    ACTCTXA_ snap = {};
+    memcpy(&snap, a, probe_sz);
+    snap.cbSize = cb;
+    if ((snap.dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || cb < actctx_min_size<ACTCTXA_>(snap.dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    bool mod = cb >= sizeof(ACTCTXA_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
+    if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (snap.lpSource && !tt_safe_cstrnlen(snap.lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    LPCSTR adira = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
     if (adira && !tt_safe_cstrnlen(adira, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize >= offsetof(ACTCTXA_, lpResourceName) + sizeof(a->lpResourceName) ? a->lpResourceName : nullptr;
+    LPCSTR resa = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXA_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if (resa && ((uintptr_t)resa >> 16) && !tt_safe_cstrnlen(resa, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
+    WCHAR *src = snap.lpSource ? tt_acp2w(snap.lpSource, -1) : nullptr;
     WCHAR *adir = adira ? tt_acp2w(adira, -1) : nullptr;
     WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
-    HANDLE h = create(src, mod, mod ? a->hModule : nullptr, res, adir, (a->dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
+    HANDLE h = create(src, mod, mod ? snap.hModule : nullptr, res, adir, (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
     if (resa && ((uintptr_t)resa >> 16)) free(res);
     free(adir);
     free(src);

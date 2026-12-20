@@ -18,6 +18,7 @@
  */
 #include "codepage.h"
 #include "nls.h"
+#include "util/base64.h"
 #include <atomic>
 #include <ctype.h>
 #include <strings.h>
@@ -434,7 +435,6 @@ int tt_utf7_mbstowcs(const char *src, int srclen, WCHAR *dst, int dstlen)
  * only when the '-' fits as well. */
 int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen)
 {
-    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const WCHAR *s = src, *e = src + srclen;
     int k = 0;
     auto put = [&](char c) { if (dstlen) { if (k >= dstlen) return false; dst[k] = c; } k++; return true; };
@@ -445,11 +445,11 @@ int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen)
         uint32_t bits = 0; int nbits = 0;
         for (; s < e && *s != '+' && !utf7_direct(*s); s++) {
             bits = bits << 16 | *s; nbits += 16;
-            while (nbits >= 6) { nbits -= 6; if (!put(b64[(bits >> nbits) & 0x3F])) return -1; }
+            while (nbits >= 6) { nbits -= 6; if (!put(TT_BASE64_TABLE[(bits >> nbits) & 0x3F])) return -1; }
         }
         if (nbits) {
             if (dstlen && k + 1 >= dstlen) return -1;
-            if (!put(b64[(bits << (6 - nbits)) & 0x3F])) return -1;
+            if (!put(TT_BASE64_TABLE[(bits << (6 - nbits)) & 0x3F])) return -1;
         }
         if (!put('-')) return -1;
     }

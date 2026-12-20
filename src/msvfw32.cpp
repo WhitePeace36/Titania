@@ -3444,14 +3444,23 @@ static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWO
     (void)dwFlags;
     DdRef ref(hdd);
     if (!ref.ptr) return nullptr;
-    tt::ScopedLock op(ref.ptr->op_mtx);
-    DrawDibState *dd = ref.ptr;
-    if (!dd->has_frame || dd->frame_buf.empty()) return nullptr;
-    if (lpbi && dwSize >= sizeof(BITMAPINFOHEADER_) && !dd->bi_out_buf.empty()) {
-        size_t n = std::min<size_t>(dwSize, dd->bi_out_buf.size());
-        memcpy(lpbi, dd->bi_out_buf.data(), n);
+    void *frame_ptr = nullptr;
+    std::vector<uint8_t> bi_copy;
+    {
+        tt::ScopedLock op(ref.ptr->op_mtx);
+        DrawDibState *dd = ref.ptr;
+        if (!dd->has_frame || dd->frame_buf.empty()) return nullptr;
+        frame_ptr = dd->frame_buf.data();
+        if (lpbi && dwSize >= sizeof(BITMAPINFOHEADER_) && !dd->bi_out_buf.empty()) {
+            size_t n = std::min<size_t>(dwSize, dd->bi_out_buf.size());
+            bi_copy.assign(dd->bi_out_buf.data(), dd->bi_out_buf.data() + n);
+        }
     }
-    return dd->frame_buf.data();
+    if (!bi_copy.empty()) {
+        if (!tt_mem_writable(lpbi, bi_copy.size())) return nullptr;
+        memcpy(lpbi, bi_copy.data(), bi_copy.size());
+    }
+    return frame_ptr;
 }
 
 static WINAPI HANDLE tt_DrawDibGetPalette(HANDLE hdd)
@@ -3484,26 +3493,35 @@ static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
 static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PALETTEENTRY_ *lppe)
 {
     if (!hdd || !lppe || iStart < 0 || iLen < 0 || iStart > 256 || iLen > 256 - iStart) return FALSE;
+    PALETTEENTRY_ entries[256] = {};
+    if (iLen > 0) {
+        if (!tt_mem_readable(lppe, (size_t)iLen * sizeof(PALETTEENTRY_))) return FALSE;
+        memcpy(entries, lppe, (size_t)iLen * sizeof(PALETTEENTRY_));
+    }
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    tt::ScopedLock op(ref.ptr->op_mtx);
-    DrawDibState *dd = ref.ptr;
-    if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
-        auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
-        if (bi->biBitCount <= 8 && bi->biSize >= sizeof(BITMAPINFOHEADER_) && bi->biSize <= dd->bi_out_buf.size()) {
-            size_t avail = (dd->bi_out_buf.size() - bi->biSize) / sizeof(RGBQUAD_);
-            auto *q = (RGBQUAD_ *)(dd->bi_out_buf.data() + bi->biSize);
-            for (int i = 0; i < iLen && (size_t)(iStart + i) < avail; i++) {
-                q[iStart + i].rgbRed = lppe[i].peRed;
-                q[iStart + i].rgbGreen = lppe[i].peGreen;
-                q[iStart + i].rgbBlue = lppe[i].peBlue;
-                q[iStart + i].rgbReserved = 0;
+    HANDLE hpal = nullptr;
+    {
+        tt::ScopedLock op(ref.ptr->op_mtx);
+        DrawDibState *dd = ref.ptr;
+        if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
+            auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
+            if (bi->biBitCount <= 8 && bi->biSize >= sizeof(BITMAPINFOHEADER_) && bi->biSize <= dd->bi_out_buf.size()) {
+                size_t avail = (dd->bi_out_buf.size() - bi->biSize) / sizeof(RGBQUAD_);
+                auto *q = (RGBQUAD_ *)(dd->bi_out_buf.data() + bi->biSize);
+                for (int i = 0; i < iLen && (size_t)(iStart + i) < avail; i++) {
+                    q[iStart + i].rgbRed = entries[i].peRed;
+                    q[iStart + i].rgbGreen = entries[i].peGreen;
+                    q[iStart + i].rgbBlue = entries[i].peBlue;
+                    q[iStart + i].rgbReserved = 0;
+                }
             }
         }
+        hpal = dd->hpal;
     }
-    if (dd->hpal && iLen > 0) {
+    if (hpal && iLen > 0) {
         auto set_pal = lookup_api<UINT (WINAPI *)(HANDLE, UINT, UINT, const void *)>("gdi32", "SetPaletteEntries");
-        if (set_pal) set_pal(dd->hpal, (UINT)iStart, (UINT)iLen, lppe);
+        if (set_pal) set_pal(hpal, (UINT)iStart, (UINT)iLen, entries);
     }
     return TRUE;
 }

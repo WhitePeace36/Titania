@@ -130,14 +130,35 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePres
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
+static uint8_t *live_peb(void)
+{
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    return (peb && tt_mem_readable(peb + PEB_OSMajorVersion, 16)) ? peb : nullptr;
+}
 /* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
- * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there) */
-template <class V> static void fill_version(V *v, DWORD sz, DWORD base)
+ * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there).
+ * GetVersionEx reads live PEB OS version fields (Win11 parity); RtlGetVersion reads the real OS constants. */
+template <class V> static void fill_version(V *v, DWORD sz, DWORD base, bool from_peb)
 {
     memset(v, 0, sz >= sizeof *v ? sizeof *v : base);
     v->dwOSVersionInfoSize = sz;
-    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+    uint8_t *peb = from_peb ? live_peb() : nullptr;
+    if (peb) {
+        v->dwMajorVersion = *(volatile ULONG *)(peb + PEB_OSMajorVersion);
+        v->dwMinorVersion = *(volatile ULONG *)(peb + PEB_OSMinorVersion);
+        v->dwBuildNumber  = *(volatile USHORT *)(peb + PEB_OSBuildNumber);
+        v->dwPlatformId   = *(volatile ULONG *)(peb + PEB_OSPlatformId);
+        if (sz >= sizeof *v) {
+            USHORT csd = *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */);
+            v->wSP[0] = (WORD)(csd >> 8);
+            v->wSP[1] = (WORD)(csd & 0xFFu);
+            v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */;
+            v->wProductType = 1;
+        }
+    } else {
+        v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
+        if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+    }
 }
 /* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
 static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
@@ -145,7 +166,7 @@ static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
     if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXA, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    fill_version(v, sz, base);
+    fill_version(v, sz, base, true);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
@@ -153,7 +174,7 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
     if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    fill_version(v, sz, base);
+    fill_version(v, sz, base, true);
     return TRUE;
 }
 /* RtlGetVersion: always succeeds and fills the base structure, whatever the size says (as Wine; programs pass a zeroed
@@ -163,11 +184,21 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
 {
     if (!v) return (NTSTATUS)0xC000000D;
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
-    fill_version(v, sz == sizeof *v ? sz : base, base);
+    fill_version(v, sz == sizeof *v ? sz : base, base, false);
     v->dwOSVersionInfoSize = sz;
     return 0;
 }
-static WINAPI DWORD tt_GetVersion(void) { return ((DWORD)TT_WIN_BUILD << 16) | TT_WIN_MINOR << 8 | TT_WIN_MAJOR; }
+static WINAPI DWORD tt_GetVersion(void)
+{
+    uint8_t *peb = live_peb();
+    DWORD maj = peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (DWORD)TT_WIN_MAJOR;
+    DWORD min = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (DWORD)TT_WIN_MINOR;
+    DWORD bld = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (DWORD)TT_WIN_BUILD;
+    DWORD plat = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
+    DWORD r = (bld << 16) | ((min & 0xFFu) << 8) | (maj & 0xFFu);
+    if (plat != 2u) r |= 0x80000000u;
+    return r;
+}
 /* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order; Windows 10+ also sets bit 63 on
  * every mask it changes (VerifyVersionInfo reads only the condition bits) */
 static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)

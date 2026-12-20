@@ -3240,7 +3240,7 @@ public:
             if (!wf) return E_OUTOFMEMORY;
             v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
             v->blob.pBlobData = (BYTE *)wf;
-        } else if (tt_debug) {
+        } else if (__builtin_expect(tt_debug, 0)) {
             TT_TRACE("audio: PropertyStore::GetValue unknown {%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X},%u\n",
                      (unsigned)k.fmtid.d1, (unsigned)k.fmtid.d2, (unsigned)k.fmtid.d3,
                      k.fmtid.d4[0], k.fmtid.d4[1], k.fmtid.d4[2], k.fmtid.d4[3],

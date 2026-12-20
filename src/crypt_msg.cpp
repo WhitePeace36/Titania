@@ -4,6 +4,7 @@
  */
 #include "crypt_int.h"
 #include "util/guid.h"
+#include "util/base64.h"
 #include "msi.h"
 #include <algorithm>
 #include <errno.h>
@@ -41,13 +42,12 @@ std::string wstr8(const WCHAR *w) { return w2u(w); }
 
 /* ---- base64 / hex strings ---- */
 namespace {
-const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 std::string to_base64(const BYTE *d, DWORD n, bool wrap, bool cr, bool eol_end)
 {
     std::string o; int col = 0;
     for (DWORD i = 0; i < n; i += 3) {
         uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
-        o += b64[v >> 18]; o += b64[(v >> 12) & 63]; o += i + 1 < n ? b64[(v >> 6) & 63] : '='; o += i + 2 < n ? b64[v & 63] : '=';
+        o += TT_BASE64_TABLE[v >> 18]; o += TT_BASE64_TABLE[(v >> 12) & 63]; o += i + 1 < n ? TT_BASE64_TABLE[(v >> 6) & 63] : '='; o += i + 2 < n ? TT_BASE64_TABLE[v & 63] : '=';
         if (wrap && (col += 4) == 64) { if (cr) o += '\r'; o += '\n'; col = 0; }
     }
     if (eol_end && (!wrap || col || n == 0)) { if (cr) o += '\r'; o += '\n'; }
@@ -74,9 +74,9 @@ bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out, bool 
             if (grp == 1) out.push_back((unsigned char)(((acc << 2) | 4u) & 0xFF));
             return true;
         }
-        const char *p = c ? strchr(b64, c) : nullptr;
-        if (!p) return stop_at_junk && grp == 0 && !out.empty();
-        acc = (acc << 6) | (uint32_t)(p - b64);
+        int val = tt_base64_val((unsigned char)c);
+        if (val < 0) return stop_at_junk && grp == 0 && !out.empty();
+        acc = (acc << 6) | (uint32_t)val;
         bits += 6;
         grp = (grp + 1) & 3;
         if (bits >= 8) { bits -= 8; out.push_back((unsigned char)((acc >> bits) & 0xFF)); }
@@ -2287,42 +2287,55 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 {
     WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
-    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) {
+    constexpr size_t MIN_WTD_SZ = offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD);
+    if (!d || !tt_mem_readable(d, MIN_WTD_SZ)) {
         ULONG_PTR info[2] = { 0, (ULONG_PTR)d };
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         tt_set_last_error(0x80070057u);
         return (LONG)0x80070057;
     }
-    if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
-        { wvt_ref s = take_wvt(d->hWVTStateData); }
+    WINTRUST_DATA_ dsnap = {};
+    memcpy(&dsnap, d, MIN_WTD_SZ);
+    const bool have_full_wtd = dsnap.cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(d, sizeof(WINTRUST_DATA_));
+    if (have_full_wtd) {
+        DWORD saved_cb = dsnap.cbStruct;
+        memcpy(&dsnap, d, sizeof(WINTRUST_DATA_));
+        dsnap.cbStruct = saved_cb;
+    }
+    if (dsnap.dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
+        { wvt_ref s = take_wvt(dsnap.hWVTStateData); }
         if (tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData)))
             d->hWVTStateData = NULL;
         /* Windows preserves LastError on WTD_STATEACTION_CLOSE (Wine wintrust:softpub line 867) */
         return 0;
     }
-    if (action && tt_mem_readable(action, sizeof *action)) {
+    GUID action_snap = {};
+    const GUID *action_p = nullptr;
+    if (action && tt_mem_readable(action, sizeof action_snap)) {
+        memcpy(&action_snap, action, sizeof action_snap);
+        action_p = &action_snap;
         typedef BOOL (WINAPI *load_pfns_t)(const GUID *, void *);
         auto fn_load = (load_pfns_t)tt_builtin_lookup("wintrust", "WintrustLoadFunctionPointers");
         if (fn_load) {
             struct { DWORD cb; void *pad[24]; } pf{};
             pf.cb = sizeof(pf);
-            if (!fn_load(action, &pf)) {
+            if (!fn_load(action_p, &pf)) {
                 tt_set_last_error(0);
                 return (LONG)0x800B0001; /* TRUST_E_PROVIDER_UNKNOWN */
             }
         }
     }
-    if (d->cbStruct < offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD)) {
+    if (dsnap.cbStruct < MIN_WTD_SZ) {
         tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
         return 1;
     }
     auto finish = [&](LONG r, Bytes sig_or_file, bool is_catalog,
                       const std::vector<unsigned char> *verified_signer_der) -> LONG {
-        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
+        if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = is_catalog
-                ? wvt_make_from_sig(hwnd, sig_or_file, d, action, 2, verified_signer_der)
-                : wvt_make(hwnd, sig_or_file, d, action, verified_signer_der);
+                ? wvt_make_from_sig(hwnd, sig_or_file, &dsnap, action_p, 2, verified_signer_der)
+                : wvt_make(hwnd, sig_or_file, &dsnap, action_p, verified_signer_der);
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
         }
@@ -2330,51 +2343,67 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return r;
     };
     static const std::vector<unsigned char> kEmptyBytes;
-    if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */ && d->pChoice) {
-        WINTRUST_CATALOG_INFO_ *ci = (WINTRUST_CATALOG_INFO_ *)d->pChoice;
+    if (dsnap.dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */ && dsnap.pChoice) {
+        WINTRUST_CATALOG_INFO_ *ci = (WINTRUST_CATALOG_INFO_ *)dsnap.pChoice;
         constexpr size_t MIN_CAT_INFO = offsetof(WINTRUST_CATALOG_INFO_, pcCatalogContext) + sizeof(const CTL_CONTEXT *);
-        if (!tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CAT_INFO ||
-            !tt_mem_readable(ci, std::min<size_t>(ci->cbStruct, sizeof *ci)))
+        DWORD ci_cb = 0;
+        if (!tt_mem_readable(ci, sizeof(DWORD)))
             return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
+        memcpy(&ci_cb, ci, sizeof ci_cb);
+        size_t csz = std::min<size_t>(ci_cb, sizeof(WINTRUST_CATALOG_INFO_));
+        if (ci_cb < MIN_CAT_INFO || !tt_mem_readable(ci, csz))
+            return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
+        WINTRUST_CATALOG_INFO_ cis = {};
+        memcpy(&cis, ci, csz);
+        cis.cbStruct = ci_cb;
 
         FileView cat;
         bool got_cat = false;
-        if (ci->pcCatalogContext && tt_mem_readable(ci->pcCatalogContext, sizeof(CTL_CONTEXT)) &&
-            ci->pcCatalogContext->pbCtlEncoded && ci->pcCatalogContext->cbCtlEncoded &&
-            tt_mem_readable(ci->pcCatalogContext->pbCtlEncoded, ci->pcCatalogContext->cbCtlEncoded)) {
-            cat.borrow(Bytes(ci->pcCatalogContext->pbCtlEncoded, ci->pcCatalogContext->cbCtlEncoded));
-            got_cat = true;
-        } else if (ci->pcwszCatalogFilePath && map_file_w(ci->pcwszCatalogFilePath, cat)) {
+        if (cis.pcCatalogContext && tt_mem_readable(cis.pcCatalogContext, sizeof(CTL_CONTEXT))) {
+            CTL_CONTEXT ctl_snap = {};
+            memcpy(&ctl_snap, cis.pcCatalogContext, sizeof ctl_snap);
+            if (ctl_snap.pbCtlEncoded && ctl_snap.cbCtlEncoded &&
+                tt_mem_readable(ctl_snap.pbCtlEncoded, ctl_snap.cbCtlEncoded)) {
+                cat.borrow(Bytes(ctl_snap.pbCtlEncoded, ctl_snap.cbCtlEncoded));
+                got_cat = true;
+            }
+        }
+        if (!got_cat && cis.pcwszCatalogFilePath && tt_safe_cwcsnlen(cis.pcwszCatalogFilePath, 4096, nullptr) &&
+            map_file_w(cis.pcwszCatalogFilePath, cat)) {
             got_cat = true;
         }
         if (!got_cat || !is_catalog_bytes(cat)) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr);
 
         /* Require an explicit member binding (calculated hash OR readable member file): never skip! */
+        std::vector<BYTE> calc_hash_buf;
         const BYTE *calc_hash = nullptr;
         DWORD calc_hash_len = 0;
         FileView member_bytes;
         const Bytes *member_ptr = nullptr;
-        if (ci->pbCalculatedFileHash && ci->cbCalculatedFileHash) {
-            if (!tt_mem_readable(ci->pbCalculatedFileHash, ci->cbCalculatedFileHash))
+        if (cis.pbCalculatedFileHash && cis.cbCalculatedFileHash) {
+            if (cis.cbCalculatedFileHash > 256 || !tt_mem_readable(cis.pbCalculatedFileHash, cis.cbCalculatedFileHash))
                 return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
-            calc_hash = ci->pbCalculatedFileHash;
-            calc_hash_len = ci->cbCalculatedFileHash;
+            calc_hash_buf.assign(cis.pbCalculatedFileHash, cis.pbCalculatedFileHash + cis.cbCalculatedFileHash);
+            calc_hash = calc_hash_buf.data();
+            calc_hash_len = (DWORD)calc_hash_buf.size();
         } else {
-            bool ok = (ci->hMemberFile && ci->hMemberFile != (HANDLE)(intptr_t)-1)
-                          ? map_handle(ci->hMemberFile, member_bytes)
-                          : (ci->pcwszMemberFilePath && map_file_w(ci->pcwszMemberFilePath, member_bytes));
+            bool ok = (cis.hMemberFile && cis.hMemberFile != (HANDLE)(intptr_t)-1)
+                          ? map_handle(cis.hMemberFile, member_bytes)
+                          : (cis.pcwszMemberFilePath && tt_safe_cwcsnlen(cis.pcwszMemberFilePath, 4096, nullptr) &&
+                             map_file_w(cis.pcwszMemberFilePath, member_bytes));
             if (!ok) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr); /* TRUST_E_SUBJECT_FORM_UNKNOWN */
             member_ptr = &member_bytes;
         }
+        const WCHAR *member_tag = (cis.pcwszMemberTag && tt_safe_cwcsnlen(cis.pcwszMemberTag, 4096, nullptr)) ? cis.pcwszMemberTag : nullptr;
 
         LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
         std::vector<unsigned char> cat_primary(cat.data(), cat.data() + cat.size());
         std::vector<std::vector<unsigned char>> cat_secondary;
         const std::vector<unsigned char> *chosen_cat_sig = &cat_primary;
-        DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
-        bool lifetime_signing = (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
-        if (!catalog_match_member(cat, ci->pcwszMemberTag, calc_hash, calc_hash_len, member_ptr)) {
+        DWORD cf = wtd_chain_flags(dsnap.dwProvFlags, dsnap.fdwRevocationChecks);
+        bool lifetime_signing = (dsnap.dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
+        if (!catalog_match_member(cat, member_tag, calc_hash, calc_hash_len, member_ptr)) {
             r = (LONG)0x80096010; /* TRUST_E_BAD_DIGEST */
         } else {
             extract_nested_sigs(cat_primary, cat_secondary);
@@ -2383,7 +2412,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             for (DWORD idx = 0; idx < total_sigs; idx++) {
                 const std::vector<unsigned char> &cand = (idx == 0) ? cat_primary : cat_secondary[idx - 1];
                 if (idx > 0 && (!is_catalog_bytes(Bytes(cand.data(), cand.size())) ||
-                                !catalog_match_member(Bytes(cand.data(), cand.size()), ci->pcwszMemberTag,
+                                !catalog_match_member(Bytes(cand.data(), cand.size()), member_tag,
                                                       calc_hash, calc_hash_len, member_ptr)))
                     continue;
                 p7msg *m = msg_from_der(cand.data(), cand.size());
@@ -2415,48 +2444,59 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         }
         return finish(r, *chosen_cat_sig, true, &verified_signer_der);
     }
-    if (d->dwUnionChoice == 5 /* WTD_CHOICE_CERT */) {
-        WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)d->pChoice;
+    if (dsnap.dwUnionChoice == 5 /* WTD_CHOICE_CERT */) {
+        WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)dsnap.pChoice;
         constexpr size_t MIN_CERT_INFO = offsetof(WINTRUST_CERT_INFO_, psCertContext) + sizeof(const CERT_CONTEXT *);
-        if (!ci || !tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CERT_INFO ||
-            !tt_mem_readable(ci, std::min<size_t>(ci->cbStruct, sizeof *ci)))
+        DWORD ci_cb = 0;
+        if (!ci || !tt_mem_readable(ci, sizeof(DWORD)))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
-        if (!ci->psCertContext || !tt_mem_readable(ci->psCertContext, sizeof(CERT_CONTEXT)) ||
-            !ci->psCertContext->pbCertEncoded || !ci->psCertContext->cbCertEncoded ||
-            !tt_mem_readable(ci->psCertContext->pbCertEncoded, ci->psCertContext->cbCertEncoded))
+        memcpy(&ci_cb, ci, sizeof ci_cb);
+        size_t csz = std::min<size_t>(ci_cb, sizeof(WINTRUST_CERT_INFO_));
+        if (ci_cb < MIN_CERT_INFO || !tt_mem_readable(ci, csz))
+            return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
+        WINTRUST_CERT_INFO_ cis = {};
+        memcpy(&cis, ci, csz);
+        cis.cbStruct = ci_cb;
+        CERT_CONTEXT cert_snap = {};
+        if (!cis.psCertContext || !tt_mem_readable(cis.psCertContext, sizeof(CERT_CONTEXT)))
+            return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
+        memcpy(&cert_snap, cis.psCertContext, sizeof cert_snap);
+        if (!cert_snap.pbCertEncoded || !cert_snap.cbCertEncoded ||
+            !tt_mem_readable(cert_snap.pbCertEncoded, cert_snap.cbCertEncoded))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         void *extra_store = store_new_memory();
-        if (extra_store && ci->psCertContext->hCertStore)
-            copy_store_into(extra_store, ci->psCertContext->hCertStore);
-        if (ci->cbStruct >= offsetof(WINTRUST_CERT_INFO_, pahStores) + sizeof(void *) && ci->chStores) {
-            if (ci->chStores > 64 || !ci->pahStores ||
-                !tt_mem_readable(ci->pahStores, (size_t)ci->chStores * sizeof(void *))) {
+        if (extra_store && cert_snap.hCertStore)
+            copy_store_into(extra_store, cert_snap.hCertStore);
+        if (cis.cbStruct >= offsetof(WINTRUST_CERT_INFO_, pahStores) + sizeof(void *) && cis.chStores) {
+            if (cis.chStores > 64 || !cis.pahStores ||
+                !tt_mem_readable(cis.pahStores, (size_t)cis.chStores * sizeof(void *))) {
                 if (extra_store) store_close(extra_store);
                 return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
             }
-            for (DWORD i = 0; extra_store && i < ci->chStores; i++)
-                if (ci->pahStores[i]) copy_store_into(extra_store, ci->pahStores[i]);
+            std::vector<void *> stores_snap(cis.chStores);
+            memcpy(stores_snap.data(), cis.pahStores, (size_t)cis.chStores * sizeof(void *));
+            for (void *st_h : stores_snap)
+                if (extra_store && st_h) copy_store_into(extra_store, st_h);
         }
         uint64_t ts = 0;
-        if (ci->cbStruct >= sizeof(WINTRUST_CERT_INFO_) && ci->psftVerifyAsOf) {
-            if (!tt_mem_readable(ci->psftVerifyAsOf, sizeof(FT))) {
+        if (cis.cbStruct >= sizeof(WINTRUST_CERT_INFO_) && cis.psftVerifyAsOf) {
+            if (!tt_mem_readable(cis.psftVerifyAsOf, sizeof(FT))) {
                 if (extra_store) store_close(extra_store);
                 return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
             }
-            memcpy(&ts, ci->psftVerifyAsOf, sizeof ts);
+            memcpy(&ts, cis.psftVerifyAsOf, sizeof ts);
         }
         static const GUID kGenericVerifyV2 = { 0x00AAC56Bu, 0xCD44u, 0x11D0u, { 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
         static const GUID kDriverVerify = { 0xF750E6C3u, 0x38EEu, 0x11D1u, { 0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
         const char *usage = nullptr;
-        if (action && tt_mem_readable(action, sizeof *action) &&
-            (!memcmp(action, &kGenericVerifyV2, sizeof *action) || !memcmp(action, &kDriverVerify, sizeof *action)))
+        if (action_p && (!memcmp(action_p, &kGenericVerifyV2, sizeof *action_p) || !memcmp(action_p, &kDriverVerify, sizeof *action_p)))
             usage = "1.3.6.1.5.5.7.3.3";
-        DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
-        if (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) ts = 0;
-        LONG r = chain_check(extra_store, ci->psCertContext, usage, ts, cf);
-        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
+        DWORD cf = wtd_chain_flags(dsnap.dwProvFlags, dsnap.fdwRevocationChecks);
+        if (dsnap.dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) ts = 0;
+        LONG r = chain_check(extra_store, &cert_snap, usage, ts, cf);
+        if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-            wvt_state *s = wvt_make_from_cert(hwnd, ci->psCertContext, extra_store, d, action, ts, cf);
+            wvt_state *s = wvt_make_from_cert(hwnd, &cert_snap, extra_store, &dsnap, action_p, ts, cf);
             extra_store = nullptr;   /* ownership transferred to wvt_state */
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
@@ -2465,49 +2505,55 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         tt_set_last_error((DWORD)r);
         return r;
     }
-    if (d->dwUnionChoice < 1 || d->dwUnionChoice > 5)
+    if (dsnap.dwUnionChoice < 1 || dsnap.dwUnionChoice > 5)
         return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
-    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice)
+    if (dsnap.dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !dsnap.pChoice)
         return finish((LONG)0x800B0100, kEmptyBytes, false, nullptr);   /* blobs: not here */
-    WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
-    if (!tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
+    WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)dsnap.pChoice;
+    constexpr size_t MIN_FI_SZ = offsetof(WINTRUST_FILE_INFO_, pgKnownSubject);
+    if (!tt_mem_readable(fi, MIN_FI_SZ))
         return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
+    WINTRUST_FILE_INFO_ fis = {};
+    memcpy(&fis, fi, MIN_FI_SZ);
+    const WCHAR *fi_path = (fis.pcwszFilePath && tt_safe_cwcsnlen(fis.pcwszFilePath, 4096, nullptr)) ? fis.pcwszFilePath : nullptr;
     FileView f;
-    bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? map_handle(fi->hFile, f) : fi->pcwszFilePath && map_file_w(fi->pcwszFilePath, f);
+    bool ok = fis.hFile && fis.hFile != (HANDLE)(intptr_t)-1 ? map_handle(fis.hFile, f) : fi_path && map_file_w(fi_path, f);
     if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */
     if (f.empty()) return finish((LONG)0x800B0003, kEmptyBytes, false, nullptr);   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
     /* Map WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOCATION_CHECK_*, WTD_REVOKE_WHOLECHAIN, WTD_LIFETIME_SIGNING_FLAG */
-    DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
-    bool lifetime_signing = (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
-    bool hash_only = (d->dwProvFlags & 0x200u /* WTD_HASH_ONLY_FLAG */) != 0;
-    std::string subj_name = fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)");
+    DWORD cf = wtd_chain_flags(dsnap.dwProvFlags, dsnap.fdwRevocationChecks);
+    bool lifetime_signing = (dsnap.dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
+    bool hash_only = (dsnap.dwProvFlags & 0x200u /* WTD_HASH_ONLY_FLAG */) != 0;
+    std::string subj_name = fi_path ? wstr8(fi_path) : std::string("(handle)");
     std::vector<unsigned char> verified_signer_der;
     WINTRUST_SIGNATURE_SETTINGS_ *ss = nullptr;
-    if (d->cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(d, sizeof(WINTRUST_DATA_)) && d->pSignatureSettings &&
-        tt_mem_readable(d->pSignatureSettings, offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy))) {
-        auto *cand = (WINTRUST_SIGNATURE_SETTINGS_ *)d->pSignatureSettings;
-        if (cand->cbStruct >= offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy)) ss = cand;
+    WINTRUST_SIGNATURE_SETTINGS_ sss = {};
+    constexpr size_t MIN_SS_SZ = offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy);
+    if (have_full_wtd && dsnap.pSignatureSettings && tt_mem_readable(dsnap.pSignatureSettings, MIN_SS_SZ)) {
+        auto *cand = (WINTRUST_SIGNATURE_SETTINGS_ *)dsnap.pSignatureSettings;
+        memcpy(&sss, cand, MIN_SS_SZ);
+        if (sss.cbStruct >= MIN_SS_SZ) ss = cand;
     }
     std::vector<unsigned char> primary_sig;
     std::vector<std::vector<unsigned char>> secondary_sigs;
     if (!file_signature(f, &primary_sig)) {
-        if (ss && (ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+        if (ss && (sss.dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
             ss->cSecondarySigs = 0;
         LONG r = (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f)) ? (LONG)0x800B0003 : (LONG)0x800B0100;
         return finish(r, f, false, nullptr);
     }
     extract_nested_sigs(primary_sig, secondary_sigs);
-    if (ss && (ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+    if (ss && (sss.dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
         ss->cSecondarySigs = (DWORD)secondary_sigs.size();
     LONG r = (LONG)0x800B0100;
     DWORD verified_idx = 0, attempt_count = 0;
     const std::vector<unsigned char> *chosen_sig = &kEmptyBytes;
-    if (ss && (ss->dwFlags & 1u /* WSS_VERIFY_SPECIFIC */)) {
-        DWORD idx = ss->dwIndex;
+    if (ss && (sss.dwFlags & 1u /* WSS_VERIFY_SPECIFIC */)) {
+        DWORD idx = sss.dwIndex;
         verified_idx = idx;
         if (idx <= (DWORD)secondary_sigs.size()) {
             chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
-            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
+            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
             attempt_count = 1;
             if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
         }
@@ -2518,7 +2564,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         for (DWORD idx = 0; idx < total; idx++) {
             const std::vector<unsigned char> &cand_sig = (idx == 0) ? primary_sig : secondary_sigs[idx - 1];
             verified_signer_der.clear();
-            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
+            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
             if (idx == 0) { primary_r = cr; primary_signer_der = verified_signer_der; }
             r = cr;
             chosen_sig = &cand_sig;
@@ -2535,8 +2581,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         }
         if (ss && tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
     }
-    if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count);
+    if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
+        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, &dsnap, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count);
         s->pd.dwFinalError = (DWORD)r;
         d->hWVTStateData = s;
     }

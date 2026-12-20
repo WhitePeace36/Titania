@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/guid.h"
+#include "util/base64.h"
 #include <algorithm>
 #include <memory>
 #include <pthread.h>
@@ -1255,7 +1256,6 @@ static WINAPI NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int vers
     if (!cv || (version != 1 && version != 2)) return ST_INVALID_PARAMETER;
     memset(cv, 0, sizeof *cv);
     cv->Version = (char)version;
-    static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     uint8_t bytes[16] = {};
     if (guid) memcpy(bytes, guid, 16);
     else {
@@ -1264,7 +1264,7 @@ static WINAPI NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int vers
         memcpy(bytes, &v, 8);
     }
     int base_len = (version == 1) ? 16 : 22;
-    for (int i = 0; i < base_len; i++) cv->Vector[i] = B64[bytes[i & 15] & 63];
+    for (int i = 0; i < base_len; i++) cv->Vector[i] = TT_BASE64_TABLE[bytes[i & 15] & 63];
     cv->Vector[base_len] = '.';
     cv->Vector[base_len + 1] = '0';
     cv->Vector[base_len + 2] = '\0';

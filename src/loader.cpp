@@ -9,6 +9,7 @@
 #include "loader_internal.h"
 #include "nls.h"
 #include "builtin_image.h"
+#include "util/pe_view.h"
 #include "nt_hook_call.h"
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -1263,26 +1264,11 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 /* Standard Windows PE CheckSum (16-bit one's complement fold-with-carry + file length, matches CheckSumMappedFile). */
 static inline void pe_sum_at(uint32_t &sum, size_t off, const void *p, size_t n)
 {
-    const uint8_t *b = (const uint8_t *)p;
-    size_t i = 0;
-    if ((off & 1u) && n) {
-        sum += (uint32_t)b[0] << 8;
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-        i = 1;
-    }
-    for (; i + 1 < n; i += 2) {
-        sum += (uint32_t)b[i] | ((uint32_t)b[i + 1] << 8);
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    if (i < n) {
-        sum += (uint32_t)b[i];
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
+    sum = tt_pe_checksum_update(sum, off, p, n);
 }
 static inline uint32_t pe_checksum_finalize(uint32_t sum, size_t file_size)
 {
-    sum = (sum & 0xFFFFu) + (sum >> 16);
-    return (sum & 0xFFFFu) + (uint32_t)file_size;
+    return tt_pe_checksum_finalize(sum, file_size);
 }
 enum : uint32_t {
     NT_BODY_UTS_OFF     = 0x00,   /* RtlUserThreadStart */

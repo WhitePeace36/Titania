@@ -24,7 +24,6 @@ static WINAPI void tt_SetLastError(DWORD e) { tt_set_last_error(e); }
 static WINAPI void tt_RestoreLastError(DWORD e) { tt_set_last_error(e); }
 /* error modes only control which dialogs Windows shows; Titania shows none, but the values round-trip */
 static UINT process_error_mode;
-static thread_local DWORD thread_error_mode;
 UINT tt_error_mode_get(void) { return __atomic_load_n(&process_error_mode, __ATOMIC_RELAXED); }
 UINT tt_error_mode_set(UINT m) { return __atomic_exchange_n(&process_error_mode, m, __ATOMIC_RELAXED); }
 static __attribute__((noinline)) UINT set_error_mode_via_nt(UINT m)
@@ -67,12 +66,36 @@ static WINAPI UINT tt_GetErrorMode(void)
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_error_mode_via_nt(fn);
     return tt_error_mode_get();
 }
-static WINAPI DWORD tt_GetThreadErrorMode(void) { return thread_error_mode; }
+static DWORD rtl_err_to_win32(DWORD r)
+{
+    DWORD w = 0;
+    if (r & 0x10u) w |= 0x0001u;
+    if (r & 0x20u) w |= 0x0002u;
+    if (r & 0x40u) w |= 0x8000u;
+    return w;
+}
+static DWORD win32_err_to_rtl(DWORD w)
+{
+    DWORD r = 0;
+    if (w & 0x0001u) r |= 0x10u;
+    if (w & 0x0002u) r |= 0x20u;
+    if (w & 0x8000u) r |= 0x40u;
+    return r;
+}
+extern DWORD tt_rtl_get_thread_error_mode(void);
+extern NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out);
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
+static WINAPI DWORD tt_GetThreadErrorMode(void)
+{
+    return rtl_err_to_win32(tt_rtl_get_thread_error_mode());
+}
 static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 {
     if (m & ~0x8003u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX */
-    if (old) *old = thread_error_mode;
-    thread_error_mode = m;
+    DWORD prev_r = 0;
+    NTSTATUS st = tt_rtl_set_thread_error_mode(win32_err_to_rtl(m), &prev_r);
+    if (st < 0) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    if (old) *old = rtl_err_to_win32(prev_r);
     return TRUE;
 }
 /* NTSTATUS -> Win32 error with Windows' table; ERROR_MR_MID_NOT_FOUND (317) for unmapped codes */
@@ -979,7 +1002,12 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
 }
 /* PEB.BeingDebugged, as Windows reads it: Win11 kernelbase!IsDebuggerPresent zero-extends the raw byte
  * (movzx eax, byte ptr [peb+2]) without booleanizing != 0 (BO4 canary check writes 0x1d and checks eax == 0x1d). */
-static WINAPI BOOL tt_IsDebuggerPresent(void) { return *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged); }
+static WINAPI BOOL tt_IsDebuggerPresent(void)
+{
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t v = 0;
+    return (peb && tt_peek_u8(peb + PEB_BeingDebugged, &v)) ? v : 0;
+}
 /* ProcessDebugPort of the process (another Titania process answers for itself) */
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
 {
@@ -1106,6 +1134,15 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
         if (pp && (pp->WindowFlags & 0x100u /* STARTF_USESTDHANDLES */)) use_std = true;
     }
+    auto sync_peb_std = [](int idx, HANDLE h) {
+        uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+        if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return;
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
+        if (!pp || !tt_mem_writable(&pp->StdInput, 3 * sizeof(HANDLE))) return;
+        if (idx == 0) pp->StdInput = h;
+        else if (idx == 1) pp->StdOutput = h;
+        else if (idx == 2) pp->StdError = h;
+    };
     HANDLE out_h = nullptr;
     for (int s = 0; s < 3; s++) {
         HANDLE cur = tt_std_handle(s);
@@ -1122,6 +1159,7 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         if (s == 0) {
             if (HANDLE h = open_in()) {
                 tt_std_handle_adopt(0, h);
+                sync_peb_std(0, h);
                 if (track_owned && !use_std) console_owned_std[0] = h;
             }
         } else {
@@ -1134,6 +1172,7 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
             }
             if (out_h) {
                 tt_std_handle_adopt(s, out_h);
+                sync_peb_std(s, out_h);
                 if (track_owned && !use_std) console_owned_std[s] = out_h;
             }
         }

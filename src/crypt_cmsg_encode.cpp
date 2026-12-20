@@ -376,32 +376,47 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
     }
     case M_SIGNED: {
         const SIGNED_ENCODE_INFO_ *si = (const SIGNED_ENCODE_INFO_ *)info;
-        if (!si || !tt_mem_readable(si, sizeof(DWORD)) ||
-            (si->cbSize != SIGNED_V1_SIZE && si->cbSize != sizeof *si) ||
-            !tt_mem_readable(si, si->cbSize)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        if ((si->cSigners && !si->rgSigners) || (si->cCertEncoded && !si->rgCertEncoded) || (si->cCrlEncoded && !si->rgCrlEncoded) ||
-            (si->cbSize == sizeof *si && si->cAttrCertEncoded && !si->rgAttrCertEncoded)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        for (DWORD i = 0; i < si->cSigners; i++) {
+        DWORD si_cb = 0;
+        if (!si || !tt_mem_readable(si, sizeof(DWORD))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        memcpy(&si_cb, si, sizeof si_cb);
+        if ((si_cb != SIGNED_V1_SIZE && si_cb != sizeof *si) || !tt_mem_readable(si, si_cb)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        SIGNED_ENCODE_INFO_ sis = {};
+        memcpy(&sis, si, si_cb);
+        sis.cbSize = si_cb;
+        if ((sis.cSigners && !sis.rgSigners) || (sis.cCertEncoded && !sis.rgCertEncoded) || (sis.cCrlEncoded && !sis.rgCrlEncoded) ||
+            (sis.cbSize == sizeof sis && sis.cAttrCertEncoded && !sis.rgAttrCertEncoded)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        auto arr_ok = [](const void *p, DWORD cnt, size_t esz) {
+            if (!cnt) return true;
+            size_t tot = 0;
+            return p && cnt <= 65536u && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
+        };
+        if (!arr_ok(sis.rgSigners, sis.cSigners, sizeof(sis.rgSigners[0])) ||
+            !arr_ok(sis.rgCertEncoded, sis.cCertEncoded, sizeof(BLOB)) ||
+            !arr_ok(sis.rgCrlEncoded, sis.cCrlEncoded, sizeof(BLOB)) ||
+            (sis.cbSize == sizeof sis && !arr_ok(sis.rgAttrCertEncoded, sis.cAttrCertEncoded, sizeof(BLOB)))) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
+        for (DWORD i = 0; i < sis.cSigners; i++) {
             signer_t s; DWORD err = 0;
-            if (!make_signer(si->rgSigners[i], s, &err)) { tt_set_last_error(err); return nullptr; }
+            if (!make_signer(sis.rgSigners[i], s, &err)) { tt_set_last_error(err); return nullptr; }
             m->signers.push_back(std::move(s));
         }
-        for (DWORD i = 0; i < si->cCertEncoded; i++) {
-            const BLOB &b = si->rgCertEncoded[i];
+        for (DWORD i = 0; i < sis.cCertEncoded; i++) {
+            BLOB b = {}; memcpy(&b, &sis.rgCertEncoded[i], sizeof b);
             tlv t; DWORD err;
-            if (!b.pbData || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            if (!b.pbData || (b.cbData && !tt_mem_readable(b.pbData, b.cbData)) || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
             m->certs.emplace_back(t.start, t.start + t.total);   /* the element, without trailing bytes */
         }
-        for (DWORD i = 0; i < si->cCrlEncoded; i++) {
-            const BLOB &b = si->rgCrlEncoded[i];
+        for (DWORD i = 0; i < sis.cCrlEncoded; i++) {
+            BLOB b = {}; memcpy(&b, &sis.rgCrlEncoded[i], sizeof b);
             tlv t; DWORD err;
-            if (!b.pbData || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            if (!b.pbData || (b.cbData && !tt_mem_readable(b.pbData, b.cbData)) || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
             m->crls.emplace_back(t.start, t.start + t.total);
         }
-        if (si->cbSize == sizeof *si)   /* attribute certificates: [1] IMPLICIT in the certificates SET */
-            for (DWORD i = 0; i < si->cAttrCertEncoded; i++) {
-                const BLOB &b = si->rgAttrCertEncoded[i];
-                if (!b.pbData || b.cbData < 2) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+        if (sis.cbSize == sizeof sis)   /* attribute certificates: [1] IMPLICIT in the certificates SET */
+            for (DWORD i = 0; i < sis.cAttrCertEncoded; i++) {
+                BLOB b = {}; memcpy(&b, &sis.rgAttrCertEncoded[i], sizeof b);
+                if (!b.pbData || b.cbData < 2 || !tt_mem_readable(b.pbData, b.cbData)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
                 bytes c(b.pbData, b.pbData + b.cbData); c[0] = 0xA1;
                 m->certs.push_back(c);
             }
@@ -411,20 +426,46 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
     }
     case M_ENVELOPED: {
         const ENVELOPED_ENCODE_INFO_ *ei = (const ENVELOPED_ENCODE_INFO_ *)info;
-        if (!ei || !tt_mem_readable(ei, sizeof(DWORD)) ||
-            (ei->cbSize != ENVELOPED_V1_SIZE && ei->cbSize != sizeof *ei) ||
-            !tt_mem_readable(ei, ei->cbSize)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        bool cms = ei->cbSize == sizeof *ei;
+        DWORD ei_cb = 0;
+        if (!ei || !tt_mem_readable(ei, sizeof(DWORD))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        memcpy(&ei_cb, ei, sizeof ei_cb);
+        if ((ei_cb != ENVELOPED_V1_SIZE && ei_cb != sizeof *ei) || !tt_mem_readable(ei, ei_cb)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        ENVELOPED_ENCODE_INFO_ eis = {};
+        memcpy(&eis, ei, ei_cb);
+        eis.cbSize = ei_cb;
+        bool cms = eis.cbSize == sizeof eis;
         DWORD err = 0;
-        algid_t ca; ca.oid = ei->ContentEncryptionAlgorithm.pszObjId ? ei->ContentEncryptionAlgorithm.pszObjId : "";
+        if (eis.ContentEncryptionAlgorithm.pszObjId && !tt_safe_cstrnlen(eis.ContentEncryptionAlgorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        algid_t ca; ca.oid = eis.ContentEncryptionAlgorithm.pszObjId ? eis.ContentEncryptionAlgorithm.pszObjId : "";
         if (!cipher_of(ca, m->cc, nullptr, &err)) { tt_set_last_error(err); return nullptr; }
-        bool cms_rec = cms && ei->rgCmsRecipients;
-        if (ei->cRecipients && !ei->rgpRecipients && !cms_rec) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        if (cms && ((ei->cCertEncoded && !ei->rgCertEncoded) || (ei->cCrlEncoded && !ei->rgCrlEncoded) || (ei->cUnprotectedAttr && !ei->rgUnprotectedAttr))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        bool cms_rec = cms && eis.rgCmsRecipients;
+        if (eis.cRecipients && !eis.rgpRecipients && !cms_rec) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (cms && ((eis.cCertEncoded && !eis.rgCertEncoded) || (eis.cCrlEncoded && !eis.rgCrlEncoded) || (eis.cUnprotectedAttr && !eis.rgUnprotectedAttr))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        auto arr_ok = [](const void *p, DWORD cnt, size_t esz) {
+            if (!cnt) return true;
+            size_t tot = 0;
+            return p && cnt <= 65536u && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
+        };
+        if ((cms_rec ? !arr_ok(eis.rgCmsRecipients, eis.cRecipients, sizeof(RECIPIENT_ENCODE_INFO_))
+                     : !arr_ok(eis.rgpRecipients, eis.cRecipients, sizeof(CERT_INFO *))) ||
+            (cms && (!arr_ok(eis.rgCertEncoded, eis.cCertEncoded, sizeof(BLOB)) ||
+                     !arr_ok(eis.rgCrlEncoded, eis.cCrlEncoded, sizeof(BLOB)) ||
+                     !arr_ok(eis.rgUnprotectedAttr, eis.cUnprotectedAttr, sizeof(ATTR))))) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
         /* the content-encryption key, its size from the aux info (RC2 / RC4 bit length) */
-        if (ei->pvEncryptionAuxInfo && (m->cc.rc2_bits || ca.oid == "1.2.840.113549.3.4")) {
-            const AUX_BITLEN_ *aux = (const AUX_BITLEN_ *)ei->pvEncryptionAuxInfo;
-            DWORD bits = aux->cbSize >= sizeof *aux ? aux->dwBitLen & 0xFFFF : 0;
+        if (eis.pvEncryptionAuxInfo && (m->cc.rc2_bits || ca.oid == "1.2.840.113549.3.4")) {
+            const AUX_BITLEN_ *aux = (const AUX_BITLEN_ *)eis.pvEncryptionAuxInfo;
+            if (!tt_mem_readable(aux, sizeof(DWORD))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+            DWORD aux_cb = 0;
+            memcpy(&aux_cb, aux, sizeof aux_cb);
+            DWORD bits = 0;
+            if (aux_cb >= sizeof *aux) {
+                if (!tt_mem_readable(aux, sizeof *aux)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                AUX_BITLEN_ auxs = {};
+                memcpy(&auxs, aux, sizeof auxs);
+                bits = auxs.dwBitLen & 0xFFFF;
+            }
             if (bits) {
                 if (bits < 40 || bits > 128 || bits % 8) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 m->cc.keylen = bits / 8;
@@ -443,36 +484,77 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             bytes p = der_int(ver); der_put(p, 0x04, m->ce_iv);
             m->ce_alg.par = der_wrap(0x30, p);
         } else if (m->cc.ivlen) m->ce_alg.par = octets_der(m->ce_iv.data(), m->ce_iv.size());
-        else if (ei->ContentEncryptionAlgorithm.Parameters.cbData)
-            m->ce_alg.par.assign(ei->ContentEncryptionAlgorithm.Parameters.pbData, ei->ContentEncryptionAlgorithm.Parameters.pbData + ei->ContentEncryptionAlgorithm.Parameters.cbData);
+        else if (eis.ContentEncryptionAlgorithm.Parameters.cbData) {
+            if (!eis.ContentEncryptionAlgorithm.Parameters.pbData ||
+                !tt_mem_readable(eis.ContentEncryptionAlgorithm.Parameters.pbData, eis.ContentEncryptionAlgorithm.Parameters.cbData)) {
+                tt_set_last_error(E_INVALIDARG_); return nullptr;
+            }
+            m->ce_alg.par.assign(eis.ContentEncryptionAlgorithm.Parameters.pbData, eis.ContentEncryptionAlgorithm.Parameters.pbData + eis.ContentEncryptionAlgorithm.Parameters.cbData);
+        }
         m->cx = cipher_start(m->cc, m->ce_key, m->ce_iv, true, &err);
         if (!m->cx) { tt_set_last_error(err); return nullptr; }
-        for (DWORD i = 0; i < ei->cRecipients; i++) {
+        for (DWORD i = 0; i < eis.cRecipients; i++) {
             recipient_t r; algid_t ka; BITBLOB pub;
             if (cms_rec) {
-                const RECIPIENT_ENCODE_INFO_ &re = ei->rgCmsRecipients[i];
+                RECIPIENT_ENCODE_INFO_ re = {};
+                memcpy(&re, &eis.rgCmsRecipients[i], sizeof re);
                 if (re.dwRecipientChoice != 1 /* CMSG_KEY_TRANS_RECIPIENT */) { tt_set_last_error(E_INVALIDARG_); return nullptr; }   /* key agreement / mail list: not supported */
                 const KEY_TRANS_ENCODE_INFO_ *kt = (const KEY_TRANS_ENCODE_INFO_ *)re.pRecipient;
-                if (!kt || kt->cbSize < sizeof *kt || !kt->KeyEncryptionAlgorithm.pszObjId) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid = kt->KeyEncryptionAlgorithm.pszObjId;
-                ka.par.assign(kt->KeyEncryptionAlgorithm.Parameters.pbData, kt->KeyEncryptionAlgorithm.Parameters.pbData + kt->KeyEncryptionAlgorithm.Parameters.cbData);
-                pub = kt->RecipientPublicKey;
-                if (kt->RecipientId.dwIdChoice == 1) {
-                    const BLOB &is = kt->RecipientId.IssuerSerialNumber.Issuer, &sn = kt->RecipientId.IssuerSerialNumber.SerialNumber;
-                    if (!is.cbData || !is.pbData || !sn.cbData || !sn.pbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                if (!kt || !tt_mem_readable(kt, sizeof *kt)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                KEY_TRANS_ENCODE_INFO_ kts = {};
+                memcpy(&kts, kt, sizeof kts);
+                if (kts.cbSize < sizeof kts || !kts.KeyEncryptionAlgorithm.pszObjId ||
+                    !tt_safe_cstrnlen(kts.KeyEncryptionAlgorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                ka.oid = kts.KeyEncryptionAlgorithm.pszObjId;
+                if (kts.KeyEncryptionAlgorithm.Parameters.cbData) {
+                    if (!kts.KeyEncryptionAlgorithm.Parameters.pbData ||
+                        !tt_mem_readable(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    ka.par.assign(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.pbData + kts.KeyEncryptionAlgorithm.Parameters.cbData);
+                }
+                pub = kts.RecipientPublicKey;
+                if (kts.RecipientId.dwIdChoice == 1) {
+                    const BLOB &is = kts.RecipientId.IssuerSerialNumber.Issuer, &sn = kts.RecipientId.IssuerSerialNumber.SerialNumber;
+                    if (!is.cbData || !is.pbData || !sn.cbData || !sn.pbData ||
+                        !tt_mem_readable(is.pbData, is.cbData) || !tt_mem_readable(sn.pbData, sn.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                     r.issuer.assign(is.pbData, is.pbData + is.cbData); r.serial.assign(sn.pbData, sn.pbData + sn.cbData);
-                } else if (kt->RecipientId.dwIdChoice == 2) {
-                    if (!kt->RecipientId.KeyId.cbData || !kt->RecipientId.KeyId.pbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    r.id_choice = 2; r.version = 2; r.keyid.assign(kt->RecipientId.KeyId.pbData, kt->RecipientId.KeyId.pbData + kt->RecipientId.KeyId.cbData);
+                } else if (kts.RecipientId.dwIdChoice == 2) {
+                    if (!kts.RecipientId.KeyId.cbData || !kts.RecipientId.KeyId.pbData ||
+                        !tt_mem_readable(kts.RecipientId.KeyId.pbData, kts.RecipientId.KeyId.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    r.id_choice = 2; r.version = 2; r.keyid.assign(kts.RecipientId.KeyId.pbData, kts.RecipientId.KeyId.pbData + kts.RecipientId.KeyId.cbData);
                 } else { tt_set_last_error(E_INVALIDARG_); return nullptr; }
             } else {
-                const CERT_INFO *ci = ei->rgpRecipients[i];
-                if (!ci) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid = ci->SubjectPublicKeyInfo.Algorithm.pszObjId ? ci->SubjectPublicKeyInfo.Algorithm.pszObjId : "";
-                ka.par.assign(ci->SubjectPublicKeyInfo.Algorithm.Parameters.pbData, ci->SubjectPublicKeyInfo.Algorithm.Parameters.pbData + ci->SubjectPublicKeyInfo.Algorithm.Parameters.cbData);
-                pub = ci->SubjectPublicKeyInfo.PublicKey;
-                r.issuer.assign(ci->Issuer.pbData, ci->Issuer.pbData + ci->Issuer.cbData);
-                r.serial.assign(ci->SerialNumber.pbData, ci->SerialNumber.pbData + ci->SerialNumber.cbData);
+                const CERT_INFO *ci = eis.rgpRecipients[i];
+                if (!ci || !tt_mem_readable(ci, sizeof *ci)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                CERT_INFO cis = {};
+                memcpy(&cis, ci, sizeof cis);
+                if (cis.SubjectPublicKeyInfo.Algorithm.pszObjId &&
+                    !tt_safe_cstrnlen(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                ka.oid = cis.SubjectPublicKeyInfo.Algorithm.pszObjId ? cis.SubjectPublicKeyInfo.Algorithm.pszObjId : "";
+                if (cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData) {
+                    if (!cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData ||
+                        !tt_mem_readable(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData, cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData)) {
+                        tt_set_last_error(E_INVALIDARG_); return nullptr;
+                    }
+                    ka.par.assign(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData,
+                                  cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData + cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData);
+                }
+                pub = cis.SubjectPublicKeyInfo.PublicKey;
+                if (cis.Issuer.cbData) {
+                    if (!cis.Issuer.pbData || !tt_mem_readable(cis.Issuer.pbData, cis.Issuer.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    r.issuer.assign(cis.Issuer.pbData, cis.Issuer.pbData + cis.Issuer.cbData);
+                }
+                if (cis.SerialNumber.cbData) {
+                    if (!cis.SerialNumber.pbData || !tt_mem_readable(cis.SerialNumber.pbData, cis.SerialNumber.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    r.serial.assign(cis.SerialNumber.pbData, cis.SerialNumber.pbData + cis.SerialNumber.cbData);
+                }
+            }
+            if (pub.cbData && (!pub.pbData || !tt_mem_readable(pub.pbData, pub.cbData))) {
+                tt_set_last_error(E_INVALIDARG_); return nullptr;
+            }
+            bytes pub_snap;
+            if (pub.cbData) {
+                pub_snap.assign(pub.pbData, pub.pbData + pub.cbData);
+                pub.pbData = pub_snap.data();
             }
             /* the recipient's RSA key; the key is encrypted with rsaEncryption unless OAEP is asked for */
             SPKI spki{}; spki.Algorithm.pszObjId = (char *)OID_RSA; spki.PublicKey = pub;
@@ -488,27 +570,31 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         }
         if (cms) {
             /* each certificate / CRL / attribute value one DER element, as for signed messages */
-            auto one = [](const BLOB &b) { tlv t; DWORD e; return b.pbData && der_read(b.pbData, b.cbData, t, &e) && t.total == b.cbData; };
-            for (DWORD i = 0; i < ei->cCertEncoded; i++) {
-                if (!one(ei->rgCertEncoded[i])) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-                m->certs.emplace_back(ei->rgCertEncoded[i].pbData, ei->rgCertEncoded[i].pbData + ei->rgCertEncoded[i].cbData);
+            auto one = [](const BLOB &b) { tlv t; DWORD e; return b.pbData && (!b.cbData || tt_mem_readable(b.pbData, b.cbData)) && der_read(b.pbData, b.cbData, t, &e) && t.total == b.cbData; };
+            for (DWORD i = 0; i < eis.cCertEncoded; i++) {
+                BLOB b = {}; memcpy(&b, &eis.rgCertEncoded[i], sizeof b);
+                if (!one(b)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+                m->certs.emplace_back(b.pbData, b.pbData + b.cbData);
             }
-            for (DWORD i = 0; i < ei->cCrlEncoded; i++) {
-                if (!one(ei->rgCrlEncoded[i])) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-                m->crls.emplace_back(ei->rgCrlEncoded[i].pbData, ei->rgCrlEncoded[i].pbData + ei->rgCrlEncoded[i].cbData);
+            for (DWORD i = 0; i < eis.cCrlEncoded; i++) {
+                BLOB b = {}; memcpy(&b, &eis.rgCrlEncoded[i], sizeof b);
+                if (!one(b)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+                m->crls.emplace_back(b.pbData, b.pbData + b.cbData);
             }
-            for (DWORD i = 0; i < ei->cUnprotectedAttr; i++) {
-                const ATTR &a = ei->rgUnprotectedAttr[i];
-                if (!a.pszObjId || !oid_ok(a.pszObjId) || (a.cValue && !a.rgValue)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+            for (DWORD i = 0; i < eis.cUnprotectedAttr; i++) {
+                ATTR a = {}; memcpy(&a, &eis.rgUnprotectedAttr[i], sizeof a);
+                if (!a.pszObjId || !tt_safe_cstrnlen(a.pszObjId, 256, nullptr) || !oid_ok(a.pszObjId) ||
+                    (a.cValue && (!a.rgValue || !arr_ok(a.rgValue, a.cValue, sizeof(BLOB))))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 attr_t at; at.oid = a.pszObjId;
                 for (DWORD j = 0; j < a.cValue; j++) {
-                    if (!one(a.rgValue[j])) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    at.vals.emplace_back(a.rgValue[j].pbData, a.rgValue[j].pbData + a.rgValue[j].cbData);
+                    BLOB vb = {}; memcpy(&vb, &a.rgValue[j], sizeof vb);
+                    if (!one(vb)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    at.vals.emplace_back(vb.pbData, vb.pbData + vb.cbData);
                 }
                 m->unprotected.push_back(std::move(at));
             }
         }
-        if (flags & F_RELEASE) m->release_prov = ei->hCryptProv;
+        if (flags & F_RELEASE) m->release_prov = eis.hCryptProv;
         break;
     }
     }

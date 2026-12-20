@@ -3027,13 +3027,15 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
 {
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    if (!clsid || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-    GUID local_iid;
+    if (!clsid || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !tt_mem_writable(clsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid, found_clsid;
+    bool found = false;
     memcpy(&local_iid, iid, sizeof(local_iid));
     {
         tt::ScopedLock l(ps_lock);
-        for (auto &p : ps_registered) if (p.iid == local_iid) { *clsid = p.clsid; return S_OK; }
+        for (auto &p : ps_registered) if (p.iid == local_iid) { found_clsid = p.clsid; found = true; break; }
     }
+    if (found) { memcpy(clsid, &found_clsid, sizeof(found_clsid)); return S_OK; }
     if (tt_sxs_com_proxy(local_iid, clsid)) return S_OK;
     char path[96];
     snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", local_iid.d1, local_iid.d2, local_iid.d3,
