@@ -335,6 +335,7 @@ void release_file(ft_file *f)
 struct glyph { int left = 0, top = 0, w = 0, h = 0, pitch = 0; int adv = 0; std::vector<uint8_t> bits; bool mono = false; };
 struct outline_box { FT_BBox cbox; FT_Pos adv; };
 const size_t max_glyphs = 4096;   /* per face and size: a CJK font's whole repertoire is not kept */
+enum core_vdmx : uint8_t { VDMX_NONE = 0, VDMX_ARIAL = 1, VDMX_TIMES = 2 };
 struct gdi_face_impl {
     ft_file *file = nullptr;
     FT_Face face = nullptr;        /* file->face: activate() selects this size on it */
@@ -344,11 +345,13 @@ struct gdi_face_impl {
     bool mono_render = false;
     bool tahoma_metrics = false;   /* substituted Tahoma: canonical Win11 2049/423 vertical metrics */
     bool marlett_metrics = false;  /* substituted Marlett: canonical Win11 2048/0 (1:1 em==height) metrics */
+    core_vdmx vdmx_kind = VDMX_NONE; /* substituted Arial/Times: canonical Win11 VDMX metrics when fallback lacks VDMX */
     bool synth_bold = false, synth_italic = false, vertical = false;
     std::unordered_map<uint16_t, uint16_t> vert_subst;
     std::unordered_map<uint32_t, glyph> glyphs;        /* by glyph index */
     std::unordered_map<uint32_t, outline_box> boxes;   /* GetGlyphOutline metrics: glyph index | unhinted << 31 */
     std::string family, style, path;
+    std::string alias_family, alias_style; /* substituted Windows core font display family/style for OTM and 'name' table */
     int index = 0;
     double xscale = 1;             /* lfWidth */
 };
@@ -364,7 +367,7 @@ bool impl_init(gdi_face_impl &f, ft_file *file)
 void impl_done(gdi_face_impl &f) { if (f.size) FT_Done_Size(f.size); if (f.file) release_file(f.file); }
 FT_Face activate(gdi_face_impl &f) { if (f.face->size != f.size) FT_Activate_Size(f.size); return f.face; }
 struct face_key {
-    ft_file *file; int em; double xscale; bool mono; bool tahoma_metrics; bool marlett_metrics; bool synth_bold; bool synth_italic; bool vertical;
+    ft_file *file; int em; double xscale; bool mono; bool tahoma_metrics; bool marlett_metrics; core_vdmx vdmx_kind; bool synth_bold; bool synth_italic; bool vertical; std::string alias_family, alias_style;
     bool operator<(const face_key &o) const
     {
         if (file != o.file) return file < o.file;
@@ -373,9 +376,12 @@ struct face_key {
         if (mono != o.mono) return mono < o.mono;
         if (tahoma_metrics != o.tahoma_metrics) return tahoma_metrics < o.tahoma_metrics;
         if (marlett_metrics != o.marlett_metrics) return marlett_metrics < o.marlett_metrics;
+        if (vdmx_kind != o.vdmx_kind) return vdmx_kind < o.vdmx_kind;
         if (synth_bold != o.synth_bold) return synth_bold < o.synth_bold;
         if (synth_italic != o.synth_italic) return synth_italic < o.synth_italic;
-        return vertical < o.vertical;
+        if (vertical != o.vertical) return vertical < o.vertical;
+        if (alias_family != o.alias_family) return alias_family < o.alias_family;
+        return alias_style < o.alias_style;
     }
 };
 }
@@ -433,6 +439,17 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
         { "georgia", gelasio }, { "tahoma", metric_tahoma }, { "verdana", dejavu }, { "system", dejavu }, { "marlett", sans },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
+    return nullptr;
+}
+const char *canonical_core_family(const std::string &lface)
+{
+    const struct { const char *l; const char *name; } map[] = {
+        { "arial", "Arial" }, { "times new roman", "Times New Roman" }, { "courier new", "Courier New" },
+        { "tahoma", "Tahoma" }, { "microsoft sans serif", "Microsoft Sans Serif" },
+        { "calibri", "Calibri" }, { "cambria", "Cambria" }, { "segoe ui", "Segoe UI" },
+        { "arial narrow", "Arial Narrow" }, { "georgia", "Georgia" }, { "verdana", "Verdana" },
+    };
+    for (auto &m : map) if (lface == m.l) return m.name;
     return nullptr;
 }
 /* fontconfig knows a family by exactly this name (or the program added it) */
@@ -752,6 +769,61 @@ bool vdmx_lookup(FT_Face face, int ppem, int height_target, int *out_ppem, int *
     }
     return false;
 }
+/* Canonical Win11 VDMX fallback for substituted Arial/Times New Roman when the Linux metric-compatible
+ * substitute (Liberation Sans/Serif) lacks an SFNT VDMX table. */
+void core_vdmx_entry(core_vdmx kind, int p, int *ymax, int *ymin)
+{
+    if (kind == VDMX_ARIAL) {
+        if (p <= 16) {
+            *ymax = (1854 * p + 2047) / 2048;
+            *ymin = -((434 * p + 2047) / 2048 + (p == 9 ? 1 : 0));
+        } else {
+            *ymax = (int)lround(1845.0 * p / 2048.0);
+            *ymin = -(int)lround(434.0 * p / 2048.0);
+        }
+    } else {
+        *ymax = (1825 * p + 2047) / 2048;
+        *ymin = -std::max(p >= 9 ? 3 : 2, (int)lround(476.0 * p / 2048.0));
+    }
+}
+bool core_vdmx_lookup(core_vdmx kind, int ppem, int height_target, int *out_ppem, int *out_ymax, int *out_ymin)
+{
+    if (kind == VDMX_NONE) return false;
+    if (height_target > 0) {
+        bool found = false;
+        int best_pel = 0, best_ymax = 0, best_ymin = 0;
+        for (int p = 8; p <= 255; p++) {
+            int ym = 0, yn = 0;
+            core_vdmx_entry(kind, p, &ym, &yn);
+            int h = ym - yn;
+            if (h == height_target) {
+                if (out_ppem) *out_ppem = p;
+                if (out_ymax) *out_ymax = ym;
+                if (out_ymin) *out_ymin = yn;
+                return true;
+            }
+            if (h < height_target) {
+                found = true; best_pel = p; best_ymax = ym; best_ymin = yn;
+            } else {
+                if (found) {
+                    if (out_ppem) *out_ppem = best_pel;
+                    if (out_ymax) *out_ymax = best_ymax;
+                    if (out_ymin) *out_ymin = best_ymin;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+    if (ppem < 8 || ppem > 255) return false;
+    int ym = 0, yn = 0;
+    core_vdmx_entry(kind, ppem, &ym, &yn);
+    if (out_ppem) *out_ppem = ppem;
+    if (out_ymax) *out_ymax = ym;
+    if (out_ymin) *out_ymin = yn;
+    return true;
+}
 void set_size(gdi_face_impl &f, int em, double xscale)
 {
     f.em = em; f.xscale = xscale;
@@ -771,7 +843,8 @@ void set_size(gdi_face_impl &f, int em, double xscale)
         f.descent = 0;
         f.ext_leading = 0;
         f.avg_width = std::max(1, (int)lround(em * xscale));
-    } else if (vdmx_lookup(f.face, em, 0, nullptr, &v_ymax, &v_ymin)) {
+    } else if (vdmx_lookup(f.face, em, 0, nullptr, &v_ymax, &v_ymin) ||
+               (f.vdmx_kind == VDMX_ARIAL && em == 9 && core_vdmx_lookup(f.vdmx_kind, em, 0, nullptr, &v_ymax, &v_ymin))) {
         f.ascent = std::max(1, v_ymax);
         f.descent = std::max(0, -v_ymin);
         TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f.face, FT_SFNT_HHEA);
@@ -799,9 +872,9 @@ void set_size(gdi_face_impl &f, int em, double xscale)
     if (f.synth_bold) { f.avg_width += 1; f.max_width += 1; }
 }
 /* a file at a size: shared, one more reference */
-gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_metrics = false, bool synth_bold = false, bool synth_italic = false, bool vertical = false, bool marlett_metrics = false)
+gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_metrics = false, bool synth_bold = false, bool synth_italic = false, bool vertical = false, bool marlett_metrics = false, core_vdmx vdmx_kind = VDMX_NONE, const std::string &alias_family = {}, const std::string &alias_style = {})
 {
-    face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, synth_bold, synth_italic, vertical };
+    face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, vdmx_kind, synth_bold, synth_italic, vertical, alias_family, alias_style };
     auto it = faces.find(k);
     if (it != faces.end()) { it->second->refs++; return it->second; }
     gdi_face *f = new gdi_face();
@@ -810,9 +883,12 @@ gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_
     f->main.mono_render = mono;
     f->main.tahoma_metrics = tahoma_metrics;
     f->main.marlett_metrics = marlett_metrics;
+    f->main.vdmx_kind = vdmx_kind;
     f->main.synth_bold = synth_bold;
     f->main.synth_italic = synth_italic;
     f->main.vertical = vertical;
+    f->main.alias_family = alias_family;
+    f->main.alias_style = alias_style;
     if (vertical) load_vert_subst(f->main.face, f->main.vert_subst);
     set_size(f->main, em, xscale);
     f->key = k; f->refs = 1;
@@ -930,12 +1006,34 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     if (want.empty()) want = name.c_str();
     bool vertical = !want.empty() && want[0] == '@';
     std::string lwant = lower(want);
-    bool tahoma_metrics = ((lwant == "tahoma" || lwant == "microsoft sans serif") && !installed_family(want, true));
+    std::string base_want = vertical ? want.substr(1) : want;
+    std::string lbase = lower(base_want);
+    bool full_bold = false, full_italic = false;
+    auto strip_core_suf = [&](const char *suf, bool b, bool it) -> bool {
+        size_t sl = strlen(suf);
+        if (lbase.size() > sl && lbase.compare(lbase.size() - sl, sl, suf) == 0) {
+            std::string cand = lbase.substr(0, lbase.size() - sl);
+            if (canonical_core_family(cand)) {
+                lbase = std::move(cand);
+                base_want.resize(base_want.size() - sl);
+                full_bold = b; full_italic = it;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!strip_core_suf(" bold italic", true, true)) {
+        if (!strip_core_suf(" bold", true, false)) strip_core_suf(" italic", false, true);
+    }
+    const char *core_canon = canonical_core_family(lbase);
+    bool core_sub = (core_canon != nullptr) && !installed_family(base_want, true);
+    bool tahoma_metrics = ((lbase == "tahoma" || lbase == "microsoft sans serif") && core_sub);
     bool marlett_metrics = (lwant == "marlett" && !installed_family(want, true));
+    core_vdmx vdmx_kind = (core_sub && lbase == "arial") ? VDMX_ARIAL : (core_sub && lbase == "times new roman") ? VDMX_TIMES : VDMX_NONE;
     bool single_style = (lwant == "wingdings" || lwant == "webdings" || lwant == "symbol" || lwant == "marlett") && !installed_family(want, true);
     bool raster_req = lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && (lwant == "system" || lwant == "fixedsys" || lwant == "terminal" || lwant == "small fonts" || lwant == "ms sans serif" || lwant == "ms serif" || lwant == "courier");
-    int match_weight = (single_style || raster_req) ? 400 : lf.lfWeight;
-    bool match_italic = (single_style || raster_req || tahoma_metrics) ? false : (lf.lfItalic != 0);
+    int match_weight = (single_style || raster_req) ? 400 : (full_bold && !lf.lfWeight ? 700 : lf.lfWeight);
+    bool match_italic = (single_style || raster_req || tahoma_metrics) ? false : (lf.lfItalic != 0 || full_italic);
     if (find_file(want, match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     if (!file && vertical && find_file(want.substr(1), match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     if (!file && find_file("sans-serif", match_weight, match_italic, 0, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
@@ -957,10 +1055,17 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     TT_OS2 *ros2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     int rscale_x = 1, rscale_y = 1;
     const raster_strike *rs = raster_req ? find_raster_strike(lf.lfFaceName, lf.lfHeight, lf.lfWidth, sy, sx, &rscale_x, &rscale_y) : nullptr;
-    bool face_bold = (face->style_flags & FT_STYLE_FLAG_BOLD) || (ros2 && ros2->usWeightClass >= 550) || (tahoma_metrics && lf.lfWeight >= 550);
+    bool face_bold = (face->style_flags & FT_STYLE_FLAG_BOLD) || (ros2 && ros2->usWeightClass >= 550) || (tahoma_metrics && match_weight >= 550);
     bool face_italic = (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
     bool synth_bold = (lf.lfWeight >= 550) && (rs ? (rs->weight < 550) : (raster_req || !face_bold));
     bool synth_italic = (lf.lfItalic != 0) && (raster_req || !face_italic);
+    std::string alias_family, alias_style;
+    if (core_sub && !raster_req) {
+        alias_family = core_canon;
+        bool ab = tahoma_metrics ? (match_weight >= 550) : (face_bold || full_bold);
+        bool ai = tahoma_metrics ? false : (face_italic || full_italic);
+        alias_style = ab ? (ai ? "Bold Italic" : "Bold") : (ai ? "Italic" : "Regular");
+    }
     /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
     /* sizes above 65535 ppem are ignored: the font gets 1 ppem, as on Windows (a garbage lfHeight
      * must not make glyph bitmaps gigabytes large) */
@@ -980,7 +1085,9 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
         int v_ppem = 0;
         if (marlett_metrics) {
             em = cell >= 65535.5 || !(cell == cell) ? 1 : std::max(1, (int)lround(cell));
-        } else if (!tahoma_metrics && cell >= 1.0 && cell < 65535.5 && vdmx_lookup(face, 0, (int)lround(cell), &v_ppem, nullptr, nullptr) && v_ppem > 0) {
+        } else if (!tahoma_metrics && cell >= 1.0 && cell < 65535.5 &&
+                   (vdmx_lookup(face, 0, (int)lround(cell), &v_ppem, nullptr, nullptr) ||
+                    core_vdmx_lookup(vdmx_kind, 0, (int)lround(cell), &v_ppem, nullptr, nullptr)) && v_ppem > 0) {
             em = v_ppem;
         } else {
             double units = tahoma_metrics ? (2472.0 * face->units_per_EM / 2048.0)
@@ -991,10 +1098,10 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
         }
     }
     bool mono = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
-    gdi_face *f = get_face(file, em, 1, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics);
+    gdi_face *f = get_face(file, em, 1, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics, vdmx_kind, alias_family, alias_style);
     double aw = lf.lfWidth < 0 ? -(double)lf.lfWidth : (double)lf.lfWidth;
     if (f && aw > 0 && aw * sx <= 65535 && aw * sx < 100.0 * (f->main.ascent + f->main.descent) && f->main.avg_width > 0) {   /* Win11: >100:1 stretch ignored */
-        gdi_face *w = get_face(file, em, aw * sx / f->main.avg_width, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics);
+        gdi_face *w = get_face(file, em, aw * sx / f->main.avg_width, mono, tahoma_metrics, synth_bold, synth_italic, vertical, marlett_metrics, vdmx_kind, alias_family, alias_style);
         release_face(f);
         f = w;
     }
@@ -1863,10 +1970,74 @@ static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD
     }
     return tt_GetGlyphIndicesW(h, w.data(), wn, out, flags);
 }
+/* Patch SFNT 'name' table family/subfamily/full-name entries (IDs 1/2/4) for substituted Windows core fonts
+ * so GetFontData('name') matches EnumFontFamiliesEx and GetOutlineTextMetrics while preserving all other IDs. */
+static bool build_aliased_name_table(FT_Face face, const std::string &fam, const std::string &style, std::vector<uint8_t> *out)
+{
+    FT_ULong len = 0;
+    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, nullptr, &len) || len < 6 || len > 4 * 1024 * 1024)
+        return false;
+    std::vector<uint8_t> src(len);
+    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, src.data(), &len)) return false;
+    uint16_t count = tt_rd16_be(src.data() + 2);
+    uint16_t str_off = tt_rd16_be(src.data() + 4);
+    if (6u + (size_t)count * 12u > len || str_off > len) return false;
+    std::string full = (style == "Regular") ? fam : (fam + " " + style);
+    auto encode = [](const std::string &s, uint16_t plat) -> std::vector<uint8_t> {
+        std::vector<uint8_t> b;
+        if (plat == 3 || plat == 0) {
+            b.reserve(s.size() * 2);
+            for (unsigned char c : s) { b.push_back(0); b.push_back(c); }
+        } else {
+            b.assign(s.begin(), s.end());
+        }
+        return b;
+    };
+    uint16_t new_str_off = (uint16_t)(6u + count * 12u);
+    std::vector<uint8_t> hdr(new_str_off, 0), strings;
+    hdr[0] = 0; hdr[1] = 0;   /* format 0 */
+    hdr[2] = (uint8_t)(count >> 8); hdr[3] = (uint8_t)count;
+    hdr[4] = (uint8_t)(new_str_off >> 8); hdr[5] = (uint8_t)new_str_off;
+    for (uint16_t i = 0; i < count; i++) {
+        const uint8_t *r = src.data() + 6 + (size_t)i * 12;
+        uint16_t plat = tt_rd16_be(r), enc = tt_rd16_be(r + 2), lang = tt_rd16_be(r + 4), nid = tt_rd16_be(r + 6);
+        uint16_t rlen = tt_rd16_be(r + 8), roff = tt_rd16_be(r + 10);
+        std::vector<uint8_t> val;
+        if (nid == 1) val = encode(fam, plat);
+        else if (nid == 2) val = encode(style, plat);
+        else if (nid == 4) val = encode(full, plat);
+        else if ((size_t)str_off + roff + rlen <= len) val.assign(src.data() + str_off + roff, src.data() + str_off + roff + rlen);
+        if (strings.size() + val.size() > 0xFFFFu) return false;
+        uint16_t off = (uint16_t)strings.size(), vlen = (uint16_t)val.size();
+        strings.insert(strings.end(), val.begin(), val.end());
+        uint8_t *w = hdr.data() + 6 + (size_t)i * 12;
+        w[0] = (uint8_t)(plat >> 8); w[1] = (uint8_t)plat;
+        w[2] = (uint8_t)(enc >> 8);  w[3] = (uint8_t)enc;
+        w[4] = (uint8_t)(lang >> 8); w[5] = (uint8_t)lang;
+        w[6] = (uint8_t)(nid >> 8);  w[7] = (uint8_t)nid;
+        w[8] = (uint8_t)(vlen >> 8); w[9] = (uint8_t)vlen;
+        w[10] = (uint8_t)(off >> 8); w[11] = (uint8_t)off;
+    }
+    out->swap(hdr);
+    out->insert(out->end(), strings.begin(), strings.end());
+    return true;
+}
 static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;   /* Win11: a raster font has no tables */
+    if (table == 0x656d616e /* 'name' */ && !f->main.alias_family.empty()) {
+        std::vector<uint8_t> patched;
+        if (build_aliased_name_table(f->main.face, f->main.alias_family, f->main.alias_style, &patched)) {
+            if (offset >= patched.size()) return 0xFFFFFFFF;
+            if (!out || !n) return (DWORD)(patched.size() - offset);
+            size_t c = std::min<size_t>(n, patched.size() - offset);
+            if (!c) return 0;
+            if (!tt_mem_writable(out, c)) return 0xFFFFFFFF;
+            memcpy(out, patched.data() + offset, c);
+            return (DWORD)c;
+        }
+    }
     FT_ULong tag = table == 0x66637474 /* 'ttcf' */ ? 0 : __builtin_bswap32(table), len = 0;
     if (FT_Load_Sfnt_Table(f->main.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
     if (offset >= len) return 0xFFFFFFFF;   /* Win11: also at the end ('head' at 54) */
@@ -2156,6 +2327,12 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
     if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
     sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+    if (!m.alias_family.empty()) {
+        tt::U16 af(m.alias_family.c_str()), as(m.alias_style.c_str());
+        family = (const char16_t *)af.c_str();
+        style = (const char16_t *)as.c_str();
+        face_name = (m.alias_style == "Regular") ? family : (family + u" " + style);
+    }
     if (font->lf.lfFaceName[0] == u'@') {
         family.insert(family.begin(), u'@');
         face_name.insert(face_name.begin(), u'@');
@@ -2981,7 +3158,7 @@ DWORD codepage_bits(FT_Face face)
     for (int i = 0; i < face->num_charmaps; i++) if (face->charmaps[i]->encoding == FT_ENCODING_MS_SYMBOL) return 0x80000000u;
     return FT_Get_Char_Index(face, 'A') ? 1 : 0;
 }
-bool enum_data(enum_face &e, const std::string &family, bool tahoma_installed = true, bool allow_unlock = false)
+bool enum_data(enum_face &e, const std::string &family, bool tahoma_installed = true, bool allow_unlock = false, bool core_alias = false)
 {
     if (e.done) return e.ok;
     e.done = true;
@@ -3036,7 +3213,7 @@ bool enum_data(enum_face &e, const std::string &family, bool tahoma_installed = 
     lf.lfPitchAndFamily = (BYTE)((tm.tmPitchAndFamily & 0xF1) + 1);
     tt_utf8_to_utf16(family.c_str(), -1, lf.lfFaceName, 32); lf.lfFaceName[31] = 0;
     tt_utf8_to_utf16(e.full.c_str(), -1, e.elf.elfFullName, 64); e.elf.elfFullName[63] = 0;
-    if (e.is_private && !e.style.empty()) {
+    if ((e.is_private || core_alias) && !e.style.empty()) {
         tt_utf8_to_utf16(e.style.c_str(), -1, e.elf.elfStyle, 32); e.elf.elfStyle[31] = 0;
     } else {
         std::u16string sfnt_style;
@@ -3340,12 +3517,13 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
             std::string path; int index = 0; mem_font *mem = nullptr;
             for (int k = 0; k < 4; k++) {
                 bool bold = k & 2, italic = k & 1;
+                if (lkey == "tahoma" && italic) continue;   /* Win11 Tahoma only ships Regular and Bold */
                 if (!find_file(display_name, bold ? 700 : 400, italic, 0, &path, &index, &mem, 0, true) || mem) continue;
                 enum_face e; e.path = path; e.index = index; e.weight = bold ? 700 : 400; e.italic = italic;
                 e.style = bold ? (italic ? "Bold Italic" : "Bold") : (italic ? "Italic" : "Regular"); e.full = display_name;
                 if (k == 2) e.full += " Bold"; else if (k == 1) e.full += " Italic"; else if (k == 3) e.full += " Bold Italic";
                 e.lfull = lower_u(e.full);
-                if (enum_data(e, display_name, have_tahoma, true)) faces.push_back(e);
+                if (enum_data(e, display_name, have_tahoma, true, true)) faces.push_back(e);
             }
             auto it2 = core_faces.find(lkey);
             if (it2 != core_faces.end()) return it2->second;

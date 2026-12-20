@@ -827,8 +827,8 @@ static void test_substitutes(void)
         struct realized w, m;
         realize_face(core[i].win, DEFAULT_CHARSET, 0, &w);
         realize_face(core[i].metric, DEFAULT_CHARSET, 0, &m);
-        if (lstrcmpW(w.family, core[i].metric)) printf("%ls realized as %ls, want %ls\n", core[i].win, w.family, core[i].metric);
-        CHECK(!lstrcmpW(w.family, core[i].metric));
+        if (lstrcmpW(w.family, core[i].win)) printf("%ls realized as %ls, want %ls\n", core[i].win, w.family, core[i].win);
+        CHECK(!lstrcmpW(w.family, core[i].win));
         CHECK(same_metrics(&w, &m));
         CHECK(!lstrcmpW(w.textface, core[i].win));   /* GetTextFace keeps the core font's name */
         checked++;
@@ -849,7 +849,7 @@ static void test_substitutes(void)
     /* MS Shell Dlg -> Microsoft Sans Serif (Arial's metrics); MS Shell Dlg 2 -> Tahoma */
     realize_face(L"MS Shell Dlg", DEFAULT_CHARSET, 0, &r);
     CHECK(!lstrcmpW(r.textface, L"MS Shell Dlg"));
-    if (lib_sans) CHECK(!lstrcmpW(r.family, L"Liberation Sans"));
+    if (lib_sans) CHECK(!lstrcmpW(r.family, L"Microsoft Sans Serif"));
     realize_face(L"MS Shell Dlg 2", DEFAULT_CHARSET, 0, &r);
     CHECK(!lstrcmpW(r.textface, L"MS Shell Dlg 2"));
     { struct realized t; realize_face(L"Tahoma", DEFAULT_CHARSET, 0, &t); CHECK(!lstrcmpW(r.family, t.family) && same_metrics(&r, &t)); }
@@ -857,7 +857,7 @@ static void test_substitutes(void)
     realize_face(L"Titania Test Face", DEFAULT_CHARSET, 0, &r);
     CHECK(!lstrcmpW(r.family, cnew.family) && same_metrics(&r, &cnew));
     CHECK(!lstrcmpW(r.textface, L"Titania Test Face"));
-    if (lib_mono) CHECK(!lstrcmpW(r.family, L"Liberation Mono"));
+    if (lib_mono) CHECK(!lstrcmpW(r.family, L"Courier New"));
     /* "Face,charset" entries apply to that charset only (Arial CYR,204 -> Arial,204) */
     realize_face(L"Titania Charset Face", RUSSIAN_CHARSET, 0, &r);
     CHECK(!lstrcmpW(r.family, tnr.family) && same_metrics(&r, &tnr));

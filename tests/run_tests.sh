@@ -3070,6 +3070,7 @@ run "wave_1384_p4_gfx_ole_ui2 (Wave 1384: Pass-4 final closure: Vulkan present b
 run "wave_1380_p4_sec_pipe_sync (Wave 1380: Pass-4 pipe/file/sync/process/shobj/iocp/hbroker/spawn/console/comm/ws2/kuser fixes)" "WAVE_1380_P4_SEC_PIPE_SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1380_p4_sec_pipe_sync.exe
 run "wave_1385_conf_script_xml (Wave 1385: Win11 26100 wshom.ocx, itss:protocol CHM/CombineUrl, ddraw WS_MAXIMIZE/SC_MAXIMIZE/refcounts)" "WAVE_1385_CONF_SCRIPT_XML OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1385_conf_script_xml.exe
 run "wave_1387_conf_msi_shell (Wave 1387: Win11 26100 msi/shell32/shlwapi conformance burn-down)" "WAVE_1387_CONF_MSI_SHELL OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1387_conf_msi_shell.exe
+run "wave_1386_conf_gdi_dwrite (Wave 1386: Win11 26100 GDI32/GDI+ conformance — D3DKMTCreateDCFromMemory formats, Arial/Times VDMX, core font OTM/name-table parity)" "WAVE_1386_CONF_GDI_DWRITE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1386_conf_gdi_dwrite.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

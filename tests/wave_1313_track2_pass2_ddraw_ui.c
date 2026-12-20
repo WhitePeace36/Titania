@@ -534,20 +534,30 @@ static void test_dd4_kmt_formats(void)
     HDC scr = GetDC(NULL);
     UINT32 pixels[16 * 16];
     memset(pixels, 0, sizeof(pixels));
-    const UINT fmts[4] = { 31, 32, 33, 35 };
+    /* Win11 10.0.26100 rejects 31/32/33/35 (A2B10G10R10/A8B8G8R8/X8B8G8R8/A2R10G10B10) with STATUS_INVALID_PARAMETER */
+    const UINT bad_fmts[4] = { 31, 32, 33, 35 };
     for (int i = 0; i < 4; i++) {
         KMT_CREATE_DC d = { 0 };
-        d.pMemory = pixels; d.Format = fmts[i]; d.Width = 16; d.Height = 16; d.Pitch = 64; d.hDeviceDc = scr;
+        d.pMemory = pixels; d.Format = bad_fmts[i]; d.Width = 16; d.Height = 16; d.Pitch = 64; d.hDeviceDc = scr;
         LONG st = pCreate(&d);
-        CHECK(st == 0 && d.hDc && d.hBitmap, "D3DKMTCreateDCFromMemory fmt=%u st=%#lx", fmts[i], (unsigned long)st);
+        CHECK((DWORD)st == 0xC000000Du && !d.hDc && !d.hBitmap,
+              "D3DKMTCreateDCFromMemory fmt=%u expected 0xC000000D, got st=%#lx", bad_fmts[i], (unsigned long)st);
+    }
+    /* Supported 32bpp formats 21 (A8R8G8B8) & 22 (X8R8G8B8) succeed with biSizeImage == 0 */
+    const UINT ok_fmts[2] = { 21, 22 };
+    for (int i = 0; i < 2; i++) {
+        KMT_CREATE_DC d = { 0 };
+        d.pMemory = pixels; d.Format = ok_fmts[i]; d.Width = 16; d.Height = 16; d.Pitch = 64; d.hDeviceDc = scr;
+        LONG st = pCreate(&d);
+        CHECK(st == 0 && d.hDc && d.hBitmap, "D3DKMTCreateDCFromMemory fmt=%u st=%#lx", ok_fmts[i], (unsigned long)st);
         if (st == 0 && d.hDc && d.hBitmap) {
             DIBSECTION ds;
             memset(&ds, 0xCC, sizeof(ds));
             int n = GetObjectW(d.hBitmap, sizeof(ds), &ds);
             CHECK(n == (int)sizeof(ds) && ds.dsBmih.biSizeImage == 0,
-                  "KMT fmt=%u GetObject(DIBSECTION) n=%d biSizeImage=%lu", fmts[i], n, (unsigned long)ds.dsBmih.biSizeImage);
+                  "KMT fmt=%u GetObject(DIBSECTION) n=%d biSizeImage=%lu", ok_fmts[i], n, (unsigned long)ds.dsBmih.biSizeImage);
             KMT_DESTROY_DC dd = { d.hDc, d.hBitmap };
-            CHECK(pDestroy(&dd) == 0, "D3DKMTDestroyDCFromMemory fmt=%u failed", fmts[i]);
+            CHECK(pDestroy(&dd) == 0, "D3DKMTDestroyDCFromMemory fmt=%u failed", ok_fmts[i]);
         }
     }
     ReleaseDC(NULL, scr);

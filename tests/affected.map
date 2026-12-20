@@ -6380,3 +6380,6 @@ src/shlwapi_assoc.cpp          ^wave_1387_conf_msi_shell\b
 src/shell32_fs.cpp             ^wave_1387_conf_msi_shell\b
 src/shell_ext.cpp              ^wave_1387_conf_msi_shell\b
 src/shell32_ui.cpp             ^wave_1387_conf_msi_shell\b
+tests/wave_1386_conf_gdi_dwrite.c ^wave_1386_conf_gdi_dwrite\b
+src/gdi_dc.cpp                 ^wave_1386_conf_gdi_dwrite\b
+src/gdi_text.cpp               ^wave_1386_conf_gdi_dwrite\b
