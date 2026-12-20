@@ -593,6 +593,8 @@ static void test_imm32_candlist(void)
     CHECK(pCreate && pDestroy && pLockImc && pUnlImc && pResize && pLockC && pUnlC && pGetW && pGetA && pCntW && pCntA, "imm32: exports");
     if (!pCreate || !pLockImc || !pResize || !pLockC || !pGetW || !pGetA || !pCntW || !pCntA) { FreeLibrary(h); return; }
 
+    /* Win11: ImmLockIMC on a non-default HIMC requires a thread IME window (created with a window). */
+    HWND tmp = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
     HIMC himc = pCreate();
     CHECK(himc != NULL, "imm32: ImmCreateContext");
     if (himc) {
@@ -677,6 +679,7 @@ static void test_imm32_candlist(void)
         if (ctx) pUnlImc(himc);
         pDestroy(himc);
     }
+    if (tmp) DestroyWindow(tmp);
     FreeLibrary(h);
 }
 

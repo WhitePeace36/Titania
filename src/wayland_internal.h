@@ -106,6 +106,7 @@ struct tt_wl_window {
     uint32_t attached_compose_gen;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
+    int geom_w, geom_h;     /* xdg_surface.set_window_geometry size last sent (0: unset) */
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;

@@ -347,20 +347,10 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x007B /* WM_CONTEXTMENU */:   /* not handled by a child: its parent may */
         if (w && (tt_is_child(w)) && w->parent) send_message(w->parent, 0x007B, wp, lp);
         return 0;
-    case 0x010F: {   /* WM_IME_COMPOSITION: a result becomes WM_IME_CHAR, one per character */
-        if (!(lp & 0x800 /* GCS_RESULTSTR */)) return 0;
-        typedef void *(WINAPI *gc_t)(HWND); typedef LONG (WINAPI *gcs_t)(void *, DWORD, void *, DWORD);
-        void *imc = ((gc_t)tt_builtin_lookup("imm32", "ImmGetContext"))(h);
-        if (!imc) return 0;
-        gcs_t gcs = (gcs_t)tt_builtin_lookup("imm32", "ImmGetCompositionStringW");
-        LONG n = gcs(imc, 0x800, NULL, 0);
-        std::vector<WCHAR> buf((size_t)(n > 0 ? n / 2 : 0) + 1);
-        if (n > 0) gcs(imc, 0x800, buf.data(), (DWORD)n);
-        for (LONG i = 0; i < n / 2; i++) send_message(h, 0x0286 /* WM_IME_CHAR */, buf[(size_t)i], 1);
-        return 0;
-    }
+    case 0x010D: case 0x010E: case 0x010F: case 0x0281: case 0x0282: case 0x0283: case 0x0285:
+    case 0x0290: case 0x0291:
+        return tt_imm_def_window_proc(h, m, wp, lp, true);
     case 0x0286: { WCHAR c = (WCHAR)wp; tt_post_chars(h, WM_CHAR, &c, 1, lp); return 0; }   /* WM_IME_CHAR: the character (an ANSI application window: its ANSI bytes) */
-    case 0x010D: case 0x010E: case 0x0281: case 0x0282: case 0x0283: case 0x0285: return 0;   /* the other WM_IME_*: no IME window of our own */
     case 0x000B: {   /* WM_SETREDRAW: FALSE clears WS_VISIBLE without hiding (nothing paints), TRUE sets it again */
         tt_window *w = tt_window_get(h);
         if (!w) return 0;
@@ -481,21 +471,22 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp
         return TRUE;
     }
     if (m == WM_GETTEXTLENGTH) return title_len_a(h);
-    if (m == 0x010F && (lp & 0x800)) {   /* WM_IME_COMPOSITION: an ANSI window gets DBCS WM_IME_CHARs */
+    if (m == 0x010F && (lp & 0x800) && !tt_imm_is_ime_window(h)) {   /* WM_IME_COMPOSITION: an ANSI window gets DBCS WM_IME_CHARs */
         typedef void *(WINAPI *gc_t)(HWND); typedef LONG (WINAPI *gcs_t)(void *, DWORD, void *, DWORD);
         void *imc = ((gc_t)tt_builtin_lookup("imm32", "ImmGetContext"))(h);
-        if (!imc) return 0;
-        gcs_t gcs = (gcs_t)tt_builtin_lookup("imm32", "ImmGetCompositionStringA");
-        LONG n = gcs(imc, 0x800, NULL, 0);
-        std::vector<BYTE> buf((size_t)(n > 0 ? n : 0) + 1);
-        if (n > 0) gcs(imc, 0x800, buf.data(), (DWORD)n);
-        typedef BOOL (WINAPI *lead_t)(BYTE); lead_t lead = (lead_t)tt_builtin_lookup("kernel32", "IsDBCSLeadByte");
-        for (LONG i = 0; i < n; i++) {
-            WPARAM c = buf[(size_t)i];
-            if (lead && lead(buf[(size_t)i]) && i + 1 < n) { c = (c << 8) | buf[(size_t)i + 1]; i++; }
-            send_message_from(h, 0x0286, c, 1, 1);
+        if (imc) {
+            gcs_t gcs = (gcs_t)tt_builtin_lookup("imm32", "ImmGetCompositionStringA");
+            LONG n = gcs(imc, 0x800, NULL, 0);
+            std::vector<BYTE> buf((size_t)(n > 0 ? n : 0) + 1);
+            if (n > 0) gcs(imc, 0x800, buf.data(), (DWORD)n);
+            typedef BOOL (WINAPI *lead_t)(BYTE); lead_t lead = (lead_t)tt_builtin_lookup("kernel32", "IsDBCSLeadByte");
+            for (LONG i = 0; i < n; i++) {
+                WPARAM c = buf[(size_t)i];
+                if (lead && lead(buf[(size_t)i]) && i + 1 < n) { c = (c << 8) | buf[(size_t)i + 1]; i++; }
+                send_message_from(h, 0x0286, c, 1, 1);
+            }
         }
-        return 0;
+        return tt_imm_def_window_proc(h, m, wp, lp, false);
     }
     if (m == 0x0286) {   /* WM_IME_CHAR: a double-byte character is two WM_CHARs (PostMessageA joins them again in the queue) */
         if (wp >> 8) tt_PostMessageA(h, WM_CHAR, (wp >> 8) & 0xFF, lp);

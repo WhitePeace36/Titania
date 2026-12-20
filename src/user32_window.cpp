@@ -447,6 +447,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         destroy_window(w, DESTROY_NCCREATE_FAILED);
         return NULL;
     }
+    tt_imm_window_created(w);
     update_client(w, true);
     if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
     if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
@@ -838,6 +839,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 }
             }
         } else {
+            bool was_active = false;
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
                 call_wndproc(w, WM_NCACTIVATE, FALSE, 0);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -845,6 +847,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
                 HWND exp = h;
                 if (__atomic_compare_exchange_n(&active_hwnd, &exp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    was_active = true;
                     if (w->thread) {
                         if (struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); tq && tq != &dead_queue) {
                             HWND texp = h;
@@ -861,6 +864,30 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             if (focus_within(h)) {
                 tt_SetFocus(NULL);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
+            if (was_active && !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
+                HWND next_act = NULL;
+                if (w->owner) {
+                    tt_window *ow = tt_window_get(w->owner);
+                    if (ow && !ow->destroyed && !ow->destroying && ow->visible && !(ow->style & WS_DISABLED) && ow->thread == w->thread)
+                        next_act = ow->hwnd;
+                }
+                if (!next_act) {
+                    FOR_WINDOWS(c) {
+                        if (c != w && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->destroying &&
+                            c->visible && !c->message_only && !tt_is_child(c) && !(c->style & WS_DISABLED) &&
+                            !(c->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) &&
+                            c->thread == w->thread && !tt_imm_is_ime_window(c->hwnd)) {
+                            next_act = c->hwnd;
+                            break;
+                        }
+                    }
+                }
+                if (next_act) {
+                    typedef HWND (WINAPI *saw_t)(HWND);
+                    if (auto saw = (saw_t)tt_builtin_lookup("user32", "SetActiveWindow")) saw(next_act);
+                    if (!tt_window_get(h) || w->destroyed) return TRUE;
+                }
             }
         }
     }
@@ -954,14 +981,14 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     w->title = NULL;
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
-    tt_imm_window_destroyed();
+    tt_imm_window_destroyed(how == DESTROY_THREAD_END);
     if (how == DESTROY_CALL && !tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as its creation (oracle p6.ui.comctl32.TreeView/TabControl.get_count): a top-level window's DestroyWindow clears the error, a child's leaves it */
     return TRUE;
 }
 bool tt_thread_has_window(HWND except)
 {
     tt_thread *t = tt_ensure_thread();
-    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->hwnd != except) return true;
+    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->message_only && c->hwnd != except && !tt_imm_is_ime_window(c->hwnd)) return true;
     return false;
 }
 WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)

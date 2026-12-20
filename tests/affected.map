@@ -5276,3 +5276,16 @@ src/p4_satellites.cpp     ^wave_1317_track3_conformance_closure\b
 # wave_1320_scrrun_scrobj_conformance: scrrun dictionary/filesystem & scrobj Win11 26100 closure
 tests/wave_1320_scrrun_scrobj_conformance.c ^wave_1320_scrrun_scrobj_conformance\b
 src/p2_web_script_classes.cpp ^wave_1320_scrrun_scrobj_conformance\b
+# wave_1319: W1311-WL Wayland xdg_surface geometry bounds + imm32 Win11 26100 conformance closure
+tests/wave_1319_imm32_wayland.c ^wave_1319_imm32_wayland\b
+src/wayland_internal.h    ^wave_1319_imm32_wayland\b
+src/wayland_surface.cpp   ^wave_1319_imm32_wayland\b
+src/wayland_popup.cpp     ^wave_1319_imm32_wayland\b
+src/imm.cpp               ^(wave_1319_imm32_wayland|sys_net_misc_617|sec_crash_622|p3_ui_core_446)\b
+src/user32_window.cpp     ^wave_1319_imm32_wayland\b
+src/user32_geom.cpp       ^wave_1319_imm32_wayland\b
+src/user32_events.cpp     ^wave_1319_imm32_wayland\b
+src/user32_input.cpp      ^wave_1319_imm32_wayland\b
+src/user32_msg.cpp        ^wave_1319_imm32_wayland\b
+src/win32u_ext.cpp        ^wave_1319_imm32_wayland\b
+include/user.h            ^wave_1319_imm32_wayland\b

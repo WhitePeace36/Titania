@@ -419,6 +419,11 @@ HANDLE tt_user_thread_hkl(void)
 {
     return thread_hkl_get(tt_ensure_thread()->serial);
 }
+static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process);
+void tt_user_set_thread_hkl(HANDLE hkl)
+{
+    thread_hkl_set(tt_ensure_thread()->serial, hkl, false);
+}
 void tt_user32::kbd_thread_exit(tt_thread *t)
 {
     if (!t) return;
@@ -465,10 +470,13 @@ static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
     uint64_t ser = tt_ensure_thread()->serial;
     HANDLE prev = thread_hkl_get(ser);
     bool for_proc = (f & 0x00000100 /* KLF_SETFORPROCESS */) != 0;
-    HANDLE now = tt_kbd_resolve(l, prev, for_proc);
+    HANDLE now = tt_imm_is_installed_hkl(l) ? l : tt_kbd_resolve(l, prev, for_proc);
     if (!now) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     thread_hkl_set(ser, now, for_proc);
-    if (now != prev) layout_changed(now);
+    if (now != prev) {
+        tt_imm_on_layout_activated(prev, now);
+        layout_changed(now);
+    }
     return prev;
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
@@ -502,7 +510,8 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 }
 static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
 {
-    if (!tt_kbd_unload(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool ok = tt_imm_unload_hkl(l) || tt_kbd_unload(l);
+    if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock g(thread_hkl_lock);
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
         return e.second == l;

@@ -142,10 +142,23 @@ void tt_wl::prepare_background_locked(struct tt_wl_window *ww)
         tt_wl_lock();
     }
 }
-void tt_wl::attach_background(struct tt_wl_window *ww)
+/* Keep xdg_surface window geometry explicitly pinned to (0, 0, surf_w, surf_h) once a buffer is attached:
+ * without it, xdg-shell uses the bounding box of the toplevel and all its desync subsurfaces (Vulkan/GL
+ * swapchains, child viewports), so a momentarily oversized subsurface during fullscreen/maximize transitions
+ * triggers XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE (protocol error 4) on Weston. */
+static void sync_window_geometry(struct tt_wl_window *ww)
+{
+    if (!ww->xdg || !ww->surface || !ww->attached_buf || ww->surf_w <= 0 || ww->surf_h <= 0) return;
+    if (ww->geom_w == ww->surf_w && ww->geom_h == ww->surf_h) return;
+    xdg_surface_set_window_geometry(ww->xdg, 0, 0, ww->surf_w, ww->surf_h);
+    ww->geom_w = ww->surf_w;
+    ww->geom_h = ww->surf_h;
+}
+static void attach_background_buf(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
-    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired &&
+        (ww->viewport || (ww->gdi[ww->gdi_last].w == ww->surf_w && ww->gdi[ww->gdi_last].h == ww->surf_h))) {   /* what GDI drew last, scaled to the surface */
         tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
         if (g->writing) {
             if (ww->attached_buf) {
@@ -219,6 +232,11 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
         ww->attached_surf_h = ww->surf_h;
     }
     send_full_damage(ww->surface);
+}
+void tt_wl::attach_background(struct tt_wl_window *ww)
+{
+    attach_background_buf(ww);
+    sync_window_geometry(ww);
 }
 
 /* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
@@ -418,6 +436,11 @@ static void gdi_mark_committed_locked(struct tt_wl_window *ww, int slot, uint32_
 }
 static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
 {
+    /* Without wp_viewporter, attaching a pre-resize buffer larger than the configured fullscreen/maximized
+     * state would violate xdg-shell bounds (error 4); wait for the resized frame instead. */
+    if (!ww->viewport && ww->xdg && !ww->is_popup && (ww->cfg_fullscreen || ww->cfg_maximized) &&
+        (g->w > ww->surf_w || g->h > ww->surf_h))
+        return;
     bool prev_gdi = false;
     if (ww->attached_buf && ww->attached_compose_gen == g->compose_gen &&
         ww->attached_surf_w == ww->surf_w && ww->attached_surf_h == ww->surf_h) {
@@ -464,6 +487,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     }
     if (!pace_commit(ww)) pres_request(ww, false);
     sync_gl_children(ww, false);
+    sync_window_geometry(ww);
     wl_surface_commit(ww->surface);
     if (ww->probe_x >= 0) {
         int i = ww->nframes++;
@@ -1867,6 +1891,7 @@ void tt_wl::create_surfaces(struct tt_wl_window *ww)
 void tt_wl::create_roles(struct tt_wl_window *ww)
 {
     ww->surf_role = 1;
+    ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);

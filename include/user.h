@@ -344,8 +344,18 @@ void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h
 void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after);
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus);
 /* IMM's implicit COM apartment (misc.cpp): a thread enters it as its first window is activated, leaves it with its last */
+void tt_imm_window_created(tt_window *w);
 void tt_imm_window_active(tt_window *w);
-void tt_imm_window_destroyed(void);
+void tt_imm_window_destroyed(bool on_thread_exit = false);
+bool tt_imm_is_ime_window(HWND h);
+LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unicode);
+UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify);
+bool tt_imm_is_installed_hkl(HANDLE hkl);
+void tt_imm_on_layout_activated(HANDLE old_hkl, HANDLE new_hkl);
+bool tt_imm_unload_hkl(HANDLE hkl);
+extern uint32_t tt_imm_has_installed;
+void tt_imm_filter_key_msg(MSG *m);
+WINAPI BOOL tt_imm_translate_key_msg(const MSG *m);
 bool tt_com_imm_entered(void);
 void tt_com_imm_enter(void);
 void tt_com_imm_leave(void);
@@ -389,6 +399,7 @@ LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
 WINAPI DWORD tt_user_in_send_message_ex(void *reserved);
 WINAPI BOOL  tt_user_reply_message(LRESULT r);
 HANDLE tt_user_thread_hkl(void);
+void tt_user_set_thread_hkl(HANDLE hkl);
 bool tt_msg_char_atow(MSG *m);
 void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered state and window region to the surface */
 void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED went away: the attributes reset */   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */

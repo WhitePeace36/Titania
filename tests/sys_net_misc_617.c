@@ -79,6 +79,8 @@ static void test_imm32_imcc(void)
     CHECK(pLockIMC && pUnlockIMC && pReSizeIMCC && pLockIMCC && pUnlockIMCC, "imm32 procs");
     if (!pLockIMC || !pUnlockIMC || !pReSizeIMCC || !pLockIMCC || !pUnlockIMCC) return;
 
+    /* Win11: ImmLockIMC on a non-default HIMC requires a thread IME window (created with a window). */
+    HWND tmp = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
     HIMC himc = ImmCreateContext();
     CHECK(himc != NULL, "ImmCreateContext");
     MY_INPUTCONTEXT *ctx = pLockIMC(himc);
@@ -112,6 +114,7 @@ static void test_imm32_imcc(void)
     CHECK(pReSizeIMCC(NULL, 64) == NULL, "ImmReSizeIMCC(NULL) fails");
     CHECK(pLockIMCC(NULL) == NULL, "ImmLockIMCC(NULL) fails");
     CHECK(ImmDestroyContext(himc), "ImmDestroyContext");
+    if (tmp) DestroyWindow(tmp);
 }
 
 /* ---- 2. setupapi ---- */

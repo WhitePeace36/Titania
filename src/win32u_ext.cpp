@@ -1696,14 +1696,13 @@ static WINAPI UINT tt_NtUserAssociateInputContext(HWND hwnd, HANDLE ctx, ULONG f
         if (it != w32_imcs.end() && it->second.real_himc) real_ctx = it->second.real_himc;
         pthread_mutex_unlock(&w32_state_lock);
     }
-    W32_FN2(BOOL, "imm32", ImmAssociateContextEx, HWND, HANDLE, DWORD);
-    if (!p_ImmAssociateContextEx || !p_ImmAssociateContextEx(hwnd, real_ctx, flags))
-        return 2 /* AICR_FAILED */;
+    UINT r = tt_imm_associate_context_ex(hwnd, real_ctx, flags, false);
+    if (r == 2 /* AICR_FAILED */) return 2;
     pthread_mutex_lock(&w32_state_lock);
     if (flags & 0x0010u /* IACE_DEFAULT */) w32_hwnd_imc.erase((uintptr_t)hwnd);
     else w32_hwnd_imc[(uintptr_t)hwnd] = ctx;
     pthread_mutex_unlock(&w32_state_lock);
-    return 0 /* AICR_OK */;
+    return r;
 }
 
 static WINAPI NTSTATUS tt_NtUserBuildHimcList(UINT thread_id, UINT count, HANDLE *buffer, UINT *size)

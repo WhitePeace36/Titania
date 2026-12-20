@@ -227,6 +227,7 @@ static void popup_map(struct tt_wl_window *ww)
         wl_surface_set_input_region(ww->surface, none);
         wl_region_destroy(none);
     }
+    ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &popup_surface_listener, ww);
     int sw = ww->app_w > 0 ? ww->app_w : 1, sh = ww->app_h > 0 ? ww->app_h : 1;
@@ -265,6 +266,7 @@ static void popup_unmap(struct tt_wl_window *ww)
     if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
     if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+    ww->geom_w = ww->geom_h = 0;
     if (had_role && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
     if (had_role || lost_ptr) update_constraint();
 }
@@ -348,6 +350,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
     ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
     ww->surf_role = 0;
+    ww->geom_w = ww->geom_h = 0;
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
@@ -715,6 +718,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
                     if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
                     owner_gone(ww);
                     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+                    ww->geom_w = ww->geom_h = 0;
                 }
                 lost = replace_surface(ww, false);
             } else if (!ww->surface) {
@@ -784,6 +788,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
             owner_gone(ww);
             if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+            ww->geom_w = ww->geom_h = 0;
             if (queued) lost |= replace_surface(ww, true);
             else if (ww->surface) { create_roles(ww); update_constraint(); }
             else if (lost & 2) update_constraint();
@@ -890,7 +895,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
-    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->want_show = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->geom_w = ww->geom_h = 0; ww->shown = false; ww->want_show = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);

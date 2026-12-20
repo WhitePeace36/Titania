@@ -654,10 +654,10 @@ static void test_imm32(HWND hwnd)
             void *ic = pLockImc(himc);
             CHECK(ic != NULL && pGetLc(himc) == 1, "H5 ImmLockIMC");
             CHECK(pDestroyCtx(himc), "H5 ImmDestroyContext while locked");
-            /* Memory at ic must remain valid until ImmUnlockIMC */
-            ((DWORD *)ic)[1] = 0; /* fOpen = FALSE */
-            CHECK(pUnlockImc(himc) == TRUE, "H5 ImmUnlockIMC after destroy");
-            CHECK(pGetLc(himc) == 0, "H5 IMC freed after final unlock");
+            /* Win11 26100: destroyed HIMC is immediately invalid for lock/unlock/count */
+            CHECK(pLockImc(himc) == NULL, "H5 ImmLockIMC after destroy returns NULL");
+            CHECK(pUnlockImc(himc) == FALSE, "H5 ImmUnlockIMC after destroy returns FALSE");
+            CHECK(pGetLc(himc) == 0, "H5 ImmGetIMCLockCount after destroy is 0");
             himc = NULL;
         }
     }

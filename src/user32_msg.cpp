@@ -951,6 +951,9 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
         if (flags & PM_REMOVE) {
             last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src);
+            if (__builtin_expect(__atomic_load_n(&tt_imm_has_installed, __ATOMIC_RELAXED) != 0, 0) &&
+                (m->message == WM_KEYDOWN || m->message == WM_KEYUP || m->message == 0x0104 || m->message == 0x0105))
+                tt_imm_filter_key_msg(m);
         }
         if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
         if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */
@@ -1194,6 +1197,9 @@ static WINAPI __attribute__((noinline, cold)) BOOL translate_keydown_slow(const 
 WINAPI TT_NOSP BOOL tt_user32::tt_TranslateMessage(const MSG *m)
 {
     if (!m) return FALSE;
+    if (__builtin_expect(m->wParam == 0xE5u /* VK_PROCESSKEY */, 0) &&
+        (m->message == WM_KEYDOWN || m->message == WM_KEYUP || m->message == 0x0104 || m->message == 0x0105))
+        return tt_imm_translate_key_msg(m);
     switch (m->message) {
     case WM_KEYUP: case 0x0105 /* WM_SYSKEYUP */: return TRUE;
     case WM_KEYDOWN: case 0x0104 /* WM_SYSKEYDOWN */: return translate_keydown_slow(m);

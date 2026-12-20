@@ -974,14 +974,18 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             top = tt_window_get(top_h);
             if (!refused && top && !top->destroyed) {
                 if (cur_act && cur_act != top_h) {
-                    if (tt_window *pw = tt_window_get(cur_act); pw && !pw->destroyed && (!pw->thread || pw->thread == tt_ensure_thread())) {
-                        send_notify(cur_act, WM_NCACTIVATE, FALSE, (LPARAM)top_h);
-                        if (tt_window *pw2 = tt_window_get(cur_act); pw2 && !pw2->destroyed) send_notify(cur_act, WM_ACTIVATE, 0, (LPARAM)top_h);
+                    if (tt_window *pw = tt_window_get(cur_act); pw && !pw->destroyed) {
+                        set_thread_active(pw, NULL);
+                        if (!pw->thread || pw->thread == tt_ensure_thread()) {
+                            send_notify(cur_act, WM_NCACTIVATE, FALSE, (LPARAM)top_h);
+                            if (tt_window *pw2 = tt_window_get(cur_act); pw2 && !pw2->destroyed) send_notify(cur_act, WM_ACTIVATE, 0, (LPARAM)top_h);
+                        }
                     }
                 }
                 top = tt_window_get(top_h);
                 if (!top || top->destroyed) return NULL;
                 set_active(top);
+                set_thread_active(top, top_h);
                 send_notify(top_h, WM_NCACTIVATE, TRUE, 0);
                 if (tt_window *tw = tt_window_get(top_h); tw && !tw->destroyed)
                     send_notify(top_h, WM_ACTIVATE, tw->minimized ? 0x10001 : 1, (LPARAM)cur_act);
