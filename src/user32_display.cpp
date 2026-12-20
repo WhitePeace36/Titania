@@ -548,7 +548,12 @@ struct DC_SIGNAL {
 struct DC_MODE {
     UINT infoType, id;
     DC_LUID adapterId;
-    union { DC_SIGNAL target; struct { UINT width, height, pixelFormat; LONG x, y; } source; UINT raw[12]; } u;
+    union {
+        DC_SIGNAL target;
+        struct { UINT width, height, pixelFormat; LONG x, y; } source;
+        struct { POINT pathSourceSize; RECT desktopImageRegion; RECT desktopImageClip; } desktopImage;
+        UINT raw[12];
+    } u;
 };
 static_assert(sizeof(DC_PATH) == 72 && sizeof(DC_SIGNAL) == 48 && sizeof(DC_MODE) == 64, "wingdi.h DISPLAYCONFIG layouts");
 struct DC_HEADER { UINT type, size; DC_LUID adapterId; UINT id; };
@@ -594,7 +599,7 @@ static WINAPI LONG tt_GetDisplayConfigBufferSizes(UINT f, UINT *np, UINT *nm)
     *np = 0;
     if (!qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
     *np = (UINT)tt_wl_monitor_count();
-    *nm = *np * 2;
+    *nm = *np * ((f & QDC_VIRTUAL_MODE_AWARE) ? 3u : 2u);
     return 0;
 }
 static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm, DC_MODE *mi, UINT *topo)
@@ -603,8 +608,9 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
     if (!(f & QDC_DATABASE_CURRENT) != !topo) return ERROR_INVALID_PARAMETER;   /* the topology only with QDC_DATABASE_CURRENT */
     if (!*np || !*nm) return ERROR_INVALID_PARAMETER;
     UINT n = (UINT)tt_wl_monitor_count();
-    if (*np < n || *nm < 2 * n) return ERROR_INSUFFICIENT_BUFFER;
-    bool virt = f & QDC_VIRTUAL_MODE_AWARE;
+    bool virt = (f & QDC_VIRTUAL_MODE_AWARE) != 0;
+    UINT need_modes = virt ? 3u * n : 2u * n;
+    if (*np < n || *nm < need_modes) return ERROR_INSUFFICIENT_BUFFER;
     bool internal = false;
     const DC_LUID dc_luid = get_dc_luid();
     for (UINT i = 0; i < n; i++) {
@@ -616,10 +622,10 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         DC_PATH *p = &pi[i];
         memset(p, 0, sizeof *p);
         p->src.adapterId = dc_luid; p->src.id = i;
-        p->src.modeInfoIdx = virt ? (2 * i) << 16 | 0xffff /* no clone group */ : 2 * i;
+        p->src.modeInfoIdx = virt ? ((2 * i) << 16) | 0xffffu /* no clone group */ : 2 * i;
         p->src.statusFlags = 1;   /* DISPLAYCONFIG_SOURCE_IN_USE */
         p->tgt.adapterId = dc_luid; p->tgt.id = i;
-        p->tgt.modeInfoIdx = virt ? (2 * i + 1) << 16 | 0xffff /* no desktop image mode */ : 2 * i + 1;
+        p->tgt.modeInfoIdx = virt ? (((2 * i + 1) << 16) | (2 * n + i)) : (2 * i + 1);
         p->tgt.outputTechnology = (UINT)dm.otech;
         p->tgt.rotation = 1; p->tgt.scaling = 1;   /* identity */
         p->tgt.refreshRate = { m->refresh_mhz ? (UINT)m->refresh_mhz : 60000, 1000 };
@@ -636,13 +642,27 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         s->u.source.x = r.left; s->u.source.y = r.top;
         t->infoType = 2; t->id = i; t->adapterId = dc_luid;
         t->u.target = signal_of((int)i, m->native_w, m->native_h);
+        if ((f & 7u) == QDC_DATABASE_CURRENT) { t->u.target.totalW = 0; t->u.target.totalH = 0; }
+        if (virt) {
+            DC_MODE *d = &mi[2 * n + i];
+            memset(d, 0, sizeof *d);
+            d->infoType = 3; /* DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE */
+            d->id = i;
+            d->adapterId = dc_luid;
+            LONG sw = r.right - r.left, sh = r.bottom - r.top;
+            d->u.desktopImage.pathSourceSize = { sw, sh };
+            d->u.desktopImage.desktopImageRegion = { 0, 0, sw, sh };
+            d->u.desktopImage.desktopImageClip = { 0, 0, sw, sh };
+        }
     }
-    *np = n; *nm = 2 * n;
+    *np = n; *nm = need_modes;
     if (topo) *topo = n > 1 ? 4 /* EXTEND */ : internal ? 1 /* INTERNAL */ : 8 /* EXTERNAL */;
     return 0;
 }
 static uint64_t dc_boot_persist;
 static uint64_t dc_disable_virt_res;
+static constexpr UINT dc_dpi_scales[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+static int dc_dpi_step[16]; /* per-monitor relative DPI scale step (0 = 100%/recommended) */
 
 static UINT current_display_topology(void)
 {
@@ -812,12 +832,26 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
     return ERROR_SUCCESS;
 }
 
+static int dc_max_dpi_step(int idx)
+{
+    RECT mr = monitor_phys_rect(idx);
+    int mw = mr.right - mr.left, mh = mr.bottom - mr.top, max_step = 0;
+    if (mw < 1024 || mh < 768) return 0;
+    int nsteps = (int)(sizeof(dc_dpi_scales) / sizeof(dc_dpi_scales[0]));
+    for (int s = 1; s < nsteps; s++)
+        if (mw * 100 / (int)dc_dpi_scales[s] >= 800 && mh * 100 / (int)dc_dpi_scales[s] >= 600) max_step = s;
+    return max_step;
+}
+
 static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 {
     NTSTATUS pst = 0;
     if (!h || !tt_probe_read_range(h, sizeof *h, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }   /* ERROR_GEN_FAILURE */
     if (h->size < sizeof *h) return 31;
-    static const struct { UINT type, size; } sizes[] = { { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 } };
+    static const struct { UINT type, size; } sizes[] = {
+        { (UINT)-3, 32 }, /* GET_SOURCE_DPI_SCALE */
+        { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 }
+    };
     bool known = false;
     for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
     if (!known) return ERROR_INVALID_PARAMETER;
@@ -830,6 +864,15 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     tt_display_mon dm;
     if (h->type != 4) tt_display_monitor((int)h->id, &dm);
     switch (h->type) {
+    case (UINT)-3: {   /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_DPI_SCALE */
+        int max_step = dc_max_dpi_step((int)h->id);
+        int cur_step = (h->id < 16) ? __atomic_load_n(&dc_dpi_step[h->id], __ATOMIC_RELAXED) : 0;
+        if (cur_step < 0) cur_step = 0;
+        if (cur_step > max_step) cur_step = max_step;
+        int vals[3] = { 0, cur_step, max_step };
+        memcpy(body, vals, sizeof vals);
+        return 0;
+    }
     case 1:   /* GET_SOURCE_NAME */
         memcpy(body, tt_wl_monitor((int)h->id)->device, 64);
         return 0;
@@ -892,6 +935,7 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     memcpy(&hdr, h, sizeof hdr);
     if (hdr.size < sizeof hdr) return ERROR_INVALID_PARAMETER;
     static const struct { UINT type, size; } specs[] = {
+        { (UINT)-4, 24 }, /* SET_SOURCE_DPI_SCALE */
         { 5, 24 },   /* SET_TARGET_PERSISTENCE */
         { 8, 24 },   /* SET_SUPPORT_VIRTUAL_RESOLUTION */
         { 10, 24 },  /* SET_ADVANCED_COLOR_STATE */
@@ -910,6 +954,12 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     UINT32 val = 0;
     memcpy(&val, (const uint8_t *)h + sizeof hdr, sizeof val);
     switch (hdr.type) {
+    case (UINT)-4: {   /* DISPLAYCONFIG_DEVICE_INFO_SET_SOURCE_DPI_SCALE */
+        int step = (int)val, max_step = dc_max_dpi_step((int)hdr.id);
+        if (step < 0 || step > max_step) return ERROR_INVALID_PARAMETER;
+        if (hdr.id < 16) __atomic_store_n(&dc_dpi_step[hdr.id], step, __ATOMIC_RELAXED);
+        return ERROR_SUCCESS;
+    }
     case 5:   /* SET_TARGET_PERSISTENCE */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
         if (hdr.id < 64) {
@@ -1086,7 +1136,7 @@ static BOOL set_process_dpi_ctx(uint32_t c)
         return FALSE;
     }
     dpi_init();
-    uint32_t z = 0, stored = c & ~DPI_CTX_PROCESS_FLAG;
+    uint32_t z = 0, stored = c;
     if (!__atomic_compare_exchange_n(&proc_dpi_ctx, &z, stored, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     /* aware by API: an unaware context set by API keeps 96 and logical units (bug: any context
      * set by API switched the DPI values to the output's while the geometry stayed logical) */
@@ -1100,8 +1150,42 @@ static uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ?
 static UINT ctx_dpi(uint32_t c) { return (c >> 8) & 0x1ff; }
 static UINT monitor_dpi(int i)
 {
+    int idx = i < 0 ? 0 : i;
+    if (idx < 16) {
+        int step = __atomic_load_n(&dc_dpi_step[idx], __ATOMIC_RELAXED);
+        if (step > 0) {
+            int max_step = dc_max_dpi_step(idx);
+            if (step > max_step) step = max_step;
+            if (step > 0) return dc_dpi_scales[step] * 96u / 100u;
+        }
+    }
     if (!__atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE)) return 96;   /* logical units: see above */
-    tt_monitor *m = tt_wl_monitor(i < 0 ? 0 : i); UINT d = (UINT)lround(96 * m->scale); return d ? d : 96;
+    tt_monitor *m = tt_wl_monitor(idx); UINT d = (UINT)lround(96 * m->scale); return d ? d : 96;
+}
+uint32_t tt_user32::current_dpi_ctx_pub(void) { return current_dpi_ctx(); }
+UINT tt_user32::monitor_dpi_pub(int i) { return monitor_dpi(i); }
+UINT tt_user32::system_dpi_pub(void) { return system_dpi(); }
+void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords)
+{
+    uint32_t wctx = w->dpi_ctx, cctx = current_dpi_ctx();
+    if ((wctx & 0x1ff0fu) == (cctx & 0x1ff0fu)) return;
+    int mi = window_monitor(w);
+    if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
+    UINT mdpi = monitor_dpi(mi);
+    UINT waware = wctx & 0xfu, caware = cctx & 0xfu;
+    UINT wdpi = waware == 2u ? mdpi : waware == 1u ? (ctx_dpi(wctx) ? ctx_dpi(wctx) : system_dpi()) : 96u;
+    UINT cdpi = caware == 2u ? mdpi : caware == 1u ? (ctx_dpi(cctx) ? ctx_dpi(cctx) : system_dpi()) : 96u;
+    if (!wdpi || !cdpi || wdpi == cdpi) return;
+    if (!screen_coords) {
+        rc->right = MulDiv_(rc->right, (int)cdpi, (int)wdpi);
+        rc->bottom = MulDiv_(rc->bottom, (int)cdpi, (int)wdpi);
+        return;
+    }
+    RECT mpr = monitor_phys_rect(mi);
+    rc->left = mpr.left + MulDiv_(rc->left - mpr.left, (int)cdpi, (int)wdpi);
+    rc->top = mpr.top + MulDiv_(rc->top - mpr.top, (int)cdpi, (int)wdpi);
+    rc->right = mpr.left + MulDiv_(rc->right - mpr.left, (int)cdpi, (int)wdpi);
+    rc->bottom = mpr.top + MulDiv_(rc->bottom - mpr.top, (int)cdpi, (int)wdpi);
 }
 
 /* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
@@ -1324,7 +1408,27 @@ static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, U
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     uint32_t c = current_dpi_ctx();
-    *x = *y = (c & 0xf) == 2 ? monitor_dpi(i) : (c & 0xf) == 1 ? system_dpi() : 96;
+    UINT awareness = c & 0xfu;
+    UINT mdpi = monitor_dpi(i);
+    UINT cdpi = awareness == 2u ? mdpi : awareness == 1u ? system_dpi() : 96u;
+    if (type == 1 /* MDT_ANGULAR_DPI */ || type == 2 /* MDT_RAW_DPI */) {
+        tt_monitor *m = tt_wl_monitor(i);
+        int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED);
+        int eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+        UINT px = 96u, py = 96u;
+        if (ew > 0 && eh > 0 && m->native_w > 0 && m->native_h > 0) {
+            px = (UINT)MulDiv_(96, ew, m->native_w);
+            py = (UINT)MulDiv_(96, eh, m->native_h);
+        }
+        if (awareness != 2u && mdpi && cdpi != mdpi) {
+            px = (UINT)MulDiv_((int)px, (int)cdpi, (int)mdpi);
+            py = (UINT)MulDiv_((int)py, (int)cdpi, (int)mdpi);
+        }
+        *x = px ? px : 1;
+        *y = py ? py : 1;
+        return TRUE;
+    }
+    *x = *y = cdpi;
     return TRUE;
 }
 static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
@@ -1357,21 +1461,26 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     int mi = w ? window_monitor(w) : xi.monitor;
     if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
     tt_monitor *m = tt_wl_monitor(mi), *p0 = tt_wl_monitor(0);
-    bool aware = proc_dpi_aware();
-    double s = m->scale > 0.0 ? m->scale : 1.0;
+    uint32_t wctx = w ? w->dpi_ctx : current_dpi_ctx();
+    UINT waware = wctx & 0xfu;
+    UINT mdpi = monitor_dpi(mi);
+    UINT wdpi = waware == 2u ? mdpi : waware == 1u ? ((wctx >> 8) & 0x1ffu ? (wctx >> 8) & 0x1ffu : system_dpi()) : 96u;
+    double s = (waware == 2u) ? 1.0 : (wdpi && mdpi != wdpi) ? ((double)mdpi / (double)wdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
     RECT pr_mon = monitor_phys_rect(mi);
     long lx = m->x - p0->x, ly = m->y - p0->y, px = pr_mon.left, py = pr_mon.top;
     auto fwd = [&](LONG x, LONG y, LONG *ox, LONG *oy) {
-        if (aware) { *ox = x; *oy = y; return; }
+        if (s == 1.0) { *ox = x; *oy = y; return; }
         *ox = (LONG)(px + lround((x - lx) * s)); *oy = (LONG)(py + lround((y - ly) * s));
     };
     if (to_phys) {
-        if (pt->x < r.left || pt->y < r.top || pt->x > r.right || pt->y > r.bottom) return false;
+        RECT tr = r;
+        if (w) window_dpi_scale_rect(w, &tr, true);
+        if (pt->x < tr.left || pt->y < tr.top || pt->x > tr.right || pt->y > tr.bottom) return false;
         fwd(pt->x, pt->y, &pt->x, &pt->y);
     } else {
         RECT pr; fwd(r.left, r.top, &pr.left, &pr.top); fwd(r.right, r.bottom, &pr.right, &pr.bottom);
         if (pt->x < pr.left || pt->y < pr.top || pt->x > pr.right || pt->y > pr.bottom) return false;
-        if (!aware) { pt->x = (LONG)(lx + lround((pt->x - px) / s)); pt->y = (LONG)(ly + lround((pt->y - py) / s)); }
+        if (s != 1.0) { pt->x = (LONG)(lx + lround((pt->x - px) / s)); pt->y = (LONG)(ly + lround((pt->y - py) / s)); }
     }
     return true;
 }
@@ -1428,37 +1537,157 @@ static UINT spi_icon_hspacing = 75, spi_icon_vspacing = 75;            /* SPI_IC
 static UINT spi_show_sounds = FALSE;                                   /* SPI_GET/SETSHOWSOUNDS, SM_SHOWSOUNDS */
 static UINT spi_focus_border_w = 1, spi_focus_border_h = 1;            /* SPI_GET/SETFOCUSBORDERWIDTH/HEIGHT, SM_CX/CYFOCUSBORDER */
 static UINT spi_fg_lock_timeout = 200000;                              /* SPI_GET/SETFOREGROUNDLOCKTIMEOUT */
+static BOOL spi_kbd_cues = FALSE;                                      /* SPI_GET/SETKEYBOARDCUES (Win11 default FALSE) */
 static inline int spi_load(const UINT &v) { return (int)__atomic_load_n(&v, __ATOMIC_RELAXED); }
+typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
+                 lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; } LOGFONTW;
+static_assert(sizeof(LOGFONTW) == 92, "LOGFONTW");
+/* the system UI font: Segoe UI 9 pt (height -12 at 96 DPI); captions are normal weight on Windows 10 */
+static void default_logfont(LOGFONTW *lf, bool caption)
+{
+    (void)caption;
+    memset(lf, 0, sizeof *lf);
+    lf->lfHeight = -12; lf->lfWeight = 400; lf->lfCharSet = 1 /* DEFAULT_CHARSET */; lf->lfQuality = 5 /* CLEARTYPE_QUALITY */;
+    static const char16_t face[] = u"Segoe UI";
+    memcpy(lf->lfFaceName, face, sizeof face);
+}
+static pthread_mutex_t access_lock = PTHREAD_MUTEX_INITIALIZER;
+struct ncm_state {
+    bool inited = false;
+    int iBorderWidth = 1;
+    int iScrollWidth = 17, iScrollHeight = 17;
+    int iCaptionWidth = 22, iCaptionHeight = 22;
+    LOGFONTW lfCaptionFont{};
+    int iSmCaptionWidth = 22, iSmCaptionHeight = 22;
+    LOGFONTW lfSmCaptionFont{};
+    int iMenuWidth = 19, iMenuHeight = 19;
+    LOGFONTW lfMenuFont{};
+    LOGFONTW lfStatusFont{};
+    LOGFONTW lfMessageFont{};
+    int iPaddedBorderWidth = 0;
+    int caption_ave_w = 0;
+    int menu_check_sz = 0;
+};
+static ncm_state spi_ncm;
+static int spi_mm[4] = { 160, 0, 0, 8 /* ARW_HIDE */ };               /* SPI_GET/SETMINIMIZEDMETRICS (access_lock) */
+static void ncm_font_metrics(const LOGFONTW *lf, int *out_h, int *out_ext, int *out_ave)
+{
+    DWORD saved_err = tt_get_last_error();
+    int h = 15, ext = 0, ave = 6;
+    struct TM_W { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang,
+                  tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+                  BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; };
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef HANDLE (WINAPI *cfi_t)(const LOGFONTW *);
+    typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+    typedef BOOL (WINAPI *gtm_t)(HDC, TM_W *);
+    typedef BOOL (WINAPI *do_t)(HANDLE);
+    auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
+    auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+    auto cfi = (cfi_t)tt_builtin_lookup("gdi32", "CreateFontIndirectW");
+    auto so = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
+    auto gtm = (gtm_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
+    auto del = (do_t)tt_builtin_lookup("gdi32", "DeleteObject");
+    if (gdc && rdc && cfi && so && gtm && del) {
+        HDC dc = gdc(nullptr);
+        if (dc) {
+            HANDLE hf = cfi(lf);
+            if (hf) {
+                HANDLE old = so(dc, hf);
+                TM_W tm{};
+                if (gtm(dc, &tm) && tm.tmHeight > 0) { h = (int)tm.tmHeight; ext = (int)tm.tmExternalLeading; ave = (int)tm.tmAveCharWidth; }
+                so(dc, old);
+                del(hf);
+            }
+            rdc(nullptr, dc);
+        }
+    }
+    tt_set_last_error(saved_err);
+    if (out_h) *out_h = h;
+    if (out_ext) *out_ext = ext;
+    if (out_ave) *out_ave = ave;
+}
+static void ncm_ensure_init_locked(void)
+{
+    if (spi_ncm.inited) return;
+    default_logfont(&spi_ncm.lfCaptionFont, true);
+    default_logfont(&spi_ncm.lfSmCaptionFont, false);
+    default_logfont(&spi_ncm.lfMenuFont, false);
+    default_logfont(&spi_ncm.lfStatusFont, false);
+    default_logfont(&spi_ncm.lfMessageFont, false);
+    spi_ncm.iPaddedBorderWidth = padded_border();
+    spi_ncm.inited = true;
+}
+static ncm_state ncm_snapshot(void)
+{
+    pthread_mutex_lock(&access_lock);
+    ncm_ensure_init_locked();
+    ncm_state s = spi_ncm;
+    pthread_mutex_unlock(&access_lock);
+    return s;
+}
+static void mm_snapshot(int out[4])
+{
+    pthread_mutex_lock(&access_lock);
+    memcpy(out, spi_mm, sizeof spi_mm);
+    pthread_mutex_unlock(&access_lock);
+}
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
     RECT p = monitor_rect(0);
     switch (i) {
     case 0: if (tt_thread_has_teb()) tt_set_last_error(0); return p.right - p.left;   /* SM_CXSCREEN (Win11 clears LastError; internal callers may have no TEB) */
     case 1: return p.bottom - p.top;                   /* SM_CYSCREEN */
-    case 2: case 3: return 17;                         /* scrollbars */
-    case 4: return 23;                                 /* SM_CYCAPTION */
+    case 2: case 3: return ncm_snapshot().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
+    case 4: return ncm_snapshot().iCaptionHeight + 1;  /* SM_CYCAPTION */
     case 5: case 6: return 1;                          /* SM_CXBORDER */
     case 7: case 8: return 3;                          /* SM_CXDLGFRAME */
-    case 9: case 10: return 17;                        /* SM_CYVTHUMB, SM_CXHTHUMB */
-    case 20: case 21: return 17;                       /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
+    case 9: case 10: return ncm_snapshot().iScrollHeight;  /* SM_CYVTHUMB, SM_CXHTHUMB */
+    case 20: case 21: return ncm_snapshot().iScrollHeight; /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
     case 45: case 46: return 2;                        /* SM_CXEDGE */
-    case 51: return 17;                                /* SM_CYSMCAPTION */
-    case 54: case 55: return 19;                       /* SM_CXMENUSIZE */
-    case 71: case 72: return 15;                       /* SM_CXMENUCHECK */
+    case 51: return ncm_snapshot().iSmCaptionHeight + 1; /* SM_CYSMCAPTION */
+    case 54: return ncm_snapshot().iMenuWidth;         /* SM_CXMENUSIZE */
+    case 55: return ncm_snapshot().iMenuHeight;        /* SM_CYMENUSIZE */
+    case 71: case 72: {                                /* SM_CXMENUCHECK, SM_CYMENUCHECK */
+        ncm_state s = ncm_snapshot();
+        if (s.menu_check_sz > 0) return s.menu_check_sz;
+        int h = 0, ext = 0;
+        ncm_font_metrics(&s.lfMenuFont, &h, &ext, nullptr);
+        int sz = ((h + ext - 1) | 1);
+        pthread_mutex_lock(&access_lock);
+        if (spi_ncm.menu_check_sz == 0) spi_ncm.menu_check_sz = sz;
+        pthread_mutex_unlock(&access_lock);
+        return sz;
+    }
     case 11: case 12: return 32;                       /* SM_CXICON */
     case 13: case 14: return 32;                       /* SM_CXCURSOR */
-    case 15: return 20;                                /* SM_CYMENU */
-    case 16: return p.right - p.left;                  /* SM_CXFULLSCREEN */
-    case 17: return p.bottom - p.top - 23;
+    case 15: return ncm_snapshot().iMenuHeight + 1;    /* SM_CYMENU */
+    case 16: return (p.right - p.left) - 2 * (ncm_snapshot().iBorderWidth + 3); /* SM_CXFULLSCREEN */
+    case 17: {                                         /* SM_CYFULLSCREEN */
+        ncm_state s = ncm_snapshot();
+        return (p.bottom - p.top) - ((s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3));
+    }
     case 19: return 1;                                 /* SM_MOUSEPRESENT */
     case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
-    case 28: return 136;                               /* SM_CXMIN (Win11 26100 == SM_CXMINTRACK) */
-    case 29: return 39;                                /* SM_CYMIN (Win11 26100 == SM_CYMINTRACK) */
-    case 30: tt_set_last_error(0); return 23;          /* SM_CXSIZE (Win11 clears LastError) */
-    case 31: return 23;
-    case 32: case 33: return 4 + padded_border();      /* SM_CXFRAME: SM_CXBORDER + SM_CXDLGFRAME + the padding */
-    case 34: return 136;                               /* SM_CXMINTRACK */
-    case 35: return 39;                                /* SM_CYMINTRACK */
+    case 28: case 34: {                                /* SM_CXMIN, SM_CXMINTRACK */
+        ncm_state s = ncm_snapshot();
+        int ave = s.caption_ave_w;
+        if (ave <= 0) {
+            ncm_font_metrics(&s.lfCaptionFont, nullptr, nullptr, &ave);
+            pthread_mutex_lock(&access_lock);
+            if (spi_ncm.caption_ave_w == 0) spi_ncm.caption_ave_w = ave;
+            pthread_mutex_unlock(&access_lock);
+        }
+        return 3 * std::max(s.iCaptionWidth, 8) + s.iCaptionHeight + 4 + 4 * ave + 2 * (s.iBorderWidth + 3);
+    }
+    case 29: case 35: {                                /* SM_CYMIN, SM_CYMINTRACK */
+        ncm_state s = ncm_snapshot();
+        return (s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3);
+    }
+    case 30: tt_set_last_error(0); return ncm_snapshot().iCaptionWidth; /* SM_CXSIZE (Win11 clears LastError) */
+    case 31: return ncm_snapshot().iCaptionHeight;     /* SM_CYSIZE */
+    case 32: case 33: return ncm_snapshot().iBorderWidth + 3; /* SM_CXFRAME/SM_CYFRAME: iBorderWidth + SM_CXDLGFRAME */
     case 36: return spi_load(spi_dblclk_w);            /* SM_CXDOUBLECLK */
     case 37: return spi_load(spi_dblclk_h);
     case 40: return __atomic_load_n(&spi_menu_drop, __ATOMIC_RELAXED);   /* SM_MENUDROPALIGNMENT */
@@ -1466,21 +1695,22 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
     case 38: return spi_load(spi_icon_hspacing);       /* SM_CXICONSPACING */
     case 39: return spi_load(spi_icon_vspacing);
-    case 47: return 160;                               /* SM_CXMINSPACING */
-    case 48: return 28;                                /* SM_CYMINSPACING */
-    case 52: case 53: return 22;                       /* SM_CXSMSIZE, SM_CYSMSIZE */
-    case 56: return 8;                                 /* SM_ARRANGE: ARW_HIDE */
-    case 57: return 160;                               /* SM_CXMINIMIZED */
-    case 58: return 28;
+    case 47: { int mm[4]; mm_snapshot(mm); return mm[0] + 6 + mm[1]; } /* SM_CXMINSPACING */
+    case 48: { int mm[4]; mm_snapshot(mm); return ncm_snapshot().iCaptionHeight + 6 + mm[2]; } /* SM_CYMINSPACING */
+    case 52: return ncm_snapshot().iSmCaptionWidth;    /* SM_CXSMSIZE */
+    case 53: return ncm_snapshot().iSmCaptionHeight;   /* SM_CYSMSIZE */
+    case 56: { int mm[4]; mm_snapshot(mm); return mm[3]; } /* SM_ARRANGE */
+    case 57: { int mm[4]; mm_snapshot(mm); return mm[0] + 6; } /* SM_CXMINIMIZED */
+    case 58: return ncm_snapshot().iCaptionHeight + 6; /* SM_CYMINIMIZED: SM_CYCAPTION + 5 */
     case 63: return 3;                                 /* SM_NETWORK: present */
     case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
     case 83: return spi_load(spi_focus_border_w);          /* SM_CXFOCUSBORDER */
     case 84: return spi_load(spi_focus_border_h);          /* SM_CYFOCUSBORDER */
     case 85: return 1;                                 /* internal Win11 metric */
     case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
-    case 49: case 50: return 16;                       /* SM_CXSMICON */
-    case 59: return (p.right - p.left) + 2 * (4 + padded_border()) + 4;   /* SM_CXMAXTRACK */
-    case 60: return (p.bottom - p.top) + 2 * (4 + padded_border()) + 4;   /* SM_CYMAXTRACK */
+    case 49: case 50: return 16;                       /* SM_CXSMICON, SM_CYSMICON */
+    case 59: return (p.right - p.left) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CXMAXTRACK */
+    case 60: return (p.bottom - p.top) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CYMAXTRACK */
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
     case 62: return p.bottom - p.top;
     case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
@@ -1500,35 +1730,32 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     }
 }
 /* the size metrics at another DPI (Windows scales them from their 96 DPI values): captions and the
- * menu bar keep their 1-pixel line, cursors come in 32/48/64, small icons are even */
+ * menu bar keep their 1-pixel line, cursors come in 32/48/64, small icons are even; border/dlgframe/edge do not scale */
 static int metric_for_dpi(int i, int v96, UINT dpi)
 {
     if (dpi == 96) return v96;
     switch (i) {
-    case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 30: case 31: case 32: case 33:
-    case 38: case 39: case 45: case 46: case 52: case 53: case 54: case 55: case 71: case 72: case 92:
-    case 5: case 6: case 7: case 8:
-        return MulDiv_(v96, (int)dpi, 96);           /* scroll bars, icons, frames, buttons, edges, check marks */
+    case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 30: case 31:
+    case 38: case 39: case 45: case 46: case 52: case 53: case 54: case 55: case 92:
+        return MulDiv_(v96, (int)dpi, 96);           /* scroll bars, icons, buttons, menu buttons */
+    case 32: case 33:                                /* SM_CXFRAME, SM_CYFRAME: scaled iBorderWidth + 3 */
+        return MulDiv_(v96 - 3, (int)dpi, 96) + 3;
+    case 71: case 72: {                              /* SM_CXMENUCHECK, SM_CYMENUCHECK: from scaled lfMenuFont */
+        ncm_state s = ncm_snapshot();
+        LOGFONTW lf = s.lfMenuFont;
+        if (dpi <= 480) lf.lfHeight = MulDiv_(lf.lfHeight, (int)dpi, 96);
+        int h = 0, ext = 0;
+        ncm_font_metrics(&lf, &h, &ext, nullptr);
+        return ((h + ext - 1) | 1);
+    }
     case 4: case 15: case 51:                         /* SM_CYCAPTION, SM_CYMENU, SM_CYSMCAPTION */
         return MulDiv_(v96 - 1, (int)dpi, 96) + 1;
     case 13: case 14: { int c = MulDiv_(32, (int)dpi, 96); return c >= 64 ? 64 : c >= 48 ? 48 : 32; }
     case 49: case 50: return MulDiv_(16, (int)dpi, 96) & ~1;
     }
-    return v96;                                       /* screen sizes, counts, flags: no DPI */
+    return v96;                                       /* screen sizes, borders/edges, counts, flags: no DPI */
 }
 static WINAPI int tt_GetSystemMetricsForDpi(int i, UINT d) { return metric_for_dpi(i, tt_GetSystemMetrics(i), d); }
-typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
-                 lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; } LOGFONTW;
-static_assert(sizeof(LOGFONTW) == 92, "LOGFONTW");
-/* the system UI font: Segoe UI 9 pt (height -12 at 96 DPI); captions are normal weight on Windows 10 */
-static void default_logfont(LOGFONTW *lf, bool caption)
-{
-    (void)caption;
-    memset(lf, 0, sizeof *lf);
-    lf->lfHeight = -12; lf->lfWeight = 400; lf->lfCharSet = 1 /* DEFAULT_CHARSET */; lf->lfQuality = 5 /* CLEARTYPE_QUALITY */;
-    static const char16_t face[] = u"Segoe UI";
-    memcpy(lf->lfFaceName, face, sizeof face);
-}
 /* SystemParametersInfo structures that start with cbSize. Windows accepts exactly these sizes, else FALSE and
  * ERROR_INVALID_PARAMETER with nothing written (Wine's sysparams tests, run on Windows: NONCLIENTMETRICS with and
  * without iPaddedBorderWidth, and +-1 of the old size fail). uiParam is not checked except for AUDIODESCRIPTION.
@@ -1573,7 +1800,6 @@ static bool spi_check_size(UINT a, UINT ui, void *p, bool ansi, UINT *size)
 }
 /* the accessibility settings a program reads and restores (games turn the StickyKeys hot key off while running and
  * put the saved value back). Windows' defaults (HKCU\Control Panel\Accessibility); kept per process */
-static pthread_mutex_t access_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD access_filterkeys[5] = { 0x7E, 1000, 1000, 500, 0 };      /* dwFlags, iWaitMSec, iDelayMSec, iRepeatMSec, iBounceMSec */
 static DWORD access_togglekeys = 0x3E, access_stickykeys = 0x1FE;
 static DWORD access_mousekeys[6] = { 0x3E, 80, 3000, 0, 0, 0 };        /* dwFlags, iMaxSpeed, iTimeToMaxSpeed, iCtrlSpeed, reserved */
@@ -1713,20 +1939,45 @@ static BOOL access_struct(UINT a, void *p)
     }
     return FALSE;
 }
-/* NONCLIENTMETRICSW of Windows 10 at 96 DPI, all 504 bytes (cbSize excluded) */
+static void spi_reg_set_bin(const WCHAR *subkey, const WCHAR *valname, const void *data, DWORD cb)
+{
+    DWORD saved_err = tt_get_last_error();
+    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *rckc_t)(HANDLE);
+    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (rck && rsv && rclose) {
+        HANDLE hk = nullptr;
+        if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+            rsv(hk, valname, 0, 3 /* REG_BINARY */, (const BYTE *)data, cb);
+            rclose(hk);
+        }
+    }
+    tt_set_last_error(saved_err);
+}
+static void spi_reg_set_twips(const WCHAR *valname, int px)
+{
+    char buf[24];
+    snprintf(buf, sizeof buf, "%lld", -15LL * px);
+    spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", valname, buf);
+}
+/* NONCLIENTMETRICSW live state at 96 DPI, all 504 bytes (cbSize excluded) */
 static void fill_ncm_w(BYTE *o)
 {
+    ncm_state s = ncm_snapshot();
     memset(o, 0, 504);
     int *iv = (int *)(o + 4);
-    iv[0] = 1; iv[1] = 17; iv[2] = 17; iv[3] = 36; iv[4] = 22;            /* border, scroll w/h, caption w/h */
-    default_logfont((LOGFONTW *)(o + 24), true);                             /* lfCaptionFont */
-    int *sm = (int *)(o + 24 + 92); sm[0] = 22; sm[1] = 22;                  /* small caption */
-    default_logfont((LOGFONTW *)(o + 124), false);                           /* lfSmCaptionFont */
-    int *mn = (int *)(o + 216); mn[0] = 19; mn[1] = 19;                      /* menu */
-    default_logfont((LOGFONTW *)(o + 224), false);                           /* lfMenuFont */
-    default_logfont((LOGFONTW *)(o + 316), false);                           /* lfStatusFont */
-    default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
-    *(int *)(o + 500) = padded_border();                                     /* iPaddedBorderWidth */
+    iv[0] = s.iBorderWidth; iv[1] = s.iScrollWidth; iv[2] = s.iScrollHeight; iv[3] = s.iCaptionWidth; iv[4] = s.iCaptionHeight;
+    memcpy(o + 24, &s.lfCaptionFont, sizeof(LOGFONTW));
+    int *sm = (int *)(o + 24 + 92); sm[0] = s.iSmCaptionWidth; sm[1] = s.iSmCaptionHeight;
+    memcpy(o + 124, &s.lfSmCaptionFont, sizeof(LOGFONTW));
+    int *mn = (int *)(o + 216); mn[0] = s.iMenuWidth; mn[1] = s.iMenuHeight;
+    memcpy(o + 224, &s.lfMenuFont, sizeof(LOGFONTW));
+    memcpy(o + 316, &s.lfStatusFont, sizeof(LOGFONTW));
+    memcpy(o + 408, &s.lfMessageFont, sizeof(LOGFONTW));
+    *(int *)(o + 500) = s.iPaddedBorderWidth;
 }
 static void icon_font(LOGFONTW *lf)   /* SPI_GETICONTITLELOGFONT and ICONMETRICS' font */
 {
@@ -1806,7 +2057,17 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         }
         maybe_broadcast();
         return TRUE;
-    case 0x05: /* SPI_GETBORDER */ return spi_get_const(1);
+    case 0x05: /* SPI_GETBORDER */ return spi_get_const((DWORD)ncm_snapshot().iBorderWidth);
+    case 0x06: { /* SPI_SETBORDER */
+        int raw = (int)b, eff = raw < 1 ? 1 : raw;
+        pthread_mutex_lock(&access_lock);
+        ncm_ensure_init_locked();
+        spi_ncm.iBorderWidth = eff;
+        pthread_mutex_unlock(&access_lock);
+        if (f & 1) spi_reg_set_twips((const WCHAR *)u"BorderWidth", raw);
+        maybe_broadcast();
+        return TRUE;
+    }
     case 0x10: /* SPI_GETSCREENSAVEACTIVE: Win7..Win11 26100 returns FALSE unless SCRNSAVE.EXE is configured (sysparams.c:1019) */
         if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(DWORD *)p = (__atomic_load_n(&spi_ss_active, __ATOMIC_RELAXED) && spi_has_screensaver()) ? TRUE : FALSE;
@@ -1867,6 +2128,65 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         memcpy((BYTE *)p + 4, w + 4, sz - 4);
         return TRUE;
     }
+    case 0x2A: { /* SPI_SETNONCLIENTMETRICS (W; the A form converts in SystemParametersInfoA) */
+        BYTE in[504] = {};
+        memcpy(in, p, sz);
+        int iv[5], sm[2], mn[2], pad = 0;
+        LOGFONTW lfCap{}, lfSm{}, lfMn{}, lfSt{}, lfMsg{};
+        memcpy(iv, in + 4, sizeof iv);
+        memcpy(&lfCap, in + 24, sizeof lfCap); lfCap.lfFaceName[31] = 0;
+        memcpy(sm, in + 116, sizeof sm);
+        memcpy(&lfSm, in + 124, sizeof lfSm); lfSm.lfFaceName[31] = 0;
+        memcpy(mn, in + 216, sizeof mn);
+        memcpy(&lfMn, in + 224, sizeof lfMn); lfMn.lfFaceName[31] = 0;
+        memcpy(&lfSt, in + 316, sizeof lfSt); lfSt.lfFaceName[31] = 0;
+        memcpy(&lfMsg, in + 408, sizeof lfMsg); lfMsg.lfFaceName[31] = 0;
+        if (sz >= 504) memcpy(&pad, in + 500, sizeof pad);
+        if (f & 1) {
+            const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
+            spi_reg_set_twips((const WCHAR *)u"BorderWidth", iv[0]);
+            spi_reg_set_twips((const WCHAR *)u"ScrollWidth", iv[1]);
+            spi_reg_set_twips((const WCHAR *)u"ScrollHeight", iv[2]);
+            spi_reg_set_twips((const WCHAR *)u"CaptionWidth", iv[3]);
+            spi_reg_set_twips((const WCHAR *)u"CaptionHeight", iv[4]);
+            spi_reg_set_twips((const WCHAR *)u"SmCaptionWidth", sm[0]);
+            spi_reg_set_twips((const WCHAR *)u"SmCaptionHeight", sm[1]);
+            spi_reg_set_twips((const WCHAR *)u"MenuWidth", mn[0]);
+            spi_reg_set_twips((const WCHAR *)u"MenuHeight", mn[1]);
+            if (sz >= 504) spi_reg_set_twips((const WCHAR *)u"PaddedBorderWidth", pad);
+            spi_reg_set_bin(wm, (const WCHAR *)u"CaptionFont", &lfCap, sizeof lfCap);
+            spi_reg_set_bin(wm, (const WCHAR *)u"SmCaptionFont", &lfSm, sizeof lfSm);
+            spi_reg_set_bin(wm, (const WCHAR *)u"MenuFont", &lfMn, sizeof lfMn);
+            spi_reg_set_bin(wm, (const WCHAR *)u"StatusFont", &lfSt, sizeof lfSt);
+            spi_reg_set_bin(wm, (const WCHAR *)u"MessageFont", &lfMsg, sizeof lfMsg);
+        }
+        int cap_h = 0, cap_ave = 0, sm_h = 0, mn_h = 0, mn_ext = 0;
+        ncm_font_metrics(&lfCap, &cap_h, nullptr, &cap_ave);
+        ncm_font_metrics(&lfSm, &sm_h, nullptr, nullptr);
+        ncm_font_metrics(&lfMn, &mn_h, &mn_ext, nullptr);
+        pthread_mutex_lock(&access_lock);
+        ncm_ensure_init_locked();
+        spi_ncm.iBorderWidth = std::max(1, iv[0]);
+        spi_ncm.iScrollWidth = std::max(8, iv[1]);
+        spi_ncm.iScrollHeight = std::max(8, iv[2]);
+        spi_ncm.iCaptionWidth = std::max(8, iv[3]);
+        spi_ncm.iCaptionHeight = std::max(iv[4], 2 + cap_h);
+        spi_ncm.lfCaptionFont = lfCap;
+        spi_ncm.iSmCaptionWidth = std::max(8, sm[0]);
+        spi_ncm.iSmCaptionHeight = std::max(sm[1], 2 + sm_h);
+        spi_ncm.lfSmCaptionFont = lfSm;
+        spi_ncm.iMenuWidth = std::max(8, mn[0]);
+        spi_ncm.iMenuHeight = std::max(mn[1], 2 + mn_h + mn_ext);
+        spi_ncm.lfMenuFont = lfMn;
+        spi_ncm.lfStatusFont = lfSt;
+        spi_ncm.lfMessageFont = lfMsg;
+        if (sz >= 504) spi_ncm.iPaddedBorderWidth = std::max(0, pad);
+        spi_ncm.caption_ave_w = cap_ave;
+        spi_ncm.menu_check_sz = ((mn_h + mn_ext - 1) | 1);
+        pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    }
     case 0x1F: { /* SPI_GETICONTITLELOGFONT */
         if (!p || !tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         LOGFONTW lf; icon_font(&lf); memcpy(p, &lf, sizeof lf);
@@ -1901,8 +2221,25 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"SwapMouseButtons", b ? "1" : "0");
         maybe_broadcast();
         return TRUE;
-    case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange }: GetSystemMetrics' values */
-        int *mm = (int *)p; mm[1] = 160; mm[2] = 0; mm[3] = 0; mm[4] = 8 /* ARW_HIDE */;
+    case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange } */
+        int mv[4]; mm_snapshot(mv);
+        memcpy((int *)p + 1, mv, sizeof mv);
+        return TRUE;
+    }
+    case 0x2C: { /* SPI_SETMINIMIZEDMETRICS */
+        int in[4]; memcpy(in, (const int *)p + 1, sizeof in);
+        int mv[4] = { std::max(0, in[0]), std::max(0, in[1]), std::max(0, in[2]), in[3] & 0xf };
+        pthread_mutex_lock(&access_lock);
+        memcpy(spi_mm, mv, sizeof mv);
+        pthread_mutex_unlock(&access_lock);
+        if (f & 1) {
+            spi_reg_set_twips((const WCHAR *)u"MinWidth", mv[0]);
+            spi_reg_set_twips((const WCHAR *)u"MinHorzGap", mv[1]);
+            spi_reg_set_twips((const WCHAR *)u"MinVertGap", mv[2]);
+            char buf[24]; snprintf(buf, sizeof buf, "%d", mv[3]);
+            spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", (const WCHAR *)u"MinArrange", buf);
+        }
+        maybe_broadcast();
         return TRUE;
     }
     case 0x48: /* SPI_GETANIMATION: no minimize/restore animation */ ((int *)p)[1] = 0; return TRUE;
@@ -2016,6 +2353,11 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows", (const WCHAR *)u"MenuDropAlignment", b ? "1" : "0");
         maybe_broadcast();
         return TRUE;
+    case 0x100A: /* SPI_GETKEYBOARDCUES */ return spi_get_u32(spi_kbd_cues);
+    case 0x100B: /* SPI_SETKEYBOARDCUES */
+        __atomic_store_n(&spi_kbd_cues, p ? TRUE : FALSE, __ATOMIC_RELAXED);
+        maybe_broadcast();
+        return TRUE;
     case 0x1042: /* SPI_GETCLIENTAREAANIMATION */ return spi_get_u32(spi_client_anim);
     case 0x1043: /* SPI_SETCLIENTAREAANIMATION */
         __atomic_store_n(&spi_client_anim, p ? TRUE : FALSE, __ATOMIC_RELAXED);
@@ -2059,6 +2401,13 @@ static void logfont_w2a(const BYTE *w, BYTE *a)
     char *u = tt_w2acp((const WCHAR *)(w + 28), -1);   /* LOGFONTA's face name: the ANSI code page */
     memset(a + 28, 0, 32); snprintf((char *)a + 28, 32, "%s", u); free(u);
 }
+static void logfont_a2w(const BYTE *a, BYTE *w)
+{
+    memcpy(w, a, 28);
+    char face[33]; memcpy(face, a + 28, 32); face[32] = 0;
+    WCHAR fw[32] = {}; tt_acp_to_utf16(face, -1, fw, 31);
+    memcpy(w + 28, fw, sizeof fw);
+}
 static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
 {
     UINT sz;
@@ -2072,6 +2421,17 @@ static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
         memcpy(o + 340, w + 500, 4);
         memcpy((BYTE *)p + 4, o + 4, sz - 4);
         return TRUE;
+    }
+    if (a == 0x2A) {   /* SETNONCLIENTMETRICSA: convert to W */
+        if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
+        BYTE in[344] = {}, w[504] = {};
+        memcpy(in, p, sz);
+        *(UINT *)w = (sz >= 344) ? 504u : 500u;
+        memcpy(w + 4, in + 4, 20); logfont_a2w(in + 24, w + 24);
+        memcpy(w + 116, in + 84, 8); logfont_a2w(in + 92, w + 124);
+        memcpy(w + 216, in + 152, 8); logfont_a2w(in + 160, w + 224); logfont_a2w(in + 220, w + 316); logfont_a2w(in + 280, w + 408);
+        if (sz >= 344) memcpy(w + 500, in + 340, 4);
+        return spi_common(a, b, w, f, false);
     }
     if (a == 0x1F) {
         if (!p || !tt_mem_writable(p, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
@@ -2109,7 +2469,7 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
         if (!p || !tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
         BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
         sc((int *)(o + 4));                                    /* iBorderWidth */
-        *(int *)(o + 16) = MulDiv_(543, (int)d, 1440);         /* iCaptionWidth (543 twips: 36@96, 72@192, 377@1000) */
+        sc((int *)(o + 16));                                   /* iCaptionWidth */
         sc((int *)(o + 408));                                  /* lfMessageFont.lfHeight */
         if (d <= 480) {   /* Win11 DpiServerInfo caps theme-cached metrics at 500% (480 DPI); higher DPIs keep 96-DPI values */
             sc((int *)(o + 8)); sc((int *)(o + 12));           /* iScrollWidth, iScrollHeight */

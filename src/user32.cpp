@@ -1265,11 +1265,30 @@ RECT tt_user32::monitor_phys_rect(int idx)
 }
 RECT tt_user32::monitor_rect(int i)
 {
-    if (proc_dpi_aware()) return monitor_phys_rect(i);
+    uint32_t ctx = current_dpi_ctx_pub();
+    UINT awareness = ctx & 0xfu;
+    if (awareness == 2u) return monitor_phys_rect(i);
+    UINT mdpi = monitor_dpi_pub(i);
+    UINT cdpi = awareness == 1u ? ((ctx >> 8) & 0x1ffu ? (ctx >> 8) & 0x1ffu : system_dpi_pub()) : 96u;
+    if (proc_dpi_aware()) {
+        RECT pr = monitor_phys_rect(i);
+        if (mdpi && cdpi && mdpi != cdpi) {
+            pr.left = MulDiv_(pr.left, (int)cdpi, (int)mdpi);
+            pr.top = MulDiv_(pr.top, (int)cdpi, (int)mdpi);
+            pr.right = MulDiv_(pr.right, (int)cdpi, (int)mdpi);
+            pr.bottom = MulDiv_(pr.bottom, (int)cdpi, (int)mdpi);
+        }
+        return pr;
+    }
     tt_monitor *m = tt_wl_monitor(i), *p = tt_wl_monitor(0);
     /* Windows guarantees the primary monitor's origin is (0,0): translate the desktop */
     int x = m->x - p->x, y = m->y - p->y;
-    return (RECT){ x, y, x + monitor_w(m), y + monitor_h(m) };
+    int mw = monitor_w(m), mh = monitor_h(m);
+    if (mdpi > 96u && cdpi < mdpi && m->scale <= 1.001) {
+        mw = MulDiv_(mw, (int)cdpi, (int)mdpi);
+        mh = MulDiv_(mh, (int)cdpi, (int)mdpi);
+    }
+    return (RECT){ x, y, x + mw, y + mh };
 }
 RECT tt_user32::virtual_desktop_rect(void)
 {
@@ -1288,7 +1307,7 @@ RECT tt_user32::virtual_desktop_rect(void)
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 /* an HMONITOR is its monitor's stable id (tt_monitor.id): a handle a program kept (DXGI outputs) still names the same
  * monitor after another one was unplugged or became primary, and a removed monitor's handle stays invalid */
-int tt_user32::monitor_index(HMONITOR h) { uintptr_t v = (uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 0x1000) ? tt_wl_monitor_by_id((uint32_t)(v - 0x6D000)) : -1; }
+int tt_user32::monitor_index(HMONITOR h) { uint32_t v = (uint32_t)(uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 0x1000) ? tt_wl_monitor_by_id(v - 0x6D000) : -1; }
 
 /* the monitor with the largest part of r, else (on_screen: false) the nearest one. An empty rectangle counts as the
  * point at its left top corner, as on Windows */

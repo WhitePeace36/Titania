@@ -9,7 +9,7 @@
  * request itself (a client may write packets of its own): a marshaled kind with a parameter set comes with
  * a well-formed payload or is refused, and lParam / wParam there are the receiver's own copies. */
 enum { MK_RAW, MK_STR_IN, MK_STR_OPT, MK_TEXT_OUT, MK_LBTEXT_OUT, MK_EMLINE, MK_COPYDATA, MK_WINDOWPOS, MK_FIXED,
-       MK_NCCALC, MK_GETSEL, MK_ARRAY_IN, MK_ARRAY_OUT, MK_MSG_IN, MK_DEVBCAST, MK_REFUSE };
+       MK_NCCALC, MK_GETSEL, MK_ARRAY_IN, MK_ARRAY_OUT, MK_MSG_IN, MK_DEVBCAST, MK_MDICREATE, MK_REFUSE };
 /* MK_FIXED: a structure of the same layout for 32- and 64-bit processes; its size, | XF_OUT when the
  * receiver's changes go back (never into a structure the sender passed as input: it may be read-only) */
 enum { XF_OUT = 0x10000 };
@@ -45,8 +45,9 @@ static int xm_kind(UINT m, WPARAM wp, uint32_t *fixed)
     /* structures with pointer-sized members or pointers inside (creation, owner-drawn items, help, MDI
      * creation, menus, drag and drop of the 16-bit days): refused instead of handing the receiver an
      * address of ours */
+    case 0x0220: return MK_MDICREATE;                  /* WM_MDICREATE */
     case 0x0001: case 0x0081: case 0x002B: case 0x002C: case 0x002D: case 0x0039: case 0x0053:
-    case 0x0213: case 0x0220: case 0x022A: case 0x022B: case 0x022D: case 0x022E: case 0x022F:
+    case 0x0213: case 0x022A: case 0x022B: case 0x022D: case 0x022E: case 0x022F:
         return MK_REFUSE;
     }
     return MK_RAW;
@@ -55,6 +56,9 @@ static int xm_kind(UINT m, WPARAM wp, uint32_t *fixed)
 #define XMF_ITEMDATA (1u << 29)            /* reply of LB_GETTEXT / CB_GETLBTEXT: the item data (8 bytes), not text */
 struct xm_msgw { uint32_t hwnd, message; uint64_t wp, lp; uint32_t time; int32_t x, y, pad; };   /* MSG, one layout for 32/64 */
 static_assert(sizeof(xm_msgw) == 40 && offsetof(xm_msgw, wp) == 8 && offsetof(xm_msgw, time) == 24, "one layout for 32- and 64-bit processes");
+struct MDICREATESTRUCTW_ { const void *szClass, *szTitle; HANDLE hOwner; int x, y, cx, cy; DWORD style; LPARAM lParam; };
+struct xm_mdicreate { uint64_t hOwner, lParam; int32_t x, y, cx, cy; uint32_t style, cls_bytes, title_bytes, cls_atom; };
+static_assert(sizeof(xm_mdicreate) == 48, "one layout for 32- and 64-bit processes");
 /* list and combo boxes that keep no strings take item data in the string messages (owner-drawn
  * without LBS_/CBS_HASSTRINGS): the value goes as it is */
 static bool xm_item_data(HWND h, UINT m)
@@ -78,9 +82,27 @@ void tt_user32::put(std::vector<uint8_t> &v, const void *p, size_t n) { v.insert
 static void put_wstr(std::vector<uint8_t> &v, const void *str, bool ansi)
 {
     WCHAR *t = ansi ? tt_acp2w((const char *)str, -1) : NULL;
+    if (ansi && !t) return;
     const WCHAR *w = ansi ? t : (const WCHAR *)str;
     put(v, w, (tt_wcslen(w) + 1) * 2);
     free(t);
+}
+static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
+{
+    size_t len = 0;
+    if (ansi) {
+        if (!tt_safe_cstrnlen((const char *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        WCHAR *t = tt_acp2w((const char *)str, (int)len);
+        if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        put(v, t, (tt_wcslen(t) + 1) * 2);
+        free(t);
+    } else {
+        if (!tt_safe_cwcsnlen((const WCHAR *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (len) put(v, str, len * 2);
+        WCHAR nul = 0;
+        put(v, &nul, sizeof nul);
+    }
+    return true;
 }
 /* text of n UTF-16 units into the caller's buffer of `cap` units (W) or bytes (A), terminated when
  * `term`; returns the units / bytes written (without the terminator) */
@@ -222,6 +244,29 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         put(data, (const void *)lp, size);
         break;
     }
+    case MK_MDICREATE: {
+        if (!tt_mem_readable((const void *)lp, sizeof(MDICREATESTRUCTW_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        MDICREATESTRUCTW_ mc; memcpy(&mc, (const void *)lp, sizeof mc);
+        std::vector<uint8_t> cls_buf, title_buf;
+        xm_mdicreate hdr = { (uint64_t)(uintptr_t)mc.hOwner, (uint64_t)(int64_t)mc.lParam, mc.x, mc.y, mc.cx, mc.cy, mc.style, 0, 0, 0 };
+        if (mc.szClass) {
+            if (((uintptr_t)mc.szClass >> 16) == 0) {
+                hdr.cls_bytes = 0xFFFFFFFFu;
+                hdr.cls_atom = (uint16_t)(uintptr_t)mc.szClass;
+            } else {
+                if (!put_wstr_probed(cls_buf, mc.szClass, ansi)) return false;
+                hdr.cls_bytes = (uint32_t)cls_buf.size();
+            }
+        }
+        if (mc.szTitle) {
+            if (!put_wstr_probed(title_buf, mc.szTitle, ansi)) return false;
+            hdr.title_bytes = (uint32_t)title_buf.size();
+        }
+        put(data, &hdr, sizeof hdr);
+        if (!cls_buf.empty()) put(data, cls_buf.data(), cls_buf.size());
+        if (!title_buf.empty()) put(data, title_buf.data(), title_buf.size());
+        break;
+    }
     }
     if (kind == MK_RAW) req.from = from ? from : 2;
     if (!xm_call(h, &req, data.data(), data.size(), &rep, &out, flags, timeout)) return false;
@@ -305,6 +350,26 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
     case MK_ARRAY_OUT: if (n) return false; cap = q->wp > XM_MAX_CHARS / 2 ? XM_MAX_CHARS / 2 : (size_t)q->wp; extra = (cap + 1) * 4; break;
     case MK_MSG_IN: if (n != sizeof(xm_msgw)) return false; extra = sizeof(MSG); break;
     case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > 65536) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
+    case MK_MDICREATE: {
+        if (n < sizeof(xm_mdicreate)) return false;
+        xm_mdicreate hdr; memcpy(&hdr, d, sizeof hdr);
+        if (hdr.cls_bytes == 0xFFFFFFFFu && hdr.cls_atom > 0xFFFFu) return false;
+        size_t cb = (hdr.cls_bytes == 0xFFFFFFFFu) ? 0u : (size_t)hdr.cls_bytes;
+        size_t tb = (size_t)hdr.title_bytes;
+        if (cb > n - sizeof hdr || tb > n - sizeof hdr - cb || sizeof hdr + cb + tb != n) return false;
+        if (cb) {
+            if (cb % 2) return false;
+            WCHAR nul = 1; memcpy(&nul, d + sizeof hdr + cb - sizeof nul, sizeof nul);
+            if (nul) return false;
+        }
+        if (tb) {
+            if (tb % 2) return false;
+            WCHAR nul = 1; memcpy(&nul, d + sizeof hdr + cb + tb - sizeof nul, sizeof nul);
+            if (nul) return false;
+        }
+        extra = sizeof(MDICREATESTRUCTW_) + cb + tb;
+        break;
+    }
     }
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s + extra + 16);
     if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
@@ -340,6 +405,34 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         m->hwnd = (HWND)(uintptr_t)g.hwnd; m->message = g.message; m->wParam = (WPARAM)g.wp; m->lParam = (LPARAM)(intptr_t)(int64_t)g.lp;
         m->time = g.time; m->pt.x = g.x; m->pt.y = g.y;
         s->l = (LPARAM)m;
+        break;
+    }
+    case MK_MDICREATE: {
+        xm_mdicreate hdr; memcpy(&hdr, d, sizeof hdr);
+        size_t cb = (hdr.cls_bytes == 0xFFFFFFFFu) ? 0u : (size_t)hdr.cls_bytes;
+        size_t tb = (size_t)hdr.title_bytes;
+        MDICREATESTRUCTW_ *mc = (MDICREATESTRUCTW_ *)x;
+        uint8_t *strp = x + sizeof *mc;
+        if (hdr.cls_bytes == 0xFFFFFFFFu) {
+            mc->szClass = (const void *)(uintptr_t)hdr.cls_atom;
+        } else if (cb) {
+            memcpy(strp, d + sizeof hdr, cb);
+            mc->szClass = strp;
+            strp += cb;
+        } else {
+            mc->szClass = NULL;
+        }
+        if (tb) {
+            memcpy(strp, d + sizeof hdr + cb, tb);
+            mc->szTitle = strp;
+        } else {
+            mc->szTitle = NULL;
+        }
+        mc->hOwner = (HANDLE)(uintptr_t)hdr.hOwner;
+        mc->x = hdr.x; mc->y = hdr.y; mc->cx = hdr.cx; mc->cy = hdr.cy;
+        mc->style = hdr.style;
+        mc->lParam = (LPARAM)(intptr_t)(int64_t)hdr.lParam;
+        s->l = (LPARAM)mc;
         break;
     }
     }

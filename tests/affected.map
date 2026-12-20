@@ -6092,3 +6092,10 @@ src/builtin_programs.cpp       ^wave_1372_peb_ac_toctou_backlog\b
 src/dbghelp.cpp                ^wave_1372_peb_ac_toctou_backlog\b
 src/loader.cpp                 ^wave_1372_peb_ac_toctou_backlog\b
 src/ntdll_ldr.cpp              ^wave_1372_peb_ac_toctou_backlog\b
+tests/wave_1370_conf_user32_ui.c ^wave_1370_conf_user32_ui\b
+src/user32_pointer.cpp         ^(user32ext|wave_1370_conf_user32_ui)\b
+src/user32_display.cpp         ^(user32sizes|user32ext|dpi|wave_1370_conf_user32_ui)\b
+src/user32_hooks.cpp           ^(user32_hooks|wave_1370_conf_user32_ui)\b
+src/user32_xproc.cpp           ^(xwindow|wave_1370_conf_user32_ui)\b
+src/win32u_ext.cpp             ^(p4_win32u_458|wave_1370_conf_user32_ui)\b
+src/listview.cpp               ^(comctl32|wave_1370_conf_user32_ui)\b

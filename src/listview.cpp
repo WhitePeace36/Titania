@@ -1310,7 +1310,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     lv_notify(v, &nm.hdr, LVN_INSERTITEM);
     if (v->dead) return at;
     hd_winevent(v->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
-    if (v->any_placed && !grouped(v) && (view(v) == LV_ICON || view(v) == LV_SMALLICON)) v->scroll_dirty = true;
+    if (!grouped(v) && view(v) != LV_REPORT) v->scroll_dirty = true;
     else update_scroll(v);
     redraw(v);
     return at;
@@ -1630,7 +1630,8 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi, bool quiet 
     lv_col &c = v->cols[(size_t)i];
     HDITEMW_ hi = {};
     if (lc->mask & LVCF_FMT) { c.fmt = i == 0 ? (lc->fmt & ~3) : lc->fmt; hi.mask |= HDI_FORMAT; hi.fmt = HDF_STRING | (c.fmt & 3); }
-    if (lc->mask & LVCF_WIDTH) { c.cx = lc->cx < 0 ? 0 : lc->cx; hi.mask |= HDI_WIDTH; hi.cxy = c.cx; }
+    int new_cx = -1;
+    if (lc->mask & LVCF_WIDTH) { new_cx = lc->cx < 0 ? 0 : lc->cx; hi.mask |= HDI_WIDTH; hi.cxy = new_cx; if (!v->header) c.cx = new_cx; }
     if (lc->mask & LVCF_TEXT) { c.text = text_in(lc->pszText, ansi); hi.mask |= HDI_TEXT; hi.pszText = (void *)c.text.c_str(); }
     if (lc->mask & LVCF_SUBITEM) c.sub = lc->iSubItem;
     if (lc->mask & LVCF_IMAGE) c.image = lc->iImage;
@@ -1643,6 +1644,7 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc, bool ansi, bool quiet 
         send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
         v->hdr_quiet = prev;
         if (v->dead) return true;
+        if (new_cx >= 0 && i < (int)v->cols.size()) v->cols[(size_t)i].cx = new_cx;
     }
     update_scroll(v); redraw(v);
     return true;
@@ -1982,7 +1984,7 @@ HWND edit_label(listview *v, int i)
     UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
     UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
     DWORD st = 0x40000000 /* WS_CHILD */ | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)t.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, v->hwnd, nullptr, nullptr, nullptr);
+    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)t.c_str(), st, -1, -1, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
     if (!e || v->dead) return nullptr;
     v->edit = e; v->edit_item = i; v->edit_orig = t; v->edit_dirty = false;
     send(e, 0x00C5 /* EM_LIMITTEXT */, 259, 0);
@@ -2008,7 +2010,8 @@ HWND edit_label(listview *v, int i)
     if (v->dead || v->edit != e) return nullptr;
     send(e, 0x00B1 /* EM_SETSEL */, 0, -1);
     ShowWindow_(e, 5);
-    set_focus(e);
+    if (!v->dead && v->edit == e) set_window_pos(e, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    if (!v->dead && v->edit == e) set_focus(e);
     return v->edit;
 }
 /* the insert mark: a two-pixel bar before or after an item (along the rows in report and list views) */
@@ -2409,7 +2412,9 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (wp == (WPARAM)-16 && lp && tt_mem_readable((const void *)lp, sizeof ss)) memcpy(ss, (const void *)lp, sizeof ss);
         if (wp == (WPARAM)-16 && (!lp || ((ss[0] ^ ss[1]) & 0xFFFFu))) {
             if (!lp || ((ss[0] ^ ss[1]) & LVS_TYPEMASK)) v->view_mode = -1;
-            style_changed(v);
+            UI("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT));
+            if (RedrawWindow_) RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0200 /* RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW */);
+            if (!v->dead) style_changed(v);
         }
         return 0;
     }
@@ -2540,12 +2545,18 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         /* Windows keeps HDN_ITEMDBLCLICK, BEGINTRACK, BEGIN/ENDFILTEREDIT, ITEMSTATEICONCLICK, ITEMKEYDOWN and header NM_CUSTOMDRAW inside */
         case -12: case -323: case -326: case -314: case -315: case -316: case -317: return 0;
         }
-        LRESULT pr = v->hdr_quiet && (w == -320 || w == -321) ? 0 : forward_header(v, nh);
-        if (v->dead) return pr;
         if (w == -321 && nh->pitem && (nh->pitem->mask & HDI_WIDTH) && nh->iItem >= 0 && nh->iItem < (int)v->cols.size()) {
-            v->cols[(size_t)nh->iItem].cx = nh->pitem->cxy;   /* HDN_ITEMCHANGED: a column was resized */
-            update_scroll(v); redraw(v);
+            int new_cx = nh->pitem->cxy;
+            if (v->cols[(size_t)nh->iItem].cx != new_cx) {
+                update_window(h);
+                if (v->dead || nh->iItem >= (int)v->cols.size()) return 0;
+                v->cols[(size_t)nh->iItem].cx = new_cx;   /* HDN_ITEMCHANGED: a column was resized */
+                update_scroll(v); redraw(v);
+                update_window(h);
+                if (v->dead) return 0;
+            }
         }
+        LRESULT pr = v->hdr_quiet && (w == -320 || w == -321) ? 0 : forward_header(v, nh);
         return pr;
     }
     /* ---- LVM_* ---- */
@@ -2580,7 +2591,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         POINT p = m == 0x1031 ? *(POINT *)lp : POINT{ (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         v->items[wp].pos = { p.x + v->xoff, p.y + v->yoff }; v->items[wp].placed = true;
         v->any_placed = true;
-        update_scroll(v); redraw(v);
+        v->scroll_dirty = true; redraw(v);
         return TRUE;
     }
     case 0x1010: {                                                                             /* LVM_GETITEMPOSITION */

@@ -307,6 +307,7 @@ void client_origin(tt_window *w, LONG *x, LONG *y);
 int client_w(const tt_window *w);
 extern HCURSOR current_cursor;
 uint32_t current_dpi_ctx(void);
+void window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords);
 alignas(8) extern POINT cursor_pos;
 extern pthread_mutex_t input_state_lock;   /* leaf lock for cursor_pos, vcur_x/y, clip_rect/active, pointer_locked/lock_from_warp/pointer_window; NEVER held across tt_wl_* */
 extern struct tt_msgq dead_queue;
@@ -351,6 +352,7 @@ void pointer_window_destroyed(HWND h);
 void rawinput_window_destroyed(HWND h);
 void pointer_defwndproc_touch(LPARAM lp);
 void pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id);
+void pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags);
 bool hwnd_matches(HWND filter, HWND h);
 extern __thread ULONG_PTR injected_extra;
 extern __thread LPARAM last_msg_extra;
@@ -379,6 +381,9 @@ int monitor_from_rect(const RECT *r, bool *on_screen = nullptr);
 int window_monitor(const tt_window *w, bool *on_screen = nullptr);
 int monitor_h(tt_monitor *m);
 int monitor_index(HMONITOR h);
+uint32_t current_dpi_ctx_pub(void);
+UINT monitor_dpi_pub(int i);
+UINT system_dpi_pub(void);
 RECT monitor_phys_rect(int i);
 RECT monitor_rect(int i);
 RECT virtual_desktop_rect(void);
@@ -478,6 +483,13 @@ BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out);
 bool test_hooks_on(void);
 int text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term);
 extern __thread uint32_t thread_dpi_ctx;
+static inline uint32_t current_dpi_ctx_fast(void)
+{
+    uint32_t t = thread_dpi_ctx;
+    if (t) return t;
+    uint32_t p = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
+    return p ? p : 0x6010u /* DPI_CTX_UNAWARE */;
+}
 extern __thread int thread_dpi_hosting;
 bool thread_hung(tt_thread *t);
 int title_len_a(HWND h);

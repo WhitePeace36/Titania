@@ -972,7 +972,20 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : TRUE;    /* WM_NCCREATE */
     case 0x0001: return 0;                                                         /* WM_CREATE */
     case 0x000F: paint(b); return 0;                                               /* WM_PAINT */
-    case 0x0014: return 1;                                                         /* WM_ERASEBKGND: painted with the items */
+    case 0x0014: {                                                                 /* WM_ERASEBKGND */
+        HDC dc = (HDC)wp;
+        if (dc) {
+            HANDLE bg = (HANDLE)send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
+            if (!b->dead) {
+                U32(int (WINAPI *)(HDC, const RECT *, HANDLE), FillRect);
+                U32(HANDLE (WINAPI *)(int), GetSysColorBrush);
+                if (!bg && GetSysColorBrush_) bg = GetSysColorBrush_(5 /* COLOR_WINDOW */);
+                RECT c; client_rect(b->hwnd, &c);
+                if (FillRect_ && bg) FillRect_(dc, &c, bg);
+            }
+        }
+        return 1;
+    }
     case 0x0030: b->font = (HANDLE)wp; font_height(b); if (lp) redraw(b); return 0;  /* WM_SETFONT */
     case 0x0031: return (LRESULT)b->font;                                          /* WM_GETFONT */
     case 0x000B:                                                                   /* WM_SETREDRAW */

@@ -246,6 +246,7 @@ struct PointerFrame {
     UINT32 frameId;
     HANDLE sourceDevice;
     DWORD pointerType;
+    DWORD owner_tid; /* non-zero for per-thread PT_MOUSE frames */
     std::vector<FrameContact> contacts;
 };
 
@@ -412,8 +413,10 @@ static bool type_matches(DWORD query_type, DWORD entry_type)
 /* Find newest frame index containing pointerId with matching type; -1 if none. */
 static int find_latest_frame_locked(UINT32 pointerId, DWORD query_type, size_t *contact_idx_out)
 {
+    DWORD cur_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0u;
     for (int fi = (int)frame_ring.size() - 1; fi >= 0; fi--) {
         const auto &f = frame_ring[(size_t)fi];
+        if (f.owner_tid && cur_tid && f.owner_tid != cur_tid) continue;
         for (size_t ci = 0; ci < f.contacts.size(); ci++) {
             const POINTER_INFO_ &pi = contact_pinfo(f.contacts[ci]);
             if (pi.pointerId == pointerId) {
@@ -430,10 +433,12 @@ static int find_latest_frame_locked(UINT32 pointerId, DWORD query_type, size_t *
 static void collect_pointer_history_locked(UINT32 pointerId, DWORD query_type, std::vector<const FrameContact *> &out)
 {
     out.clear();
+    DWORD cur_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0u;
     DWORD matched_type = 0;
     HANDLE matched_dev = nullptr;
     for (int fi = (int)frame_ring.size() - 1; fi >= 0 && out.size() < MAX_HISTORY_PER_POINTER; fi--) {
         const auto &f = frame_ring[(size_t)fi];
+        if (f.owner_tid && cur_tid && f.owner_tid != cur_tid) continue;
         for (const auto &c : f.contacts) {
             const POINTER_INFO_ &pi = contact_pinfo(c);
             if (pi.pointerId == pointerId) {
@@ -584,8 +589,8 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     }
 
     note_input();
-    DWORD now_ms = msg_time();
-    uint64_t now_qpc = tt_monotonic_100ns();
+    uint64_t now_qpc = tt_qpc_fast_100ns();
+    DWORD now_ms = (DWORD)((now_qpc + tt_tick_offset_100ns) / 10000);
     RECT dev_r = {}, disp_r = {};
     compute_device_rects(dev_snap, &dev_r, &disp_r);
     int64_t disp_w = (int64_t)disp_r.right - (int64_t)disp_r.left; if (disp_w <= 0) disp_w = 1920;
@@ -617,6 +622,7 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     frame.frameId = fid;
     frame.sourceDevice = dev_snap.handle;
     frame.pointerType = dev_snap.pointerType;
+    frame.owner_tid = 0;
     frame.contacts.reserve(count);
 
     for (UINT32 i = 0; i < count; i++) {
@@ -860,10 +866,12 @@ static BOOL query_pointer_frame_history(UINT32 id, DWORD query_type, UINT32 *ent
     }
     UINT32 max_ptrs = (UINT32)ref_ids.size();
 
+    DWORD cur_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0u;
     std::vector<std::vector<const FrameContact *>> rows;
     rows.push_back(std::move(row0));
     for (int fi = latest_fi - 1; fi >= 0 && rows.size() < MAX_HISTORY_PER_POINTER; fi--) {
         const auto &f = frame_ring[(size_t)fi];
+        if (f.owner_tid && cur_tid && f.owner_tid != cur_tid) continue;
         if (f.sourceDevice != src_dev) continue;
         UINT32 cnt = 0;
         for (const auto &c : f.contacts) {
@@ -982,6 +990,63 @@ void tt_user32::pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id)
     tls_ptr_id = pointer_id;
 }
 
+void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
+{
+    if (__atomic_load_n(&mouse_in_pointer_state, __ATOMIC_ACQUIRE) != 1) return;
+    if (!target) target = window_from_point(pt);
+    uint64_t now_qpc = tt_qpc_fast_100ns();
+    DWORD now_ms = (DWORD)((now_qpc + tt_tick_offset_100ns) / 10000);
+    RECT disp_r = virtual_desktop_rect();
+    int64_t disp_w = (int64_t)disp_r.right - (int64_t)disp_r.left; if (disp_w <= 0) disp_w = 1920;
+    int64_t disp_h = (int64_t)disp_r.bottom - (int64_t)disp_r.top; if (disp_h <= 0) disp_h = 1080;
+    typedef UINT (WINAPI *gdfs_t)(void);
+    static void *s_gdfs = nullptr;
+    auto pGdfs = (gdfs_t)tt_cached_builtin(&s_gdfs, "user32", "GetDpiForSystem");
+    UINT dpi = pGdfs ? pGdfs() : 96u;
+    if (!dpi) dpi = 96u;
+    int64_t dev_w = (disp_w * 2540) / (int64_t)dpi;
+    int64_t dev_h = (disp_h * 2540) / (int64_t)dpi;
+    POINT hi = { clamp_i32((((int64_t)pt.x - (int64_t)disp_r.left) * dev_w) / disp_w),
+                 clamp_i32((((int64_t)pt.y - (int64_t)disp_r.top) * dev_h) / disp_h) };
+
+    DWORD pflags = 0x00000002u /* POINTER_FLAG_INRANGE */ | 0x00002000u /* POINTER_FLAG_PRIMARY */;
+    if (mouse_flags & 0x0002u /* MOUSEEVENTF_LEFTDOWN */) pflags |= 0x00010000u | 0x00000004u | 0x00000010u;
+    else if (mouse_flags & 0x0004u /* MOUSEEVENTF_LEFTUP */) pflags |= 0x00040000u;
+    else pflags |= 0x00020000u /* POINTER_FLAG_UPDATE */;
+
+    pthread_mutex_lock(&pointer_lock);
+    UINT32 fid = next_frame_id++;
+    if (!fid) fid = next_frame_id++;
+    PointerFrame frame;
+    frame.frameId = fid;
+    frame.sourceDevice = (HANDLE)(intptr_t)-1;
+    frame.pointerType = PT_MOUSE_;
+    tt_window *tw = target ? tt_window_get(target) : nullptr;
+    frame.owner_tid = (tw && tw->thread) ? (DWORD)tw->thread->tid : (tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0u);
+    FrameContact fc = {};
+    fc.data.type = PT_MOUSE_;
+    POINTER_INFO_ &pi = contact_pinfo(fc);
+    pi.pointerType = PT_MOUSE_;
+    pi.pointerId = 1;
+    pi.frameId = fid;
+    pi.pointerFlags = pflags;
+    pi.sourceDevice = (HANDLE)(intptr_t)-1;
+    pi.hwndTarget = target;
+    pi.ptPixelLocation = pt;
+    pi.ptPixelLocationRaw = pt;
+    pi.ptHimetricLocation = hi;
+    pi.ptHimetricLocationRaw = hi;
+    pi.dwTime = now_ms;
+    pi.historyCount = 1;
+    pi.PerformanceCount = now_qpc;
+    fc.cursorId = 0;
+    fc.transform = { { {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1} } };
+    frame.contacts.push_back(fc);
+    if (frame_ring.size() >= MAX_POINTER_FRAMES) frame_ring.erase(frame_ring.begin());
+    frame_ring.push_back(std::move(frame));
+    pthread_mutex_unlock(&pointer_lock);
+}
+
 /* ---- Mouse-in-Pointer ---- */
 static WINAPI BOOL tt_EnableMouseInPointer(BOOL fEnable)
 {
@@ -1087,7 +1152,30 @@ static WINAPI BOOL tt_GetPointerDeviceProperties(HANDLE device, UINT32 *property
 
 static WINAPI BOOL tt_GetPointerDeviceRects(HANDLE device, RECT *pointerDeviceRect, RECT *displayRect)
 {
-    if (!device || !pointerDeviceRect || !displayRect) return no_pointer();
+    if (!device || !pointerDeviceRect || !displayRect ||
+        !tt_mem_writable(pointerDeviceRect, sizeof *pointerDeviceRect) ||
+        !tt_mem_writable(displayRect, sizeof *displayRect))
+        return no_pointer();
+    if (device == (HANDLE)(intptr_t)-1) {
+        /* Win11 virtual mouse-in-pointer device: display = virtual screen rect, device = himetric (2540/system_dpi) */
+        RECT disp_r = virtual_desktop_rect();
+        typedef UINT (WINAPI *gdfs_t)(void);
+        typedef HANDLE (WINAPI *stdac_t)(HANDLE);
+        static void *s_gdfs = nullptr, *s_stdac = nullptr;
+        auto pGdfs = (gdfs_t)tt_cached_builtin(&s_gdfs, "user32", "GetDpiForSystem");
+        auto pStdac = (stdac_t)tt_cached_builtin(&s_stdac, "user32", "SetThreadDpiAwarenessContext");
+        HANDLE prev_ctx = pStdac ? pStdac((HANDLE)(intptr_t)-2 /* DPI_AWARENESS_CONTEXT_SYSTEM_AWARE */) : nullptr;
+        UINT dpi = pGdfs ? pGdfs() : 96u;
+        if (!dpi) dpi = 96u;
+        RECT sys_virt = virtual_desktop_rect();
+        if (pStdac && prev_ctx) pStdac(prev_ctx);
+        int64_t vx = (int64_t)sys_virt.right - (int64_t)sys_virt.left;
+        int64_t vy = (int64_t)sys_virt.bottom - (int64_t)sys_virt.top;
+        RECT dev_r = { 0, 0, clamp_i32((vx * 2540) / (int64_t)dpi), clamp_i32((vy * 2540) / (int64_t)dpi) };
+        memcpy(pointerDeviceRect, &dev_r, sizeof dev_r);
+        memcpy(displayRect, &disp_r, sizeof disp_r);
+        return TRUE;
+    }
     pthread_mutex_lock(&pointer_lock);
     PointerDevice *d = find_device_locked(device);
     if (!d) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }

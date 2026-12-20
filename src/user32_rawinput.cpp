@@ -933,6 +933,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos_get()), 2 /* GA_ROOT */));
     if (!w) { pthread_mutex_lock(&input_state_lock); w = pointer_window; pthread_mutex_unlock(&input_state_lock); }
     if (!w) w = tt_window_get(active_hwnd);
+    pointer_record_mouse(w ? w->hwnd : nullptr, cursor_pos_get(), f);
     static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {
         { 0x2, 0x110, true }, { 0x4, 0x110, false }, { 0x8, 0x111, true }, { 0x10, 0x111, false }, { 0x20, 0x112, true }, { 0x40, 0x112, false } };
     for (auto &b : buttons) if (f & b.flag) tt_user_on_pointer_button(w, b.button, b.down);

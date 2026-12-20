@@ -2965,9 +2965,25 @@ static WINAPI BOOL tt_NtUserGetPointerInfoList(UINT32 id, DWORD type, UINT_PTR u
     } else if (type == 2 /* PT_TOUCH */ || type == 5 /* PT_TOUCHPAD */) {
         W32_FN(BOOL, "user32", GetPointerTouchInfo, UINT32, void *);
         if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
+        W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
+        BYTE tmp[96] = {};
+        size_t pi_sz = sizeof(void *) == 8 ? 96u : 88u;
+        if (p_GetPointerInfo && p_GetPointerInfo(id, tmp)) {
+            memset(pointer_info, 0, need_size);
+            memcpy(pointer_info, tmp, pi_sz);
+            *entry_count = 1; *pointer_count = 1; return TRUE;
+        }
     } else if (type == 3 /* PT_PEN */) {
         W32_FN(BOOL, "user32", GetPointerPenInfo, UINT32, void *);
         if (fn && fn(id, pointer_info)) { *entry_count = 1; *pointer_count = 1; return TRUE; }
+        W32_FN2(BOOL, "user32", GetPointerInfo, UINT32, void *);
+        BYTE tmp[96] = {};
+        size_t pi_sz = sizeof(void *) == 8 ? 96u : 88u;
+        if (p_GetPointerInfo && p_GetPointerInfo(id, tmp)) {
+            memset(pointer_info, 0, need_size);
+            memcpy(pointer_info, tmp, pi_sz);
+            *entry_count = 1; *pointer_count = 1; return TRUE;
+        }
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
@@ -4420,25 +4436,6 @@ static WINAPI BOOL tt_NtUserGetPointerDeviceRects(HANDLE device, W32_RECT *devic
         !w32_probe_w(display_rect, sizeof(*display_rect))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
-    }
-    if (device == (HANDLE)(intptr_t)-1) {
-        /* Win11 virtual mouse-in-pointer device: display = virtual screen rect, device = himetric (2540/dpi) */
-        W32_FN(int, "user32", GetSystemMetrics, int);
-        W32_FN2(UINT, "user32", GetDpiForSystem, void);
-        W32_FN2(HANDLE, "user32", SetThreadDpiAwarenessContext, HANDLE);
-        if (!fn) return FALSE;
-        W32_RECT disp{ fn(76 /* SM_XVIRTUALSCREEN */), fn(77 /* SM_YVIRTUALSCREEN */), 0, 0 };
-        disp.right = disp.left + fn(78 /* SM_CXVIRTUALSCREEN */);
-        disp.bottom = disp.top + fn(79 /* SM_CYVIRTUALSCREEN */);
-        HANDLE prev_ctx = p_SetThreadDpiAwarenessContext ? p_SetThreadDpiAwarenessContext((HANDLE)(intptr_t)-2 /* SYSTEM_AWARE */) : nullptr;
-        UINT dpi = p_GetDpiForSystem ? p_GetDpiForSystem() : 96u;
-        if (!dpi) dpi = 96u;
-        int vx = fn(78 /* SM_CXVIRTUALSCREEN */), vy = fn(79 /* SM_CYVIRTUALSCREEN */);
-        if (p_SetThreadDpiAwarenessContext && prev_ctx) p_SetThreadDpiAwarenessContext(prev_ctx);
-        W32_RECT dev{ 0, 0, (LONG)((int64_t)vx * 2540 / (int64_t)dpi), (LONG)((int64_t)vy * 2540 / (int64_t)dpi) };
-        *device_rect = dev;
-        *display_rect = disp;
-        return TRUE;
     }
     W32_FN(BOOL, "user32", GetPointerDeviceRects, HANDLE, W32_RECT *, W32_RECT *);
     return fn ? fn(device, device_rect, display_rect) : FALSE;

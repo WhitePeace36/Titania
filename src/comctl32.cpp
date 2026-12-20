@@ -435,9 +435,15 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     pager_state *ps = pGwlp ? (pager_state *)(uintptr_t)pGwlp(h, 0) : nullptr;
     switch (m) {
     case 0x007D /* WM_STYLECHANGED */:
+        if (auto pRw = u32<BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT)>("RedrawWindow")) pRw(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
+        return 0;
     case 0x031A /* WM_THEMECHANGED */:
         if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
         return 0;
+    case 0x0014 /* WM_ERASEBKGND */: {
+        if (HWND par = pGp ? pGp(h) : nullptr; par && pSm) return pSm(par, 0x0014, wp, lp);
+        return 1;
+    }
     case 0x0081 /* WM_NCCREATE */: {
         ps = new (std::nothrow) pager_state();
         if (!ps) return FALSE;

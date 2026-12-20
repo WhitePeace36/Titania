@@ -401,7 +401,8 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     tt_thread *me = tt_ensure_thread();
     if (w->thread == me) {
-        if (from && __builtin_expect(xlate_msg(m), 0)) *res = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
+        if (from && __builtin_expect(sent_hooked(), 0)) *res = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
+        else if (from && __builtin_expect(xlate_msg(m), 0)) *res = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
         else *res = call_wndproc(w, m, wp, lp);
         return true;
     }
@@ -482,6 +483,7 @@ WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w && w->thread == tt_ensure_thread(), 1)) {   /* the fast path: no change since the translation came */
+        if (from && __builtin_expect(sent_hooked(), 0)) return call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
         if (from && __builtin_expect(xlate_msg(m), 0)) return call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
         return call_wndproc(w, m, wp, lp);
     }

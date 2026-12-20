@@ -3048,6 +3048,7 @@ run "wave_1365_sd_dacl_ipc_sibs (Wave 1365: cross-process SD persistence, DupAcc
 run "wave_1368_peb_fs_kmt_io_sibs (Wave 1368: Live PEB/TEB/ProcessParameters, W3-D FS + SIB-SD-8/11, W3-A/B loader/context/FSCTL, D3DKMT/DShow/HTTPAPI/SNMP)" "WAVE_1368_PEB_FS_KMT_IO_SIBS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1368_peb_fs_kmt_io_sibs.exe
 run "wave_1373_hunt2_perf_locks (Wave 1373: Hunt-2A PipeWire nosuspend, DmoWrapperFilter recursive state_lock_, OpenGL per-group locks, cached CRT FLS, 0-XMM HeapReAlloc & GDI DC fast getters, dplay CLOCK_MONOTONIC, P4-S6/U6/U7/U9/U10)" "WAVE_1373_HUNT2_PERF_LOCKS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1373_hunt2_perf_locks.exe
 run "wave_1372_peb_ac_toctou_backlog (Wave 1372: Wave-4 live PEB/TEB, Hunt-2B AC parity/probes/TOCTOU, Audit backlog L6/U11/U9/U4/P3-P9)" "WAVE_1372_PEB_AC_TOCTOU_BACKLOG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1372_peb_ac_toctou_backlog.exe
+run "wave_1370_conf_user32_ui (Wave 1370: Win11 26100 user32/win32u/comctl32 conformance burn-down + pointer dual-clock fix)" "WAVE_1370_CONF_USER32_UI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1370_conf_user32_ui.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

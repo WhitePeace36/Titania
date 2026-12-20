@@ -244,14 +244,29 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr)
         cd_erase = button_customdraw(h, b, p.dc, r, 3 /* CDDS_PREERASE */, dis);
         if (b->dead || (cd_erase & 4 /* CDRF_SKIPDEFAULT */)) { if (!given) g.select(old); return; }
     }
+    auto themed_parent_bg = [&]() -> bool {
+        if (!b->v6) return false;
+        typedef BOOL (WINAPI *ita_t)(void);
+        typedef LONG (WINAPI *dtpb_t)(HWND, HDC, const RECT *);
+        static void *s_ita, *s_dtpb;
+        auto pIta = (ita_t)tt_cached_builtin(&s_ita, "uxtheme", "IsThemeActive");
+        auto pDtpb = (dtpb_t)tt_cached_builtin(&s_dtpb, "uxtheme", "DrawThemeParentBackground");
+        if (!pIta || !pIta() || !pDtpb) return false;
+        pDtpb(h, p.dc, &r);
+        return true;
+    };
     if (t == BS_OWNERDRAW) {
+        ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
+        if (b->dead) { if (!given) g.select(old); return; }
         DRAWITEMSTRUCT_ di = { 4 /* ODT_BUTTON */, id_of(h), 0, 1 /* ODA_DRAWENTIRE */,
                                (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
         if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
     } else if (t == BS_GROUPBOX) {
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
-        if (b->dead) { g.select(old); return; }
-        g.fill(r, br);
+        if (b->dead) { if (!given) g.select(old); return; }
+        bool drew_bg = themed_parent_bg();
+        if (b->dead) { if (!given) g.select(old); return; }
+        if (!drew_bg) g.fill(r, br);
         int lh = g.line_height();
         RECT f = r; f.top += lh / 2;
         g.edge(f, 0x2 | 0x4 /* EDGE_ETCHED */, 0xF /* BF_RECT */);
@@ -261,22 +276,22 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr)
             if (halign == DT_RIGHT) tr.left = tr.right - (calc.right - calc.left);
             else if (halign == DT_CENTER && !(st & BS_LEFT)) tr.left = (r.left + r.right - (calc.right - calc.left)) / 2;
             tr.right = tr.left + (calc.right - calc.left) + 2;
-            HANDLE br2 = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
-            if (b->dead) { g.select(old); return; }
-            g.fill(tr, br2);
+            g.fill(tr, br);
             g.text(text, tr, DT_SINGLELINE);
         }
-    } else if (is_check(t) || is_radio(t)) {
+    } else if (is_check(t) || is_radio(t) || t == BS_PUSHBOX) {
+        themed_parent_bg();
+        if (b->dead) { if (!given) g.select(old); return; }
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
-        if (b->dead) { g.select(old); return; }
+        if (b->dead) { if (!given) g.select(old); return; }
         g.fill(r, br);
         if (use_cd && (cd_erase & 0x40 /* CDRF_NOTIFYPOSTERASE */)) {
             button_customdraw(h, b, p.dc, r, 4 /* CDDS_POSTERASE */, dis);
-            if (b->dead) { g.select(old); return; }
+            if (b->dead) { if (!given) g.select(old); return; }
         }
         if (use_cd) {
             cd_paint = button_customdraw(h, b, p.dc, r, 1 /* CDDS_PREPAINT */, dis);
-            if (b->dead) { g.select(old); return; }
+            if (b->dead) { if (!given) g.select(old); return; }
         }
         if (!(cd_paint & 4 /* CDRF_SKIPDEFAULT */)) {
             int box = 13;
@@ -297,8 +312,10 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr)
         }
         if (use_cd && (cd_paint & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) button_customdraw(h, b, p.dc, r, 2 /* CDDS_POSTPAINT */, dis);
     } else {                                                                /* push buttons */
+        themed_parent_bg();
+        if (b->dead) { if (!given) g.select(old); return; }
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
-        if (b->dead) { g.select(old); return; }
+        if (b->dead) { if (!given) g.select(old); return; }
         g.fill(r, br);
         if (use_cd && (cd_erase & 0x40 /* CDRF_NOTIFYPOSTERASE */)) {
             button_customdraw(h, b, p.dc, r, 4 /* CDDS_POSTERASE */, dis);
@@ -375,7 +392,13 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (t == BS_GROUPBOX) return DLGC_STATIC;
         return DLGC_BUTTON;
     case WM_NCHITTEST_: return t == BS_GROUPBOX ? HTTRANSPARENT : HTCLIENT;
-    case WM_ERASEBKGND_: return 1;
+    case WM_ERASEBKGND_:
+        if (t == BS_OWNERDRAW && wp) {
+            RECT r; client(h, &r);
+            HANDLE br = ctl_brush(h, (HDC)wp, WM_CTLCOLORBTN_, COLOR_BTNFACE);
+            if (!b->dead) gdi((HDC)wp).fill(r, br);
+        }
+        return 1;
     case WM_PAINT_: button_paint(h, b, false, (HDC)wp); return 0;
     case 0x0318 /* WM_PRINTCLIENT */: if (wp) button_paint(h, b, false, (HDC)wp); return 0;
     case WM_ENABLE_: invalidate(h); return 0;

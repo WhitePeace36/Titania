@@ -424,7 +424,9 @@ void paint(Combo *c)
     bool enabled = IsWindowEnabled_(c->hwnd);
     RECT all = { 0, 0, width(c), closed_h(c) };
     if (!drops(c)) client(c->hwnd, &all), all.bottom = closed_h(c);
-    FillRect_(dc, &all, GetSysColorBrush_(5 /* COLOR_WINDOW */));
+    HANDLE bg = c->parent ? (HANDLE)send(c->parent, has_edit(c) ? 0x0133 /* WM_CTLCOLOREDIT */ : 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)c->hwnd) : nullptr;
+    if (c->dead) { EndPaint_(c->hwnd, &ps); return; }
+    FillRect_(dc, &all, bg ? bg : GetSysColorBrush_(5 /* COLOR_WINDOW */));
     DrawEdge_(dc, &all, 0xA /* EDGE_SUNKEN */, 0xF /* BF_RECT */);
     if (drops(c)) {
         RECT b = button_rect(c);
@@ -664,6 +666,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;                                              /* WM_ERASEBKGND */
     case 0x0005: if (!c->resizing) layout(c); return 0;                 /* WM_SIZE */
     case 0x007D: /* WM_STYLECHANGED */
+        { FN("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT)); if (RedrawWindow_) RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0200 /* RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW */); return 0; }
     case 0x031A: /* WM_THEMECHANGED */
         { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); return 0; }
     case 0x0046: {                                                      /* WM_WINDOWPOSCHANGING: a drop-down combo keeps its closed height */

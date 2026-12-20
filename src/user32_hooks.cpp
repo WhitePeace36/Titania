@@ -95,7 +95,16 @@ static void hook_put(tt_hook *h)
  * given to CallNextHookEx: Windows ignores it, and programs pass another hook's.)
  * Only addresses of the current stack are compared: another fiber's hook may still be running. */
 enum { HOOK_DEPTH = 25 };   /* Windows' limit of nested hook calls */
-struct hook_frame { uintptr_t sp; const volatile uintptr_t *mark; uintptr_t serial; tt_hook *hook; bool unicode /* the kind its parameters are in */; };
+struct hook_frame {
+    uintptr_t sp;
+    const volatile uintptr_t *mark;
+    uintptr_t serial;
+    tt_hook *hook;
+    bool unicode; /* the kind its parameters are in */
+    const void *cwp_src;
+    size_t cwp_sz;
+    bool cwp_copydata;
+};
 static pthread_key_t hook_frames_key;
 static bool hook_frames_key_ok = false;
 static pthread_once_t hook_frames_once = PTHREAD_ONCE_INIT;
@@ -147,17 +156,28 @@ static LRESULT call_create_hook(tt_hook *h, int code, WPARAM wp, LPARAM lp)
     });
 }
 /* calls a held hook and lets it go. Beyond HOOK_DEPTH nested calls it is skipped, as on Windows */
-static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode)
+static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode,
+                           const void *cwp_src = nullptr, size_t cwp_sz = 0, bool cwp_copydata = false)
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
     if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put(h); return 0; }
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
     volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
-    frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode };
+    frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
     LRESULT r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp);
     for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
     return r;
+}
+static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unicode,
+                              const void *cwp_src, size_t cwp_sz, bool cwp_copydata)
+{
+    if (!hooked(id)) return 0;
+    tt_thread *me = tt_ensure_thread();
+    pthread_mutex_lock(&hook_lock);
+    tt_hook *h = hook_hold_locked(hook_list, id, me);
+    pthread_mutex_unlock(&hook_lock);
+    return h ? hook_invoke(h, code, wp, lp, unicode, cwp_src, cwp_sz, cwp_copydata) : 0;
 }
 __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode)
 {
@@ -387,6 +407,27 @@ void tt_user32::hooks_thread_exit(tt_thread *t)
     mask_update_locked();
 }
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
+constexpr size_t CWP_BUF_SZ = 2560;
+static __attribute__((noinline)) LRESULT call_next_cwp(tt_hook *n, int code, WPARAM wp, LPARAM lp,
+                                                       bool unicode, const void *src, size_t sz, bool is_copydata)
+{
+    size_t csz = (n->id == WH_CALLWNDPROC_) ? sizeof(CWPSTRUCT_) : sizeof(CWPRETSTRUCT_);
+    if (!tt_mem_readable((const void *)lp, csz)) return hook_invoke(n, code, wp, lp, unicode);
+    alignas(16) uint8_t next_buf[CWP_BUF_SZ];
+    memcpy(next_buf, src, sz);
+    if (is_copydata && sz >= sizeof(COPYDATASTRUCT_)) {
+        COPYDATASTRUCT_ *cds = (COPYDATASTRUCT_ *)next_buf;
+        if (cds->lpData) cds->lpData = next_buf + sizeof(COPYDATASTRUCT_);
+    }
+    if (n->id == WH_CALLWNDPROC_) {
+        CWPSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
+        c.lParam = (LPARAM)next_buf;
+        return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata);
+    }
+    CWPRETSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
+    c.lParam = (LPARAM)next_buf;
+    return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata);
+}
 static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
 {
     (void)hh;
@@ -400,7 +441,12 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM l
     tt_hook *n = hook_hold_locked(cur->next, cur->id, me);
     pthread_mutex_unlock(&hook_lock);
     if (!n) return 0;
-    if (!is_ll(n->id)) return hook_invoke(n, code, wp, lp, f->unicode);
+    if (!is_ll(n->id)) {
+        if (f->cwp_src && f->cwp_sz && f->cwp_sz <= CWP_BUF_SZ && lp &&
+            (n->id == WH_CALLWNDPROC_ || n->id == WH_CALLWNDPROCRET_))
+            return call_next_cwp(n, code, wp, lp, f->unicode, f->cwp_src, f->cwp_sz, f->cwp_copydata);
+        return hook_invoke(n, code, wp, lp, f->unicode);
+    }
     if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put(n); return 0; }
     return ll_invoke(n, code, wp, (const void *)lp);
 }
@@ -412,8 +458,226 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM l
  * (Win11 26100: 1 for a send from another thread, 0 from this one; the documentation says the reverse). No
  * WH_CALLWNDPROCRET after the procedure called ReplyMessage for another thread's send (Win11: its result is gone).
  * from: 0 Titania's own message, 1 from an A function, 2 from a W function (the hooks get the parameters as sent). */
+static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPARAM wp, LPARAM lp,
+                                                       uint8_t from, int slot, bool same_thread, LRESULT *out_res)
+{
+    if (m == 0x002Bu /* WM_DRAWITEM */) { *out_res = 0; return true; }
+    if (!lp && m != 0x00B0u && m != 0x00E3u && m != 0x0140u) return false;
+    bool ansi = (from == 1);
+    size_t sz = 0;
+    bool copy_in = false, copy_out = false, is_copydata = false;
+    bool is_gettext = false, is_emline = false, is_lbtext = false, is_getsel = false, is_selitems = false, is_cbi = false;
+    size_t text_cap = 0, text_csz = ansi ? 1u : 2u;
+
+    struct CWP_MIS { UINT CtlType, CtlID, itemID, itemWidth, itemHeight; ULONG_PTR itemData; };
+    struct CWP_DIS { UINT CtlType, CtlID, itemID; HWND hwndItem; ULONG_PTR itemData; };
+    struct CWP_CIS { UINT CtlType, CtlID; HWND hwndItem; UINT itemID1; ULONG_PTR itemData1; UINT itemID2; ULONG_PTR itemData2; DWORD dwLocaleId; };
+    struct CWP_MNM { HMENU a, b; HWND c; };
+    struct CWP_MDI { const void *a, *b; HANDLE c; int x, y, cx, cy; DWORD st; LPARAM lp; };
+    struct CWP_CBI { DWORD cbSize; RECT r1, r2; DWORD sb; HWND h1, h2, h3; };
+
+    switch (m) {
+    case 0x0083u: /* WM_NCCALCSIZE */ sz = wp ? (3u * sizeof(RECT) + sizeof(void *)) : sizeof(RECT); copy_in = copy_out = true; break;
+    case 0x0216u: case 0x0214u: case 0x00B3u: case 0x00B4u: case 0x0198u: sz = sizeof(RECT); copy_in = copy_out = true; break;
+    case 0x00B2u: case 0x0152u: sz = sizeof(RECT); copy_out = true; break;
+    case 0x0024u: sz = 40u; copy_in = copy_out = true; break;
+    case 0x002Cu: sz = sizeof(CWP_MIS); copy_in = copy_out = true; break;
+    case 0x002Du: sz = sizeof(CWP_DIS); copy_in = true; break;
+    case 0x0039u: sz = sizeof(CWP_CIS); copy_in = true; break;
+    case 0x0046u: sz = sizeof(WINDOWPOS); copy_in = copy_out = true; break;
+    case 0x0047u: sz = sizeof(WINDOWPOS); copy_in = true; break;
+    case 0x007Cu: sz = 8u; copy_in = copy_out = true; break;
+    case 0x007Du: sz = 8u; copy_in = true; break;
+    case 0x0087u: sz = sizeof(MSG); copy_in = true; break;
+    case 0x00E9u: case 0x00EAu: sz = 28u; copy_in = copy_out = true; break;
+    case 0x00EBu: sz = 60u; copy_in = copy_out = true; break;
+    case 0x0229u: sz = sizeof(BOOL); copy_out = true; break;
+    case 0x0213u: sz = sizeof(CWP_MNM); copy_in = copy_out = true; break;
+    case 0x0220u: sz = sizeof(CWP_MDI); copy_in = true; break;
+    case 0x0164u: sz = sizeof(CWP_CBI); copy_in = copy_out = is_cbi = true; break;
+    case 0x004Au: is_copydata = true; break;
+    case 0x00B0u: case 0x00E3u: case 0x0140u: is_getsel = true; break;
+    case 0x00CBu: case 0x0192u:
+        if (!wp || wp > 512u) return false;
+        sz = (size_t)wp * sizeof(UINT32); copy_in = true; break;
+    case 0x0191u:
+        if (!wp || wp > 512u) return false;
+        sz = (size_t)wp * sizeof(UINT32); copy_out = is_selitems = true; break;
+    case 0x000Du: case 0x030Cu:
+        if (!wp || (size_t)wp > CWP_BUF_SZ / text_csz) return false;
+        text_cap = (size_t)wp; sz = text_cap * text_csz; copy_out = is_gettext = true; break;
+    case 0x00C4u: {
+        if (!tt_mem_readable((const void *)lp, sizeof(WORD))) { *out_res = 0; return true; }
+        WORD cap = 0; memcpy(&cap, (const void *)lp, sizeof cap);
+        if (!cap) { *out_res = 0; return true; }
+        if ((size_t)cap > CWP_BUF_SZ / text_csz) return false;
+        text_cap = cap; sz = text_cap * text_csz; if (sz < sizeof(WORD)) sz = sizeof(WORD);
+        copy_out = is_emline = true; break;
+    }
+    case 0x0148u: case 0x0189u: is_lbtext = true; break;
+    default: return false;
+    }
+
+    HWND h = w->hwnd;
+    bool was_gone = w->destroyed;
+    alignas(16) uint8_t buf[CWP_BUF_SZ];
+    alignas(16) uint8_t clean[CWP_BUF_SZ];
+    WPARAM eff_wp = wp;
+    LPARAM eff_lp = lp;
+    DWORD wp_tmp = 0, lp_tmp = 0;
+    size_t lb_max_chars = 0;
+    bool lb_ownerdraw_bin = false;
+
+    if (is_getsel) {
+        if (wp && tt_mem_readable((const void *)wp, sizeof(DWORD))) memcpy(&wp_tmp, (const void *)wp, sizeof(DWORD));
+        if (lp && tt_mem_readable((const void *)lp, sizeof(DWORD))) memcpy(&lp_tmp, (const void *)lp, sizeof(DWORD));
+        eff_wp = (WPARAM)&wp_tmp;
+        sz = sizeof(DWORD);
+        memcpy(buf, &lp_tmp, sz);
+        memcpy(clean, &lp_tmp, sz);
+        eff_lp = lp ? (LPARAM)buf : 0;
+    } else if (is_copydata) {
+        if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { *out_res = 0; return true; }
+        COPYDATASTRUCT_ cds{}; memcpy(&cds, (const void *)lp, sizeof cds);
+        size_t extra = (cds.lpData && cds.cbData) ? (size_t)cds.cbData : 1u;
+        if (extra > sizeof(buf) - sizeof(COPYDATASTRUCT_)) return false;
+        if (cds.lpData && cds.cbData && !tt_mem_readable(cds.lpData, cds.cbData)) { *out_res = 0; return true; }
+        sz = sizeof(COPYDATASTRUCT_) + extra;
+        memset(buf, 0, sz);
+        if (cds.lpData) {
+            if (cds.cbData) memcpy(buf + sizeof(COPYDATASTRUCT_), cds.lpData, cds.cbData);
+            cds.lpData = buf + sizeof(COPYDATASTRUCT_);
+        }
+        memcpy(buf, &cds, sizeof cds);
+        memcpy(clean, buf, sz);
+        eff_lp = (LPARAM)buf;
+    } else if (is_lbtext) {
+        DWORD st = w->style;
+        lb_ownerdraw_bin = (st & 0x30u) && !(st & (m == 0x0148u ? 0x200u : 0x40u));
+        if (lb_ownerdraw_bin) {
+            sz = sizeof(ULONG_PTR);
+            memset(buf, 0, sz); memset(clean, 0, sz);
+            eff_lp = (LPARAM)buf;
+        } else {
+            UINT len_msg = (m == 0x0148u) ? 0x0149u : 0x018Au;
+            LRESULT len = call_wndproc_from_nohook(w, len_msg, wp, 0, !ansi, slot);
+            if (w->destroyed && !was_gone) { *out_res = 0; return true; }
+            if (len < 0) len = 0;
+            if (len > 1024) return false;
+            lb_max_chars = (size_t)len + 1u;
+            sz = lb_max_chars * text_csz;
+            if (sz < 2048u) sz = 2048u;
+            memset(buf, 0, sz); memset(clean, 0, sz);
+            eff_lp = (LPARAM)buf;
+        }
+    } else {
+        if (copy_in && !tt_mem_readable((const void *)lp, sz)) { *out_res = 0; return true; }
+        if (copy_out && !tt_mem_writable((void *)lp, sz)) { *out_res = 0; return true; }
+        memset(buf, 0, sz);
+        if (copy_in) memcpy(buf, (const void *)lp, sz);
+        if (is_emline) { WORD cap = (WORD)text_cap; memcpy(buf, &cap, sizeof cap); }
+        if (is_cbi && sizeof(void *) == 4) { DWORD cbs = (DWORD)sz; memcpy(buf, &cbs, sizeof cbs); }
+        memcpy(clean, buf, sz);
+        eff_lp = (LPARAM)buf;
+    }
+
+    auto restore_buf = [&]() {
+        memcpy(buf, clean, sz);
+        if (is_copydata && sz >= sizeof(COPYDATASTRUCT_)) {
+            COPYDATASTRUCT_ *cds = (COPYDATASTRUCT_ *)buf;
+            if (cds->lpData) cds->lpData = buf + sizeof(COPYDATASTRUCT_);
+        }
+    };
+
+    if (hooked(WH_CALLWNDPROC_)) {
+        CWPSTRUCT_ c = { eff_lp, eff_wp, m, h };
+        call_hooks_cwp(WH_CALLWNDPROC_, 0 /* HC_ACTION */, !same_thread, (LPARAM)&c, !ansi,
+                       eff_lp == (LPARAM)buf ? clean : nullptr, eff_lp == (LPARAM)buf ? sz : 0, is_copydata);
+        if (w->destroyed && !was_gone) { *out_res = 0; return true; }
+        if (eff_lp == (LPARAM)buf) restore_buf();
+    }
+
+    LRESULT r = call_wndproc_from_nohook(w, m, eff_wp, eff_lp, !ansi, slot);
+
+    if (is_getsel) {
+        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) memcpy((void *)wp, &wp_tmp, sizeof(DWORD));
+        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) memcpy((void *)lp, buf, sizeof(DWORD));
+        memcpy(clean, buf, sz);
+    } else if (is_lbtext) {
+        if (lb_ownerdraw_bin) {
+            if (r >= 0 && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) memcpy((void *)lp, buf, sizeof(ULONG_PTR));
+            memcpy(clean, buf, sz);
+        } else {
+            if (r >= 0) {
+                size_t n = 0;
+                if (ansi) { while (n < lb_max_chars && buf[n]) n++; }
+                else { const WCHAR *wb = (const WCHAR *)buf; while (n < lb_max_chars && wb[n]) n++; }
+                size_t copy_chars = n < lb_max_chars ? n + 1u : lb_max_chars;
+                if (tt_mem_writable((void *)lp, copy_chars * text_csz)) memcpy((void *)lp, buf, copy_chars * text_csz);
+                if (r > (LRESULT)copy_chars) r = (LRESULT)copy_chars;
+            }
+            /* Win11 WH_CALLWNDPROCRET for CB_GETLBTEXT/LB_GETTEXT sees a zeroed 2048-byte buffer (win32u.c:2191). */
+            restore_buf();
+        }
+    } else if (is_gettext) {
+        if (m == 0x000Du && r <= 0) {
+            memset((void *)lp, 0, text_csz);
+        } else {
+            size_t n = 0;
+            if (ansi) { while (n < text_cap && buf[n]) n++; }
+            else { const WCHAR *wb = (const WCHAR *)buf; while (n < text_cap && wb[n]) n++; }
+            size_t copy_chars = n < text_cap ? n + 1u : text_cap;
+            memcpy((void *)lp, buf, copy_chars * text_csz);
+        }
+        memcpy(clean, buf, sz);
+    } else if (is_emline) {
+        size_t n = 0;
+        if (ansi) { while (n < text_cap && buf[n]) n++; }
+        else { const WCHAR *wb = (const WCHAR *)buf; while (n < text_cap && wb[n]) n++; }
+        size_t copy_chars = n < text_cap ? n + 1u : text_cap;
+        memcpy((void *)lp, buf, copy_chars * text_csz);
+        memcpy(clean, buf, sz);
+    } else if (is_selitems) {
+        if (r > 0) {
+            size_t cnt = (size_t)r < (size_t)wp ? (size_t)r : (size_t)wp;
+            memcpy((void *)lp, buf, cnt * sizeof(UINT32));
+        }
+        memcpy(clean, buf, sz);
+    } else if (copy_out) {
+        if (is_cbi && sizeof(void *) == 4) { DWORD cbs = (DWORD)sz; memcpy(buf, &cbs, sizeof cbs); }
+        memcpy((void *)lp, buf, sz);
+        memcpy(clean, buf, sz);
+    } else {
+        /* In-only messages (WM_GETDLGCODE, WM_MDICREATE, etc.): WH_CALLWNDPROCRET sees clean input even if wndproc poisoned buf. */
+        restore_buf();
+    }
+
+    if (hooked(WH_CALLWNDPROCRET_) && (same_thread || !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */))) {
+        CWPRETSTRUCT_ c = { r, eff_lp, eff_wp, m, h };
+        call_hooks_cwp(WH_CALLWNDPROCRET_, 0, !same_thread, (LPARAM)&c, !ansi,
+                       eff_lp == (LPARAM)buf ? clean : nullptr, eff_lp == (LPARAM)buf ? sz : 0, is_copydata);
+    }
+    *out_res = r;
+    return true;
+}
+
+static bool thread_sent_hooked(tt_thread *me)
+{
+    pthread_mutex_lock(&hook_lock);
+    bool any = false;
+    for (tt_hook *h = hook_list; h; h = h->next) {
+        if (!h->dead && (h->id == WH_CALLWNDPROC_ || h->id == WH_CALLWNDPROCRET_) &&
+            (!h->target || h->target == me)) { any = true; break; }
+    }
+    pthread_mutex_unlock(&hook_lock);
+    return any;
+}
 __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
 {
+    if (from && sent_hooked() && thread_sent_hooked(tt_ensure_thread())) {
+        LRESULT mr = 0;
+        if (cwp_marshal_call(w, m, wp, lp, from, slot, same_thread, &mr)) return mr;
+    }
     HWND h = w->hwnd;
     bool was_gone = w->destroyed;
     if (hooked(WH_CALLWNDPROC_)) {

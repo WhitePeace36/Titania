@@ -257,6 +257,10 @@ static inline void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
     }
     *x = ox; *y = oy;
 }
+static WINAPI __attribute__((noinline, cold)) void window_dpi_scale_rect_cold(const tt_window *w, RECT *rc, BOOL screen_coords)
+{
+    window_dpi_scale_rect(w, rc, screen_coords != 0);
+}
 static WINAPI TT_NOSP BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
     tt_window *w = tt_window_get(h);
@@ -272,6 +276,8 @@ static WINAPI TT_NOSP BOOL tt_GetWindowRect(HWND h, RECT *r)
             rc.left += x; rc.top += y; rc.right += x; rc.bottom += y;
         }
     }
+    if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+        window_dpi_scale_rect_cold(w, &rc, TRUE);
     *r = rc;
     return TRUE;
 }
@@ -295,7 +301,10 @@ static WINAPI TT_NOSP BOOL tt_GetClientRect(HWND h, RECT *r)
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return get_client_rect_cold(h, r);
     if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
-    *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    RECT rc = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
+        window_dpi_scale_rect_cold(w, &rc, FALSE);
+    *r = rc;
     return TRUE;
 }
 /* a child whose parent is another process's window (embedded): that parent's client origin on the screen,
@@ -1168,20 +1177,31 @@ void tt_window_painted(void) { paint_seq++; }
 static void update_now(tt_window *w, UINT f, int depth)
 {
     if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
+    HWND hwnd = w->hwnd;
     if (f & RDW_UPDATENOW_) {
-        if (w->needs_paint) send_notify(w->hwnd, WM_PAINT, 0, 0);
-        else if (w->needs_ncpaint) { w->needs_ncpaint = false; send_notify(w->hwnd, 0x0085 /* WM_NCPAINT */, 1, 0); }
-    } else if (f & RDW_ERASENOW_) {
-        if (w->needs_ncpaint) { w->needs_ncpaint = false; send_notify(w->hwnd, 0x0085, 1, 0); }
+        if (w->needs_paint) send_notify(hwnd, WM_PAINT, 0, 0);
+        w = tt_window_get(hwnd);
+        if (!w) return;
+    }
+    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) {
+        if (w->needs_ncpaint) {
+            w->needs_ncpaint = false;
+            send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
+            w = tt_window_get(hwnd);
+            if (!w) return;
+        }
         if (w->erase_pending && w->thread == tt_ensure_thread()) {
-            /* the background of the update region, which stays invalid for the WM_PAINT */
             typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
             static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
             w->erase_pending = false;
-            if (HDC dc = gdcex(w->hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
-                if (send_message(w->hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) w->erase_pending = true;   /* not erased: BeginPaint says fErase */
-                rdc(w->hwnd, dc);
+            if (HDC dc = gdcex(hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
+                if (send_message(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) {
+                    if (tt_window *w2 = tt_window_get(hwnd)) w2->erase_pending = true;
+                }
+                rdc(hwnd, dc);
             }
+            w = tt_window_get(hwnd);
+            if (!w) return;
         }
     }
     if (f & RDW_NOCHILDREN_) return;
