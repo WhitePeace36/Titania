@@ -14,6 +14,7 @@
 #include "user.h"
 #include "com.h"
 #include "nls.h"
+#include "controls_ref.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -926,15 +927,6 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         char tmp[32];
         int n = fmt_ip(tmp, sizeof(tmp));
         size_t cp = std::min((size_t)std::max(0, n), (size_t)wp - 1);
-        typedef BOOL (WINAPI *iwu_t)(HWND);
-        auto pIwu = u32<iwu_t>("IsWindowUnicode");
-        if (pIwu && !pIwu(h)) {
-            char *dst = (char *)lp;
-            if (!tt_mem_writable(dst, cp + 1)) return 0;
-            if (cp) memcpy(dst, tmp, cp);
-            dst[cp] = 0;
-            return (LRESULT)cp;
-        }
         WCHAR *dst = (WCHAR *)lp;
         if (!tt_mem_writable(dst, (cp + 1) * sizeof(WCHAR))) return 0;
         for (size_t i = 0; i < cp; i++) dst[i] = (WCHAR)(unsigned char)tmp[i];
@@ -1225,19 +1217,6 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000D: /* WM_GETTEXT */ {
         if (!lp || wp == 0) return 0;
         std::u16string s = dt_format_text(h, st);
-        typedef BOOL (WINAPI *iwu_t)(HWND);
-        auto pIwu = u32<iwu_t>("IsWindowUnicode");
-        if (pIwu && !pIwu(h)) {
-            char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
-            size_t len = a ? strlen(a) : 0;
-            size_t cp = std::min(len, (size_t)wp - 1);
-            char *dst = (char *)lp;
-            if (!tt_mem_writable(dst, cp + 1)) { free(a); return 0; }
-            if (cp) memcpy(dst, a, cp);
-            dst[cp] = 0;
-            free(a);
-            return (LRESULT)cp;
-        }
         size_t cp = std::min(s.size(), (size_t)wp - 1);
         WCHAR *dst = (WCHAR *)lp;
         if (!tt_mem_writable(dst, (cp + 1) * sizeof(WCHAR))) return 0;
@@ -1247,14 +1226,6 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x000E: /* WM_GETTEXTLENGTH */ {
         std::u16string s = dt_format_text(h, st);
-        typedef BOOL (WINAPI *iwu_t)(HWND);
-        auto pIwu = u32<iwu_t>("IsWindowUnicode");
-        if (pIwu && !pIwu(h)) {
-            char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
-            LRESULT r = a ? (LRESULT)strlen(a) : 0;
-            free(a);
-            return r;
-        }
         return (LRESULT)s.size();
     }
     case 0x0030: /* WM_SETFONT */
@@ -1417,6 +1388,439 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_datetime, (void *)datetime_proc)
 static WNDPROC_ tt_datetime_proc(void) { return datetime_proc; }
 
+/* ---- ComboBoxEx32 ---- */
+namespace {
+struct COMBOBOXEXITEM_ {
+    UINT mask;
+    INT_PTR iItem;
+    void *pszText;
+    int cchTextMax;
+    int iImage;
+    int iSelectedImage;
+    int iOverlay;
+    int iIndent;
+    LPARAM lParam;
+};
+static_assert(sizeof(COMBOBOXEXITEM_) == (TT_64 ? 56 : 36), "COMBOBOXEXITEM ABI");
+struct NMCOMBOBOXEX_ { PNMHDR_ hdr; COMBOBOXEXITEM_ ceItem; };
+struct NMCBEENDEDITA_ { PNMHDR_ hdr; BOOL fChanged; int iNewSelection; char szText[260]; int iWhy; };
+struct NMCBEENDEDITW_ { PNMHDR_ hdr; BOOL fChanged; int iNewSelection; WCHAR szText[260]; int iWhy; };
+struct CBE_WINDOWPOS_ { HWND hwnd, after; int x, y, cx, cy; UINT flags; };
+
+enum {
+    CBEIF_TEXT_ = 1, CBEIF_IMAGE_ = 2, CBEIF_SELECTEDIMAGE_ = 4, CBEIF_OVERLAY_ = 8,
+    CBEIF_INDENT_ = 0x10, CBEIF_LPARAM_ = 0x20, CBEIF_DI_SETITEM_ = 0x10000000
+};
+struct comboex_item {
+    std::u16string text;
+    bool has_text = false, text_cb = false;
+    int image = 0, sel_image = 0, overlay = 0, indent = 0;
+    LPARAM lparam = 0;
+};
+struct comboex_state : tt::ctl_base {
+    HWND hwnd = nullptr, parent = nullptr, combo = nullptr, edit = nullptr;
+    HANDLE himl = nullptr;
+    DWORD style = 0, ex_style = 0;
+    bool unicode = false, edit_changed = false;
+    int closed_h = 24;
+    comboex_item edit_item;
+    std::vector<comboex_item> items;
+};
+static pthread_mutex_t comboex_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, comboex_state *> comboex_map;
+
+static tt::CtlRef<comboex_state> comboex_pin(HWND h)
+{
+    pthread_mutex_lock(&comboex_lock);
+    auto it = comboex_map.find(h);
+    tt::CtlRef<comboex_state> ref(it != comboex_map.end() ? it->second : nullptr);
+    pthread_mutex_unlock(&comboex_lock);
+    return ref;
+}
+static LRESULT WINAPI comboex_child_sub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+    typedef LRESULT (WINAPI *dsp_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *slot_;
+    auto dsp = (dsp_t)tt_cached_builtin(&slot_, "comctl32", "DefSubclassProc");
+    return dsp ? dsp(h, m, wp, lp) : 0;
+}
+static void comboex_send_endedit(comboex_state *s, int sel, int why)
+{
+    if (!s->parent) return;
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef int (WINAPI *gci_t)(HWND);
+    auto pSm = u32<sm_t>("SendMessageW");
+    auto pId = u32<gci_t>("GetDlgCtrlID");
+    if (!pSm) return;
+    std::u16string txt;
+    if (sel >= 0 && sel < (int)s->items.size() && s->items[(size_t)sel].has_text)
+        txt = s->items[(size_t)sel].text;
+    else if (s->edit) {
+        WCHAR buf[260] = {};
+        int n = (int)pSm(s->edit, 0x000D /* WM_GETTEXT */, 260, (LPARAM)buf);
+        if (n > 0) txt.assign((const char16_t *)buf, (size_t)n);
+    }
+    UINT_PTR id = pId ? (UINT_PTR)pId(s->hwnd) : 0;
+    if (s->unicode) {
+        NMCBEENDEDITW_ nm = {};
+        nm.hdr = { s->hwnd, id, (UINT)-806 /* CBEN_ENDEDITW */ };
+        nm.fChanged = TRUE; nm.iNewSelection = sel; nm.iWhy = why;
+        size_t n = std::min<size_t>(txt.size(), 259);
+        if (n) memcpy(nm.szText, txt.data(), n * sizeof(WCHAR));
+        nm.szText[n] = 0;
+        pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+    } else {
+        NMCBEENDEDITA_ nm = {};
+        nm.hdr = { s->hwnd, id, (UINT)-805 /* CBEN_ENDEDITA */ };
+        nm.fChanged = TRUE; nm.iNewSelection = sel; nm.iWhy = why;
+        if (!txt.empty()) {
+            tt::A8 a((const WCHAR *)txt.c_str());
+            size_t n = std::min<size_t>(strlen(a.c_str()), 259);
+            memcpy(nm.szText, a.c_str(), n);
+            nm.szText[n] = 0;
+        }
+        pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+    }
+}
+static std::u16string cbe_text_in(const void *p, bool ansi, bool *is_cb, bool *has)
+{
+    *is_cb = false; *has = false;
+    if (!p) return {};
+    if (p == (const void *)(LONG_PTR)-1) { *is_cb = true; *has = true; return {}; }
+    *has = true;
+    if (!ansi) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &len)) { *has = false; return {}; }
+        return std::u16string((const char16_t *)p, len);
+    }
+    size_t len = 0;
+    if (!tt_safe_cstrnlen((const char *)p, 65536, &len)) { *has = false; return {}; }
+    tt::A16 w((const char *)p);
+    return std::u16string((const char16_t *)w.c_str());
+}
+static void cbe_text_out(const std::u16string &s, void *buf, int cap, bool ansi)
+{
+    if (!buf || cap <= 0) return;
+    if (!ansi) {
+        size_t n = std::min<size_t>(s.size(), (size_t)(cap - 1));
+        if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return;
+        if (n) memcpy(buf, s.data(), n * sizeof(WCHAR));
+        ((WCHAR *)buf)[n] = 0;
+    } else {
+        tt::A8 a((const WCHAR *)s.c_str());
+        size_t n = std::min<size_t>(strlen(a.c_str()), (size_t)(cap - 1));
+        if (!tt_mem_writable(buf, n + 1)) return;
+        if (n) memcpy(buf, a.c_str(), n);
+        ((char *)buf)[n] = 0;
+    }
+}
+static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    typedef BOOL (WINAPI *gr_t)(HWND, RECT *);
+    typedef HWND (WINAPI *sf_t)(HWND);
+    typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
+    typedef BOOL (WINAPI *ss_t)(HWND, void *, UINT_PTR, DWORD_PTR);
+    typedef int (WINAPI *gci_t)(HWND);
+    auto pSm = u32<sm_t>("SendMessageW");
+    auto pSmA = u32<sm_t>("SendMessageA");
+    auto pDwp = u32<dwp_t>("DefWindowProcW");
+    auto pSwp = u32<swp_t>("SetWindowPos");
+    auto pGwr = u32<gr_t>("GetWindowRect");
+    auto pGcr = u32<gr_t>("GetClientRect");
+    auto pSf = u32<sf_t>("SetFocus");
+    auto pCw = u32<cw_t>("CreateWindowExW");
+    auto pId = u32<gci_t>("GetDlgCtrlID");
+    if (m == 0x0081 /* WM_NCCREATE */) {
+        struct CS_ { void *p; HINSTANCE i; HMENU m; HWND par; int cy, cx, y, x; LONG st; const void *n, *c; DWORD ex; };
+        const CS_ *cs = (const CS_ *)lp;
+        auto *ns = new (std::nothrow) comboex_state();
+        if (!ns) return FALSE;
+        ns->hwnd = h; ns->parent = cs ? cs->par : nullptr; ns->style = cs ? (DWORD)cs->st : 0;
+        pthread_mutex_lock(&comboex_lock); comboex_map[h] = ns; pthread_mutex_unlock(&comboex_lock);
+        return pDwp ? pDwp(h, m, wp, lp) : TRUE;
+    }
+    tt::CtlRef<comboex_state> sref = comboex_pin(h);
+    comboex_state *s = sref.get();
+    if (!s) return pDwp ? pDwp(h, m, wp, lp) : 0;
+    bool ansi = false;
+    switch (m) {
+    case 0x0001 /* WM_CREATE */: {
+        struct CS_ { void *p; HINSTANCE i; HMENU m; HWND par; int cy, cx, y, x; LONG st; const void *n, *c; DWORD ex; };
+        const CS_ *cs = (const CS_ *)lp;
+        if (s->parent && pSm) {
+            LRESULT nf = pSm(s->parent, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */);
+            if (s->dead) return -1;
+            s->unicode = (nf == 2);
+        }
+        DWORD cbs = s->style & 3u;
+        if (!cbs) cbs = 2 /* CBS_DROPDOWN */;
+        DWORD cstyle = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u /* WS_CLIPSIBLINGS */ | 0x02000000u /* WS_CLIPCHILDREN */
+                     | 0x0010u /* CBS_OWNERDRAWFIXED */ | (cbs == 1u ? 1u : 3u /* CBS_DROPDOWNLIST */)
+                     | (s->style & 0x00000CC0u /* CBS_AUTOHSCROLL | CBS_OEMCONVERT | CBS_NOINTEGRALHEIGHT | CBS_DISABLENOSCROLL */);
+        int cw = cs ? cs->cx : 100, ch = cs ? cs->cy : 100;
+        if (pCw) {
+            s->combo = pCw(0, (const WCHAR *)u"ComboBox", nullptr, cstyle, 0, 0, cw, ch, h, (HMENU)1000, cs ? cs->i : nullptr, nullptr);
+            if (s->dead) return -1;
+            if (cbs != 3u && s->combo) {
+                RECT rc = {}; if (pGcr) pGcr(s->combo, &rc);
+                int ew = (rc.right - rc.left) > 24 ? (rc.right - rc.left) - 22 : 10;
+                int eh = (rc.bottom - rc.top) > 6 ? (rc.bottom - rc.top) - 6 : 16;
+                s->edit = pCw(0, (const WCHAR *)u"Edit", nullptr, 0x40000000u | 0x10000000u | 0x80u /* ES_AUTOHSCROLL */,
+                              3, 3, ew, eh, s->combo, (HMENU)1001, cs ? cs->i : nullptr, nullptr);
+                if (s->dead) return -1;
+            }
+        }
+        static void *ss_slot_;
+        auto pSs = (ss_t)tt_cached_builtin(&ss_slot_, "comctl32", "SetWindowSubclass");
+        if (pSs) {
+            if (s->combo) pSs(s->combo, (void *)comboex_child_sub, 1, (DWORD_PTR)h);
+            if (s->edit) pSs(s->edit, (void *)comboex_child_sub, 1, (DWORD_PTR)h);
+        }
+        RECT wr = {};
+        if (s->combo && pGwr && pGwr(s->combo, &wr) && wr.bottom > wr.top) s->closed_h = wr.bottom - wr.top;
+        if (cbs != 1u && pSwp) pSwp(h, nullptr, 0, 0, cw, s->closed_h, 0x0016 /* SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE */);
+        return s->dead ? -1 : 0;
+    }
+    case 0x0082 /* WM_NCDESTROY */: {
+        comboex_state *old = nullptr;
+        pthread_mutex_lock(&comboex_lock);
+        auto it = comboex_map.find(h);
+        if (it != comboex_map.end()) { old = it->second; old->dead = true; comboex_map.erase(it); }
+        pthread_mutex_unlock(&comboex_lock);
+        if (old) tt::ctl_release(old);
+        return pDwp ? pDwp(h, m, wp, lp) : 0;
+    }
+    case 0x0046 /* WM_WINDOWPOSCHANGING */: {
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(CBE_WINDOWPOS_))) return 0;
+        CBE_WINDOWPOS_ *p = (CBE_WINDOWPOS_ *)lp;
+        if (!(p->flags & 1 /* SWP_NOSIZE */) && (s->style & 3u) != 1u && s->closed_h > 0)
+            p->cy = s->closed_h;
+        return 0;
+    }
+    case 0x0005 /* WM_SIZE */: {
+        int w = (short)(lp & 0xFFFF);
+        if (s->combo && pSwp) pSwp(s->combo, nullptr, 0, 0, w, s->closed_h, 0x0016);
+        if (!s->dead && s->edit && pSwp) pSwp(s->edit, nullptr, 3, 3, w > 24 ? w - 24 : 10, s->closed_h > 6 ? s->closed_h - 6 : 16, 0x0016);
+        return 0;
+    }
+    case 0x0007 /* WM_SETFOCUS */:
+        if (pSf) pSf(s->edit ? s->edit : s->combo);
+        return 0;
+    case 0x0111 /* WM_COMMAND */: {
+        HWND from = (HWND)lp;
+        WORD code = (WORD)((wp >> 16) & 0xFFFF);
+        if (from == s->combo) {
+            int sel = (s->combo && pSm) ? (int)pSm(s->combo, 0x0147 /* CB_GETCURSEL */, 0, 0) : -1;
+            if (s->dead) return 0;
+            if (code == 1 /* CBN_SELCHANGE */ || code == 9 /* CBN_SELENDOK */ || code == 8 /* CBN_CLOSEUP */) {
+                if (s->edit && sel >= 0 && sel < (int)s->items.size() && pSm) {
+                    std::u16string txt = s->items[(size_t)sel].has_text ? s->items[(size_t)sel].text : std::u16string();
+                    pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(const WCHAR *)txt.c_str());
+                    if (s->dead) return 0;
+                }
+                if (code == 8 /* CBN_CLOSEUP */) {
+                    if (s->edit && pSf) pSf(s->edit);
+                    if (s->dead) return 0;
+                    comboex_send_endedit(s, sel, 4 /* CBENF_DROPDOWN */);
+                    if (s->dead) return 0;
+                }
+            }
+            if (s->parent && pSm) {
+                UINT_PTR id = pId ? (UINT_PTR)pId(h) : 0;
+                pSm(s->parent, 0x0111, (WPARAM)((id & 0xFFFF) | ((DWORD)code << 16)), (LPARAM)h);
+            }
+        }
+        return 0;
+    }
+    case 0x0401 /* CBEM_INSERTITEMA */: ansi = true; [[fallthrough]];
+    case 0x040B /* CBEM_INSERTITEMW */: {
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(COMBOBOXEXITEM_))) return -1;
+        COMBOBOXEXITEM_ ci = {}; memcpy(&ci, (const void *)lp, sizeof ci);
+        int n = (int)s->items.size();
+        int idx = (int)ci.iItem;
+        if (idx == -1) idx = n;
+        if (idx < 0 || idx > n) return -1;
+        comboex_item it;
+        if (ci.mask & CBEIF_TEXT_) it.text = cbe_text_in(ci.pszText, ansi, &it.text_cb, &it.has_text);
+        if (ci.mask & CBEIF_IMAGE_) it.image = ci.iImage;
+        if (ci.mask & CBEIF_SELECTEDIMAGE_) it.sel_image = ci.iSelectedImage;
+        if (ci.mask & CBEIF_OVERLAY_) it.overlay = ci.iOverlay;
+        if (ci.mask & CBEIF_INDENT_) it.indent = ci.iIndent;
+        if (ci.mask & CBEIF_LPARAM_) it.lparam = ci.lParam;
+        s->items.insert(s->items.begin() + idx, it);
+        if (s->combo && pSm) pSm(s->combo, 0x014A /* CB_INSERTSTRING */, (WPARAM)idx, (LPARAM)it.lparam);
+        return s->dead ? -1 : idx;
+    }
+    case 0x0144 /* CBEM_DELETEITEM / CB_DELETESTRING */: {
+        int idx = (int)wp;
+        if (idx < 0 || idx >= (int)s->items.size()) return -1;
+        s->items.erase(s->items.begin() + idx);
+        if (s->combo && pSm) pSm(s->combo, 0x0144, (WPARAM)idx, 0);
+        return s->dead ? -1 : (LRESULT)s->items.size();
+    }
+    case 0x0404 /* CBEM_GETITEMA */: ansi = true; [[fallthrough]];
+    case 0x040D /* CBEM_GETITEMW */: {
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(COMBOBOXEXITEM_))) return FALSE;
+        COMBOBOXEXITEM_ ci = {}; memcpy(&ci, (const void *)lp, sizeof ci);
+        auto get_it = [&]() -> comboex_item * {
+            if (ci.iItem == -1) return &s->edit_item;
+            if (ci.iItem >= 0 && ci.iItem < (INT_PTR)s->items.size()) return &s->items[(size_t)ci.iItem];
+            return nullptr;
+        };
+        comboex_item *it = get_it();
+        if (!it) return FALSE;
+        UINT cb_mask = 0;
+        if ((ci.mask & CBEIF_TEXT_) && it->text_cb) cb_mask |= CBEIF_TEXT_;
+        if ((ci.mask & CBEIF_IMAGE_) && it->image == -1) cb_mask |= CBEIF_IMAGE_;
+        if ((ci.mask & CBEIF_SELECTEDIMAGE_) && it->sel_image == -1) cb_mask |= CBEIF_SELECTEDIMAGE_;
+        if ((ci.mask & CBEIF_OVERLAY_) && it->overlay == -1) cb_mask |= CBEIF_OVERLAY_;
+        if ((ci.mask & CBEIF_INDENT_) && it->indent == -1) cb_mask |= CBEIF_INDENT_;
+        if (cb_mask && s->parent && pSm) {
+            NMCOMBOBOXEX_ nm = {};
+            UINT_PTR id = pId ? (UINT_PTR)pId(h) : 0;
+            nm.hdr = { h, id, (UINT)(s->unicode ? -807 /* CBEN_GETDISPINFOW */ : -800 /* CBEN_GETDISPINFOA */) };
+            nm.ceItem.mask = cb_mask;
+            nm.ceItem.iItem = ci.iItem;
+            nm.ceItem.lParam = it->lparam;
+            nm.ceItem.iImage = it->image;
+            nm.ceItem.iSelectedImage = it->sel_image;
+            nm.ceItem.iOverlay = it->overlay;
+            nm.ceItem.iIndent = (it->indent == -1) ? 0 : it->indent;
+            WCHAR tbufW[260] = {}; char tbufA[260] = {};
+            if (cb_mask & CBEIF_TEXT_) {
+                nm.ceItem.pszText = s->unicode ? (void *)tbufW : (void *)tbufA;
+                nm.ceItem.cchTextMax = std::clamp(ci.cchTextMax, 0, 260);
+            }
+            pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+            if (s->dead) return FALSE;
+            it = get_it();
+            bool store = (nm.ceItem.mask & CBEIF_DI_SETITEM_) != 0;
+            if (cb_mask & CBEIF_TEXT_) {
+                bool dummy_cb = false, dummy_has = false;
+                std::u16string got = cbe_text_in(nm.ceItem.pszText, !s->unicode, &dummy_cb, &dummy_has);
+                if (store && it) { it->text = got; it->text_cb = false; it->has_text = dummy_has; }
+                if (ci.pszText && ci.cchTextMax > 0) cbe_text_out(got, ci.pszText, ci.cchTextMax, ansi);
+            }
+            if (cb_mask & CBEIF_IMAGE_) { ci.iImage = nm.ceItem.iImage; if (store && it) it->image = nm.ceItem.iImage; }
+            if (cb_mask & CBEIF_SELECTEDIMAGE_) { ci.iSelectedImage = nm.ceItem.iSelectedImage; if (store && it) it->sel_image = nm.ceItem.iSelectedImage; }
+            if (cb_mask & CBEIF_OVERLAY_) { ci.iOverlay = nm.ceItem.iOverlay; if (store && it) it->overlay = nm.ceItem.iOverlay; }
+            if (cb_mask & CBEIF_INDENT_) { ci.iIndent = nm.ceItem.iIndent; if (store && it) it->indent = nm.ceItem.iIndent; }
+            if (!it) { memcpy((void *)lp, &ci, sizeof ci); return TRUE; }
+        }
+        if ((ci.mask & CBEIF_TEXT_) && !(cb_mask & CBEIF_TEXT_)) {
+            if (!it->has_text || it->text.empty()) {
+                if (ci.pszText && ci.cchTextMax > 0) cbe_text_out(u"", ci.pszText, ci.cchTextMax, ansi);
+            } else if (ci.pszText && ci.cchTextMax > 0) {
+                cbe_text_out(it->text, ci.pszText, ci.cchTextMax, ansi);
+            }
+        }
+        if ((ci.mask & CBEIF_IMAGE_) && !(cb_mask & CBEIF_IMAGE_)) ci.iImage = it->image;
+        if ((ci.mask & CBEIF_SELECTEDIMAGE_) && !(cb_mask & CBEIF_SELECTEDIMAGE_)) ci.iSelectedImage = it->sel_image;
+        if ((ci.mask & CBEIF_OVERLAY_) && !(cb_mask & CBEIF_OVERLAY_)) ci.iOverlay = it->overlay;
+        if ((ci.mask & CBEIF_INDENT_) && !(cb_mask & CBEIF_INDENT_)) ci.iIndent = it->indent;
+        if (ci.mask & CBEIF_LPARAM_) ci.lParam = it->lparam;
+        memcpy((void *)lp, &ci, sizeof ci);
+        return TRUE;
+    }
+    case 0x0405 /* CBEM_SETITEMA */: ansi = true; [[fallthrough]];
+    case 0x040C /* CBEM_SETITEMW */: {
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(COMBOBOXEXITEM_))) return FALSE;
+        COMBOBOXEXITEM_ ci = {}; memcpy(&ci, (const void *)lp, sizeof ci);
+        auto get_it = [&]() -> comboex_item * {
+            if (ci.iItem == -1) return &s->edit_item;
+            if (ci.iItem >= 0 && ci.iItem < (INT_PTR)s->items.size()) return &s->items[(size_t)ci.iItem];
+            return nullptr;
+        };
+        comboex_item *it = get_it();
+        if (!it) return FALSE;
+        if (ci.mask & CBEIF_IMAGE_) it->image = ci.iImage;
+        if (ci.mask & CBEIF_SELECTEDIMAGE_) it->sel_image = ci.iSelectedImage;
+        if (ci.mask & CBEIF_OVERLAY_) it->overlay = ci.iOverlay;
+        if (ci.mask & CBEIF_INDENT_) it->indent = ci.iIndent;
+        if (ci.mask & CBEIF_LPARAM_) it->lparam = ci.lParam;
+        if (ci.mask & CBEIF_TEXT_) {
+            it->text = cbe_text_in(ci.pszText, ansi, &it->text_cb, &it->has_text);
+            if (ci.iItem == -1 && s->edit && pSm) {
+                std::u16string edit_txt = it->text;
+                if (ansi && pSmA) {
+                    tt::A8 a((const WCHAR *)edit_txt.c_str());
+                    pSmA(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)a.c_str());
+                } else {
+                    pSm(s->edit, 0x000C /* WM_SETTEXT */, 0, (LPARAM)(const WCHAR *)edit_txt.c_str());
+                }
+                if (s->dead) return TRUE;
+                if (s->edit) {
+                    pSm(s->edit, 0x00B1 /* EM_SETSEL */, 0, 0);
+                    if (!s->dead && s->edit) pSm(s->edit, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)-1);
+                }
+            }
+        }
+        return TRUE;
+    }
+    case 0x0402 /* CBEM_SETIMAGELIST */: { HANDLE o = s->himl; s->himl = (HANDLE)lp; return (LRESULT)o; }
+    case 0x0403 /* CBEM_GETIMAGELIST */: return (LRESULT)s->himl;
+    case 0x0406 /* CBEM_GETCOMBOCONTROL */: return (LRESULT)s->combo;
+    case 0x0407 /* CBEM_GETEDITCONTROL */: return (LRESULT)s->edit;
+    case 0x0408 /* CBEM_SETEXSTYLE */:
+    case 0x040E /* CBEM_SETEXTENDEDSTYLE */: {
+        DWORD o = s->ex_style, mask = wp ? (DWORD)wp : 0xFFFFFFFFu;
+        s->ex_style = (s->ex_style & ~mask) | ((DWORD)lp & mask);
+        return o;
+    }
+    case 0x0409 /* CBEM_GETEXTENDEDSTYLE */: return s->ex_style;
+    case 0x040A /* CBEM_HASEDITCHANGED */: return s->edit_changed;
+    case 0x2005 /* CBEM_SETUNICODEFORMAT */: { bool o = s->unicode; s->unicode = wp != 0; return o; }
+    case 0x2006 /* CBEM_GETUNICODEFORMAT */: return s->unicode;
+    case 0x0148 /* CB_GETLBTEXT */: {
+        int idx = (int)wp;
+        if (idx < 0 || idx >= (int)s->items.size() || !lp) return -1;
+        const auto &it = s->items[(size_t)idx];
+        tt_window *w = tt_window_get(h);
+        bool is_u = !w || w->unicode;
+        if (!it.has_text || it.text.empty()) {
+            if (!tt_mem_writable((void *)lp, is_u ? sizeof(WCHAR) : 1)) return -1;
+            if (is_u) *(WCHAR *)lp = 0; else *(char *)lp = 0;
+            return 0;
+        }
+        if (is_u) {
+            if (!tt_mem_writable((void *)lp, (it.text.size() + 1) * sizeof(WCHAR))) return -1;
+            memcpy((void *)lp, it.text.data(), it.text.size() * sizeof(WCHAR));
+            ((WCHAR *)lp)[it.text.size()] = 0;
+            return (LRESULT)it.text.size();
+        }
+        tt::A8 a((const WCHAR *)it.text.c_str());
+        size_t len = strlen(a.c_str());
+        if (!tt_mem_writable((void *)lp, len + 1)) return -1;
+        memcpy((void *)lp, a.c_str(), len + 1);
+        return (LRESULT)len;
+    }
+    case 0x0149 /* CB_GETLBTEXTLEN */: {
+        int idx = (int)wp;
+        if (idx < 0 || idx >= (int)s->items.size()) return -1;
+        const auto &it = s->items[(size_t)idx];
+        if (!it.has_text || it.text.empty()) return 0;
+        tt_window *w = tt_window_get(h);
+        if (!w || w->unicode) return (LRESULT)it.text.size();
+        tt::A8 a((const WCHAR *)it.text.c_str());
+        return (LRESULT)strlen(a.c_str());
+    }
+    case 0x014B /* CB_RESETCONTENT */:
+        s->items.clear();
+        return s->combo && pSm ? pSm(s->combo, m, wp, lp) : TRUE;
+    default:
+        if ((m >= 0x0140 && m <= 0x0165) || m == 0x1701 || m == 0x1702)
+            return s->combo && pSm ? pSm(s->combo, m, wp, lp) : 0;
+        break;
+    }
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+}
+TT_IMAGE_PROCS("comctl32", wndproc_comboex, (void *)comboex_proc)
+static WNDPROC_ tt_comboex_proc(void) { return comboex_proc; }
+
 static void register_classes(void)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
@@ -1435,6 +1839,7 @@ static void register_classes(void)
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
         { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc }, { "SysPager", tt_pager_proc },
         { "ReBarWindow32", tt_rebar_proc }, { "SysIPAddress32", tt_ipaddress_proc }, { "SysDateTimePick32", tt_datetime_proc },
+        { "ComboBoxEx32", tt_comboex_proc },
     };
     for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) {
         const char *n = class_names[i];

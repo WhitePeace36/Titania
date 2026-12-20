@@ -42,6 +42,7 @@ inline void invalidate(HWND h) { UI("user32", InvalidateRect, BOOL (WINAPI *)(HW
 inline void client_rect(HWND h, RECT *r) { UI("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *)); *r = {}; GetClientRect_(h, r); }
 inline DWORD style_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->style : 0; }
 inline HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->parent : nullptr; }
+inline HWND notify_target(HWND h) { tt_window *w = tt_window_get(h); return !w ? nullptr : w->parent ? w->parent : (w->owner && tt_window_get(w->owner) ? w->owner : nullptr); }
 inline UINT id_of(HWND h) { tt_window *w = tt_window_get(h); return w ? (UINT)w->id : 0; }
 inline bool enabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
 inline bool key_down(int vk) { UI("user32", GetKeyState, SHORT (WINAPI *)(int)); return GetKeyState_(vk) < 0; }
@@ -71,7 +72,7 @@ inline std::u16string window_text(HWND h) { tt_window *w = tt_window_get(h); ret
 inline LRESULT notify(HWND h, NMHDR_ *nm, UINT code)
 {
     nm->hwndFrom = h; nm->idFrom = id_of(h); nm->code = code;
-    HWND p = parent_of(h);
+    HWND p = notify_target(h);
     return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
 }
 
@@ -162,7 +163,7 @@ inline bool ci_prefix(const std::u16string &s, const std::u16string &p)
 /* the parent's character set for notifications (WM_NOTIFYFORMAT), asked once at creation */
 inline bool parent_unicode(HWND h)
 {
-    HWND p = parent_of(h);
+    HWND p = notify_target(h);
     if (!p) return true;
     LRESULT r = send(p, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */);
     if (r == 1 /* NFR_ANSI */) return false;
@@ -218,7 +219,7 @@ inline void invalidate_rect(HWND h, const RECT &r, bool erase = true) { UI("user
 inline bool win_alive(HWND h) { tt_window *w = tt_window_get(h); return w && !w->destroyed; }
 inline bool is_visible(HWND h) { tt_window *w = tt_window_get(h); return w && w->visible; }
 /* WM_COMMAND to the parent */
-inline void command(HWND h, UINT code) { HWND p = parent_of(h); if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(h), code), (LPARAM)h); }
+inline void command(HWND h, UINT code) { HWND p = notify_target(h); if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(h), code), (LPARAM)h); }
 /* the paint DC of WM_PAINT/WM_PRINTCLIENT: wParam's DC, or BeginPaint */
 template <class F> inline void paint_with(HWND h, WPARAM wp, F f) { if (wp) { f((HDC)wp); return; } painter p(h); if (p.dc) f(p.dc); }
 

@@ -590,20 +590,22 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     for (const auto &e : plain)
         if (!proc && !wcscmp_ci(sys_name, (const WCHAR *)e.name)) { proc = (WNDPROC)tt_DefWindowProcW; style = e.style; extra = e.extra; }
     if (proc) {
-        if (versioned_lookup) {
-            if (tt_class *sc = find_ver(sys_name, false); sc && copy->system) return sc;
-        }
         proc = dual_proc(proc, true);
         typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
         static void *lc_slot;
         auto pLoadCursorW = (lc_t)tt_cached_builtin(&lc_slot, "user32", "LoadCursorW");
         HCURSOR cur = pLoadCursorW ? pLoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)(!wcscmp_ci(sys_name, (const WCHAR *)u"Edit") ? 32513 : 32512)) : NULL;
-        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, cur, NULL, NULL, sys_name, NULL };
-        register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
         if (versioned_lookup) {
+            /* comctl32 v6 registers standard control classes (Button, Edit, ...) as versioned
+             * Unicode global classes (non-dual), so GetClassInfoExA returns a WNDPROC handle. */
+            WNDCLASSEXW wc = { sizeof wc, style | 0x4000u /* CS_GLOBALCLASS */, proc, 0, extra, NULL, NULL, cur, NULL, NULL, sys_name, NULL };
+            register_class(&wc, true, false, -1);
+            if (tt_class *vc = find_ver(ver, false)) return vc;
             tt_class *sc = find_ver(sys_name, false);
             return (sc && copy->system) ? sc : nullptr;
         }
+        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, cur, NULL, NULL, sys_name, NULL };
+        register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
     } else if (tt_comctl32_register(sys_name)) {
         ensure_actctx_module_loaded((const WCHAR *)u"comctl32.dll");
         if (versioned_lookup) {
@@ -621,7 +623,7 @@ tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicod
  * procedures on Windows), an application's procedure of the other kind is a procedure handle */
 static WNDPROC class_proc_for(const tt_class *c, bool want)
 {
-    if (!c->dual) return proc_for(c->proc, c->unicode, want);
+    if (!c->dual) return proc_for(c->proc, c->unicode, want, !c->system && c->global && c->unicode);
     WNDPROC p = dual_proc(c->proc, want);
     return p != c->proc ? p : proc_out(p);
 }

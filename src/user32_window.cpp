@@ -262,8 +262,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
     WNDPROC win_proc = cls_now.dual ? dual_proc(cls_now.proc, kind) : cls_now.proc;
-    /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good */
-    WCHAR *text = !title ? nullptr : unicode ? wcs_dup((const WCHAR *)title) : tt_acp2w((const char *)title, -1);   /* the ANSI code page */
+    /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good.
+     * ANSI resource-ordinal escape {0xFF, lo, hi} (used by Static SS_BITMAP/SS_ICON) maps to {0xFFFF, id, 0}. */
+    WCHAR *text = nullptr;
+    if (title) {
+        if (unicode) text = wcs_dup((const WCHAR *)title);
+        else if (WCHAR *ord = (WCHAR *)xl_ansi_ordinal(title, true)) text = ord;
+        else text = tt_acp2w((const char *)title, -1);   /* the ANSI code page */
+    }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)cls_now.wnd_extra + 8);
     tt_window *w = (tt_window *)calloc(1, sizeof *w);
     if (!extra || !w || (title && !text)) {
@@ -811,6 +817,12 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_DESTROY | ((DWORD)(WORD)w->id << 16)), (LPARAM)h);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
+    if (how == DESTROY_CALL && tt_is_child(w) && focus_within(h) && w->parent) {
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+            tt_SetFocus(w->parent);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
+    }
     overlay_uncover(w);
     {   /* children of other processes go with it: their threads destroy them (queued, as Windows' server does) */
         std::vector<HWND> xs; xchildren_of(h, xs);
@@ -1110,6 +1122,13 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                     cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ && !w->overlay && !w->wl_popup;   /* (those activate the next window) */
     if (show && !was && !(tt_is_child(w)) && activate && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
         HWND prev = active_hwnd;
+        if (prev && prev != h) {
+            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed && (!pw->thread || pw->thread == tt_ensure_thread())) {
+                call_wndproc(pw, WM_NCACTIVATE, FALSE, (LPARAM)h);
+                if (tt_window_get(prev) && !pw->destroyed) call_wndproc(pw, WM_ACTIVATE, 0, (LPARAM)h);
+                if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+            }
+        }
         set_active(w);
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
@@ -1525,14 +1544,23 @@ void collect_owned_windows(tt_window *owner, std::vector<HWND> &out)
     if (owner && !owner->destroyed) collect_owned_locked(owner, out);
     pthread_mutex_unlock(&win_lock);
 }
-void promote_topmost_owner(tt_window *ow, tt_window *topmost)
+bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
 {
+    bool moved = false;
     pthread_mutex_lock(&win_lock);
     if (ow && !ow->destroyed && topmost && !topmost->destroyed && !(ow->exstyle & 0x8u)) {
-        insert_below_locked(ow, topmost);
+        bool already_below = ow->zorder > topmost->zorder;
+        if (already_below) {
+            FOR_WINDOWS(c) {
+                if (c != ow && c != topmost && !c->destroyed && !c->parent && !tt_is_child(c) && !c->message_only &&
+                    c->zorder > topmost->zorder && c->zorder < ow->zorder) { already_below = false; break; }
+            }
+        }
+        if (!already_below) { insert_below_locked(ow, topmost); moved = true; }
         promoted_owners.insert(ow->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
+    return moved;
 }
 }
 static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0)

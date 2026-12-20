@@ -131,7 +131,8 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
     if (t == tt_comctl32_subclass_proc) return true;
     /* Only dual A/W system controls follow w->unicode; Unicode-registered runtime procs (comctl32 controls)
      * take the proc's own kind even when superclassed or installed on an ANSI window. */
-    return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w && w->cls && w->cls->dual ? w->unicode : unicode);
+    return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ ||
+           (w && w->cls ? (w->cls->dual ? w->unicode : (w->cls->system ? w->cls->unicode : (unicode || w->cls->unicode))) : unicode);
 }
 static WCHAR acp_char(const char *b, int n)
 {
@@ -257,16 +258,16 @@ bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
     return true;
 }
 /* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
-WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode)
+WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool force_handle)
 {
     /* Titania's own procedure is one image address for both kinds, never a handle: a program that asks VirtualQuery
      * about it expects a module. Deliberately not Windows to the letter: there most system classes have two
      * addresses (an A and a W procedure, each run as is), and a W-made EDIT read with the A API gives a 0xFFFFxxxx
      * handle. CallWindowProcA/W translate for the one address by the window's kind (runtime_takes_unicode). */
     WNDPROC out = proc_out(p);
-    /* SetWindowSubclass's master proc is always Unicode (installed with SetWindowLongPtrW): A callers
-     * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw comctl32 image thunk, matching Windows. */
-    if (!p || unicode == want_unicode || (out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
+    /* SetWindowSubclass's master proc and comctl32 v6 Unicode classes are always Unicode: A callers
+     * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw image thunk, matching Windows. */
+    if (!p || unicode == want_unicode || (!force_handle && out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
     pthread_mutex_lock(&proc_lock);
     int i = 0;
     while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;

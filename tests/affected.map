@@ -4945,3 +4945,18 @@ src/ntdll_obj.cpp         ^wave_1298_wait_monotonic\b
 tests/wave_1297_msxml_conformance.c ^wave_1297_msxml_conformance\b
 src/msxml.cpp             ^wave_1297_msxml_conformance\b
 src/p2_web_script_classes.cpp ^wave_1297_msxml_conformance\b
+# wave_1295_controls_parity: Win11 26100 comctl32/user32 tab, trackbar, button, combo/ComboBoxEx32, listbox parity
+tests/wave_1295_controls_parity.c ^wave_1295_controls_parity\b
+src/ui.h                  ^wave_1295_controls_parity\b
+src/tab.cpp               ^wave_1295_controls_parity\b
+src/trackbar.cpp          ^wave_1295_controls_parity\b
+src/stdctrls.cpp          ^wave_1295_controls_parity\b
+src/combobox.cpp          ^wave_1295_controls_parity\b
+src/comctl32.cpp          ^wave_1295_controls_parity\b
+src/controls.cpp          ^wave_1295_controls_parity\b
+src/user32_ui_ext.cpp     ^wave_1295_controls_parity\b
+src/user32.cpp            ^wave_1295_controls_parity\b
+src/user32_events.cpp     ^wave_1295_controls_parity\b
+src/user32_geom.cpp       ^wave_1295_controls_parity\b
+src/user32_window.cpp     ^wave_1295_controls_parity\b
+src/user32_xlate.cpp      ^wave_1295_controls_parity\b

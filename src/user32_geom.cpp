@@ -7,7 +7,7 @@ bool tt_menu_valid(HMENU h);
 extern const void *const tt_comctl32_subclass_proc;
 namespace tt_user32 {
 void collect_owned_windows(tt_window *owner, std::vector<HWND> &out);
-void promote_topmost_owner(tt_window *ow, tt_window *topmost);
+bool promote_topmost_owner(tt_window *ow, tt_window *topmost);
 }
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 extern "C" void tt_gdi_window_resized(HWND hwnd);
@@ -519,21 +519,34 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     bool moved = force_move || old.left != w->rect.left || old.top != w->rect.top;
-    HWND promote_owner = NULL;
+    std::vector<HWND> promoted_changed;
     if (!(flags & SWP_NOZORDER) && !(flags & 0x0200 /* SWP_NOOWNERZORDER */) && wp.hwndInsertAfter == (HWND)(LONG_PTR)-1 &&
         !w->parent && !tt_is_child(w) && !w->message_only && w->owner) {
-        tt_window *ow = tt_window_get(w->owner);
-        for (int d = 0; ow && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
-        if (ow && ow != w && !ow->destroyed) {
-            promote_owner = ow->hwnd;
-            WINDOWPOS owp = { promote_owner, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+        HWND prev_h = h;
+        HWND cur_own = w->owner;
+        HWND seen[32] = {};
+        int nseen = 0;
+        for (int chain = 0; cur_own && chain < 32; chain++) {
+            tt_window *ow = tt_window_get(cur_own);
+            for (int d = 0; ow && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
+            if (!ow || ow == w || ow->destroyed) break;
+            HWND oh = ow->hwnd;
+            bool dup = false;
+            for (int k = 0; k < nseen; k++) if (seen[k] == oh) { dup = true; break; }
+            if (dup) break;
+            seen[nseen++] = oh;
+            HWND next_own = ow->owner;
+            WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
             if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-            else send_message(promote_owner, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            else send_message(oh, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
-            if ((ow = tt_window_get(promote_owner)) && !ow->destroyed)
-                promote_topmost_owner(ow, w);
-            else promote_owner = NULL;
+            tt_window *pw = tt_window_get(prev_h);
+            if ((ow = tt_window_get(oh)) && !ow->destroyed && pw && !pw->destroyed) {
+                if (promote_topmost_owner(ow, pw)) promoted_changed.push_back(oh);
+            }
+            prev_h = oh;
+            cur_own = next_own;
         }
     }
     if (changed || z_changed || force_move || w->visible != was_visible) {
@@ -561,8 +574,8 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
         tt_user32_send_windowposchanged(w, wp_flags);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    if (promote_owner) {
-        if (tt_window *ow = tt_window_get(promote_owner); ow && !ow->destroyed)
+    for (HWND oh : promoted_changed) {
+        if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed)
             tt_user32_send_windowposchanged(ow, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x1800);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
@@ -1137,12 +1150,15 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
     case GWL_ID: return w->id;
-    case GWL_STYLE: return (DWORD)w->style;   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
+    case GWL_STYLE: return (DWORD)(w->wl_popup && w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
     case GWL_EXSTYLE: return (DWORD)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
     case -1: return (LONG_PTR)(w->style | 1u);
     default:
+        if (idx == 0 && size == sizeof(LONG_PTR) && w->extra && w->ctl_attached && w->cls && !w->cls->system && w->wnd_extra >= (int)sizeof(LONG_PTR)) {
+            LONG_PTR v; memcpy(&v, w->extra, sizeof v); return v;
+        }
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
         if (is_dlgproc_idx(w, idx, size)) {
             LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);

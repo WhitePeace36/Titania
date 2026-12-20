@@ -33,6 +33,7 @@
 
 void tt_combo_forget(HWND h);
 extern "C" void tt_set_real_class(HWND, const char *);
+bool comctl_v6_active();
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -70,9 +71,12 @@ struct Combo : tt::ctl_base {
     Combo *next;        /* the list of live ones, under combos_lock */
     HWND hwnd, parent, edit, list;
     UINT style;
-    bool unicode, dropped, extended_ui, focused, pressed, resizing;
+    bool unicode, dropped, extended_ui, focused, pressed, resizing, v6;
     bool popup;         /* the open list is an xdg_popup (else a child) */
     DWORD cancel_tick;  /* when a click outside closed the popup list */
+    DWORD search_tick;  /* incremental search timestamp for sorted CBS_DROPDOWNLIST */
+    WCHAR search_buf[64];
+    int search_len;
     int field_h;        /* the selection field (CB_GETITEMHEIGHT -1) */
     int dropped_h;      /* total height while dropped */
     int dropped_width;  /* CB_SETDROPPEDWIDTH, 0: the combo's width */
@@ -174,10 +178,20 @@ int list_h(Combo *c)
     int ih = (int)send(c->list, LB_GETITEMHEIGHT, 0, 0);
     if (ih <= 0) ih = 16;
     int nc = 2; /* WS_BORDER (1px top + 1px bottom) on ComboLBox */
-    int avail = c->dropped_h - closed_h(c) - nc - 1;
-    if (c->style & CBS_NOINTEGRALHEIGHT) return (avail > 0 ? avail : 0) + nc;
-    int max_n = avail > 0 ? avail / ih : 0;
     int cnt = count(c);
+    int avail = c->dropped_h - closed_h(c) - nc;
+    if (c->style & CBS_NOINTEGRALHEIGHT) {
+        int h = avail > 0 ? avail : 0;
+        int64_t total = (int64_t)cnt * ih;
+        if (c->v6 && total < h) h = (int)total;
+        return h + nc;
+    }
+    if (c->v6) {
+        int n = cnt < c->min_visible ? cnt : c->min_visible;
+        if (n < 0) n = 0;
+        return n * ih + nc;
+    }
+    int max_n = avail > 0 ? avail / ih : 0;
     int n = cnt < max_n ? cnt : max_n;
     if (n < 0) n = 0;
     return n * ih + nc;
@@ -223,9 +237,12 @@ void drop(Combo *c, bool on)
         }
     };
     if (on) {
+        c->search_len = 0;
         notify(c, CBN_DROPDOWN);
+        if (c->dead) return;
         c->sel_at_drop = cur(c);
         c->dropped = true;
+        if (tt_window *tw = tt_window_get(c->list)) tw->exstyle |= 0x8u /* WS_EX_TOPMOST */;
         int w = width(c), lw = c->dropped_width > w ? c->dropped_width : w;
         c->closed_w = w;
         c->popup = tt_window_set_popup(c->list, c->hwnd, true);
@@ -282,8 +299,11 @@ void user_select(Combo *c, int i)
     if (i >= n) i = n - 1;
     if (i == cur(c)) return;
     send(c->list, LB_SETCURSEL, (WPARAM)i, 0);
-    sync_text(c);
+    if (c->dead) return;
+    /* Windows sends CBN_SELCHANGE before updating the edit child text (the list selection is already updated). */
     notify(c, CBN_SELCHANGE);
+    if (c->dead) return;
+    sync_text(c);
 }
 
 /* keys for the combo (drop-down lists) or routed from its edit */
@@ -323,7 +343,7 @@ void focus_change(Combo *c, bool gained, HWND other)
     if (gained == c->focused) return;
     c->focused = gained;
     if (gained) {
-        if (c->edit) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, -1);
+        if (c->edit) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
         notify(c, CBN_SETFOCUS);
     } else {
         close_up(c, false);
@@ -337,14 +357,25 @@ void focus_change(Combo *c, bool gained, HWND other)
 LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
-    Combo *c = get(GetParent_(h));
+    tt_window *lw = tt_window_get(h);
+    HWND owner = lw ? (lw->parent ? lw->parent : lw->owner) : GetParent_(h);
+    tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(owner);
+    Combo *c = pin.get();
     if (!c || !c->list_old) return 0;
+    WNDPROC old = (WNDPROC)c->list_old;
     if (m == 0x001F /* WM_CANCELMODE */ && c->dropped && c->popup) {
         FN("kernel32", GetTickCount, DWORD (WINAPI *)(void));
         c->cancel_tick = GetTickCount_();
         close_up(c, false);
+        if (c->dead) return 0;
     }
-    return tt_call_proc_raw((WNDPROC)c->list_old, h, m, wp, lp);
+    LRESULT r = tt_call_proc_raw(old, h, m, wp, lp);
+    if (c->dead) return r;
+    if (m == 0x0202 /* WM_LBUTTONUP */ && c->dropped) {
+        sync_text(c);
+        if (!c->dead) close_up(c, true);
+    }
+    return r;
 }
 LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -465,21 +496,27 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     if (!c) return -1;
     tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(h);   /* a hook on a child's creation may destroy the combo box */
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
+    c->v6 = comctl_v6_active();
     c->min_visible = 30; c->sel_at_drop = -1;
     pthread_mutex_lock(&combos_lock); c->next = combos; combos = c; pthread_mutex_unlock(&combos_lock);
     /* as on Windows the combo has no frame or scroll bars of its own: those belong to its list */
+    DWORD orig_scroll = tw ? (tw->style & 0x00300000u /* WS_HSCROLL | WS_VSCROLL */) : 0;
     if (tw && ((tw->style & 0x00B00000 /* WS_BORDER | WS_HSCROLL | WS_VSCROLL */) || (tw->exstyle & 0x200 /* WS_EX_CLIENTEDGE */))) {
         tw->exstyle &= ~0x200u;
         SetWindowLongPtrW_(h, -16 /* GWL_STYLE */, (LONG_PTR)(tw->style & ~0x00B00000u));
     }
-    DWORD ls = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x00200000 /* WS_VSCROLL */ | 0x0001 /* LBS_NOTIFY */
-             | (c->style & CBS_SORT ? 0x0002 : 0) | (c->style & CBS_OWNERDRAWFIXED ? 0x0010 : 0) | (c->style & CBS_OWNERDRAWVARIABLE ? 0x0020 : 0)
-             | (c->style & CBS_HASSTRINGS ? 0x0040 : 0) | (c->style & CBS_NOINTEGRALHEIGHT ? 0x0100 : 0) | (c->style & CBS_DISABLENOSCROLL ? 0x1000 : 0)
-             | (drops(c) ? 0 : 0x10000000 /* WS_VISIBLE */);
+    bool simple = !drops(c);
+    DWORD ls = 0x40000000 /* WS_CHILD */ | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x8000 /* LBS_COMBOBOX */ | 0x0001 /* LBS_NOTIFY */
+             | (simple ? 0x10000000u /* WS_VISIBLE */ : 0x00800000u /* WS_BORDER */)
+             | orig_scroll
+             | (!owner_draw(c) || (c->style & CBS_HASSTRINGS) ? 0x0040u /* LBS_HASSTRINGS */ : 0u)
+             | (c->style & CBS_SORT ? 0x0002u : 0u) | (c->style & CBS_OWNERDRAWFIXED ? 0x0010u : 0u) | (c->style & CBS_OWNERDRAWVARIABLE ? 0x0020u : 0u)
+             | (c->style & CBS_NOINTEGRALHEIGHT ? 0x0100u : 0u) | (c->style & CBS_DISABLENOSCROLL ? 0x1000u : 0u);
+    DWORD lex = simple ? 0x00000200u /* WS_EX_CLIENTEDGE */ : 0x00000080u /* WS_EX_TOOLWINDOW */;
     static const WCHAR lbw[] = { 'C', 'o', 'm', 'b', 'o', 'L', 'B', 'o', 'x', 0 }, edw[] = { 'E', 'd', 'i', 't', 0 };
     HMENU lid = (HMENU)(ULONG_PTR)ID_LIST, eid = (HMENU)(ULONG_PTR)ID_EDIT;
-    c->list = c->unicode ? CreateWindowExW_(0, lbw, nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr)
-                         : CreateWindowExA_(0, "ComboLBox", nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr);
+    c->list = c->unicode ? CreateWindowExW_(lex, lbw, nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr)
+                         : CreateWindowExA_(lex, "ComboLBox", nullptr, ls, 0, 0, cs->cx, 10, h, lid, cs->inst, nullptr);
     if (!c->list) return -1;
     /* the subclasses keep the children's kind (the A function on an ANSI combo box): the strings the combo
      * box hands on are in that kind (bug, topic 99: the W function made the list Unicode and CallWindowProcW
@@ -527,7 +564,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0143: { LRESULT r = send(c->list, LB_ADDSTRING, 0, lp); if (c->dropped) layout(c); return r; }               /* CB_ADDSTRING */
     case 0x014A: { LRESULT r = send(c->list, LB_INSERTSTRING, wp, lp); if (c->dropped) layout(c); return r; }           /* CB_INSERTSTRING */
     case 0x0144: { int was = cur(c); LRESULT r = send(c->list, LB_DELETESTRING, wp, 0); if (!c->edit && was == (int)wp) invalidate(c->hwnd); return r; }   /* CB_DELETESTRING */
-    case 0x0145: return CB_ERR;                                                                         /* CB_DIR */
+    case 0x0145: { LRESULT r = send(c->list, 0x018D /* LB_DIR */, wp, lp); if (c->dropped) layout(c); return r; } /* CB_DIR */
     case 0x0146: return send(c->list, LB_GETCOUNT, 0, 0);                                              /* CB_GETCOUNT */
     case 0x0147: return send(c->list, LB_GETCURSEL, 0, 0);                                             /* CB_GETCURSEL */
     case 0x0148: return send(c->list, LB_GETTEXT, wp, lp);                                             /* CB_GETLBTEXT */
@@ -588,8 +625,8 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x015E: send(c->list, LB_SETHORIZONTALEXTENT, wp, 0); return 0;                               /* CB_SETHORIZONTALEXTENT */
     case 0x015F: { int w = width(c); return c->dropped_width > w ? c->dropped_width : w; }            /* CB_GETDROPPEDWIDTH */
     case 0x0160: {                                                                                      /* CB_SETDROPPEDWIDTH */
-        if ((int)wp < 0) return CB_ERR;
-        if ((int)wp > 0) c->dropped_width = (int)wp;
+        if ((int)wp < 0) c->dropped_width = 0;
+        else if ((int)wp > 0) c->dropped_width = (int)wp;
         int w = width(c);
         return c->dropped_width > w ? c->dropped_width : w;
     }
@@ -622,10 +659,15 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;                                              /* WM_ERASEBKGND */
     case 0x0005: if (!c->resizing) layout(c); return 0;                 /* WM_SIZE */
     case 0x0046: {                                                      /* WM_WINDOWPOSCHANGING: a drop-down combo keeps its closed height */
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(WINDOWPOS_))) return 0;
         WINDOWPOS_ *p = (WINDOWPOS_ *)lp;
-        if (!c->resizing && drops(c) && !c->dropped && p && !(p->flags & 1 /* SWP_NOSIZE */) && p->cy != closed_h(c)) {
-            c->dropped_h = p->cy;
-            p->cy = closed_h(c);
+        if (!c->resizing && drops(c) && !c->dropped && !(p->flags & 1 /* SWP_NOSIZE */)) {
+            if (!owner_draw(c)) {
+                int min_fh = font_height(c) + 2;
+                if (c->field_h < min_fh && p->cy > min_fh + 2 * BORDER) c->field_h = min_fh;
+            }
+            if (p->cy > closed_h(c)) c->dropped_h = p->cy;
+            if (p->cy != closed_h(c)) p->cy = closed_h(c);
         }
         return 0;
     }
@@ -650,7 +692,11 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x000C:                                                        /* WM_SETTEXT */
-        if (c->edit) return send(c->edit, m, wp, lp);
+        if (c->edit) {
+            if (c->unicode) { FN("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return SendMessageW_(c->edit, m, wp, lp); }
+            FN("user32", SendMessageA, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+            return SendMessageA_(c->edit, m, wp, lp);
+        }
         {
             LRESULT i = lp ? send(c->list, LB_FINDSTRINGEXACT, (WPARAM)-1, lp) : CB_ERR;
             if (i < 0) return CB_ERR;
@@ -658,8 +704,20 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             invalidate(h);
             return TRUE;
         }
-    case 0x000D: return c->edit ? send(c->edit, m, wp, lp) : get_text(c, wp, (void *)lp, false);      /* WM_GETTEXT */
-    case 0x000E: return c->edit ? send(c->edit, m, wp, lp) : get_text(c, 0, nullptr, true);           /* WM_GETTEXTLENGTH */
+    case 0x000D:                                                        /* WM_GETTEXT */
+        if (c->edit) {
+            if (c->unicode) { FN("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return SendMessageW_(c->edit, m, wp, lp); }
+            FN("user32", SendMessageA, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+            return SendMessageA_(c->edit, m, wp, lp);
+        }
+        return get_text(c, wp, (void *)lp, false);
+    case 0x000E:                                                        /* WM_GETTEXTLENGTH */
+        if (c->edit) {
+            if (c->unicode) { FN("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return SendMessageW_(c->edit, m, wp, lp); }
+            FN("user32", SendMessageA, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+            return SendMessageA_(c->edit, m, wp, lp);
+        }
+        return get_text(c, 0, nullptr, true);
     case 0x0007:                                                        /* WM_SETFOCUS */
         if (c->edit) { set_focus(c->edit); return 0; }
         focus_change(c, true, (HWND)wp);
@@ -673,11 +731,29 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0100: if (key(c, (UINT)wp, false)) return 0; break;          /* WM_KEYDOWN */
     case 0x0104: if ((wp == 0x26 || wp == 0x28) && key(c, (UINT)wp, true)) return 0; break;   /* WM_SYSKEYDOWN */
-    case 0x0102:                                                        /* WM_CHAR: type-ahead in a drop-down list */
-        if (!c->edit && wp >= 0x20) {
-            WCHAR s[2] = { (WCHAR)wp, 0 }; char a[2] = { (char)wp, 0 };
-            int start = cur(c);
-            LRESULT i = send(c->list, LB_FINDSTRING, (WPARAM)(LONG_PTR)start, c->unicode ? (LPARAM)s : (LPARAM)a);
+    case 0x0102:                                                        /* WM_CHAR: forward to edit, or type-ahead in a drop-down list */
+        if (c->edit) return send(c->edit, m, wp, lp);
+        if (wp >= 0x20) {
+            LRESULT i = CB_ERR;
+            if (c->style & CBS_SORT) {
+                FN("kernel32", GetTickCount, DWORD (WINAPI *)(void));
+                DWORD now = GetTickCount_();
+                if (now - c->search_tick >= 2000 || c->search_len >= 62) c->search_len = 0;
+                c->search_tick = now;
+                c->search_buf[c->search_len++] = (WCHAR)wp;
+                c->search_buf[c->search_len] = 0;
+                if (c->unicode) {
+                    i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)c->search_buf);
+                } else {
+                    char a[64];
+                    for (int k = 0; k <= c->search_len; k++) a[k] = (char)c->search_buf[k];
+                    i = send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)a);
+                }
+            } else {
+                WCHAR s[2] = { (WCHAR)wp, 0 }; char a[2] = { (char)wp, 0 };
+                int start = cur(c);
+                i = send(c->list, LB_FINDSTRING, (WPARAM)(LONG_PTR)start, c->unicode ? (LPARAM)s : (LPARAM)a);
+            }
             if (i >= 0) user_select(c, (int)i);
             return 0;
         }
@@ -708,7 +784,6 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (code == 1 /* LBN_SELCHANGE: a click in the list */) {
                 sync_text(c);
                 notify(c, CBN_SELCHANGE);
-                if (c->dropped) close_up(c, true);
             } else if (code == 2 /* LBN_DBLCLK */) notify(c, CBN_DBLCLK);
             else if (code == 4 /* LBN_SETFOCUS: keep the focus on the field */) set_focus(c->edit ? c->edit : h);
         } else if (from == c->edit && c->edit) {
@@ -730,16 +805,27 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x002B: case 0x002C: case 0x002D: case 0x0039: {               /* WM_DRAWITEM / MEASUREITEM / DELETEITEM / COMPAREITEM from the list */
         if (m == 0x002C && !c->list) return 0;   /* measure() sends WM_MEASUREITEM after list creation */
+        if (!lp) return 0;
         UINT id = (UINT)ctl_id(h);
-        if (m == 0x002B) { DRAWITEMSTRUCT_ *d = (DRAWITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h; }
-        else if (m == 0x002C) { MEASUREITEMSTRUCT_ *d = (MEASUREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; }
-        else if (m == 0x002D) { DELETEITEMSTRUCT_ *d = (DELETEITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h; }
-        else { COMPAREITEMSTRUCT_ *d = (COMPAREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h; }
+        if (m == 0x002B) {
+            if (!tt_mem_writable((void *)lp, sizeof(DRAWITEMSTRUCT_))) return 0;
+            DRAWITEMSTRUCT_ *d = (DRAWITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+        } else if (m == 0x002C) {
+            if (!tt_mem_writable((void *)lp, sizeof(MEASUREITEMSTRUCT_))) return 0;
+            MEASUREITEMSTRUCT_ *d = (MEASUREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id;
+        } else if (m == 0x002D) {
+            if (!tt_mem_writable((void *)lp, sizeof(DELETEITEMSTRUCT_))) return 0;
+            DELETEITEMSTRUCT_ *d = (DELETEITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+        } else {
+            if (!tt_mem_writable((void *)lp, sizeof(COMPAREITEMSTRUCT_))) return 0;
+            COMPAREITEMSTRUCT_ *d = (COMPAREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h;
+        }
         return c->parent ? send(c->parent, m, (WPARAM)id, lp) : 0;
     }
+    case 0x0019:                                                        /* WM_CTLCOLOR */
     case 0x0132: case 0x0133: case 0x0134: case 0x0135:                 /* WM_CTLCOLOR* */
     case 0x0136: case 0x0137: case 0x0138:
-        return c->parent ? send(c->parent, m, wp, lp) : 0;
+        return c->parent ? send(c->parent, m, wp, lp) : (c->v6 ? 0 : DefWindowProcW_(h, m, wp, lp));
     case 0x0082: {                                                      /* WM_NCDESTROY */
         tt_combo_forget(h);
         tt::ctl_detach<Combo>(h);

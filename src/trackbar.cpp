@@ -41,7 +41,7 @@ struct trackbar {
 DWORD tb_style(trackbar *t) { return style_of(t->hwnd); }
 void notify_scroll(trackbar *t, WPARAM code)
 {
-    HWND p = parent_of(t->hwnd);
+    HWND p = notify_target(t->hwnd);
     if (p) send(p, (tb_style(t) & TBS_VERT) ? 0x0115 : 0x0114, code, (LPARAM)t->hwnd);
 }
 void update_page(trackbar *t) { if (t->user_page) return; t->page = (t->hi - t->lo) / 5; if (!t->page) t->page = 1; }
@@ -98,6 +98,12 @@ void init_thumb(trackbar *t)
     calc_channel(t);
     update_thumb(t);
 }
+void paint_now(HWND h)
+{
+    UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+    InvalidateRect_(h, nullptr, FALSE);
+    update_window(h);
+}
 void redraw(trackbar *t) { update_thumb(t); invalidate(t->hwnd); }
 /* max first, then min: with an inverted range (lo > hi) Windows leaves the thumb at lo */
 void clamp(trackbar *t) { if (t->pos > t->hi) t->pos = t->hi; if (t->pos < t->lo) t->pos = t->lo; }
@@ -129,10 +135,21 @@ void paint(trackbar *t, HDC dc)
     gdi g(dc);
     DWORD st = tb_style(t);
     bool vert = st & TBS_VERT;
-    RECT c; client_rect(t->hwnd, &c);
-    HWND p = parent_of(t->hwnd);
-    HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)t->hwnd) : nullptr;
+    HWND hw = t->hwnd;
+    RECT c; client_rect(hw, &c);
+    HWND p = notify_target(hw);
+    HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)hw) : nullptr;
+    if (ctl_get<trackbar>(hw) != t) return;
     if (br) g.fill(c, br); else g.fill(c, sysbrush(COLOR_BTNFACE));
+    if (p) {
+        struct NMCUSTOMDRAW_ { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; };
+        NMCUSTOMDRAW_ cd = {};
+        cd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.hdc = dc; cd.rc = c;
+        if (t->focused) cd.uItemState |= 0x10 /* CDIS_FOCUS */;
+        if (!enabled(hw)) cd.uItemState |= 0x4 /* CDIS_DISABLED */;
+        LRESULT cdr = notify(hw, &cd.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+        if (ctl_get<trackbar>(hw) != t || (cdr & 4 /* CDRF_SKIPDEFAULT */)) return;
+    }
     g.edge(t->channel, 0x2 | 0x8 /* EDGE_SUNKEN */, 0xF);
     if ((st & TBS_ENABLESELRANGE) && t->sel_hi > t->sel_lo) {
         RECT s = t->channel; s.left++; s.top++; s.right--; s.bottom--;
@@ -216,10 +233,6 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
             t->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000 | 1 | 2 /* WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX */,
                                        (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
-            if (t->tips) {
-                struct { NMHDR_ hdr; HWND tips; } nm = {}; nm.tips = t->tips;
-                notify(h, &nm.hdr, (UINT)NM_TOOLTIPSCREATED);
-            }
         }
         return 0;
     }
@@ -230,9 +243,12 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         ctl_detach<trackbar>(h);
         return defproc(h, m, wp, lp);
     }
-    case 0x0014: return 0;   /* WM_ERASEBKGND: painted in WM_PAINT */
+    case 0x0014: {   /* WM_ERASEBKGND */
+        if (is_visible(h)) { paint(t, (HDC)wp); return 1; }
+        return 0;
+    }
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(t, dc); }); return 0;
-    case 0x0005: init_thumb(t); invalidate(h); return 0;   /* WM_SIZE */
+    case 0x0005: init_thumb(t); paint_now(h); return 0;   /* WM_SIZE */
     case 0x007D: init_thumb(t); if (tb_style(t) & TBS_AUTOTICKS) recalc_tics(t); invalidate(h); return 0;   /* WM_STYLECHANGED */
     case 0x000A: invalidate(h); return 0;   /* WM_ENABLE */
     case 0x0087: return 1;   /* WM_GETDLGCODE: DLGC_WANTARROWS */
@@ -303,18 +319,23 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::sort(t->tics.begin(), t->tics.end(), [](DWORD a, DWORD b) { return (LONG)a < (LONG)b; });
         return (LONG)t->tics[wp];
     }
-    case 0x0400 + 4:   /* TBM_SETTIC */
+    case 0x0400 + 4: {   /* TBM_SETTIC */
         if ((LONG)lp < t->lo || (LONG)lp > t->hi) return FALSE;
-        t->tics.push_back((DWORD)lp); invalidate(h);
+        t->tics.push_back((DWORD)lp);
+        UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+        InvalidateRect_(h, nullptr, FALSE);
         return TRUE;
-    case 0x0400 + 5: {   /* TBM_SETPOS: Windows skips thumb recalc/redraw when pos is unchanged (even if wp!=0) */
-        LONG o = t->pos; t->pos = (LONG)lp; clamp(t);
-        if (o != t->pos) {
-            UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
-            if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
-            if (wp) {
-                update_thumb(t);
-                invalidate(h);
+    }
+    case 0x0400 + 5: {   /* TBM_SETPOS: Windows repaints synchronously when wParam!=0 and raw lParam differs from pos */
+        LONG o = t->pos, req = (LONG)lp;
+        t->pos = req; clamp(t);
+        LONG npos = t->pos;
+        if (wp && req != o) {
+            update_thumb(t);
+            paint_now(h);
+            if (ctl_get<trackbar>(h) == t && npos != o) {
+                UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+                if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
             }
         }
         return 0;
@@ -324,7 +345,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool ch = lo != t->lo || hi != t->hi;
         t->lo = lo; t->hi = hi; clamp(t); clamp_sel_lo(t); clamp_sel_hi(t); update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); invalidate(h); }
+        if (wp) { update_thumb(t); paint_now(h); }
         return 0;
     }
     case 0x0400 + 7: {   /* TBM_SETRANGEMIN */
@@ -332,7 +353,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->lo = (LONG)lp; clamp(t); clamp_sel_lo(t);   /* above the max too: 165 in 103..50 rests at 103 (Win11 26100) */
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); invalidate(h); }
+        if (wp) { update_thumb(t); paint_now(h); }
         return 0;
     }
     case 0x0400 + 8: {   /* TBM_SETRANGEMAX */
@@ -342,23 +363,23 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         clamp_sel_hi(t);
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        if (wp) { update_thumb(t); invalidate(h); }
+        if (wp) { update_thumb(t); paint_now(h); }
         return 0;
     }
-    case 0x0400 + 9: t->tics.clear(); if (wp) invalidate(h); return 0;   /* TBM_CLEARTICS */
+    case 0x0400 + 9: t->tics.clear(); if (wp) paint_now(h); return 0;   /* TBM_CLEARTICS */
     case 0x0400 + 10:   /* TBM_SETSEL */
         if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_lo = t->sel_hi = 0; t->sel_valid = false; return 0; }
         t->sel_lo = std::max((LONG)(short)UI_LOWORD(lp), t->lo); t->sel_hi = std::min((LONG)(short)UI_HIWORD(lp), t->hi);
         t->sel_valid = true;
-        if (wp) invalidate(h);
+        if (wp) paint_now(h);
         return 0;
     case 0x0400 + 11:   /* TBM_SETSELSTART */
         if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_lo = 0; return 0; }
-        t->sel_lo = std::max((LONG)lp, t->lo); t->sel_valid = true; if (wp) invalidate(h);
+        t->sel_lo = std::max((LONG)lp, t->lo); t->sel_valid = true; if (wp) paint_now(h);
         return 0;
     case 0x0400 + 12:   /* TBM_SETSELEND */
         if (!(tb_style(t) & TBS_ENABLESELRANGE)) { t->sel_hi = 0; return 0; }
-        t->sel_hi = std::min((LONG)lp, t->hi); t->sel_valid = true; if (wp) invalidate(h);
+        t->sel_hi = std::min((LONG)lp, t->hi); t->sel_valid = true; if (wp) paint_now(h);
         return 0;
     case 0x0400 + 14: return t->tics.empty() ? 0 : (LRESULT)t->tics.data();   /* TBM_GETPTICS */
     case 0x0400 + 15: {   /* TBM_GETTICPOS: client coordinate of a tic */
@@ -369,10 +390,10 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 16: return (tb_style(t) & TBS_NOTICKS) ? 0 : (LRESULT)t->tics.size() + 2;   /* TBM_GETNUMTICS: with both ends */
     case 0x0400 + 17: return t->sel_lo;   /* TBM_GETSELSTART */
     case 0x0400 + 18: return t->sel_hi;   /* TBM_GETSELEND */
-    case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; t->sel_valid = false; if (wp) invalidate(h); return 0;   /* TBM_CLEARSEL */
+    case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; t->sel_valid = false; if (wp) paint_now(h); return 0;   /* TBM_CLEARSEL */
     case 0x0400 + 20:   /* TBM_SETTICFREQ */
         if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); }
-        redraw(t);
+        update_thumb(t); paint_now(h);
         return 0;
     case 0x0400 + 21: {   /* TBM_SETPAGESIZE: -1 returns to the default */
         LONG o = t->page;
@@ -385,7 +406,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 25: if (lp) *(RECT *)lp = t->thumb; return lp != 0;     /* TBM_GETTHUMBRECT */
     case 0x0400 + 26: if (lp) *(RECT *)lp = t->channel; return lp != 0;   /* TBM_GETCHANNELRECT */
     case 0x0400 + 27:   /* TBM_SETTHUMBLENGTH */
-        if (tb_style(t) & TBS_FIXEDLENGTH) { t->thumb_len = (UINT)wp; calc_channel(t); redraw(t); }
+        if (tb_style(t) & TBS_FIXEDLENGTH) { t->thumb_len = (UINT)wp; calc_channel(t); update_thumb(t); paint_now(h); }
         return 0;
     case 0x0400 + 28: return t->thumb_len;   /* TBM_GETTHUMBLENGTH */
     case 0x0400 + 29: t->tips = (HWND)wp; return 0;   /* TBM_SETTOOLTIPS */
@@ -404,6 +425,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else { x = wp ? self.left - o0.x - bw : self.right - o0.x; y = self.top - o0.y + (t->channel.top + t->channel.bottom) / 2 - bh / 2; }
             set_window_pos(b, nullptr, x, y, 0, 0, 0x0001 | 0x0004 /* SWP_NOSIZE | SWP_NOZORDER */);
         }
+        paint_now(h);
         return (LRESULT)o;
     }
     case 0x0400 + 33: return (LRESULT)(wp ? t->buddy_la : t->buddy_rb);   /* TBM_GETBUDDY */

@@ -408,7 +408,7 @@ void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down);
 int proc_dpi_aware(void);   /* the process DPI awareness (0 unaware, 1 system, 2 per monitor): the coordinate space */
 extern uint32_t proc_dpi_ctx;
 void process_sent(struct tt_msgq *q);
-WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode);
+WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode, bool force_handle = false);
 bool proc_from_handle(const void *h, WNDPROC *p, bool *unicode);
 void props_free(tt_window *w);
 bool pt_in(const RECT &r, POINT p);
@@ -666,6 +666,29 @@ static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM 
     if (sent_hooked() && w && slot != MAP_DISPATCH) return call_wndproc_hooked(w, m, wp, lp, from_unicode ? 2 : 1, slot, true);
     return call_wndproc_from_nohook(w, m, wp, lp, from_unicode, slot);
 }
+/* Convert ANSI/Unicode Static resource-ordinal title escapes ({0xFF, lo, hi} <-> {0xFFFF, id, 0}) with safe probing. */
+static inline void *xl_ansi_ordinal(const void *p, bool to_uni)
+{
+    if (!((ULONG_PTR)p >> 16)) return nullptr;
+    if (to_uni) {
+        const unsigned char *b = (const unsigned char *)p;
+        if (!tt_mem_readable(b, 2) || b[0] != 0xFF) return nullptr;
+        unsigned lo = b[1];
+        bool has3 = tt_mem_readable(b, 3);
+        unsigned hi = has3 ? b[2] : 0;
+        if (!lo && !hi) return nullptr;
+        WCHAR *o = (WCHAR *)malloc(3 * sizeof(WCHAR));
+        if (!o) return nullptr;
+        o[0] = 0xFFFF; o[1] = (WCHAR)(lo | (hi << 8)); o[2] = 0;
+        return o;
+    }
+    const WCHAR *ws = (const WCHAR *)p;
+    if (!tt_mem_readable(ws, 2 * sizeof(WCHAR)) || ws[0] != 0xFFFF) return nullptr;
+    unsigned char *o = (unsigned char *)malloc(4);
+    if (!o) return nullptr;
+    o[0] = 0xFF; o[1] = (unsigned char)(ws[1] & 0xFF); o[2] = (unsigned char)(ws[1] >> 8); o[3] = 0;
+    return o;
+}
 /* calls call(msg, wParam, lParam) (once, twice for a double-byte WM_CHAR to an ANSI procedure, or not at
  * all for a WM_CHAR lead byte) with the message in the receiver's kind (to_uni), and gives the result back
  * in the sender's */
@@ -697,7 +720,9 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
         if (!lp) return call(m, wp, lp);
         xl_cs cs = *(const xl_cs *)lp;
-        void *name = xl_str(cs.name, to_uni), *cls = xl_str(cs.cls, to_uni);
+        void *name = xl_ansi_ordinal(cs.name, to_uni);
+        if (!name) name = xl_str(cs.name, to_uni);
+        void *cls = xl_str(cs.cls, to_uni);
         if (name) cs.name = name;
         if (cls) cs.cls = cls;
         xl_mdics mdi;
@@ -787,8 +812,23 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         if (!t) return -1;
         LRESULT r = call(m, wp, (LPARAM)t);
         if (r >= 0 && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
-            if (to_uni) { char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len)); if (a) { r = (LRESULT)strlen(a); memcpy((void *)lp, a, (size_t)r + 1); free(a); } }
-            else { WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len)); if (u) { r = (LRESULT)tt_wcslen(u); memcpy((void *)lp, u, ((size_t)r + 1) * 2); free(u); } }
+            if (to_uni) {
+                char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len));
+                if (a) {
+                    size_t n = strlen(a);
+                    if (tt_mem_writable((void *)lp, n + 1)) { memcpy((void *)lp, a, n + 1); r = (LRESULT)n; }
+                    else r = -1;
+                    free(a);
+                }
+            } else {
+                WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len));
+                if (u) {
+                    size_t n = tt_wcslen(u);
+                    if (tt_mem_writable((void *)lp, (n + 1) * 2)) { memcpy((void *)lp, u, (n + 1) * 2); r = (LRESULT)n; }
+                    else r = -1;
+                    free(u);
+                }
+            }
         }
         free(t);
         return r;

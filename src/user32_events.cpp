@@ -230,6 +230,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         if (!::tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);
         return 0;
     }
+    case 0x0019 /* WM_CTLCOLOR */:
     case 0x0132 /* WM_CTLCOLORMSGBOX */:
     case 0x0133 /* WM_CTLCOLOREDIT */:
     case 0x0134 /* WM_CTLCOLORLISTBOX */:

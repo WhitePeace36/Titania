@@ -441,39 +441,39 @@ static WINAPI BOOL tt_DeregisterShellHookWindow(HWND hwnd)
 /* ---- DlgDirList* and DlgDirSelect* ---- */
 
 namespace {
-struct WIN32_FIND_DATAW_ {
-    DWORD dwFileAttributes;
-    DWORD ftCreation[2], ftLastAccess[2], ftLastWrite[2];
-    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
-    WCHAR cFileName[260];
-    WCHAR cAlternateFileName[14];
-};
-
 int dlg_dir_list_impl(HWND hDlg, std::u16string &spec, int nIDList, int nIDStatic, UINT uFileType, bool combo)
 {
     typedef BOOL (WINAPI *scd_t)(LPCWSTR);
     typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
-    typedef HANDLE (WINAPI *fff_t)(LPCWSTR, WIN32_FIND_DATAW_ *);
-    typedef BOOL (WINAPI *fnf_t)(HANDLE, WIN32_FIND_DATAW_ *);
-    typedef BOOL (WINAPI *fc_t)(HANDLE);
-    typedef DWORD (WINAPI *gld_t)(void);
+    typedef DWORD (WINAPI *gfa_t)(LPCWSTR);
     typedef HWND (WINAPI *gdi_t)(HWND, int);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef BOOL (WINAPI *sdit_t)(HWND, int, LPCWSTR);
-    static void *s1, *s2, *s3, *s4, *s5, *s6, *s7, *s8, *s9;
+    static void *s1, *s2, *s3, *s7, *s8, *s9;
     auto pScd = u_fn<scd_t>(&s1, "kernel32", "SetCurrentDirectoryW");
     auto pGcd = u_fn<gcd_t>(&s2, "kernel32", "GetCurrentDirectoryW");
-    auto pFff = u_fn<fff_t>(&s3, "kernel32", "FindFirstFileW");
-    auto pFnf = u_fn<fnf_t>(&s4, "kernel32", "FindNextFileW");
-    auto pFc  = u_fn<fc_t>(&s5, "kernel32", "FindClose");
-    auto pGld = u_fn<gld_t>(&s6, "kernel32", "GetLogicalDrives");
+    auto pGfa = u_fn<gfa_t>(&s3, "kernel32", "GetFileAttributesW");
     auto pGdi = u_fn<gdi_t>(&s7, "user32", "GetDlgItem");
     auto pSm  = u_fn<sm_t>(&s8, "user32", "SendMessageW");
     auto pSdit = u_fn<sdit_t>(&s9, "user32", "SetDlgItemTextW");
-    if (!tt_window_get(hDlg) || !pFff || !pFnf || !pFc || !pGdi || !pSm) return 0;
+    if (!tt_window_get(hDlg) || !pGdi || !pSm) return 0;
 
     std::u16string wild = u"*";
     if (!spec.empty()) {
+        /* Uppercase path spec as Windows DlgDirList does */
+        for (char16_t &ch : spec) if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - 32);
+        bool has_wild = spec.find_first_of(u"*?") != std::u16string::npos;
+        if (!has_wild && pGfa) {
+            DWORD fa = pGfa((LPCWSTR)spec.c_str());
+            if (fa != 0xFFFFFFFFu && (fa & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) {
+                if (pScd && !pScd((LPCWSTR)spec.c_str())) return 0;
+                wild = u"*";
+                spec = wild;
+                goto dir_done;
+            }
+            tt_set_last_error(1417 /* ERROR_NO_WILDCARD_CHARACTERS */);
+            return 0;
+        }
         size_t sep = spec.find_last_of(u"\\/:");
         if (sep != std::u16string::npos) {
             std::u16string dir = spec.substr(0, sep + 1);
@@ -487,6 +487,7 @@ int dlg_dir_list_impl(HWND hDlg, std::u16string &spec, int nIDList, int nIDStati
             wild = spec;
         }
     }
+dir_done:
     if (nIDStatic && pGcd && pSdit) {
         WCHAR cwd[260] = {};
         if (pGcd(260, cwd)) pSdit(hDlg, nIDStatic, cwd);
@@ -496,39 +497,25 @@ int dlg_dir_list_impl(HWND hDlg, std::u16string &spec, int nIDList, int nIDStati
     if (!ctl) return 0;
 
     UINT msg_reset = combo ? 0x014B /* CB_RESETCONTENT */ : 0x0184 /* LB_RESETCONTENT */;
-    UINT msg_add   = combo ? 0x0143 /* CB_ADDSTRING */    : 0x0180 /* LB_ADDSTRING */;
+    UINT msg_dir   = combo ? 0x0145 /* CB_DIR */          : 0x018D /* LB_DIR */;
     pSm(ctl, msg_reset, 0, 0);
 
-    bool excl = (uFileType & 0x8000u /* DDL_EXCLUSIVE */) != 0;
-    WIN32_FIND_DATAW_ fd = {};
-    HANDLE hf = pFff((LPCWSTR)wild.c_str(), &fd);
-    if (hf != (HANDLE)(intptr_t)-1) {
-        do {
-            bool is_dir = (fd.dwFileAttributes & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
-            if (is_dir) {
-                if (!(uFileType & 0x0010u /* DDL_DIRECTORY */)) continue;
-                if (fd.cFileName[0] == '.' && fd.cFileName[1] == 0) continue;
-                std::u16string item = u"[";
-                item += (const char16_t *)fd.cFileName;
-                item += u"]";
-                pSm(ctl, msg_add, 0, (LPARAM)item.c_str());
-            } else {
-                if (excl && (uFileType & (0x0010u | 0x4000u)) && !(uFileType & 0x0027u)) continue;
-                if ((fd.dwFileAttributes & 0x02u /* HIDDEN */) && !(uFileType & 0x0002u)) continue;
-                if ((fd.dwFileAttributes & 0x04u /* SYSTEM */) && !(uFileType & 0x0004u)) continue;
-                pSm(ctl, msg_add, 0, (LPARAM)fd.cFileName);
-            }
-        } while (pFnf(hf, &fd));
-        pFc(hf);
+    /* On Windows XP+, DDL_DRIVES alone (without DDL_DIRECTORY) implies DDL_EXCLUSIVE */
+    UINT ft = uFileType;
+    if ((ft & 0x4000u) && !(ft & 0x0010u) && !(ft & 0x0027u)) ft |= 0x8000u;
+
+    /* Populate files matching wildcard (unless exclusive without file bits) */
+    bool excl = (ft & 0x8000u) != 0;
+    UINT file_bits = ft & 0x0027u;
+    if (!excl || file_bits) {
+        pSm(ctl, msg_dir, (WPARAM)(ft & ~(0x0010u | 0x4000u)), (LPARAM)wild.c_str());
     }
-    if ((uFileType & 0x4000u /* DDL_DRIVES */) && pGld) {
-        DWORD mask = pGld();
-        for (int i = 0; i < 26; i++) {
-            if (mask & (1u << i)) {
-                WCHAR drv[6] = { '[', '-', (WCHAR)('a' + i), '-', ']', 0 };
-                pSm(ctl, msg_add, 0, (LPARAM)drv);
-            }
-        }
+    /* Directories and drives always use "*" regardless of file wildcard */
+    if (ft & 0x0010u) {
+        pSm(ctl, msg_dir, (WPARAM)(0x0010u | 0x8000u | (ft & 0x0006u)), (LPARAM)u"*");
+    }
+    if (ft & 0x4000u) {
+        pSm(ctl, msg_dir, (WPARAM)(0x4000u | 0x8000u), (LPARAM)u"*");
     }
     return 1;
 }
@@ -973,9 +960,11 @@ static WINAPI UINT tt_GetKBCodePage(void)
     return fn ? fn() : 437u;
 }
 
+extern "C" DWORD tt_listbox_info(HWND);
 static WINAPI DWORD tt_GetListBoxInfo(HWND hwnd)
 {
     if (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (DWORD n = tt_listbox_info(hwnd)) return n;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
     auto pSm = u_fn<sm_t>(&slot_, "user32", "SendMessageW");

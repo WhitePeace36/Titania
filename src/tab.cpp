@@ -87,7 +87,14 @@ int default_tab_h(tabctl *t)
     int ih = tm.tmHeight > icon.cy ? tm.tmHeight + 2 : icon.cy;
     return ih + ((st & TCS_BUTTONS) ? 2 : 1) * t->vpad;
 }
-LRESULT tc_notify(tabctl *t, int code) { NMHDR_ nm = {}; return notify(t->hwnd, &nm, (UINT)code); }
+LRESULT tc_notify(tabctl *t, int code)
+{
+    NMHDR_ nm = {};
+    nm.hwndFrom = t->hwnd; nm.idFrom = id_of(t->hwnd); nm.code = (UINT)code;
+    /* TCN_SELCHANGING/TCN_SELCHANGE go to GetParent (WS_CHILD parent only); other notifications use cs->hwndParent. */
+    HWND p = (code == TCN_SELCHANGING || code == TCN_SELCHANGE) ? parent_of(t->hwnd) : (t->notify ? t->notify : notify_target(t->hwnd));
+    return p ? send(p, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm) : 0;
+}
 void redraw(tabctl *t) { if (t->redraw) invalidate(t->hwnd); }
 
 void tip_sync(tabctl *t)
@@ -241,21 +248,31 @@ void set_cur_focus(tabctl *t, int i)
         }
         return;
     }
+    HWND hw = t->hwnd;
     if (i < 0) {
         for (item &it : t->items) it.state &= ~TCIS_BUTTONPRESSED;
         t->focus = -1;
-        if (t->sel != -1) { t->sel = -1; tc_notify(t, TCN_SELCHANGE); redraw(t); }
+        if (t->sel != -1) {
+            t->sel = -1;
+            tc_notify(t, TCN_SELCHANGE);
+            if (ctl_get<tabctl>(hw) != t) return;
+            tab_winevent(hw, 0x8006 /* EVENT_OBJECT_SELECTION */, 0);
+            if (ctl_get<tabctl>(hw) != t) return;
+            redraw(t);
+        }
         return;
     }
     if (i >= (int)t->items.size()) return;
     if (t->sel != i || t->focus == -1) {   /* nothing is sent for the selected tab */
         if (tc_notify(t, TCN_SELCHANGING)) return;
-        if (i >= (int)t->items.size()) return;
+        if (ctl_get<tabctl>(hw) != t || i >= (int)t->items.size()) return;
         for (item &it : t->items) it.state &= ~TCIS_BUTTONPRESSED;
         t->items[(size_t)i].state |= TCIS_BUTTONPRESSED;
         t->focus = i; t->sel = i;
         tc_notify(t, TCN_SELCHANGE);
-        tab_winevent(t->hwnd, 0x8006 /* EVENT_OBJECT_SELECTION */, i + 1);
+        if (ctl_get<tabctl>(hw) != t) return;
+        tab_winevent(hw, 0x8006 /* EVENT_OBJECT_SELECTION */, i + 1);
+        if (ctl_get<tabctl>(hw) != t) return;
         redraw(t);
     }
 }
@@ -306,7 +323,15 @@ void paint_tab(tabctl *t, HDC dc, int i)
             if (n) memcpy(&data, it.extra.data(), n);
             di.itemData = data;
         }
-        if (t->notify) send(t->notify, 0x002B, di.CtlID, (LPARAM)&di);
+        if (t->notify) {
+            UI("gdi32", SaveDC, int (WINAPI *)(HDC));
+            UI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
+            UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
+            int saved = SaveDC_ ? SaveDC_(dc) : 0;
+            if (IntersectClipRect_) IntersectClipRect_(dc, r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
+            send(t->notify, 0x002B, di.CtlID, (LPARAM)&di);
+            if (saved && RestoreDC_) RestoreDC_(dc, saved);
+        }
         return;
     }
     RECT c = r; c.left += t->hpad; c.right -= t->hpad;
@@ -438,7 +463,9 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t = ctl_attach<tabctl>(h);
         if (!t) return FALSE;
         t->hwnd = h; t->notify = ((const CREATESTRUCTW_ *)lp)->parent;
-        set_long(h, -16, (LONG)(style_of(h) | 0x04000000 /* WS_CLIPSIBLINGS */));
+        DWORD st = style_of(h) | 0x04000000 /* WS_CLIPSIBLINGS */;
+        if (st & TCS_VERTICAL) st |= TCS_MULTILINE;
+        set_long(h, -16, (LONG)st);
         return defproc(h, m, wp, lp);
     }
     case 0x0001: {
@@ -497,7 +524,8 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0202: case 0x0205: {   /* WM_LBUTTONUP, WM_RBUTTONUP */
         if (t->tips) { MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp; send(t->tips, 0x0400 + 7, 0, (LPARAM)&msg); }
-        tc_notify(t, m == 0x0202 ? NM_CLICK : NM_RCLICK);
+        LRESULT nr = tc_notify(t, m == 0x0202 ? NM_CLICK : NM_RCLICK);
+        if (m == 0x0205 && !nr) return defproc(h, m, wp, lp);
         return 0;
     }
     case 0x0200: if (t->tips) { MSG msg = {}; msg.hwnd = h; msg.message = m; msg.wParam = wp; msg.lParam = lp; send(t->tips, 0x0400 + 7, 0, (LPARAM)&msg); } return 0;
@@ -542,17 +570,21 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (o >= 0 && o < (int)t->items.size()) t->items[(size_t)o].state &= ~TCIS_BUTTONPRESSED;
             t->sel = -1;
             if (!(tc_style(t) & TCS_BUTTONS)) t->focus = -1;
-            if (o != -1) redraw(t);
+            if (o != -1) {
+                tab_winevent(h, 0x8006 /* EVENT_OBJECT_SELECTION */, 0);
+                if (ctl_get<tabctl>(h) == t) redraw(t);
+            }
             return o;
         }
         if (i >= (int)t->items.size()) return -1;
         if (i != o) {
             if (o >= 0 && o < (int)t->items.size()) t->items[(size_t)o].state &= ~TCIS_BUTTONPRESSED;
             t->items[(size_t)i].state |= TCIS_BUTTONPRESSED;
-            t->sel = i; t->focus = i;
+            t->sel = i;
+            if (!(tc_style(t) & TCS_BUTTONS)) t->focus = i;
             if (t->scrolling && i < t->leftmost) { t->leftmost = i; set_bounds(t); }
             tab_winevent(h, 0x8006 /* EVENT_OBJECT_SELECTION */, i + 1);
-            redraw(t);
+            if (ctl_get<tabctl>(h) == t) redraw(t);
         }
         return o;
     }

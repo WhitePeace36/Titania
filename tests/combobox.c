@@ -161,6 +161,7 @@ static void test_dropdownlist(void)
     int ih = (int)SendMessageW(c, CB_GETITEMHEIGHT, 0, 0);
     reset_notes();
     SendMessageW(ci.hwndList, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, ih * 2 + 1));
+    SendMessageW(ci.hwndList, WM_LBUTTONUP, 0, MAKELPARAM(5, ih * 2 + 1));
     CHECK(SendMessageW(c, CB_GETCURSEL, 0, 0) == 2 && !SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0));
     CHECK(noted(CBN_SELCHANGE) && noted(CBN_SELENDOK) && noted(CBN_CLOSEUP) && !noted(CBN_KILLFOCUS) && GetFocus() == c);
     /* focus leaving closes the list */
@@ -185,7 +186,7 @@ static void test_dropdownlist(void)
     SendMessageW(c, WM_KEYDOWN, VK_RETURN, 0);
     CHECK(SendMessageW(c, CB_SETDROPPEDWIDTH, 300, 0) == 300 && SendMessageW(c, CB_GETDROPPEDWIDTH, 0, 0) == 300);
     CHECK(SendMessageW(c, CB_SETDROPPEDWIDTH, 10, 0) == 120);
-    CHECK(SendMessageW(c, CB_SETDROPPEDWIDTH, (WPARAM)-5, 0) == CB_ERR);
+    CHECK(SendMessageW(c, CB_SETDROPPEDWIDTH, (WPARAM)-5, 0) == 120);
     CHECK(SendMessageW(c, CB_SETMINVISIBLE, 5, 0) == TRUE && SendMessageW(c, CB_GETMINVISIBLE, 0, 0) == 5);
     CHECK(SendMessageW(c, CB_SETMINVISIBLE, 0, 0) == FALSE && SendMessageW(c, CB_GETMINVISIBLE, 0, 0) == 5);
     /* CB_SETTOPINDEX / CB_GETTOPINDEX, CB_RESETCONTENT */
