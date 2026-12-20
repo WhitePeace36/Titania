@@ -1034,8 +1034,9 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     bool raster_req = lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && (lwant == "system" || lwant == "fixedsys" || lwant == "terminal" || lwant == "small fonts" || lwant == "ms sans serif" || lwant == "ms serif" || lwant == "courier");
     int match_weight = (single_style || raster_req) ? 400 : (full_bold && !lf.lfWeight ? 700 : lf.lfWeight);
     bool match_italic = (single_style || raster_req || tahoma_metrics) ? false : (lf.lfItalic != 0 || full_italic);
-    if (find_file(want, match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
-    if (!file && vertical && find_file(want.substr(1), match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
+    const std::string &find_name = core_sub ? base_want : want;
+    if (find_file(find_name, match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
+    if (!file && vertical && !core_sub && find_file(want.substr(1), match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     if (!file && find_file("sans-serif", match_weight, match_italic, 0, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     /* unnamed font with an explicit charset: pick an installed face that covers it (Windows font mapper) */
     if (want.empty() && lf.lfCharSet != 1 /* DEFAULT_CHARSET */) {
@@ -1062,8 +1063,8 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     std::string alias_family, alias_style;
     if (core_sub && !raster_req) {
         alias_family = core_canon;
-        bool ab = tahoma_metrics ? (match_weight >= 550) : (face_bold || full_bold);
-        bool ai = tahoma_metrics ? false : (face_italic || full_italic);
+        bool ab = face_bold;
+        bool ai = tahoma_metrics ? false : face_italic;
         alias_style = ab ? (ai ? "Bold Italic" : "Bold") : (ai ? "Italic" : "Regular");
     }
     /* lfHeight < 0: the em size; > 0: the cell height (ascent + descent); 0: a default */
@@ -1981,7 +1982,8 @@ static bool build_aliased_name_table(FT_Face face, const std::string &fam, const
     if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('n', 'a', 'm', 'e'), 0, src.data(), &len)) return false;
     uint16_t count = tt_rd16_be(src.data() + 2);
     uint16_t str_off = tt_rd16_be(src.data() + 4);
-    if (6u + (size_t)count * 12u > len || str_off > len) return false;
+    size_t hdr_len = 6u + (size_t)count * 12u;
+    if (hdr_len > len || hdr_len > 0xFFFFu || str_off > len) return false;
     std::string full = (style == "Regular") ? fam : (fam + " " + style);
     auto encode = [](const std::string &s, uint16_t plat) -> std::vector<uint8_t> {
         std::vector<uint8_t> b;
@@ -1993,11 +1995,11 @@ static bool build_aliased_name_table(FT_Face face, const std::string &fam, const
         }
         return b;
     };
-    uint16_t new_str_off = (uint16_t)(6u + count * 12u);
-    std::vector<uint8_t> hdr(new_str_off, 0), strings;
-    hdr[0] = 0; hdr[1] = 0;   /* format 0 */
-    hdr[2] = (uint8_t)(count >> 8); hdr[3] = (uint8_t)count;
-    hdr[4] = (uint8_t)(new_str_off >> 8); hdr[5] = (uint8_t)new_str_off;
+    uint16_t new_str_off = (uint16_t)hdr_len;
+    std::vector<uint8_t> hdr(hdr_len, 0), strings;
+    tt_wr16_be(hdr.data(), 0);   /* format 0 */
+    tt_wr16_be(hdr.data() + 2, count);
+    tt_wr16_be(hdr.data() + 4, new_str_off);
     for (uint16_t i = 0; i < count; i++) {
         const uint8_t *r = src.data() + 6 + (size_t)i * 12;
         uint16_t plat = tt_rd16_be(r), enc = tt_rd16_be(r + 2), lang = tt_rd16_be(r + 4), nid = tt_rd16_be(r + 6);
@@ -2011,12 +2013,8 @@ static bool build_aliased_name_table(FT_Face face, const std::string &fam, const
         uint16_t off = (uint16_t)strings.size(), vlen = (uint16_t)val.size();
         strings.insert(strings.end(), val.begin(), val.end());
         uint8_t *w = hdr.data() + 6 + (size_t)i * 12;
-        w[0] = (uint8_t)(plat >> 8); w[1] = (uint8_t)plat;
-        w[2] = (uint8_t)(enc >> 8);  w[3] = (uint8_t)enc;
-        w[4] = (uint8_t)(lang >> 8); w[5] = (uint8_t)lang;
-        w[6] = (uint8_t)(nid >> 8);  w[7] = (uint8_t)nid;
-        w[8] = (uint8_t)(vlen >> 8); w[9] = (uint8_t)vlen;
-        w[10] = (uint8_t)(off >> 8); w[11] = (uint8_t)off;
+        tt_wr16_be(w, plat); tt_wr16_be(w + 2, enc); tt_wr16_be(w + 4, lang);
+        tt_wr16_be(w + 6, nid); tt_wr16_be(w + 8, vlen); tt_wr16_be(w + 10, off);
     }
     out->swap(hdr);
     out->insert(out->end(), strings.begin(), strings.end());

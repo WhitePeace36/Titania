@@ -344,6 +344,59 @@ static void test_vertical_and_native_names(void)
         SelectObject(hdc, old);
         DeleteObject(hf);
     }
+    /* Style-suffixed substituted core fonts must keep their own family (not fall back to Noto Sans) */
+    {
+        LOGFONTA lf;
+        memset(&lf, 0, sizeof(lf));
+        lf.lfHeight = -20;
+        strcpy(lf.lfFaceName, "Courier New Bold");
+        HFONT hf_cb = CreateFontIndirectA(&lf);
+        CHECK(hf_cb != NULL, "CreateFontIndirectA(Courier New Bold)");
+        if (hf_cb) {
+            HFONT old = (HFONT)SelectObject(hdc, hf_cb);
+            TEXTMETRICA tm;
+            memset(&tm, 0, sizeof(tm));
+            CHECK(GetTextMetricsA(hdc, &tm) && !(tm.tmPitchAndFamily & TMPF_FIXED_PITCH),
+                  "Courier New Bold must remain fixed-pitch (tmPitchAndFamily=%#x)", tm.tmPitchAndFamily);
+            INT w_i = 0, w_W = 0;
+            CHECK(GetCharWidth32A(hdc, 'i', 'i', &w_i) && GetCharWidth32A(hdc, 'W', 'W', &w_W) && w_i == w_W,
+                  "Courier New Bold fixed widths i=%d W=%d", w_i, w_W);
+            char nface[64] = "";
+            CHECK(read_sfnt_name_ascii(hdc, 4, nface, sizeof(nface)) && !strcmp(nface, "Courier New Bold"),
+                  "Courier New Bold name4 got '%s'", nface);
+            SelectObject(hdc, old);
+            DeleteObject(hf_cb);
+        }
+
+        /* Times New Roman Bold (lfWeight=0) matches Times New Roman + FW_BOLD */
+        memset(&lf, 0, sizeof(lf));
+        lf.lfHeight = -20;
+        strcpy(lf.lfFaceName, "Times New Roman Bold");
+        HFONT hf_tb1 = CreateFontIndirectA(&lf);
+        memset(&lf, 0, sizeof(lf));
+        lf.lfHeight = -20;
+        lf.lfWeight = FW_BOLD;
+        strcpy(lf.lfFaceName, "Times New Roman");
+        HFONT hf_tb2 = CreateFontIndirectA(&lf);
+        CHECK(hf_tb1 && hf_tb2, "CreateFontIndirectA(Times New Roman Bold)");
+        if (hf_tb1 && hf_tb2) {
+            TEXTMETRICA tm1 = { 0 }, tm2 = { 0 };
+            INT w1[26] = { 0 }, w2[26] = { 0 };
+            HFONT old = (HFONT)SelectObject(hdc, hf_tb1);
+            GetTextMetricsA(hdc, &tm1);
+            GetCharWidth32A(hdc, 'A', 'Z', w1);
+            SelectObject(hdc, hf_tb2);
+            GetTextMetricsA(hdc, &tm2);
+            GetCharWidth32A(hdc, 'A', 'Z', w2);
+            SelectObject(hdc, old);
+            CHECK(tm1.tmHeight == tm2.tmHeight && tm1.tmAscent == tm2.tmAscent &&
+                  tm1.tmDescent == tm2.tmDescent && tm1.tmAveCharWidth == tm2.tmAveCharWidth &&
+                  memcmp(w1, w2, sizeof(w1)) == 0,
+                  "Times New Roman Bold metrics/widths match Times New Roman + FW_BOLD");
+        }
+        if (hf_tb1) DeleteObject(hf_tb1);
+        if (hf_tb2) DeleteObject(hf_tb2);
+    }
     DeleteDC(hdc);
 }
 
