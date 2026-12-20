@@ -106,6 +106,8 @@ typedef void (WINAPI *ws_cb)(DWORD err, DWORD bytes, WSAOV *ov, DWORD flags);
 typedef struct { ULONG len; char *buf; } WSABUF;
 typedef struct { void *name; INT namelen; WSABUF *lpBuffers; ULONG dwBufferCount; WSABUF Control; ULONG dwFlags; } WSAMSG_;
 
+extern void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value);
+extern uint8_t tt_handle_get_internal_flags(HANDLE h);
 namespace tt_ws2 {
 enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT, OP_XMIT };
 /* TransmitFile/TransmitPackets: memory or a file range (fd owned by the operation) */
@@ -166,14 +168,26 @@ struct alignas(64) tt_sock {
     int state = ST_FRESH;
     bool rd_eof = false;                       /* the peer's FIN was seen */
     bool eof_empty = false;                    /* ... and read to the end: no data can follow, EPOLLIN would fire for good */
-    bool oob_used = false;                     /* atomic: MSG_OOB or SIOCATMARK seen: receives keep the urgent byte (stash_oob_locked) */
+    bool oob_used = false;                     /* atomic: MSG_OOB or SIOCATMARK seen: receives keep the urgent byte */
+    bool oob_inline = false;                   /* atomic: SO_OOBINLINE enabled */
     bool oob_consumed = false;                 /* atomic: MSG_OOB read completed while !SO_OOBINLINE (drain Linux ghost byte on enable) */
+    bool oob_urg_in_skb = false;               /* Linux still holds an already-drained MSG_OOB ghost byte in skb (m) */
+    int oob_urg_pos = 0;                       /* unread normal bytes ahead of the latest drained urgent byte (m) */
+    std::deque<size_t> oob_ghost_offsets;      /* offsets of overwritten prior OOB ghost bytes in normal skb stream (m) */
+    uint32_t oob_q_len = 0;                    /* atomic mirror of oob_q.size() */
+    std::deque<uint8_t> oob_q;                 /* FIFO OOB bytes drained from kernel urgent slot (m) */
+    uint8_t *snd_buf = nullptr;                /* AFD non-blocking TCP send tail buffer (m, malloc-owned, capped) */
+    size_t snd_len = 0, snd_off = 0;           /* length & read cursor in snd_buf (m) */
+    size_t snd_buf_len = 0;                    /* atomic mirror of (snd_len - snd_off) for lock-free empty check */
+    bool snd_shut_pending = false;             /* deferred shutdown(SHUT_WR) once snd_buf drains (m) */
     bool dup_other_proc = false;               /* atomic: duplicated into another process (suppress local AFD_POLL_LOCAL_CLOSE) */
     int closing_by_closesocket = 0;            /* atomic: active closesocket() close count (suppress FD_CLOSE on closesocket) */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
     bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
+    bool in_ev_et = false;                     /* registered in et_fd (EPOLLET) for WSAEventSelect FD_ACCEPT/FD_READ re-fire */
+    uint32_t ev_last_in = 0;                   /* last observed listen backlog / FIONREAD for et_fd growth check (m) */
     bool fd_swapped = false;                   /* fd replaced while in epoll: discard any stale event from the old fd (m) */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
@@ -308,6 +322,7 @@ bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
 void defer_release(tt_object *o);
+void ev_et_remove_locked(tt_sock *s, int fd);
 void addr_note_disarm(tt_object *o);   /* ws2_32_ext.cpp: SIO_ADDRESS_LIST_CHANGE's IP Helper hook of a closed socket */
 void discard(sock_op *op);
 ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true, bool force_block = false);
@@ -423,7 +438,14 @@ inline bool unbound(tt_sock *s, int fd)
 {
     return (fd >= 0 && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) == fd) ? false : unbound_slow(s, fd);
 }
-void excl_bind_remove(tt_sock *s);
+bool oob_drain_kernel_locked(tt_sock *s, int fd);
+void excl_bind_remove(tt_sock *s, uint16_t *out_port = nullptr);
+void excl_bind_promote_port(uint16_t port);
+inline void wsa_handle_register(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 4u, 4u); }
+inline bool wsa_handle_known(SOCKET h) { return (::tt_handle_get_internal_flags((HANDLE)h) & 4u) != 0; }
+inline void dup_unbound_mark(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 8u); }
+inline void dup_unbound_clear(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 0u); }
+inline bool dup_unbound_check(SOCKET h) { return (::tt_handle_get_internal_flags((HANDLE)h) & 8u) != 0; }
 inline void note_stream_rst(tt_sock *s, int e)
 {
     if (s->type != SOCK_STREAM) return;
@@ -492,7 +514,10 @@ struct sref {
         if (not_started()) return false;
         if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
         o = tt::handle((HANDLE)h, TT_OBJ_FILE);
-        if (o) s = o->u.file.sock ? o->u.file.sock : adopt(o.get());
+        if (o) {
+            if (o->u.file.sock) s = o->u.file.sock;
+            else if ((s = adopt(o.get())) != nullptr) wsa_handle_register(h);
+        }
         if (!s || !hold()) { set_wsa(WSAENOTSOCK); return false; }
         return true;
     }

@@ -812,7 +812,11 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
         if (k > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
         else if (k < 0 && errno != EAGAIN && errno != EINTR) { int pe = errno; note_stream_rst(s, pe); if (!s->peek_err) s->peek_err = pe; }
         post_events(s, f);
-    } else { int ce = (s->rd_eof || s->dead) ? s->errs[5] : 0; memset(s->errs, 0, sizeof s->errs); s->errs[5] = ce; }
+    } else {
+        int ce = (s->rd_eof || s->dead) ? s->errs[5] : 0; memset(s->errs, 0, sizeof s->errs); s->errs[5] = ce;
+        if (s->hwnd && s->type == SOCK_STREAM && s->state == ST_CONNECTED && !s->oob_q.empty() && !s->oob_inline && (mask & WS_FD_OOB))
+            post_events(s, WS_FD_OOB);
+    }
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);

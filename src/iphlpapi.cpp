@@ -995,9 +995,17 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     }
     unsigned oif = src_if ? src_if->index : want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
     /* the loopback interface (named, or the source's) reaches only this host: Win11 ERROR_NETWORK_UNREACHABLE (Linux
-     * would route out of another interface) */
+     * would route out of another interface). Exception: Win11 returns NO_ERROR with zeroed route and best_src = *source
+     * when a non-loopback LUID is given with a loopback IPv6 source and link-local destination (iphlpapi.c:3869). */
     const ifc *pin = src_if ? src_if : want;
     if (pin && (pin->flags & IFF_LOOPBACK) && !(fam == AF_INET ? d[0] == 127 : is_v6_lo(d))) {
+        if (src_if && luid && *luid && fam == AF_INET6 && is_v6_ll(d)) {
+            const ifc *lif = nullptr;
+            if (find_if(list, *luid, 0, &lif) && !(lif->flags & IFF_LOOPBACK)) {
+                put_inet(best_src, fam, s, 0);
+                return NO_ERROR_;
+            }
+        }
         bool local = false;
         for (const ifc &i : list)
             for (const uaddr &u : fam == AF_INET ? i.v4 : i.v6)

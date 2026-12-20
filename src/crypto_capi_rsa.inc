@@ -10,7 +10,11 @@
 #include <sys/stat.h>
 
 namespace {
-constexpr DWORD CALG_RSA_KEYX_ = 0xA400, CALG_RSA_SIGN_ = 0x2400, AT_KEYEXCHANGE_ = 1, AT_SIGNATURE_ = 2;
+constexpr DWORD CALG_RSA_KEYX_ = 0xA400, CALG_RSA_SIGN_ = 0x2400, CALG_DSS_SIGN_ = 0x2200,
+                CALG_DH_SF_ = 0xAA01, CALG_DH_EPHEM_ = 0xAA02, CALG_AGREEDKEY_ANY_ = 0xAA03,
+                AT_KEYEXCHANGE_ = 1, AT_SIGNATURE_ = 2;
+constexpr DWORD CRYPT_PREGEN_ = 0x40;
+constexpr DWORD MAGIC_DSS1_ = 0x31535344, MAGIC_DSS2_ = 0x32535344, MAGIC_DH1_ = 0x31484400, MAGIC_DH2_ = 0x32484400, MAGIC_DH3_ = 0x33484400;
 constexpr DWORD CRYPT_VERIFYCONTEXT_ = 0xF0000000, CRYPT_NEWKEYSET_ = 8, CRYPT_DELETEKEYSET_ = 0x10, CRYPT_MACHINE_KEYSET_ = 0x20, CRYPT_SILENT_ = 0x40,
                 CRYPT_DEFAULT_CONTAINER_OPTIONAL_ = 0x80;
 constexpr DWORD NTE_BAD_KEYSET__ = 0x80090016, NTE_EXISTS__ = 0x8009000F, NTE_KEYSET_NOT_DEF__ = 0x80090019, NTE_BAD_PROV_TYPE__ = 0x80090014,
@@ -20,7 +24,6 @@ const struct { const char *name; DWORD type; } prov_names[] = {
     { "Microsoft Base Cryptographic Provider v1.0", 1 },
     { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
     { "Microsoft Strong Cryptographic Provider", 1 },
-    { "Microsoft RSA Signature Cryptographic Provider", 2 },
     { "Microsoft Base DSS Cryptographic Provider", 3 },
     { "Microsoft RSA SChannel Cryptographic Provider", 12 },
     { "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider", 13 },
@@ -116,12 +119,340 @@ EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err)
 capi_key *rsa_key(EVP_PKEY *pk, DWORD algid, DWORD flags, capi_prov *p)
 {
     capi_key *k = new capi_key();
-    EVP_PKEY_up_ref(pk);
+    if (pk) EVP_PKEY_up_ref(pk);
     k->pk = pk; k->algid = algid; k->flags = flags; k->prov_id = p ? p->id : 0;
+    k->is_dss = p && p->is_dss;
     return capi_reg(k);
 }
-bool has_private(EVP_PKEY *k) { BIGNUM *d = nullptr; bool r = EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_D, &d); BN_clear_free(d); return r; }
-DWORD spec_of_alg(DWORD a) { return a == CALG_RSA_SIGN_ || a == AT_SIGNATURE_ ? AT_SIGNATURE_ : AT_KEYEXCHANGE_; }
+bool has_private(EVP_PKEY *k)
+{
+    BIGNUM *d = nullptr;
+    bool r = EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_D, &d) == 1 ||
+             EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_PRIV_KEY, &d) == 1;
+    BN_clear_free(d);
+    return r;
+}
+DWORD spec_of_alg(DWORD a) { return a == CALG_RSA_SIGN_ || a == CALG_DSS_SIGN_ || a == AT_SIGNATURE_ ? AT_SIGNATURE_ : AT_KEYEXCHANGE_; }
+
+/* ---- DSS / DH keygen, blobs and DER <-> raw LE signature conversion ---- */
+pthread_mutex_t dss_param_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<DWORD, EVP_PKEY *> dsa_param_cache;
+std::unordered_map<DWORD, std::vector<BYTE>> dh_prime_cache;
+
+EVP_PKEY *gen_dsa_key(DWORD bitlen)
+{
+    if (bitlen < 1024) {
+        /* OpenSSL 4.1.1 ossl_ffc_params_FIPS186_2_generate rejects L < 1024 even with ffc_type="fips186_2";
+         * construct cached FIPS 186-2 (p, q, g) directly via BIGNUM for 512..960-bit keys (dssenh.c). */
+        struct dsa_dom { std::vector<BYTE> p, q, g; };
+        static std::unordered_map<DWORD, dsa_dom> dsa_small_cache;
+        dsa_dom dom;
+        { tt::ScopedLock l(dss_param_lock); auto it = dsa_small_cache.find(bitlen); if (it != dsa_small_cache.end()) dom = it->second; }
+        BN_CTX *bctx = BN_CTX_new();
+        if (!bctx) return nullptr;
+        BIGNUM *p = nullptr, *q = nullptr, *g = nullptr;
+        if (!dom.p.empty()) {
+            p = BN_bin2bn(dom.p.data(), (int)dom.p.size(), nullptr);
+            q = BN_bin2bn(dom.q.data(), (int)dom.q.size(), nullptr);
+            g = BN_bin2bn(dom.g.data(), (int)dom.g.size(), nullptr);
+        } else {
+            q = BN_new(); p = BN_new(); g = BN_new();
+            BIGNUM *k = BN_new(), *h = BN_new(), *rem = BN_new();
+            bool ok = q && p && g && k && h && rem && BN_generate_prime_ex2(q, 160, 0, nullptr, nullptr, nullptr, bctx) == 1;
+            for (int tries = 0; ok && tries < 4096; tries++) {
+                if (BN_rand(p, (int)bitlen, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ODD) != 1 ||
+                    BN_div(k, rem, p, q, bctx) != 1 || BN_sub(p, p, rem) != 1 || BN_add_word(p, 1) != 1) { ok = false; break; }
+                if ((DWORD)BN_num_bits(p) == bitlen && BN_check_prime(p, bctx, nullptr) == 1) {
+                    for (BN_ULONG hv = 2; hv < 256; hv++) {
+                        BN_set_word(h, hv);
+                        if (BN_mod_exp(g, h, k, p, bctx) == 1 && !BN_is_one(g)) goto found_dom;
+                    }
+                }
+            }
+            ok = false;
+        found_dom:
+            BN_free(k); BN_free(h); BN_free(rem);
+            if (!ok) { BN_free(p); BN_free(q); BN_free(g); BN_CTX_free(bctx); ERR_clear_error(); return nullptr; }
+            dom.p.resize((size_t)BN_num_bytes(p)); BN_bn2bin(p, dom.p.data());
+            dom.q.resize((size_t)BN_num_bytes(q)); BN_bn2bin(q, dom.q.data());
+            dom.g.resize((size_t)BN_num_bytes(g)); BN_bn2bin(g, dom.g.data());
+            tt::ScopedLock l(dss_param_lock);
+            dsa_small_cache.emplace(bitlen, dom);
+        }
+        BIGNUM *x = BN_new(), *y = BN_new(), *lim = q ? BN_dup(q) : nullptr;
+        EVP_PKEY *pkey = nullptr;
+        if (p && q && g && x && y && lim &&
+            BN_sub_word(lim, 3) == 1 && BN_rand_range(x, lim) == 1 && BN_add_word(x, 2) == 1 &&
+            BN_mod_exp(y, g, x, p, bctx) == 1) {
+            OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+            EVP_PKEY_CTX *fctx = EVP_PKEY_CTX_new_from_name(nullptr, "DSA", nullptr);
+            if (bld && fctx && OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p) &&
+                OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, q) &&
+                OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g) &&
+                OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, y) &&
+                OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, x)) {
+                if (OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(bld)) {
+                    if (EVP_PKEY_fromdata_init(fctx) <= 0 || EVP_PKEY_fromdata(fctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0) {
+                        pkey = nullptr; ERR_clear_error();
+                    }
+                    OSSL_PARAM_free(params);
+                }
+            }
+            EVP_PKEY_CTX_free(fctx); OSSL_PARAM_BLD_free(bld);
+        }
+        BN_free(p); BN_free(q); BN_free(g); BN_free(y); BN_free(lim); BN_clear_free(x); BN_CTX_free(bctx);
+        return pkey;
+    }
+    EVP_PKEY *params = nullptr;
+    {
+        tt::ScopedLock l(dss_param_lock);
+        auto it = dsa_param_cache.find(bitlen);
+        if (it != dsa_param_cache.end()) { params = it->second; EVP_PKEY_up_ref(params); }
+    }
+    if (!params) {
+        EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_name(nullptr, "DSA", nullptr);
+        if (!pctx) return nullptr;
+        unsigned int pbits = bitlen, qbits = 160;
+        OSSL_PARAM pp[] = {
+            OSSL_PARAM_construct_uint(OSSL_PKEY_PARAM_FFC_PBITS, &pbits),
+            OSSL_PARAM_construct_uint(OSSL_PKEY_PARAM_FFC_QBITS, &qbits),
+            OSSL_PARAM_construct_end()
+        };
+        if (EVP_PKEY_paramgen_init(pctx) <= 0 || EVP_PKEY_CTX_set_params(pctx, pp) <= 0 ||
+            EVP_PKEY_paramgen(pctx, &params) <= 0) {
+            EVP_PKEY_CTX_free(pctx); ERR_clear_error(); return nullptr;
+        }
+        EVP_PKEY_CTX_free(pctx);
+        tt::ScopedLock l(dss_param_lock);
+        if (dsa_param_cache.find(bitlen) == dsa_param_cache.end()) {
+            EVP_PKEY_up_ref(params);
+            dsa_param_cache[bitlen] = params;
+        }
+    }
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_from_pkey(nullptr, params, nullptr);
+    EVP_PKEY_free(params);
+    if (!kctx) return nullptr;
+    EVP_PKEY *pkey = nullptr;
+    if (EVP_PKEY_keygen_init(kctx) <= 0 || EVP_PKEY_keygen(kctx, &pkey) <= 0) {
+        pkey = nullptr; ERR_clear_error();
+    }
+    EVP_PKEY_CTX_free(kctx);
+    return pkey;
+}
+
+EVP_PKEY *gen_dh_key(DWORD bitlen)
+{
+    std::vector<BYTE> p_be;
+    {
+        tt::ScopedLock l(dss_param_lock);
+        auto it = dh_prime_cache.find(bitlen);
+        if (it != dh_prime_cache.end()) p_be = it->second;
+    }
+    BIGNUM *p_bn = nullptr;
+    BN_CTX *bctx = BN_CTX_new();
+    if (!bctx) return nullptr;
+    if (!p_be.empty()) {
+        p_bn = BN_bin2bn(p_be.data(), (int)p_be.size(), nullptr);
+    } else {
+        p_bn = BN_new();
+        if (!p_bn || BN_generate_prime_ex2(p_bn, (int)bitlen, 0, nullptr, nullptr, nullptr, bctx) != 1) {
+            BN_free(p_bn); BN_CTX_free(bctx); ERR_clear_error(); return nullptr;
+        }
+        p_be.resize((size_t)BN_num_bytes(p_bn));
+        BN_bn2bin(p_bn, p_be.data());
+        tt::ScopedLock l(dss_param_lock);
+        dh_prime_cache.emplace(bitlen, p_be);
+    }
+    BIGNUM *g_bn = BN_new(), *x_bn = BN_new(), *y_bn = BN_new(), *lim = p_bn ? BN_dup(p_bn) : nullptr;
+    EVP_PKEY *pkey = nullptr;
+    if (p_bn && g_bn && x_bn && y_bn && lim &&
+        BN_set_word(g_bn, 2) == 1 && BN_sub_word(lim, 3) == 1 &&
+        BN_rand_range(x_bn, lim) == 1 && BN_add_word(x_bn, 2) == 1 &&
+        BN_mod_exp(y_bn, g_bn, x_bn, p_bn, bctx) == 1) {
+        OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+        EVP_PKEY_CTX *fctx = EVP_PKEY_CTX_new_from_name(nullptr, "DH", nullptr);
+        if (bld && fctx &&
+            OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p_bn) &&
+            OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g_bn) &&
+            OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, x_bn) &&
+            OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, y_bn)) {
+            OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(bld);
+            if (params) {
+                if (EVP_PKEY_fromdata_init(fctx) <= 0 || EVP_PKEY_fromdata(fctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0) {
+                    pkey = nullptr; ERR_clear_error();
+                }
+                OSSL_PARAM_free(params);
+            }
+        }
+        EVP_PKEY_CTX_free(fctx); OSSL_PARAM_BLD_free(bld);
+    }
+    BN_free(p_bn); BN_free(g_bn); BN_free(y_bn); BN_free(lim); BN_clear_free(x_bn); BN_CTX_free(bctx);
+    return pkey;
+}
+
+EVP_PKEY *dss_from_blob(const BYTE *d, size_t n, bool priv_blob, DWORD *out_bits, BYTE out_seed[24])
+{
+    if (n < 16) return nullptr;
+    DWORD magic = 0, bitlen = 0;
+    memcpy(&magic, d + 8, 4); memcpy(&bitlen, d + 12, 4);
+    if (magic != (priv_blob ? MAGIC_DSS2_ : MAGIC_DSS1_)) return nullptr;
+    if (bitlen < 512 || bitlen > 2048 || (bitlen & 63u)) return nullptr;
+    size_t ks = bitlen / 8u;
+    size_t need = 16 + ks * 2 + 20 + (priv_blob ? 20 : ks) + 24;
+    if (n < need) return nullptr;
+    size_t off = 16;
+    BIGNUM *p = BN_lebin2bn(d + off, (int)ks, nullptr); off += ks;
+    BIGNUM *q = BN_lebin2bn(d + off, 20, nullptr); off += 20;
+    BIGNUM *g = BN_lebin2bn(d + off, (int)ks, nullptr); off += ks;
+    BIGNUM *x = nullptr, *y = nullptr;
+    if (priv_blob) {
+        x = BN_lebin2bn(d + off, 20, nullptr); off += 20;
+        BN_CTX *bctx = BN_CTX_new();
+        y = BN_new();
+        if (!bctx || !y || !p || !g || !x || BN_mod_exp(y, g, x, p, bctx) != 1) {
+            BN_CTX_free(bctx); BN_free(p); BN_free(q); BN_free(g); BN_free(y); BN_clear_free(x);
+            return nullptr;
+        }
+        BN_CTX_free(bctx);
+    } else {
+        y = BN_lebin2bn(d + off, (int)ks, nullptr); off += ks;
+    }
+    if (out_seed) memcpy(out_seed, d + off, 24);
+    if (out_bits) *out_bits = bitlen;
+    OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(nullptr, "DSA", nullptr);
+    EVP_PKEY *pkey = nullptr;
+    if (bld && ctx && p && q && g && y &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_Q, q) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, y) &&
+        (!x || OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, x))) {
+        OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(bld);
+        if (params) {
+            int sel = x ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY;
+            if (EVP_PKEY_fromdata_init(ctx) <= 0 || EVP_PKEY_fromdata(ctx, &pkey, sel, params) <= 0) {
+                pkey = nullptr; ERR_clear_error();
+            }
+            OSSL_PARAM_free(params);
+        }
+    }
+    EVP_PKEY_CTX_free(ctx); OSSL_PARAM_BLD_free(bld);
+    BN_free(p); BN_free(q); BN_free(g); BN_free(y); BN_clear_free(x);
+    return pkey;
+}
+
+bool dss_export_blob(const capi_key *k, EVP_PKEY *pk, DWORD blob_type, std::vector<BYTE> &out)
+{
+    if (!pk) return false;
+    DWORD bits = k->dss_bits ? k->dss_bits : (((DWORD)EVP_PKEY_get_bits(pk) + 63u) & ~63u);
+    size_t ks = bits / 8u;
+    if (k->algid == CALG_DSS_SIGN_) {
+        bool priv = (blob_type == 7);
+        BIGNUM *p = nullptr, *q = nullptr, *g = nullptr, *pub = nullptr, *x = nullptr;
+        bool ok = EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_FFC_P, &p) == 1 &&
+                  EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_FFC_Q, &q) == 1 &&
+                  EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_FFC_G, &g) == 1 &&
+                  (priv ? EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_PRIV_KEY, &x) == 1
+                        : EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_PUB_KEY, &pub) == 1);
+        if (ok) {
+            out.assign(16 + ks * 2 + 20 + (priv ? 20 : ks) + 24, 0);
+            out[0] = (BYTE)blob_type; out[1] = 2;
+            DWORD alg = CALG_DSS_SIGN_, magic = priv ? MAGIC_DSS2_ : MAGIC_DSS1_;
+            memcpy(&out[4], &alg, 4); memcpy(&out[8], &magic, 4); memcpy(&out[12], &bits, 4);
+            size_t off = 16;
+            ok = BN_bn2lebinpad(p, &out[off], (int)ks) == (int)ks; off += ks;
+            ok = ok && BN_bn2lebinpad(q, &out[off], 20) == 20; off += 20;
+            ok = ok && BN_bn2lebinpad(g, &out[off], (int)ks) == (int)ks; off += ks;
+            if (priv) { ok = ok && BN_bn2lebinpad(x, &out[off], 20) == 20; off += 20; }
+            else { ok = ok && BN_bn2lebinpad(pub, &out[off], (int)ks) == (int)ks; off += ks; }
+            if (k->has_dss_seed) memcpy(&out[off], k->dss_seed, 24);
+            else memset(&out[off], 0xFF, 4);
+        }
+        BN_free(p); BN_free(q); BN_free(g); BN_free(pub); BN_clear_free(x);
+        if (!ok && !out.empty()) { OPENSSL_cleanse(out.data(), out.size()); out.clear(); }
+        return ok;
+    }
+    if (k->algid == CALG_DH_SF_ || k->algid == CALG_DH_EPHEM_) {
+        bool priv = (blob_type == 7);
+        BIGNUM *p = nullptr, *g = nullptr, *pub = nullptr, *x = nullptr;
+        bool ok = false;
+        if (!priv) {
+            ok = EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_PUB_KEY, &pub) == 1;
+            if (ok) {
+                out.assign(16 + ks, 0);
+                out[0] = 6; out[1] = 2;
+                DWORD magic = MAGIC_DH1_;
+                memcpy(&out[4], &k->algid, 4); memcpy(&out[8], &magic, 4); memcpy(&out[12], &bits, 4);
+                ok = BN_bn2lebinpad(pub, &out[16], (int)ks) == (int)ks;
+            }
+        } else {
+            ok = EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_FFC_P, &p) == 1 &&
+                 EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_FFC_G, &g) == 1 &&
+                 EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_PRIV_KEY, &x) == 1;
+            if (ok) {
+                out.assign(16 + ks * 3, 0);
+                out[0] = 7; out[1] = 2;
+                DWORD magic = MAGIC_DH2_;
+                memcpy(&out[4], &k->algid, 4); memcpy(&out[8], &magic, 4); memcpy(&out[12], &bits, 4);
+                size_t off = 16;
+                ok = BN_bn2lebinpad(p, &out[off], (int)ks) == (int)ks; off += ks;
+                ok = ok && BN_bn2lebinpad(g, &out[off], (int)ks) == (int)ks; off += ks;
+                ok = ok && BN_bn2lebinpad(x, &out[off], (int)ks) == (int)ks;
+            }
+        }
+        BN_free(p); BN_free(g); BN_free(pub); BN_clear_free(x);
+        if (!ok && !out.empty()) { OPENSSL_cleanse(out.data(), out.size()); out.clear(); }
+        return ok;
+    }
+    return false;
+}
+
+bool dss_der_to_sig40(const BYTE *der, size_t der_len, BYTE out40[40])
+{
+    if (!der || der_len < 8 || der[0] != 0x30) return false;
+    size_t pos = 1, slen = der[pos++];
+    if (slen & 0x80) {
+        size_t nb = slen & 0x7F;
+        if (!nb || nb > 2 || pos + nb > der_len) return false;
+        slen = 0;
+        for (size_t i = 0; i < nb; i++) slen = (slen << 8) | der[pos++];
+    }
+    if (pos + slen > der_len) return false;
+    size_t end = pos + slen;
+    auto rd = [&](BYTE dst[20]) -> bool {
+        if (pos + 2 > end || der[pos++] != 0x02) return false;
+        size_t il = der[pos++];
+        if ((il & 0x80) || pos + il > end) return false;
+        const BYTE *p = der + pos; pos += il;
+        while (il > 0 && *p == 0) { p++; il--; }
+        if (il > 20) return false;
+        memset(dst, 0, 20);
+        for (size_t i = 0; i < il; i++) dst[i] = p[il - 1 - i];
+        return true;
+    };
+    return rd(out40) && rd(out40 + 20) && pos == end;
+}
+
+std::vector<BYTE> dss_sig40_to_der(const BYTE in40[40])
+{
+    auto enc = [](const BYTE le[20], std::vector<BYTE> &o) {
+        BYTE be[20];
+        for (size_t i = 0; i < 20; i++) be[i] = le[19 - i];
+        size_t off = 0;
+        while (off < 19 && be[off] == 0) off++;
+        size_t len = 20 - off;
+        bool pad = (be[off] & 0x80u) != 0;
+        o.push_back(0x02); o.push_back((BYTE)(len + (pad ? 1u : 0u)));
+        if (pad) o.push_back(0);
+        o.insert(o.end(), be + off, be + 20);
+    };
+    std::vector<BYTE> body, der;
+    enc(in40, body); enc(in40 + 20, body);
+    der.push_back(0x30); der.push_back((BYTE)body.size());
+    der.insert(der.end(), body.begin(), body.end());
+    return der;
+}
 bool store_pair(capi_prov *p, DWORD spec, EVP_PKEY *k, bool exportable, DWORD *err)
 {
     tt::ScopedLock l(p->lock);
@@ -232,7 +563,9 @@ EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
 EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
 {
     auto k = as_ckey(h);
-    if (!k || !k->pk) return nullptr;
+    if (!k) return nullptr;
+    tt::ScopedLock l(k->lock);
+    if (!k->pk) return nullptr;
     EVP_PKEY_up_ref(k->pk);
     if (exportable) *exportable = k->flags & CRYPT_EXPORTABLE_;
     return k->pk;
@@ -290,6 +623,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         capi_prov *p = new capi_prov();
         p->base = name == "Microsoft Base Cryptographic Provider v1.0";
         p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
+        p->is_dss = (type == 3 || type == 13 || type == 18);
         p->name = name; p->type = type; p->machine = machine; p->vc = true;
         ULONG_PTR h = (ULONG_PTR)capi_reg(p);
         memcpy(out, &h, sizeof h);
@@ -335,6 +669,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     p->verify = opt_no_container; p->machine = machine; p->container = opt_no_container ? "" : container; p->name = name; p->type = type;
     p->base = name == "Microsoft Base Cryptographic Provider v1.0";
     p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
+    p->is_dss = (type == 3 || type == 13 || type == 18);
     if (!opt_no_container) load_keys(p);
     ULONG_PTR h = (ULONG_PTR)capi_reg(p);
     memcpy(out, &h, sizeof h);
@@ -556,6 +891,58 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+    if (p->is_dss) {
+        if (a == AT_SIGNATURE_ || a == CALG_DSS_SIGN_) {
+            ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+            unsigned bits = f >> 16;
+            if (!bits) bits = 1024;
+            if (bits < 512 || bits > 1024) return fail(NTE_BAD_FLAGS);
+            if (bits & 63u) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
+            if (f & CRYPT_PREGEN_) {
+                capi_key *ck = rsa_key(nullptr, CALG_DSS_SIGN_, f & 0xFFFF, p.get());
+                ck->dss_bits = bits;
+                ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
+                return TRUE;
+            }
+            EVP_PKEY *k = gen_dsa_key(bits);
+            if (!k) return fail(NTE_FAIL_);
+            DWORD err = 0;
+            if (!store_pair(p.get(), AT_SIGNATURE_, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
+            capi_key *ck = rsa_key(k, CALG_DSS_SIGN_, f & 0xFFFF, p.get());
+            ck->dss_bits = bits;
+            ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
+            EVP_PKEY_free(k);
+            return TRUE;
+        }
+        if (a == AT_KEYEXCHANGE_ || a == CALG_DH_SF_ || a == CALG_DH_EPHEM_) {
+            if (p->type == 3 /* PROV_DSS */) return fail(NTE_BAD_ALGID);
+            ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+            bool base_dh = !strcasecmp(p->name.c_str(), "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider");
+            unsigned max_bits = base_dh ? 1024u : 4096u;
+            unsigned bits = f >> 16;
+            if (!bits) bits = 1024;
+            if (bits < 512 || bits > max_bits || (bits & 63u)) return fail(NTE_BAD_FLAGS);
+            DWORD alg = (a == AT_KEYEXCHANGE_) ? CALG_DH_SF_ : a;
+            if (f & CRYPT_PREGEN_) {
+                capi_key *ck = rsa_key(nullptr, alg, f & 0xFFFF, p.get());
+                ck->dss_bits = bits;
+                ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
+                return TRUE;
+            }
+            EVP_PKEY *k = gen_dh_key(bits);
+            if (!k) return fail(NTE_FAIL_);
+            if (alg == CALG_DH_SF_) {
+                DWORD err = 0;
+                if (!store_pair(p.get(), AT_KEYEXCHANGE_, k, f & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
+            }
+            capi_key *ck = rsa_key(k, alg, f & 0xFFFF, p.get());
+            ck->dss_bits = bits;
+            ULONG_PTR kh = (ULONG_PTR)ck; memcpy(out, &kh, sizeof kh);
+            EVP_PKEY_free(k);
+            return TRUE;
+        }
+        return sym_CryptGenKey(h, a, f, out);
+    }
     if (a != AT_KEYEXCHANGE_ && a != AT_SIGNATURE_ && a != CALG_RSA_KEYX_ && a != CALG_RSA_SIGN_) return sym_CryptGenKey(h, a, f, out);
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if ((f & 0xFFFFu) & ~0xC05Fu) return fail(NTE_BAD_FLAGS);
@@ -588,7 +975,11 @@ static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
         EVP_PKEY_up_ref(pk);
         exp = p->exportable[spec];
     }
-    *out = (ULONG_PTR)rsa_key(pk, spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_, exp ? CRYPT_EXPORTABLE_ : 0, p.get());
+    DWORD alg = p->is_dss ? (spec == AT_SIGNATURE_ ? CALG_DSS_SIGN_ : CALG_DH_SF_)
+                          : (spec == AT_SIGNATURE_ ? CALG_RSA_SIGN_ : CALG_RSA_KEYX_);
+    capi_key *ck = rsa_key(pk, alg, exp ? CRYPT_EXPORTABLE_ : 0, p.get());
+    if (p->is_dss) ck->dss_bits = (((DWORD)EVP_PKEY_get_bits(pk) + 63u) & ~63u);
+    *out = (ULONG_PTR)ck;
     EVP_PKEY_free(pk);
     return TRUE;
 }
@@ -616,6 +1007,48 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
     DWORD algid; memcpy(&algid, data + 4, 4);
     switch (data[0]) {
     case 6: {   /* PUBLICKEYBLOB */
+        if (algid == CALG_DSS_SIGN_) {
+            DWORD bits = 0; BYTE seed[24] = {};
+            EVP_PKEY *k = dss_from_blob(data, len, false, &bits, seed);
+            if (!k) return fail(NTE_BAD_DATA_);
+            capi_key *ck = rsa_key(k, algid, flags, p.get());
+            ck->dss_bits = bits; memcpy(ck->dss_seed, seed, 24); ck->has_dss_seed = true;
+            *out = (ULONG_PTR)ck;
+            EVP_PKEY_free(k);
+            return TRUE;
+        }
+        if ((algid == CALG_DH_SF_ || algid == CALG_DH_EPHEM_) && pub) {
+            auto local = as_ckey(pub);
+            capi_pk_pin lpk(local.get());
+            if (!local || !lpk || EVP_PKEY_get_base_id(lpk) != EVP_PKEY_DH || !has_private(lpk)) return fail(NTE_BAD_KEY);
+            if (len < 16) return fail(NTE_BAD_DATA_);
+            DWORD magic = 0, bitlen = 0;
+            memcpy(&magic, data + 8, 4); memcpy(&bitlen, data + 12, 4);
+            if (magic != MAGIC_DH1_ || bitlen < 512 || bitlen > 4096 || (bitlen & 63u))
+                return fail(NTE_BAD_DATA_);
+            size_t ks = bitlen / 8u;
+            if (len < 16 + ks) return fail(NTE_BAD_DATA_);
+            BIGNUM *p_bn = nullptr, *x_bn = nullptr;
+            BIGNUM *peer_y = BN_lebin2bn(data + 16, (int)ks, nullptr);
+            BIGNUM *sec = BN_new();
+            BN_CTX *bctx = BN_CTX_new();
+            std::vector<BYTE> secret(ks, 0);
+            bool ok = peer_y && sec && bctx &&
+                      EVP_PKEY_get_bn_param(lpk, OSSL_PKEY_PARAM_FFC_P, &p_bn) == 1 &&
+                      EVP_PKEY_get_bn_param(lpk, OSSL_PKEY_PARAM_PRIV_KEY, &x_bn) == 1 &&
+                      (size_t)BN_num_bytes(p_bn) == ks &&
+                      BN_mod_exp(sec, peer_y, x_bn, p_bn, bctx) == 1 &&
+                      BN_bn2lebinpad(sec, secret.data(), (int)ks) == (int)ks;
+            BN_CTX_free(bctx); BN_free(p_bn); BN_clear_free(x_bn); BN_free(peer_y); BN_clear_free(sec);
+            if (!ok) { OPENSSL_cleanse(secret.data(), secret.size()); return fail(NTE_BAD_DATA_); }
+            capi_key *sk = new (std::nothrow) capi_key();
+            if (!sk) { OPENSSL_cleanse(secret.data(), secret.size()); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            sk->algid = CALG_AGREEDKEY_ANY_; sk->flags = flags; sk->prov_id = p->id;
+            sk->is_dss = true; sk->dh_agreed = true;
+            sk->key = std::move(secret);
+            *out = (ULONG_PTR)capi_reg(sk);
+            return TRUE;
+        }
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
         EVP_PKEY *k = cr::rsa_from_pubkeyblob(data, len);
         if (!k) return fail(NTE_BAD_DATA_);
@@ -625,6 +1058,17 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
     }
     case 7: {   /* PRIVATEKEYBLOB: into the container */
         if (pub) return fail(as_ckey(pub) ? NTE_BAD_KEY : (HRESULT)ERROR_INVALID_PARAMETER);   /* encrypted private blobs: not supported */
+        if (algid == CALG_DSS_SIGN_) {
+            DWORD bits = 0, err = 0; BYTE seed[24] = {};
+            EVP_PKEY *k = dss_from_blob(data, len, true, &bits, seed);
+            if (!k) return fail(NTE_BAD_DATA_);
+            if (!store_pair(p.get(), AT_SIGNATURE_, k, flags & CRYPT_EXPORTABLE_, &err)) { EVP_PKEY_free(k); return fail(err); }
+            capi_key *ck = rsa_key(k, algid, flags, p.get());
+            ck->dss_bits = bits; memcpy(ck->dss_seed, seed, 24); ck->has_dss_seed = true;
+            *out = (ULONG_PTR)ck;
+            EVP_PKEY_free(k);
+            return TRUE;
+        }
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
         DWORD err = 0;
         EVP_PKEY *k = from_private_blob(data, len, &err);
@@ -659,6 +1103,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (pub && !x) return fail(ERROR_INVALID_PARAMETER);
         EVP_PKEY *kx = nullptr;
         if (x) {
+            tt::ScopedLock xl(x->lock);
             kx = x->pk;
             if (kx) EVP_PKEY_up_ref(kx);
         } else {
@@ -715,14 +1160,22 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
         }
         return fail(NTE_BAD_TYPE);
     }
-    if (k->pk) {
+    if (capi_pk_pin pk(k.get()); pk) {
         std::vector<BYTE> b;
-        if (type == 6 /* PUBLICKEYBLOB */) { if (e) return fail(NTE_BAD_KEY); b = cr::rsa_pubkeyblob(k->pk, k->algid); }
+        if (k->algid == CALG_DSS_SIGN_ || k->algid == CALG_DH_SF_ || k->algid == CALG_DH_EPHEM_) {
+            if (type != 6 && type != 7) return fail(NTE_BAD_TYPE);
+            if (e) return fail(NTE_BAD_KEY);
+            if (type == 7) {
+                if (!has_private(pk)) return fail(NTE_BAD_KEY_STATE_);
+                if (!(k->flags & CRYPT_EXPORTABLE_)) return fail(NTE_BAD_KEY_STATE_);
+            }
+            if (!dss_export_blob(k.get(), pk, type, b)) return fail(NTE_BAD_KEY);
+        } else if (type == 6 /* PUBLICKEYBLOB */) { if (e) return fail(NTE_BAD_KEY); b = cr::rsa_pubkeyblob(pk, k->algid); }
         else if (type == 7 /* PRIVATEKEYBLOB */) {
             if (e) return fail(NTE_BAD_KEY);
-            if (!has_private(k->pk)) return fail(NTE_BAD_KEY_STATE_);
+            if (!has_private(pk)) return fail(NTE_BAD_KEY_STATE_);
             if (!(k->flags & CRYPT_EXPORTABLE_)) return fail(NTE_BAD_KEY_STATE_);
-            b = private_blob(k->pk, k->algid);
+            b = private_blob(pk, k->algid);
         } else return fail(NTE_BAD_TYPE);
         BOOL r = put_param(b.data(), (DWORD)b.size(), d, l);
         OPENSSL_cleanse(b.data(), b.size());
@@ -731,14 +1184,15 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
     if (type == 1 /* SIMPLEBLOB */) {
         if (!e) return fail(NTE_NO_KEY__);   /* no exchange key named (rsaenh) */
         auto x = as_ckey(e);
-        if (!x || !x->pk) return fail(NTE_BAD_KEY);
+        capi_pk_pin xpk(x.get());
+        if (!x || !xpk) return fail(NTE_BAD_KEY);
         if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
-        DWORD ml = (rsa_bits(x->pk) + 7) / 8, need = 12 + ml;
+        DWORD ml = (rsa_bits(xpk) + 7) / 8, need = 12 + ml;
         if (!d) { *l = need; return TRUE; }
         if (*l < need) { *l = need; return fail(ERROR_MORE_DATA); }
         if (!tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
         std::vector<BYTE> enc;
-        if (!rsa_op(x->pk, true, flags & 0x40, k->key.data(), k->key.size(), enc) || enc.size() != ml) return fail(NTE_BAD_KEY);
+        if (!rsa_op(xpk, true, flags & 0x40, k->key.data(), k->key.size(), enc) || enc.size() != ml) return fail(NTE_BAD_KEY);
         d[0] = 1; d[1] = 2; d[2] = d[3] = 0;
         memcpy(d + 4, &k->algid, 4); DWORD xa = CALG_RSA_KEYX_; memcpy(d + 8, &xa, 4);
         std::vector<BYTE> r = rev(enc.data(), enc.size()); memcpy(d + 12, r.data(), ml);
@@ -753,13 +1207,27 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f) return fail(NTE_BAD_FLAGS);
-    if (!k->pk && k->raw_rsa_priv_blob.empty()) return sym_CryptGetKeyParam(kk, param, d, l, f);
+    capi_pk_pin pk(k.get());
+    if (!pk && k->raw_rsa_priv_blob.empty()) return sym_CryptGetKeyParam(kk, param, d, l, f);
     DWORD v;
     switch (param) {
     case 7: v = k->algid; break;                                          /* KP_ALGID */
-    case 8: case 9: v = k->pk ? rsa_bits(k->pk) : k->orig_bitlen; break;  /* KP_BLOCKLEN, KP_KEYLEN */
+    case 8: case 9: v = pk ? rsa_bits(pk) : k->orig_bitlen; break;        /* KP_BLOCKLEN, KP_KEYLEN */
     case 3: case 4: v = 0; break;                                         /* KP_PADDING, KP_MODE: 0 on RSA keys (Win11 26100) */
     case 6: v = 0x3B | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;   /* KP_PERMISSIONS */
+    case 11: case 12: case 13: {                                          /* KP_P, KP_G, KP_Q (DSS/DH) */
+        if (!pk || (EVP_PKEY_get_base_id(pk) != EVP_PKEY_DSA && EVP_PKEY_get_base_id(pk) != EVP_PKEY_DH))
+            return fail(NTE_BAD_TYPE);
+        const char *pn = param == 11 ? OSSL_PKEY_PARAM_FFC_P : param == 12 ? OSSL_PKEY_PARAM_FFC_G : OSSL_PKEY_PARAM_FFC_Q;
+        BIGNUM *bn = nullptr;
+        if (!EVP_PKEY_get_bn_param(pk, pn, &bn) || !bn) return fail(NTE_BAD_TYPE);
+        size_t width = (param == 13) ? 20u : (size_t)((rsa_bits(pk) + 7u) / 8u);
+        if (width < (size_t)BN_num_bytes(bn)) width = (size_t)BN_num_bytes(bn);
+        std::vector<BYTE> out(width, 0);
+        BN_bn2lebinpad(bn, out.data(), (int)width);
+        BN_clear_free(bn);
+        return put_param(out.data(), out.size(), d, l);
+    }
     case 2: return fail(NTE_BAD_KEY);                                     /* KP_SALT: unsupported on RSA */
     default: return fail(NTE_BAD_TYPE);
     }
@@ -768,12 +1236,13 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
 static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
 {
     auto k = as_ckey(kk);
-    if (!k || !k->pk) return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl);
+    capi_pk_pin pk(k.get());
+    if (!k || !pk) return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl);
     if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
-    DWORD ml = (rsa_bits(k->pk) + 7) / 8;
+    DWORD ml = (rsa_bits(pk) + 7) / 8;
     bool oaep = (f & 0x40) != 0;
     DWORD pad = oaep ? 42u : 11u;
     if (ml <= pad || *l > ml - pad) return fail(NTE_BAD_LEN_);
@@ -788,7 +1257,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
         if (!capi_hash_update(h.get(), d, *l)) return fail(NTE_BAD_HASH);
     }
     std::vector<BYTE> out;
-    if (!rsa_op(k->pk, true, oaep, d, *l, out)) return fail(NTE_BAD_DATA_);
+    if (!rsa_op(pk, true, oaep, d, *l, out)) return fail(NTE_BAD_DATA_);
     std::vector<BYTE> r = rev(out.data(), out.size());
     memcpy(d, r.data(), r.size()); *l = (DWORD)r.size();
     return TRUE;
@@ -796,7 +1265,8 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
 {
     auto k = as_ckey(kk);
-    if (!k || !k->pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
+    capi_pk_pin pk(k.get());
+    if (!k || !pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
     if (!l || !tt_mem_writable(l, sizeof *l) || !d) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
@@ -805,12 +1275,12 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
         if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
         if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     }
-    if (k->algid != CALG_RSA_KEYX_ || !has_private(k->pk)) return fail(NTE_BAD_KEY);
+    if (k->algid != CALG_RSA_KEYX_ || !has_private(pk)) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
-    if (*l != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_DATA_);
+    if (*l != (rsa_bits(pk) + 7) / 8) return fail(NTE_BAD_DATA_);
     if (*l && !tt_mem_writable(d, *l)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> in = rev(d, *l), out;
-    if (!rsa_op(k->pk, false, f & 0x40, in.data(), in.size(), out)) {
+    if (!rsa_op(pk, false, f & 0x40, in.data(), in.size(), out)) {
         if (f & 0x40) { *l = 0; return fail(31 /* ERROR_GEN_FAILURE */); }
         return fail(NTE_BAD_DATA_);
     }
@@ -831,6 +1301,22 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     EVP_PKEY *k = nullptr;
     if (p) { tt::ScopedLock lk(p->lock); k = p->keys[spec]; if (k) EVP_PKEY_up_ref(k); }
     if (!k) return fail(NTE_NO_KEY__);
+    if (EVP_PKEY_base_id(k) == EVP_PKEY_DSA) {
+        constexpr DWORD dss_len = 40;
+        if (!sig) { EVP_PKEY_free(k); *l = dss_len; return TRUE; }
+        if (*l < dss_len) { EVP_PKEY_free(k); *l = dss_len; return fail(ERROR_MORE_DATA); }
+        if (!tt_mem_writable(sig, dss_len)) { EVP_PKEY_free(k); return fail(ERROR_INVALID_PARAMETER); }
+        if (h->algid == 0x8005 || !capi_start(h.get()) || !capi_hash_finish(h.get())) { EVP_PKEY_free(k); return fail(NTE_BAD_HASH); }
+        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k, NULL);
+        size_t dl = 0; std::vector<BYTE> der;
+        bool ok = c && EVP_PKEY_sign_init(c) > 0 && EVP_PKEY_sign(c, NULL, &dl, h->h.value, h->h.vlen) > 0 && dl > 0 && dl <= 128;
+        if (ok) { der.resize(dl); ok = EVP_PKEY_sign(c, der.data(), &dl, h->h.value, h->h.vlen) > 0; der.resize(dl); }
+        EVP_PKEY_CTX_free(c); EVP_PKEY_free(k);
+        BYTE sig40[40];
+        if (!ok || !dss_der_to_sig40(der.data(), der.size(), sig40)) return fail(NTE_FAIL_);
+        memcpy(sig, sig40, dss_len); *l = dss_len;
+        return TRUE;
+    }
     DWORD ml = (rsa_bits(k) + 7) / 8;
     if (!sig) { EVP_PKEY_free(k); *l = ml; return TRUE; }
     if (*l < ml) { EVP_PKEY_free(k); *l = ml; return fail(ERROR_MORE_DATA); }
@@ -867,15 +1353,27 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!k->pk) return fail(NTE_BAD_KEY);
+    capi_pk_pin pk(k.get());
+    if (!pk) return fail(NTE_BAD_KEY);
     if (!sig) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 | 0x8)) return fail(NTE_BAD_FLAGS);
-    if (n != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_SIGNATURE__);
+    if (EVP_PKEY_base_id(pk) == EVP_PKEY_DSA) {
+        if (n != 40) return fail(NTE_BAD_SIGNATURE__);
+        if (!tt_mem_readable(sig, 40)) return fail(ERROR_INVALID_PARAMETER);
+        if (h->algid == 0x8005 || !capi_start(h.get()) || !capi_hash_finish(h.get())) return fail(NTE_BAD_HASH);
+        BYTE sig40[40]; memcpy(sig40, sig, 40);
+        std::vector<BYTE> der = dss_sig40_to_der(sig40);
+        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(pk, NULL);
+        bool ok = c && EVP_PKEY_verify_init(c) > 0 && EVP_PKEY_verify(c, der.data(), der.size(), h->h.value, h->h.vlen) == 1;
+        EVP_PKEY_CTX_free(c);
+        return ok ? TRUE : fail(NTE_BAD_SIGNATURE__);
+    }
+    if (n != (rsa_bits(pk) + 7) / 8) return fail(NTE_BAD_SIGNATURE__);
     if (n && !tt_mem_readable(sig, n)) return fail(ERROR_INVALID_PARAMETER);
     if (h->algid == 0x8005 || !capi_start(h.get()) || !capi_hash_finish(h.get())) return fail(NTE_BAD_HASH);
     std::vector<BYTE> s = rev(sig, n);
     auto try_verify = [&](const EVP_MD *md, const unsigned char *dp, size_t dn) -> bool {
-        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k->pk, NULL);
+        EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(pk, NULL);
         bool ok = c && EVP_PKEY_verify_init(c) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) > 0;
         if (ok && md) ok = EVP_PKEY_CTX_set_signature_md(c, md) > 0;
         ok = ok && EVP_PKEY_verify(c, s.data(), s.size(), dp, dn) == 1;

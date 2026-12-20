@@ -541,7 +541,9 @@ EVP_PKEY *gen_dsa_pkey(DWORD bitlen)
     EVP_PKEY *params = nullptr;
     unsigned int pbits = bitlen;
     unsigned int qbits = 160;
+    const char *ffc_type = (bitlen < 1024) ? "fips186_2" : "fips186_4";
     OSSL_PARAM pparams[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_FFC_TYPE, const_cast<char *>(ffc_type), 0),
         OSSL_PARAM_construct_uint(OSSL_PKEY_PARAM_FFC_PBITS, &pbits),
         OSSL_PARAM_construct_uint(OSSL_PKEY_PARAM_FFC_QBITS, &qbits),
         OSSL_PARAM_construct_end()
@@ -860,7 +862,7 @@ static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwF
         return fail(NTE_BAD_FLAGS_);
     bool verify_ctx = vc == CRYPT_VERIFYCONTEXT_;
     bool new_keyset = (dwFlags & CRYPT_NEWKEYSET_) != 0;
-    if ((new_keyset && del) || (verify_ctx && (new_keyset || del)))
+    if ((new_keyset && del) || (verify_ctx && del))
         return fail(NTE_BAD_FLAGS_);
 
     std::string cname;
@@ -1126,14 +1128,18 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
 
     if (alg == CALG_DSS_SIGN_) {
         DWORD bits = req_bits ? req_bits : 1024u;
-        if (bits < 512 || bits > 1024 || (bits & 63u)) return fail(NTE_BAD_FLAGS_);
+        if (bits < 512 || bits > 1024) return fail(NTE_BAD_FLAGS_);
+        if (bits & 63u) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
         k->bitlen = bits;
         k->pkey = gen_dsa_pkey(bits);
         if (!k->pkey) return fail(NTE_FAIL_);
         k->has_private = true;
     } else if (alg == CALG_DH_SF_ || alg == CALG_DH_EPHEM_) {
+        if (p->prov_type == PROV_DSS_) return fail(NTE_BAD_ALGID_);
+        bool base_dh = !strcasecmp(p->prov_name.c_str(), "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider");
+        DWORD max_bits = base_dh ? 1024u : 4096u;
         DWORD bits = req_bits ? req_bits : 1024u;
-        if (bits < 512 || bits > 1024 || (bits & 63u)) return fail(NTE_BAD_FLAGS_);
+        if (bits < 512 || bits > max_bits || (bits & 63u)) return fail(NTE_BAD_FLAGS_);
         k->bitlen = bits;
         k->pkey = gen_dh_pkey(bits);
         if (!k->pkey) return fail(NTE_FAIL_);
@@ -1392,7 +1398,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         DWORD m = 0;
         memcpy(&m, pbData, sizeof(DWORD));
         if (m != CRYPT_MODE_CBC_ && m != CRYPT_MODE_ECB_ && m != CRYPT_MODE_CFB_)
-            return fail(ERROR_INVALID_PARAMETER);
+            return fail(NTE_BAD_DATA_);
         tt::ScopedLock klk(k->mtx);
         k->mode = m;
         k->enc_active = k->dec_active = false;

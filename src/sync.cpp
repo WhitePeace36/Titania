@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include <stddef.h>
+#include <sys/stat.h>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -35,7 +36,7 @@
 
 #define MAX_HANDLES 65536
 static tt_object *handles[MAX_HANDLES];
-static uint8_t handle_flags[MAX_HANDLES];   /* HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2 */
+static uint8_t handle_flags[MAX_HANDLES];   /* low 2 bits: HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2; upper bits: internal per-slot flags (ws2_32) */
 static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
 static uint16_t handle_free_ring[MAX_HANDLES];   /* FIFO ring of closed indices < handle_next_fresh (handle_lock) */
 static uint32_t handle_free_head, handle_free_tail;
@@ -217,6 +218,7 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
     uint32_t idx = (uint32_t)(v / 4);
+    __atomic_store_n(&handle_flags[idx], (uint8_t)0, __ATOMIC_RELAXED);
     __atomic_store_n(&handles[idx], (tt_object *)NULL, __ATOMIC_RELEASE);
     count_handle(-1);
     if (idx < handle_next_fresh)
@@ -247,7 +249,8 @@ extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDL
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return;
+    mask &= 3u;
+    if (!mask || v / 4 >= MAX_HANDLES || v < 4) return;
     pthread_mutex_lock(&handle_lock);
     if (handles[v / 4]) __atomic_store_n(&handle_flags[v / 4], (uint8_t)((handle_flags[v / 4] & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     pthread_mutex_unlock(&handle_lock);
@@ -256,7 +259,22 @@ uint8_t tt_handle_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return 0;
-    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) : 0;
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & 3u) : 0;
+}
+void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value)
+{
+    uintptr_t v = (uintptr_t)h;
+    mask &= (uint8_t)~3u;
+    if (!mask || v / 4 >= MAX_HANDLES || v < 4) return;
+    pthread_mutex_lock(&handle_lock);
+    if (handles[v / 4]) __atomic_store_n(&handle_flags[v / 4], (uint8_t)((handle_flags[v / 4] & ~mask) | (value & mask)), __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&handle_lock);
+}
+uint8_t tt_handle_get_internal_flags(HANDLE h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v / 4 >= MAX_HANDLES || v < 4) return 0;
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
 bool tt_sa_inherit(const void *sa)
@@ -293,7 +311,13 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
                 }
             }
         }
-        __atomic_store_n(&handle_flags[idx], flags, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, 0), __ATOMIC_RELAXED); count_handle(1);
+        uint8_t fl = (uint8_t)(flags & 3u);
+        if (o->type == TT_OBJ_SOCKET) fl |= 4u;
+        else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
+            if (o->u.file.sock) fl |= 4u;
+            else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
+        }
+        __atomic_store_n(&handle_flags[idx], fl, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, 0), __ATOMIC_RELAXED); count_handle(1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[idx], o, __ATOMIC_RELEASE);
     }

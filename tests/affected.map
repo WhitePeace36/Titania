@@ -5148,3 +5148,14 @@ src/progress.cpp          ^wave_1309_comctl32_controls\b
 src/statusbar.cpp         ^wave_1309_comctl32_controls\b
 src/updown.cpp            ^wave_1309_comctl32_controls\b
 src/monthcal.cpp          ^wave_1309_comctl32_controls\b
+
+# wave_1310_net_crypto_conformance: dssenh DSS/DH, iphlpapi GetBestRoute2, ws2_32 Win11 26100 conformance
+tests/wave_1310_net_crypto_conformance.c ^wave_1310_net_crypto_conformance\b
+src/crypto.cpp            ^wave_1310_net_crypto_conformance\b
+src/crypto_capi_rsa.inc   ^wave_1310_net_crypto_conformance\b
+src/dssenh.cpp            ^wave_1310_net_crypto_conformance\b
+src/iphlpapi.cpp          ^wave_1310_net_crypto_conformance\b
+src/ws2_32.cpp            ^wave_1310_net_crypto_conformance\b
+src/ws2_32_sock.cpp       ^wave_1310_net_crypto_conformance\b
+src/ws2_32_ext.cpp        ^wave_1310_net_crypto_conformance\b
+src/ws2_32_internal.h     ^wave_1310_net_crypto_conformance\b
