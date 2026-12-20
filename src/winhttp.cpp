@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <sys/random.h>
 #include <new>
+#include <arpa/inet.h>
 
 #define ERROR_WINHTTP(n) (12000 + (n))
 #define ERROR_WINHTTP_INCORRECT_HANDLE_TYPE ERROR_WINHTTP(18)
@@ -1654,6 +1655,38 @@ struct SEC_PKG_BINDINGS_ {
 };
 static_assert(sizeof(SEC_PKG_BINDINGS_) == (TT_64 ? 16 : 8), "SecPkgContext_Bindings ABI");
 
+struct alignas(8) WIN_SOCKADDR_STORAGE_ {
+    uint16_t ss_family;
+    uint8_t pad[126];
+};
+static_assert(sizeof(WIN_SOCKADDR_STORAGE_) == 128 && alignof(WIN_SOCKADDR_STORAGE_) == 8, "SOCKADDR_STORAGE ABI");
+struct alignas(8) WINHTTP_CONNECTION_INFO_ {
+    DWORD cbSize;
+    WIN_SOCKADDR_STORAGE_ LocalAddress;
+    WIN_SOCKADDR_STORAGE_ RemoteAddress;
+};
+static_assert(sizeof(WINHTTP_CONNECTION_INFO_) == 264 && offsetof(WINHTTP_CONNECTION_INFO_, LocalAddress) == 8, "WINHTTP_CONNECTION_INFO ABI");
+
+static void fill_win_sockaddr(WIN_SOCKADDR_STORAGE_ &dst, const std::string &ip, int port)
+{
+    memset(&dst, 0, sizeof dst);
+    if (ip.empty()) return;
+    uint16_t net_port = htons((uint16_t)(port > 0 && port <= 65535 ? port : 0));
+    uint8_t addr4[4];
+    if (inet_pton(AF_INET, ip.c_str(), addr4) == 1) {
+        dst.ss_family = 2; /* Windows AF_INET */
+        memcpy(dst.pad, &net_port, 2);
+        memcpy(dst.pad + 2, addr4, 4);
+        return;
+    }
+    uint8_t addr6[16];
+    if (inet_pton(AF_INET6, ip.c_str(), addr6) == 1) {
+        dst.ss_family = 23; /* Windows AF_INET6 */
+        memcpy(dst.pad, &net_port, 2);
+        memcpy(dst.pad + 6, addr6, 16);
+    }
+}
+
 static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
 {
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -1896,6 +1929,18 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
         }
         case 34: { BOOL r = put_wstring(h->req && tt_http_is_started(h->req) ? tt_http_effective_url(h->req) : h->url, buf, len); if (r) tt_set_last_error(0); return r; }
         case 58: case 104: case 134: return dword(0);
+        case 93: { /* WINHTTP_OPTION_CONNECTION_INFO */
+            tt_http_conn_info ci;
+            if (!h->req || !tt_http_is_started(h->req) || !tt_http_conn_peer(h->req, ci)) {
+                tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+                return FALSE;
+            }
+            WINHTTP_CONNECTION_INFO_ wci{};
+            wci.cbSize = sizeof wci;
+            fill_win_sockaddr(wci.LocalAddress, ci.local_ip, ci.local_port);
+            fill_win_sockaddr(wci.RemoteAddress, ci.remote_ip, ci.remote_port);
+            return put_bytes(&wci, sizeof wci);
+        }
         case 78: case 108: case 147: case 32: case 36: case 151: { BOOL r = query_tls(h.get(), opt, buf, len); if (r) tt_set_last_error(0); return r; }
         default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }

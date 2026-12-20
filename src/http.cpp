@@ -836,7 +836,7 @@ void share_chain(tt_http_share *s, std::vector<std::string> &certs)
     } else if (it != c.end()) certs = *it;
     pthread_mutex_unlock(&s->chain_mu);
 }
-int on_prereq(void *u, char *, char *, int, int)
+int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int local_port)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
     if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
@@ -845,6 +845,11 @@ int on_prereq(void *u, char *, char *, int, int)
         std::string lc = eff ? long_cookies_for(x->sh, eff) : std::string();
         if (lc != x->ck) { x->ck = std::move(lc); cu.easy_setopt(x->h, CURLOPT_COOKIE, x->ck.empty() ? nullptr : x->ck.c_str()); }
     }
+    tt_http_conn_info ci;
+    if (local_ip) ci.local_ip = local_ip;
+    if (primary_ip) ci.remote_ip = primary_ip;
+    ci.local_port = local_port;
+    ci.remote_port = primary_port;
     tt_http_tls t;
     curl_tlssessioninfo *ti = nullptr;   /* internals: the connection's SSL, null on plain http */
     if (r->want_tls && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
@@ -854,6 +859,7 @@ int on_prereq(void *u, char *, char *, int, int)
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
     pthread_mutex_lock(&r->mu);
+    r->conn_info = std::move(ci);
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
     r->sent = true;   /* connected; the request goes out now */
     if (x->full_in_mem) r->up_sent = r->upload_total;
@@ -1396,7 +1402,7 @@ bool tt_http_start(tt_http_req *r)
     r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
-    r->effective_url = r->url; r->tls = tt_http_tls();
+    r->effective_url = r->url; r->tls = tt_http_tls(); r->conn_info = tt_http_conn_info();
     if (!ready) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
     r->xfer_share = share_ref(r->share);
@@ -1473,6 +1479,13 @@ bool tt_http_tls_peer(tt_http_req *r, tt_http_tls &out)
     out = r->tls;
     pthread_mutex_unlock(&r->mu);
     return !out.certs.empty();
+}
+bool tt_http_conn_peer(tt_http_req *r, tt_http_conn_info &out)
+{
+    pthread_mutex_lock(&r->mu);
+    out = r->conn_info;
+    pthread_mutex_unlock(&r->mu);
+    return !out.remote_ip.empty();
 }
 bool tt_http_wait_headers(tt_http_req *r)
 {

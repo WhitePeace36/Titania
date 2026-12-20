@@ -43,6 +43,12 @@ struct tt_http_tls {
     std::string suite_name;           /* IANA name, "TLS_AES_256_GCM_SHA384" */
 };
 
+/* local and remote TCP endpoint of the request's active/last connection (captured in libcurl's prereq callback) */
+struct tt_http_conn_info {
+    std::string local_ip, remote_ip;
+    int local_port = 0, remote_port = 0;
+};
+
 constexpr size_t TT_HTTP_UPLOAD_MAX = 256u << 20;
 
 struct tt_http_req {
@@ -79,6 +85,7 @@ struct tt_http_req {
     std::vector<std::pair<std::string, std::string>> resp;
     std::string effective_url;
     tt_http_tls tls;
+    tt_http_conn_info conn_info;
     std::string body; size_t body_pos = 0; uint64_t received = 0;
     std::string up; size_t up_pos = 0; uint64_t up_sent = 0;
     uint64_t last_data_ms = 0;
@@ -116,6 +123,7 @@ void tt_http_cancel(tt_http_req *r);                   /* ask the transfer to st
 uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
 void tt_http_send_go(tt_http_req *r);                  /* hold_send: the request may go out now */
 bool tt_http_tls_peer(tt_http_req *r, tt_http_tls &out);   /* copy of r->tls; false: no TLS peer (yet) */
+bool tt_http_conn_peer(tt_http_req *r, tt_http_conn_info &out);   /* copy of r->conn_info; false: not connected (yet) */
 
 /* WebSocket connection after a 101 upgrade (WinHTTP): raw bytes through libcurl (TLS included); the
  * framing is the caller's. Sends and receives may run at the same time on two threads. */

@@ -861,6 +861,7 @@ HTTPSARG=; [ -n "$HTTPSPORT" ] && [ -s "$HTTPSPORT" ] && HTTPSARG=$(cat "$HTTPSP
 par_group http
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 run "WinHTTP (sync/async callbacks, options, cookies, TLS server certificate)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
+run "wave_1353_heap_web_mailslot_siblings (Wave 1353: Pass-5C GlobalReAlloc/LocalReAlloc MEM_BUSY+SEH, Pass-4B KeyedEvent alertable APC, Pass-5D WinINet TLS/guards + WinHTTP CONNECTION_INFO)" "WAVE_1353_HEAP_WEB_MAILSLOT_SIBLINGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1353_heap_web_mailslot_siblings.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
 MSXTLS=; MSXTLSPID=

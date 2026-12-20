@@ -2420,7 +2420,7 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
 /* meet a thread of the other kind waiting on key, or wait for one */
-NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
+NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
 {
     /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
      * 1. Odd key -> STATUS_INVALID_PARAMETER_1
@@ -2476,6 +2476,18 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         prev = e;
         pp = &e->next;
     }
+    if (alertable && me_t) {
+        if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&b->lock);
+            __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
+            return ST_ALERTED;
+        }
+        if (__atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&b->lock);
+            tt_run_apcs();
+            return ST_USER_APC;
+        }
+    }
     if (timeout && tv == 0) {
         pthread_mutex_unlock(&b->lock);
         return ST_TIMEOUT;
@@ -2484,39 +2496,56 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
     if (b->tail) b->tail->next = &me; else b->head = &me;
     b->tail = &me;   /* O(1) FIFO append */
     pthread_mutex_unlock(&b->lock);
+    auto unlink_if_unmatched = [&]() -> bool {
+        pthread_mutex_lock(&b->lock);
+        bool matched = __atomic_load_n(&me.done, __ATOMIC_ACQUIRE);
+        if (!matched) {
+            keyed_entry *p2 = nullptr;
+            for (keyed_entry **pp = &b->head; *pp; ) {
+                if (*pp == &me) {
+                    *pp = me.next;
+                    if (b->tail == &me) b->tail = p2;
+                    break;
+                }
+                p2 = *pp;
+                pp = &(*pp)->next;
+            }
+        }
+        pthread_mutex_unlock(&b->lock);
+        return matched;
+    };
     obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false };
     while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
         bool ok;
         if (me_t) {
             uint32_t seq = __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE);
+            if (alertable) {
+                bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
+                bool got_apc = !got_alert && __atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE) != nullptr;
+                if (got_alert || got_apc) {
+                    if (unlink_if_unmatched()) return ST_SUCCESS;
+                    if (got_alert) {
+                        __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
+                        return ST_ALERTED;
+                    }
+                    tt_run_apcs();
+                    return ST_USER_APC;
+                }
+            }
             __atomic_exchange_n(&me_t->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&me.done, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&me_t->wake_seq, __ATOMIC_ACQUIRE) != seq ||
+                (alertable && (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) ||
+                               __atomic_load_n(&me_t->apcs, __ATOMIC_ACQUIRE)))) {
                 __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
-                break;
+                continue;
             }
             ok = futex_wait_until(&me_t->wake_seq, seq, deadline);
             __atomic_store_n(&me_t->wake_sleeping, 0, __ATOMIC_RELAXED);
         } else {
             ok = futex_wait_until(&me.done, 0, deadline);
         }
-        if (!ok) {
-            pthread_mutex_lock(&b->lock);
-            bool matched = __atomic_load_n(&me.done, __ATOMIC_ACQUIRE);
-            if (!matched) {
-                keyed_entry *p2 = nullptr;
-                for (keyed_entry **pp = &b->head; *pp; ) {
-                    if (*pp == &me) {
-                        *pp = me.next;
-                        if (b->tail == &me) b->tail = p2;
-                        break;
-                    }
-                    p2 = *pp;
-                    pp = &(*pp)->next;
-                }
-            }
-            pthread_mutex_unlock(&b->lock);
-            return matched ? ST_SUCCESS : ST_TIMEOUT;
-        }
+        if (!ok) return unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT;
     }
     return ST_SUCCESS;
 }
@@ -2621,16 +2650,14 @@ static __attribute__((noinline)) void trace_direct_keyed_wait(HANDLE h, const vo
 }
 static WINAPI NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
-    (void)alertable;
-    NTSTATUS st = keyed_op(h, key, timeout, false);
+    NTSTATUS st = keyed_op(h, key, alertable, timeout, false);
     if (__builtin_expect(tt_debug, 0))
         trace_direct_keyed_wait(h, key, alertable, timeout, st, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
-    (void)alertable;
-    return keyed_op(h, key, timeout, true);
+    return keyed_op(h, key, alertable, timeout, true);
 }
 
 /* ================================================================== alert by thread id */

@@ -2086,6 +2086,122 @@ static constexpr IqOptTab k_iq_opt = [] {
     return t;
 }();
 
+struct INET_CERT_INFO_ {
+    cr::FT ftExpiry, ftStart;
+    char *lpszSubjectInfo, *lpszIssuerInfo, *lpszProtocolName, *lpszSignatureAlgName, *lpszEncryptionAlgName;
+    DWORD dwKeySize;
+};
+static_assert(sizeof(INET_CERT_INFO_) == (TT_64 ? 64 : 40), "INTERNET_CERTIFICATE_INFO ABI");
+
+static char *local_astr(const std::string &s)   /* LocalAlloc'd, NUL-terminated */
+{
+    char *p = (char *)tt_local_alloc(s.size() + 1, false);
+    if (p) { if (!s.empty()) memcpy(p, s.data(), s.size()); p[s.size()] = 0; }
+    return p;
+}
+
+static const void *build_cert_chain(const std::vector<std::string> &certs, const cr::CERT_CONTEXT **leaf_out = nullptr)
+{
+    if (certs.empty()) return nullptr;
+    using get_chain_t = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, const void *, void *, const void *, DWORD, void *, const void **);
+    static const get_chain_t get_chain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)certs[0].data(), certs[0].size());
+    void *others = leaf ? cr::store_new_memory() : nullptr;
+    const void *chain = nullptr;
+    if (others && get_chain) {
+        for (size_t i = 1; i < certs.size(); i++) cr::store_add_der(others, (const BYTE *)certs[i].data(), certs[i].size());
+        struct { DWORD cbSize; struct { DWORD dwType; struct { DWORD c; char **rg; } usage; } match; } para{};
+        para.cbSize = sizeof para;
+        if (!get_chain(nullptr, leaf, nullptr, others, &para, 0, nullptr, &chain)) chain = nullptr;
+    }
+    if (others) cr::store_close(others);
+    if (leaf_out) *leaf_out = leaf;
+    else if (leaf) cr::cert_free(leaf);
+    return chain;
+}
+
+static BOOL query_tls_opt(inet *h, DWORD opt, void *buf, DWORD *len)
+{
+    tt_http_tls t;
+    bool tls = h->req && tt_http_is_started(h->req) && tt_http_tls_peer(h->req, t) && !t.certs.empty();
+    if (!tls) {
+        *len = (opt == 105) ? (DWORD)sizeof(void *) : 0u;
+        tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
+        return FALSE;
+    }
+    if (opt == 36 /* INTERNET_OPTION_SECURITY_KEY_BITNESS */) {
+        if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, 4)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        DWORD bits = t.bits;
+        memcpy(buf, &bits, 4); *len = 4; tt_set_last_error(0); return TRUE;
+    }
+    if (opt == 105 /* INTERNET_OPTION_SERVER_CERT_CHAIN_CONTEXT */) {
+        const DWORD need = (DWORD)sizeof(void *);
+        if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        const void *chain = build_cert_chain(t.certs);
+        if (!chain) { *len = 0; tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+        memcpy(buf, &chain, need); *len = need; tt_set_last_error(0); return TRUE;
+    }
+    const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)t.certs[0].data(), t.certs[0].size());
+    if (!leaf) { *len = 0; tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    std::vector<WCHAR> subw = cr::name_to_str(leaf->pCertInfo->Subject, 1 | 0x08000000 /* SIMPLE_NAME_STR | CRLF */);
+    std::vector<WCHAR> issw = cr::name_to_str(leaf->pCertInfo->Issuer, 1 | 0x08000000);
+    std::string suba = ua8(u8(subw.data(), (int)subw.size()));
+    std::string issa = ua8(u8(issw.data(), (int)issw.size()));
+    cr::FT ft_exp = leaf->pCertInfo->NotAfter, ft_start = leaf->pCertInfo->NotBefore;
+    cr::cert_free(leaf);
+    if (opt == 32 /* INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT */) {
+        const DWORD need = (DWORD)sizeof(INET_CERT_INFO_);
+        if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        INET_CERT_INFO_ ci{};
+        ci.ftExpiry = ft_exp; ci.ftStart = ft_start;
+        ci.lpszSubjectInfo = local_astr(suba);
+        ci.lpszIssuerInfo = local_astr(issa);
+        ci.dwKeySize = t.bits;
+        if (!ci.lpszSubjectInfo || !ci.lpszIssuerInfo) {
+            using local_free_t = void *(WINAPI *)(void *);
+            static const local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
+            if (lf) { lf(ci.lpszSubjectInfo); lf(ci.lpszIssuerInfo); }
+            *len = 0; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
+        memcpy(buf, &ci, need); *len = need; tt_set_last_error(0); return TRUE;
+    }
+    /* opt == 35: INTERNET_OPTION_SECURITY_CERTIFICATE (always narrow ANSI on Win11, even for W) */
+    auto fmt_ft = [](const cr::FT &ft, char d[32], char tm[32]) {
+        d[0] = tm[0] = 0;
+        using ft2st_t = BOOL (WINAPI *)(const cr::FT *, tt_systemtime *);
+        using fmt_t = int (WINAPI *)(DWORD, DWORD, const tt_systemtime *, const char *, char *, int);
+        static const ft2st_t p_ft2st = (ft2st_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime");
+        static const fmt_t p_date = (fmt_t)tt_builtin_lookup("kernel32", "GetDateFormatA");
+        static const fmt_t p_time = (fmt_t)tt_builtin_lookup("kernel32", "GetTimeFormatA");
+        tt_systemtime st{};
+        if (p_ft2st && p_ft2st(&ft, &st)) {
+            if (!p_date || !p_date(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st, nullptr, d, 32))
+                snprintf(d, 32, "%u/%u/%u", st.wMonth, st.wDay, st.wYear);
+            if (!p_time || !p_time(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st, nullptr, tm, 32))
+                snprintf(tm, 32, "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+        }
+    };
+    char sd[32], st_s[32], ed[32], et_s[32];
+    fmt_ft(ft_start, sd, st_s);
+    fmt_ft(ft_exp, ed, et_s);
+    char tail[256];
+    snprintf(tail, sizeof tail,
+             "Effective Date:\t%s %s\r\n"
+             "Expiration Date:\t%s %s\r\n"
+             "Security Protocol:\t(null)\r\n"
+             "Signature Type:\t(null)\r\n"
+             "Encryption Type:\t(null)\r\n"
+             "Privacy Strength:\t%s (%u bits)",
+             sd, st_s, ed, et_s, t.bits >= 128 ? "High" : "Low", t.bits);
+    std::string text = "Subject:\r\n" + suba + "\r\nIssuer:\r\n" + issa + "\r\n" + tail;
+    BOOL r = put_string<char>(text, buf, len);
+    if (r) tt_set_last_error(0);
+    return r;
+}
+
 template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWORD *len)
 {
     if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2200,11 +2316,13 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
             DWORD base = (h->secure && h->received.load(std::memory_order_acquire)) ? (1u | 0x20000000u) : 0u;
             return dword(base | h->sec_flags.load(std::memory_order_acquire));
         }
+        if (opt == 32 || opt == 35 || opt == 36) return query_tls_opt(h.get(), opt, buf, len);
         return fail0(ERROR_INTERNET_INVALID_OPTION);
     case IQ_REQ_4:
         if (h->kind != K_REQUEST) { *len = 4; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
         return dword((!h->req || !tt_http_raw_size(h->req)) ? 8u /* INTERNET_REQFLAG_NO_HEADERS */ : 0u);
     case IQ_REQ_PTR:
+        if (opt == 105 && h->kind == K_REQUEST) return query_tls_opt(h.get(), opt, buf, len);
         *len = (DWORD)sizeof(void *);
         tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
         return FALSE;
@@ -2272,6 +2390,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     int ti = tmo_index(opt);
     if (ti >= 0) {
         if (!buf || len < sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        if (!tt_mem_readable(buf, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         memcpy(&v, buf, sizeof v);
         if (h) *tmo_slot(h.get(), ti) = v;
         else { pthread_mutex_lock(&g_opt_mu); g_tmo[ti] = v; pthread_mutex_unlock(&g_opt_mu); }
@@ -2296,18 +2415,32 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         h->sec_flags.fetch_or(v, std::memory_order_acq_rel);
         break;
     case 45: if (buf) {
-        DWORD_PTR nc = len >= sizeof(DWORD_PTR) ? *(DWORD_PTR *)buf : v;
+        DWORD_PTR nc = v;
+        if (len >= sizeof(DWORD_PTR)) {
+            if (!tt_mem_readable(buf, sizeof(DWORD_PTR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            memcpy(&nc, buf, sizeof nc);
+        } else if (len >= sizeof(DWORD) && !tt_mem_readable(buf, sizeof(DWORD))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
         pthread_mutex_lock(&h->mu);
         h->ctx = nc;
         pthread_mutex_unlock(&h->mu);
     } break;
     case 65: h->decoding = v != 0; break;
-    case 41: if (inet *s = session_of(h.get())) {
-        std::string ag = sizeof(C) == 1 ? a8((const char *)buf) : u8((const WCHAR *)buf);
-        pthread_mutex_lock(&s->mu);
-        s->agent = std::move(ag);
-        pthread_mutex_unlock(&s->mu);
-    } break;
+    case 41: {
+        if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!len) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        /* Win11 26100 reads the NUL-terminated string even when len < strlen (wininet:http:3275 passes len=1). */
+        std::string ag;
+        bool ok = sizeof(C) == 1 ? safe_a8((const char *)buf, ag) : safe_u8((const WCHAR *)buf, ag);
+        if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (inet *s = session_of(h.get())) {
+            pthread_mutex_lock(&s->mu);
+            s->agent = std::move(ag);
+            pthread_mutex_unlock(&s->mu);
+        }
+        break;
+    }
     }
     tt_set_last_error(0);
     return TRUE;
@@ -3578,21 +3711,11 @@ static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD
     if (sec_flags && !tt_mem_writable(sec_flags, sizeof *sec_flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SecEntry e;
     if (!sec_cache_find(url, e) || e.certs.empty()) { tt_set_last_error(12028 /* ERROR_INTERNET_ITEM_NOT_FOUND */); return FALSE; }
-    using get_chain_t = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, const void *, void *, const void *, DWORD, void *, const void **);
     using free_chain_t = void (WINAPI *)(const void *);
-    auto get_chain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
-    auto free_chain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
-    const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)e.certs[0].data(), e.certs[0].size());
-    void *others = leaf ? cr::store_new_memory() : nullptr;
-    const void *chain = nullptr;
-    if (others && get_chain && free_chain) {
-        for (size_t i = 1; i < e.certs.size(); i++) cr::store_add_der(others, (const BYTE *)e.certs[i].data(), e.certs[i].size());
-        struct { DWORD cbSize; struct { DWORD dwType; struct { DWORD c; char **rg; } usage; } match; } para{};   /* CERT_CHAIN_PARA */
-        para.cbSize = sizeof para;
-        if (!get_chain(nullptr, leaf, nullptr, others, &para, 0, nullptr, &chain)) chain = nullptr;
-    }
+    static const free_chain_t free_chain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    const cr::CERT_CONTEXT *leaf = nullptr;
+    const void *chain = free_chain ? build_cert_chain(e.certs, &leaf) : nullptr;
     bool cn_bad = leaf && !cr::ssl_name_matches(leaf, https_host(url));
-    if (others) cr::store_close(others);
     if (leaf) cr::cert_free(leaf);
     if (!chain) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
     DWORD err;   /* CERT_CHAIN_CONTEXT.TrustStatus.dwErrorStatus */

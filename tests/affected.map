@@ -5738,3 +5738,12 @@ src/seh.cpp               ^wave_1350_core_pass5c_siblings\b
 src/seh32.cpp             ^wave_1350_core_pass5c_siblings\b
 src/loader_api.cpp        ^wave_1350_core_pass5c_siblings\b
 src/ntdll_ldr.cpp         ^wave_1350_core_pass5c_siblings\b
+
+# wave_1353_heap_web_mailslot_siblings: Pass-5C GlobalReAlloc/LocalReAlloc, Pass-4B KeyedEvent alertable wait, Pass-5D WinINet/WinHTTP options
+tests/wave_1353_heap_web_mailslot_siblings.c ^wave_1353_heap_web_mailslot_siblings\b
+src/kernel32_heap.cpp     ^(heapexec|wave_1330_vm_heap_conformance|wave_1353_heap_web_mailslot_siblings)\b
+src/ntdll_obj.cpp         ^(keyed_event_probe_508|ntdll|wave_1353_heap_web_mailslot_siblings)\b
+src/wininet.cpp           ^(wininet|wave_1353_heap_web_mailslot_siblings)\b
+src/winhttp.cpp           ^(winhttp|wave_1353_heap_web_mailslot_siblings)\b
+src/http.cpp              ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
+include/http.h            ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
