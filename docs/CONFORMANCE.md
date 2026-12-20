@@ -36,6 +36,8 @@ Windows 11 `10.0.26100` and writes `conformance/windows-26100-<arch>.tsv` (the c
 under half of Windows' checks), `WINEISM` (a line fails only on Windows: Titania matches Wine, not Windows) and
 `WINDRIFT` (a line fails on both: the test disagrees with 26100, not Titania's bug).
 
+**Compliance rule:** Always match real Windows 11 (`10.0.26100`) ground truth, never Wine. Fix only genuine `BUG`/`BUG-P0`/`BAIL` differences (and eliminate `WINEISM`s where Titania copies Wine over Win11); never change Titania to satisfy a `WINDRIFT` line where Windows 11 itself fails the Wine test.
+
 ## Write a unit
 
 Add `tests/conformance/titania/<dll>/<unit>.c`; nothing else is needed (a new `<dll>` directory is found by itself):
