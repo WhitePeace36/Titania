@@ -939,15 +939,22 @@ static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
     thread_dpi_ctx = (c & DPI_CTX_PROCESS_FLAG) ? 0 : c;   /* 0x80000000 | a valid context: back to the process context */
     return (HANDLE)(uintptr_t)prev;
 }
-static WINAPI HANDLE tt_GetWindowDpiAwarenessContext(HWND h)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI __attribute__((noinline, cold)) HANDLE get_window_dpi_ctx_cold(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return (HANDLE)(uintptr_t)DPI_CTX_PMV1;
-    tt_window *w = tt_window_get(h);
-    if (w) return (HANDLE)(uintptr_t)w->dpi_ctx;
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return (HANDLE)(uintptr_t)DPI_CTX_PMV1;
     tt_xwin_info xi;
     if (foreign(h, &xi)) return (HANDLE)(uintptr_t)DPI_CTX_UNAWARE;   /* another process's window: its context is not shared */
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return NULL;
+}
+static WINAPI TT_NOSP HANDLE tt_GetWindowDpiAwarenessContext(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(w != nullptr, 1)) return (HANDLE)(uintptr_t)w->dpi_ctx;
+    return get_window_dpi_ctx_cold(h);
 }
 static WINAPI int tt_GetAwarenessFromDpiAwarenessContext(HANDLE h)
 {
@@ -1016,27 +1023,41 @@ static WINAPI int tt_SetThreadDpiHostingBehavior(int v)
     thread_dpi_hosting = v;
     return prev;
 }
-static WINAPI int tt_GetWindowDpiHostingBehavior(HWND h)
+static WINAPI __attribute__((noinline, cold)) int get_window_dpi_hosting_cold(HWND h)
+{
+    if (tt_xwin_owner(h, NULL)) return 0;   /* DPI_HOSTING_BEHAVIOR_DEFAULT */
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return -1;
+}
+static WINAPI TT_NOSP int tt_GetWindowDpiHostingBehavior(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (tt_xwin_owner(h, NULL)) return 0;   /* DPI_HOSTING_BEHAVIOR_DEFAULT */
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return -1;
-    }
+    if (__builtin_expect(!w, 0)) return get_window_dpi_hosting_cold(h);
     return w->dpi_hosting;
 }
-static WINAPI UINT tt_GetDpiForWindow(HWND h)
+static WINAPI __attribute__((noinline, cold)) UINT get_dpi_for_window_cold(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return system_dpi();
-    tt_window *w = tt_window_get(h);
-    if (!w) {
-        tt_xwin_info xi;
-        if (foreign(h, &xi)) return 96;
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
-    }
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return system_dpi();
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return 96;
+    tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+}
+static WINAPI __attribute__((noinline)) UINT get_dpi_for_window_local_slow(const tt_window *w)
+{
     if ((w->dpi_ctx & 0xf) != 2) return ctx_dpi(w->dpi_ctx);
     return monitor_dpi(window_monitor(w));
+}
+static WINAPI TT_NOSP UINT tt_GetDpiForWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_dpi_for_window_cold(h);
+    if ((w->dpi_ctx & 0xf) == 0) return 96;
+    return get_dpi_for_window_local_slow(w);
+}
+static WINAPI __attribute__((noinline, cold)) UINT dialog_dpi_missing_cold(HWND h)
+{
+    tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
+    return 0;
 }
 /* Dialog & dialog-control DPI change behaviors (Windows 10 1703+) */
 static WINAPI BOOL tt_SetDialogDpiChangeBehavior(HWND h, UINT mask, UINT values)
@@ -1049,10 +1070,10 @@ static WINAPI BOOL tt_SetDialogDpiChangeBehavior(HWND h, UINT mask, UINT values)
     while (!__atomic_compare_exchange_n(&w->dlg_dpi_behavior, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     return TRUE;
 }
-static WINAPI UINT tt_GetDialogDpiChangeBehavior(HWND h)
+static WINAPI TT_NOSP UINT tt_GetDialogDpiChangeBehavior(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (__builtin_expect(!w, 0)) return dialog_dpi_missing_cold(h);
     return __atomic_load_n(&w->dlg_dpi_behavior, __ATOMIC_RELAXED);
 }
 static WINAPI BOOL tt_SetDialogControlDpiChangeBehavior(HWND h, UINT mask, UINT values)
@@ -1065,10 +1086,10 @@ static WINAPI BOOL tt_SetDialogControlDpiChangeBehavior(HWND h, UINT mask, UINT 
     while (!__atomic_compare_exchange_n(&w->dlg_ctl_dpi_behavior, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     return TRUE;
 }
-static WINAPI UINT tt_GetDialogControlDpiChangeBehavior(HWND h)
+static WINAPI TT_NOSP UINT tt_GetDialogControlDpiChangeBehavior(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (__builtin_expect(!w, 0)) return dialog_dpi_missing_cold(h);
     return __atomic_load_n(&w->dlg_ctl_dpi_behavior, __ATOMIC_RELAXED);
 }
 static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)

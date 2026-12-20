@@ -224,7 +224,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0001: {   /* WM_CREATE */
         const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
-        s->unicode = parent_of(h) ? parent_unicode(h) : false;
+        s->unicode = notify_target(h) ? parent_unicode(h) : false;
         tt_window *w = tt_window_get(h);
         if (cs->name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
         s->height = compute_height(s);
@@ -261,16 +261,12 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         invalidate_rect(h, s->parts[0].bound, false);
         return TRUE;
     }
-    case 0x000D: {   /* WM_GETTEXT */
+    case 0x000D: {   /* WM_GETTEXT (status_proc is RegisterClassW: user32_xlate translates A callers) */
         const std::u16string &t = s->parts[0].text;
-        tt_window *w = tt_window_get(h);
-        return text_out(t, (void *)lp, (int)wp, !(w && w->proc_unicode));
+        return text_out(t, (void *)lp, (int)wp, false);
     }
     case 0x000E: {   /* WM_GETTEXTLENGTH */
-        const std::u16string &t = s->parts[0].text;
-        tt_window *w = tt_window_get(h);
-        if (!(w && w->proc_unicode)) { tt::A8 u((const WCHAR *)t.c_str()); return (LRESULT)strlen(u.c_str()); }
-        return (LRESULT)t.size();
+        return (LRESULT)s->parts[0].text.size();
     }
     case 0x0084: {   /* WM_NCHITTEST: the size grip resizes the parent */
         if ((style_of(h) & SBARS_SIZEGRIP) && !(style_of(s->notify) & 0x01000000 /* WS_MAXIMIZE */)) {
@@ -288,7 +284,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0205: return mouse_notify(s, NM_RCLICK, m, wp, lp);
     case 0x0206: return mouse_notify(s, NM_RDBLCLK, m, wp, lp);
     case 0x0055: {   /* WM_NOTIFYFORMAT */
-        if (lp == 4 /* NF_REQUERY */) s->unicode = parent_of(h) ? parent_unicode(h) : false;
+        if (lp == 4 /* NF_REQUERY */) s->unicode = notify_target(h) ? parent_unicode(h) : false;
         return s->unicode ? 2 : 1;
     }
     case 0x0400 + 1: return set_text(s, idx, (WORD)(wp & 0xFF00), (const void *)lp, true);    /* SB_SETTEXTA */

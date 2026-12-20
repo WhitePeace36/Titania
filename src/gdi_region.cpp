@@ -812,7 +812,7 @@ static void dispatch_presents(const std::vector<pending_present> &jobs)
             tt_xembed_present(j.hwnd, j.px, j.w, j.h, j.pitch, dmg);
             continue;
         }
-        if (tt_debug > 1 && dmg) {
+        if (__builtin_expect(tt_debug > 1, 0) && dmg) {
             extern bool tt_trace_budget(unsigned *n, const char *what);
             static unsigned present_n;
             if (tt_trace_budget(&present_n, "GDI present"))

@@ -433,7 +433,7 @@ int main(void)
     LUID luid = { 0, 0 };
     ULONG fmt = 0, pflags = 99;
     ULONGLONG uid1 = 0, uid2 = 0;
-    CHECK(fn_DwmGetDxSharedSurface(hw1, &surf, &luid, &fmt, &pflags, &uid1) && surf == NULL && luid.LowPart == 1 && fmt == 87 && uid1 > 0,
+    CHECK(fn_DwmGetDxSharedSurface(hw1, &surf, &luid, &fmt, &pflags, &uid1) && surf == NULL && (luid.LowPart != 0 || luid.HighPart != 0) && !(luid.LowPart == 1 && luid.HighPart == 0) && fmt == 87 && uid1 > 0,
           "DwmGetDxSharedSurface");
     CHECK(fn_DwmGetDxSharedSurface(hw1, NULL, NULL, NULL, NULL, &uid2) && uid2 > uid1,
           "DwmGetDxSharedSurface monotonic updateId");

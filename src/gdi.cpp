@@ -219,6 +219,7 @@ uint32_t gdi_dc_pixel(gdi_dc *dc, COLORREF c, bool fg)
 HGDIOBJ tt_gdi::stock[22];
 gdi_bitmap *tt_gdi::default_bitmap;
 static pthread_once_t stock_once = PTHREAD_ONCE_INIT;
+static int stock_ready = 0;
 static gdi_brush *new_brush(int style, COLORREF c, int hatch) { gdi_brush *b = new gdi_brush(); b->type = G_BRUSH; b->style = style; b->color = c; b->hatch = hatch; return b; }
 static gdi_pen *new_pen(int style, int width, COLORREF c) { gdi_pen *p = new gdi_pen(); p->type = G_PEN; p->style = style; p->width = width; p->color = c; return p; }
 static void init_stock()
@@ -251,9 +252,18 @@ static void init_stock()
     stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
     gdi_obj *cs = new gdi_obj(); cs->type = G_COLORSPACE;
     stock[20] = add_stock(cs);                           /* stock sRGB color space (OBJ_COLORSPACE) */
+    __atomic_store_n(&stock_ready, 1, __ATOMIC_RELEASE);
 }
-void tt_gdi::ensure_stock() { pthread_once(&stock_once, init_stock); }
-static WINAPI HGDIOBJ tt_GetStockObject(int i) { ensure_stock(); return i >= 0 && i < 22 ? stock[i] : nullptr; }
+void tt_gdi::ensure_stock() { if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock); }
+static WINAPI __attribute__((noinline, cold)) void ensure_stock_cold(void) { pthread_once(&stock_once, init_stock); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI TT_NOSP HGDIOBJ tt_GetStockObject(int i)
+{
+    if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) ensure_stock_cold();
+    return i >= 0 && i < 22 ? stock[i] : nullptr;
+}
 
 /* ------------------------------------------------------------------ pens, brushes, palettes */
 

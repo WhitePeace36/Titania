@@ -1337,9 +1337,14 @@ static WINAPI BOOL tt_GetCIMSSM(INPUT_MESSAGE_SOURCE_ *src)
     return tt_GetCurrentInputMessageSource(src);
 }
 
-static WINAPI INT tt_ScheduleDispatchNotification(HWND hwnd)
+static WINAPI __attribute__((noinline, cold)) INT schedule_dispatch_foreign(HWND hwnd)
 {
-    return (tt_window_get(hwnd) || tt_xwin_owner(hwnd, NULL)) ? 2 : 0;
+    return tt_xwin_owner(hwnd, NULL) ? 2 : 0;
+}
+static WINAPI TT_NOSP INT tt_ScheduleDispatchNotification(HWND hwnd)
+{
+    if (__builtin_expect(tt_window_get(hwnd) != nullptr, 1)) return 2;
+    return schedule_dispatch_foreign(hwnd);
 }
 
 TT_EXPORTS("user32", user32_input, TT_X(GetCIMSSM), TT_X(ScheduleDispatchNotification), TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(DrawIcon), TT_X(CopyImage), TT_X(GetAsyncKeyState), TT_X(GetKeyState),

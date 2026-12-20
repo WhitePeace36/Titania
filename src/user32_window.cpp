@@ -1159,24 +1159,87 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
     if (w->thread && w->thread != tt_ensure_thread()) return xc_notify(w->thread, h, XC_SHOWWINDOW, (WPARAM)cmd, 0);
     return tt_ShowWindow(h, cmd);
 }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+static inline HWND desktop_window() { return HWND_FROM_INDEX(DESKTOP_INDEX); }
 static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
+static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_window *w)
+{
+    for (int d = 0; w && d < 64; d++) {
+        if (!w->visible || w->no_redraw || w->message_only) return false;
+        if (!(tt_is_child(w))) return true;
+        w = tt_window_get(w->parent);
+    }
+    return w == nullptr || w->visible;
+}
 /* another process's window (xwindow.cpp): what its owner says about it */
 bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
-static WINAPI BOOL tt_IsWindow(HWND h) { return h == tt_GetDesktopWindow() || h == message_window() || tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
-static WINAPI BOOL tt_IsWindowVisible(HWND h)
+static WINAPI __attribute__((noinline, cold)) BOOL is_window_foreign(HWND h) { return tt_xwin_owner(h, NULL) != 0; }
+static WINAPI __attribute__((noinline, cold)) BOOL is_window_visible_slow(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return TRUE;
-    if (h == message_window()) return FALSE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) return xi.visible; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    return shown_on_screen(w);
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return xi.visible;
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
 }
-static WINAPI BOOL tt_IsWindowEnabled(HWND h)
+static WINAPI __attribute__((noinline, cold)) BOOL is_window_enabled_slow(HWND h)
 {
-    if (h == tt_GetDesktopWindow() || h == message_window()) return TRUE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) return xi.enabled; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    return w->enabled;
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return xi.enabled;
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL is_iconic_slow(HWND h)
+{
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return xi.iconic;
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL is_zoomed_slow(HWND h)
+{
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return xi.zoomed;
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL is_window_unicode_slow(HWND h)
+{
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) return xi.unicode;
+    tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) HWND get_parent_slow(HWND h)
+{
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) {
+        if (xi.style & WS_POPUP) return (HWND)(uintptr_t)xi.owner;
+        if (xi.style & WS_CHILD) return xi.parent ? (HWND)(uintptr_t)xi.parent : desktop_window();
+        return NULL;
+    }
+    if (h != desktop_window() && h != message_window()) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+    return NULL;
+}
+static WINAPI TT_NOSP BOOL tt_IsWindow(HWND h)
+{
+    if (tt_window_get(h) != NULL || h == desktop_window() || h == message_window()) return TRUE;
+    return is_window_foreign(h);
+}
+static WINAPI TT_NOSP BOOL tt_IsWindowVisible(HWND h)
+{
+    if (tt_window *w = tt_window_get(h)) return shown_on_screen_fast(w);
+    if (h == desktop_window()) return TRUE;
+    if (h == message_window()) return FALSE;
+    return is_window_visible_slow(h);
+}
+static WINAPI TT_NOSP BOOL tt_IsWindowEnabled(HWND h)
+{
+    if (tt_window *w = tt_window_get(h)) return w->enabled;
+    if (h == desktop_window() || h == message_window()) return TRUE;
+    return is_window_enabled_slow(h);
 }
 /* EnableWindow: a window being disabled gets WM_CANCELMODE, and WM_ENABLE follows when the state
  * changes (controls repaint in their disabled look on it: check boxes kept their enabled glyph) */
@@ -1210,26 +1273,23 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     }   /* input over embedded children */
     return !was;
 }
-static WINAPI BOOL tt_IsIconic(HWND h)
+static WINAPI TT_NOSP BOOL tt_IsIconic(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return FALSE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) return xi.iconic; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    return w->minimized;
+    if (tt_window *w = tt_window_get(h)) return w->minimized;
+    if (h == desktop_window()) return FALSE;
+    return is_iconic_slow(h);
 }
-static WINAPI BOOL tt_IsZoomed(HWND h)
+static WINAPI TT_NOSP BOOL tt_IsZoomed(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return FALSE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) return xi.zoomed; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    return w->maximized && !w->minimized;   /* (maximized: restore-to-maximized while minimized) */
+    if (tt_window *w = tt_window_get(h)) return w->maximized && !w->minimized;   /* (maximized: restore-to-maximized while minimized) */
+    if (h == desktop_window()) return FALSE;
+    return is_zoomed_slow(h);
 }
-static WINAPI BOOL tt_IsWindowUnicode(HWND h)
+static WINAPI TT_NOSP BOOL tt_IsWindowUnicode(HWND h)
 {
-    if (h == tt_GetDesktopWindow()) return TRUE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) return xi.unicode; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
-    return w->proc_unicode;
+    if (tt_window *w = tt_window_get(h)) return w->proc_unicode;
+    if (h == desktop_window()) return TRUE;
+    return is_window_unicode_slow(h);
 }
 /* the parent of any window, ours or another process's (NULL: none, or no such window) */
 static HWND any_parent(HWND h)
@@ -1249,18 +1309,15 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c)
     for (int d = 0; d < 1024 && x; d++) { HWND up = any_parent(x); if (up == p) return TRUE; x = up; }
     return FALSE;
 }
-static WINAPI HWND tt_GetParent(HWND h)
+static WINAPI TT_NOSP HWND tt_GetParent(HWND h)
 {
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    DWORD style; HWND parent, owner;
-    if (w) { style = w->style; parent = w->parent; owner = w->owner; }
-    else if (foreign(h, &xi)) { style = xi.style; parent = (HWND)(uintptr_t)xi.parent; owner = (HWND)(uintptr_t)xi.owner; }
-    else { if (h != tt_GetDesktopWindow() && h != message_window()) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
+    tt_window *w = tt_window_get(h);
+    if (!w) return get_parent_slow(h);
     /* Windows: a popup's owner, a child's parent (the desktop or message-only root for a top-level WS_CHILD),
      * nothing for an overlapped window, owned or not (bug: the owner of any owned window; a window of
      * another process still went by "parent, else owner", review F5) */
-    if (style & WS_POPUP) return owner;
-    if (style & WS_CHILD) return parent ? parent : (w && w->message_only ? message_window() : tt_GetDesktopWindow());
+    if (w->style & WS_POPUP) return w->owner;
+    if (w->style & WS_CHILD) return w->parent ? w->parent : (w->message_only ? message_window() : desktop_window());
     return NULL;
 }
 /* GA_PARENT: the parent (the desktop for a top-level window); GA_ROOT: the top-level window up the parent chain;
@@ -1677,7 +1734,11 @@ static WINAPI HWND tt_GetLastActivePopup(HWND h)
 static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {   /* another process's window: the shared HWND table knows its owner */
+    if (!w) {   /* desktop/message pseudo-windows or another process's window */
+        if (h == tt_GetDesktopWindow() || h == message_window()) {
+            if (pid && tt_mem_writable(pid, sizeof(DWORD))) { DWORD p = (DWORD)getpid(); memcpy(pid, &p, sizeof p); }
+            return (DWORD)tt_ensure_thread()->tid;
+        }
         uint32_t tid = 0; pid_t p = tt_xwin_owner(h, &tid);
         if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
         if (pid) *pid = (DWORD)p;

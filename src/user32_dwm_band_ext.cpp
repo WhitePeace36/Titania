@@ -6,6 +6,7 @@
  * in user32_misc.cpp for 59 missing + 1 stub = 60 items).
  */
 #include "user32_internal.h"
+#include "display.h"
 #include "util/guest_probe.h"
 #include <limits.h>
 #include <pthread.h>
@@ -890,7 +891,9 @@ static WINAPI BOOL tt_DwmGetDxSharedSurface(HWND hwnd, HANDLE *phSurface, LUID_ 
         memcpy(phSurface, &h, sizeof(h));
     }
     if (pAdapterLuid) {
-        LUID_ luid{ 1u, 0 };
+        tt_display_adapter a = {};
+        tt_display_adapter_info(&a);
+        LUID_ luid{ a.luid_low, a.luid_high };
         memcpy(pAdapterLuid, &luid, sizeof(luid));
     }
     if (pFmtWindow) {

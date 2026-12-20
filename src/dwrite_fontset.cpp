@@ -4,6 +4,7 @@
  * IDWriteFontDownloadQueue (dwrite_3.h).
  */
 #include "dwrite.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include <sys/stat.h>
 #include <math.h>
@@ -17,24 +18,9 @@ typedef std::u16string ws;
 
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
 
-ws lower_ascii(const ws &s)
-{
-    ws r = s;
-    for (char16_t &c : r) if (c < 128) c = (char16_t)tolower(c);
-    return r;
-}
+ws lower_ascii(const ws &s) { return tt_u16_ascii_lower(s); }
 
-bool ieq(const ws &a, const ws &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t x = a[i], y = b[i];
-        if (x < 128) x = (char16_t)tolower(x);
-        if (y < 128) y = (char16_t)tolower(y);
-        if (x != y) return false;
-    }
-    return true;
-}
+bool ieq(const ws &a, const ws &b) { return tt_u16_ieq(a, b); }
 
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {

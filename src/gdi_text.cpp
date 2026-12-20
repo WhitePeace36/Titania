@@ -2001,6 +2001,7 @@ struct enum_face {
 };
 struct enum_family { std::string name, lname; std::vector<enum_face> faces; };
 std::vector<enum_family> enum_families;
+std::unordered_map<std::string, std::pair<size_t, size_t>> by_full_any, by_full_nonfam;
 std::unordered_map<std::string, std::vector<enum_face>> core_faces;   /* core Windows names without such a family: the faces realized for them */
 unsigned enum_generation;
 std::unordered_map<std::string, bool> known_names;   /* GetTextFace: is a name a family (lowercase) */
@@ -2037,7 +2038,7 @@ void build_enum_list()
 {
     if (enum_generation == font_generation) return;
     enum_generation = font_generation;
-    enum_families.clear(); core_faces.clear();
+    enum_families.clear(); by_full_any.clear(); by_full_nonfam.clear(); core_faces.clear();
     std::unordered_map<std::string, size_t> by_name;
     auto add = [&](const std::string &family, const std::string &style, const std::string &full, const std::string &path, int index, int weight, bool italic) {
         std::string l = lower(family);
@@ -2074,20 +2075,25 @@ void build_enum_list()
         }
     }
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
-    for (enum_family &f : enum_families)
+    for (size_t fi = 0; fi < enum_families.size(); fi++) {
+        enum_family &f = enum_families[fi];
         std::stable_sort(f.faces.begin(), f.faces.end(), [](const enum_face &a, const enum_face &b) { return style_order(a) < style_order(b); });
+        for (size_t ei = 0; ei < f.faces.size(); ei++) {
+            const std::string &lf = f.faces[ei].lfull;
+            by_full_any.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
+            if (f.lname != lf) by_full_nonfam.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
+        }
+    }
 }
 bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index)
 {
     build_enum_list();
-    for (const enum_family &fam : enum_families) {
-        bool is_fam = (fam.lname == l);
-        if (is_fam && !allow_family_match) continue;
-        for (const enum_face &e : fam.faces) {
-            if (e.lfull == l) { *path = e.path; *index = e.index; return true; }
-        }
-    }
-    return false;
+    const auto &m = allow_family_match ? by_full_any : by_full_nonfam;
+    auto it = m.find(l);
+    if (it == m.end()) return false;
+    const enum_face &e = enum_families[it->second.first].faces[it->second.second];
+    *path = e.path; *index = e.index;
+    return true;
 }
 UINT muldiv_round(long a, long b, long c) { return c ? (UINT)((a * b + c / 2) / c) : 0; }
 /* FF_* from the PANOSE classification (matches Windows GetTextMetrics/EnumFontFamiliesEx) */

@@ -2107,13 +2107,16 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; return create_realization(g, true, w, s, out); }
     void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) override
     {
-        RTL;
         Realization *z = nullptr;
-        if (!safe_com_vtable(gr) || FAILED(gr->QueryInterface(IID_TT_D2D1Realization, (void **)&z))) { r->set_error(E_INVALIDARG); return; }
-        if (z->dev->dev != r->dev->dev) r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN);
-        else if (z->stroked) this->DrawGeometry(z->geometry, b, z->width, z->style);
-        else this->FillGeometry(z->geometry, b, nullptr);
-        z->Release();
+        bool ok = safe_com_vtable(gr) && SUCCEEDED(gr->QueryInterface(IID_TT_D2D1Realization, (void **)&z));
+        {
+            RTL;
+            if (!ok || !z) { r->set_error(E_INVALIDARG); }
+            else if (z->dev->dev != r->dev->dev) r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN);
+            else if (z->stroked) this->DrawGeometry(z->geometry, b, z->width, z->style);
+            else this->FillGeometry(z->geometry, b, nullptr);
+        }
+        if (ok && z) z->Release();
     }
     void WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset) override
     {
@@ -2946,7 +2949,6 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
 }
 HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, const D2D1_HWND_RENDER_TARGET_PROPERTIES *hp, ID2D1HwndRenderTarget **out)
 {
-    FLock l(this);
     if (!out) return E_POINTER;
     *out = nullptr;
     float dx, dy;
@@ -2964,47 +2966,60 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
         ((gcr_t)tt_builtin_lookup("user32", "GetClientRect"))(hp->hwnd, &rc);
         size = { (UINT32)std::max<LONG>(rc.right - rc.left, 0), (UINT32)std::max<LONG>(rc.bottom - rc.top, 0) };
     }
+    /* Acquire shared_device outside FLock (it may LoadLibrary("d3d11.dll") + D3D11CreateDevice). */
     Device *dev = nullptr;
     HRESULT hr = shared_device(&dev);
     if (FAILED(hr)) return hr;
-    void *d3dev = dev->dev;
-    d3d::addref(d3dev);
-    void *dxgidev = nullptr, *adapter = nullptr, *dxgif = nullptr, *sc = nullptr, *tex = nullptr;
-    if (SUCCEEDED(hr)) hr = d3d::qi(d3dev, IID_IDXGIDevice_, &dxgidev);
-    if (SUCCEEDED(hr)) hr = d3d::dxgi_adapter(dxgidev, &adapter);
-    if (SUCCEEDED(hr)) hr = d3d::dxgi_parent(adapter, IID_IDXGIFactory_, &dxgif);
-    if (SUCCEEDED(hr)) {
-        d3d::SWAP_CHAIN_DESC sd = { std::max(size.width, 1u), std::max(size.height, 1u), 0, 0, pf.format, 0, 0, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, 2,
-                                    hp->hwnd, TRUE, 4 /* FLIP_DISCARD */, 0 };
-        hr = d3d::dxgi_create_swapchain(dxgif, d3dev, &sd, &sc);
+    HwndRTObj *o = nullptr;
+    void *sc = nullptr;
+    {
+        FLock l(this);
+        void *d3dev = dev->dev;
+        d3d::addref(d3dev);
+        void *dxgidev = nullptr, *adapter = nullptr, *dxgif = nullptr, *tex = nullptr;
+        if (SUCCEEDED(hr)) hr = d3d::qi(d3dev, IID_IDXGIDevice_, &dxgidev);
+        if (SUCCEEDED(hr)) hr = d3d::dxgi_adapter(dxgidev, &adapter);
+        if (SUCCEEDED(hr)) hr = d3d::dxgi_parent(adapter, IID_IDXGIFactory_, &dxgif);
+        if (SUCCEEDED(hr)) {
+            d3d::SWAP_CHAIN_DESC sd = { std::max(size.width, 1u), std::max(size.height, 1u), 0, 0, pf.format, 0, 0, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, 2,
+                                        hp->hwnd, TRUE, 4 /* FLIP_DISCARD */, 0 };
+            hr = d3d::dxgi_create_swapchain(dxgif, d3dev, &sd, &sc);
+        }
+        /* D2D draws into its own texture, copied to the back buffer at EndDraw: the contents stay
+         * between frames (D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, partial WM_PAINT updates) and the
+         * application never holds a swap chain buffer that would make ResizeBuffers fail */
+        Bitmap *b = nullptr;
+        if (SUCCEEDED(hr)) hr = bitmap_create(dev, { std::max(size.width, 1u), std::max(size.height, 1u) }, nullptr, 0,
+                                              { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(p), &b);
+        d3d::release(tex); d3d::release(dxgif); d3d::release(adapter); d3d::release(dxgidev); d3d::release(d3dev);
+        if (SUCCEEDED(hr)) {
+            b->pf = pf;
+            o = new (std::nothrow) HwndRTObj();
+            if (!o) { b->Release(); hr = E_OUTOFMEMORY; }
+            else {
+                rt_setup(o->core, this, dev, RT_HWND, dx, dy);
+                dev = nullptr;
+                o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+                o->core.usage = p->usage;
+                o->core.pf = pf;
+                o->core.gdi_compat = (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
+                o->core.hwnd = hp->hwnd;
+                o->core.swapchain = sc;
+                sc = nullptr;
+                o->core.present = hp->presentOptions;
+                o->core.set_target(b);
+                b->Release();
+            }
+        }
     }
-    /* D2D draws into its own texture, copied to the back buffer at EndDraw: the contents stay
-     * between frames (D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, partial WM_PAINT updates) and the
-     * application never holds a swap chain buffer that would make ResizeBuffers fail */
-    Bitmap *b = nullptr;
-    if (SUCCEEDED(hr)) hr = bitmap_create(dev, { std::max(size.width, 1u), std::max(size.height, 1u) }, nullptr, 0,
-                                          { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(p), &b);
-    d3d::release(tex); d3d::release(dxgif); d3d::release(adapter); d3d::release(dxgidev); d3d::release(d3dev);
-    if (FAILED(hr)) { d3d::release(sc); if (dev) dev->Release(); return hr; }
-    b->pf = pf;
-    auto *o = new (std::nothrow) HwndRTObj();
-    if (!o) { b->Release(); d3d::release(sc); dev->Release(); return E_OUTOFMEMORY; }
-    rt_setup(o->core, this, dev, RT_HWND, dx, dy);
-    o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-    o->core.usage = p->usage;
-    o->core.pf = pf;
-    o->core.gdi_compat = (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
-    o->core.hwnd = hp->hwnd;
-    o->core.swapchain = sc;
-    o->core.present = hp->presentOptions;
-    o->core.set_target(b);
-    b->Release();
+    if (sc) d3d::release(sc);
+    if (dev) dev->Release();
+    if (FAILED(hr)) return hr;
     *out = o;
     return S_OK;
 }
 HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1DCRenderTarget **out)
 {
-    FLock l(this);
     if (!out) return E_POINTER;
     *out = nullptr;
     float dx, dy;
@@ -3015,12 +3030,20 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
     Device *dev = nullptr;
     HRESULT hr = shared_device(&dev);
     if (FAILED(hr)) return hr;
-    auto *o = new (std::nothrow) DCRTObj();
-    if (!o) { dev->Release(); return E_OUTOFMEMORY; }
-    rt_setup(o->core, this, dev, RT_DC, dx, dy);
-    o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-    o->core.usage = p->usage | D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE;
-    o->core.pf = pf;
+    DCRTObj *o = nullptr;
+    {
+        FLock l(this);
+        o = new (std::nothrow) DCRTObj();
+        if (o) {
+            rt_setup(o->core, this, dev, RT_DC, dx, dy);
+            dev = nullptr;
+            o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+            o->core.usage = p->usage | D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE;
+            o->core.pf = pf;
+        }
+    }
+    if (dev) dev->Release();
+    if (!o) return E_OUTOFMEMORY;
     *out = o;
     return S_OK;
 }
@@ -3055,32 +3078,30 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = wic_alpha;
     if (pf.format != wic_dxgi || pf.alphaMode != wic_alpha) return E_INVALIDARG;
     bmp->AddRef();
+    Device *dev = nullptr;
+    hr = shared_device(&dev);
     PlainRTObj *o = nullptr;
-    {
+    if (SUCCEEDED(hr)) {
         FLock l(this);
-        Device *dev = nullptr;
-        hr = shared_device(&dev);
+        Bitmap *b = nullptr;
+        hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(&rp), &b);
         if (SUCCEEDED(hr)) {
-            Bitmap *b = nullptr;
-            hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(&rp), &b);
-            if (SUCCEEDED(hr)) {
-                b->wic_target = true;
-                o = new (std::nothrow) PlainRTObj();
-                if (!o) { b->Release(); dev->Release(); hr = E_OUTOFMEMORY; }
-                else {
-                    rt_setup(o->core, this, dev, RT_WIC, dx, dy);
-                    o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-                    o->core.usage = rp.usage;
-                    o->core.pf = pf;
-                    o->core.wic = bmp;
-                    o->core.set_target(b);
-                    b->Release();
-                }
-            } else {
-                dev->Release();
+            b->wic_target = true;
+            o = new (std::nothrow) PlainRTObj();
+            if (!o) { b->Release(); hr = E_OUTOFMEMORY; }
+            else {
+                rt_setup(o->core, this, dev, RT_WIC, dx, dy);
+                dev = nullptr;
+                o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+                o->core.usage = rp.usage;
+                o->core.pf = pf;
+                o->core.wic = bmp;
+                o->core.set_target(b);
+                b->Release();
             }
         }
     }
+    if (dev) dev->Release();
     if (FAILED(hr)) { bmp->Release(); return hr; }
     *out = o;
     return S_OK;

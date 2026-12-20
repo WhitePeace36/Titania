@@ -76,21 +76,45 @@ static void *native_proc(const char *dll, const char *fn)
 }
 HRESULT Factory::internal_device(void **out)
 {
-    FLock l(this);
-    /* a removed device stays removed: the targets the application recreates after
-     * D2DERR_RECREATE_TARGET get a new one */
-    if (d3d && d3d::removed_reason(d3d) != S_OK) { d3d::release(d3d); d3d = nullptr; }
-    if (!d3d) {
-        typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
-        auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
-        if (!create) return D2DERR_NO_HARDWARE_DEVICE;
-        static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
-        UINT fl = 0;
-        HRESULT hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &d3d, &fl, nullptr);
-        if (FAILED(hr)) { d3d = nullptr; return hr; }
+    void *old_removed = nullptr;
+    {
+        FLock l(this);
+        if (d3d) {
+            if (d3d::removed_reason(d3d) != S_OK) {
+                old_removed = d3d;
+                d3d = nullptr;
+            } else {
+                d3d::addref(d3d);
+                *out = d3d;
+                return S_OK;
+            }
+        }
     }
-    d3d::addref(d3d);
-    *out = d3d;
+    if (old_removed) d3d::release(old_removed);
+    /* Load d3d11.dll and create the D3D11 device outside FLock to avoid AB/BA with tt_loader_lock. */
+    typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+    auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
+    if (!create) return D2DERR_NO_HARDWARE_DEVICE;
+    static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
+    UINT fl = 0;
+    void *cand = nullptr;
+    HRESULT hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &cand, &fl, nullptr);
+    if (FAILED(hr)) return hr;
+    void *loser = nullptr;
+    {
+        FLock l(this);
+        if (d3d && d3d::removed_reason(d3d) == S_OK) {
+            loser = cand;
+            d3d::addref(d3d);
+            *out = d3d;
+        } else {
+            loser = d3d;
+            d3d = cand;
+            d3d::addref(d3d);
+            *out = d3d;
+        }
+    }
+    if (loser) d3d::release(loser);
     return S_OK;
 }
 
@@ -272,14 +296,35 @@ HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out)
 HRESULT Factory::shared_device(Device **out)
 {
     *out = nullptr;
-    FLock l(this);
     void *d3dev = nullptr;
     HRESULT hr = internal_device(&d3dev);
     if (FAILED(hr)) return hr;
-    if (idev && idev->dev == d3dev) {
-        idev->AddRef();
-        *out = idev;
-    } else if (SUCCEEDED(hr = make_device(this, d3dev, true, out))) idev = *out;
+    {
+        FLock l(this);
+        if (idev && idev->dev == d3dev) {
+            idev->AddRef();
+            *out = idev;
+        }
+    }
+    if (!*out) {
+        Device *cand = nullptr;
+        hr = make_device(this, d3dev, true, &cand);
+        if (SUCCEEDED(hr)) {
+            Device *loser = nullptr;
+            {
+                FLock l(this);
+                if (idev && idev->dev == d3dev) {
+                    idev->AddRef();
+                    *out = idev;
+                    loser = cand;
+                } else {
+                    idev = cand;
+                    *out = cand;
+                }
+            }
+            if (loser) loser->Release();
+        }
+    }
     d3d::release(d3dev);
     return hr;
 }

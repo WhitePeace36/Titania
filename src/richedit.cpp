@@ -39,6 +39,7 @@
 #include "com.h"
 #include "richedit.h"
 #include "controls_ref.h"
+#include "util/ascii.h"
 #include <algorithm>
 #include <cmath>
 #include <new>
@@ -2809,7 +2810,7 @@ WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     auto is = [&](const char *s) {
         size_t i = 0;
-        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)tolower(s[i])) return false;
+        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)tt_ascii_tolower((unsigned char)s[i])) return false;
         return !s[i] && !name[i];
     };
     WNDPROC p = is("RichEdit20W") || is("RichEdit20A") ? (WNDPROC)re20_proc

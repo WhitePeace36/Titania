@@ -5,6 +5,7 @@
  */
 #include "display.h"
 #include "user.h"
+#include "util/display_guid.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -162,7 +163,6 @@ static uint64_t parse_pci_resource_vram(const std::string &dev_dir)
      * (e.g. nvidia-drm without ReBAR) do not masquerade as full GPU VRAM. */
     return best > (256ULL << 20) ? best : 0;
 }
-static uint32_t fnv(const std::string &s) { uint32_t h = 2166136261u; for (unsigned char c : s) h = (h ^ c) * 16777619u; return h; }
 
 /* the DRM connector directory named "card<N>-<output>" */
 static std::string find_connector(const char *output)
@@ -247,7 +247,8 @@ void tt_display_monitor(int i, tt_display_mon *m)
         m->otech = output_technology(t.c_str());
     } else m->otech = -1;
     if (!m->edid_ok) { m->edid_len = 0; snprintf(m->hwid, sizeof m->hwid, "Default_Monitor"); }
-    m->hash = fnv(conn.empty() ? std::string("output:") + (wm ? wm->name : "") : conn);
+    std::string mkey = conn.empty() ? std::string("output:") + (wm ? wm->name : "") : conn;
+    m->hash = tt_display_sysfs_hash(mkey.c_str());
 }
 
 /* ---- the adapters ---- */
@@ -416,7 +417,7 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         a.sdev = (uint16_t)read_hex(dev + "/subsystem_device", 0);
         a.rev = (uint8_t)read_hex(dev + "/revision", 0);
         a.cls = (uint32_t)cls;
-        a.hash = fnv(key);
+        a.hash = tt_display_sysfs_hash(key.c_str());
         snprintf(a.sysfs_dev, sizeof a.sysfs_dev, "%s", dev.c_str());
         parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
 
@@ -453,14 +454,14 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         tt_display_adapter a;
         memset(&a, 0, sizeof a);
         a.cls = 0x030000;
-        a.ven = 0x1414; /* Microsoft Basic Render Driver */
-        a.dev = 0x008C;
-        a.hash = 0x54540001;
+        a.ven = TT_DISPLAY_FALLBACK_VEN; /* Microsoft Basic Render Driver */
+        a.dev = TT_DISPLAY_FALLBACK_DEV;
+        a.hash = TT_DISPLAY_FALLBACK_HASH;
         a.vram_total = 2ULL << 30;
         a.shared_mem = shared;
         snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
         snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
-        a.luid_low = 0x54540001u;
+        a.luid_low = TT_DISPLAY_FALLBACK_HASH;
         a.luid_high = 0;
         a.num_sources = (UINT)mons;
         out.push_back(a);

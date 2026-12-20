@@ -326,7 +326,7 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
 }
 
 /* Shared invariant-TSC/CLOCK_BOOTTIME ms clock (WINAPI/ms_abi -> zero XMM6-15 spills in hot PeekMessageW). */
-static uint64_t now_ms(void) { return tt_qpc_fast_100ns() / 10000; }
+static uint64_t now_ms(void) { return (tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000; }
 
 static void timers_changed_locked(struct tt_msgq *q)
 {

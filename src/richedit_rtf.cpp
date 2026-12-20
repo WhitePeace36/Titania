@@ -14,6 +14,7 @@
  * the rest.
  */
 #include "richedit.h"
+#include "fingerprint.h"
 #include <iconv.h>
 #include <string.h>
 #include <stdio.h>
@@ -766,7 +767,7 @@ std::string rtf_write(const doc &d, int from, int to)
         for (COLORREF c : colors) { snprintf(buf, sizeof buf, "\\red%u\\green%u\\blue%u;", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF); o += buf; }
         o += "}\r\n";
     }
-    o += "{\\*\\generator Riched20 10.0.19041}\\viewkind4\\uc1 \r\n";
+    o += "{\\*\\generator Riched20 10.0." TT_WIN_BUILD_STR "}\\viewkind4\\uc1 \r\n";
 
     bool need_space = false;
     const CF *prev = nullptr;

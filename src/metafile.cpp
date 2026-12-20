@@ -1008,6 +1008,25 @@ bool dib_record_valid(const uint8_t *rec, uint64_t size, uint64_t offbmi, uint64
     if (bi_out) *bi_out = bi;
     return true;
 }
+static bool wmf_dib_bmi(const uint8_t *src, uint64_t avail, UINT usage, BIH_ &bi, std::vector<uint8_t> &bmi, uint64_t &bmi_sz)
+{
+    if (avail < sizeof(BIH_) || usage > 2) return false;
+    memcpy(&bi, src, sizeof bi);
+    if (bi.biSize < 40 || bi.biWidth <= 0 || !bi.biHeight || !bi.biBitCount || bi.biBitCount > 32) return false;
+    uint64_t hdr = std::max<uint64_t>(bi.biSize, bi.biCompression == 6 ? 56u : bi.biCompression == 3 ? 52u : 40u);
+    uint64_t pal = 0;
+    if (bi.biBitCount <= 8) {
+        uint64_t max_c = 1ull << bi.biBitCount;
+        uint64_t colors = bi.biClrUsed ? std::min<uint64_t>(bi.biClrUsed, max_c) : max_c;
+        pal = colors * (usage == 1 ? 2u : usage == 2 ? 0u : 4u);
+    }
+    if (hdr > avail || pal > avail - hdr) return false;
+    bmi_sz = hdr + pal;
+    if (bmi_sz > (16u << 20) || bmi_sz > SIZE_MAX || !dib_fits(&bi, avail - bmi_sz)) return false;
+    bmi.resize((size_t)bmi_sz);
+    memcpy(bmi.data(), src, (size_t)bmi_sz);
+    return true;
+}
 thread_local XFORM_ emf_init = { 1, 0, 0, 1, 0, 0 };
 thread_local bool emf_playing;
 }
@@ -1097,27 +1116,25 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     case 0x01F0: { UINT i = (UINT)(uint16_t)P(0); if (i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
     case 0x0F43: {   /* STRETCHDIB: rop, usage, sh, sw, sy, sx, h, w, y, x, BITMAPINFO, bits */
         if (np < 11 + 20) return FALSE;
-        const BIH_ *bi = (const BIH_ *)(p + 22);
-        /* the offset in 64 bits, checked before it makes a pointer (bug: a huge biClrUsed overflowed int) */
-        uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
-        uint64_t boff = 22 + (uint64_t)bi->biSize + colors * (P(2) == 1 ? 2 : 4);
         uint64_t nbytes = (uint64_t)np * 2;
-        if (boff > nbytes || !dib_fits(bi, nbytes - boff)) return FALSE;
-        const uint8_t *bits = p + boff;
-        g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bi, (UINT)P(2), D(0));
+        if (nbytes < 22) return FALSE;
+        BIH_ bi; std::vector<uint8_t> bmi; uint64_t bmi_sz = 0;
+        UINT usage = (UINT)(uint16_t)P(2);
+        if (!wmf_dib_bmi(p + 22, nbytes - 22, usage, bi, bmi, bmi_sz)) return FALSE;
+        const uint8_t *bits = p + 22 + bmi_sz;
+        g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bmi.data(), usage, D(0));
         break;
     }
     case 0x0B41: case 0x0940: {   /* DIBSTRETCHBLT / DIBBITBLT: rop, [sh, sw,] sy, sx, h, w, y, x, BITMAPINFO */
         bool stretch = fn == 0x0B41; size_t k = stretch ? 10 : 8;
         if (np <= k + 20) { /* no bitmap: a PatBlt */ g.PatBlt(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), D(0)); break; }
-        const BIH_ *bi = (const BIH_ *)(p + k * 2);
-        uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
-        uint64_t boff = k * 2 + (uint64_t)bi->biSize + colors * 4;   /* as STRETCHDIB: 64 bits, checked first */
         uint64_t nbytes = (uint64_t)np * 2;
-        if (boff > nbytes || !dib_fits(bi, nbytes - boff)) return FALSE;
-        const uint8_t *bits = p + boff;
+        if (nbytes < (uint64_t)k * 2) return FALSE;
+        BIH_ bi; std::vector<uint8_t> bmi; uint64_t bmi_sz = 0;
+        if (!wmf_dib_bmi(p + k * 2, nbytes - (uint64_t)k * 2, 0, bi, bmi, bmi_sz)) return FALSE;
+        const uint8_t *bits = p + k * 2 + bmi_sz;
         int sw = stretch ? P(3) : P(5), sh = stretch ? P(2) : P(4), sx = stretch ? P(5) : P(3), sy = stretch ? P(4) : P(2);
-        g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bi, 0, D(0));
+        g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bmi.data(), 0, D(0));
         break;
     }
     case 0x0521: {   /* TEXTOUT: count, string (even), y, x */

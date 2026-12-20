@@ -3,6 +3,7 @@
  * other CLSID is D2DERR_EFFECT_IS_NOT_REGISTERED.
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
+#include "util/str_conv.h"
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -202,8 +203,11 @@ template <class I> Entry *PropsT<I>::find(UINT32 i)
 }
 static HRESULT put_string(const std::string &s, WCHAR *out, size_t n)
 {
-    if (!out || n <= s.size()) return D2DERR_INSUFFICIENT_BUFFER;
-    for (size_t i = 0; i <= s.size(); i++) { WCHAR c = i < s.size() ? (unsigned char)s[i] : 0; memcpy((BYTE *)out + i * 2, &c, 2); }
+    std::u16string u16 = tt_utf8_to_u16(s);
+    if (!out || n <= u16.size()) return D2DERR_INSUFFICIENT_BUFFER;
+    if (!u16.empty()) memcpy(out, u16.data(), u16.size() * 2);
+    WCHAR z = 0;
+    memcpy((BYTE *)out + u16.size() * 2, &z, 2);
     return S_OK;
 }
 template <class I> HRESULT PropsT<I>::GetPropertyName(UINT32 i, WCHAR *name, UINT32 n)
@@ -211,23 +215,26 @@ template <class I> HRESULT PropsT<I>::GetPropertyName(UINT32 i, WCHAR *name, UIN
     Entry *e = find(i);
     return e ? put_string(e->name, name, n) : D2DERR_INVALID_PROPERTY;
 }
-template <class I> UINT32 PropsT<I>::GetPropertyNameLength(UINT32 i) { Entry *e = find(i); return e ? (UINT32)e->name.size() : 0; }
+template <class I> UINT32 PropsT<I>::GetPropertyNameLength(UINT32 i)
+{
+    Entry *e = find(i);
+    return e ? (UINT32)tt_utf8_to_u16(e->name).size() : 0;
+}
 template <class I> UINT32 PropsT<I>::GetType(UINT32 i) { Entry *e = find(i); return e ? e->type : (UINT32)T_UNKNOWN; }
 template <class I> UINT32 PropsT<I>::GetPropertyIndex(const WCHAR *name)
 {
-    if (name)
-        for (const Entry &e : entries) {
-            size_t k = 0;
-            while (k < e.name.size() && name[k] == (unsigned char)e.name[k]) k++;
-            if (k == e.name.size() && !name[k]) return e.index;
-        }
+    if (name) {
+        std::string u8 = tt_u16_to_utf8(name);
+        for (const Entry &e : entries)
+            if (e.name == u8) return e.index;
+    }
     return 0xffffffff;   /* D2D1_INVALID_PROPERTY_INDEX */
 }
 template <class I> HRESULT PropsT<I>::SetValue(UINT32 i, UINT32, const BYTE *, UINT32) { return find(i) ? E_INVALIDARG : D2DERR_INVALID_PROPERTY; }
 template <class I> UINT32 PropsT<I>::GetValueSize(UINT32 i)
 {
     Entry *e = find(i);
-    return !e ? 0 : e->type == T_STRING ? (UINT32)(e->str.size() + 1) * 2 : e->size;
+    return !e ? 0 : e->type == T_STRING ? (UINT32)(tt_utf8_to_u16(e->str).size() + 1) * 2 : e->size;
 }
 template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n)
 {
@@ -361,22 +368,42 @@ static bool value_ok(const Entry &e, const BYTE *v)
 }
 HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 {
-    FLock l(dev->factory);
-    Entry *e = find(i);
-    if (!e) return D2DERR_INVALID_PROPERTY;
-    if (frozen) return D2DERR_WRONG_STATE;
-    if (e->ro || !v || (type != T_UNKNOWN && type != e->type) || n != e->size || !value_ok(*e, v)) return E_INVALIDARG;
-    if (e->type == T_IUNKNOWN) {
-        tt::IUnknown *o;
-        ColorContext *c = nullptr;
-        memcpy(&o, v, sizeof o);
-        if (o && (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c)))) return E_INVALIDARG;
-        if (c && c->factory != dev->factory) { c->Release(); return D2DERR_WRONG_FACTORY; }
-        if (e->color) e->color->Release();
-        e->color = c;
-    } else memcpy(e->b, v, n);
-    if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
-    return S_OK;
+    tt::IUnknown *unk_in = nullptr;
+    {
+        FLock l(dev->factory);
+        Entry *e = find(i);
+        if (!e) return D2DERR_INVALID_PROPERTY;
+        if (frozen) return D2DERR_WRONG_STATE;
+        if (e->ro || !v || (type != T_UNKNOWN && type != e->type) || n != e->size || !value_ok(*e, v)) return E_INVALIDARG;
+        if (e->type == T_IUNKNOWN) {
+            memcpy(&unk_in, v, sizeof unk_in);
+        } else {
+            memcpy(e->b, v, n);
+            if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+            return S_OK;
+        }
+    }
+    /* Invoke external COM QI/Release outside FLock to avoid lock inversion. */
+    ColorContext *c = nullptr;
+    if (unk_in && (!safe_com_vtable(unk_in) || FAILED(unk_in->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c)))) return E_INVALIDARG;
+    if (c && c->factory != dev->factory) { c->Release(); return D2DERR_WRONG_FACTORY; }
+    ColorContext *old_color = nullptr;
+    HRESULT hr = S_OK;
+    {
+        FLock l(dev->factory);
+        Entry *e = find(i);
+        if (!e) hr = D2DERR_INVALID_PROPERTY;
+        else if (frozen) hr = D2DERR_WRONG_STATE;
+        else {
+            old_color = e->color;
+            e->color = c;
+            c = nullptr;
+            if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
+        }
+    }
+    if (c) c->Release();
+    if (old_color) old_color->Release();
+    return hr;
 }
 void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 {
@@ -609,18 +636,7 @@ struct CustomRegistry {
     std::vector<std::shared_ptr<CustomEffectDesc>> list;
 };
 
-static std::string w2utf8(const WCHAR *ws)
-{
-    std::string s;
-    if (!ws) return s;
-    for (; *ws; ++ws) {
-        WCHAR c = *ws;
-        if (c < 0x80) s.push_back((char)c);
-        else if (c < 0x800) { s.push_back((char)(0xC0 | (c >> 6))); s.push_back((char)(0x80 | (c & 0x3F))); }
-        else { s.push_back((char)(0xE0 | (c >> 12))); s.push_back((char)(0x80 | ((c >> 6) & 0x3F))); s.push_back((char)(0x80 | (c & 0x3F))); }
-    }
-    return s;
-}
+static std::string w2utf8(const WCHAR *ws) { return tt_u16_to_utf8(ws); }
 static UINT32 prop_type_from_str(const std::string &t)
 {
     if (t == "string") return T_STRING;
@@ -1818,17 +1834,16 @@ public:
             if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
             if (e->type == T_STRING) {
                 if (n < 2 || (n & 1u)) return E_INVALIDARG;
-                std::string utf8;
                 UINT32 chars = n / 2;
+                std::u16string u16;
+                u16.reserve(chars);
                 for (UINT32 k = 0; k < chars; k++) {
-                    WCHAR c = 0;
+                    char16_t c = 0;
                     memcpy(&c, v + k * 2, 2);
                     if (!c) break;
-                    if (c < 0x80) utf8.push_back((char)c);
-                    else if (c < 0x800) { utf8.push_back((char)(0xC0 | (c >> 6))); utf8.push_back((char)(0x80 | (c & 0x3F))); }
-                    else { utf8.push_back((char)(0xE0 | (c >> 12))); utf8.push_back((char)(0x80 | ((c >> 6) & 0x3F))); utf8.push_back((char)(0x80 | (c & 0x3F))); }
+                    u16.push_back(c);
                 }
-                e->str = std::move(utf8);
+                e->str = tt_u16_to_utf8(u16);
                 return S_OK;
             }
             if (n != e->size) return E_INVALIDARG;

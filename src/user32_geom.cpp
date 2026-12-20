@@ -194,21 +194,37 @@ static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get
 /* ------------------------------------------------------------------ geometry APIs */
 
 void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
-static inline bool geom_rect_out(RECT *r)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+/* Inline 2-page write probe (matches tt_mem_writable without user-max clamp so host-stack callers on
+ * non-LAA i386 succeed, and emits zero external SysV calls / XMM spills). */
+static inline __attribute__((always_inline)) bool geom_writable_fast(void *p, size_t n)
 {
-    if (r && tt_mem_writable(r, sizeof *r)) return true;
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_touch_write_byte((void *)next)) return false;
+    return true;
+}
+static inline __attribute__((always_inline)) bool geom_rect_out(RECT *r)
+{
+    if (__builtin_expect(geom_writable_fast(r, sizeof *r), 1)) return true;
     tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
     return false;
 }
-static inline bool geom_pt_out(POINT *p)
+static inline __attribute__((always_inline)) bool geom_pt_out(POINT *p)
 {
-    if (p && tt_mem_writable(p, sizeof *p)) return true;
+    if (__builtin_expect(geom_writable_fast(p, sizeof *p), 1)) return true;
     if (p) tt_set_last_error(ERROR_NOACCESS_);
     return false;
 }
-static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
+static WINAPI __attribute__((noinline, cold)) BOOL get_window_rect_cold(HWND h, RECT *r)
 {
-    if (h == tt_GetDesktopWindow()) {
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) {
         if (!geom_rect_out(r)) return FALSE;
         *r = monitor_rect(0); return TRUE;
     }
@@ -216,21 +232,52 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
         if (!geom_rect_out(r)) return FALSE;
         *r = (RECT){ 0, 0, 100, 100 }; return TRUE;
     }
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) {
-        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!geom_rect_out(r)) return FALSE;
-        *r = xi.window; return TRUE;
-    }
+    tt_xwin_info xi;
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!geom_rect_out(r)) return FALSE;
-    *r = w->rect;
-    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
-    else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(r, x, y); }   /* an embedded child */
+    *r = xi.window; return TRUE;
+}
+static WINAPI __attribute__((noinline, cold)) void add_foreign_parent_origin(const tt_window *w, LONG *x, LONG *y)
+{
+    foreign_parent_origin(w, x, y);
+}
+static inline void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
+{
+    LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+    const tt_window *last = w;
+    for (int d = 0; d < 64; d++) {
+        if (!last->parent) break;
+        const tt_window *p = tt_window_get(last->parent);
+        if (!p) {
+            if (__builtin_expect(tt_is_child(last), 0)) add_foreign_parent_origin(last, &ox, &oy);
+            break;
+        }
+        ox += p->rect.left + p->client.left; oy += p->rect.top + p->client.top;
+        last = p;
+    }
+    *x = ox; *y = oy;
+}
+static WINAPI TT_NOSP BOOL tt_GetWindowRect(HWND h, RECT *r)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_window_rect_cold(h, r);
+    if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
+    RECT rc = w->rect;
+    if (w->parent) {
+        if (tt_window *p = tt_window_get(w->parent)) {
+            LONG x, y; client_origin_fast(p, &x, &y);
+            rc.left += x; rc.top += y; rc.right += x; rc.bottom += y;
+        } else if (__builtin_expect(tt_is_child(w), 0)) {
+            LONG x = 0, y = 0; add_foreign_parent_origin(w, &x, &y);
+            rc.left += x; rc.top += y; rc.right += x; rc.bottom += y;
+        }
+    }
+    *r = rc;
     return TRUE;
 }
-static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
+static WINAPI __attribute__((noinline, cold)) BOOL get_client_rect_cold(HWND h, RECT *r)
 {
-    if (h == tt_GetDesktopWindow()) {
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) {
         if (!geom_rect_out(r)) return FALSE;
         RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE;
     }
@@ -238,13 +285,16 @@ static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
         if (!geom_rect_out(r)) return FALSE;
         *r = (RECT){ 0, 0, 100, 100 }; return TRUE;
     }
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) {
-        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!geom_rect_out(r)) return FALSE;
-        *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE;
-    }
+    tt_xwin_info xi;
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!geom_rect_out(r)) return FALSE;
+    *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetClientRect(HWND h, RECT *r)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_client_rect_cold(h, r);
+    if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
     *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     return TRUE;
 }
@@ -259,27 +309,24 @@ bool tt_user32::foreign_parent_origin(const tt_window *w, LONG *x, LONG *y)
 }
 void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
 {
-    *x = w->rect.left + w->client.left; *y = w->rect.top + w->client.top;
-    tt_window *last = w;
-    int d = 0;
-    for (tt_window *p = tt_window_get(w->parent); p && d < 64; p = tt_window_get(p->parent), d++) {
-        *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; last = p;
-    }
-    foreign_parent_origin(last, x, y);
+    client_origin_fast(w, x, y);
 }
-static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
+static WINAPI __attribute__((noinline, cold)) BOOL client_to_screen_cold(HWND h, POINT *p)
 {
-    if (h == tt_GetDesktopWindow()) return geom_pt_out(p) ? TRUE : FALSE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) {
-        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!geom_pt_out(p)) return FALSE;
-        p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (xi.client.left + p->x);
-        p->y += xi.client.top;
-        return TRUE;
-    }
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return geom_pt_out(p) ? TRUE : FALSE;
+    tt_xwin_info xi;
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!geom_pt_out(p)) return FALSE;
-    LONG x, y; client_origin(w, &x, &y);
+    p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (xi.client.left + p->x);
+    p->y += xi.client.top;
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_ClientToScreen(HWND h, POINT *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return client_to_screen_cold(h, p);
+    if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
+    LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x += x;
     p->y += y;
@@ -306,19 +353,22 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
     return true;
 }
-static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
+static WINAPI __attribute__((noinline, cold)) BOOL screen_to_client_cold(HWND h, POINT *p)
 {
-    if (h == tt_GetDesktopWindow()) return geom_pt_out(p) ? TRUE : FALSE;
-    tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) {
-        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!geom_pt_out(p)) return FALSE;
-        p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (p->x - xi.client.left);
-        p->y -= xi.client.top;
-        return TRUE;
-    }
+    if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return geom_pt_out(p) ? TRUE : FALSE;
+    tt_xwin_info xi;
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!geom_pt_out(p)) return FALSE;
-    LONG x, y; client_origin(w, &x, &y);
+    p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (p->x - xi.client.left);
+    p->y -= xi.client.top;
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_ScreenToClient(HWND h, POINT *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return screen_to_client_cold(h, p);
+    if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
+    LONG x, y; client_origin_fast(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x -= x;
     p->y -= y;

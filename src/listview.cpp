@@ -1417,7 +1417,8 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *fi, bool ansi)
  * converts in place and restores the text pointer afterwards) */
 LRESULT forward_header(listview *v, NMHEADER_ *nh)
 {
-    HWND p = parent_of(v->hwnd);
+    HWND p = notify_target(v->hwnd);
+    if (!p) return 0;
     int code = (int)nh->hdr.code;
     if (v->unicode_notify || code > -320 || code < -328) return send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
     HDITEMW_ *it = nh->pitem;

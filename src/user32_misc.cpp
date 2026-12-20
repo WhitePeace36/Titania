@@ -836,7 +836,7 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
     bool is_desk = !w && h == tt_GetDesktopWindow();
     tt_xwin_info xi = {};
     if (!w && !is_desk && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!wi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!wi || !tt_mem_writable(wi, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     uint8_t *b = ((uint8_t*)wi);
     RECT wr, cr;
     DWORD style, exstyle, status;
@@ -855,20 +855,29 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
         wr = xi.window; cr = xi.client;
         style = xi.style; exstyle = xi.exstyle; status = 0; atom = 0;
     }
-    memcpy(b + 4, &wr, 16); memcpy(b + 20, &cr, 16);
-    *(DWORD *)(b + 36) = style; *(DWORD *)(b + 40) = exstyle; *(DWORD *)(b + 44) = status;
-    *(UINT *)(b + 48) = (UINT)(cr.left - wr.left);      /* cxWindowBorders */
-    *(UINT *)(b + 52) = (UINT)(wr.bottom - cr.bottom);  /* cyWindowBorders */
-    *(WORD *)(b + 56) = atom;                           /* atomWindowType */
-    *(WORD *)(b + 58) = 0x0400;                         /* wCreatorVersion */
+    struct WINDOWINFO_ {
+        DWORD cbSize;
+        RECT wr, cr;
+        DWORD style, exstyle, status;
+        UINT cxWindowBorders, cyWindowBorders;
+        WORD atomWindowType, wCreatorVersion;
+    } info = {
+        60u, wr, cr, style, exstyle, status,
+        (UINT)(cr.left - wr.left), (UINT)(wr.bottom - cr.bottom),
+        atom, 0x0400u
+    };
+    static_assert(sizeof(WINDOWINFO_) == 60, "WINDOWINFO size");
+    memcpy(b + 4, (const uint8_t *)&info + 4, sizeof(info) - 4);
     return TRUE;
 }
 /* TITLEBARINFO (44 bytes): cbSize must be exactly that (Wine; ERROR_INVALID_PARAMETER), nothing written otherwise */
 static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!ti) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (*(DWORD *)ti != 44) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!ti || !tt_mem_writable(ti, 44)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, ti, 4);
+    if (cb != 44) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset((uint8_t *)ti + 4, 0, 40);
     return TRUE;
 }

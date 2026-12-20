@@ -21,6 +21,7 @@
  * match for them, so programs asking for them get a reasonable font, as Wine's substitutes do.
  */
 #include "dwrite.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
@@ -64,12 +65,7 @@ namespace {
 typedef std::u16string ws;
 ws W(const char *s) { WCHAR *w = tt_u2w(s ? s : "", -1); ws r((const char16_t *)w); free(w); return r; }
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
-bool ieq(const ws &a, const ws &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) { char16_t x = a[i], y = b[i]; if (x < 128) x = (char16_t)tolower(x); if (y < 128) y = (char16_t)tolower(y); if (x != y) return false; }
-    return true;
-}
+bool ieq(const ws &a, const ws &b) { return tt_u16_ieq(a, b); }
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
     if (!buf || size < s.size() + 1) { if (buf && size) buf[0] = 0; return E_NOT_SUFFICIENT_BUFFER_; }
@@ -77,12 +73,7 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     return S_OK;
 }
 
-ws lower_ascii_ws(const ws &s)
-{
-    ws r = s;
-    for (char16_t &c : r) if (c < 128) c = (char16_t)tolower(c);
-    return r;
-}
+ws lower_ascii_ws(const ws &s) { return tt_u16_ascii_lower(s); }
 constexpr size_t FACE_LRU_CAP = 64;
 struct FaceKey {
     std::string path;
@@ -3048,15 +3039,19 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     {
         if (!queue) return E_INVALIDARG;
         *queue = NULL;
-        tt::ScopedLock g(lock);
-        if (!download_queue) {
-            IDWriteFontDownloadQueue *q = NULL;
-            HRESULT hr = dwrite_create_download_queue(&q);
-            if (FAILED(hr)) return hr;
-            download_queue = tt::ComPtr<IDWriteFontDownloadQueue>(q);
+        IDWriteFontDownloadQueue *ret = NULL;
+        {
+            tt::ScopedLock g(lock);
+            if (!download_queue) {
+                IDWriteFontDownloadQueue *q = NULL;
+                HRESULT hr = dwrite_create_download_queue(&q);
+                if (FAILED(hr)) return hr;
+                download_queue = tt::ComPtr<IDWriteFontDownloadQueue>(q);
+            }
+            ret = download_queue.get();
         }
-        *queue = download_queue.get();
-        (*queue)->AddRef();
+        if (ret) ret->AddRef();
+        *queue = ret;
         return S_OK;
     }
 

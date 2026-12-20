@@ -174,7 +174,7 @@ void paint(syslink *s, HDC dc)
     gdi g(dc);
     RECT c; client_rect(s->hwnd, &c);
     if (!(style_of(s->hwnd) & LWS_TRANSPARENT)) {
-        HWND p = parent_of(s->hwnd);
+        HWND p = notify_target(s->hwnd);
         HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)s->hwnd) : nullptr;
         g.fill(c, br ? br : sysbrush(COLOR_BTNFACE));
     }

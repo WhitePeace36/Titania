@@ -2930,6 +2930,7 @@ run "wave_1299_win11_ac_compliance (Wave 1299: Win11 26100 compliance sweep AC1-
 '
 run "wave_1296_urlmon_netsec_conformance (Wave 1296: Win11 26100 winhttp CloseHandle GLE, wininet sync HANDLE_CREATED/RAW_HEADERS/secflags, urlmon uri/CUri/IUriBuilder/CoInternet* and url AsyncBindCtx/BSC holder/StdURLMoniker/file/about/URLDownloadToFile)" "WAVE_1296 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1296_urlmon_netsec_conformance.exe
 run "wave_1300_track4_audit (Wave 1300: DirectShow/MF re-entrant lock fixes, D3DKMT QUERYREGISTRY/WDDM3.2, DxDiag/DDraw7 Win11 identity, MFTrace 0-spill, MSI sorted PK)" "WAVE_1300_TRACK4_AUDIT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1300_track4_audit.exe
+run "wave_1301_ui_hardening (Wave 1301: Track 2 P0 deadlock/LUID/clock/unaligned safety, 0-spill getters, RichEdit build, D2D1 surrogate UTF-8, notify_target)" "WAVE_1301 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1301_ui_hardening.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
