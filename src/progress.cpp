@@ -11,6 +11,7 @@
  *    gets WS_EX_STATICEDGE at creation like the unthemed Windows control.
  */
 #include "ui.h"
+#include "controls_ref.h"
 
 using namespace tt_ui;
 
@@ -21,7 +22,7 @@ enum { PBST_NORMAL = 1, PBST_ERROR = 2, PBST_PAUSED = 3 };
 constexpr UINT_PTR MARQUEE_TIMER = 0x7154;
 constexpr int MARQUEE_BLOCKS = 5, GAP = 2;
 
-struct progress {
+struct progress : tt::ctl_base {
     int lo = 0, hi = 100, pos = 0, step = 10, marquee_pos = 0;
     bool marquee = false;
     COLORREF bar = CLR_DEFAULT_, bk = CLR_DEFAULT_;
@@ -101,6 +102,7 @@ void changed(HWND h, progress *p, int old)
     RECT c; client_rect(h, &c);
     invalidate_rect(h, c, p->pos < old);
     update_window(h);
+    if (p->dead) return;
     UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
     if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
 }
@@ -117,15 +119,18 @@ LRESULT set_range(HWND h, progress *p, int lo, int hi)
 
 LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    progress *p = ctl_get<progress>(h);
+    tt::CtlRef<progress> ref = tt::ctl_pin<progress>(h);
+    progress *p = ref.get();
     if (!p && m != 0x0081) return defproc(h, m, wp, lp);
     switch (m) {
     case 0x0081:   /* WM_NCCREATE */
-        if (!ctl_attach<progress>(h)) return FALSE;
+        if (!tt::ctl_attach<progress>(h)) return FALSE;
+        ref = tt::ctl_pin<progress>(h);
         /* unthemed: a static edge instead of a client edge */
         set_long(h, -20, (LONG)((exstyle_of(h) & ~(0x200u /* WS_EX_CLIENTEDGE */ | 0x100u /* WS_EX_WINDOWEDGE */)) | 0x20000 /* WS_EX_STATICEDGE */));
+        if (!ref.alive()) return FALSE;
         return defproc(h, m, wp, lp);
-    case 0x0082: kill_timer(h, MARQUEE_TIMER); ctl_detach<progress>(h); return defproc(h, m, wp, lp);
+    case 0x0082: kill_timer(h, MARQUEE_TIMER); tt::ctl_detach<progress>(h); return defproc(h, m, wp, lp);
     case 0x0014: return 1;   /* WM_ERASEBKGND: painted in WM_PAINT */
     case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(h, p, dc); }); return 0;   /* WM_PAINT, WM_PRINTCLIENT */
@@ -177,6 +182,7 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             UI("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT));
             if (RedrawWindow_) RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0002 | 0x0004 /* RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_ERASE */);
             else invalidate(h);
+            if (!ref.alive()) return o;
             UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
             if (NotifyWinEvent_) NotifyWinEvent_(0x800A /* EVENT_OBJECT_STATECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
         }

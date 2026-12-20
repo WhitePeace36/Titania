@@ -12,6 +12,7 @@
  *  - Hit-testing (MCM_HITTEST V1 and Vista sizes) and mouse selection with MCN_SELCHANGE / MCN_SELECT.
  */
 #include "ui.h"
+#include "controls_ref.h"
 #include "util/filetime.h"
 #include <algorithm>
 #include <cstdio>
@@ -129,7 +130,7 @@ SYSTEMTIME local_today()
     return st;
 }
 
-struct monthcal {
+struct monthcal : tt::ctl_base {
     HWND hwnd = nullptr;
     HANDLE font = nullptr;
     bool unicode = true;
@@ -436,18 +437,26 @@ void mc_repaint(HWND h)
 
 LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    monthcal *m = ctl_get<monthcal>(h);
+    tt::CtlRef<monthcal> ref = tt::ctl_pin<monthcal>(h);
+    monthcal *m = ref.get();
     if (!m && msg != 0x0081) return defproc(h, msg, wp, lp);
     switch (msg) {
     case 0x0081: {   /* WM_NCCREATE */
-        m = ctl_attach<monthcal>(h);
+        m = tt::ctl_attach<monthcal>(h);
         if (!m) return FALSE;
+        ref = tt::ctl_pin<monthcal>(h);
         m->hwnd = h;
         return defproc(h, msg, wp, lp);
     }
     case 0x0001: {   /* WM_CREATE */
-        m->unicode = parent_unicode(h);
-        if (HWND p = parent_of(h)) m->font = (HANDLE)send(p, 0x0031 /* WM_GETFONT */, 0, 0);
+        bool uni = parent_unicode(h);
+        if (!ref.alive()) return -1;
+        m->unicode = uni;
+        if (HWND p = parent_of(h)) {
+            HANDLE f = (HANDLE)send(p, 0x0031 /* WM_GETFONT */, 0, 0);
+            if (!ref.alive()) return -1;
+            m->font = f;
+        }
         m->today = local_today();
         m->sel_start = m->sel_end = m->today;
         m->view_year = m->today.wYear;
@@ -458,7 +467,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         update_grid(m);
         return 0;
     }
-    case 0x0082: ctl_detach<monthcal>(h); return defproc(h, msg, wp, lp);
+    case 0x0082: tt::ctl_detach<monthcal>(h); return defproc(h, msg, wp, lp);
     case 0x0014: return 1;   /* WM_ERASEBKGND */
     case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(m, dc); }); return 0;
@@ -487,21 +496,25 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (mc_style(m) & MCS_MULTISELECT) {
                 bool changed = cmp_date(m->sel_start, hi.st) != 0 || cmp_date(m->sel_end, hi.st) != 0;
                 m->sel_start = m->sel_end = hi.st;
-                if (changed) send_sel_notify(m, MCN_SELCHANGE);
+                if (changed) {
+                    send_sel_notify(m, MCN_SELCHANGE);
+                    if (!ref.alive()) return 0;
+                }
             }
             invalidate(h);
         } else if (hit == MCHT_TODAYLINK) {
             UI("user32", SetCapture, HWND (WINAPI *)(HWND));
             UI("user32", ReleaseCapture, BOOL (WINAPI *)());
             if (SetCapture_) SetCapture_(h);
+            if (!ref.alive()) return 0;
             if (ReleaseCapture_) ReleaseCapture_();
-            if (!ctl_get<monthcal>(h)) return 0;
+            if (!ref.alive()) return 0;
             m->sel_start = m->sel_end = m->today;
             if (valid_date(m->today)) { m->view_year = m->today.wYear; m->view_month = m->today.wMonth; }
             send_sel_notify(m, MCN_SELCHANGE);
-            if (!ctl_get<monthcal>(h)) return 0;
+            if (!ref.alive()) return 0;
             send_sel_notify(m, MCN_SELECT);
-            if (!ctl_get<monthcal>(h)) return 0;
+            if (!ref.alive()) return 0;
             mc_repaint(h);
         } else if (hit == MCHT_TITLEBTNPREV || hit == MCHT_TITLEBTNNEXT) {
             int step = m->month_delta > 0 ? m->month_delta : visible_months(m);
@@ -515,11 +528,16 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             m->mouse_down = false;
             if (mc_style(m) & MCS_MULTISELECT) {
                 send_sel_notify(m, MCN_SELECT);
+                if (!ref.alive()) return 0;
             } else {
                 bool changed = cmp_date(m->sel_start, m->down_date) != 0;
                 m->sel_start = m->sel_end = m->down_date;
-                if (changed) send_sel_notify(m, MCN_SELCHANGE);
+                if (changed) {
+                    send_sel_notify(m, MCN_SELCHANGE);
+                    if (!ref.alive()) return 0;
+                }
                 send_sel_notify(m, MCN_SELECT);
+                if (!ref.alive()) return 0;
             }
             invalidate(h);
         }

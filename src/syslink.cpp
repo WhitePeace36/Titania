@@ -13,6 +13,7 @@
  *    last), Enter sends NM_RETURN (not with LWS_IGNORERETURN), Space NM_CLICK.
  */
 #include "ui.h"
+#include "controls_ref.h"
 #include "nls.h"
 #include "com.h"
 #include <atomic>
@@ -36,7 +37,7 @@ struct NMLINK_ { NMHDR_ hdr; LITEM_ item; };
 
 struct link { std::u16string id, url; UINT state = LIS_ENABLED; std::vector<RECT> rects; };
 struct run { std::u16string text; int link = -1; };   /* plain text, or part of link `link` */
-struct syslink {
+struct syslink : tt::ctl_base {
     HWND hwnd = nullptr;
     std::u16string markup;
     std::vector<run> runs;
@@ -182,13 +183,13 @@ bool notify_ctlcolor_and_cd(syslink *s, HDC dc, const RECT &c, bool fill_bg)
     HWND p = notify_target(h);
     if (p && !(style_of(h) & LWS_TRANSPARENT)) {
         HANDLE br = (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)h);
-        if (!ctl_get<syslink>(h)) return false;
+        if (s->dead) return false;
         if (fill_bg) gdi(dc).fill(c, br ? br : sysbrush(COLOR_BTNFACE));
     }
     struct { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; } cd = {};
     cd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.hdc = dc; cd.rc = c;
     notify(h, &cd.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
-    return ctl_get<syslink>(h) != nullptr;
+    return !s->dead;
 }
 
 void paint(syslink *s, HDC dc)
@@ -241,15 +242,18 @@ int next_link(syslink *s, int from, int dir)
 
 LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    syslink *s = ctl_get<syslink>(h);
+    tt::CtlRef<syslink> ref = tt::ctl_pin<syslink>(h);
+    syslink *s = ref.get();
     if (!s && m != 0x0081) return defproc(h, m, wp, lp);
     switch (m) {
     case 0x0081: {
-        s = ctl_attach<syslink>(h);
+        s = tt::ctl_attach<syslink>(h);
         if (!s) return FALSE;
+        ref = tt::ctl_pin<syslink>(h);
         s->hwnd = h;
         const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
         LRESULT r = defproc(h, m, wp, lp);
+        if (!ref.alive()) return r;
         tt_window *w = tt_window_get(h);
         (void)cs;
         if (w && w->title) s->markup = (const char16_t *)w->title;
@@ -266,7 +270,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((LONG)lp == -4 /* OBJID_CLIENT */) return tt_syslink_get_object(h, wp);
         return defproc(h, m, wp, lp);
     }
-    case 0x0082: ctl_detach<syslink>(h); return defproc(h, m, wp, lp);
+    case 0x0082: tt::ctl_detach<syslink>(h); return defproc(h, m, wp, lp);
     case 0x0014: return 1;
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(s, dc); }); return 0;
     case 0x0005: {
@@ -277,6 +281,7 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x000C: {   /* WM_SETTEXT */
         LRESULT r = defproc(h, m, wp, lp);
+        if (!ref.alive()) return r;
         tt_window *w = tt_window_get(h);
         s->markup = w && w->title ? std::u16string((const char16_t *)w->title) : u"";
         parse(s); relayout(s); invalidate(h);
@@ -307,13 +312,16 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int i = hit(s, p);
         if (i >= 0 && (s->links[(size_t)i].state & LIS_ENABLED)) {
             s->focus = i; s->pressed = i;
-            set_focus(h); set_capture(h);
+            set_focus(h);
+            if (!ref.alive()) return 0;
+            set_capture(h);
+            if (!ref.alive()) return 0;
             invalidate(h);
         }
         return 0;
     }
     case 0x0202: {   /* WM_LBUTTONUP */
-        if (get_capture() == h) release_capture();
+        if (get_capture() == h) { release_capture(); if (!ref.alive()) return 0; }
         POINT p = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         int i = hit(s, p), was = s->pressed;
         s->pressed = -1;
@@ -453,7 +461,7 @@ static WCHAR *alloc_bstr(const std::u16string &s)
 class SysLinkAccessible final : public IAccessible_sl, public IOleWindow_sl {
     std::atomic<LONG> ref_{1};
     HWND hwnd_;
-    syslink *ctl() const { return ctl_get<syslink>(hwnd_); }
+    tt::CtlRef<syslink> pin() const { return tt::ctl_pin<syslink>(hwnd_); }
     static bool child_id(const SlVar &v, LONG *out)
     {
         if (v.vt != 3 /* VT_I4 */) return false;
@@ -495,7 +503,8 @@ public:
     HRESULT WINAPI get_accChildCount(LONG *cnt) override
     {
         if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return (HRESULT)0x80004003u;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         *cnt = s ? (LONG)s->links.size() : 0;
         return 0;
     }
@@ -504,7 +513,8 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof *pp)) return (HRESULT)0x80004003u;
         *pp = nullptr;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         return 1 /* S_FALSE */;
     }
@@ -513,13 +523,14 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
         *out = nullptr;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         std::u16string name;
         if (id == 0) {
-            for (const run &r : s->runs) name += r.text;
+            for (const run &rn : s->runs) name += rn.text;
         } else {
-            for (const run &r : s->runs) if (r.link == id - 1) name += r.text;
+            for (const run &rn : s->runs) if (rn.link == id - 1) name += rn.text;
         }
         *out = alloc_bstr(name);
         return *out ? 0 : (HRESULT)0x8007000Eu;
@@ -530,7 +541,8 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         memset(out, 0, sizeof *out);
         out->vt = 3 /* VT_I4 */;
@@ -541,7 +553,8 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         memset(out, 0, sizeof *out);
         out->vt = 3 /* VT_I4 */;
@@ -559,7 +572,8 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
         *out = nullptr;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         if (id == 0) return 1 /* S_FALSE */;
         *out = alloc_bstr(u"Click");
@@ -573,12 +587,13 @@ public:
             !tt_mem_writable(pcx, sizeof *pcx) || !tt_mem_writable(pcy, sizeof *pcy))
             return (HRESULT)0x80004003u;
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
         if (id == 0) {
-            RECT r = {};
-            window_rect(hwnd_, &r);
-            *px = r.left; *py = r.top; *pcx = r.right - r.left; *pcy = r.bottom - r.top;
+            RECT rc = {};
+            window_rect(hwnd_, &rc);
+            *px = rc.left; *py = rc.top; *pcx = rc.right - rc.left; *pcy = rc.bottom - rc.top;
             return 0;
         }
         const auto &rs = s->links[(size_t)(id - 1)].rects;
@@ -603,7 +618,8 @@ public:
     HRESULT WINAPI accDoDefaultAction(SlVar v) override
     {
         LONG id = 0;
-        syslink *s = ctl();
+        auto r = pin();
+        syslink *s = r.get();
         if (!child_id(v, &id) || !s || id <= 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u /* E_INVALIDARG */;
         send_notify(s, (int)(id - 1), NM_CLICK);
         return 0;

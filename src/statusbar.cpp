@@ -15,6 +15,7 @@
  *  - SBT_TOOLTIPS creates a tooltip window (NM_TOOLTIPSCREATED) and keeps one tool per part.
  */
 #include "ui.h"
+#include "controls_ref.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -34,7 +35,7 @@ struct part {
     WORD type = 0;
     HANDLE icon = nullptr;
 };
-struct statusbar {
+struct statusbar : tt::ctl_base {
     HWND hwnd = nullptr, notify = nullptr, tips = nullptr;
     std::vector<part> parts;
     part simple_part;
@@ -78,6 +79,7 @@ void layout(statusbar *s)
         b.left = i == 0 ? 0 : s->parts[i - 1].bound.right + s->gap;
         b.right = s->parts[i].x == -1 ? r.right : s->parts[i].x;
         tip_rect(s, (int)i);
+        if (s->dead) return;
     }
 }
 
@@ -85,8 +87,9 @@ void draw_part(statusbar *s, HDC dc, part &p, int index)
 {
     gdi g(dc);
     RECT r = p.bound;
-    if (!(p.type & SBT_NOBORDERS)) g.edge(r, (p.type & SBT_POPOUT) ? 4 /* BDR_RAISEDINNER */ : 2 /* BDR_SUNKENOUTER */, 0xF /* BF_RECT */);
-    if (p.type & SBT_OWNERDRAW) {
+    WORD type = p.type;
+    if (!(type & SBT_NOBORDERS)) g.edge(r, (type & SBT_POPOUT) ? 4 /* BDR_RAISEDINNER */ : 2 /* BDR_SUNKENOUTER */, 0xF /* BF_RECT */);
+    if (type & SBT_OWNERDRAW) {
         DRAWITEMSTRUCT_ di = {};
         di.CtlID = id_of(s->hwnd); di.itemID = (UINT)index; di.hwndItem = s->hwnd; di.hDC = dc; di.rcItem = r; di.itemData = (ULONG_PTR)p.owner_data;
         send(s->notify, 0x002B /* WM_DRAWITEM */, di.CtlID, (LPARAM)&di);
@@ -118,8 +121,15 @@ void paint(statusbar *s, HDC dc)
     RECT c; client_rect(s->hwnd, &c);
     if (s->bk == CLR_DEFAULT_) g.fill(c, sysbrush(COLOR_BTNFACE)); else g.fill_color(c, s->bk);
     HANDLE of = g.select(s->font ? s->font : default_font());
-    if (s->simple) draw_part(s, dc, s->simple_part, SB_SIMPLEID);
-    else for (size_t i = 0; i < s->parts.size(); i++) draw_part(s, dc, s->parts[i], (int)i);
+    if (s->simple) {
+        draw_part(s, dc, s->simple_part, SB_SIMPLEID);
+        if (s->dead) { g.select(of); return; }
+    } else {
+        for (size_t i = 0; i < s->parts.size(); i++) {
+            draw_part(s, dc, s->parts[i], (int)i);
+            if (s->dead) { g.select(of); return; }
+        }
+    }
     if (style_of(s->hwnd) & SBARS_SIZEGRIP) {
         RECT gr = c; gr.left = gr.right - metric(2 /* SM_CXVSCROLL */); gr.top = gr.bottom - metric(3 /* SM_CYHSCROLL */);
         if (gr.top < c.top) gr.top = c.top;
@@ -175,7 +185,9 @@ LRESULT mouse_notify(statusbar *s, int code, UINT m, WPARAM wp, LPARAM lp)
     nm.dwItemSpec = (DWORD_PTR)(LONG_PTR)hit_part(s, nm.pt);
     nm.dwHitInfo = 0x30000;
     nm.hdr.hwndFrom = s->hwnd; nm.hdr.idFrom = id_of(s->hwnd); nm.hdr.code = (UINT)code;
-    if (!send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm)) return defproc(s->hwnd, m, wp, lp);
+    LRESULT r = send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+    if (s->dead) return 0;
+    if (!r) return defproc(s->hwnd, m, wp, lp);
     return 0;
 }
 
@@ -190,8 +202,8 @@ void sync_tools(statusbar *s, size_t old)
 {
     if (!s->tips) return;
     TTTOOLINFOW_ ti = {}; ti.cbSize = sizeof ti; ti.hwnd = s->hwnd; ti.lpszText = (void *)u"";
-    for (size_t i = old; i < s->parts.size(); i++) { ti.uId = i; send(s->tips, 0x0400 + 50 /* TTM_ADDTOOLW */, 0, (LPARAM)&ti); }
-    for (size_t i = old; i-- > s->parts.size();) { ti.uId = i; send(s->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&ti); }
+    for (size_t i = old; i < s->parts.size(); i++) { ti.uId = i; send(s->tips, 0x0400 + 50 /* TTM_ADDTOOLW */, 0, (LPARAM)&ti); if (s->dead) return; }
+    for (size_t i = old; i-- > s->parts.size();) { ti.uId = i; send(s->tips, 0x0400 + 51 /* TTM_DELTOOLW */, 0, (LPARAM)&ti); if (s->dead) return; }
 }
 
 bool parent_size(statusbar *s, WPARAM how)
@@ -201,44 +213,58 @@ bool parent_size(statusbar *s, WPARAM how)
     RECT pr; if (!s->notify) return false;
     client_rect(s->notify, &pr);
     set_window_pos(s->hwnd, nullptr, pr.left, pr.bottom - s->height, pr.right - pr.left, s->height, 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    if (s->dead) return true;
     layout(s);
+    if (s->dead) return true;
     invalidate(s->hwnd);
     return true;
 }
 
 LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    statusbar *s = ctl_get<statusbar>(h);
+    tt::CtlRef<statusbar> ref = tt::ctl_pin<statusbar>(h);
+    statusbar *s = ref.get();
     if (!s && m != 0x0081) return defproc(h, m, wp, lp);
     int idx = (int)(wp & 0xFF);
     switch (m) {
     case 0x0081: {   /* WM_NCCREATE */
-        s = ctl_attach<statusbar>(h);
+        s = tt::ctl_attach<statusbar>(h);
         if (!s) return FALSE;
+        ref = tt::ctl_pin<statusbar>(h);
         CREATESTRUCTW_ cs = {};
         bool has_cs = read_createstruct(lp, &cs);
         s->hwnd = h; s->notify = has_cs ? cs.parent : parent_of(h);
         s->parts.resize(1);
         s->min_height = metric(31 /* SM_CYSIZE */) & ~1;
         set_long(h, -16, (LONG)(style_of(h) & ~0x00800000u /* WS_BORDER */));
+        if (!ref.alive()) return FALSE;
         return defproc(h, m, wp, lp);
     }
     case 0x0001: {   /* WM_CREATE */
         CREATESTRUCTW_ cs = {};
         bool has_cs = read_createstruct(lp, &cs);
-        s->unicode = notify_target(h) ? parent_unicode(h) : false;
+        bool uni = notify_target(h) ? parent_unicode(h) : false;
+        if (!ref.alive()) return -1;
+        s->unicode = uni;
         tt_window *w = tt_window_get(h);
         if (has_cs && cs.name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
         s->height = compute_height(s);
         layout(s);
+        if (!ref.alive()) return -1;
         if (style_of(h) & SBT_TOOLTIPS) {
             UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
-            s->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000 /* WS_POPUP */ | 1 /* TTS_ALWAYSTIP */,
-                                       (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
+            HWND tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000 /* WS_POPUP */ | 1 /* TTS_ALWAYSTIP */,
+                                         (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
+            if (!ref.alive()) {
+                if (tips) { UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND)); DestroyWindow_(tips); }
+                return -1;
+            }
+            s->tips = tips;
             if (s->tips) {
                 NMTOOLTIPSCREATED_ nm = {}; nm.hwndToolTips = s->tips;
                 nm.hdr.hwndFrom = h; nm.hdr.idFrom = id_of(h); nm.hdr.code = (UINT)NM_TOOLTIPSCREATED;
                 send(s->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+                if (!ref.alive()) return -1;
                 sync_tools(s, 0);
             }
         }
@@ -246,19 +272,22 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0082: {   /* WM_NCDESTROY */
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-        if (s->tips) DestroyWindow_(s->tips);
-        ctl_detach<statusbar>(h);
+        HWND tips = s->tips;
+        s->tips = nullptr;
+        tt::ctl_detach<statusbar>(h);
+        if (tips) DestroyWindow_(tips);
         return defproc(h, m, wp, lp);
     }
     case 0x0014: return 1;
     case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(s, dc); }); return 0;
-    case 0x0005: if (parent_size(s, wp)) return 0; layout(s); return defproc(h, m, wp, lp);   /* WM_SIZE */
-    case 0x0030: s->font = (HANDLE)wp; s->height = compute_height(s); send(h, 0x0005, 0, 0); if (UI_LOWORD(lp)) invalidate(h); return 0;
+    case 0x0005: if (parent_size(s, wp) || !ref.alive()) return 0; layout(s); if (!ref.alive()) return 0; return defproc(h, m, wp, lp);   /* WM_SIZE */
+    case 0x0030: s->font = (HANDLE)wp; s->height = compute_height(s); send(h, 0x0005, 0, 0); if (!ref.alive()) return 0; if (UI_LOWORD(lp)) invalidate(h); return 0;
     case 0x0031: return (LRESULT)(s->font ? s->font : default_font());
     case 0x000C: {   /* WM_SETTEXT: part 0 */
-        tt_window *w = tt_window_get(h);
         defproc(h, m, wp, lp);
+        if (!ref.alive() || s->parts.empty()) return TRUE;
+        tt_window *w = tt_window_get(h);
         s->parts[0].text = w && w->title ? std::u16string((const char16_t *)w->title) : u"";
         s->parts[0].type &= ~SBT_OWNERDRAW;
         invalidate_rect(h, s->parts[0].bound, false);
@@ -287,7 +316,11 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0205: return mouse_notify(s, NM_RCLICK, m, wp, lp);
     case 0x0206: return mouse_notify(s, NM_RDBLCLK, m, wp, lp);
     case 0x0055: {   /* WM_NOTIFYFORMAT */
-        if (lp == 4 /* NF_REQUERY */) s->unicode = notify_target(h) ? parent_unicode(h) : false;
+        if (lp == 4 /* NF_REQUERY */) {
+            bool u = notify_target(h) ? parent_unicode(h) : false;
+            if (!ref.alive()) return u ? 2 : 1;
+            s->unicode = u;
+        }
         return s->unicode ? 2 : 1;
     }
     case 0x0400 + 1: return set_text(s, idx, (WORD)(wp & 0xFF00), (const void *)lp, true);    /* SB_SETTEXTA */
@@ -312,7 +345,9 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             s->parts[(size_t)i].x = x;
         }
         sync_tools(s, old);
+        if (!ref.alive()) return TRUE;
         layout(s);
+        if (!ref.alive()) return TRUE;
         invalidate(h);
         return TRUE;
     }
@@ -321,7 +356,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return (LRESULT)s->parts.size();
     }
     case 0x0400 + 7: if (!lp) return FALSE; ((int *)lp)[0] = s->hborder; ((int *)lp)[1] = s->vborder; ((int *)lp)[2] = s->gap; return TRUE;   /* SB_GETBORDERS */
-    case 0x0400 + 5: if (!lp) return FALSE; s->hborder = ((int *)lp)[0]; s->vborder = ((int *)lp)[1]; s->gap = ((int *)lp)[2]; layout(s); invalidate(h); return TRUE;   /* SB_SETBORDERS */
+    case 0x0400 + 5: if (!lp) return FALSE; s->hborder = ((int *)lp)[0]; s->vborder = ((int *)lp)[1]; s->gap = ((int *)lp)[2]; layout(s); if (ref.alive()) invalidate(h); return TRUE;   /* SB_SETBORDERS */
     case 0x0400 + 8: {   /* SB_SETMINHEIGHT: takes effect at the next WM_SIZE */
         int ys = metric(31) & ~1;
         s->min_height = (int)wp > ys ? (int)wp : ys;
@@ -333,6 +368,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         s->simple = wp != 0;
         NMHDR_ nm = {}; nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)SBN_SIMPLEMODECHANGE;
         send(s->notify, 0x004E, 0, (LPARAM)&nm);
+        if (!ref.alive()) return 0;
         invalidate(h);
         return 0;
     }

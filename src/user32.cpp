@@ -1369,7 +1369,9 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
  * there, in NONCLIENTMETRICS and in every frame (SM_CXFRAME 4, not 8) */
 int tt_user32::padded_border()
 {
-    return *(const ULONG *)(tt_peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6 ? 4 : 0;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (!peb || !tt_mem_readable(peb + PEB_OSMajorVersion + 0x14, sizeof(ULONG))) peb = tt_peb;
+    return peb && *(const ULONG *)(peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6 ? 4 : 0;
 }
 /* AdjustWindowRectEx's border of a top-level frame: the outer edge (1 for a lone static edge, else 2 for a dialog or
  * sizing frame), the sizing border with its padding, then the inner line. A captioned window that cannot be sized

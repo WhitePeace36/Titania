@@ -213,13 +213,16 @@ static constexpr size_t PSP_V1_SIZE_ = offsetof(PROPSHEETPAGE_, pszHeaderTitle);
 std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
 {
     if (!src || !tt_mem_readable(src, sizeof(DWORD))) return nullptr;
-    if (src->dwSize < PSP_V1_SIZE_ || src->dwSize > 65536 || !tt_mem_readable(src, src->dwSize)) return nullptr;
+    DWORD sz = 0;
+    memcpy(&sz, src, sizeof sz);
+    if (sz < PSP_V1_SIZE_ || sz > 65536 || !tt_mem_readable(src, sz)) return nullptr;
     std::shared_ptr<page> pg(new (std::nothrow) page());
     if (!pg) return nullptr;
     pg->ansi = ansi;
-    pg->psp.assign((const BYTE *)src, (const BYTE *)src + src->dwSize);
-    if (pg->psp.size() < sizeof(PROPSHEETPAGE_)) pg->psp.resize(sizeof(PROPSHEETPAGE_), 0);
+    pg->psp.resize(std::max<size_t>(sz, sizeof(PROPSHEETPAGE_)), 0);
+    memcpy(pg->psp.data(), src, sz);
     PROPSHEETPAGE_ *p = pg->p();
+    p->dwSize = sz;   /* pinned snapshot size */
     if (p->dwFlags & PSP_USETITLE) {
         pg->title = res_string(p->hInstance, p->pszTitle, ansi);
         if (ansi && (ULONG_PTR)p->pszTitle >= 0x10000) {
@@ -230,12 +233,12 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
             }
         }
     }
-    if (src->dwSize >= offsetof(PROPSHEETPAGE_, pszHeaderSubTitle)) {
+    if (sz >= offsetof(PROPSHEETPAGE_, pszHeaderSubTitle)) {
         if (p->dwFlags & PSP_USEHEADERTITLE) pg->header_title = res_string(p->hInstance, p->pszHeaderTitle, ansi);
-        if (p->dwFlags & PSP_USEHEADERSUBTITLE && src->dwSize >= offsetof(PROPSHEETPAGE_, hActCtx)) pg->header_sub = res_string(p->hInstance, p->pszHeaderSubTitle, ansi);
+        if (p->dwFlags & PSP_USEHEADERSUBTITLE && sz >= offsetof(PROPSHEETPAGE_, hActCtx)) pg->header_sub = res_string(p->hInstance, p->pszHeaderSubTitle, ansi);
     }
-    if ((p->dwFlags & PSP_USEREFPARENT) && src->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)++;
-    if ((p->dwFlags & PSP_USECALLBACK) && src->dwSize > PSP_V1_SIZE_ && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
+    if ((p->dwFlags & PSP_USEREFPARENT) && sz >= offsetof(PROPSHEETPAGE_, pcRefParent) + sizeof(p->pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)++;
+    if ((p->dwFlags & PSP_USECALLBACK) && sz > PSP_V1_SIZE_ && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
     {
         tt::ScopedLock l(g_pages_lock);
         g_pages.emplace(pg.get(), pg);
@@ -951,23 +954,29 @@ struct tmpl {
 };
 INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 {
-    if (!hdr || hdr->dwSize < offsetof(PROPSHEETHEADER_, hbmWatermark)) return -1;
+    if (!hdr || !tt_mem_readable(hdr, sizeof(DWORD))) return -1;
+    DWORD hsz = 0;
+    memcpy(&hsz, hdr, sizeof hsz);
+    if (hsz < offsetof(PROPSHEETHEADER_, hbmWatermark) || hsz > 65536 || !tt_mem_readable(hdr, hsz)) return -1;
+    PROPSHEETHEADER_ snap = {};
+    memcpy(&snap, hdr, std::min<size_t>(hsz, sizeof snap));
+    snap.dwSize = hsz;   /* pinned snapshot: never re-read guest hdr */
     UI("comctl32", InitCommonControls, void (WINAPI *)(void));
     InitCommonControls_();
     sheet *s = new sheet();
-    memcpy(&s->h, hdr, std::min<size_t>(hdr->dwSize, sizeof s->h));
-    s->ansi = ansi; s->flags = hdr->dwFlags; s->parent = hdr->hwndParent;
+    s->h = snap;
+    s->ansi = ansi; s->flags = snap.dwFlags; s->parent = snap.hwndParent;
     s->wizard = s->flags & (PSH_WIZARD | PSH_WIZARD97 | PSH_WIZARD97_OLD | PSH_AEROWIZARD | PSH_WIZARD_LITE);
     s->wizard97 = s->flags & (PSH_WIZARD97 | PSH_WIZARD97_OLD | PSH_AEROWIZARD);
     s->modeless = s->flags & PSH_MODELESS;
-    if (s->wizard97 && (s->flags & PSH_HEADER) && hdr->dwSize > offsetof(PROPSHEETHEADER_, hbmHeader)) {
-        if (s->flags & PSH_USEHBMHEADER) s->header_bmp = hdr->hbmHeader;
-        else if (hdr->hbmHeader) { UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)); s->header_bmp = LoadBitmapW_(hdr->hInstance, (const WCHAR *)hdr->hbmHeader); }
+    if (s->wizard97 && (s->flags & PSH_HEADER) && hsz >= offsetof(PROPSHEETHEADER_, hbmHeader) + sizeof(snap.hbmHeader)) {
+        if (s->flags & PSH_USEHBMHEADER) s->header_bmp = snap.hbmHeader;
+        else if (snap.hbmHeader) { UI("user32", LoadBitmapW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)); s->header_bmp = LoadBitmapW_(snap.hInstance, (const WCHAR *)snap.hbmHeader); }
     }
     /* pages */
     if (s->flags & PSH_PROPSHEETPAGE) {
-        const BYTE *p = (const BYTE *)hdr->ppsp;
-        for (UINT i = 0; p && i < hdr->nPages; i++) {
+        const BYTE *p = (const BYTE *)snap.ppsp;
+        for (UINT i = 0; p && i < snap.nPages; i++) {
             if (!tt_mem_readable(p, sizeof(DWORD))) break;
             DWORD sz = 0; memcpy(&sz, p, sizeof sz);
             if (sz < PSP_V1_SIZE_ || sz > 65536) break;
@@ -977,19 +986,19 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
             p += sz;
         }
     } else {
-        void *const *ph = (void *const *)hdr->ppsp;
-        for (UINT i = 0; ph && i < hdr->nPages; i++) {
+        void *const *ph = (void *const *)snap.ppsp;
+        for (UINT i = 0; ph && i < snap.nPages; i++) {
             if (!tt_mem_readable(ph + i, sizeof(void *))) break;
             auto pg = resolve_page_handle(ph[i], ansi);
             if (pg) s->pages.push_back(sheet_page{ std::move(pg), nullptr, true });
         }
     }
     if (s->flags & PSH_USEPSTARTPAGE) {
-        std::u16string want = res_string(hdr->hInstance, hdr->nStartPage, ansi);
+        std::u16string want = res_string(snap.hInstance, snap.nStartPage, ansi);
         for (size_t i = 0; i < s->pages.size(); i++) { if (s->pages[i].pg->title == want) s->start = (int)i; }
-    } else s->start = (int)(UINT_PTR)hdr->nStartPage;
+    } else s->start = (int)(UINT_PTR)snap.nStartPage;
     if (s->start < 0 || s->start >= (int)s->pages.size()) s->start = 0;
-    s->caption = res_string(hdr->hInstance, hdr->pszCaption, ansi);
+    s->caption = res_string(snap.hInstance, snap.pszCaption, ansi);
     if ((s->flags & PSH_PROPTITLE) && !s->wizard) s->caption = u"Properties for " + s->caption;
     /* the template */
     tmpl t;
@@ -1021,13 +1030,13 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     size_t tmpl_bytes = t.w.size() * sizeof(WORD);
     void *tmpl_buf = (heap && HeapAlloc_) ? HeapAlloc_(heap, 0x8 /* HEAP_ZERO_MEMORY */, std::max<size_t>(tmpl_bytes * 2, 1024)) : nullptr;
     const void *tmpl_ptr = tmpl_buf ? (memcpy(tmpl_buf, t.w.data(), tmpl_bytes), tmpl_buf) : (const void *)t.w.data();
-    if ((s->flags & PSH_USECALLBACK) && hdr->pfnCallback) ((sheet_cb_t)hdr->pfnCallback)(nullptr, PSCB_PRECREATE, (LPARAM)tmpl_ptr);
+    if ((s->flags & PSH_USECALLBACK) && snap.pfnCallback) ((sheet_cb_t)snap.pfnCallback)(nullptr, PSCB_PRECREATE, (LPARAM)tmpl_ptr);
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     HWND owner = (!s->modeless && s->parent && s->parent != GetDesktopWindow_() && enabled(s->parent)) ? s->parent : nullptr;
     if (owner) enable(owner, false);
     UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
     s->busy++;   /* destroyed during its creation, the sheet is freed here, not in WM_NCDESTROY */
-    HWND h = CreateDialogIndirectParamW_(hdr->hInstance, tmpl_ptr, s->parent, sheet_proc, (LPARAM)s);
+    HWND h = CreateDialogIndirectParamW_(snap.hInstance, tmpl_ptr, s->parent, sheet_proc, (LPARAM)s);
     if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
     s->busy--;
     if (!h || s->dead) {

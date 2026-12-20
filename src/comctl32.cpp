@@ -104,7 +104,7 @@ TT_IMAGE_PROCS("comctl32", wndproc_animate, (void *)animate_proc)
 static WNDPROC_ tt_animate_proc(void) { return animate_proc; }
 
 namespace {
-struct pager_state {
+struct pager_state : tt::ctl_base {
     HWND child = nullptr;
     COLORREF bk = 0xFFFFFFFFu;
     int border = 0, pos = 0, btn_size = 12;
@@ -200,12 +200,11 @@ static const pager_gen_desc kPagerGen[] = {
 
 LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARAM wp, PNMHDR_ *hdr)
 {
+    (void)self;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
     auto pSm = u32<sm_t>("SendMessageW");
-    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
     if (!pSm) return 0;
-    auto alive = [&]() -> bool { return pGwlp && (pager_state *)(uintptr_t)pGwlp(self, 0) == ps; };
+    auto alive = [&]() -> bool { return !ps->dead; };
     const bool is64 = sizeof(void *) == 8;
     UINT code = hdr->code;
 
@@ -402,13 +401,11 @@ void pager_recalc(HWND h, pager_state *ps)
 {
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
-    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
     auto pSwp = u32<swp_t>("SetWindowPos");
     auto pGcr = u32<gcr_t>("GetClientRect");
-    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
     if (!pSwp) return;
     pSwp(h, nullptr, 0, 0, 0, 0, 0x0037 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED */);
-    if (!pGwlp || (pager_state *)(uintptr_t)pGwlp(h, 0) != ps) return;
+    if (ps->dead) return;
     if (ps->child && pGcr) {
         RECT r = {};
         pGcr(h, &r);
@@ -424,15 +421,14 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef HWND (WINAPI *gp_t)(HWND);
     typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
-    typedef LONG_PTR (WINAPI *swlp_t)(HWND, int, LONG_PTR);
-    static void *s_dwp, *s_sm, *s_gp, *s_gwlp, *s_swlp;
+    static void *s_dwp, *s_sm, *s_gp, *s_gwlp;
     auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
     auto pSm = (sm_t)tt_cached_builtin(&s_sm, "user32", "SendMessageW");
     auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetParent");
     auto pGwlp = (gwlp_t)tt_cached_builtin(&s_gwlp, "user32", "GetWindowLongPtrW");
-    auto pSwlp = (swlp_t)tt_cached_builtin(&s_swlp, "user32", "SetWindowLongPtrW");
 
-    pager_state *ps = pGwlp ? (pager_state *)(uintptr_t)pGwlp(h, 0) : nullptr;
+    tt::CtlRef<pager_state> ref = tt::ctl_pin<pager_state>(h);
+    pager_state *ps = ref.get();
     switch (m) {
     case 0x007D /* WM_STYLECHANGED */:
         if (auto pRw = u32<BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT)>("RedrawWindow")) pRw(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
@@ -445,19 +441,19 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 1;
     }
     case 0x0081 /* WM_NCCREATE */: {
-        ps = new (std::nothrow) pager_state();
+        ps = tt::ctl_attach<pager_state>(h);
         if (!ps) return FALSE;
-        if (pSwlp) pSwlp(h, 0, (LONG_PTR)(uintptr_t)ps);
+        ref = tt::ctl_pin<pager_state>(h);
         HWND par = pGp ? pGp(h) : nullptr;
         if (par && pSm) {
             LRESULT nf = pSm(par, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */);
+            if (!ref.alive()) return FALSE;
             ps->parent_unicode = (nf != 1);
         }
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
     case 0x0082 /* WM_NCDESTROY */: {
-        if (pSwlp) pSwlp(h, 0, 0);
-        delete ps;
+        tt::ctl_detach<pager_state>(h);
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     }
     case 0x0083 /* WM_NCCALCSIZE */: {
@@ -471,6 +467,7 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 DWORD style = pGwlp ? (DWORD)pGwlp(h, -16 /* GWL_STYLE */) : 0;
                 nm.dwFlag = (style & 1u /* PGS_HORZ */) ? 1u /* PGF_CALCWIDTH */ : 2u /* PGF_CALCHEIGHT */;
                 pSm(par, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+                if (!ref.alive()) return 0;
             }
         }
         return pDwp ? pDwp(h, m, wp, lp) : 0;
@@ -482,7 +479,7 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (lp == 4 /* NF_REQUERY */) {
             HWND par = pGp ? pGp(h) : nullptr;
             LRESULT r = (par && pSm) ? pSm(par, 0x0055, (WPARAM)h, 3 /* NF_QUERY */) : 2;
-            if (ps) ps->parent_unicode = (r != 1);
+            if (ref.alive()) ps->parent_unicode = (r != 1);
             return r;
         }
         return 0;

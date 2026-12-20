@@ -16,6 +16,7 @@
  *    SB_ENDSCROLL.
  */
 #include "ui.h"
+#include "controls_ref.h"
 #include <vector>
 #include <cwchar>
 
@@ -32,7 +33,7 @@ constexpr int UDN_DELTAPOS = -722, DEFAULT_WIDTH = 16, BUDDY_BORDER = 2, BUDDY_S
 struct UDACCEL_ { UINT nSec, nInc; };
 struct NMUPDOWN_ { NMHDR_ hdr; int iPos, iDelta; };
 
-struct updown {
+struct updown : tt::ctl_base {
     HWND hwnd = nullptr, notify = nullptr, buddy = nullptr;
     int cur = 0, lo = 100, hi = 0, base = 10, buddy_type = BUDDY_UNKNOWN, flags = 0, accel_index = -1;
     bool buddy_int = false, unicode = true;
@@ -77,9 +78,10 @@ bool get_buddy_int(updown *u)
     int v;
     if (u->buddy_type == BUDDY_LISTBOX) {
         v = (int)send(u->buddy, 0x019F /* LB_GETCARETINDEX */, 0, 0);
-        if (v < 0) return false;
+        if (u->dead || v < 0) return false;
     } else {
         std::u16string t = buddy_text(u->buddy), clean;
+        if (u->dead) return false;
         WCHAR sep = thousand_sep();
         for (char16_t c : t) if (c != sep) clean += c;
         if (clean.empty() || clean.size() > 30) return false;
@@ -112,7 +114,7 @@ bool set_buddy_int(updown *u)
             s += (char16_t)txt[neg + i];
         }
     } else for (int i = 0; i < len; i++) s += (char16_t)txt[i];
-    if (ci_compare(buddy_text(u->buddy), s) == 0) return false;
+    if (ci_compare(buddy_text(u->buddy), s) == 0 || u->dead) return false;
     UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *));
     return SetWindowTextW_(u->buddy, (const WCHAR *)s.c_str());
 }
@@ -134,7 +136,12 @@ void do_action(updown *u, int delta, int action)
     NMUPDOWN_ nm = {};
     nm.iPos = u->cur; nm.iDelta = delta;
     nm.hdr.hwndFrom = u->hwnd; nm.hdr.idFrom = id_of(u->hwnd); nm.hdr.code = (UINT)UDN_DELTAPOS;
-    if (!send(u->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm) && offset_val(u, nm.iDelta)) set_buddy_int(u);
+    LRESULT veto = send(u->notify, 0x004E, nm.hdr.idFrom, (LPARAM)&nm);
+    if (u->dead) return;
+    if (!veto && offset_val(u, nm.iDelta)) {
+        set_buddy_int(u);
+        if (u->dead) return;
+    }
     send(u->notify, (ud_style(u) & UDS_HORZ) ? 0x0114 : 0x0115, (WPARAM)(DWORD)UI_MAKELONG(4 /* SB_THUMBPOSITION */, u->cur), (LPARAM)u->hwnd);
 }
 
@@ -181,9 +188,10 @@ void paint(updown *u, HDC dc)
 bool cancel_mode(updown *u)
 {
     if (!(u->flags & FLAG_PRESSED)) return false;
+    u->flags &= ~FLAG_PRESSED;
     kill_timer(u->hwnd, TIMER_AUTOREPEAT); kill_timer(u->hwnd, TIMER_ACCEL); kill_timer(u->hwnd, TIMER_AUTOPRESS);
     if (get_capture() == u->hwnd) release_capture();
-    u->flags &= ~FLAG_PRESSED;
+    if (u->dead) return true;
     invalidate(u->hwnd);
     return true;
 }
@@ -192,6 +200,7 @@ LRESULT key_pressed(updown *u, WPARAM vk)
     int arrow = vk == 0x26 ? FLAG_INCR : vk == 0x28 ? FLAG_DECR : 0;
     if (!arrow) return 1;
     get_buddy_int(u);
+    if (u->dead) return 0;
     u->flags = (u->flags & ~(FLAG_INCR | FLAG_DECR)) | FLAG_PRESSED | arrow;
     invalidate(u->hwnd);
     set_timer(u->hwnd, TIMER_AUTOPRESS, 250);
@@ -202,7 +211,7 @@ void wheel(updown *u, WPARAM wp)
 {
     int d = (short)UI_HIWORD(wp) / 120;
     if (wp & (4 | 8) /* MK_SHIFT | MK_CONTROL */) return;
-    if (d) { get_buddy_int(u); do_action(u, d < 0 ? -d : d, d > 0 ? FLAG_INCR : FLAG_DECR); }
+    if (d) { get_buddy_int(u); if (!u->dead) do_action(u, d < 0 ? -d : d, d > 0 ? FLAG_INCR : FLAG_DECR); }
 }
 
 /* the buddy's subclass for UDS_ARROWKEYS */
@@ -210,7 +219,8 @@ LRESULT WINAPI buddy_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id,
 {
     UI("comctl32", DefSubclassProc, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     HWND self = (HWND)ref;
-    updown *u = ctl_get<updown>(self);
+    tt::CtlRef<updown> pin = tt::ctl_pin<updown>(self);
+    updown *u = pin.get();
     if (u && m == 0x0100 /* WM_KEYDOWN */ && (wp == 0x26 || wp == 0x28) && enabled(self)) { key_pressed(u, wp); return 0; }
     if (u && m == 0x020A /* WM_MOUSEWHEEL */) { wheel(u, wp); return 0; }
     return DefSubclassProc_(h, m, wp, lp);
@@ -251,6 +261,7 @@ HWND set_buddy(updown *u, HWND bud)
         else if (st & UDS_ALIGNRIGHT) { br.right -= DEFAULT_WIDTH; x = br.right; }
         else return old;
         set_window_pos(bud, nullptr, br.left, br.top, br.right - br.left, br.bottom - br.top, 0x0010 | 0x0004);
+        if (u->dead) return old;
         int w = DEFAULT_WIDTH;
         DWORD new_st = st, new_ex = exstyle_of(u->hwnd);
         if (has_buddy_border(u)) {
@@ -259,7 +270,9 @@ HWND set_buddy(updown *u, HWND bud)
             new_ex &= ~0x00020200u /* WS_EX_CLIENTEDGE | WS_EX_STATICEDGE */;
         }
         set_long(u->hwnd, -16 /* GWL_STYLE */, (LONG)new_st);
+        if (u->dead) return old;
         set_long(u->hwnd, -20 /* GWL_EXSTYLE */, (LONG)new_ex);
+        if (u->dead) return old;
         set_window_pos(u->hwnd, nullptr, x, br.top, w, br.bottom - br.top, 0x0010 | 0x0020 | 0x0004 /* SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER */);
     }
     return old;
@@ -268,6 +281,7 @@ HWND set_buddy(updown *u, HWND bud)
 int get_pos(updown *u, BOOL *err, bool clamp)
 {
     bool ok = get_buddy_int(u);
+    if (u->dead) { if (err) *err = TRUE; return 0; }
     int v = u->cur;
     if (!in_bounds(u, v)) { if (clamp) v = clamp_val(u, v); ok = false; }
     if (err) *err = !ok;
@@ -278,6 +292,7 @@ int set_pos(updown *u, int pos)
     int ret = u->cur;
     u->cur = clamp_val(u, pos);
     set_buddy_int(u);
+    if (u->dead) return ret;
     UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
     if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, u->hwnd, -4 /* OBJID_CLIENT */, 0);
     return ret;   /* the old position as it was, even outside a range set since (Win11 26100) */
@@ -285,33 +300,39 @@ int set_pos(updown *u, int pos)
 
 LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    updown *u = ctl_get<updown>(h);
+    tt::CtlRef<updown> ref = tt::ctl_pin<updown>(h);
+    updown *u = ref.get();
     if (!u && m != 0x0081) return defproc(h, m, wp, lp);
     switch (m) {
     case 0x0081: {
-        u = ctl_attach<updown>(h);
+        u = tt::ctl_attach<updown>(h);
         if (!u) return FALSE;
+        ref = tt::ctl_pin<updown>(h);
         CREATESTRUCTW_ cs = {};
         bool has_cs = read_createstruct(lp, &cs);
         u->hwnd = h; u->notify = has_cs ? cs.parent : parent_of(h);
         u->buddy_int = (has_cs ? (DWORD)cs.style : style_of(h)) & UDS_SETBUDDYINT;
         set_long(h, -16, (LONG)(style_of(h) & ~0x00800000u /* WS_BORDER */));
+        if (!ref.alive()) return FALSE;
         return defproc(h, m, wp, lp);
     }
     case 0x0001: {   /* WM_CREATE */
         CREATESTRUCTW_ cs = {};
         bool has_cs = read_createstruct(lp, &cs);
-        u->unicode = parent_unicode(h);
+        bool uni = parent_unicode(h);
+        if (!ref.alive()) return -1;
+        u->unicode = uni;
         if (has_cs) {
             if (!(ud_style(u) & UDS_HORZ)) set_window_pos(h, nullptr, 0, 0, DEFAULT_WIDTH, cs.cy, 0x0200 | 0x0004 | 0x0002 /* SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOMOVE */);
             else set_window_pos(h, nullptr, 0, 0, cs.cx, cs.cy <= 2 ? 0 : std::min(cs.cy, DEFAULT_WIDTH), 0x0200 | 0x0004 | 0x0002);
+            if (!ref.alive()) return -1;
         }
         if (ud_style(u) & UDS_AUTOBUDDY) { UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT)); set_buddy(u, GetWindow_(h, 3 /* GW_HWNDPREV */)); }
         return 0;
     }
     case 0x0002: reset_subclass(u); return 0;   /* WM_DESTROY */
-    case 0x0082: cancel_mode(u); ctl_detach<updown>(h); return defproc(h, m, wp, lp);
-    case 0x000A: if (!wp) cancel_mode(u); invalidate(h); return 0;   /* WM_ENABLE */
+    case 0x0082: cancel_mode(u); tt::ctl_detach<updown>(h); return defproc(h, m, wp, lp);
+    case 0x000A: if (!wp) { cancel_mode(u); if (!ref.alive()) return 0; } invalidate(h); return 0;   /* WM_ENABLE */
     case 0x0014: return 1;
     case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(u, dc); }); return 0;
@@ -327,6 +348,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (u->flags & FLAG_MOUSEIN) {
             int step = u->accel_index == -1 ? 1 : (int)u->accel[(size_t)u->accel_index].nInc;
             do_action(u, step, u->flags & (FLAG_INCR | FLAG_DECR));
+            if (!ref.alive()) return 0;
             if (u->accel_index != -1 && u->accel_index < (int)u->accel.size() - 1) {
                 kill_timer(h, TIMER_ACCEL);
                 u->accel_index++;
@@ -340,7 +362,11 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (get_capture() != h) return 0;
         if ((u->flags & FLAG_MOUSEIN) && (u->flags & (FLAG_INCR | FLAG_DECR))) {
             send(u->notify, (ud_style(u) & UDS_HORZ) ? 0x0114 : 0x0115, (WPARAM)(DWORD)UI_MAKELONG(8 /* SB_ENDSCROLL */, u->cur), (LPARAM)h);
-            if (u->buddy_type == BUDDY_EDIT) send(u->buddy, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)(DWORD)UI_MAKELONG(0, -1));
+            if (!ref.alive()) return 0;
+            if (u->buddy_type == BUDDY_EDIT) {
+                send(u->buddy, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)(DWORD)UI_MAKELONG(0, -1));
+                if (!ref.alive()) return 0;
+            }
         }
         cancel_mode(u);
         return 0;
@@ -353,13 +379,19 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (arrow) u->flags |= FLAG_MOUSEIN | arrow;
         else if (u->accel_index != -1) u->accel_index = 0;
         if (m == 0x0201) {
-            if (u->buddy_type == BUDDY_EDIT) set_focus(u->buddy);
+            if (u->buddy_type == BUDDY_EDIT) {
+                set_focus(u->buddy);
+                if (!ref.alive()) return 0;
+            }
             if (u->flags & (FLAG_INCR | FLAG_DECR)) {
                 get_buddy_int(u);
+                if (!ref.alive()) return 0;
                 set_capture(h);
+                if (!ref.alive()) return 0;
                 u->flags |= FLAG_PRESSED;
                 invalidate(h);
                 do_action(u, u->accel.empty() ? 1 : (int)u->accel[0].nInc, u->flags & (FLAG_INCR | FLAG_DECR));
+                if (!ref.alive()) return 0;
                 set_timer(h, TIMER_AUTOREPEAT, 500);
             }
         } else if (old != u->flags) invalidate(h);

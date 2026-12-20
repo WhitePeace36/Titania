@@ -9,6 +9,7 @@
  *  - Shows "Ctrl + Shift + A" like an edit control (client edge, caret after the text).
  */
 #include "ui.h"
+#include "controls_ref.h"
 
 using namespace tt_ui;
 
@@ -17,7 +18,7 @@ namespace {
 enum { HOTKEYF_SHIFT = 1, HOTKEYF_CONTROL = 2, HOTKEYF_ALT = 4, HOTKEYF_EXT = 8 };
 enum { HKCOMB_NONE = 1, HKCOMB_S = 2, HKCOMB_C = 4, HKCOMB_A = 8, HKCOMB_SC = 0x10, HKCOMB_SA = 0x20, HKCOMB_CA = 0x40, HKCOMB_SCA = 0x80 };
 
-struct hotkey {
+struct hotkey : tt::ctl_base {
     HWND hwnd = nullptr;
     WORD vk = 0, mods = 0;
     WORD invalid = 0, fallback = 0;
@@ -111,16 +112,19 @@ void key(hotkey *k, WPARAM vk, LPARAM lp)
 
 LRESULT WINAPI hotkey_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    hotkey *k = ctl_get<hotkey>(h);
+    tt::CtlRef<hotkey> ref = tt::ctl_pin<hotkey>(h);
+    hotkey *k = ref.get();
     if (!k && m != 0x0081) return defproc(h, m, wp, lp);
     switch (m) {
     case 0x0081:
-        k = ctl_attach<hotkey>(h);
+        k = tt::ctl_attach<hotkey>(h);
         if (!k) return FALSE;
+        ref = tt::ctl_pin<hotkey>(h);
         k->hwnd = h;
         set_long(h, -20, (LONG)(exstyle_of(h) | 0x200 /* WS_EX_CLIENTEDGE */));
+        if (!ref.alive()) return FALSE;
         return defproc(h, m, wp, lp);
-    case 0x0082: ctl_detach<hotkey>(h); return defproc(h, m, wp, lp);
+    case 0x0082: tt::ctl_detach<hotkey>(h); return defproc(h, m, wp, lp);
     case 0x0014: return 1;
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(k, dc); }); return 0;
     case 0x0030: k->font = (HANDLE)wp; if (lp) invalidate(h); return 0;

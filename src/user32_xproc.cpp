@@ -213,12 +213,15 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     case MK_LBTEXT_OUT: break;   /* the receiver asks the length itself, on the window's thread (H2) */
     case MK_EMLINE: req.arg[0] = *(const uint16_t *)lp; break;   /* the buffer's size, in its first word */
     case MK_COPYDATA: {
-        const COPYDATASTRUCT_ *c = (const COPYDATASTRUCT_ *)lp;
-        uint32_t cb = c->lpData ? c->cbData : 0;
+        if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { tt_set_last_error(ERROR_NOACCESS); return false; }
+        COPYDATASTRUCT_ cds;
+        memcpy(&cds, (const void *)lp, sizeof cds);
+        uint32_t cb = cds.lpData ? cds.cbData : 0;
         if (cb > TT_XM_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }   /* (64 MiB: Windows has no fixed limit) */
-        req.arg[0] = (uint64_t)c->dwData;
+        if (cb && !tt_mem_readable(cds.lpData, cb)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+        req.arg[0] = (uint64_t)cds.dwData;
         req.arg[1] = (1ull << 32) | (uint64_t)cb;
-        if (cb) put(data, c->lpData, cb);
+        if (cb) put(data, cds.lpData, cb);
         break;
     }
     case MK_WINDOWPOS: { xm_wpos o; wpos_out((const WINDOWPOS *)lp, &o); put(data, &o, sizeof o); break; }

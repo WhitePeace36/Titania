@@ -1719,27 +1719,32 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 
 LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
 {
-    if (!gt || !buf || !tt_mem_readable(gt, sizeof *gt) || !gt->cb) return 0;
-    if (gt->defchar && gt->codepage == 1200) return 0;
-    bool use_crlf = (gt->flags & GT_USECRLF) != 0;
-    std::u16string s = (gt->flags & GT_SELECTION) ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf)
-                                                 : range_text(e, 0, len(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf);
-    if (gt->codepage == 1200) {
-        long n = (long)(gt->cb / 2);
-        if (n <= 0) return 0;
-        long k = std::min((long)s.size(), n - 1);
-        if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
-        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
-        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
-        return k;
+    if (!gt || !buf || !tt_mem_readable(gt, sizeof *gt)) return 0;
+    GETTEXTEX_ g;
+    memcpy(&g, gt, sizeof g);
+    if (!g.cb) return 0;
+    if (g.defchar && g.codepage == 1200) return 0;
+    bool use_crlf = (g.flags & GT_USECRLF) != 0;
+    std::u16string s = (g.flags & GT_SELECTION) ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (g.flags & GT_NOHIDDENTEXT) != 0, use_crlf)
+                                                : range_text(e, 0, len(e), use_crlf, false, (g.flags & GT_NOHIDDENTEXT) != 0, use_crlf);
+    if (g.codepage == 1200) {
+        size_t n = (size_t)g.cb / 2u;
+        if (!n) return 0;
+        size_t k = std::min(s.size(), n - 1u);
+        if (k > 0 && k < s.size() && s[k - 1] == u'\r' && s[k] == u'\n') k--;
+        if (!tt_mem_writable(buf, (k + 1u) * 2u)) return 0;
+        if (k) memcpy(buf, s.data(), k * 2u);
+        ((WCHAR *)buf)[k] = 0;
+        return (LRESULT)k;
     }
-    std::string a = cp_encode(tt_cp_resolve(gt->codepage), s);
-    long k = std::min((long)a.size(), (long)gt->cb - 1);
-    if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
-    if (!tt_mem_writable(buf, (size_t)(k + 1))) return 0;
-    memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
-    if (gt->useddef && tt_mem_writable(gt->useddef, sizeof *gt->useddef)) *gt->useddef = FALSE;
-    return k;
+    std::string a = cp_encode(tt_cp_resolve(g.codepage), s);
+    size_t k = std::min(a.size(), (size_t)g.cb - 1u);
+    if (k > 0 && k < a.size() && a[k - 1] == '\r' && a[k] == '\n') k--;
+    if (!tt_mem_writable(buf, k + 1u)) return 0;
+    if (k) memcpy(buf, a.data(), k);
+    ((char *)buf)[k] = 0;
+    if (g.useddef && tt_mem_writable(g.useddef, sizeof *g.useddef)) *g.useddef = FALSE;
+    return (LRESULT)k;
 }
 LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
 {
@@ -3917,24 +3922,9 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         res = get_text_length_ex(e, (const GETTEXTLENGTHEX_ *)wp);
         break;
     }
-    case EM_GETTEXTEX_: {
-        const GETTEXTEX_ *gt = (const GETTEXTEX_ *)wp;
-        if (!gt || !lp || !tt_mem_readable(gt, sizeof *gt) || !gt->cb) { res = 0; break; }
-        bool sel_only = (gt->flags & GT_SELECTION) != 0;
-        bool use_crlf = (gt->flags & GT_USECRLF) != 0;
-        std::u16string t = sel_only ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf)
-                                    : range_text(e, 0, len(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf);
-        if (gt->codepage == 1200) res = copy_out(e, t, (void *)lp, (long)(gt->cb / 2), false);
-        else {
-            std::string enc = cp_encode(tt_cp_resolve(gt->codepage), t);
-            size_t k = std::min(enc.size(), (size_t)gt->cb - 1);
-            if (!tt_mem_writable((void *)lp, k + 1)) { res = 0; break; }
-            memcpy((void *)lp, enc.data(), k);
-            ((char *)lp)[k] = 0;
-            res = (LRESULT)k;
-        }
+    case EM_GETTEXTEX_:
+        res = get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);
         break;
-    }
     case EM_SETTEXTEX_: {
         const SETTEXTEX_ *st = (const SETTEXTEX_ *)wp;
         if (st && !tt_mem_readable(st, sizeof *st)) { res = 0; break; }

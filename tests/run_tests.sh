@@ -3054,6 +3054,7 @@ run "wave_1374b_nt_k32_sec_dbg (Wave 1374B: Core NTDLL, Loader, Kernel32, DbgHel
 run "wave_1376_media_mf_audio (Wave 1376: Media, Audio, MF, DShow, WMVCore, WinMM, DMusic, DSound, DXVA2, WGI & DPlay Pass-2/Hunt-2/Pass-3D fixes)" "WAVE_1376_MEDIA_MF_AUDIO OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1376_media_mf_audio.exe
 run "wave_1379_conf_urlmon_net (Wave 1379: Win11 26100 winspool/urlmon/wldap32/iphlpapi conformance burn-down)" "WAVE_1379_CONF_URLMON_NET OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1379_conf_urlmon_net.exe
 run "wave_1377_gfx_com_ole_gdi (Wave 1377: D3DKMT/Vulkan/Wayland/CursorIcon/DInput/OLE/GDI/D2D1/DWrite/WIC/DDraw/DComp/COM/Shell/SetupAPI/PDH fixes)" "WAVE_1377_GFX_COM_OLE_GDI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1377_gfx_com_ole_gdi.exe
+run "wave_1378_ui_comctl_richedit (Wave 1378: ComCtl32 WM_NCDESTROY refcounting, RichEdit/PropSheet TOCTOU, PostMessageW 0-XMM, xproc COPYDATA probes, live TEB->Peb)" "WAVE_1378_UI_COMCTL_RICHEDIT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1378_ui_comctl_richedit.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

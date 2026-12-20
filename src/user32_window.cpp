@@ -1274,10 +1274,16 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) ? (BOOL)r : FALSE;
     }
-    if (cmd == 10 /* SW_SHOWDEFAULT */ && tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp && (__atomic_fetch_and(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */))
-            cmd = (int)__atomic_load_n(&pp->ShowWindowFlags, __ATOMIC_ACQUIRE);
+    if (cmd == 10 /* SW_SHOWDEFAULT */) {
+        uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+        if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) peb = tt_peb;
+        if (peb) {
+            RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(peb + PEB_ProcessParameters);
+            if (pp && tt_mem_writable(&pp->WindowFlags, sizeof pp->WindowFlags) &&
+                tt_mem_readable(&pp->ShowWindowFlags, sizeof pp->ShowWindowFlags) &&
+                (__atomic_fetch_and(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */))
+                cmd = (int)__atomic_load_n(&pp->ShowWindowFlags, __ATOMIC_ACQUIRE);
+        }
     }
     if (tt_debug > 1) {
         static unsigned sw_traces;

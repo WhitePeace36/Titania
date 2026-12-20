@@ -106,7 +106,7 @@ LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h,
  * receiver's control wrote through the sender's address; the LB_/CB_/EM_ string messages could be posted).
  * WM_SETTINGCHANGE / WM_DEVMODECHANGE carry one only when lParam is set, WM_DEVICECHANGE only with 0x8000
  * in wParam (a DEV_BROADCAST_HDR). WM_USER and up (and WM_NOTIFY when sent) go as they are, as on Windows. */
-bool tt_user32::pointer_message(UINT m, WPARAM wp, LPARAM lp)
+static WINAPI bool pointer_message_winapi(UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039:   /* CREATE, SET/GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM */
@@ -127,6 +127,7 @@ bool tt_user32::pointer_message(UINT m, WPARAM wp, LPARAM lp)
     }
     return false;
 }
+bool tt_user32::pointer_message(UINT m, WPARAM wp, LPARAM lp) { return m < 0x0400u && pointer_message_winapi(m, wp, lp); }
 /* an operation on another process's window run by its thread (XM_CALL); false with the error set */
 bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async)
 {
@@ -264,8 +265,9 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
     }
     return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
 }
-static __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
     if (is_broadcast_hwnd(h)) {   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window of the session */
         if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
@@ -281,8 +283,12 @@ static __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UINT m, WP
 WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
-    if (__builtin_expect(pointer_message(m, wp, lp), 0)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
-    if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
+    if (__builtin_expect(m < 0x0400u && pointer_message_winapi(m, wp, lp), 0)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (!h) {
+        tt_thread *me = tt_current();
+        if (__builtin_expect(me != NULL, 1)) return queue_post(me, NULL, m, wp, lp);
+        return post_message_slow(NULL, m, wp, lp);
+    }
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
     return post_message_slow(h, m, wp, lp);
