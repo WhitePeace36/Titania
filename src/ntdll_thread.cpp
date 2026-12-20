@@ -528,6 +528,12 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
         have_prev = true;
     }
     if (!access) return ST_NO_MORE_ENTRIES;
+    extern bool tt_privilege_enabled(DWORD luid);
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
     std::vector<DWORD> tids;
     if (pid == getpid()) {
@@ -547,16 +553,43 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
 
-    DWORD granted = tt_thread_rights(access);
+    const bool max = (access & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
+    DWORD exp_rights = 0;
+    if (max) {
+        DWORD non_max = access & ~0x02000000u;
+        exp_rights = non_max & 0x001FFFFFu;
+        if (non_max & 0x80000000u) exp_rights |= 0x00020048u;
+        if (non_max & 0x40000000u) exp_rights |= 0x00020437u;
+        if (non_max & 0x20000000u) exp_rights |= 0x00121800u;
+        if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
+    }
+    KeepLastError keep_err;
     for (DWORD tid : tids) {
         if (have_prev && tid <= prev_tid) continue;
         HANDLE h = NULL;
         if (pid == getpid()) {
             tt_object *obj = tt_thread_object_by_id(tid);
             if (!obj) continue;   /* exited concurrently (avoid OpenThread cross-process TID reuse) */
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(obj, access, false, &granted_sd)) {
+                tt_object_release(obj);
+                if (se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return (NTSTATUS)0xC0000061;
+                continue;   /* denied by thread DACL: advance to next thread */
+            }
+            DWORD granted = max && granted_sd
+                ? ((granted_sd & 0x001FFFFFu) == 0x001FFFFFu && !(access & 0x01000000u)
+                    ? 0u : ((granted_sd & 0x001FFFFFu) | (access & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED))
+                : tt_thread_rights(access);
+            if (!max && (access & 0x01000000u))
+                granted = (granted ? granted : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
             h = tt_handle_alloc_access(obj, granted);
             if (!h) { tt_object_release(obj); return ST_NO_MEMORY; }
         } else {
+            DWORD granted = tt_thread_rights(access);
+            if (access & 0x01000000u)
+                granted = (granted ? granted : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+            if (tt_access_limited() && !tt_open_thread_mic(pid, &granted, max, exp_rights))
+                continue;   /* denied by MIC */
             KeepLastError keep;
             tt_set_last_error(0);
             h = tt_rthread_open_access((DWORD)pid, tid, granted);
@@ -588,6 +621,11 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         prev_pid = self ? (DWORD)getpid() : (DWORD)pr->u.process.pid;
         have_prev = true;
     }
+    extern bool tt_privilege_enabled(DWORD luid);
+    extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
     std::vector<DWORD> pids;
     for (DWORD pid : tt_visible_pids()) pids.push_back(pid);
@@ -595,19 +633,41 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
     if (rev) std::reverse(pids.begin(), pids.end());
 
+    const bool max = (access & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
+    DWORD exp_rights = 0;
+    if (max) {
+        DWORD non_max = access & ~0x02000000u;
+        exp_rights = non_max & 0x001FFFFFu;
+        if (non_max & 0x80000000u) exp_rights |= TT_PROCESS_GENERIC_READ;
+        if (non_max & 0x40000000u) exp_rights |= TT_PROCESS_GENERIC_WRITE;
+        if (non_max & 0x20000000u) exp_rights |= TT_PROCESS_GENERIC_EXECUTE;
+        if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
+    }
     KeepLastError keep;
     for (DWORD pid : pids) {
         if (have_prev && (rev ? pid >= prev_pid : pid <= prev_pid)) continue;
-        if (!tt_process_scope(pid)) continue;   /* Idle and System (proclist.cpp): listed, never opened */
+        tt_scope scope = tt_process_scope(pid);
+        if (!scope) continue;   /* Idle and System (proclist.cpp): listed, never opened */
         DWORD rights = tt_process_rights(access);
-        if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
+        if (access & 0x01000000u)
+            rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+        if (access && scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights))
             continue;   /* access denied by MIC */
         tt_set_last_error(0);
-        const bool max = (access & 0x02000000) && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS));   /* (as OpenProcess) */
-        HANDLE h = tt_spawn_open_access(pid, rights, max);
+        const bool pass_max = scope == TT_SCOPE_HOST ? (max && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
+        HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
         if (!h) {
-            if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
+            DWORD le = tt_get_last_error();
+            if (le == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
+            if (le == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return (NTSTATUS)0xC0000061;
             continue;   /* exited concurrently, or it does not grant the access: Windows goes on to the next */
+        }
+        if (max && exp_rights) {
+            DWORD got = tt_handle_access(h);
+            if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
+                tt_handle_close(h);
+                continue;
+            }
         }
         if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);

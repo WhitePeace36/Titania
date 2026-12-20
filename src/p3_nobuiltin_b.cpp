@@ -31,7 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <time.h>
 #include <algorithm>
 #include <atomic>
@@ -101,13 +101,7 @@ static bool fill_random_bytes(BYTE *dst, size_t n)
     if (!n) return true;
     if (RAND_bytes(dst, (int)std::min(n, (size_t)INT32_MAX)) == 1 && n <= (size_t)INT32_MAX)
         return true;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t r = getrandom(dst + off, n - off, 0);
-        if (r <= 0) return false;
-        off += (size_t)r;
-    }
-    return true;
+    return tt_getrandom_full(dst, n, 0);
 }
 
 static HRESULT dll_get_class_object_list(const GUID *const *allowed, size_t n,

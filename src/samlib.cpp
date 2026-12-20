@@ -2508,8 +2508,8 @@ static WINAPI NTSTATUS tt_SamQuerySecurityObject(HANDLE ObjectHandle, DWORD Secu
     if (sd.empty()) sd = make_default_sam_sd();
     sd_view v{};
     if (!tt_sec::view_sd((const SD_ *)sd.data(), sd.size(), v)) return ST_INVALID_SECURITY_DESCR;
-    DWORD what = SecurityInformation ? (SecurityInformation & 0xFu) : 0x7u;
-    std::vector<BYTE> filtered = tt_sec::build_sd(v, what);
+    DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
+    std::vector<BYTE> filtered = tt_sec::finish_sd(v, what, nullptr);
     if (filtered.empty()) return ST_NO_MEMORY;
     void *mem = sam_alloc(filtered.size());
     if (!mem) return ST_NO_MEMORY;
@@ -2528,15 +2528,48 @@ static WINAPI NTSTATUS tt_SamSetSecurityObject(HANDLE ObjectHandle, DWORD Securi
     sd_view v{};
     if (!tt_sec::view_sd((const SD_ *)SecurityDescriptor, 65536, v))
         return ST_INVALID_SECURITY_DESCR;
-    std::vector<BYTE> sr = tt_sec::build_sd(v, SecurityInformation ? (SecurityInformation & 0xFu) : 0x7u);
-    if (sr.empty()) return ST_INVALID_SECURITY_DESCR;
-
+    DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
     auto &st = sam_state();
     tt::ScopedLock lk(st.mu);
     SamHandleEntry e;
     if (!lookup_handle_locked(st, ObjectHandle, e)) return ST_INVALID_HANDLE;
     auto *p = object_sd_locked(st, e);
     if (!p) return ST_INVALID_HANDLE;
+    std::vector<BYTE> cur_blob = p->empty() ? make_default_sam_sd() : *p;
+    sd_view merged{};
+    if (!tt_sec::view_sd((const SD_ *)cur_blob.data(), cur_blob.size(), merged)) {
+        cur_blob = make_default_sam_sd();
+        tt_sec::view_sd((const SD_ *)cur_blob.data(), cur_blob.size(), merged);
+    }
+    if (what & 0x01u) merged.part[0] = v.part[0];
+    if (what & 0x02u) merged.part[1] = v.part[1];
+    std::vector<BYTE> lab_sacl;
+    if (what & 0x08u) {
+        merged.part[2] = v.part[2];
+        merged.ctrl = (WORD)((merged.ctrl & ~0x2A30u) | (v.ctrl & 0x2A30u));
+    } else if (what & 0x10u) {
+        tt_sec::acl_overflow = false;
+        std::vector<BYTE> aces; WORD n = 0;
+        const ACL_ *stored_a = (merged.ctrl & 0x10u) ? (const ACL_ *)merged.part[2] : nullptr;
+        const ACL_ *given_a = (v.ctrl & 0x10u) ? (const ACL_ *)v.part[2] : nullptr;
+        for (int pass = 0; pass < 2; pass++) {
+            const ACL_ *a = pass ? stored_a : given_a;
+            if (!a) continue;
+            const BYTE *ap = (const BYTE *)(a + 1);
+            for (WORD i = 0; i < a->AceCount; i++, ap += tt_rd16_le(ap + 2))
+                if ((ap[0] == 0x11) == !pass) tt_sec::ace_put(aces, n, ap, ap[1], tt_rd32_le(ap + 4), nullptr);
+        }
+        lab_sacl = tt_sec::make_acl(aces, n, given_a ? tt_sec::acl_rev(given_a) : stored_a ? tt_sec::acl_rev(stored_a) : 2);
+        if (tt_sec::acl_overflow) return (NTSTATUS)0xC0000077u;
+        merged.part[2] = lab_sacl.data();
+        merged.ctrl |= 0x10u;
+    }
+    if (what & 0x04u) {
+        merged.part[3] = v.part[3];
+        merged.ctrl = (WORD)((merged.ctrl & ~0x150Cu) | (v.ctrl & 0x150Cu));
+    }
+    std::vector<BYTE> sr = tt_sec::build_sd(merged, 0xFu);
+    if (sr.empty()) return ST_INVALID_SECURITY_DESCR;
     *p = std::move(sr);
     return ST_SUCCESS;
 }

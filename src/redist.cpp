@@ -555,7 +555,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
         if (o.detach_after && time(nullptr) - start >= o.detach_after) { kill(pid, SIGUSR1); return -2; }
         if (o.timeout && o.own_group && time(nullptr) - start > o.timeout) {
             kill(-pid, SIGKILL);
-            waitpid(pid, &st, 0);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
             fg_child_group = 0;
             return 128 + SIGKILL;
         }

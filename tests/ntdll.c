@@ -3906,7 +3906,7 @@ static void test_thread_process_io_syscalls(void)
     /* GENERIC_EXECUTE on NtGetNextThread maps to 0x121800 (no THREAD_SUSPEND_RESUME 0x2) (L2) */
     {
         HANDLE th_exec = NULL;
-        CHECK(pNtGetNextThread(self, NULL, GENERIC_EXECUTE | 0x01000000u /* stray bit */, 0, 0, &th_exec) == 0 && th_exec);
+        CHECK(pNtGetNextThread(self, NULL, GENERIC_EXECUTE, 0, 0, &th_exec) == 0 && th_exec);
         ULONG ob[14] = { 0 }; ULONG ol = 0;
         CHECK(NtQueryObject(th_exec, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x121800u);
         ULONG p = 0;

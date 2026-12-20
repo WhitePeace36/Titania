@@ -394,6 +394,7 @@ NTSTATUS opened(HANDLE h, HANDLE *out, ACCESS_MASK access = 1)
     case ERROR_FILE_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
     case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+    case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
     default: return ST_INVALID_PARAMETER;
     }
 }
@@ -1377,10 +1378,12 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
             OA chk = {};
             if (!probe_oa_open(oa, chk, raw, has_name) && has_name && raw == u"\\") {
                 if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
+                if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+                    return (NTSTATUS)0xC0000061;
                 if (!access) return ST_ACCESS_DENIED;
                 tt_object *o = dir_object_new(DIR_ROOT);
                 if (!o) return ST_NO_MEMORY;
-                HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
+                HANDLE h = tt_handle_alloc_access(o, map_dir_access(access) | (access & 0x01000000u));
                 if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
                 if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
                 memcpy(out, &h, sizeof h);
@@ -1398,6 +1401,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
         if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, &sa_, &init_sd);
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     int dir_id = -1;
     NTSTATUS ret_st = ST_SUCCESS;
     DWORD granted_acc = map_dir_access(access) | (access & 0x01000000u);
@@ -1526,6 +1531,8 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
         if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, &sa_, &init_sd);
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     bool existed = false;
     std::u16string final_target = target;
     int dyn_link_id = -1;
@@ -2322,9 +2329,12 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
         if (st) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     SA sa = sa_of(oa ? &oa_copy : nullptr);
     bool manual = (attrs & 0x80000000u) != 0;   /* EX_TIMER_NOTIFICATION: manual-reset, else synchronization */
-    HANDLE h = tt_timer2_create(&sa, manual, wname(n), access);
+    HANDLE h;
+    { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = tt_timer2_create(&sa, manual, wname(n), access); }
     return created(h, oa ? &oa_copy : nullptr, out, access);
 }
 static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA *oa, ULONG attrs, ACCESS_MASK access)
@@ -2665,6 +2675,8 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
         if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 u(wname(n));

@@ -40,6 +40,8 @@
 #include "util/filetime.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
+struct SD_;
+namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1611,11 +1613,33 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
             }
         }
     }
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (oa_copy.SD) {
+        if (probe_guest && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SD, &pst)) return pst;
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SD, FALSE };
+        if (DWORD se = tt_sa_check(&sa_)) {
+            if (se == 1305) return (NTSTATUS)0xC0000058u; /* STATUS_UNKNOWN_REVISION */
+            if (se == 1307) return (NTSTATUS)0xC000005Au; /* STATUS_INVALID_OWNER */
+            if (se == 1336) return (NTSTATUS)0xC0000077u; /* STATUS_INVALID_ACL */
+            if (se == 1338) return (NTSTATUS)0xC0000079u; /* STATUS_INVALID_SECURITY_DESCR */
+            return DBG_ST_BAD_PARAM;
+        }
+    }
+    DWORD create_rights = map_dbg_access(access) | (access & 0x01000000u);
+    auto apply_sd = [&](tt_object *o) {
+        if (oa_copy.SD) {
+            struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SD, FALSE };
+            tt_object_created(o, &sa_);
+        }
+    };
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = dbg_norm_name(name_u16, ci);
         HANDLE res_h = nullptr;
         NTSTATUS res_st = DBG_ST_SUCCESS;
+        tt_object *existing_obj = nullptr;
         {
             tt::ScopedLock l(dbg_name_lock);
             auto &v = named_dbgs();
@@ -1625,15 +1649,11 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                     if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */)) return (NTSTATUS)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
                     if (!access) return DBG_ST_ACC_DENIED;
                     if (!tt_object_try_ref(e.obj)) continue;
-                    HANDLE h = tt_handle_alloc_access(e.obj, map_dbg_access(access));
-                    if (!h) { tt_object_release(e.obj); return DBG_ST_NO_MEM; }
-                    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-                    res_h = h;
-                    res_st = (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
+                    existing_obj = e.obj;
                     break;
                 }
             }
-            if (!res_h) {
+            if (!existing_obj) {
                 tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
                 if (!o) return DBG_ST_NO_MEM;
                 debug_object *d = new (std::nothrow) debug_object();
@@ -1645,13 +1665,31 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 o->u.custom.data = d;
                 o->u.custom.destroy = dbg_obj_destroy;
                 o->u.custom.last_close = dbg_obj_last_close;
+                apply_sd(o);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                HANDLE h = tt_handle_alloc_access(o, map_dbg_access(access));
+                HANDLE h = tt_handle_alloc_access(o, create_rights);
                 if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
                 v.push_back({ std::move(name_u16), o });
                 if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
                 res_h = h;
             }
+        }
+        if (existing_obj) {
+            extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+            DWORD req = map_dbg_access(access) & ~0x00800000u;
+            if (!req && !(access & 0x01000000u)) { tt_object_release(existing_obj); return DBG_ST_ACC_DENIED; }
+            DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F000Fu & 0x00FFFFFFu));
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(existing_obj, check_mask, false, &granted_sd)) {
+                tt_object_release(existing_obj);
+                return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061u : DBG_ST_ACC_DENIED;
+            }
+            DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : create_rights;
+            HANDLE h = tt_handle_alloc_access(existing_obj, ex_rights);
+            if (!h) { tt_object_release(existing_obj); return DBG_ST_NO_MEM; }
+            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+            res_h = h;
+            res_st = (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
         }
         memcpy(out, &res_h, sizeof res_h);
         return res_st;
@@ -1667,7 +1705,8 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     o->u.custom.data = d;
     o->u.custom.destroy = dbg_obj_destroy;
     o->u.custom.last_close = dbg_obj_last_close;
-    HANDLE h = tt_handle_alloc_access(o, map_dbg_access(access));
+    apply_sd(o);
+    HANDLE h = tt_handle_alloc_access(o, create_rights);
     if (!h) { tt_object_release(o); return DBG_ST_NO_MEM; }
     if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);

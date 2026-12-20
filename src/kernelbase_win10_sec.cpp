@@ -22,7 +22,7 @@
 #include <string.h>
 #include <string>
 #include <strings.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1678,7 +1678,7 @@ static uintptr_t remote_ptr_cookie(DWORD pid, unsigned *rot_out)
 {
     std::call_once(g_ptr_cookie_once, []() {
         uint64_t s = 0;
-        if (getrandom(&s, sizeof s, 0) != (ssize_t)sizeof s)
+        if (!tt_getrandom_full(&s, sizeof s, 0))
             s = ((uint64_t)time(nullptr) << 32) ^ (uint64_t)(uintptr_t)&g_ptr_cookie_seed ^ 0xA5A55A5AF00D1234ull;
         if (!s) s = 0x9E3779B97F4A7C15ull;
         g_ptr_cookie_seed = s;

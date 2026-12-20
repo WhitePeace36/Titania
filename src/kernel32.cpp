@@ -16,7 +16,7 @@
 #include "nls.h"
 #include "timezones.h"
 #include <signal.h>
-#include <sys/random.h>
+#include "util/random.h"
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
@@ -1375,7 +1375,7 @@ static uint32_t g_proc_cookie;
 static WINAPI __attribute__((noinline, cold)) uint32_t proc_cookie_init_ms(void)
 {
     uint32_t gen = 0;
-    if (getrandom(&gen, sizeof gen, 0) != sizeof gen) gen = (uint32_t)getpid() * 2654435761u;
+    if (!tt_getrandom_full(&gen, sizeof gen, 0)) gen = (uint32_t)getpid() * 2654435761u;
     gen |= 1u;
     uint32_t zero = 0;
     if (__atomic_compare_exchange_n(&g_proc_cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;

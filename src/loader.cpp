@@ -11,7 +11,7 @@
 #include "builtin_image.h"
 #include "util/pe_view.h"
 #include "nt_hook_call.h"
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/uio.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -1596,7 +1596,7 @@ static void fill_ntdll_init_block(uint8_t *base, uint32_t nt_body_rva, uint32_t 
     memset(blk, 0, sizeof *blk);
     blk->Size = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
     uint32_t rng = 0;
-    if (getrandom(&rng, sizeof rng, 0) != (ssize_t)sizeof rng || !rng) rng = 0x5A17C0DEu;
+    if (!tt_getrandom_full(&rng, sizeof rng, 0) || !rng) rng = 0x5A17C0DEu;
     blk->RngData = rng;
     if (base) {
         blk->Wow64SharedInformation[1] = (uint64_t)(uintptr_t)(base + nt_body_rva + NT_BODY_KUED_OFF);
@@ -4694,7 +4694,10 @@ static bool wine_dll_allowed(const char *fname)
 static bool search_wine_dll(const char *fname, char *out, size_t outsz)
 {
     static bool proton_checked;
-    if (!proton_checked) { proton_checked = true; tt_proton_wine_dirs(); }
+    if (!__atomic_load_n(&proton_checked, __ATOMIC_ACQUIRE)) {
+        tt_proton_wine_dirs();
+        __atomic_store_n(&proton_checked, true, __ATOMIC_RELEASE);
+    }
     if (!wine_dll_allowed(fname)) return false;
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
     const char *env = getenv("TITANIA_WINE_DLLS");

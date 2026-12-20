@@ -23,7 +23,7 @@
 #include <new>
 #include <pthread.h>
 #include <string>
-#include <sys/random.h>
+#include "util/random.h"
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -1997,7 +1997,7 @@ std::vector<FtmEntry> ftm_entries;
 GUID ftm_get_secret_locked()
 {
     if (!ftm_secret_ready) {
-        if (getrandom(&ftm_secret, sizeof ftm_secret, 0) != (ssize_t)sizeof ftm_secret) {
+        if (!tt_getrandom_full(&ftm_secret, sizeof ftm_secret, 0)) {
             ftm_secret.d1 = (DWORD)getpid() ^ 0x46544D31u;
             ftm_secret.d2 = (WORD)(uintptr_t)&ftm_secret;
             ftm_secret.d3 = 0x976Au;

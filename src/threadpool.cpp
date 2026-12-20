@@ -12,7 +12,7 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "nt_io.h"
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -56,7 +56,7 @@ pthread_once_t g_tp_cookie_once = PTHREAD_ONCE_INIT;
 void tp_cookie_init(void)
 {
     uint64_t v = 0;
-    if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) {
+    if (!tt_getrandom_full(&v, sizeof v, 0)) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         v = ((uint64_t)ts.tv_nsec << 32) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)(uintptr_t)&g_tp_cookie * 0x9e3779b97f4a7c15ULL);

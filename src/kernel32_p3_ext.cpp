@@ -48,7 +48,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <string.h>
 #include <string>
 #include <strings.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -209,7 +209,7 @@ static uint64_t tx_stage_nonce()
     uint64_t v = nonce.load(std::memory_order_acquire);
     if (v) return v;
     uint64_t r = 0;
-    if (getrandom(&r, sizeof(r), 0) != (ssize_t)sizeof(r) || r == 0) {
+    if (!tt_getrandom_full(&r, sizeof(r), 0) || r == 0) {
         struct timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         r = ((uint64_t)ts.tv_nsec << 24) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL);
@@ -1815,6 +1815,7 @@ struct mailslot_core {
     bool server_alive = true;
     bool async_server = false;
     bool from_nt_write = false;
+    uint32_t completing = 0;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     bool cv_init = false;
@@ -1969,8 +1970,15 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
         }
         if (any) pthread_cond_broadcast(&c->cv);
     }
+    while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
+    if (!hit.empty()) c->completing++;
     pthread_mutex_unlock(&c->mu);
     for (auto &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+    if (!hit.empty()) {
+        pthread_mutex_lock(&c->mu);
+        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+    }
     mailslot_core_release(c);
     return any || !hit.empty();
 }
@@ -1999,6 +2007,7 @@ void tt_mailslot_last_close(tt_object *o)
         cancelled.swap(c->pending_reads);
         for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
         pthread_cond_broadcast(&c->cv);
+        while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
         pthread_mutex_unlock(&c->mu);
         for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
     }
@@ -2382,6 +2391,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         c->msgs.push_back(std::move(payload));
         pthread_cond_signal(&c->cv);
     }
+    if (!completed.empty()) c->completing++;
     pthread_mutex_unlock(&c->mu);
     for (auto &dr : completed) {
         NTSTATUS pst = dr.delivered ? 0 : (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */;
@@ -2391,6 +2401,11 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
             pinfo = 0;
         }
         mailslot_complete_pending(dr.pr, pst, pinfo);
+    }
+    if (!completed.empty()) {
+        pthread_mutex_lock(&c->mu);
+        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
     }
     if (done) *done = len;
     if (nt && iosb_ptr) {
@@ -3798,7 +3813,7 @@ static WINAPI DWORD tt_LoadModule(const char *module_name, void *param_block)
 
 static WINAPI BOOL tt_GetDevicePowerState(HANDLE dev, BOOL *on_out)
 {
-    if (!dev || dev == INVALID_HANDLE_VALUE || !tt::handle(dev, 0)) {
+    if (!dev || tt_is_pseudo_handle(dev) || !tt::handle(dev, 0)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -3809,7 +3824,7 @@ static WINAPI BOOL tt_GetDevicePowerState(HANDLE dev, BOOL *on_out)
 
 static WINAPI BOOL tt_RequestDeviceWakeup(HANDLE dev)
 {
-    if (!dev || dev == INVALID_HANDLE_VALUE || !tt::handle(dev, 0)) {
+    if (!dev || tt_is_pseudo_handle(dev) || !tt::handle(dev, 0)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -4350,9 +4365,13 @@ bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out
 bool tt_get_custom_console_font(void *out_info, size_t size)
 {
     if (!out_info || size != sizeof(CONSOLE_FONT_INFOEX_K32)) return false;
-    tt::ScopedLock lk(g_con_ext_lock);
-    if (!g_con_font_custom) return false;
-    memcpy(out_info, &g_con_font, sizeof(CONSOLE_FONT_INFOEX_K32));
+    CONSOLE_FONT_INFOEX_K32 snap;
+    {
+        tt::ScopedLock lk(g_con_ext_lock);
+        if (!g_con_font_custom) return false;
+        snap = g_con_font;
+    }
+    memcpy(out_info, &snap, sizeof snap);
     return true;
 }
 

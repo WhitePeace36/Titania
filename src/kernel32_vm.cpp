@@ -3,6 +3,7 @@
 #include "seh_diag.h"
 #include "util/pe_view.h"
 #include "util/endian.h"
+#include "util/random.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>
@@ -3304,7 +3305,9 @@ static int maps_dev_kind(int fd, uintptr_t lo, uint64_t ino, uint64_t dev)
     q.size = sizeof q; q.query_addr = lo; q.vma_name_size = sizeof name; q.vma_name_addr = (uint64_t)(uintptr_t)name;
     int kind;
     bool cache = true;
-    if (ioctl(fd, TT_PROCMAP_QUERY, &q) == 0) {
+    int rc;
+    do { rc = ioctl(fd, TT_PROCMAP_QUERY, &q); } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
         if (q.inode != ino || ((uint64_t)q.dev_major << 32 | q.dev_minor) != dev) return 1;   /* remapped meanwhile: decide next time */
         if (q.vma_name_size >= 7 && !strncmp(name, "/memfd:", 7)) { kind = 2; cache = false; }
         else if (q.vma_name_size >= 9 && !strncmp(name, "/dev/zero", 9)) { kind = 0; cache = false; }
@@ -3356,7 +3359,9 @@ int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *in
         q.vma_name_addr = (uint64_t)(uintptr_t)out;
         q.vma_name_size = (uint32_t)(out_sz > UINT32_MAX ? UINT32_MAX : out_sz);
     }
-    if (ioctl(fd, TT_PROCMAP_QUERY, &q) < 0) {
+    int rc;
+    do { rc = ioctl(fd, TT_PROCMAP_QUERY, &q); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
         int e = errno;
         if (e == ENOENT) return 0;
         if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP || e == EPERM || e == EACCES || e == ENOSYS) {
@@ -3387,7 +3392,9 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
     if (fd < 0) return -1;
     procmap_query_ q; memset(&q, 0, sizeof q);
     q.size = sizeof q; q.query_flags = next ? 0x10 /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */ : 0; q.query_addr = a;
-    if (ioctl(fd, TT_PROCMAP_QUERY, &q) < 0) {
+    int rc;
+    do { rc = ioctl(fd, TT_PROCMAP_QUERY, &q); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
         int e = errno;
         if (e == ENOENT) return 0;
         /* a kernel without the ioctl, or a sandbox (seccomp) that denies it: parse from now on. The descriptor stays
@@ -3427,7 +3434,9 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
         char name[32];
         procmap_query_ nq = {}; nq.size = sizeof nq; nq.query_addr = v->lo;
         nq.vma_name_size = sizeof name; nq.vma_name_addr = (uint64_t)(uintptr_t)name;
-        if (ioctl(fd, TT_PROCMAP_QUERY, &nq) == 0 && nq.vma_name_size >= 5) {
+        int nrc;
+        do { nrc = ioctl(fd, TT_PROCMAP_QUERY, &nq); } while (nrc < 0 && errno == EINTR);
+        if (nrc == 0 && nq.vma_name_size >= 5) {
             name[sizeof name - 1] = 0;
             if (!strncmp(name, "[vvar", 5) || !strcmp(name, "[vdso]") || !strcmp(name, "[heap]") || !strcmp(name, "[stack]")) {
                 v->vdso = true;
@@ -4752,9 +4761,13 @@ static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
         parg.size = sizeof parg; parg.start = probe; parg.end = probe + 0x1000;
         parg.vec = (uint64_t)(uintptr_t)&preg; parg.vec_len = 1;
         parg.category_mask = 1ull << 8; parg.return_mask = 1ull << 8;
-        if (ioctl(nfd, TT_PAGEMAP_SCAN, &parg) < 0) {
+        int pr;
+        do { pr = ioctl(nfd, TT_PAGEMAP_SCAN, &parg); } while (pr < 0 && errno == EINTR);
+        if (pr < 0) {
+            int pe = errno;
             close(nfd);
-            __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE);
+            if (pe == ENOTTY || pe == EINVAL || pe == EOPNOTSUPP || pe == EPERM || pe == EACCES || pe == ENOSYS)
+                __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE);
             return;
         }
         int hi = fcntl(nfd, F_DUPFD_CLOEXEC, 256);
@@ -4770,7 +4783,8 @@ static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
     arg.vec = (uint64_t)(uintptr_t)&reg; arg.vec_len = 1;
     arg.category_mask = 1ull << 8;   /* PAGE_IS_GUARD */
     arg.return_mask = 1ull << 8;
-    int r = ioctl(fd, TT_PAGEMAP_SCAN, &arg);
+    int r;
+    do { r = ioctl(fd, TT_PAGEMAP_SCAN, &arg); } while (r < 0 && errno == EINTR);
     if (r > 0) {
         if (reg.start == b) { mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->RegionSize = (SIZE_T)(reg.end - b); }
         else if (reg.start > b && reg.start < e) mbi->RegionSize = (SIZE_T)(reg.start - b);
@@ -5559,7 +5573,7 @@ void tt_address_space_init(const char *exe, char **argv)
         pread_full(fd, nt, sizeof nt, (off_t)pe) == (int64_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B &&
         (tt_rd16_le(nt + 24 + 70) & 0x20)) {
         uint32_t rnd = 0;
-        if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) rnd = (uint32_t)getpid() * 2654435761u;
+        if (!tt_getrandom_full(&rnd, sizeof rnd, 0)) rnd = (uint32_t)getpid() * 2654435761u;
         vm_start = (uintptr_t)0x10000000000ull + ((uintptr_t)(rnd & 0xFFFFFF) << 16);
     }
     close(fd);

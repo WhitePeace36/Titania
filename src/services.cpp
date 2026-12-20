@@ -549,7 +549,8 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
         uint64_t now = tt_tick_ms();
         if (now >= end) return false;
         pollfd p = { fd, POLLIN, 0 };
-        int pr = poll(&p, 1, (int)(end - now));
+        uint64_t rem = end - now;
+        int pr = poll(&p, 1, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
         if (pr < 0) { if (errno == EINTR) continue; return false; }
         if (pr == 0) return false;
         char c;
@@ -2356,7 +2357,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
  * one; the parts `what` asks for, which need READ_CONTROL (the SACL: ACCESS_SYSTEM_SECURITY, never granted) */
 static bool sd_rights(DWORD granted, DWORD what, bool set)
 {
-    DWORD need = (what & 8 ? 0x01000000 : 0) | (set ? ((what & 4 ? 0x40000 : 0) | (what & 3 ? 0x80000 : 0)) : (what & 7 ? 0x20000 : 0));
+    DWORD need = (what & 8 ? 0x01000000u : 0u) | (set ? ((what & 4 ? 0x40000u : 0u) | (what & 0x13u ? 0x80000u : 0u)) : (what & 0x17u ? 0x20000u : 0u));
     if ((granted & need) == need) return true;
     tt_set_last_error(ERROR_ACCESS_DENIED);
     return false;

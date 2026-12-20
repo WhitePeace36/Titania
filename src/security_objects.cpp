@@ -962,8 +962,12 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
         if (((ULONG_PTR)h & 0xFFFFFFFFu) == 0x80000006u /* HKEY_DYN_DATA */) { *err = 120 /* ERROR_CALL_NOT_IMPLEMENTED */; return {}; }
         return tt_key_sd(h, what, err);
     }
+    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ &&
+        (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h))) {
+        *err = ERROR_INVALID_HANDLE; return {};
+    }
     tt::Ref r = tt::handle(h);
-    if (!r && (!known_handle(h) || ((h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) && type != 0 && type != 6 /* SE_KERNEL_OBJECT */))) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) { *err = 233 /* ERROR_PIPE_NOT_CONNECTED */; return {}; }
@@ -1088,8 +1092,11 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
 {
     if (!h) return ERROR_INVALID_HANDLE;
     if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
+    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ &&
+        (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h)))
+        return ERROR_INVALID_HANDLE;
     tt::Ref r = tt::handle(h);
-    if (!r && (!known_handle(h) || ((h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) && type != 0 && type != 6 /* SE_KERNEL_OBJECT */))) return ERROR_INVALID_HANDLE;
+    if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) return 233 /* ERROR_PIPE_NOT_CONNECTED */;
@@ -1351,7 +1358,7 @@ static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, 
     sd_view v;
     NTSTATUS pst = 0;
     if (!obj || !probe_sd_read(obj, &pst) || !view_sd(obj, (size_t)-1, v)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
-    std::vector<BYTE> k = build_sd(v, what & 0xF);
+    std::vector<BYTE> k = finish_sd(v, what & 0x1F, nullptr);
     return copy_sd(k, out, len, need);
 }
 static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **obj, ULONG flags, GENERIC_MAPPING_ *map, HANDLE token)
@@ -1359,9 +1366,17 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
     (void)flags; (void)token;
     sd_view in, cur;
     if (!obj || !*obj || !view_sd((const SD_ *)*obj, (size_t)-1, cur)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    bool label = (what & 0x10) && !(what & 8);
     if (DWORD e = check_set_sd(mod, what & 0xF, in)) { tt_set_last_error(e); return FALSE; }
     set_parts sp; prepare_parts(in, what & 0xF, map ? map : object_mapping(nullptr), false, sp);
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { cur.part[i] = sp.v.part[i]; cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    std::vector<BYTE> lab;
+    if (label) {
+        acl_overflow = false;
+        lab = merge_labels((cur.ctrl & 0x10) ? (const ACL_ *)cur.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        if (acl_overflow) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+        cur.part[2] = lab.data(); cur.ctrl |= 0x10;
+    }
     BYTE *n = heap_copy(build_sd(cur, 0xF));
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt_heap_free(*obj);

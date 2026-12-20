@@ -630,8 +630,13 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
         return pCFW ? pCFW(w.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags | 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : INVALID_HANDLE_VALUE;
     }
     if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return INVALID_HANDLE_VALUE;
+    }
     bool del = flags & 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
-    DWORD rights = tt_file_access(acc) & ~0x100000u;
+    DWORD rights = (tt_file_access(acc) & ~0x100000u) | (acc & 0x01000000u);
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
     if (del) rights |= 0x10000 /* DELETE */;
     bool rd = rights & 0x21 /* FILE_READ_DATA | FILE_EXECUTE */, wr = rights & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
@@ -652,7 +657,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     struct stat rs;   /* regular files only, as CreateFile */
     n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
     n->u.file.append = append;
-    HANDLE nh = tt_handle_alloc(n);
+    HANDLE nh = tt_handle_alloc_access(n, rights | 0x00800000u);
     if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
     tt_set_last_error(0);
     return nh;
@@ -1261,28 +1266,35 @@ static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INF
 }
 static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_INFOEX_ *info)
 {
-    if (!info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(info, sizeof *info)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, &info->cbSize, sizeof cb);
+    if (cb != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    CONSOLE_FONT_INFOEX_ local = {};
+    local.cbSize = sizeof local;
     extern bool tt_get_custom_console_font(void *out_info, size_t size);
-    bool got_custom = tt_get_custom_console_font(info, sizeof *info);
+    bool got_custom = tt_get_custom_console_font(&local, sizeof local);
     if (!got_custom) {
-        info->nFont = 0;
-        info->dwFontSize = c;
-        info->FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
-        info->FontWeight = 400;
+        local.nFont = 0;
+        local.dwFontSize = c;
+        local.FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
+        local.FontWeight = 400;
         static const char face[] = "Consolas";
-        memset(info->FaceName, 0, sizeof info->FaceName);
-        for (size_t i = 0; i < sizeof face - 1; i++) info->FaceName[i] = (WCHAR)face[i];
+        memset(local.FaceName, 0, sizeof local.FaceName);
+        for (size_t i = 0; i < sizeof face - 1; i++) local.FaceName[i] = (WCHAR)face[i];
     }
     if (max) {
         extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
         int mw = 80, mh = 25;
         if (tt_console_get_win_dims(h, nullptr, nullptr, &mw, &mh)) {
-            info->dwFontSize.X = (SHORT)mw;
-            info->dwFontSize.Y = (SHORT)mh;
+            local.dwFontSize.X = (SHORT)mw;
+            local.dwFontSize.Y = (SHORT)mh;
         }
     }
+    memcpy(info, &local, sizeof local);
     return TRUE;
 }
 /* COORD in EAX (x64: in the low 32 bits of RAX); Win10 1809+ / Win11 26100 (kernel32:console:4129): ignores font index */

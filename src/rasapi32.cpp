@@ -38,7 +38,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -368,7 +368,7 @@ bool unhex(const std::string &s, std::string *out)
 DWORD random_dword()
 {
     DWORD v = 0;
-    while (!v) if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) v = (DWORD)time(nullptr) ^ (DWORD)getpid();
+    while (!v) if (!tt_getrandom_full(&v, sizeof v, 0)) v = (DWORD)time(nullptr) ^ (DWORD)getpid();
     return v;
 }
 

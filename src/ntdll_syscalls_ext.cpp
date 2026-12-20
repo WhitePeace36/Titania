@@ -1329,7 +1329,7 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
     if (create && oa && oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
     if (!bd) return ST_INVALID_PARAMETER;
-    if (!create && (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     bool inherit = (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0;
     struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
@@ -1337,8 +1337,12 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     std::vector<WCHAR> wname(name.size() + 1, 0);
     if (!name.empty()) memcpy(wname.data(), name.data(), name.size() * 2);
     HANDLE h = NULL;
-    DWORD granted = tt_dir_rights(access) | (access & 0x01000000u);
-    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, granted, inherit, &h))) return st;
+    DWORD req_access = create
+        ? (tt_dir_rights(access) | (access & 0x01000000u))
+        : ((access & 0x02000000u /* MAXIMUM_ALLOWED */)
+            ? ((tt_dir_rights(access & ~0x02000000u) & ~0x00800000u) | (access & 0x03000000u))
+            : (tt_dir_rights(access) | (access & 0x01000000u)));
+    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, req_access, inherit, &h))) return st;
     if (!create && (!access || (access & 0x0CE00000u) || ((access & 0x001FFFFFu) & ~0x000F000Fu))) {
         tt_handle_close(h);
         return ST_ACCESS_DENIED;
@@ -1472,6 +1476,7 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
     if (!oa_copy.ObjectName) return oa_copy.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     if (oa_copy.RootDirectory) {
+        if (is_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref rr = tt::handle(oa_copy.RootDirectory, 0);
         if (!rr) return ST_INVALID_HANDLE;
     }

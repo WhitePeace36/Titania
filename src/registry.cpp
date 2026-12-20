@@ -3697,12 +3697,12 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         *g = 0;
         if (!made && !want && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
         if (!app_checks()) {
-            DWORD m = (want & 0x02000000) ? 0xF003Fu : tt_key_map(want);
+            DWORD m = ((want & 0x02000000) ? 0xF003Fu : tt_key_map(want)) | (want & 0x01000000u);
             *g = m ? m : 0x00800000u;
             if (tt_reg_depth > 0 && tt_reg_app) *g |= KEY_TRACKED;
             return 0;
         }
-        if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);
+        if (made) *g = ((want & 0x02000000) ? 0xF003Fu : tt_key_map(want)) | (want & 0x01000000u);
         else if (want) if (DWORD e = key_check(k, want, g)) return (LONG)e;
         *g |= KEY_TRACKED;
         return 0;
@@ -4988,7 +4988,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     int view = open_view(sam, NATIVE_VIEW);
     auto compute_grant = [&](Key *k, DWORD *g) -> LONG {
         if (!app_checks()) {
-            DWORD m = (want & 0x02000000u) ? 0xF003Fu : tt_key_map(want);
+            DWORD m = ((want & 0x02000000u) ? 0xF003Fu : tt_key_map(want)) | (want & 0x01000000u);
             *g = (m ? m : 0x00800000u) | KEY_TRACKED;
             return 0;
         }

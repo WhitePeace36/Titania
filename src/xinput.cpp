@@ -1154,7 +1154,11 @@ int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
         else if (e->type >= FF_SPRING && e->type <= FF_INERTIA) synth_log(p, " coeff %d %d center %d", e->u.condition[0].right_coeff, e->u.condition[0].left_coeff, e->u.condition[0].center);
         synth_log(p, "\n");
         return (int)e->id;
-    }, [&](int fd) { return ioctl(fd, EVIOCSFF, e) < 0 ? -errno : (int)e->id; });
+    }, [&](int fd) {
+        int rc;
+        do { rc = ioctl(fd, EVIOCSFF, e); } while (rc < 0 && errno == EINTR);
+        return rc < 0 ? -errno : (int)e->id;
+    });
 }
 int tt_joy_ff_play(uint32_t id, int effect, int count)
 {
@@ -1170,7 +1174,11 @@ int tt_joy_ff_erase(uint32_t id, int effect)
         if (!p.synthetic) return FF_OUTSIDE;
         synth_log(p, "erase %d\n", effect);
         return 0;
-    }, [&](int fd) { return ioctl(fd, EVIOCRMFF, effect) < 0 ? -errno : 0; });
+    }, [&](int fd) {
+        int rc;
+        do { rc = ioctl(fd, EVIOCRMFF, effect); } while (rc < 0 && errno == EINTR);
+        return rc < 0 ? -errno : 0;
+    });
 }
 int tt_joy_ff_set(uint32_t id, int code, int value)
 {

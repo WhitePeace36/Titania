@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <algorithm>
 #include <memory>
 #include <string>
@@ -1052,7 +1052,7 @@ bool is_zero_guid(const GUID &g) { return g == ZERO_GUID; }
 GUID gen_guid(uint64_t seq)
 {
     GUID g = {};
-    if (getrandom(&g, sizeof g, 0) != (ssize_t)sizeof g) {
+    if (!tt_getrandom_full(&g, sizeof g, 0)) {
         uint64_t a = seq * 0x9E3779B97F4A7C15ULL ^ 0x517CC1B727220A95ULL;
         uint64_t b = (seq + 1) * 0xBF58476D1CE4E5B9ULL;
         memcpy(&g, &a, 8);

@@ -1572,8 +1572,7 @@ static WINAPI NTSTATUS tt_RtlQuerySecurityObject(const SD_ *obj_sd, DWORD info,
     if (!probe_sd_read(obj_sd, &st)) return st;
     sd_view v = {};
     if (!view_sd(obj_sd, (size_t)-1, v)) return ST_INVALID_SECURITY_DESCR;
-    DWORD what = (info & 0x0Fu) | ((info & 0x10u) ? 0x08u : 0u);
-    std::vector<BYTE> blob = build_sd(v, what);
+    std::vector<BYTE> blob = finish_sd(v, info & 0x1Fu, nullptr);
     if ((obj_sd->Control & SE_RM_CONTROL_VALID_) && blob.size() >= sizeof(SD_REL_)) {
         SD_REL_ *r = (SD_REL_ *)blob.data();
         r->Sbz1 = obj_sd->Sbz1;
@@ -1728,7 +1727,7 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
         cur.part[1] = in.part[1];
         cur.ctrl = (WORD)((cur.ctrl & ~SE_GROUP_DEFAULTED_) | (in.ctrl & SE_GROUP_DEFAULTED_));
     }
-    if (what & (8u | 16u)) {
+    if (what & 8u) {
         if (in.part[2]) {
             mapped_sacl = mapped_acl((const ACL_ *)in.part[2], &gm);
             cur.part[2] = mapped_sacl.data();
@@ -1738,6 +1737,23 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
         cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[2]) | (in.ctrl & part_ctrl[2]));
         if (info & 0x40000000u /* PROTECTED_SACL_SECURITY_INFORMATION */) cur.ctrl |= SE_SACL_PROTECTED_;
         else if (info & 0x10000000u /* UNPROTECTED_SACL_SECURITY_INFORMATION */) cur.ctrl &= (WORD)~SE_SACL_PROTECTED_;
+    } else if (what & 16u) {
+        /* LABEL_SECURITY_INFORMATION alone: replace only 0x11 mandatory label ACEs, preserving audit ACEs */
+        acl_overflow = false;
+        std::vector<BYTE> aces; WORD n = 0;
+        const ACL_ *stored = (cur.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)cur.part[2] : nullptr;
+        const ACL_ *given = (in.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)in.part[2] : nullptr;
+        for (int pass = 0; pass < 2; pass++) {
+            const ACL_ *a = pass ? stored : given;
+            if (!a) continue;
+            const BYTE *p = (const BYTE *)(a + 1);
+            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
+                if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
+        }
+        mapped_sacl = make_acl(aces, n, given ? acl_rev(given) : stored ? acl_rev(stored) : 2);
+        if (acl_overflow) return ST_INVALID_ACL;
+        cur.part[2] = mapped_sacl.data();
+        cur.ctrl |= SE_SACL_PRESENT_;
     }
     if (what & 4u) {
         if (in.part[3]) {

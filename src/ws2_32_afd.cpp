@@ -143,8 +143,7 @@ static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
 {
     if (!p->linked) return;
     p->linked = false; p->status = status;
-    if (p->cancel_on_exit) __atomic_sub_fetch(&afd_exit_watch, 1, __ATOMIC_RELEASE);
-    /* publish finishing before unlinking polls so afd_cancel's lock-free polls check cannot race ahead of wait_finishing */
+    /* publish finishing before unlinking polls so afd_cancel/afd_thread_exit cannot race ahead of wait_reactor_finishing */
     finishing_begin();
     if (p->prev) p->prev->next = p->next; else __atomic_store_n(&polls, p->next, __ATOMIC_RELEASE);
     if (p->next) p->next->prev = p->prev;
@@ -194,7 +193,9 @@ void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
 {
     if (v.empty()) return;
     for (afd_poll *p : v) {
+        bool coe = p->cancel_on_exit;
         complete(p, false);
+        if (coe) __atomic_sub_fetch(&afd_exit_watch, 1, __ATOMIC_RELEASE);
         finishing_end();
     }
     v.clear();
@@ -252,6 +253,7 @@ void tt_afd_thread_exit(uint64_t issuer_serial)
         }
     }
     afd_finish(out);
+    wait_reactor_finishing();
 }
 /* the polls issued on a handle (CancelIo(Ex), or its last close: all) */
 bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)

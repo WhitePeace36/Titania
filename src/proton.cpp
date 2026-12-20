@@ -73,7 +73,7 @@ extern bool tt_builtin_stub_file(const char *unix_path);   /* builtin_programs.c
 std::vector<std::string> tt_proton_wine_dirs(void);
 
 static std::string proton_root;
-static bool proton_inited;
+static pthread_once_t proton_init_once = PTHREAD_ONCE_INIT;
 static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi, bundled_d7vk;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi / d7vk for this architecture */
 static std::string bundled_ls;            /* Titania's own lsteamclient (<arch>-windows; <arch>-unix beside it) */
 static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (host library + manifest) */
@@ -251,10 +251,8 @@ static void bundled_init(void)
         if (!bundled_ls.empty()) TT_TRACE("bundled lsteamclient: %s\n", bundled_ls.c_str());
     }
 }
-static void proton_init(void)
+static void proton_init_impl(void)
 {
-    if (proton_inited) return;
-    proton_inited = true;
     bundled_init();
     const char *env = getenv("TITANIA_PROTON");
     if (env && !strcmp(env, "0")) return;
@@ -290,6 +288,7 @@ static void proton_init(void)
     }
     if (!proton_root.empty()) TT_TRACE("proton: using %s\n", proton_root.c_str());
 }
+static void proton_init(void) { pthread_once(&proton_init_once, proton_init_impl); }
 static std::string comp_dir(const char *comp)
 {
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";

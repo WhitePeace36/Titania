@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <ctype.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <net/if.h>
@@ -749,7 +749,7 @@ static uint32_t compute_serial(dev_t dev, int fd, const char *path)
     if (vol_get(name, &v)) return v;
     std::string uuid;
     if (major(bdev) && fs_uuid(bdev, &uuid)) v = serial_from_uuid(uuid);
-    else if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) v = fold(fnv(key, fnv(machine_id())));
+    else if (!tt_getrandom_full(&v, sizeof v, 0)) v = fold(fnv(key, fnv(machine_id())));
     return vol_put(name, v);
 }
 /* ---- volume GUIDs: HKLM\SYSTEM\MountedDevices, as Windows keeps them: "\DosDevices\X:" and "\??\Volume{guid}" with
@@ -760,7 +760,7 @@ static uint32_t compute_serial(dev_t dev, int fd, const char *path)
 std::string new_mounted_device()
 {
     uint8_t g[16];
-    if (getrandom(g, sizeof g, 0) != (ssize_t)sizeof g) {
+    if (!tt_getrandom_full(g, sizeof g, 0)) {
         uint64_t a = fnv(std::to_string(time(nullptr)) + std::to_string(getpid()), machine_hash("volume-guid")), b = fnv("b", a);
         memcpy(g, &a, 8); memcpy(g + 8, &b, 8);
     }

@@ -335,8 +335,12 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
                 char proc[64]; snprintf(proc, sizeof proc, "/proc/self/fd/%d", t);
                 ok = linkat(AT_FDCWD, proc, AT_FDCWD, name, AT_SYMLINK_FOLLOW) == 0 || errno == EEXIST;
             }
-        } else if (tmpname[0]) unlink(tmpname);
-        if (!ok) { close(t); return false; }
+        }
+        if (!ok) {
+            if (tmpname[0]) unlink(tmpname);
+            close(t);
+            return false;
+        }
         fd = t;   /* the same contents, whichever name won */
         const char *cm = getenv("TITANIA_IMAGE_CACHE_MB");
         image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);

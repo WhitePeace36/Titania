@@ -1830,6 +1830,8 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
     }
 
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
     n->elevated = false;
@@ -1837,7 +1839,8 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     n->il = 4096; /* SECURITY_MANDATORY_LOW_RID */
     n->nprivs = 0;
     DWORD have = tt_handle_access(base_token);
-    HANDLE h = token_handle(n, access ? access : (have & 0x00FFFFFF) ? have : 0xF01FF);
+    DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
+    HANDLE h = token_handle(n, eff);
     token_unref(n);
     if (!h) return (NTSTATUS_S)0xC000009A;
     if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
@@ -1916,6 +1919,8 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
     }
 
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;
     DWORD pglen = sid_len(pg_sid_p);

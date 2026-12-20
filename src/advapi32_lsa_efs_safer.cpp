@@ -1069,7 +1069,7 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
         stored = rec->sd_blob;
     }
 
-    if ((sec_info & 0x07u) && !(granted & READ_CONTROL_))
+    if ((sec_info & 0x17u) && !(granted & READ_CONTROL_))
         return ST_ACCESS_DENIED_;
     if ((sec_info & 0x08u) && !(granted & ACCESS_SYSTEM_SECURITY_))
         return ST_ACCESS_DENIED_;
@@ -1079,7 +1079,7 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
     if (!view_sd((const SD_ *)stored.data(), stored.size(), v))
         stored = make_default_lsa_sd();
     view_sd((const SD_ *)stored.data(), stored.size(), v);
-    std::vector<BYTE> filtered = build_sd(v, sec_info ? sec_info : 0x07u);
+    std::vector<BYTE> filtered = finish_sd(v, sec_info ? (sec_info & 0x1Fu) : 0x07u, nullptr);
     if (filtered.empty()) return ST_NO_MEMORY_;
 
     void *blk = tt_heap_alloc(filtered.size(), false);
@@ -1114,7 +1114,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     }
 
     DWORD need = 0;
-    if (sec_info & 0x03u) need |= WRITE_OWNER_;
+    if (sec_info & 0x13u) need |= WRITE_OWNER_;
     if (sec_info & 0x04u) need |= WRITE_DAC_;
     if (sec_info & 0x08u) need |= ACCESS_SYSTEM_SECURITY_;
     if ((granted & need) != need)
@@ -1127,9 +1127,26 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     view_sd((const SD_ *)cur.data(), cur.size(), merged);
     if (sec_info & 0x01u) merged.part[0] = incoming.part[0];
     if (sec_info & 0x02u) merged.part[1] = incoming.part[1];
+    std::vector<BYTE> lab_sacl;
     if (sec_info & 0x08u) {
         merged.part[2] = incoming.part[2];
         merged.ctrl = (WORD)((merged.ctrl & ~0x2A30u) | (incoming.ctrl & 0x2A30u));
+    } else if (sec_info & 0x10u) {
+        acl_overflow = false;
+        std::vector<BYTE> aces; WORD n = 0;
+        const ACL_ *stored_a = (merged.ctrl & 0x10u) ? (const ACL_ *)merged.part[2] : nullptr;
+        const ACL_ *given_a = (incoming.ctrl & 0x10u) ? (const ACL_ *)incoming.part[2] : nullptr;
+        for (int pass = 0; pass < 2; pass++) {
+            const ACL_ *a = pass ? stored_a : given_a;
+            if (!a) continue;
+            const BYTE *p = (const BYTE *)(a + 1);
+            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
+                if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
+        }
+        lab_sacl = make_acl(aces, n, given_a ? acl_rev(given_a) : stored_a ? acl_rev(stored_a) : 2);
+        if (acl_overflow) return (LONG)0xC0000077u; /* STATUS_INVALID_ACL */
+        merged.part[2] = lab_sacl.data();
+        merged.ctrl |= 0x10u;
     }
     if (sec_info & 0x04u) {
         merged.part[3] = incoming.part[3];
@@ -2070,6 +2087,7 @@ static WINAPI LONG tt_SaferiIsDllAllowed(HANDLE file_handle, UNICODE_STRING *dll
         }
     }
     if (file_handle && file_handle != (HANDLE)(LONG_PTR)-1) {
+        if (tt_is_pseudo_handle(file_handle)) return ST_INVALID_HANDLE_;
         tt::Ref o = tt::handle(file_handle, 0);
         if (!o) return ST_INVALID_HANDLE_;
     }

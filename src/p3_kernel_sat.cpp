@@ -2638,7 +2638,7 @@ static WINAPI DWORD tt_GetStorageDependencyInformation(HANDLE obj, DWORD flags, 
     if (used && tt_mem_writable(used, sizeof(*used))) *used = sizeof(STORAGE_DEPENDENCY_INFO_);
     tt::Ref ref;
     if (virtdisk_get(obj, ref)) return ERROR_SUCCESS;
-    if (!tt::handle(obj)) return ERROR_INVALID_HANDLE;
+    if (tt_is_pseudo_handle(obj) || !tt::handle(obj)) return ERROR_INVALID_HANDLE;
     return 0xC03A0015u /* ERROR_VIRTDISK_NOT_VIRTUAL_DISK */;
 }
 
@@ -2985,7 +2985,7 @@ bool g_cf_sync_msg_wait = false;
 
 bool cf_valid_handle(HANDLE h)
 {
-    return h && h != INVALID_HANDLE_VALUE && tt::handle(h);
+    return h && !tt_is_pseudo_handle(h) && tt::handle(h);
 }
 }
 
@@ -3944,7 +3944,7 @@ static WINAPI HRESULT tt_WofFileEnumFiles(const WCHAR *volume, ULONG algorithm, 
 static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provider, ULONG *wof_version)
 {
     if (!wof_version || !tt_mem_writable(wof_version, sizeof(ULONG))) return E_POINTER;
-    if (!file_or_volume || file_or_volume == INVALID_HANDLE_VALUE || !tt::handle(file_or_volume))
+    if (!file_or_volume || tt_is_pseudo_handle(file_or_volume) || !tt::handle(file_or_volume))
         return (HRESULT)0x80070006u;
     if (provider != 1 && provider != 2) return E_INVALIDARG;
     *wof_version = 1;
@@ -3953,7 +3953,7 @@ static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provid
 
 static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provider, void *ext_info, ULONG length)
 {
-    if (!file_handle || file_handle == INVALID_HANDLE_VALUE || !tt::handle(file_handle))
+    if (!file_handle || tt_is_pseudo_handle(file_handle) || !tt::handle(file_handle))
         return (HRESULT)0x80070006u;
     if ((provider != 1 && provider != 2) || !ext_info || !length || !tt_mem_readable(ext_info, length))
         return E_INVALIDARG;

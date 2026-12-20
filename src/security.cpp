@@ -12,7 +12,7 @@
 #include "util/filetime.h"
 #include "util/sid.h"
 #include "proclist.h"
-#include <sys/random.h>
+#include "util/random.h"
 #include <unordered_map>
 #include <time.h>
 #include <new>
@@ -614,6 +614,8 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { s };
     DWORD k = s->kind;
     if (!out) return 998;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
     if (type != 1 && type != 2) return ERROR_INVALID_PARAMETER;
     if (level < 0 || level > 3) return ERROR_BAD_IMPERSONATION_LEVEL_;
     /* an impersonation token cannot become one with a higher level, nor a primary one below SecurityImpersonation */
@@ -626,9 +628,10 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
         for (int i = 0; i < n->nprivs; i++) if (n->p[i].attrs & 2) n->p[m++] = n->p[i];
         n->nprivs = m;
     }
-    /* access 0: the source handle's rights, as Windows */
+    /* access 0: the source handle's rights, as Windows (preserve pure ACCESS_SYSTEM_SECURITY without escalating) */
     DWORD have = tt_handle_access(src);
-    *out = token_handle(n, access ? access : (have & 0x00FFFFFF) ? have : 0xF01FF);
+    DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
+    *out = token_handle(n, eff);
     token_unref(n);
     return *out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
@@ -1828,8 +1831,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
         tt::ScopedLock l(uuid_lock);
         if (!uuid_inited) {
             BYTE rnd[8] = {};
-            ssize_t got = getrandom(rnd, sizeof rnd, 0);
-            if (got != (ssize_t)sizeof rnd) {
+            if (!tt_getrandom_full(rnd, sizeof rnd, 0)) {
                 struct timespec rts = {};
                 clock_gettime(CLOCK_MONOTONIC, &rts);
                 uint64_t mix = ((uint64_t)rts.tv_sec << 32) ^ (uint64_t)rts.tv_nsec ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ull);

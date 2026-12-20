@@ -898,13 +898,18 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         }
     }
     if (!oac.RootDirectory && istarts(oac.name, "\\Device\\DeviceApi\\CMApi") && oac.name.size() == 23) {
+        {
+            extern bool tt_privilege_enabled(DWORD luid);
+            if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+                return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
+        }
         tt_object *o = tt_object_new(TT_OBJ_FILE);
         if (!o) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
         o->u.file.fd = -1;
-        o->u.file.access = tt_file_access(access);
+        o->u.file.access = tt_file_access(access) | (access & 0x01000000u);
         o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
         cmapi_add(o);
-        HANDLE h = tt_handle_alloc(o);
+        HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
         if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
@@ -2561,9 +2566,11 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, st, n);
     }
     if (o->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
-        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
+        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret, DWORD handle_access);
+        DWORD acc = tt_handle_access(h);
+        if (!acc) acc = o->u.file.access;
         NTSTATUS st; ULONG n;
-        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n))
+        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n, acc))
             return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
     }
     return ST_INVALID_DEVICE_REQUEST;
@@ -3812,7 +3819,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         PBI o = {};
         o.ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
-        o.PebBaseAddress = tt_peb;
+        o.PebBaseAddress = tt_current_peb();
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
         if (tt_process_sched_info(false, h, 21, &o.AffinityMask, (ULONG)sizeof o.AffinityMask, NULL) != 0 || !o.AffinityMask) {
             int n = tt_ncpus();
@@ -3996,7 +4003,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         ULONG_PTR peb = 0;
         if (r > 0) {
             if (self_process(h)) {
-                peb = (ULONG_PTR)tt_peb;
+                peb = (ULONG_PTR)tt_current_peb();
             } else {
                 DWORD pid = 0, ppid = 0, status = 0;
                 if (!process_of(h, &pid, &ppid, &status)) {
@@ -8545,9 +8552,26 @@ static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlDeNormalizeProcessParams(TT_
 
 static size_t pp_round(size_t n) { constexpr size_t a = sizeof(void *); return (n + a - 1) & ~(a - 1); }
 
-static bool pp_valid_ustr(const UNICODE_STRING *u)
+struct pp_ustr_snap {
+    UNICODE_STRING u = {};
+    std::vector<WCHAR> data;
+};
+
+static bool pp_snap_ustr(const UNICODE_STRING *src, pp_ustr_snap &out, NTSTATUS_ *pst)
 {
-    return !u || u->Length == 0 || u->Buffer != nullptr;
+    out = {};
+    if (!src) return true;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_val(src, &out.u, &st)) { *pst = (NTSTATUS_)st; return false; }
+    if (out.u.Length == 0) { out.u.Buffer = nullptr; return true; }
+    if (!out.u.Buffer) { *pst = ST_INVALID_PARAMETER; return false; }
+    USHORT clen = out.u.Length > 0xFFFCu ? 0xFFFCu : out.u.Length;
+    if (!tt_probe_read_range(out.u.Buffer, clen, &st)) { *pst = (NTSTATUS_)st; return false; }
+    out.data.resize((clen + 1u) / sizeof(WCHAR) + 1u, 0);
+    memcpy(out.data.data(), out.u.Buffer, clen);
+    out.u.Length = clen;
+    out.u.Buffer = out.data.data();
+    return true;
 }
 
 static UNICODE_STRING pp_norm_ustr(const UNICODE_STRING *u, USHORT min_max)
@@ -8573,11 +8597,26 @@ static void pp_append_ustr(uint8_t **cursor, const UNICODE_STRING &src, UNICODE_
     }
 }
 
-static size_t pp_env_bytes(const WCHAR *env)
+/* Probe and snapshot a double-NUL-terminated UTF-16 environment block in one pass (no TOCTOU / host fault). */
+static bool pp_snap_env(const WCHAR *env, std::vector<WCHAR> &out, NTSTATUS_ *pst)
 {
+    out.clear();
+    constexpr size_t MAX_ENV_CHARS = 4u * 1024u * 1024u;
     const WCHAR *p = env;
-    while (*p) p += tt_wcslen(p) + 1;
-    return (size_t)(p + 1 - env) * sizeof(WCHAR);
+    for (;;) {
+        size_t left = MAX_ENV_CHARS - out.size();
+        if (left == 0) { *pst = (NTSTATUS_)0xC0000017u; return false; }
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(p, left, &n)) { *pst = ST_ACCESS_VIOLATION; return false; }
+        if (n == 0) break;
+        size_t old = out.size();
+        out.resize(old + n + 1);
+        memcpy(out.data() + old, p, n * sizeof(WCHAR));
+        out[old + n] = 0;
+        p += n + 1;
+    }
+    out.push_back(0);
+    return true;
 }
 
 static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
@@ -8594,35 +8633,58 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     ULONG flags)
 {
     if (!result) return ST_INVALID_PARAMETER;
+    NTSTATUS pst_nt = 0;
+    if (!tt_probe_write_range(result, sizeof *result, &pst_nt)) return (NTSTATUS_)pst_nt;
     *result = nullptr;
-    if (!ImagePathName || !pp_valid_ustr(ImagePathName) || !pp_valid_ustr(DllPath) ||
-        !pp_valid_ustr(CurrentDirectoryName) || !pp_valid_ustr(CommandLine) ||
-        !pp_valid_ustr(WindowTitle) || !pp_valid_ustr(Desktop) ||
-        !pp_valid_ustr(ShellInfo) || !pp_valid_ustr(RuntimeInfo))
-        return ST_INVALID_PARAMETER;
+    if (!ImagePathName) return ST_INVALID_PARAMETER;
+
+    pp_ustr_snap s_image, s_dll, s_curdir_arg, s_cmdline, s_title, s_desktop, s_shell, s_runtime;
+    NTSTATUS_ st = 0;
+    if (!pp_snap_ustr(ImagePathName, s_image, &st) ||
+        !pp_snap_ustr(DllPath, s_dll, &st) ||
+        !pp_snap_ustr(CurrentDirectoryName, s_curdir_arg, &st) ||
+        !pp_snap_ustr(CommandLine, s_cmdline, &st) ||
+        !pp_snap_ustr(WindowTitle, s_title, &st) ||
+        !pp_snap_ustr(Desktop, s_desktop, &st) ||
+        !pp_snap_ustr(ShellInfo, s_shell, &st) ||
+        !pp_snap_ustr(RuntimeInfo, s_runtime, &st))
+        return st;
 
     static WCHAR empty_w[1] = { 0 };
     UNICODE_STRING empty_str = {}; empty_str.MaximumLength = sizeof(WCHAR); empty_str.Buffer = empty_w;
     UNICODE_STRING null_str = {};
     uint8_t *peb = tt_current_peb();
     void *cur_params_raw = nullptr;
-    const RTL_USER_PROCESS_PARAMETERS *cur_params = (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &cur_params_raw) &&
-        cur_params_raw && tt_mem_readable(cur_params_raw, sizeof(RTL_USER_PROCESS_PARAMETERS)))
-        ? (const RTL_USER_PROCESS_PARAMETERS *)cur_params_raw : nullptr;
+    RTL_USER_PROCESS_PARAMETERS cur_params_snap = {};
+    bool have_cur_params = false;
+    if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &cur_params_raw) &&
+        cur_params_raw && tt_mem_readable(cur_params_raw, sizeof cur_params_snap)) {
+        memcpy(&cur_params_snap, cur_params_raw, sizeof cur_params_snap);
+        have_cur_params = true;
+    }
 
     WCHAR curdir_buf[MAX_PATH + 2];
     WCHAR *curdir_dyn = nullptr;
+    pp_ustr_snap s_curdir_peb;
     UNICODE_STRING curdir_src = null_str;
     if (CurrentDirectoryName) {
-        curdir_src = *CurrentDirectoryName;
-    } else if (cur_params && cur_params->CurrentDirectoryPath.Length && cur_params->CurrentDirectoryPath.Buffer) {
-        curdir_src = cur_params->CurrentDirectoryPath;
-        if (!(cur_params->Flags & PP_FLAG_NORMALIZED)) {
-            if ((uintptr_t)curdir_src.Buffer < cur_params->MaximumLength &&
-                curdir_src.Length <= cur_params->MaximumLength - (uintptr_t)curdir_src.Buffer)
-                curdir_src.Buffer = (WCHAR *)((const uint8_t *)cur_params + (uintptr_t)curdir_src.Buffer);
+        curdir_src = s_curdir_arg.u;
+    } else if (have_cur_params && cur_params_snap.CurrentDirectoryPath.Length && cur_params_snap.CurrentDirectoryPath.Buffer) {
+        UNICODE_STRING raw_cd = cur_params_snap.CurrentDirectoryPath;
+        if (!(cur_params_snap.Flags & PP_FLAG_NORMALIZED)) {
+            if ((uintptr_t)raw_cd.Buffer < cur_params_snap.MaximumLength &&
+                raw_cd.Length <= cur_params_snap.MaximumLength - (uintptr_t)raw_cd.Buffer)
+                raw_cd.Buffer = (WCHAR *)((const uint8_t *)cur_params_raw + (uintptr_t)raw_cd.Buffer);
             else
-                curdir_src = null_str;
+                raw_cd = null_str;
+        }
+        if (raw_cd.Length && raw_cd.Buffer && tt_mem_readable(raw_cd.Buffer, raw_cd.Length)) {
+            USHORT clen = raw_cd.Length > 0xFFFCu ? 0xFFFCu : raw_cd.Length;
+            s_curdir_peb.data.resize((clen + 1u) / sizeof(WCHAR) + 1u, 0);
+            memcpy(s_curdir_peb.data.data(), raw_cd.Buffer, clen);
+            curdir_src = raw_cd;
+            curdir_src.Length = clen;
+            curdir_src.Buffer = s_curdir_peb.data.data();
         }
     } else {
         auto get_cwd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
@@ -8647,22 +8709,34 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     }
 
     UNICODE_STRING u_curdir  = pp_norm_ustr(&curdir_src, (USHORT)(MAX_PATH * sizeof(WCHAR)));
-    UNICODE_STRING u_dll     = pp_norm_ustr(DllPath ? DllPath : &null_str, 0);
-    UNICODE_STRING u_image   = pp_norm_ustr(ImagePathName, 0);
-    UNICODE_STRING u_cmdline = pp_norm_ustr(CommandLine ? CommandLine : ImagePathName, 0);
-    UNICODE_STRING u_title   = pp_norm_ustr(WindowTitle ? WindowTitle : &empty_str, 0);
-    UNICODE_STRING u_desktop = pp_norm_ustr(Desktop ? Desktop : &empty_str, 0);
-    UNICODE_STRING u_shell   = pp_norm_ustr(ShellInfo ? ShellInfo : &empty_str, 0);
-    UNICODE_STRING u_runtime = pp_norm_ustr(RuntimeInfo ? RuntimeInfo : &null_str, 0);
+    UNICODE_STRING u_dll     = pp_norm_ustr(DllPath ? &s_dll.u : &null_str, 0);
+    UNICODE_STRING u_image   = pp_norm_ustr(&s_image.u, 0);
+    UNICODE_STRING u_cmdline = pp_norm_ustr(CommandLine ? &s_cmdline.u : &s_image.u, 0);
+    UNICODE_STRING u_title   = pp_norm_ustr(WindowTitle ? &s_title.u : &empty_str, 0);
+    UNICODE_STRING u_desktop = pp_norm_ustr(Desktop ? &s_desktop.u : &empty_str, 0);
+    UNICODE_STRING u_shell   = pp_norm_ustr(ShellInfo ? &s_shell.u : &empty_str, 0);
+    UNICODE_STRING u_runtime = pp_norm_ustr(RuntimeInfo ? &s_runtime.u : &null_str, 0);
 
     const WCHAR *env_src = (const WCHAR *)Environment;
     WCHAR *env_owned = nullptr;
     if (!env_src) {
         auto get_env = (WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
         if (get_env) env_src = env_owned = get_env();
-        else if (cur_params && cur_params->Environment) env_src = (const WCHAR *)cur_params->Environment;
+        else if (have_cur_params && cur_params_snap.Environment) env_src = (const WCHAR *)cur_params_snap.Environment;
     }
-    size_t env_bytes = env_src ? pp_env_bytes(env_src) : 0;
+    auto cleanup_tmp = [&]() {
+        free(curdir_dyn);
+        if (env_owned) {
+            auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+            if (free_env) free_env(env_owned);
+        }
+    };
+    std::vector<WCHAR> env_snap;
+    if (env_src && !pp_snap_env(env_src, env_snap, &st)) {
+        cleanup_tmp();
+        return st;
+    }
+    size_t env_bytes = env_snap.size() * sizeof(WCHAR);
 
     size_t size = sizeof(TT_RTL_USER_PROCESS_PARAMETERS)
         + pp_round(u_curdir.MaximumLength)
@@ -8674,13 +8748,6 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         + pp_round(u_shell.MaximumLength)
         + pp_round(u_runtime.MaximumLength);
 
-    auto cleanup_tmp = [&]() {
-        free(curdir_dyn);
-        if (env_owned) {
-            auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
-            if (free_env) free_env(env_owned);
-        }
-    };
     if (env_bytes > SIZE_MAX - sizeof(void *) || pp_round(env_bytes) > SIZE_MAX - size) {
         cleanup_tmp();
         return (NTSTATUS_)0xC0000017u; /* STATUS_NO_MEMORY */
@@ -8700,7 +8767,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     params->Length = (ULONG)size;
     params->Flags = PP_FLAG_NORMALIZED;
     params->EnvironmentSize = env_alloc;
-    if (cur_params) params->ConsoleFlags = cur_params->ConsoleFlags;
+    if (have_cur_params) params->ConsoleFlags = cur_params_snap.ConsoleFlags;
 
     uint8_t *cursor = (uint8_t *)(params + 1);
     pp_append_ustr(&cursor, u_curdir,  &params->CurrentDirectory.DosPath);
@@ -8711,9 +8778,9 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     pp_append_ustr(&cursor, u_desktop, &params->DesktopInfo);
     pp_append_ustr(&cursor, u_shell,   &params->ShellInfo);
     pp_append_ustr(&cursor, u_runtime, &params->RuntimeData);
-    if (env_src) {
+    if (!env_snap.empty()) {
         params->Environment = cursor;
-        memcpy(cursor, env_src, env_bytes);
+        memcpy(cursor, env_snap.data(), env_bytes);
     }
     cleanup_tmp();
     if (!(flags & PP_FLAG_NORMALIZED)) tt_RtlDeNormalizeProcessParams(params);

@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -1230,7 +1230,7 @@ struct FwState {
     std::u16string make_reg_id_locked()
     {
         uint8_t b[16] = {};
-        if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b) {
+        if (!tt_getrandom_full(b, sizeof b, 0)) {
             uint64_t a = next_id++ * 0x9E3779B97F4A7C15ULL;
             uint64_t c = (uintptr_t)this ^ (a >> 17);
             memcpy(b, &a, 8);

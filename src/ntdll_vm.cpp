@@ -1079,14 +1079,16 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
 {
     /* KnownDlls sections are read/execute only on Windows; reject ACCESS_SYSTEM_SECURITY, reserved bits,
      * and any explicit disallowed rights even when combined with MAXIMUM_ALLOWED. */
-    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
     if ((access & 0x001FFFFFu) & ~0x001F001Fu) return ST_ACCESS_DENIED;
     DWORD explicit_req = tt_section_access(access & ~0x02000000u);
-    if (!explicit_req && !(access & 0x02000000u)) return ST_ACCESS_DENIED;
+    if (!explicit_req && !(access & (0x02000000u | 0x01000000u))) return ST_ACCESS_DENIED;
     if (explicit_req & ~allowed) return ST_ACCESS_DENIED;
-    DWORD granted = ((access & 0x02000000u) ? allowed : explicit_req) | 0x00800000u /* TT_ACCESS_TRACKED */;
+    DWORD granted = ((access & 0x02000000u) ? allowed : explicit_req) | (access & 0x01000000u) | 0x00800000u /* TT_ACCESS_TRACKED */;
 
     std::string lname = dll;
     if (lname.size() > 4 && !strcasecmp(lname.c_str() + lname.size() - 4, ".dll")) lname.resize(lname.size() - 4);

@@ -758,12 +758,13 @@ static bool is_known_core_dll(const char *lname)
     return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
            !strcmp(lname, "msvcrt") || !strcmp(lname, "advapi32");
 }
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
 static inline HMODULE peb_image_base(void)
 {
-    if (tt_thread_has_teb()) {
-        uint8_t *peb = *(uint8_t *volatile *)(tt_teb() + TEB_Peb);
-        if (peb) return *(HMODULE volatile *)(peb + PEB_ImageBaseAddress);
-    }
+    uint8_t *peb = tt_thread_has_teb_ms() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    void *img = nullptr;
+    if (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img))
+        return (HMODULE)img;
     return tt_main_module ? (HMODULE)tt_main_module->base : NULL;
 }
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL, const char *api = NULL)

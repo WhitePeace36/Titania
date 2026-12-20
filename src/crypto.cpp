@@ -34,7 +34,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/random.h>
+#include "util/random.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <string>
@@ -2655,7 +2655,7 @@ bool mem_crypt_scope_key(ULONG flags, mem_crypt_key &k)
     struct proc_key { mem_crypt_key k; bool ok; };
     static const proc_key same_proc = [] {
         proc_key r{};
-        r.ok = (getrandom(r.k.key, sizeof r.k.key, 0) == (ssize_t)sizeof r.k.key || RAND_bytes(r.k.key, (int)sizeof r.k.key) == 1) &&
+        r.ok = (tt_getrandom_full(r.k.key, sizeof r.k.key, 0) || RAND_bytes(r.k.key, (int)sizeof r.k.key) == 1) &&
                mem_crypt_subkeys(r.k);
         return r;
     }();

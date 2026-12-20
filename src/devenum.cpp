@@ -7041,6 +7041,7 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
         break;
     }
     case 1: {
+        if (tt_is_pseudo_handle(f->u.hTarget)) { delete n; return CR_INVALID_DATA; }
         tt::Ref o = tt::handle(f->u.hTarget, 0);
         n->dev = o ? tt_hid_handle_dev(o.get()) : -1;
         n->xjoy = o ? tt_xusb_handle_joy(o.get()) : -1;

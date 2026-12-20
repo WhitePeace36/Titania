@@ -325,7 +325,7 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
 
 /* SET on a directory replaces it (rmdir + rename, a short window another name can take): other handles to it keep the
  * removed directory, where Windows keeps one object that gains the reparse attribute */
-NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
+NTSTATUS set_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
 {
     const uint8_t *b = (const uint8_t *)in;
     if (!b || inl < 8) return ST_DATA_INVALID;
@@ -337,7 +337,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     } else {
         if (inl < 24 || rd16(b + 4) + 24u != inl) return ST_DATA_INVALID;
     }
-    if (o->u.file.access && !(o->u.file.access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
+    if (access && !(access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
     if (o->u.file.link == TT_FILE_VIA_LINK) return ST_ACCESS_DENIED_;   /* the target behind a link: never changed through it */
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
@@ -394,7 +394,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }
 
-NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
+NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
 {
     const uint8_t *b = (const uint8_t *)in;
     if (!b || !inl) return ST_INVALID_BUFFER_SIZE;
@@ -414,13 +414,13 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
         }
         if (rd32(existing.data()) != tag || memcmp(existing.data() + 8, b + 8, 16) != 0)
             return ST_TAG_MISMATCH;
-        if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
+        if (access && !(access & (2 | 0x100))) return ST_ACCESS_DENIED_;
         raw_reparse_del(ls.st_dev, ls.st_ino);
         return ST_OK;
     }
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_TAG_MISMATCH;
-    if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
+    if (access && !(access & (2 | 0x100))) return ST_ACCESS_DENIED_;
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
     ULONG made = tt_link_mark_get(path.c_str(), &ls, nullptr);
@@ -499,10 +499,11 @@ bool tt_reparse_dev_target(const char *unix_path, std::string &dev_out)
 }
 
 /* the reparse FSCTLs on a file handle (DeviceIoControl, NtFsControlFile); false: not one of them */
-bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret)
+bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret, DWORD handle_access)
 {
     if (code != FSCTL_GET && code != FSCTL_SET && code != FSCTL_DELETE) return false;
     *ret = 0;
+    DWORD eff_acc = handle_access ? handle_access : (o->type == TT_OBJ_FILE ? o->u.file.access : 0);
     struct stat fs;
     if (o->type == TT_OBJ_FILE && o->u.file.pipe)
         *st = ST_NOT_SUPPORTED;
@@ -512,8 +513,8 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)))
         *st = (NTSTATUS)0xC0000005;   /* a program's bad buffer: STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), never a fault here */
     else if (code == FSCTL_GET) *st = get_reparse(o, inl, out, outl, ret);
-    else if (code == FSCTL_SET) *st = set_reparse(o, in, inl);
-    else *st = delete_reparse(o, in, inl);
+    else if (code == FSCTL_SET) *st = set_reparse(o, eff_acc, in, inl);
+    else *st = delete_reparse(o, eff_acc, in, inl);
     if (*st) {
         tt::Malloc<char> fp(o->type == TT_OBJ_FILE ? tt_file_path_dup(o) : nullptr);
         TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, fp ? fp.get() : "?", (unsigned)*st);

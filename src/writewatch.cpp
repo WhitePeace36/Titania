@@ -214,7 +214,8 @@ void tt_write_watch_on_protect(void *addr, size_t size)
         s.start = at; s.end = e;
         s.vec = (uintptr_t)out; s.vec_len = 64;
         s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
-        long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
+        long n;
+        do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
         if (n < 0) break;
         for (long i = 0; i < n; i++) {
             if (!ensure_latched_locked(w)) return;
@@ -303,7 +304,8 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
             s.vec = (uintptr_t)out.data(); s.vec_len = out.size();
             s.max_pages = max_out - got;
             s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
-            long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
+            long n;
+            do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
             if (n < 0) return ST_BAD_PARAM;
             for (long i = 0; i < n; i++)
                 for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000) {

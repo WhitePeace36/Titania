@@ -2149,6 +2149,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         if (void *fn = tt_ntdll_hooked(&s_ntfsctl, "NtFsControlFile"))
             return fsctl_via_nt(fn, h, c, i, in, o, on, r, ov);
     }
+    if (tt_is_pseudo_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::Ref f = tt::handle(h, 0);
     if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -2210,9 +2211,9 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         if (plain && c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
+        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret, DWORD handle_access);
         NTSTATUS st; ULONG n;
-        if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
+        if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n, eff_acc)) {
             if (!st) return done(n);
             if (((ULONG)st >> 30) != 3) {   /* a warning reports its count and completes OVERLAPPED, an error leaves *r */
                 if (r) *r = n;
@@ -2394,7 +2395,7 @@ static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
  * (tt_mic_denied, as access_check in security_access.cpp; mapping: Wine server/process.c, Windows' PsProcessType),
  * so it keeps TERMINATE, QUERY/SET_LIMITED_INFORMATION, SYNCHRONIZE, READ_CONTROL and the standard rights. The target's level is the one we started it with (a child of ours), else what its broker says of
  * itself; asked only when the caller is not the full administrator (tt_access_limited). */
-static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD gw, DWORD gx)
+static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD gw, DWORD gx, DWORD explicit_rights = 0)
 {
     if (!tt_access_limited() || pid == getpid()) return true;
     DWORD me = tt_caller_il(), target = 0;
@@ -2405,16 +2406,28 @@ static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD 
     }
     if (target <= me) return true;
     const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, gr, gw, gx);
-    if (max) { *rights = low_ok | (*rights & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
+    if (max) {
+        if ((explicit_rights & 0x001FFFFFu) & ~low_ok) return false;
+        *rights = low_ok | (*rights & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED;
+        return true;   /* MAXIMUM_ALLOWED: what the label leaves, once explicit bits pass MIC */
+    }
     return *rights && !(*rights & ~(low_ok | 0x01000000u | TT_PROCESS_ACCESS_TRACKED));
+}
+bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights)
+{
+    return open_mic_common(pid, rights, max, TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE, explicit_rights);
 }
 bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
 {
-    return open_mic_common(pid, rights, max, TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE);
+    return tt_open_process_mic(pid, rights, max, 0);
+}
+bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights)
+{
+    return open_mic_common(pid, rights, max, 0x00020048u, 0x00020437u, 0x00121800u, explicit_rights);
 }
 bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max)
 {
-    return open_mic_common(pid, rights, max, 0x00020048u, 0x00020437u, 0x00121800u);
+    return tt_open_thread_mic(pid, rights, max, 0);
 }
 static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
 {
@@ -2434,18 +2447,38 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return fail();
     }
+    if (a & 0x0CE00000u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
     DWORD rights = tt_process_rights(a);
     if (a & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
     const bool max = (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0;
+    DWORD exp_rights = 0;
+    if (max) {
+        DWORD non_max = a & ~0x02000000u;
+        exp_rights = non_max & 0x001FFFFFu;
+        if (non_max & 0x80000000u) exp_rights |= TT_PROCESS_GENERIC_READ;
+        if (non_max & 0x40000000u) exp_rights |= TT_PROCESS_GENERIC_WRITE;
+        if (non_max & 0x20000000u) exp_rights |= TT_PROCESS_GENERIC_EXECUTE;
+        if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
+    }
     if (rights == TT_PROCESS_ACCESS_TRACKED) {   /* no right asked for: refused, when there is such a process (one that has ended too, while a handle keeps it) */
         HANDLE h = tt_spawn_open_access(pid, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | TT_PROCESS_ACCESS_TRACKED);
         if (h) { tt_handle_close(h); tt_set_last_error(ERROR_ACCESS_DENIED); }
         return fail();
     }
-    if (tt_access_limited() && tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
+    tt_scope scope = tt_process_scope(pid);
+    if (tt_access_limited() && scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max, exp_rights)) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
     /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
-    HANDLE h = tt_spawn_open_access(pid, rights, max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS)));
+    bool pass_max = scope == TT_SCOPE_HOST ? (max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) : max;
+    HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
     if (!h) return fail();   /* the last error is set */
+    if (max && exp_rights) {
+        DWORD got = tt_handle_access(h);
+        if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
+            tt_handle_close(h);
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return fail();
+        }
+    }
     if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }

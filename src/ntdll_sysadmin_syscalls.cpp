@@ -1345,6 +1345,8 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     if ((st = check_proc_handle(proc))) return st;
 
     auto *sc = new (std::nothrow) StateChangeObj();
@@ -1355,7 +1357,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.kind = KIND_PROC_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;
@@ -1392,6 +1394,8 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
     if ((st = check_thr_handle(thr))) return st;
 
     auto *sc = new (std::nothrow) StateChangeObj();
@@ -1402,7 +1406,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.kind = KIND_THR_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;
@@ -1439,6 +1443,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     std::u16string name;
     if (!probe_opt_oa_name(oa, &name, &st)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
 
     pthread_mutex_lock(&g_cpu_part_mu);
     g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
@@ -1465,7 +1471,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     if (!holder) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     if (!name.empty()) g_cpu_parts.push_back({ name, cp });
     pthread_mutex_unlock(&g_cpu_part_mu);
@@ -1492,8 +1498,8 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (!found) return ST_OBJECT_PATH_NOT_FOUND;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
-    DWORD mapped = map_rw_access(access);
-    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
+    if (mapped == 0x00800000u || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
     o->u.custom.kind = KIND_CPU_PARTITION;
