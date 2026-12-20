@@ -159,6 +159,9 @@ pthread_mutex_t g_bind_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_bind_cv = PTHREAD_COND_INITIALIZER;
 std::unordered_set<void *> g_live_bindings, g_live_cctx;
 void *binding_publish(Binding *b) { tt::ScopedLock l(g_bind_lock); g_live_bindings.insert(b); return b; }
+extern "C" {
+void tt_rpcrt4_ext_binding_freed(void *binding);
+}
 void binding_release(Binding *b)
 {
     if (!b) return;
@@ -169,7 +172,10 @@ void binding_release(Binding *b)
         if (del) g_live_bindings.erase(b);
         else if (b->server && b->refs == 1) pthread_cond_broadcast(&g_bind_cv);
     }
-    if (del) delete b;
+    if (del) {
+        tt_rpcrt4_ext_binding_freed(b);
+        delete b;
+    }
 }
 /* a reference to a live binding for the scope of a call */
 struct BindingRef {
@@ -204,7 +210,10 @@ bool binding_free_handle(void *h)
         del = !--b->refs;
         if (del) g_live_bindings.erase(b);
     }
-    if (del) delete b;
+    if (del) {
+        tt_rpcrt4_ext_binding_freed(b);
+        delete b;
+    }
     return true;
 }
 
@@ -421,7 +430,15 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     /* the call's binding is a handle while the call runs; its frame unwinds only once no other thread holds it */
     struct Published {
         Binding *b;
-        ~Published() { tt::ScopedLock l(g_bind_lock); g_live_bindings.erase(b); while (b->refs > 1) pthread_cond_wait(&g_bind_cv, &g_bind_lock); }
+        ~Published()
+        {
+            {
+                tt::ScopedLock l(g_bind_lock);
+                g_live_bindings.erase(b);
+                while (b->refs > 1) pthread_cond_wait(&g_bind_cv, &g_bind_lock);
+            }
+            tt_rpcrt4_ext_binding_freed(b);
+        }
     } published{ (Binding *)binding_publish(&call.binding) };
     if (!itf) st = RPC_S_UNKNOWN_IF;
     else if (!live) st = RPC_S_SERVER_TOO_BUSY;

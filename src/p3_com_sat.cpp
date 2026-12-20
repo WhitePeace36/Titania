@@ -280,6 +280,7 @@ enum : LONG {
     OLE_ERROR_MEMORY       = 3,
     OLE_ERROR_GENERIC      = 1,
     OLE_ERROR_PROTOCOL     = 4,
+    OLE_ERROR_STREAM       = 5,
     OLE_ERROR_CLIPBOARD    = 21,
     OLE_ERROR_NOT_OPEN     = 13,
     OLE_ERROR_NOT_LINK     = 24,
@@ -533,10 +534,33 @@ static WINAPI LONG tt_olecli_OleCreateFromFile(const char *pszProtocol, void *pC
     return OLE_OK;
 }
 
-static WINAPI HRESULT tt_olecli_OleLoadFromStream(void *pStm, const GUID *iid, void **ppvObj)
+/* OLE 1.0 OleLoadFromStream(LPOLESTREAM, LPCSTR, LPOLECLIENT, LHCLIENTDOC, LPCSTR, LPOLEOBJECT *) */
+static WINAPI LONG tt_olecli_OleLoadFromStream(void *lpStream, const char *lpszProtocol, void *lpClient,
+                                               LONG_PTR lhClientDoc, const char *lpszObjName, void **ppObj)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, void **)>("ole32", "OleLoadFromStream");
-    return fn ? fn(pStm, iid, ppvObj) : E_NOTIMPL;
+    (void)lpClient;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    if (!lpStream || !tt_mem_readable(lpStream, sizeof(void *))) return OLE_ERROR_STREAM;
+    std::string proto, name;
+    if (!olecli_read_cstr(lpszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (lpszObjName && !olecli_read_cstr(lpszObjName, name)) return OLE_ERROR_NAME;
+    OleCliObj *obj = new (std::nothrow) OleCliObj();
+    if (!obj) return OLE_ERROR_MEMORY;
+    obj->lpvtbl = &g_olecli_vtbl;
+    obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
+    obj->lh_doc = lhClientDoc;
+    obj->name = std::move(name);
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (g_olecli_docs.find(lhClientDoc) == g_olecli_docs.end()) {
+            delete obj;
+            return OLE_ERROR_HANDLE;
+        }
+        g_olecli_objs.insert(obj);
+    }
+    *ppObj = obj;
+    return OLE_OK;
 }
 
 /* OLE 1.0 OleSaveToStream(LPOLEOBJECT, LPOLESTREAM), distinct from ole32's OLE 2.0 OleSaveToStream */
@@ -1680,30 +1704,39 @@ static bool wcs_eq_ascii(const WCHAR *w, const char *a)
     return *w == 0 && *a == 0;
 }
 
+/* Canonical Windows 11 24H2 (10.0.26100) WinRT API contract table (shared with winrt_classes_ext.cpp) */
+static constexpr struct { const char *contract; uint16_t max_major; uint16_t max_minor; } kWinrtApiContracts[] = {
+    { "Windows.Foundation.UniversalApiContract", 19, 0 },
+    { "Windows.Foundation.FoundationContract", 4, 0 },
+    { "Windows.ApplicationModel.FullTrustAppContract", 2, 0 },
+    { "Windows.ApplicationModel.Calls.CallsPhoneContract", 6, 0 },
+    { "Windows.ApplicationModel.StartupTaskContract", 3, 0 },
+    { "Windows.Gaming.XboxLive.StorageApiContract", 1, 0 },
+    { "Windows.Networking.Connectivity.WwanContract", 2, 0 },
+    { "Windows.Services.Store.StoreContract", 4, 0 },
+    { "Windows.System.Profile.SystemManufacturers.SystemManufacturersContract", 3, 0 },
+    { "Windows.Security.Isolation.IsolatedWindowsEnvironmentContract", 1, 0 },
+    { "Windows.UI.Core.CoreWindowDialogsContract", 1, 0 },
+    { "Windows.Devices.Printers.PrintersContract", 1, 0 },
+};
+
+extern "C" {
+bool tt_winrt_check_api_contract_a(const char *name, uint16_t major, uint16_t minor)
+{
+    if (!name) return false;
+    for (const auto &k : kWinrtApiContracts) {
+        if (strcmp(name, k.contract) == 0)
+            return major < k.max_major || (major == k.max_major && minor <= k.max_minor);
+    }
+    return false;
+}
+}
+
+static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majorVersion, uint16_t minorVersion, BOOL *present);
+
 static WINAPI HRESULT tt_RoIsApiContractMajorVersionPresent(const WCHAR *name, uint16_t majorVersion, BOOL *present)
 {
-    if (!name || !present) return E_INVALIDARG;
-    *present = FALSE;
-    /* Known Windows 10 22H2 (19045) WinRT API contracts */
-    static const struct { const char *contract; uint16_t max_major; } known[] = {
-        { "Windows.Foundation.UniversalApiContract", 15 },
-        { "Windows.Foundation.FoundationContract", 4 },
-        { "Windows.ApplicationModel.FullTrustAppContract", 2 },
-        { "Windows.ApplicationModel.Calls.CallsPhoneContract", 6 },
-        { "Windows.ApplicationModel.StartupTaskContract", 3 },
-        { "Windows.Gaming.XboxLive.StorageApiContract", 1 },
-        { "Windows.Networking.Connectivity.WwanContract", 2 },
-        { "Windows.Services.Store.StoreContract", 4 },
-        { "Windows.System.Profile.SystemManufacturers.SystemManufacturersContract", 3 },
-        { "Windows.UI.Core.CoreWindowDialogsContract", 1 },
-    };
-    for (const auto &k : known) {
-        if (wcs_eq_ascii(name, k.contract)) {
-            *present = (majorVersion <= k.max_major) ? TRUE : FALSE;
-            return S_OK;
-        }
-    }
-    return S_OK;
+    return tt_RoIsApiContractPresent(name, majorVersion, 0, present);
 }
 
 /* Recursive-descent parser for WinRT parameterized type names:
@@ -1946,19 +1979,7 @@ static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majo
     size_t nlen = 0;
     if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen == 0 || nlen >= 512) return E_INVALIDARG;
     *present = FALSE;
-    static const struct { const char *contract; uint16_t max_major; uint16_t max_minor; } known[] = {
-        { "Windows.Foundation.UniversalApiContract", 15, 0 },
-        { "Windows.Foundation.FoundationContract", 4, 0 },
-        { "Windows.ApplicationModel.FullTrustAppContract", 2, 0 },
-        { "Windows.ApplicationModel.Calls.CallsPhoneContract", 6, 0 },
-        { "Windows.ApplicationModel.StartupTaskContract", 3, 0 },
-        { "Windows.Gaming.XboxLive.StorageApiContract", 1, 0 },
-        { "Windows.Networking.Connectivity.WwanContract", 2, 0 },
-        { "Windows.Services.Store.StoreContract", 4, 0 },
-        { "Windows.System.Profile.SystemManufacturers.SystemManufacturersContract", 3, 0 },
-        { "Windows.UI.Core.CoreWindowDialogsContract", 1, 0 },
-    };
-    for (const auto &k : known) {
+    for (const auto &k : kWinrtApiContracts) {
         if (wcs_eq_ascii(name, k.contract)) {
             if (majorVersion < k.max_major || (majorVersion == k.max_major && minorVersion <= k.max_minor))
                 *present = TRUE;

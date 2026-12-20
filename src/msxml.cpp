@@ -16,6 +16,7 @@
 #include "com_server.h"
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
+#include "util/filetime.h"
 #include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -5153,20 +5154,14 @@ static bool xml_date_value(const std::string &s, const std::string &dt, double *
         if (!sign || !num(2, &th) || !lit(':') || !num(2, &tm) || th > 14 || tm > 59) return false;
         tz_sec = sign * (th * 3600 + tm * 60);
     }
-    static const int mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (i != s.size() || mo < 1 || mo > 12 || d < 1 || d > mdays[mo - 1] || h > 23 || mi > 59 || sec > 59) return false;
-    if (mo == 2 && d == 29 && !(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) return false;
-    /* days from 1899-12-30 (days-from-civil) */
-    auto days = [](int yy, int mm, int dd) {
-        yy -= mm <= 2;
-        long era = (yy >= 0 ? yy : yy - 399) / 400;
-        long yoe = yy - era * 400, doy = (153 * (mm + (mm > 2 ? -3 : 9)) + 2) / 5 + dd - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        return era * 146097 + doe;
-    };
+    if (i != s.size() || mo < 1 || mo > 12 || d < 1 || d > tt_days_in_month(y, mo) || h > 23 || mi > 59 || sec > 59) return false;
     (void)frac;
-    double day = (double)(days(y, mo, d) - days(1899, 12, 30));
-    double t = (h * 3600 + mi * 60 + sec + tz_sec) / 86400.0;
-    *out = day >= 0 ? day + t : day - t;   /* VT_DATE: the fraction counts away from day 0 */
+    int64_t day_i = tt_days_from_civil(y, mo, d) - tt_days_from_civil(1899, 12, 30);
+    int64_t total_sec = (int64_t)h * 3600 + (int64_t)mi * 60 + sec + tz_sec;
+    while (total_sec < 0) { total_sec += 86400; day_i -= 1; }
+    while (total_sec >= 86400) { total_sec -= 86400; day_i += 1; }
+    double t = (double)total_sec / 86400.0;
+    *out = day_i >= 0 ? (double)day_i + t : (double)day_i - t;   /* VT_DATE: fraction in [0, 1) counts away from 0 */
     return true;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)

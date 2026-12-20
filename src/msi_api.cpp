@@ -55,15 +55,14 @@ UINT handle_close_all()
     return (UINT)all.size();
 }
 
-/* MsiGetLastErrorRecord: per thread */
-static __thread Record *last_error_rec;
+/* MsiGetLastErrorRecord: per thread (RAII so exiting threads release the Record) */
+static thread_local Ptr<Record> last_error_rec;
 void set_last_error_record(int code, const std::vector<ustr> &args)
 {
-    if (last_error_rec) last_error_rec->release();
-    Record *r = new Record(args.size() + 1);
+    Ptr<Record> r(new Record(args.size() + 1));
     r->f[1] = Field::of(code);
     for (size_t i = 0; i < args.size(); i++) r->f[i + 2] = Field::of(args[i]);
-    last_error_rec = r;
+    last_error_rec = std::move(r);
 }
 
 } // namespace msi
@@ -81,9 +80,8 @@ static WINAPI UINT tt_MsiCloseAllHandles(void) { return handle_close_all(); }
 static WINAPI DWORD tt_MsiGetLastErrorRecord(void)
 {
     if (!last_error_rec) return 0;
-    DWORD h = handle_new(last_error_rec);
-    last_error_rec->release();
-    last_error_rec = nullptr;
+    DWORD h = handle_new(last_error_rec.get());
+    last_error_rec = Ptr<Record>();
     return h;
 }
 

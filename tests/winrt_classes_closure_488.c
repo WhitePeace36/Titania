@@ -696,7 +696,8 @@ static void test_api_information(void)
         CHECK(ai->v->IsApiContractPresentByMajor(ai, uac, 10, &yes) == S_OK && yes == 1, "UniversalApiContract 10");
         CHECK(ai->v->IsApiContractPresentByMajor(ai, uac, 99, &yes) == S_OK && yes == 0, "UniversalApiContract 99");
         CHECK(ai->v->IsApiContractPresentByMajorAndMinor(ai, uac, 15, 0, &yes) == S_OK && yes == 1, "UniversalApiContract 15.0");
-        CHECK(ai->v->IsApiContractPresentByMajorAndMinor(ai, uac, 15, 1, &yes) == S_OK && yes == 0, "UniversalApiContract 15.1");
+        CHECK(ai->v->IsApiContractPresentByMajorAndMinor(ai, uac, 19, 0, &yes) == S_OK && yes == 1, "UniversalApiContract 19.0");
+        CHECK(ai->v->IsApiContractPresentByMajorAndMinor(ai, uac, 19, 1, &yes) == S_OK && yes == 0, "UniversalApiContract 19.1");
         CHECK(ai->v->IsTypePresent(ai, t1, NULL) == E_POINTER, "ApiInformation NULL out");
 
         fn_WindowsDeleteString(t1); fn_WindowsDeleteString(t2);

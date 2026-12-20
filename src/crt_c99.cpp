@@ -259,10 +259,12 @@ int raw_byte()
 }
 void put_utf8(unsigned cp)
 {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
     char b[4]; int k;
-    if (cp < 0x80) { b[0] = (char)cp; k = 1; }
-    else if (cp < 0x800) { b[0] = (char)(0xC0 | cp >> 6); b[1] = (char)(0x80 | (cp & 0x3F)); k = 2; }
-    else { b[0] = (char)(0xE0 | cp >> 12); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); k = 3; }
+    if (cp < 0x80u) { b[0] = (char)cp; k = 1; }
+    else if (cp < 0x800u) { b[0] = (char)(0xC0u | (cp >> 6)); b[1] = (char)(0x80u | (cp & 0x3Fu)); k = 2; }
+    else if (cp < 0x10000u) { b[0] = (char)(0xE0u | (cp >> 12)); b[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); b[2] = (char)(0x80u | (cp & 0x3Fu)); k = 3; }
+    else { b[0] = (char)(0xF0u | (cp >> 18)); b[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu)); b[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); b[3] = (char)(0x80u | (cp & 0x3Fu)); k = 4; }
     ssize_t w;
     do { w = write(con_out(), b, (size_t)k); } while (w < 0 && errno == EINTR);
 }

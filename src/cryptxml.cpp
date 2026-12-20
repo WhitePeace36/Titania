@@ -18,6 +18,8 @@
 #include "titania.h"
 #include "com.h"
 #include "util/base64.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -1885,32 +1887,9 @@ bool select_xml_encoding(const CRYPT_XML_BLOB_ &blob, const char *&out_enc)
 
 bool read_wstr_u8(const WCHAR *ws, std::string &out, size_t max_chars = 8192)
 {
-    out.clear();
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, max_chars, &len) || len >= max_chars) return false;
-    std::vector<WCHAR> tmp(len);
-    if (len) memcpy(tmp.data(), ws, len * sizeof(WCHAR));
-    for (size_t i = 0; i < len; i++) {
-        uint32_t cp = tmp[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len && tmp[i + 1] >= 0xDC00 && tmp[i + 1] <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (tmp[++i] - 0xDC00));
-        }
-        if (cp < 0x80) out.push_back((char)cp);
-        else if (cp < 0x800) {
-            out.push_back((char)(0xC0 | (cp >> 6)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back((char)(0xE0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back((char)(0xF0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(ws, tmp, max_chars)) { out.clear(); return false; }
+    out = tt_u16_to_utf8(tmp);
     return true;
 }
 

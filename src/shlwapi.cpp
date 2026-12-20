@@ -614,6 +614,7 @@ struct Stream final : IStream_ {
      * Wine's hglobalstream.c tests), which reads nothing once its handle is gone */
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
+        if (got && !tt_mem_writable(got, sizeof(*got))) return (HRESULT)0x80030009;
         if (!b && n) {
             tt::ScopedLock l(mb->m);
             if (mb->hg) return E_INVALIDARG;   /* HGLOBAL stream leaves *pcbRead untouched (Win11 26100) */
@@ -628,10 +629,17 @@ struct Stream final : IStream_ {
             is_hg = mb->hg != NULL;
             size_t sz = 0;
             BYTE *p = mb->lock(&sz);
-            if (p && pos < sz) { r = (ULONG)(sz - pos < n ? sz - pos : n); if (r) memcpy(b, p + pos, r); }
+            if (p && pos < sz) {
+                r = (ULONG)(sz - pos < n ? sz - pos : n);
+                if (r) {
+                    if (!tt_mem_writable(b, r)) { mb->unlock(p); return (HRESULT)0x80030009; }
+                    memcpy(b, p + pos, r);
+                    pos += r;
+                }
+            }
             mb->unlock(p);
         }
-        pos += r; if (got) *got = r;
+        if (got) *got = r;
         return r == 0 && n > 0 && !is_hg ? S_FALSE : S_OK;
     }
     /* nothing is written for a zero-length write, but an HGLOBAL stream grows to a seek position past its end
@@ -639,16 +647,17 @@ struct Stream final : IStream_ {
      * nothing written */
     HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
+        if (put_ && !tt_mem_writable(put_, sizeof(*put_))) return (HRESULT)0x80030009;
         if (put_) *put_ = 0;
         if (!n) {
             tt::ScopedLock l(mb->m);
             return mb->hg && pos > mb->len() && !mb->resize(pos) ? E_OUTOFMEMORY : S_OK;
         }
-        if (!b) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
-        if (n > UINT64_MAX - pos) return E_OUTOFMEMORY;
+        if (!b || !tt_mem_readable(b, n)) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
         bool is_hg = false;
         {
             tt::ScopedLock l(mb->m);
+            if (n > UINT64_MAX - pos) return E_OUTOFMEMORY;
             is_hg = mb->hg != NULL;
             if (pos + n > mb->len() && !mb->resize(pos + n)) return E_OUTOFMEMORY;
             size_t sz = 0;
@@ -661,39 +670,51 @@ struct Stream final : IStream_ {
                 if (!p || pos + n > sz) { mb->unlock(p); return E_OUTOFMEMORY; }
             }
             memcpy(p + pos, b, n);
+            pos += n;
             mb->unlock(p);
         }
         if (is_hg) tt_set_last_error(0);
-        pos += n; if (put_) *put_ = n;
+        if (put_) *put_ = n;
         return S_OK;
     }
     uint64_t size() { tt::ScopedLock l(mb->m); return mb->len(); }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
-        bool is_hg;
-        { tt::ScopedLock l(mb->m); is_hg = mb->hg != NULL; }
-        if (is_hg) {
-            /* HGLOBAL streams are 32-bit: the high parts are ignored and a backward move past the
-             * start fails with the position unchanged (Windows; Wine's hglobalstream.c tests) */
-            HRESULT hr = (HRESULT)0x80030019;   /* STG_E_SEEKERROR */
-            if (origin <= 2) {
-                uint32_t p = origin == 0 ? 0u : origin == 1 ? (uint32_t)pos : (uint32_t)size();
-                uint32_t mv = (uint32_t)off;
-                p += mv;
-                if (!(mv >= 0x80000000u && p >= mv)) { pos = p; hr = S_OK; }
+        if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return (HRESULT)0x80030009;
+        uint64_t out_pos = 0;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(mb->m);
+            if (mb->hg != NULL) {
+                /* HGLOBAL streams are 32-bit: the high parts are ignored and a backward move past the
+                 * start fails with the position unchanged (Windows; Wine's hglobalstream.c tests) */
+                hr = (HRESULT)0x80030019;   /* STG_E_SEEKERROR */
+                if (origin <= 2) {
+                    uint32_t p = origin == 0 ? 0u : origin == 1 ? (uint32_t)pos : (uint32_t)mb->len();
+                    uint32_t mv = (uint32_t)off;
+                    p += mv;
+                    if (!(mv >= 0x80000000u && p >= mv)) { pos = p; hr = S_OK; }
+                }
+                out_pos = pos;
+            } else {
+                if (origin > 2) return (HRESULT)0x80030057;   /* STG_E_INVALIDPARAMETER */
+                uint64_t base = origin == 0 ? 0ULL : origin == 1 ? pos : mb->len();
+                uint64_t np = 0;
+                if (off < 0) {
+                    uint64_t neg = 0ULL - (uint64_t)off;
+                    if (neg > base) return (HRESULT)0x80030001;   /* STG_E_INVALIDFUNCTION */
+                    np = base - neg;
+                } else {
+                    np = base + (uint64_t)off;
+                }
+                /* SHCreateMemStream positions are 32-bit: the high part is cut off (Windows; a 32-bit caller's
+                 * "-sizeof(x)" offset arrives as +4G-n and must land n bytes back; bug: it seeked 4 GB ahead) */
+                pos = (uint32_t)np;
+                out_pos = pos;
             }
-            if (newpos) *newpos = pos;
-            return hr;
         }
-        int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
-        if (base < 0) return (HRESULT)0x80030057;   /* STG_E_INVALIDPARAMETER */
-        if (base + off < 0) return (HRESULT)0x80030001;   /* STG_E_INVALIDFUNCTION */
-        pos = (uint64_t)(base + off);
-        /* SHCreateMemStream positions are 32-bit: the high part is cut off (Windows; a 32-bit caller's
-         * "-sizeof(x)" offset arrives as +4G-n and must land n bytes back; bug: it seeked 4 GB ahead) */
-        pos = (uint32_t)pos;
-        if (newpos) *newpos = pos;
-        return S_OK;
+        if (newpos) *newpos = out_pos;
+        return hr;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
     {
@@ -703,6 +724,8 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
+        if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
+            return (HRESULT)0x80030009;
         {
             tt::ScopedLock l(mb->m);
             if (mb->hg && (!n || pos >= mb->len())) {
@@ -732,7 +755,7 @@ struct Stream final : IStream_ {
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) override
     {
-        if (!st) return E_INVALIDARG;
+        if (!st || !tt_mem_writable(st, sizeof *st)) return E_INVALIDARG;
         memset(st, 0, sizeof *st);
         st->type = 2 /* STGTY_STREAM */; st->cbSize = size();
         if (!(flags & 1 /* STATFLAG_NONAME */) && !name.empty()) {
@@ -744,11 +767,12 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
         *out = NULL;
         Stream *c = new (std::nothrow) Stream(mb);
         if (!c) return E_OUTOFMEMORY;
-        c->pos = pos; c->name = name;
+        { tt::ScopedLock l(mb->m); c->pos = pos; }
+        c->name = name;
         __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
         *out = c;
         return S_OK;

@@ -4422,10 +4422,14 @@ static bool wvt_read_guest_wstr(const WCHAR *src, std::vector<WCHAR> &out, DWORD
     out.clear();
     if (!src) return true;
     constexpr size_t MAX_WVT_STR = 16u * 1024u * 1024u;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(src, MAX_WVT_STR, &len)) { err = E_ACCESS_VIOLATION; return false; }
-    if (len >= MAX_WVT_STR) { err = E_ASN1_LARGE; return false; }
-    out.assign(src, src + len);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(src, tmp, MAX_WVT_STR)) {
+        size_t len = 0;
+        err = (tt_safe_wcsnlen(src, MAX_WVT_STR, &len) && len >= MAX_WVT_STR) ? E_ASN1_LARGE : E_ACCESS_VIOLATION;
+        return false;
+    }
+    out.assign(reinterpret_cast<const WCHAR *>(tmp.data()),
+               reinterpret_cast<const WCHAR *>(tmp.data()) + tmp.size());
     return true;
 }
 

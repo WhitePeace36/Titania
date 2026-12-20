@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "com.h"
 
 #include <openssl/evp.h>
@@ -257,23 +258,12 @@ typedef std::u16string u16str;
 
 bool probe_astr(const char *s, std::string &out, size_t max_len = 32768)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
-    out.assign(s, n);
-    return true;
+    return tt_read_guest_astr(s, out, max_len);
 }
 
 bool probe_wstr(const WCHAR *s, u16str &out, size_t max_len = 32768)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_len, &n)) return false;
-    out.resize(n);
-    if (n) memcpy(&out[0], s, n * sizeof(WCHAR));
-    return true;
+    return tt_read_guest_wstr(s, out, max_len);
 }
 
 u16str u8_to_u16(const std::string &s)

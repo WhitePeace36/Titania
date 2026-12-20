@@ -2602,8 +2602,8 @@ static NTSTATUS etw_win32_to_ntstatus(ULONG e)
     case ERROR_SUCCESS:               return 0x00000000u;
     case ERROR_ACCESS_DENIED:         return 0xC0000022u;
     case ERROR_BAD_LENGTH:
-    case ERROR_INSUFFICIENT_BUFFER:
-    case ERROR_MORE_DATA:             return 0xC0000023u;
+    case ERROR_INSUFFICIENT_BUFFER:   return 0xC0000023u;
+    case ERROR_MORE_DATA:             return 0x80000005u; /* STATUS_BUFFER_OVERFLOW */
     case ERROR_ALREADY_EXISTS:        return 0xC0000035u;
     case ERROR_NOACCESS:              return 0xC0000005u;
     case ERROR_WMI_INSTANCE_NOT_FOUND:return 0xC0000295u;

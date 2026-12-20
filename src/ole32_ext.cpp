@@ -20,6 +20,7 @@
 #include "com_moniker.h"
 #include "orpc.h"
 #include "ndr.h"
+#include "util/base64.h"
 #include <new>
 #include <pthread.h>
 #include <string.h>
@@ -327,19 +328,7 @@ inline WCHAR *co_dup_w(const WCHAR *s)
 
 inline std::string b64_encode(const uint8_t *d, size_t n)
 {
-    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((n + 2) / 3) * 4);
-    for (size_t i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)d[i] << 16;
-        if (i + 1 < n) v |= (uint32_t)d[i + 1] << 8;
-        if (i + 2 < n) v |= (uint32_t)d[i + 2];
-        out.push_back(tbl[(v >> 18) & 63]);
-        out.push_back(tbl[(v >> 12) & 63]);
-        out.push_back(i + 1 < n ? tbl[(v >> 6) & 63] : '=');
-        out.push_back(i + 2 < n ? tbl[v & 63] : '=');
-    }
-    return out;
+    return tt_base64_encode(d, n);
 }
 
 /* Ref-counted wrappers so DataCache/DefaultHandler never call guest AddRef/Release while holding mutexes */
@@ -5543,13 +5532,17 @@ static WINAPI HRESULT tt_ComPs_NdrDllCanUnloadNow(void *pPSFactoryBuffer)
     auto fn = api<HRESULT (WINAPI *)(void *)>("rpcrt4", "NdrDllCanUnloadNow");
     return fn ? fn(pPSFactoryBuffer) : S_FALSE;
 }
-static WINAPI HRESULT tt_ComPs_NdrDllRegisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid)
+static WINAPI HRESULT tt_ComPs_NdrDllRegisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid,
+    const GUID **rgiidNoCallFrame, const GUID **rgiidNoMarshal)
 {
+    (void)rgiidNoCallFrame; (void)rgiidNoMarshal;
     auto fn = api<HRESULT (WINAPI *)(HMODULE, const void **, const GUID *)>("rpcrt4", "NdrDllRegisterProxy");
     return fn ? fn(hDll, pProxyFileList, pclsid) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_ComPs_NdrDllUnregisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid)
+static WINAPI HRESULT tt_ComPs_NdrDllUnregisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid,
+    const GUID **rgiidNoCallFrame, const GUID **rgiidNoMarshal)
 {
+    (void)rgiidNoCallFrame; (void)rgiidNoMarshal;
     auto fn = api<HRESULT (WINAPI *)(HMODULE, const void **, const GUID *)>("rpcrt4", "NdrDllUnregisterProxy");
     return fn ? fn(hDll, pProxyFileList, pclsid) : E_NOTIMPL;
 }
@@ -5576,17 +5569,19 @@ static WINAPI HANDLE tt_OleIconToCursorExt(HANDLE hinstExe, HANDLE hIcon)
     auto fn = api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("oleaut32", "OleIconToCursor");
     return fn ? fn(hinstExe, hIcon) : nullptr;
 }
-static WINAPI HRESULT tt_OleLoadPictureExt(void *lpstream, LONG lSize, BOOL fRunmode, const GUID *riid, void **lplpvObj)
+static WINAPI HRESULT tt_OleLoadPictureExt(void *lpstream, LONG lSize, BOOL fRunmode, const GUID *riid,
+    DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, void **lplpvObj)
 {
     if (lplpvObj && tt_mem_writable(lplpvObj, sizeof *lplpvObj)) *lplpvObj = nullptr;
-    auto fn = api<HRESULT (WINAPI *)(void *, LONG, BOOL, const GUID *, void **)>("oleaut32", "OleLoadPicture");
-    return fn ? fn(lpstream, lSize, fRunmode, riid, lplpvObj) : E_NOTIMPL;
+    auto fn = api<HRESULT (WINAPI *)(void *, LONG, BOOL, const GUID *, DWORD, DWORD, DWORD, void **)>("oleaut32", "OleLoadPictureEx");
+    return fn ? fn(lpstream, lSize, fRunmode, riid, xSizeDesired, ySizeDesired, dwFlags, lplpvObj) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_OleLoadPictureFileExt(PV_ varFileName, void **lplpdispPicture)
+static WINAPI HRESULT tt_OleLoadPictureFileExt(PV_ varFileName, DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags,
+    void **lplpdispPicture)
 {
     if (lplpdispPicture && tt_mem_writable(lplpdispPicture, sizeof *lplpdispPicture)) *lplpdispPicture = nullptr;
-    auto fn = api<HRESULT (WINAPI *)(PV_, void **)>("oleaut32", "OleLoadPictureFile");
-    return fn ? fn(varFileName, lplpdispPicture) : E_NOTIMPL;
+    auto fn = api<HRESULT (WINAPI *)(PV_, DWORD, DWORD, DWORD, void **)>("oleaut32", "OleLoadPictureFileEx");
+    return fn ? fn(varFileName, xSizeDesired, ySizeDesired, dwFlags, lplpdispPicture) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_OleLoadPicturePathExt(WCHAR *szURLorPath, tt::IUnknown *punkCaller, DWORD dwReserved,
     DWORD clrReserved, const GUID *riid, void **ppvRet)

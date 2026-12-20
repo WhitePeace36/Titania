@@ -253,16 +253,10 @@ static bool read_guest_wstr(const WCHAR *s, int len_chars, std::u16string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_chars == SQL_NTS_ || len_chars < 0) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(s, 65536, &n)) return false;
-        out.assign(reinterpret_cast<const char16_t *>(s), n);
-        return true;
-    }
+    if (len_chars == SQL_NTS_ || len_chars < 0)
+        return tt_read_guest_wstr(s, out, 65536, true);
     if (len_chars == 0) return true;
-    size_t bytes = static_cast<size_t>(len_chars) * sizeof(WCHAR);
-    if (!tt_probe_read(s, bytes)) return false;
-    out.assign(reinterpret_cast<const char16_t *>(s), static_cast<size_t>(len_chars));
+    if (!tt_read_guest_wstr_n(s, static_cast<size_t>(len_chars), out, 65536)) return false;
     /* Trim at embedded NUL if any */
     size_t nul = out.find(u'\0');
     if (nul != std::u16string::npos) out.resize(nul);
@@ -273,14 +267,10 @@ static bool read_guest_astr(const char *s, int len_bytes, std::string &out)
 {
     out.clear();
     if (!s) return true;
-    if (len_bytes == SQL_NTS_ || len_bytes < 0) {
-        size_t n = 0;
-        if (!tt_safe_strnlen(s, 1, 65536, &n)) return false;
-        out.assign(s, n);
-        return true;
-    }
+    if (len_bytes == SQL_NTS_ || len_bytes < 0)
+        return tt_read_guest_astr(s, out, 65536, true);
     if (len_bytes == 0) return true;
-    if (!tt_probe_read(s, static_cast<size_t>(len_bytes))) return false;
+    if (static_cast<size_t>(len_bytes) > 65536u || !tt_mem_readable(s, static_cast<size_t>(len_bytes))) return false;
     out.assign(s, static_cast<size_t>(len_bytes));
     size_t nul = out.find('\0');
     if (nul != std::string::npos) out.resize(nul);

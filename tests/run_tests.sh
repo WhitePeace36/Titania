@@ -3008,6 +3008,7 @@ run "wave_1354_arc_imm_apc_final (Wave 1354: ARC-1 Vk/KMT km+sync bundling, ARC-
 run "wave_1361_xproc_section_sd (Wave 1361: preserve object SD across CreateProcess/hbroker mapping/IOCP/Job export and named sections — Battle.net CEF hotfix)" "WAVE_1361_XPROC_SECTION_SD OK" ../titania wave_1361_xproc_section_sd.exe
 run "wave_1362_bo4_isdebuggerpresent (Wave 1362: Win11 IsDebuggerPresent returns raw zero-extended PEB.BeingDebugged byte — BO4 hotfix)" "WAVE_1362_BO4_ISDEBUGGERPRESENT OK" ../titania wave_1362_bo4_isdebuggerpresent.exe
 run "wave_1356_hunt1_net_pipe_reg (Wave 1356: Hunt-1 ws2 Dekker/AcceptEx, pipe Dekker/suspend, winhttp WS send serializer, registry rwlock/RegGetValue, services flock EINTR, crypto 64-shard rwlocks, crypt_keys PFX/date hardening, msxml_http unlock)" "WAVE_1356_HUNT1_NET_PIPE_REG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1356_hunt1_net_pipe_reg.exe
+run "wave_1360_hunt1_safety_unify_abi (Wave 1360: Hunt-1 shlwapi/setupapi memory safety, i386 COM/OLE/RPC ABI, WinRT contract v19, util guest_probe/str_conv/pe_view/filetime/guid/base64 unification, ETW STATUS_BUFFER_OVERFLOW)" "WAVE_1360_HUNT1_SAFETY_UNIFY_ABI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1360_hunt1_safety_unify_abi.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

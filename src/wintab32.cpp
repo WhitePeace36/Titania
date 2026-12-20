@@ -14,6 +14,8 @@
  *     WTMgrPacketHookExA/W, WTMgrPacketUnhook, WTMgrPacketHookNext
  */
 #include "titania.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -340,22 +342,14 @@ static UINT wt_copy_raw(const void *src, size_t bytes, LPVOID out)
 
 static bool wt_read_str_a(LPCSTR s, std::string &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 4096, &len)) return false;
-    out.assign(s, len);
-    return true;
+    return tt_read_guest_astr(s, out, 4096, true);
 }
 
 static bool wt_read_str_w(LPCWSTR s, std::string &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 4096, &len)) return false;
-    out.reserve(len);
-    for (size_t i = 0; i < len; i++) out.push_back(s[i] < 128 ? (char)s[i] : '?');
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(s, tmp, 4096, true)) { out.clear(); return false; }
+    out = tt_u16_to_utf8(tmp);
     return true;
 }
 

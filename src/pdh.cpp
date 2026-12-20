@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "proclist.h"
 #include "fingerprint.h"
@@ -218,25 +219,14 @@ constexpr size_t PDH_MAX_STR = 4096;
 
 bool read_guest_str_a(const char *p, std::string &out)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, PDH_MAX_STR, &len)) return false;
-    out.assign(p, len);
-    return true;
+    return tt_read_guest_astr(p, out, PDH_MAX_STR);
 }
 
 bool read_guest_str_w(const WCHAR *p, std::string &out)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, PDH_MAX_STR, &len) || len > PDH_MAX_STR) return false;
-    std::vector<WCHAR> tmp(len + 1);
-    if (len) memcpy(tmp.data(), p, len * sizeof(WCHAR));
-    tmp[len] = 0;
-    char *u = tt_w2u(tmp.data(), (int)len);
-    if (!u) return false;
-    out.assign(u);
-    free(u);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(p, tmp, PDH_MAX_STR)) { out.clear(); return false; }
+    out = tt_u16_to_utf8(tmp);
     return true;
 }
 

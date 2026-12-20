@@ -28,6 +28,7 @@
  * Return codes are numbered as the game's AGS version numbers them (5.4.1 inserted NO_AMD_DRIVER_INSTALLED).
  */
 #include "amd_gpu.h"
+#include "util/pe_view.h"
 #include <vector>
 
 #ifdef __x86_64__
@@ -189,32 +190,24 @@ namespace {
 /* ---- which AGS the game ships */
 bool has_export(const std::vector<uint8_t> &f, const char *want)
 {
-    auto rd32 = [&](size_t o) -> uint32_t { uint32_t v = 0; if (o + 4 <= f.size()) memcpy(&v, f.data() + o, 4); return v; };
-    auto rd16 = [&](size_t o) -> uint16_t { uint16_t v = 0; if (o + 2 <= f.size()) memcpy(&v, f.data() + o, 2); return v; };
-    if (f.size() < 0x40 || f[0] != 'M' || f[1] != 'Z') return false;
-    size_t pe = rd32(0x3C);
-    if (rd32(pe) != 0x4550) return false;
-    uint16_t nsec = rd16(pe + 6), optsz = rd16(pe + 20), magic = rd16(pe + 24);
-    uint32_t exp_rva = rd32(pe + 24 + (magic == 0x20B ? 112 : 96));
-    size_t secs = pe + 24 + optsz;
-    auto off = [&](uint32_t rva) -> size_t {
-        for (int i = 0; i < nsec; i++) {
-            size_t s = secs + (size_t)i * 40;
-            uint32_t va = rd32(s + 12), vs = rd32(s + 8), raw = rd32(s + 20), rs = rd32(s + 16);
-            if (rva >= va && rva < va + (vs > rs ? vs : rs)) return raw + (rva - va);
-        }
-        return (size_t)-1;
-    };
-    size_t ed = off(exp_rva);
-    if (!exp_rva || ed == (size_t)-1) return false;
-    uint32_t n = rd32(ed + 24);
-    size_t names = off(rd32(ed + 32));
-    if (names == (size_t)-1) return false;
-    for (uint32_t i = 0; i < n && i < 4096; i++) {
-        size_t s = off(rd32(names + (size_t)i * 4));
-        if (s >= f.size()) continue;
-        size_t l = strlen(want);
-        if (s + l < f.size() && !memcmp(f.data() + s, want, l + 1)) return true;
+    tt_pe_view v{};
+    uint32_t exp_rva = 0, exp_sz = 0;
+    if (!want || !tt_pe_parse(f.data(), f.size(), &v) || !tt_pe_dir(&v, 0, &exp_rva, &exp_sz) || !exp_rva)
+        return false;
+    size_t ed = tt_pe_rva_to_off(&v, exp_rva, 40u);
+    if (ed == TT_PE_NO_OFF) return false;
+    uint32_t n = tt_pe_rd32(f.data() + ed + 24u);
+    if (n > 4096u) n = 4096u;
+    uint32_t names_rva = tt_pe_rd32(f.data() + ed + 32u);
+    if (!n || !names_rva) return false;
+    size_t names = tt_pe_rva_to_off(&v, names_rva, n * 4u);
+    if (names == TT_PE_NO_OFF) return false;
+    size_t l = strlen(want);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t nrva = tt_pe_rd32(f.data() + names + (size_t)i * 4u);
+        size_t s = tt_pe_rva_to_off(&v, nrva, 1u);
+        if (s == TT_PE_NO_OFF || l >= f.size() - s) continue;
+        if (!memcmp(f.data() + s, want, l + 1)) return true;
     }
     return false;
 }

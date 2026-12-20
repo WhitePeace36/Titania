@@ -8,6 +8,7 @@
  * namespace) so GCC -O2 cannot IPA-devirtualize guest vtable calls.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -2785,12 +2786,7 @@ static WINAPI ULONG tt_MAPISendDocuments(ULONG_PTR ulUIParam, LPSTR lpszDelimCha
 
 static bool read_safe_opt_str(LPCSTR p, size_t max_len, std::string &out)
 {
-    out.clear();
-    if (!p) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, max_len, &len)) return false;
-    out.assign(p, len);
-    return true;
+    return tt_read_guest_astr(p, out, max_len, true);
 }
 
 static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, MapiMessageA *lpMessage, ULONG flFlags, ULONG ulReserved, LPSTR lpszMessageID)

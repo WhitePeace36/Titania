@@ -13,6 +13,7 @@ enum tt_base64_flags : unsigned {
     TT_B64_SKIP_WS     = 1u, /* skip ASCII whitespace (' ', '\t', '\r', '\n') */
     TT_B64_IGNORE_BAD  = 2u, /* lenient (MSXML bin.base64): ignore any non-alphabet char */
     TT_B64_ALLOW_TRUNC = 4u, /* relaxed padding / trailing bits (webservices XML) */
+    TT_B64_REQUIRE_PAD = 8u, /* require full 4-char padded quanta (reject len%4 != 0) */
 };
 
 static inline int tt_base64_val(uint32_t c)
@@ -123,7 +124,7 @@ static inline bool tt_base64_decode_impl(const CharT *s, size_t len, std::vector
             q[k++] = c;
         }
         if (k == 0u) break;
-        if (pad_seen || k == 1u) { out.clear(); return false; }
+        if (pad_seen || k == 1u || ((flags & TT_B64_REQUIRE_PAD) && k != 4u)) { out.clear(); return false; }
         int v0 = tt_base64_val(q[0]);
         int v1 = tt_base64_val(q[1]);
         if (v0 < 0 || v1 < 0) { out.clear(); return false; }

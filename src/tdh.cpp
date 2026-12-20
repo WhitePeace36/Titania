@@ -782,28 +782,18 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     case TDH_INTYPE_FILETIME: {
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         uint64_t ft; memcpy(&ft, user_data, 8);
-        if (ft >= TT_FT_EPOCH_100NS) {
-            /* Pure 64-bit civil-from-days math (no 32-bit time_t / gmtime_r truncation on i386). */
-            uint64_t total_sec = static_cast<uint64_t>(tt_ft100_to_unix_sec(ft));
-            uint64_t rem = total_sec % 86400ULL;
-            int hour = (int)(rem / 3600ULL);
-            int min = (int)((rem % 3600ULL) / 60ULL);
-            int sec = (int)(rem % 60ULL);
-            int64_t z = (int64_t)(total_sec / 86400ULL) + 719468;
-            int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-            uint64_t doe = (uint64_t)(z - era * 146097);
-            uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-            int64_t y = (int64_t)yoe + era * 400;
-            uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            uint64_t mp = (5 * doy + 2) / 153;
-            int day = (int)(doy - (153 * mp + 2) / 5 + 1);
-            int month = (int)(mp < 10 ? mp + 3 : mp - 9);
-            if (month <= 2) y += 1;
-            snprintf(tmp, sizeof tmp, "%04" PRId64 "-%02d-%02dT%02d:%02d:%02dZ",
-                     y, month, day, hour, min, sec);
-        } else {
-            snprintf(tmp, sizeof tmp, "%" PRIu64, ft);
-        }
+        /* Full 1601..60056 UTC formatting via int64_t tt_civil_from_days (no pre-1970 or i386 time_t cutoff). */
+        uint64_t total_sec_1601 = ft / static_cast<uint64_t>(TT_FT_TICKS_PER_SEC);
+        int64_t days_1970 = static_cast<int64_t>(total_sec_1601 / 86400ULL) - (TT_FT_EPOCH_SEC / 86400LL);
+        uint64_t rem = total_sec_1601 % 86400ULL;
+        int hour = (int)(rem / 3600ULL);
+        int min = (int)((rem % 3600ULL) / 60ULL);
+        int sec = (int)(rem % 60ULL);
+        int64_t y = 0;
+        int month = 0, day = 0;
+        tt_civil_from_days(days_1970, &y, &month, &day);
+        snprintf(tmp, sizeof tmp, "%04" PRId64 "-%02d-%02dT%02d:%02d:%02dZ",
+                 y, month, day, hour, min, sec);
         result = tt_utf8_to_u16(tmp);
         used = 8;
         break;

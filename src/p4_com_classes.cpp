@@ -28,6 +28,7 @@
 #include "util/ascii.h"
 #include "util/display_guid.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include "display.h"
 #include "user.h"
@@ -8727,34 +8728,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
     {
         size_t nlen = in.size();
         while (nlen > 0 && in[nlen - 1] == 0) nlen--;
-        if (nlen != 38 || in[0] != u'{' || in[37] != u'}') return false;
-        const char16_t *w = in.data();
-        auto hex = [](char16_t c) -> int {
-            if (c >= u'0' && c <= u'9') return c - u'0';
-            if (c >= u'a' && c <= u'f') return c - u'a' + 10;
-            if (c >= u'A' && c <= u'F') return c - u'A' + 10;
-            return -1;
-        };
-        if (w[9] != u'-' || w[14] != u'-' || w[19] != u'-' || w[24] != u'-') return false;
-        auto rd = [&](size_t pos, size_t n, uint32_t *out) -> bool {
-            uint32_t v = 0;
-            for (size_t k = 0; k < n; k++) {
-                int h = hex(w[pos + k]);
-                if (h < 0) return false;
-                v = (v << 4) | (uint32_t)h;
-            }
-            *out = v;
-            return true;
-        };
-        uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-        if (!rd(1, 8, &d1) || !rd(10, 4, &d2) || !rd(15, 4, &d3)) return false;
-        g->d1 = d1; g->d2 = (WORD)d2; g->d3 = (WORD)d3;
-        static const size_t offs[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-        for (int k = 0; k < 8; k++) {
-            if (!rd(offs[k], 2, &b)) return false;
-            g->d4[k] = (BYTE)b;
-        }
-        return true;
+        return tt_guid_parse_w(in.data(), nlen, g, TT_GUID_BRACED_ONLY);
     }
     static double dec_to_double(const DECIMAL_ &d)
     {
@@ -12829,39 +12803,11 @@ static std::u16string sp_default_audioout_id()
 {
     return tt_utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput\\Tokens\\TitaniaAudioOut");
 }
+static std::u16string sp_trim(const std::u16string &s);
 static bool sp_parse_guid_str(const std::u16string &s, GUID *out)
 {
-    /* Parse {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '{')) i++;
-    auto hex = [&](size_t n, uint64_t *v) -> bool {
-        uint64_t r = 0;
-        if (i + n > s.size()) return false;
-        for (size_t k = 0; k < n; k++, i++) {
-            char16_t c = s[i];
-            unsigned d;
-            if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
-            else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
-            else return false;
-            r = (r << 4) | d;
-        }
-        *v = r;
-        return true;
-    };
-    uint64_t d1, d2, d3, d4h, d4l;
-    if (!hex(8, &d1) || i >= s.size() || s[i++] != '-') return false;
-    if (!hex(4, &d2) || i >= s.size() || s[i++] != '-') return false;
-    if (!hex(4, &d3) || i >= s.size() || s[i++] != '-') return false;
-    if (!hex(4, &d4h) || i >= s.size() || s[i++] != '-') return false;
-    if (!hex(12, &d4l)) return false;
-    out->d1 = (uint32_t)d1;
-    out->d2 = (uint16_t)d2;
-    out->d3 = (uint16_t)d3;
-    out->d4[0] = (uint8_t)(d4h >> 8);
-    out->d4[1] = (uint8_t)(d4h & 0xFF);
-    for (int b = 0; b < 6; b++) out->d4[2 + b] = (uint8_t)(d4l >> ((5 - b) * 8));
-    return true;
+    std::u16string t = sp_trim(s);
+    return tt_guid_parse_w(t.data(), t.size(), out, TT_GUID_BRACES_OPT);
 }
 
 static std::u16string sp_trim(const std::u16string &s)

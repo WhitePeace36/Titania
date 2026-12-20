@@ -29,6 +29,8 @@
 #include "titania.h"
 #include "com.h"
 #include "fingerprint.h"
+#include "util/base64.h"
+#include "util/guest_probe.h"
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -117,20 +119,12 @@ bool guid_eq(const sat_guid &a, const sat_guid &b)
 
 bool read_astr(const char *s, size_t max_chars, std::string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &n)) return false;
-    out.assign(s, n);
-    return true;
+    return tt_read_guest_astr(s, out, max_chars);
 }
 
 bool read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n)) return false;
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_read_guest_wstr(s, out, max_chars);
 }
 
 bool read_us(const void *p, std::u16string &out)
@@ -230,56 +224,14 @@ void xor_stream(uint8_t *buf, size_t len, uint32_t salt)
 }
 
 /* Base64 encode/decode for CredProtect/CredUnprotect */
-static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 std::string b64_encode(const uint8_t *data, size_t len)
 {
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t v = (uint32_t)data[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
-        if (i + 2 < len) v |= (uint32_t)data[i + 2];
-        out.push_back(kB64[(v >> 18) & 63]);
-        out.push_back(kB64[(v >> 12) & 63]);
-        out.push_back(i + 1 < len ? kB64[(v >> 6) & 63] : '=');
-        out.push_back(i + 2 < len ? kB64[v & 63] : '=');
-    }
-    return out;
-}
-
-int b64_val(unsigned char c)
-{
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
+    return tt_base64_encode(data, len);
 }
 
 bool b64_decode(const std::string &in, std::vector<uint8_t> &out)
 {
-    out.clear();
-    if (in.size() % 4 != 0) return false;
-    out.reserve((in.size() / 4) * 3);
-    for (size_t i = 0; i < in.size(); i += 4) {
-        int a = b64_val((unsigned char)in[i]);
-        int b = b64_val((unsigned char)in[i + 1]);
-        if (a < 0 || b < 0) return false;
-        bool p2 = (in[i + 2] == '=');
-        bool p3 = (in[i + 3] == '=');
-        if ((p2 || p3) && i + 4 != in.size()) return false;
-        int c = p2 ? 0 : b64_val((unsigned char)in[i + 2]);
-        int d = p3 ? 0 : b64_val((unsigned char)in[i + 3]);
-        if (c < 0 || d < 0) return false;
-        if (p2 && !p3) return false;
-        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
-        out.push_back((uint8_t)((v >> 16) & 0xFF));
-        if (!p2) out.push_back((uint8_t)((v >> 8) & 0xFF));
-        if (!p3) out.push_back((uint8_t)(v & 0xFF));
-    }
-    return true;
+    return tt_base64_decode(in.data(), in.size(), out, TT_B64_STRICT | TT_B64_REQUIRE_PAD);
 }
 
 /* ================================================================== 1. sfc_os.dll state */

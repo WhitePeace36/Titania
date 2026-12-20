@@ -25,6 +25,7 @@
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
+#include "util/str_conv.h"
 
 #include <cstring>
 #include <memory>
@@ -386,30 +387,7 @@ inline std::u16string to_lower_ascii(const std::u16string &s)
 
 inline std::string u16_to_utf8(const std::u16string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        uint32_t cp = s[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (s[++i] - 0xDC00));
-        }
-        if (cp < 0x80) {
-            out.push_back((char)cp);
-        } else if (cp < 0x800) {
-            out.push_back((char)(0xC0 | (cp >> 6)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back((char)(0xE0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back((char)(0xF0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
-    return out;
+    return tt_u16_to_utf8(s);
 }
 
 inline std::u16string utf8_to_u16(const uint8_t *data, size_t len)
@@ -426,36 +404,7 @@ inline std::u16string utf8_to_u16(const uint8_t *data, size_t len)
     /* Skip UTF-8 BOM if present */
     size_t i = 0;
     if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;
-    out.reserve(len - i);
-    while (i < len) {
-        uint8_t c = data[i];
-        if (c < 0x80) {
-            out.push_back((char16_t)c);
-            i++;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < len && (data[i + 1] & 0xC0) == 0x80) {
-            uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (data[i + 1] & 0x3F);
-            out.push_back((char16_t)cp);
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < len && (data[i + 1] & 0xC0) == 0x80 && (data[i + 2] & 0xC0) == 0x80) {
-            uint32_t cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(data[i + 1] & 0x3F) << 6) | (data[i + 2] & 0x3F);
-            out.push_back((char16_t)cp);
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < len && (data[i + 1] & 0xC0) == 0x80 &&
-                   (data[i + 2] & 0xC0) == 0x80 && (data[i + 3] & 0xC0) == 0x80) {
-            uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(data[i + 1] & 0x3F) << 12) |
-                          ((uint32_t)(data[i + 2] & 0x3F) << 6) | (data[i + 3] & 0x3F);
-            if (cp >= 0x10000 && cp <= 0x10FFFF) {
-                cp -= 0x10000;
-                out.push_back((char16_t)(0xD800 | (cp >> 10)));
-                out.push_back((char16_t)(0xDC00 | (cp & 0x3FF)));
-            }
-            i += 4;
-        } else {
-            out.push_back((char16_t)c);
-            i++;
-        }
-    }
-    return out;
+    return tt_utf8_to_u16(data + i, len - i);
 }
 
 inline HRESULT write_wstr_result(const std::u16string &val, WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult)

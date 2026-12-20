@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include <cstring>
 #include <string>
 #include <vector>
@@ -25,19 +26,14 @@ constexpr DWORD URL_APPLY_GUESSFILE_                  = 0x00000004u;
 
 bool read_guest_astr(const char *s, size_t max_chars, std::string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &n)) return false;
-    out.assign(s, n);
-    return true;
+    return tt_read_guest_astr(s, out, max_chars);
 }
 
 bool read_guest_wstr(const WCHAR *s, size_t max_chars, std::basic_string<WCHAR> &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n)) return false;
-    out.assign(s, n);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(s, tmp, max_chars)) { out.clear(); return false; }
+    out.assign(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
     return true;
 }
 

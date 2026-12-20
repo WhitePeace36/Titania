@@ -233,6 +233,7 @@ template <typename G>
 static inline bool tt_probe_guid_ref(const G &riid, G *out = nullptr)
 {
     const void *p = &riid;
+    __asm__("" : "+r"(p));
     if (!p || !tt_mem_readable(p, sizeof(G))) return false;
     if (out) memcpy(out, p, sizeof(G));
     return true;
@@ -247,9 +248,11 @@ static inline bool tt_probe_com_iface(const void *obj, size_t min_slots = 3, boo
     if (!vtbl || !tt::checked_mul(min_slots, sizeof(void *), &vbytes)) return false;
     if (!tt_mem_readable(vtbl, vbytes)) return false;
     if (check_slots_nonnull) {
-        const void *const *slots = static_cast<const void *const *>(vtbl);
+        const uint8_t *base = static_cast<const uint8_t *>(vtbl);
         for (size_t i = 0; i < min_slots; i++) {
-            if (!slots[i]) return false;
+            const void *fn = nullptr;
+            memcpy(&fn, base + i * sizeof(void *), sizeof(void *));
+            if (!fn || !tt_mem_readable(fn, 1)) return false;
         }
     }
     return true;

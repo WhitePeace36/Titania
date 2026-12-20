@@ -15,6 +15,7 @@
  */
 #include "crypt_int.h"
 #include "util/endian.h"
+#include "util/guest_probe.h"
 #include <atomic>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -233,21 +234,17 @@ bool read_safe_wstr(const WCHAR *ws, std::vector<WCHAR> &out)
 {
     out.clear();
     if (!ws) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, MAX_STR_PROBE_, &len)) return false;
-    out.assign(ws, ws + len);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(ws, tmp, MAX_STR_PROBE_)) return false;
+    out.assign(reinterpret_cast<const WCHAR *>(tmp.data()),
+               reinterpret_cast<const WCHAR *>(tmp.data()) + tmp.size());
     out.push_back(0);
     return true;
 }
 
 bool read_safe_astr(const char *s, std::string &out)
 {
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, MAX_STR_PROBE_, &len)) return false;
-    out.assign(s, len);
-    return true;
+    return tt_read_guest_astr(s, out, MAX_STR_PROBE_, true);
 }
 
 HRESULT hresult_from_err(DWORD err)

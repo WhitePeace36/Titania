@@ -72,3 +72,43 @@ static inline uint64_t tt_filetime_to_ft100(const FT &ft)
 {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
 }
+
+static inline constexpr bool tt_is_leap_year(int64_t y)
+{
+    return (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
+}
+
+static inline constexpr int tt_days_in_month(int64_t y, int m)
+{
+    if (m < 1 || m > 12) return 0;
+    constexpr int kDays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return (m == 2 && tt_is_leap_year(y)) ? 29 : kDays[m - 1];
+}
+
+/* Proleptic Gregorian calendar <-> days since 1970-01-01 (Howard Hinnant, int64_t-safe). */
+static inline constexpr int64_t tt_days_from_civil(int64_t y, int m, int d)
+{
+    y -= (m <= 2) ? 1 : 0;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint64_t yoe = static_cast<uint64_t>(y - era * 400);
+    const uint64_t doy = (153u * static_cast<uint64_t>(m + (m > 2 ? -3 : 9)) + 2u) / 5u + static_cast<uint64_t>(d - 1);
+    const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+}
+
+static inline void tt_civil_from_days(int64_t z, int64_t *y_out, int *m_out, int *d_out)
+{
+    z += 719468LL;
+    const int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    const uint64_t doe = static_cast<uint64_t>(z - era * 146097LL);
+    const uint64_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+    const uint64_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const uint64_t mp = (5u * doy + 2u) / 153u;
+    const int d = static_cast<int>(doy - (153u * mp + 2u) / 5u + 1u);
+    const int m = static_cast<int>(mp < 10u ? mp + 3u : mp - 9u);
+    if (m <= 2) y += 1;
+    if (y_out) *y_out = y;
+    if (m_out) *m_out = m;
+    if (d_out) *d_out = d;
+}

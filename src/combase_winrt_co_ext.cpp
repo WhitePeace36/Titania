@@ -28,6 +28,7 @@
 #include "titania.h"
 #include "winrt.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include "oaidl.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -138,9 +139,7 @@ inline bool safe_read_range(const void *p, size_t n)
 
 inline bool probe_com_obj(const void *p)
 {
-    if (!p) return false;
-    void *vtbl = nullptr, *fn0 = nullptr;
-    return tt_peek_ptr(p, &vtbl) && vtbl != nullptr && tt_peek_ptr(vtbl, &fn0) && fn0 != nullptr;
+    return tt_probe_com_iface(p, 3, true);
 }
 
 inline bool probe_fn_ptr(const void *p)

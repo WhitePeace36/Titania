@@ -6,6 +6,7 @@
  *     DriverPackageGetPathA/W backed by setupapi's INF parser, DriverStore, and OEM INF store.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "msi.h"
 #include <algorithm>
 #include <cstring>
@@ -87,20 +88,14 @@ template <class F> F sp(const char *n) { return api<F>("setupapi", n); }
 
 bool probe_wstr(const WCHAR *s, ustr &out)
 {
-    if (!s) { out.clear(); return true; }
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, MAX_DIFX_STR, &n)) return false;
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_read_guest_wstr(s, out, MAX_DIFX_STR, true);
 }
 
 bool probe_astr(const char *s, ustr &out)
 {
-    if (!s) { out.clear(); return true; }
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, MAX_DIFX_STR, &n)) return false;
-    std::string a(s, n);
-    out = ansi_to_u16(a.c_str());
+    std::string a;
+    if (!tt_read_guest_astr(s, a, MAX_DIFX_STR, true)) { out.clear(); return false; }
+    out = s ? ansi_to_u16(a.c_str()) : ustr();
     return true;
 }
 

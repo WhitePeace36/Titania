@@ -5,6 +5,7 @@
  */
 #include "shell32_ns.h"
 #include "nls.h"
+#include "util/guest_probe.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -178,10 +179,9 @@ wstr base_of_path(const wstr &p)
 
 bool safe_read_wstr(const WCHAR *p, wstr &out, size_t max_chars = 32760)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
-    out.assign(p, len);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(p, tmp, max_chars)) { out.clear(); return false; }
+    out.assign(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
     return true;
 }
 

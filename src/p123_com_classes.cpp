@@ -311,32 +311,7 @@ static bool safe_read_bstr_utf8(BSTR b, std::string *out)
     if (!b) { out->clear(); return true; }
     std::u16string u16;
     if (!safe_read_wstr(b, &u16)) return false;
-    /* UTF-16 -> UTF-8 */
-    out->clear();
-    out->reserve(u16.size());
-    for (size_t i = 0; i < u16.size(); i++) {
-        uint32_t cp = u16[i];
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < u16.size() &&
-            u16[i + 1] >= 0xDC00 && u16[i + 1] <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (uint32_t)(u16[i + 1] - 0xDC00));
-            i++;
-        }
-        if (cp < 0x80) {
-            out->push_back((char)cp);
-        } else if (cp < 0x800) {
-            out->push_back((char)(0xC0 | (cp >> 6)));
-            out->push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out->push_back((char)(0xE0 | (cp >> 12)));
-            out->push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out->push_back((char)(0x80 | (cp & 0x3F)));
-        } else {
-            out->push_back((char)(0xF0 | (cp >> 18)));
-            out->push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out->push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out->push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
+    *out = tt_u16_to_utf8(u16);
     return true;
 }
 

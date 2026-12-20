@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "com.h"
 #include "security_internal.h"
+#include "util/guest_probe.h"
 #include "util/sid.h"
 #include <atomic>
 #include <memory>
@@ -90,10 +91,7 @@ static std::u16string ads_sid_to_u16(const BYTE *sid)
 
 static bool probe_com_vtable(void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    void **vt = *(void ***)p;
-    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
-    return vt[1] && tt_mem_readable(vt[1], 1) && vt[2] && tt_mem_readable(vt[2], 1);
+    return tt_probe_com_iface(p, 3, true);
 }
 
 struct AclRef {
@@ -880,17 +878,14 @@ static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, 
 
     void *qi_obj = nullptr;
     tt_activeds::ADsSecurityDescriptorObj *sd_impl = tt_activeds::pin_tracked_ads_sd(secdes_obj);
-    if (!sd_impl && tt_mem_readable(secdes_obj, sizeof(void *))) {
-        void **vt = *(void ***)secdes_obj;
-        if (vt && tt_mem_readable(vt, 3 * sizeof(void *)) && vt[0] && tt_mem_readable(vt[0], 1)) {
-            HRESULT qhr = E_FAIL;
-            {
-                tt::AppCall app;
-                qhr = com_qi(secdes_obj, tt_activeds::IID_IADsSecurityDescriptor_, &qi_obj);
-            }
-            if (qhr == S_OK && qi_obj) {
-                sd_impl = tt_activeds::pin_tracked_ads_sd(qi_obj);
-            }
+    if (!sd_impl && tt_probe_com_iface(secdes_obj, 3, true)) {
+        HRESULT qhr = E_FAIL;
+        {
+            tt::AppCall app;
+            qhr = com_qi(secdes_obj, tt_activeds::IID_IADsSecurityDescriptor_, &qi_obj);
+        }
+        if (qhr == S_OK && qi_obj) {
+            sd_impl = tt_activeds::pin_tracked_ads_sd(qi_obj);
         }
     }
     if (!sd_impl) {

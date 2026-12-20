@@ -17,6 +17,7 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "com_server.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include <memory>
 #include <new>
@@ -2825,8 +2826,7 @@ TT_COM_CLASS(PSFactoryBuffer, CLSID_PSFactoryBuffer_, create_ole32_psfactory)
 
 static bool valid_com_iface_ptr(const void *p)
 {
-    void *vt = nullptr, *fn = nullptr;
-    return p && tt_peek_ptr(p, &vt) && vt && tt_peek_ptr(vt, &fn) && fn;
+    return tt_probe_com_iface(p, 3, true);
 }
 static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {

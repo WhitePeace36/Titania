@@ -1628,30 +1628,13 @@ static bool check_type_present_u16(const std::u16string &u16, HSTRING typeName)
     return false;
 }
 
+extern "C" {
+bool tt_winrt_check_api_contract_a(const char *name, uint16_t major, uint16_t minor);
+}
+
 static bool check_api_contract(const std::string &contract, uint16_t major, uint16_t minor)
 {
-    static const struct { const char *name; uint16_t max_major; uint16_t max_minor; } contracts[] = {
-        { "Windows.Foundation.UniversalApiContract", 15, 0 },
-        { "Windows.Foundation.FoundationContract", 4, 0 },
-        { "Windows.ApplicationModel.FullTrustAppContract", 2, 0 },
-        { "Windows.ApplicationModel.Calls.CallsPhoneContract", 6, 0 },
-        { "Windows.ApplicationModel.StartupTaskContract", 3, 0 },
-        { "Windows.Gaming.XboxLive.StorageApiContract", 1, 0 },
-        { "Windows.Networking.Connectivity.WwanContract", 2, 0 },
-        { "Windows.Services.Store.StoreContract", 4, 0 },
-        { "Windows.System.Profile.SystemManufacturers.SystemManufacturersContract", 3, 0 },
-        { "Windows.Security.Isolation.IsolatedWindowsEnvironmentContract", 1, 0 },
-        { "Windows.UI.Core.CoreWindowDialogsContract", 1, 0 },
-        { "Windows.Devices.Printers.PrintersContract", 1, 0 },
-    };
-    for (const auto &c : contracts) {
-        if (contract == c.name) {
-            if (major < c.max_major) return true;
-            if (major == c.max_major && minor <= c.max_minor) return true;
-            return false;
-        }
-    }
-    return false;
+    return tt_winrt_check_api_contract_a(contract.c_str(), major, minor);
 }
 
 class ApiInformationFactory final : public tt::IActivationFactory {

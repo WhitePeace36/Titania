@@ -12,6 +12,7 @@
  */
 #include "ndr.h"
 #include <arpa/inet.h>
+#include <atomic>
 #include <memory>
 #include <pthread.h>
 #include <string.h>
@@ -164,6 +165,7 @@ void *g_authz_fn = nullptr;
 LONG g_cancel_timeout = -1; /* RPC_C_CANCEL_INFINITE_TIMEOUT */
 bool g_dont_serialize_ctx = false;
 std::unordered_map<void *, void *> g_async_bindings;
+std::atomic<bool> g_async_bindings_used{false};
 std::unordered_set<void *> g_live_ee;
 void *g_rpc_listen_hwnd = nullptr;
 
@@ -404,11 +406,19 @@ static WINAPI LONG tt_RpcBindingServerFromClient(void *client, void **server)
 
 static std::unordered_set<uint64_t> g_cancelled_serials;
 
-extern "C" void tt_rpcrt4_thread_exit(uint64_t serial)
+extern "C" {
+void tt_rpcrt4_thread_exit(uint64_t serial)
 {
     if (!serial) return;
     tt::ScopedLock l(g_rpc_ext_lock);
     g_cancelled_serials.erase(serial);
+}
+void tt_rpcrt4_ext_binding_freed(void *binding)
+{
+    if (!binding || !g_async_bindings_used.load(std::memory_order_acquire)) return;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_async_bindings.erase(binding);
+}
 }
 
 static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
@@ -960,6 +970,7 @@ static WINAPI LONG tt_I_RpcBindingSetAsync(void *binding, void *blocking_fn)
     if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(g_rpc_ext_lock);
     g_async_bindings[binding] = blocking_fn;
+    g_async_bindings_used.store(true, std::memory_order_release);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI void *tt_I_RpcGetCurrentCallHandle(void) { return tt_rpc_current_call_handle(); }
@@ -1012,9 +1023,10 @@ static WINAPI LONG tt_I_RpcSendReceive(RPC_MESSAGE_ *msg)
     return (LONG)fault;
 }
 static WINAPI LONG tt_I_RpcSend(RPC_MESSAGE_ *msg) { return tt_I_RpcSendReceive(msg); }
-static WINAPI LONG tt_I_RpcReceive(RPC_MESSAGE_ *msg)
+static WINAPI LONG tt_I_RpcReceive(RPC_MESSAGE_ *msg, unsigned int size)
 {
-    if (!msg) return RPC_S_INVALID_ARG;
+    (void)size;
+    if (!msg || !tt_mem_readable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     return msg->Buffer ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
 }
 static WINAPI LONG tt_I_RpcServerStartListening(void *hwnd)
@@ -2916,12 +2928,15 @@ static WINAPI LONG tt_I_RpcCertProcessAndProvision(const void *cert_ctx, ULONG f
     if (out_ctx && tt_mem_writable(out_ctx, sizeof(void *))) *out_ctx = nullptr;
     return cert_ctx ? RPC_S_CANNOT_SUPPORT : RPC_S_INVALID_ARG;
 }
-static WINAPI void tt_I_RpcCompleteAndFree(RPC_MESSAGE_ *msg)
+static WINAPI LONG tt_I_RpcCompleteAndFree(RPC_MESSAGE_ *msg, void *arg2, void *arg3)
 {
-    if (msg && tt_mem_readable(msg, sizeof(RPC_MESSAGE_)) && msg->Buffer) {
+    (void)arg2; (void)arg3;
+    if (!msg || !tt_mem_readable(msg, sizeof(RPC_MESSAGE_))) return RPC_S_INVALID_ARG;
+    if (msg->Buffer) {
         auto fn = api<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcFreeBuffer");
-        if (fn) fn(msg);
+        if (fn) return fn(msg);
     }
+    return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcFilterDCOMActivation(const GUID *clsid, void *ctx, DWORD *action)
 {
