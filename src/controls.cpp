@@ -936,7 +936,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     listbox *b = br.get();
     if (!b) {
         if (m != 0x0081 /* WM_NCCREATE */ && m != 0x0001 /* WM_CREATE */) return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
-        tt_set_real_class(h, "ListBox");
+        if (!comctl_v6_active()) tt_set_real_class(h, "ListBox");
         tt_window *w = tt_window_get(h);
         b = new (std::nothrow) listbox();
         if (!b) return m == 0x0081 ? FALSE : -1;
@@ -1063,6 +1063,9 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (idx >= 0) click(b, idx, 0, true);
         return 0;
     }
+    case 0x007D: /* WM_STYLECHANGED */
+    case 0x031A: /* WM_THEMECHANGED */
+        { U32(BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); return 0; }
     case 0x020A: {                                                                 /* WM_MOUSEWHEEL */
         int d = (short)HIWORD(wp);
         set_top(b, b->top - d / 120 * 3);

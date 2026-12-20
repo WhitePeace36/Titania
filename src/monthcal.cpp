@@ -428,6 +428,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x0082: ctl_detach<monthcal>(h); return defproc(h, msg, wp, lp);
     case 0x0014: return 1;   /* WM_ERASEBKGND */
+    case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(m, dc); }); return 0;
     case 0x0005: update_grid(m); invalidate(h); return 0;   /* WM_SIZE */
     case 0x0030: m->font = (HANDLE)wp; update_grid(m); if (UI_LOWORD(lp)) invalidate(h); return 0;   /* WM_SETFONT */
@@ -663,8 +664,8 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (f & GDTR_MAX) wb |= fix_time(in[1]);
         if (wb && tt_mem_writable((void *)lp, sizeof in)) memcpy((void *)lp, in, sizeof in);
         m->range_flags = f;
-        if (f & GDTR_MIN) { m->min_date = in[0]; m->min_date.wDayOfWeek = (WORD)day_of_week(in[0].wYear, in[0].wMonth, in[0].wDay); }
-        if (f & GDTR_MAX) { m->max_date = in[1]; m->max_date.wDayOfWeek = (WORD)day_of_week(in[1].wYear, in[1].wMonth, in[1].wDay); }
+        if (f & GDTR_MIN) m->min_date = in[0];
+        if (f & GDTR_MAX) m->max_date = in[1];
         return TRUE;
     }
     case 0x1013: return m->month_delta ? m->month_delta : visible_months(m);   /* MCM_GETMONTHDELTA */

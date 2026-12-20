@@ -828,7 +828,9 @@ static void test_listview_more(void)
     CHECK(!wcscmp(text_of(lv, 500, 0), L"item500") && !wcscmp(text_of(lv, 7, 1), L"sub7"));
     LVITEMW it = { LVIF_IMAGE }; it.iItem = 4;
     CHECK(ListView_GetItem(lv, &it) && it.iImage == 1);
-    CHECK(insert(lv, 0, L"x", 0) == -1);
+    /* On Win11, LVM_INSERTITEM on LVS_OWNERDATA succeeds and increments item count */
+    CHECK(insert(lv, 0, L"x", 0) == 0 && ListView_GetItemCount(lv) == 1001);
+    CHECK(ListView_SetItemCountEx(lv, 1000, 0) && ListView_GetItemCount(lv) == 1000);
     ListView_SetItemState(lv, 10, LVIS_SELECTED, LVIS_SELECTED);
     CHECK(ListView_GetItemState(lv, 10, LVIS_SELECTED) == LVIS_SELECTED && ListView_GetSelectedCount(lv) == 1);
     LVITEMW gone = { LVIF_IMAGE }; gone.iItem = 7;
@@ -853,7 +855,8 @@ static void test_listview_more(void)
     CHECK(ListView_SetItemPosition(lv, 2, 150, 120) && ListView_GetItemPosition(lv, 2, &p1) && p1.x == 150 && p1.y == 120);
     POINT org; CHECK(ListView_GetOrigin(lv, &org) && org.x == 0 && org.y == 0);
     CHECK(ListView_GetView(lv) == LV_VIEW_ICON);
-    CHECK(ListView_SetView(lv, LV_VIEW_LIST) == 1 && ListView_GetView(lv) == LV_VIEW_LIST && (GetWindowLongW(lv, GWL_STYLE) & LVS_TYPEMASK) == LVS_LIST);
+    /* On Win11, LVM_SETVIEW updates the view returned by LVM_GETVIEW without changing GWL_STYLE */
+    CHECK(ListView_SetView(lv, LV_VIEW_LIST) == 1 && ListView_GetView(lv) == LV_VIEW_LIST && (GetWindowLongW(lv, GWL_STYLE) & LVS_TYPEMASK) == LVS_ICON);
     CHECK(ListView_GetItemPosition(lv, 1, &p1) && ListView_GetItemPosition(lv, 0, &p0) && p1.x == p0.x && p1.y > p0.y);   /* down the first column */
     CHECK(!ListView_SetItemPosition(lv, 2, 10, 10));   /* only icon views place items */
     CHECK(ListView_SetView(lv, 7) == -1);
@@ -1963,7 +1966,7 @@ static void test_toolbar(void)
     /* padding, bitmap size, indent */
     CHECK(SendMessageW(tb, TB_GETPADDING, 0, 0) == MAKELONG(7, 6));
     CHECK(SendMessageW(tb, TB_SETPADDING, 0, MAKELPARAM(10, 8)) == MAKELONG(7, 6) && SendMessageW(tb, TB_GETPADDING, 0, 0) == MAKELONG(10, 8));
-    CHECK(!SendMessageW(tb, TB_SETBITMAPSIZE, 0, MAKELPARAM(-1, 16)));   /* failure */
+    CHECK(!SendMessageW(tb, TB_SETBITMAPSIZE, 0, MAKELPARAM(-2, 16)));   /* failure (< -1; -1 keeps current coordinate on Win11) */
     SendMessageW(tb, TB_SETINDENT, 12, 0);
     SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r0);
     CHECK(r0.left == 12);
@@ -2602,6 +2605,40 @@ static void test_dpa_dsa(void)
 
 static void test_syslink(void)
 {
+    /* SysLink is a comctl32 v6 class on Win11: activate a v6 context before registering/creating it */
+    static const char mf_xml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+        "  <dependency><dependentAssembly>\r\n"
+        "    <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+        "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>\r\n"
+        "  </dependentAssembly></dependency>\r\n"
+        "</assembly>\r\n";
+    char td[MAX_PATH], mp[MAX_PATH];
+    mp[0] = 0;
+    HANDLE hctx = INVALID_HANDLE_VALUE;
+    ULONG_PTR cookie = 0;
+    DWORD tn = GetTempPathA(sizeof(td), td);
+    if (tn > 0 && tn < sizeof(td) - 32) {
+        snprintf(mp, sizeof(mp), "%scc32_syslink_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, mf_xml, (DWORD)(sizeof(mf_xml) - 1), &wr, NULL);
+            CloseHandle(hf);
+            ACTCTXA ac;
+            memset(&ac, 0, sizeof(ac));
+            ac.cbSize = sizeof(ac);
+            ac.lpSource = mp;
+            hctx = CreateActCtxA(&ac);
+            if (hctx != INVALID_HANDLE_VALUE && !ActivateActCtx(hctx, &cookie)) {
+                ReleaseActCtx(hctx);
+                hctx = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    INITCOMMONCONTROLSEX icc_link = { sizeof(icc_link), ICC_LINK_CLASS };
+    InitCommonControlsEx(&icc_link);
     nccn = 0;
     HWND lk = CreateWindowExW(0, WC_LINK, L"See <a href=\"https://example.org\" id=\"site\">the site</a> or <a>help</a>.",
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP, 10, 10, 300, 40, ccparent, (HMENU)95, NULL, NULL);
@@ -2652,6 +2689,11 @@ static void test_syslink(void)
     x.iLink = 1;
     CHECK(!SendMessageW(lk, LM_GETITEM, 0, (LPARAM)&x));
     DestroyWindow(lk);
+    if (hctx != INVALID_HANDLE_VALUE) {
+        DeactivateActCtx(0, cookie);
+        ReleaseActCtx(hctx);
+    }
+    if (mp[0]) DeleteFileA(mp);
 }
 
 static UINT t402_destroy_code;
@@ -3206,7 +3248,7 @@ int main(void)
         CHECK(ListView_SetColumnWidth(rlv, 0, LVSCW_AUTOSIZE_USEHEADER));
         CHECK(ListView_GetColumnWidth(rlv, 0) >= w_auto);
         RECT rvr = { 0 }, r0 = { LVIR_BOUNDS };
-        CHECK(SendMessageW(rlv, LVM_GETVIEWRECT, 0, (LPARAM)&rvr) && rvr.right >= w_auto && rvr.bottom > 5000);
+        CHECK(SendMessageW(rlv, LVM_GETVIEWRECT, 0, (LPARAM)&rvr) && rvr.top == 0 && rvr.right == 0 && rvr.bottom == 0);   /* Win11 LVS_REPORT */
         CHECK(SendMessageW(rlv, LVM_GETITEMRECT, 0, (LPARAM)&r0));
         int h0 = r0.bottom - r0.top;
         HFONT bigf = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");

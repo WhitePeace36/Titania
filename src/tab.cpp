@@ -488,7 +488,13 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(t, dc); }); return 0;
     case 0x0005: set_bounds(t); redraw(t); return 0;
-    case 0x007D: set_bounds(t); redraw(t); return 0;   /* WM_STYLECHANGED */
+    case 0x007D: { /* WM_STYLECHANGED */
+        DWORD ss[2] = {};
+        if (wp == (WPARAM)-16 && lp && tt_mem_readable((const void *)lp, sizeof ss)) memcpy(ss, (const void *)lp, sizeof ss);
+        if (wp == (WPARAM)-16 && (!lp || ((ss[0] ^ ss[1]) & 0xFFFFu))) { set_bounds(t); redraw(t); }
+        return 0;
+    }
+    case 0x031A: invalidate(h); return 0; /* WM_THEMECHANGED */
     case 0x0030: t->font = (HANDLE)wp; set_bounds(t); if (UI_LOWORD(lp)) redraw(t); return 0;
     case 0x0031: return (LRESULT)t->font;
     case 0x000B: t->redraw = wp != 0; if (wp) invalidate(h); return 0;

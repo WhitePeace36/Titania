@@ -248,6 +248,12 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(t, dc); }); return 0;
+    case 0x031A: { /* WM_THEMECHANGED: repaint without erase (comctl32:misc:677) */
+        typedef BOOL (WINAPI *ir_t)(HWND, const RECT *, BOOL);
+        static void *ir_slot_;
+        if (auto fn = (ir_t)tt_cached_builtin(&ir_slot_, "user32", "InvalidateRect")) fn(h, nullptr, FALSE);
+        return 0;
+    }
     case 0x0005: init_thumb(t); paint_now(h); return 0;   /* WM_SIZE */
     case 0x007D: init_thumb(t); if (tb_style(t) & TBS_AUTOTICKS) recalc_tics(t); invalidate(h); return 0;   /* WM_STYLECHANGED */
     case 0x000A: invalidate(h); return 0;   /* WM_ENABLE */

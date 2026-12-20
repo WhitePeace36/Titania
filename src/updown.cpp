@@ -309,6 +309,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0082: cancel_mode(u); ctl_detach<updown>(h); return defproc(h, m, wp, lp);
     case 0x000A: if (!wp) cancel_mode(u); invalidate(h); return 0;   /* WM_ENABLE */
     case 0x0014: return 1;
+    case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(u, dc); }); return 0;
     case 0x0113: {   /* WM_TIMER */
         if (wp == TIMER_AUTOPRESS) { kill_timer(h, TIMER_AUTOPRESS); u->flags &= ~(FLAG_PRESSED | FLAG_INCR | FLAG_DECR); invalidate(h); }

@@ -249,6 +249,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     }
     case 0x0014: return 1;
+    case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(s, dc); }); return 0;
     case 0x0005: if (parent_size(s, wp)) return 0; layout(s); return defproc(h, m, wp, lp);   /* WM_SIZE */
     case 0x0030: s->font = (HANDLE)wp; s->height = compute_height(s); send(h, 0x0005, 0, 0); if (UI_LOWORD(lp)) invalidate(h); return 0;

@@ -26,8 +26,11 @@
 #include "controls_ref.h"
 #include "merge_sort.h"
 #include <algorithm>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
+
+bool comctl_v6_active();
 
 using namespace tt_ui;
 
@@ -49,9 +52,11 @@ enum { TVHT_NOWHERE = 1, TVHT_ONITEMICON = 2, TVHT_ONITEMLABEL = 4, TVHT_ONITEMI
 enum { TVN_BEGINLABELEDIT = -410, TVN_ENDLABELEDIT = -411, TVS_EDITLABELS = 8 };
 constexpr UINT_PTR EDIT_TIMER = 0x7F11;
 enum { TVN_SELCHANGING = -401, TVN_SELCHANGED = -402, TVN_GETDISPINFO = -403, TVN_ITEMEXPANDING = -405, TVN_ITEMEXPANDED = -406,
-       TVN_BEGINDRAG = -407, TVN_BEGINRDRAG = -408, TVN_DELETEITEM = -409, TVN_KEYDOWN = -412, TVN_SINGLEEXPAND = -415 };
+       TVN_BEGINDRAG = -407, TVN_BEGINRDRAG = -408, TVN_DELETEITEM = -409, TVN_KEYDOWN = -412, TVN_SINGLEEXPAND = -415,
+       TVN_ITEMCHANGINGW = -417, TVN_ITEMCHANGEDW = -419 };
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
 enum { TVC_UNKNOWN = 0, TVC_BYMOUSE = 1, TVC_BYKEYBOARD = 2 };
+struct NMTVITEMCHANGE_ { NMHDR_ hdr; UINT uChanged; void *hItem; UINT uStateNew, uStateOld; LPARAM lParam; };
 
 struct TVITEMW_ { UINT mask; void *hItem; UINT state, stateMask; void *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
 struct TVITEMEXW_ {
@@ -75,8 +80,20 @@ struct NMTVCUSTOMDRAW_ { NMCUSTOMDRAW_ nmcd; COLORREF clrText, clrTextBk; int iL
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
 struct TVSORTCB_ { void *hParent; compare_t lpfnCompare; LPARAM lParam; };
 
+/* Layout prefix matches Windows HTREEITEM (_ITEM_DATA / _ITEM_DATA_V6):
+ * parent, next_sib, first_child at offsets 0, ptr, 2*ptr; width at 5*ptr+6 (v5) and 6*ptr+10 (v6). */
 struct node {
-    node *parent = nullptr, *prev_sib = nullptr, *next_sib = nullptr;
+    node *parent = nullptr, *next_sib = nullptr, *first_child = nullptr;
+    node *prev_sib = nullptr;
+    void *pad_ptr1_ = nullptr;
+    DWORD pad_dw_v5_ = 0;
+    WORD pad_w_v5_ = 0, width_v5_ = 0;
+#if TT_64
+    DWORD pad_dw_v6_[2] = {};
+#else
+    DWORD pad_dw_v6_ = 0;
+#endif
+    WORD pad_w_v6_ = 0, width_v6_ = 0;
     std::vector<node *> kids;
     std::u16string text; bool cb = false;
     int image = 0, selimage = 0, children = 0;   /* children: 0/1 as set, -1 I_CHILDRENCALLBACK, -2 from the kids */
@@ -86,8 +103,17 @@ struct node {
     UINT state_ex = 0;
     int exp_image = 0xFFFE;   /* (WORD)I_IMAGENONE */
     int cached_w = -1;
+    DWORD owner_tid = 0;
     bool deleting = false;
 };
+static_assert(offsetof(node, parent) == 0 && offsetof(node, next_sib) == sizeof(void *) &&
+              offsetof(node, first_child) == 2 * sizeof(void *) &&
+              offsetof(node, width_v5_) == 5 * sizeof(void *) + 6 &&
+              offsetof(node, width_v6_) == 6 * sizeof(void *) + 10, "HTREEITEM layout");
+
+std::mutex g_tv_nodes_mu;
+std::unordered_set<node *> g_tv_live_nodes;
+
 struct treeview : tt::ctl_base {
     HWND hwnd;
     node root;
@@ -95,7 +121,7 @@ struct treeview : tt::ctl_base {
     node *sel = nullptr, *drop = nullptr;
     int top = 0, xoff = 0, vis_count = -1;           /* first visible row, horizontal offset, cached visible count (-1 invalid) */
     int indent = 19, item_h = 0, cached_font_h = -1;     /* item_h 0: from the font; cached_font_h: -1 invalid */
-    HANDLE il[3] = {}, font = nullptr;
+    HANDLE il[3] = {}, own_state_il = nullptr, font = nullptr;
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, line = CLR_DEFAULT_;
     DWORD ex = 0;
     bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, deleting = false, scroll_dirty = false;
@@ -107,6 +133,47 @@ struct treeview : tt::ctl_base {
 };
 DWORD tv_style(treeview *t) { return style_of(t->hwnd); }
 node *item_of(treeview *t, void *h) { node *n = (node *)h; return n && t->live.count(n) ? n : nullptr; }
+node *any_live_item(treeview *t, void *h)
+{
+    if (node *n = item_of(t, h)) return n;
+    node *n = (node *)h;
+    if (!n) return nullptr;
+    UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
+    DWORD cur_tid = GetCurrentThreadId_();
+    std::lock_guard<std::mutex> lk(g_tv_nodes_mu);
+    return (g_tv_live_nodes.count(n) && n->owner_tid == cur_tid) ? n : nullptr;
+}
+void sync_first_child(node *p) { if (p) p->first_child = p->kids.empty() ? nullptr : p->kids[0]; }
+void set_cached_w(node *n, int w)
+{
+    n->cached_w = w;
+    WORD ww = w > 0 ? (WORD)w : 0;
+    n->width_v5_ = ww;
+    n->width_v6_ = ww;
+}
+void ensure_checkbox_imagelist(treeview *t)
+{
+    if (t->il[2]) return;
+    UI("comctl32", ImageList_Create, HANDLE (WINAPI *)(int, int, UINT, int, int));
+    UI("comctl32", ImageList_Add, int (WINAPI *)(HANDLE, HANDLE, HANDLE));
+    UI("gdi32", CreateCompatibleDC, HDC (WINAPI *)(HDC));
+    UI("gdi32", CreateCompatibleBitmap, HANDLE (WINAPI *)(HDC, int, int));
+    UI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+    HANDLE himl = ImageList_Create_(13, 13, 0x0021 /* ILC_COLOR32 | ILC_MASK */, 3, 1);
+    if (himl) {
+        HDC dc = CreateCompatibleDC_(nullptr);
+        if (dc) {
+            HANDLE bm = CreateCompatibleBitmap_(dc, 39, 13);
+            if (bm) { ImageList_Add_(himl, bm, nullptr); DeleteObject_(bm); }
+            DeleteDC_(dc);
+        }
+        t->il[2] = himl;
+        t->own_state_il = himl;
+    }
+    for (node *n : t->live)
+        n->state = (n->state & ~(UINT)TVIS_STATEIMAGEMASK) | (1u << 12);
+}
 void redraw(treeview *t) { if (t->redraw) invalidate(t->hwnd); }
 int level_of(const node *n) { int l = 0; for (const node *p = n->parent; p && p->parent; p = p->parent) l++; return l; }
 bool expanded(const node *n) { return n->state & TVIS_EXPANDED; }
@@ -120,7 +187,7 @@ void fill_tvitem(TVITEMN_ *it, node *n)
     it->hItem = n; it->state = n->state; it->stateMask = 0xFFFF; it->lParam = n->lparam; it->iImage = n->image; it->iSelectedImage = n->selimage;
 }
 /* TVN_GETDISPINFO for the parts the parent keeps */
-void dispinfo(treeview *t, node *n, UINT mask, std::u16string *text, int *image, int *selimage, int *children)
+void dispinfo(treeview *t, node *n, UINT mask, std::u16string *text, int *image, int *selimage, int *children, UINT *out_state = nullptr)
 {
     NMTVDISPINFO_ di = {};
     di.item.mask = mask; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
@@ -128,10 +195,13 @@ void dispinfo(treeview *t, node *n, UINT mask, std::u16string *text, int *image,
     di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf;
     di.item.cchTextMax = 1024;
     tv_notify(t, &di.hdr, (int)code(t, TVN_GETDISPINFO));
-    if ((mask & TVIF_TEXT) && text) *text = di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_ ? text_in(di.item.pszText, !t->unicode_notify) : u"";
+    bool resp_ansi = di.hdr.code == (UINT)TVN_GETDISPINFO;
+    if ((mask & TVIF_TEXT) && text) *text = di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_ ? text_in(di.item.pszText, resp_ansi) : u"";
     if ((mask & TVIF_IMAGE) && image) *image = di.item.iImage;
     if ((mask & TVIF_SELECTEDIMAGE) && selimage) *selimage = di.item.iSelectedImage;
     if ((mask & TVIF_CHILDREN) && children) *children = di.item.cChildren;
+    if ((di.item.mask & TVIF_STATE) && out_state)
+        *out_state = (*out_state & ~di.item.stateMask) | (di.item.state & di.item.stateMask);
 }
 std::u16string text_of(treeview *t, node *n) { if (!n->cb) return n->text; std::u16string s; dispinfo(t, n, TVIF_TEXT, &s, nullptr, nullptr, nullptr); return s; }
 int image_of(treeview *t, node *n, bool sel)
@@ -208,7 +278,7 @@ RECT text_rect(treeview *t, node *n, int row)
             w = g.width(text_of(t, n)) + 4;
             g.select(o);
             if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
-            if (!t->dead && item_of(t, n) && !n->cb) n->cached_w = w;
+            if (!t->dead && item_of(t, n) && !n->cb) set_cached_w(n, w);
         }
     }
     return { x, y, x + w, y + h };
@@ -228,8 +298,10 @@ void update_scroll(treeview *t)
     if (t->top > n - pp) t->top = n - pp > 0 ? n - pp : 0;
     if (t->top < 0) t->top = 0;
     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
+    UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+    BOOL vis = IsWindowVisible_(t->hwnd);
     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, n ? n - 1 : 0, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
-    SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, TRUE);
+    SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, vis);
     int maxw = 0, lim = n < 4096 ? n : 4096;
     bool rl = root_lines(t);
     int extra_x = state_w(t) + image_w(t);
@@ -260,7 +332,7 @@ void update_scroll(treeview *t)
                     w = g.width(text_of(t, nd)) + 4;
                     if (t->dead) break;
                     if (!item_of(t, nd)) continue;
-                    if (!nd->cb) nd->cached_w = w;
+                    if (!nd->cb) set_cached_w(nd, w);
                 }
                 int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
                 if (right > maxw) maxw = right;
@@ -273,7 +345,7 @@ void update_scroll(treeview *t)
     RECT c; client_rect(t->hwnd, &c);
     if (t->xoff > maxw - c.right) t->xoff = maxw - c.right > 0 ? maxw - c.right : 0;
     SCROLLINFO_ hs = { sizeof hs, 0x7, 0, maxw ? maxw - 1 : 0, (UINT)(c.right > 0 ? c.right : 1), t->xoff, 0 };
-    if (!(tv_style(t) & 0x8000 /* TVS_NOHSCROLL */)) SetScrollInfo_(t->hwnd, 0 /* SB_HORZ */, &hs, TRUE);
+    if (!(tv_style(t) & 0x8000 /* TVS_NOHSCROLL */)) SetScrollInfo_(t->hwnd, 0 /* SB_HORZ */, &hs, vis);
     t->in_scroll = false;
 }
 void changed(treeview *t) { update_scroll(t); redraw(t); }
@@ -314,7 +386,7 @@ void scroll_to(treeview *t, int top, int xoff)
 
 /* ------------------------------------------------------------------ expanding and selecting */
 
-bool expand(treeview *t, node *n, UINT how, bool user);
+bool expand(treeview *t, node *n, UINT how, bool user, bool kb = false, bool close_sibs = true);
 bool select(treeview *t, node *n, UINT cause);
 void delete_node(treeview *t, node *n);
 /* the parents of n are expanded; true if one was */
@@ -326,7 +398,7 @@ bool expand_parents(treeview *t, node *n)
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         /* TVN_ITEMEXPANDING handlers often delete and re-add children: the chain (and n) may be gone */
         if (t->dead || !item_of(t, n) || !item_of(t, *it)) return any;
-        if (!expanded(*it)) { expand(t, *it, 2, false); any = true; }
+        if (!expanded(*it)) { expand(t, *it, 2, true, false, false); any = true; }
     }
     return any;
 }
@@ -341,31 +413,34 @@ void ensure_visible(treeview *t, node *n)
 }
 bool inside(const node *n, const node *anc) { for (const node *p = n; p; p = p->parent) if (p == anc) return true; return false; }
 /* TVE_COLLAPSE 1, TVE_EXPAND 2, TVE_TOGGLE 3, TVE_COLLAPSERESET 0x8000, TVE_EXPANDPARTIAL 0x4000 */
-bool expand(treeview *t, node *n, UINT how, bool user)
+bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
 {
     UINT op = how & 3;
     if (op == 3) op = expanded(n) ? 1 : 2;
     if (op != 1 && op != 2) return false;
     if (op == 2 && (!has_children(t, n) || t->dead || !item_of(t, n))) return false;   /* TVN_GETDISPINFO may delete n */
-    if (op == 2 && expanded(n) && !(how & 0x4000)) return true;
-    if (op == 1 && !expanded(n) && !(how & 0x8000)) return false;   /* nothing to collapse: FALSE (Win11 26100) */
+    if (!kb && op == 2 && expanded(n) && !(how & 0x4000)) return true;
+    if (!kb && op == 1 && !expanded(n) && !(how & 0x8000)) return false;   /* nothing to collapse: FALSE (Win11 26100) */
+    bool was_expanded = expanded(n);
     bool tell = user || !(n->state & TVIS_EXPANDEDONCE);   /* TVM_EXPAND notifies until the item was expanded once */
     NMTREEVIEW_ nm = {};
     nm.action = op; fill_tvitem(&nm.itemNew, n);
     if (tell && tv_notify(t, &nm.hdr, (int)code(t, TVN_ITEMEXPANDING))) return false;
     if (t->dead || !item_of(t, n)) return false;
     if (op == 2) {
+        if (n->kids.empty()) return false;   /* dynamic children not added -> no expansion or TVN_ITEMEXPANDED */
         t->vis_count = -1;
-        n->state |= TVIS_EXPANDED | TVIS_EXPANDEDONCE;
+        n->state |= TVIS_EXPANDED;
         if (how & 0x4000) n->state |= TVIS_EXPANDPARTIAL;
-        if ((tv_style(t) & TVS_SINGLEEXPAND) && user && n->parent) {   /* the siblings close */
+        if ((tv_style(t) & TVS_SINGLEEXPAND) && user && close_sibs && n->parent) {   /* the siblings close */
             std::vector<node *> sibs = n->parent->kids;
             for (node *s : sibs) {
-                if (s != n && item_of(t, s) && expanded(s)) expand(t, s, 1, true);
+                if (s != n && item_of(t, s) && expanded(s)) expand(t, s, 1, true, false, false);
                 if (t->dead || !item_of(t, n)) return true;
             }
         }
     } else {
+        if (kb && !was_expanded && !(how & 0x8000)) return false;   /* keyboard collapse on collapsed node: TVN_ITEMEXPANDING only */
         t->vis_count = -1;
         n->state &= ~(UINT)(TVIS_EXPANDED | TVIS_EXPANDPARTIAL);
         if (t->sel && t->sel != n && inside(t->sel, n)) {
@@ -383,8 +458,25 @@ bool expand(treeview *t, node *n, UINT how, bool user)
     }
     fill_tvitem(&nm.itemNew, n);
     if (tell) tv_notify(t, &nm.hdr, (int)code(t, TVN_ITEMEXPANDED));
-    if (!t->dead) changed(t);
+    if (t->dead || !item_of(t, n)) return true;
+    if (op == 2) n->state |= TVIS_EXPANDEDONCE;   /* set AFTER TVN_ITEMEXPANDED */
+    changed(t);
     return true;
+}
+bool tv_item_change_v6(treeview *t, node *n, UINT new_state)
+{
+    if (!comctl_v6_active() || !n || !item_of(t, n)) { if (n) n->state = new_state; return true; }
+    NMTVITEMCHANGE_ ic = {};
+    ic.uChanged = TVIF_STATE;
+    ic.hItem = n;
+    ic.uStateNew = new_state;
+    ic.uStateOld = n->state;
+    ic.lParam = n->lparam;
+    if (tv_notify(t, &ic.hdr, TVN_ITEMCHANGINGW)) return false;
+    if (t->dead || !item_of(t, n)) return false;
+    n->state = new_state;
+    tv_notify(t, &ic.hdr, TVN_ITEMCHANGEDW);
+    return !t->dead && item_of(t, n);
 }
 bool select(treeview *t, node *n, UINT cause)
 {
@@ -393,11 +485,17 @@ bool select(treeview *t, node *n, UINT cause)
     nm.action = cause; fill_tvitem(&nm.itemOld, t->sel); fill_tvitem(&nm.itemNew, n);
     if (tv_notify(t, &nm.hdr, (int)code(t, TVN_SELCHANGING))) return false;
     if (t->dead || (n && !item_of(t, n))) return false;
-    if (t->sel && item_of(t, t->sel)) t->sel->state &= ~(UINT)TVIS_SELECTED;
     node *old = t->sel;
+    if (old && item_of(t, old)) {
+        tv_item_change_v6(t, old, old->state & ~(UINT)TVIS_SELECTED);
+        if (t->dead) return true;
+        if (n && !item_of(t, n)) return false;
+    }
     t->sel = n;
     if (n) {
-        n->state |= TVIS_SELECTED; ensure_visible(t, n);
+        tv_item_change_v6(t, n, n->state | TVIS_SELECTED);
+        if (t->dead) return true;
+        if (item_of(t, n)) ensure_visible(t, n);
         if (t->dead) return true;
         if (!item_of(t, n)) { n = nullptr; memset(&nm.itemNew, 0, sizeof nm.itemNew); }   /* deleted by a TVN_ITEMEXPANDING handler; delete_node moved t->sel */
     }
@@ -412,14 +510,14 @@ bool select(treeview *t, node *n, UINT cause)
                 if (n && item_of(t, n) && inside(n, p)) break;
                 node *parent = p->parent;
                 if (expanded(p)) {
-                    expand(t, p, 1, true);
+                    expand(t, p, 1, true, false, false);
                     if (t->dead) return true;
                 }
                 p = parent;
             }
         }
         if (!(sr & 2 /* TVNRET_SKIPNEW */) && n && item_of(t, n) && !expanded(n) && has_children(t, n) && !t->dead && item_of(t, n)) {
-            expand(t, n, 2, true);
+            expand(t, n, 2, true, false, false);
             if (t->dead) return true;
         }
     }
@@ -465,15 +563,21 @@ void delete_node(treeview *t, node *n)
         unlink_sib(n);
         if (!p->kids.empty() && p->kids.back() == n) p->kids.pop_back();
         else { auto it = std::find(p->kids.begin(), p->kids.end(), n); if (it != p->kids.end()) p->kids.erase(it); }
+        sync_first_child(p);
     }
     for (node *k : n->kids) { k->parent = nullptr; k->prev_sib = k->next_sib = nullptr; }   /* any child still pinned by an outer delete_node frame */
     t->live.erase(n);
+    { std::lock_guard<std::mutex> lk(g_tv_nodes_mu); g_tv_live_nodes.erase(n); }
     t->vis_count = -1;
     delete n;
 }
 void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
 {
-    if (it->mask & TVIF_TEXT) { n->cb = it->pszText == LPSTR_TEXTCALLBACK_; n->text = text_in(it->pszText, ansi); n->cached_w = -1; }
+    if (it->mask & TVIF_TEXT) {
+        n->cb = !it->pszText || it->pszText == LPSTR_TEXTCALLBACK_;
+        n->text = n->cb ? std::u16string() : text_in(it->pszText, ansi);
+        set_cached_w(n, -1);
+    }
     if (it->mask & TVIF_IMAGE) n->image = it->iImage;
     if (it->mask & TVIF_SELECTEDIMAGE) n->selimage = it->iSelectedImage;
     if (it->mask & TVIF_CHILDREN) n->children = it->cChildren == -1 /* I_CHILDRENCALLBACK */ ? -1 : it->cChildren ? 1 : 0;
@@ -483,7 +587,7 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_EXPANDEDIMAGE) n->exp_image = ((const TVITEMEXW_ *)it)->iExpandedImage;
     if (it->mask & TVIF_STATE) {
         UINT m = it->stateMask & ~(UINT)TVIS_SELECTED;   /* the selection goes through TVM_SELECTITEM */
-        if (m & TVIS_BOLD) n->cached_w = -1;
+        if (m & TVIS_BOLD) set_cached_w(n, -1);
         if (m & TVIS_EXPANDED) t->vis_count = -1;
         n->state = (n->state & ~m) | (it->state & m);
     }
@@ -495,6 +599,8 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
     if (!parent || parent->deleting) return nullptr;
     node *n = new node();
+    UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
+    n->owner_tid = GetCurrentThreadId_();
     n->children = -2;
     if (tv_style(t) & TVS_CHECKBOXES) n->state = 0x1000;   /* unchecked */
     apply(t, n, &is->item, ansi);
@@ -527,7 +633,9 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
         else { pos = k.size(); k.push_back(n); }
     }
     link_sibs_at(parent->kids, pos);
+    sync_first_child(parent);
     t->live.insert(n);
+    { std::lock_guard<std::mutex> lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
     if (is_visible(t, n)) {
         if (t->vis_count >= 0) {
             t->vis_count++;
@@ -537,8 +645,9 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
                     t->in_scroll = true;
                     int pp = rows_visible(t);
                     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
+                    UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
                     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, t->vis_count - 1, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
-                    SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, TRUE);
+                    SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, IsWindowVisible_(t->hwnd));
                     t->in_scroll = false;
                 }
             }
@@ -551,18 +660,31 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 }
 bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
 {
-    node *n = it ? item_of(t, it->hItem) : nullptr;
+    node *n = it ? any_live_item(t, it->hItem) : nullptr;
     if (!n) return false;
-    if (it->mask & TVIF_TEXT) {
-        std::u16string s = text_of(t, n);
-        text_out(s, it->pszText, it->cchTextMax, ansi);
-        if (t->dead || !item_of(t, n)) return false;
+    it->state = n->state;   /* Windows always populates state even when TVIF_STATE is not requested */
+    UINT cb_mask = 0;
+    if ((it->mask & TVIF_TEXT) && n->cb) cb_mask |= TVIF_TEXT;
+    if ((it->mask & TVIF_IMAGE) && n->image == I_IMAGECALLBACK_) cb_mask |= TVIF_IMAGE;
+    if ((it->mask & TVIF_SELECTEDIMAGE) && n->selimage == I_IMAGECALLBACK_) cb_mask |= TVIF_SELECTEDIMAGE;
+    if ((it->mask & TVIF_CHILDREN) && n->children == -1) cb_mask |= TVIF_CHILDREN;
+    std::u16string cb_text;
+    int cb_img = n->image, cb_sel = n->selimage, cb_kids = n->children;
+    if (cb_mask) {
+        dispinfo(t, n, cb_mask,
+                 (cb_mask & TVIF_TEXT) ? &cb_text : nullptr,
+                 (cb_mask & TVIF_IMAGE) ? &cb_img : nullptr,
+                 (cb_mask & TVIF_SELECTEDIMAGE) ? &cb_sel : nullptr,
+                 (cb_mask & TVIF_CHILDREN) ? &cb_kids : nullptr,
+                 &it->state);
+        if (t->dead || !any_live_item(t, n)) return false;
     }
-    if (it->mask & TVIF_IMAGE) it->iImage = n->image;
-    if (it->mask & TVIF_SELECTEDIMAGE) it->iSelectedImage = n->selimage;
-    if (it->mask & TVIF_CHILDREN) it->cChildren = n->children == -2 ? (n->kids.empty() ? 0 : 1) : n->children;
+    if (it->mask & TVIF_TEXT)
+        text_out((cb_mask & TVIF_TEXT) ? cb_text : n->text, it->pszText, it->cchTextMax, ansi);
+    if (it->mask & TVIF_IMAGE) it->iImage = (cb_mask & TVIF_IMAGE) ? cb_img : n->image;
+    if (it->mask & TVIF_SELECTEDIMAGE) it->iSelectedImage = (cb_mask & TVIF_SELECTEDIMAGE) ? cb_sel : n->selimage;
+    if (it->mask & TVIF_CHILDREN) it->cChildren = (cb_mask & TVIF_CHILDREN) ? cb_kids : (n->children == -2 ? (n->kids.empty() ? 0 : 1) : n->children);
     if (it->mask & TVIF_PARAM) it->lParam = n->lparam;
-    if (it->mask & TVIF_STATE) it->state = n->state & it->stateMask;
     if (it->mask & TVIF_INTEGRAL) ((TVITEMEXW_ *)it)->iIntegral = n->integral;
     if (it->mask & TVIF_STATEEX) ((TVITEMEXW_ *)it)->uStateEx = n->state_ex;
     if (it->mask & TVIF_EXPANDEDIMAGE) ((TVITEMEXW_ *)it)->iExpandedImage = n->exp_image;
@@ -654,6 +776,7 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
                 merged.push_back(k);
         }
         p->kids.swap(merged);
+        sync_first_child(p);
         for (size_t i = 0; i < p->kids.size(); i++) {
             p->kids[i]->prev_sib = i ? p->kids[i - 1] : nullptr;
             p->kids[i]->next_sib = i + 1 < p->kids.size() ? p->kids[i + 1] : nullptr;
@@ -792,7 +915,7 @@ void paint(treeview *t, HDC dc)
         int tw = (!n->cb && n->cached_w >= 0) ? n->cached_w : -1;
         if (tw < 0) {
             tw = g.width(txt_str) + 4;
-            if (!n->cb) n->cached_w = tw;
+            if (!n->cb) set_cached_w(n, tw);
         }
         RECT tr = { cx, y, cx + tw, y + h };
         if ((st & TVS_FULLROWSELECT) && hl) tr = { cx, y, c.right, y + h };
@@ -840,23 +963,23 @@ void end_edit(treeview *t, bool cancel)
     t->edit = nullptr; t->edit_item = nullptr;
     bool had_focus = get_focus() == e;
     std::u16string s = label_edit_finish(e);
+    if (s.size() > 259) s.resize(259);   /* MAX_PATH - 1 limit on Windows */
     if (t->dead) return;
     if (had_focus || !get_focus()) set_focus(t->hwnd);
     if (t->dead || !item_of(t, n)) return;
     NMTVDISPINFO_ di = {};
     di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | (cancel ? 0u : (UINT)TVIF_TEXT);
     di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
-    std::vector<WCHAR> wbuf(std::max<size_t>(s.size() + 1, 260));
-    std::vector<char> abuf(std::max<size_t>(s.size() * 3 + 1, 260));
+    WCHAR wbuf[260] = {}; char abuf[260] = {};
     if (!cancel) {
-        if (t->unicode_notify) { text_out(s, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
-        else { text_out(s, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
+        if (t->unicode_notify) { text_out(s, wbuf, 260, false); di.item.pszText = wbuf; di.item.cchTextMax = 260; }
+        else { text_out(s, abuf, 260, true); di.item.pszText = abuf; di.item.cchTextMax = 260; }
     }
     LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
     if (!t->dead && !cancel && r && item_of(t, n) && !n->cb) {
         if (di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_) n->text = text_in(di.item.pszText, !t->unicode_notify);
         else n->text = s;
-        n->cached_w = -1; changed(t);
+        set_cached_w(n, -1); changed(t);
     }
 }
 HWND edit_label(treeview *t, node *n)
@@ -864,18 +987,9 @@ HWND edit_label(treeview *t, node *n)
     kill_timer(t->hwnd, EDIT_TIMER);
     if (t->edit) end_edit(t, true);
     if (t->dead || !n || !item_of(t, n)) return nullptr;
-    set_focus(t->hwnd);
+    ensure_visible(t, n);
     if (t->dead || !item_of(t, n)) return nullptr;
     std::u16string s = text_of(t, n);
-    if (t->dead || !item_of(t, n)) return nullptr;
-    NMTVDISPINFO_ di = {};
-    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
-    WCHAR wbuf[1024]; char abuf[1024];
-    text_out(s, t->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !t->unicode_notify);
-    di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 1024;
-    if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) return nullptr;
-    if (t->dead || !item_of(t, n)) return nullptr;
-    ensure_visible(t, n);
     if (t->dead || !item_of(t, n)) return nullptr;
     int row = row_of(t, n);
     if (row < 0) return nullptr;
@@ -884,9 +998,24 @@ HWND edit_label(treeview *t, node *n)
     RECT c; client_rect(t->hwnd, &c);
     if (r.right < r.left + 80) r.right = std::min((int)c.right, (int)r.left + 80);   /* room to type */
     HWND ed = label_edit_create(t->hwnd, s, r, t->font, false);
-    if (t->dead) return nullptr;
+    if (t->dead || !ed) return nullptr;
+    send(ed, 0x00C5 /* EM_SETLIMITTEXT */, 259 /* MAX_PATH - 1 */, 0);
     t->edit = ed;
-    t->edit_item = t->edit && item_of(t, n) ? n : nullptr;
+    t->edit_item = item_of(t, n) ? n : nullptr;
+    if (!t->edit_item) { label_edit_finish(ed); t->edit = nullptr; return nullptr; }
+    NMTVDISPINFO_ di = {};
+    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
+    WCHAR wbuf[260] = {}; char abuf[260] = {};
+    text_out(s, t->unicode_notify ? (void *)wbuf : (void *)abuf, 260, !t->unicode_notify);
+    di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 260;
+    if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) {
+        if (!t->dead && t->edit == ed) { t->edit = nullptr; t->edit_item = nullptr; label_edit_finish(ed); }
+        return nullptr;
+    }
+    if (t->dead || !item_of(t, n)) {
+        if (!t->dead && t->edit == ed) { t->edit = nullptr; t->edit_item = nullptr; label_edit_finish(ed); }
+        return nullptr;
+    }
     return t->edit;
 }
 
@@ -894,8 +1023,14 @@ HWND edit_label(treeview *t, node *n)
 
 void toggle_check(treeview *t, node *n)
 {
+    int cnt = 3;
+    if (t->il[2]) {
+        UI("comctl32", ImageList_GetImageCount, int (WINAPI *)(HANDLE));
+        cnt = ImageList_GetImageCount_(t->il[2]);
+    }
     UINT img = (n->state & TVIS_STATEIMAGEMASK) >> 12;
-    n->state = (n->state & ~(UINT)TVIS_STATEIMAGEMASK) | ((img == 2 ? 1u : 2u) << 12);
+    UINT next = cnt > 1 ? (img % (UINT)(cnt - 1)) + 1u : (img == 2 ? 1u : 2u);
+    n->state = (n->state & ~(UINT)TVIS_STATEIMAGEMASK) | (next << 12);
     redraw(t);
 }
 void key(treeview *t, WPARAM vk)
@@ -927,8 +1062,8 @@ void key(treeview *t, WPARAM vk)
         if (!expanded(n)) { expand(t, n, 2, true); return; }
         to = n->kids.empty() ? nullptr : n->kids[0];
         break;
-    case 0x6B: if (n) expand(t, n, 2, true); return;                                                 /* VK_ADD */
-    case 0x6D: if (n) expand(t, n, 1, true); return;                                                 /* VK_SUBTRACT */
+    case 0x6B: if (n) expand(t, n, 2, true, true); return;                                           /* VK_ADD */
+    case 0x6D: if (n) expand(t, n, 1, true, true); return;                                           /* VK_SUBTRACT */
     case 0x6A: {                                                                                     /* VK_MULTIPLY: everything below */
         if (!n) return;
         std::vector<node *> todo = { n };
@@ -1003,13 +1138,25 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!child) break;
             delete_node(t, child);
         }
+        if (t->own_state_il && t->il[2] == t->own_state_il) {
+            UI("comctl32", ImageList_Destroy, BOOL (WINAPI *)(HANDLE));
+            ImageList_Destroy_(t->own_state_il);
+            t->il[2] = t->own_state_il = nullptr;
+        }
         return defproc(h, m, wp, lp);
     }
     case 0x0318: /* WM_PRINTCLIENT */
-    case 0x000F: { flush_scroll(t); if (t->dead) return 0; if (wp) { paint(t, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(t, p.dc); return 0; }
+    case 0x000F: {
+        if ((tv_style(t) & TVS_CHECKBOXES) && !t->il[2]) ensure_checkbox_imagelist(t);
+        flush_scroll(t); if (t->dead) return 0;
+        if (wp) { paint(t, (HDC)wp); return 0; }
+        painter p(h); if (p.dc) paint(t, p.dc);
+        return 0;
+    }
     case 0x0014: return 1;
+    case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x0005: changed(t); return 0;
-    case 0x0030: t->font = (HANDLE)wp; t->cached_font_h = -1; for (node *n : t->live) n->cached_w = -1; changed(t); return 0;
+    case 0x0030: t->font = (HANDLE)wp; t->cached_font_h = -1; for (node *n : t->live) set_cached_w(n, -1); changed(t); return 0;
     case 0x0031: return (LRESULT)t->font;
     case 0x000B: t->redraw = wp != 0; if (wp) { if (t->scroll_dirty) { t->scroll_dirty = false; update_scroll(t); } invalidate(h); } return 0;
     case 0x007D: {   /* WM_STYLECHANGED */
@@ -1027,7 +1174,14 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 t->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000u | 1u | 2u,
                                            (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
             }
+            if (!(ss[0] & TVS_CHECKBOXES) && (ss[1] & TVS_CHECKBOXES))
+                ensure_checkbox_imagelist(t);
         }
+        return 0;
+    }
+    case 0x0111: {   /* WM_COMMAND */
+        if (UI_HIWORD(wp) == 0x0200 /* EN_KILLFOCUS */ && t->edit && (HWND)lp == t->edit)
+            end_edit(t, false);
         return 0;
     }
     case 0x0087: return 0x1 | 0x80;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */
@@ -1036,20 +1190,49 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0100: key(t, wp); return 0;
     case 0x0102: type_ahead(t, (WCHAR)wp); return 0;
     case 0x0201: case 0x0204: {   /* WM_LBUTTONDOWN, WM_RBUTTONDOWN */
-        set_focus(h);
-        if (t->dead) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         UINT f; node *n = hittest(t, pt, &f);
+        if (t->dead) return 0;
         t->down = pt; t->down_item = nullptr; t->dragging = false;
-        if (n && m == 0x0201 && (f & TVHT_ONITEMBUTTON)) { expand(t, n, 3, true); return 0; }
-        if (n && m == 0x0201 && (f & TVHT_ONITEMSTATEICON) && (tv_style(t) & TVS_CHECKBOXES)) { toggle_check(t, n); return 0; }
+        if (n && m == 0x0201 && (f & TVHT_ONITEMBUTTON)) { set_focus(h); if (!t->dead && item_of(t, n)) expand(t, n, 3, true); return 0; }
+        if (n && m == 0x0201 && (f & TVHT_ONITEMSTATEICON) && (tv_style(t) & TVS_CHECKBOXES)) { set_focus(h); if (!t->dead && item_of(t, n)) toggle_check(t, n); return 0; }
         kill_timer(h, EDIT_TIMER);
         t->click_item = n && m == 0x0201 && (f & TVHT_ONITEMLABEL) && n == t->sel ? n : nullptr;   /* a second click on the selection */
-        if (n && ((f & (TVHT_ONITEMICON | TVHT_ONITEMLABEL | TVHT_ONITEMSTATEICON)) || (tv_style(t) & TVS_FULLROWSELECT))) {
-            if (m == 0x0201) { select(t, n, TVC_BYMOUSE); if (t->dead) return 0; }
-            if (item_of(t, n)) t->down_item = n;
-        }
+        bool on_item = n && ((f & (TVHT_ONITEMICON | TVHT_ONITEMLABEL | TVHT_ONITEMSTATEICON)) || (tv_style(t) & TVS_FULLROWSELECT));
+        if (on_item && item_of(t, n)) t->down_item = n;
         set_capture(h);
+        if (t->dead) return 0;
+        /* Modal click/drag detect if button-up is already queued (matches Windows capture-release before NM_CLICK/NM_RCLICK) */
+        struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; };
+        UI("user32", PeekMessageW, BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT));
+        UINT up_msg = m == 0x0201 ? 0x0202u : 0x0205u;
+        MSG_ qmsg = {};
+        if (PeekMessageW_(&qmsg, h, up_msg, up_msg, 1 /* PM_REMOVE */)) {
+            if (get_capture() == h) release_capture();
+            if (t->dead) return 0;
+            NMHDR_ nm = {};
+            LRESULT r = tv_notify(t, &nm, m == 0x0201 ? NM_CLICK : NM_RCLICK);
+            if (t->dead) return 0;
+            if (m == 0x0201 && !r) {
+                set_focus(h);
+                if (!t->dead && on_item && item_of(t, n)) select(t, n, TVC_BYMOUSE);
+                if (!t->dead && t->click_item && (tv_style(t) & TVS_EDITLABELS)) {
+                    POINT up_pt = { (short)UI_LOWORD(qmsg.lParam), (short)UI_HIWORD(qmsg.lParam) };
+                    UINT uf; node *un = hittest(t, up_pt, &uf);
+                    UI("user32", GetDoubleClickTime, UINT (WINAPI *)(void));
+                    if (!t->dead && un == t->click_item && (uf & TVHT_ONITEMLABEL)) set_timer(h, EDIT_TIMER, GetDoubleClickTime_());
+                }
+            } else if (m == 0x0204 && !r) {
+                POINT up_pt = { (short)UI_LOWORD(qmsg.lParam), (short)UI_HIWORD(qmsg.lParam) };
+                client_to_screen(h, &up_pt);
+                if (HWND par = parent_of(h)) send(par, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, UI_MAKELONG(up_pt.x, up_pt.y));
+            }
+            return 0;
+        }
+        if (m == 0x0201) {
+            set_focus(h);
+            if (!t->dead && on_item && item_of(t, n)) select(t, n, TVC_BYMOUSE);
+        }
         return 0;
     }
     case 0x0200:
@@ -1077,7 +1260,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         LRESULT r = tv_notify(t, &nm, m == 0x0202 ? NM_CLICK : NM_RCLICK);
         if (!t->dead && m == 0x0205 && !r) {   /* not handled: the context menu */
             POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) }; client_to_screen(h, &pt);
-            send(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, UI_MAKELONG(pt.x, pt.y));
+            if (HWND par = parent_of(h)) send(par, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, UI_MAKELONG(pt.x, pt.y));
         }
         return 0;
     }
@@ -1154,8 +1337,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1108: return wp <= 2 ? (LRESULT)t->il[wp] : 0;                                            /* TVM_GETIMAGELIST */
     case 0x1109: { if (wp > 2) return 0; HANDLE o = t->il[wp]; t->il[wp] = (HANDLE)lp; changed(t); return (LRESULT)o; }   /* TVM_SETIMAGELIST */
     case 0x110A: {                                                                                    /* TVM_GETNEXTITEM */
-        node *n = lp ? item_of(t, (void *)lp) : nullptr;
-        if (lp && !n && wp != 0 && wp != 5 && wp != 8 && wp != 9 && wp != 0xA) return 0;
+        node *n = (lp && (void *)lp != TVI_ROOT_) ? item_of(t, (void *)lp) : nullptr;
+        if (lp && !n && !((void *)lp == TVI_ROOT_ && wp == 4) && wp != 0 && wp != 5 && wp != 8 && wp != 9 && wp != 0xA) return 0;
         return (LRESULT)next_item(t, (UINT)wp, n);
     }
     case 0x110B: {                                                                                    /* TVM_SELECTITEM */
@@ -1201,7 +1384,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1113: {                                                                                    /* TVM_SORTCHILDREN */
         node *p = !lp || (void *)lp == TVI_ROOT_ ? &t->root : item_of(t, (void *)lp);
         if (!p || p->kids.empty()) return FALSE;
-        sort_kids(t, p, nullptr, 0, wp != 0);
+        sort_kids(t, p, nullptr, 0, false);
         if (!t->dead) changed(t);
         return TRUE;
     }

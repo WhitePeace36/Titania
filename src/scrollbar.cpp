@@ -63,6 +63,7 @@ enum { SB_LINEUP, SB_LINEDOWN, SB_PAGEUP, SB_PAGEDOWN, SB_THUMBPOSITION, SB_THUM
 enum { HIT_NOWHERE, HIT_TOP_ARROW, HIT_TOP_RECT, HIT_THUMB, HIT_BOTTOM_RECT, HIT_BOTTOM_ARROW };
 
 extern "C" void tt_set_real_class(HWND, const char *);
+bool comctl_v6_active();
 extern "C" bool tt_xproc_scroll_query(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t out_cap);
 extern "C" bool tt_xproc_scroll_call(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1, LRESULT *res);
 namespace {
@@ -818,7 +819,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: {   /* WM_NCCREATE: insufficient cbWndExtra aborts creation (Win11 26100, user32:scroll 780/792) */
         tt_window *win = tt_window_get(h);
         if (!win || win->wnd_extra < (int)sizeof(void *)) return FALSE;
-        tt_set_real_class(h, "ScrollBar");
+        if (!comctl_v6_active()) tt_set_real_class(h, "ScrollBar");
         CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
         {
             tt::ScopedLock l(sb_lock);
@@ -827,6 +828,11 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (cs && (cs->style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
         }
         return TRUE;
+    }
+    case 0x031A: { /* WM_THEMECHANGED */
+        UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+        if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE);
+        return 0;
     }
     case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
         CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;

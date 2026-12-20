@@ -127,6 +127,7 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     case 0x0082: kill_timer(h, MARQUEE_TIMER); ctl_detach<progress>(h); return defproc(h, m, wp, lp);
     case 0x0014: return 1;   /* WM_ERASEBKGND: painted in WM_PAINT */
+    case 0x031A: invalidate(h); return 0;   /* WM_THEMECHANGED */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(h, p, dc); }); return 0;   /* WM_PAINT, WM_PRINTCLIENT */
     case 0x0030: { HANDLE o = p->font; p->font = (HANDLE)wp; return (LRESULT)o; }   /* WM_SETFONT: returns the old font */
     case 0x0031: return (LRESULT)p->font;

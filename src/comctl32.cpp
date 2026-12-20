@@ -15,6 +15,7 @@
 #include "com.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "util/guest_probe.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -35,7 +36,7 @@ template <class F> F g32(const char *name) { return (F)tt_builtin_lookup("gdi32"
 
 /* ================================================================== registration */
 
-static pthread_once_t classes_once = PTHREAD_ONCE_INIT;
+bool comctl_v6_active();
 static const char *const class_names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
     "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
     "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
@@ -434,6 +435,10 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
     pager_state *ps = pGwlp ? (pager_state *)(uintptr_t)pGwlp(h, 0) : nullptr;
     switch (m) {
+    case 0x007D /* WM_STYLECHANGED */:
+    case 0x031A /* WM_THEMECHANGED */:
+        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        return 0;
     case 0x0081 /* WM_NCCREATE */: {
         ps = new (std::nothrow) pager_state();
         if (!ps) return FALSE;
@@ -548,6 +553,12 @@ static_assert(sizeof(REBARBANDINFO_RAW_) == (sizeof(void *) == 8 ? 128u : 100u))
 
 struct COLORSCHEME_RB_ { DWORD dwSize; COLORREF clrBtnHighlight, clrBtnShadow; };
 
+struct REBARINFO_RAW_ { UINT cbSize, fMask; HANDLE himl; };
+struct NMHDR_RB_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
+struct NMREBARCHEVRON_RAW_ { NMHDR_RB_ hdr; UINT uBand, wID; LPARAM lParam; RECT rc; LPARAM lParamNM; };
+static_assert(offsetof(NMREBARCHEVRON_RAW_, uBand) == (sizeof(void *) == 8 ? 24u : 12u));
+struct WINDOWPOS_RB_ { HWND hwnd, hwndInsertAfter; int x, y, cx, cy; UINT flags; };
+
 struct rebar_band {
     UINT fStyle = 0;
     COLORREF clrFore = 0, clrBack = 0;
@@ -559,14 +570,29 @@ struct rebar_band {
     UINT wID = 0, cyChild = 0, cyMaxChild = 0x7fffffffu, cyIntegral = 0, cxIdeal = 0;
     LPARAM lParam = 0;
     UINT cxHeader = 0;
+    RECT rc = {};
+    RECT rcChevron = {};
+    int row = 0;
+    int eff_w = 0;
+    bool maximized_ideal = false;
 };
 
-struct rebar_state {
+struct rebar_state : tt::ctl_base {
     COLORREF clrText = 0xffffffffu /* CLR_NONE */;
     COLORREF clrBk = 0xffffffffu /* CLR_NONE */;
     COLORREF clrBtnHighlight = 0xff000000u /* CLR_DEFAULT */;
     COLORREF clrBtnShadow = 0xff000000u /* CLR_DEFAULT */;
     HANDLE font = nullptr;
+    HANDLE himl = nullptr;
+    int img_w = 0, img_h = 0;
+    int version = 0;
+    bool v6 = false;
+    bool in_layout = false;
+    bool has_sized = false;
+    int bar_height = 0;
+    int bar_extent = 0;
+    int last_notified_h = -1;
+    std::vector<UINT> row_heights;
     std::vector<rebar_band> bands;
 };
 
@@ -576,27 +602,28 @@ static constexpr UINT kRbFixedHeaderStyle = 0x40000000u;
 
 static UINT rebar_measure_text(HWND h, rebar_state *rs, const std::u16string &s)
 {
+    (void)h;
     if (s.empty()) return 0;
-    typedef HANDLE (WINAPI *gdc_t)(HWND);
-    typedef int (WINAPI *rdc_t)(HWND, HANDLE);
+    typedef HANDLE (WINAPI *ccdc_t)(HANDLE);
+    typedef BOOL (WINAPI *ddc_t)(HANDLE);
     typedef HANDLE (WINAPI *so_t)(HANDLE, HANDLE);
     typedef HANDLE (WINAPI *gso_t)(int);
     struct SIZE_RB_ { LONG cx, cy; };
     typedef BOOL (WINAPI *gtep_t)(HANDLE, const WCHAR *, int, SIZE_RB_ *);
-    auto pGdc = u32<gdc_t>("GetDC");
-    auto pRdc = u32<rdc_t>("ReleaseDC");
+    auto pCcdc = (ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC");
+    auto pDdc = (ddc_t)tt_builtin_lookup("gdi32", "DeleteDC");
     auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
     auto pGso = (gso_t)tt_builtin_lookup("gdi32", "GetStockObject");
     auto pGtep = (gtep_t)tt_builtin_lookup("gdi32", "GetTextExtentPoint32W");
-    if (!pGdc || !pRdc || !pGtep) return (UINT)(s.size() * 8);
-    HANDLE dc = pGdc(h);
+    if (!pCcdc || !pDdc || !pGtep) return (UINT)(s.size() * 8);
+    HANDLE dc = pCcdc(nullptr);
     if (!dc) return (UINT)(s.size() * 8);
     HANDLE f = rs->font ? rs->font : (pGso ? pGso(13 /* SYSTEM_FONT */) : nullptr);
     HANDLE old = (f && pSo) ? pSo(dc, f) : nullptr;
     SIZE_RB_ sz = {};
     pGtep(dc, (const WCHAR *)s.c_str(), (int)s.size(), &sz);
     if (old && pSo) pSo(dc, old);
-    pRdc(h, dc);
+    pDdc(dc);
     return sz.cx > 0 ? (UINT)sz.cx : 0;
 }
 
@@ -607,6 +634,318 @@ static UINT rebar_calc_header(HWND h, rebar_state *rs, const rebar_band &b)
                    !(b.fStyle & 0x0100u /* RBBS_NOGRIPPER */);
     if (b.text.empty()) return gripper ? 9u : 0u;
     return (gripper ? 8u : 3u) + rebar_measure_text(h, rs, b.text);
+}
+
+static int rebar_font_height(HWND h, rebar_state *rs)
+{
+    typedef HANDLE (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HANDLE);
+    typedef HANDLE (WINAPI *so_t)(HANDLE, HANDLE);
+    typedef HANDLE (WINAPI *gso_t)(int);
+    struct TM_RB_ { LONG tmHeight; BYTE pad[56]; };
+    typedef BOOL (WINAPI *gtm_t)(HANDLE, TM_RB_ *);
+    auto pGdc = u32<gdc_t>("GetDC");
+    auto pRdc = u32<rdc_t>("ReleaseDC");
+    auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
+    auto pGso = (gso_t)tt_builtin_lookup("gdi32", "GetStockObject");
+    auto pGtm = (gtm_t)tt_builtin_lookup("gdi32", "GetTextMetricsW");
+    if (!pGdc || !pRdc || !pGtm) return 16;
+    HANDLE dc = pGdc(h);
+    if (!dc) return 16;
+    HANDLE f = rs->font ? rs->font : (pGso ? pGso(13 /* SYSTEM_FONT */) : nullptr);
+    HANDLE old = (f && pSo) ? pSo(dc, f) : nullptr;
+    TM_RB_ tm = {};
+    pGtm(dc, &tm);
+    if (old && pSo) pSo(dc, old);
+    pRdc(h, dc);
+    return tm.tmHeight > 0 ? (int)tm.tmHeight : 16;
+}
+
+static UINT rebar_band_overhead(HWND h, rebar_state *rs, const rebar_band &b)
+{
+    bool gripper = (rs->bands.size() > 1 || (b.fStyle & 0x0080u /* RBBS_GRIPPERALWAYS */)) &&
+                   !(b.fStyle & 0x0100u /* RBBS_NOGRIPPER */);
+    UINT hdr = 0;
+    if (b.fStyle & kRbFixedHeaderStyle) {
+        hdr = b.cxHeader;
+    } else {
+        if (gripper) hdr += 9u;
+        if (rs->himl && b.iImage != -1 && rs->img_w > 0) hdr += (UINT)rs->img_w + 4u;
+        if (!b.text.empty()) hdr += rebar_measure_text(h, rs, b.text) + 4u;
+    }
+    return hdr + 4u; /* REBAR_POST_CHILD = 4 */
+}
+
+static UINT rebar_band_min_w(HWND h, rebar_state *rs, const rebar_band &b)
+{
+    return b.cxMinChild + rebar_band_overhead(h, rs, b);
+}
+
+static UINT rebar_band_height(HWND h, rebar_state *rs, rebar_band &b, int font_h)
+{
+    UINT cy = 4;
+    if (b.fStyle & 0x0040u /* RBBS_VARIABLEHEIGHT */) {
+        cy = b.cyChild;
+        if (cy < b.cyMinChild) cy = b.cyMinChild;
+        if (b.cyMaxChild > 0 && cy > b.cyMaxChild) cy = b.cyMaxChild;
+        if (b.cyIntegral > 0) cy = b.cyMinChild + ((cy - b.cyMinChild) / b.cyIntegral) * b.cyIntegral;
+        b.cyChild = cy;
+    } else if (b.hwndChild) {
+        cy = b.cyMinChild;
+    } else {
+        cy = 4;
+    }
+    if (b.hwndChild && (b.fStyle & 0x0004u /* RBBS_CHILDEDGE */)) cy += 4;
+    if (!b.text.empty() && (UINT)(font_h + 4) > cy) cy = (UINT)(font_h + 4);
+    if (rs->himl && b.iImage != -1 && rs->img_h > 0 && (UINT)(rs->img_h + 4) > cy) cy = (UINT)(rs->img_h + 4);
+    if (b.hwndChild && cy < 4) cy = 4;
+    return cy;
+}
+
+static void rebar_sync_window_size(HWND h, rebar_state *rs, DWORD style, int total_h, bool notify_hc)
+{
+    typedef HWND (WINAPI *gp_t)(HWND);
+    typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
+    typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    typedef BOOL (WINAPI *mwp_t)(HWND, HWND, POINT *, UINT);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
+    auto pGp = u32<gp_t>("GetParent");
+    auto pGcr = u32<gcr_t>("GetClientRect");
+    auto pGwr = u32<gwr_t>("GetWindowRect");
+    auto pSwp = u32<swp_t>("SetWindowPos");
+    auto pMwp = u32<mwp_t>("MapWindowPoints");
+    auto pSm = u32<sm_t>("SendMessageW");
+    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
+    if (!pGp || !pGcr || !pGwr || !pSwp) return;
+
+    bool vert = (style & 0x0080u /* CCS_VERT */) != 0;
+    bool noresize = (style & 0x0004u /* CCS_NORESIZE */) != 0;
+    bool nopa = (style & 0x0008u /* CCS_NOPARENTALIGN */) != 0;
+    bool nomovey = ((style & 0x0003u) == 0x0002u); /* CCS_NOMOVEY (not CCS_BOTTOM=3!) */
+    bool nodiv = (style & 0x0040u /* CCS_NODIVIDER */) != 0;
+    bool border = (style & 0x00800000u /* WS_BORDER */) != 0;
+    bool bottom_or_right = ((style & 0x0003u) == 0x0003u); /* CCS_BOTTOM or CCS_RIGHT */
+    int div = (nodiv || border) ? 0 : 2;
+    int bw = border ? 2 : 0;
+
+    HWND par = pGp(h);
+    RECT pr = {}, wr = {};
+    if (par) pGcr(par, &pr);
+    pGwr(h, &wr);
+    if (par && pMwp) pMwp(nullptr, par, (POINT *)&wr, 2);
+
+    int x = wr.left, y = wr.top, w = wr.right - wr.left, ch = wr.bottom - wr.top;
+    if (!noresize) {
+        if (!vert) {
+            if (!nopa) {
+                x = border ? -bw : 0;
+                w = (pr.right - pr.left) + (border ? 2 * bw : 0);
+            }
+            ch = total_h + (border ? 2 * bw : 0);
+            if (!nopa && !nomovey) {
+                if (bottom_or_right) y = (pr.bottom - pr.top) - ch + (border ? bw : 0);
+                else y = div;
+            }
+        } else {
+            if (!nopa) {
+                y = border ? -bw : 0;
+                ch = (pr.bottom - pr.top) + (border ? 2 * bw : 0);
+            }
+            w = total_h + (border ? 2 * bw : 0);
+            if (!nopa && !nomovey) {
+                if (bottom_or_right) x = (pr.right - pr.left) - w + (border ? bw : 0);
+                else x = div;
+            }
+        }
+    }
+
+    int prev_h = rs->last_notified_h;
+    rs->bar_height = total_h;
+    if (!noresize) {
+        rs->in_layout = true;
+        pSwp(h, nullptr, x, y, w, ch, 0x0014u /* SWP_NOZORDER | SWP_NOACTIVATE */);
+        rs->in_layout = false;
+        if (rs->dead) return;
+    }
+    if (notify_hc && prev_h >= 0 && prev_h != total_h && par && pSm) {
+        NMHDR_RB_ nm = { h, pGwlp ? (UINT_PTR)pGwlp(h, -12 /* GWLP_ID */) : 0, (UINT)-831 /* RBN_HEIGHTCHANGE */ };
+        pSm(par, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm);
+        if (rs->dead) return;
+    }
+    rs->last_notified_h = total_h;
+}
+
+static void rebar_layout(HWND h, rebar_state *rs, bool update_size, bool notify_hc)
+{
+    if (!rs || rs->in_layout) return;
+    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
+    typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
+    typedef HWND (WINAPI *gp_t)(HWND);
+    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
+    auto pGcr = u32<gcr_t>("GetClientRect");
+    auto pGp = u32<gp_t>("GetParent");
+    DWORD style = pGwlp ? (DWORD)pGwlp(h, -16 /* GWL_STYLE */) : 0;
+    bool vert = (style & 0x0080u /* CCS_VERT */) != 0;
+    bool noresize = (style & 0x0004u /* CCS_NORESIZE */) != 0;
+    bool nopa = (style & 0x0008u /* CCS_NOPARENTALIGN */) != 0;
+    UINT sep = (style & 0x0400u /* RBS_BANDBORDERS */) ? 2u : 0u;
+
+    RECT cr = {}, pr = {};
+    if (pGcr) pGcr(h, &cr);
+    if (HWND par = pGp ? pGp(h) : nullptr; par && pGcr) pGcr(par, &pr);
+    int extent = vert ? (int)(cr.bottom - cr.top) : (int)(cr.right - cr.left);
+    if (!noresize && !nopa) {
+        int pe = vert ? (int)(pr.bottom - pr.top) : (int)(pr.right - pr.left);
+        if (pe > 0) extent = pe;
+    }
+    rs->bar_extent = extent;
+
+    int font_h = rebar_font_height(h, rs);
+    rs->row_heights.clear();
+
+    /* Collect visible band indices */
+    std::vector<size_t> vis;
+    vis.reserve(rs->bands.size());
+    for (size_t i = 0; i < rs->bands.size(); i++)
+        if (!(rs->bands[i].fStyle & 0x0008u /* RBBS_HIDDEN */)) vis.push_back(i);
+
+    /* Partition visible bands into rows */
+    std::vector<std::vector<size_t>> rows;
+    int cur_min_sum = 0;
+    for (size_t idx : vis) {
+        auto &b = rs->bands[idx];
+        int mw = (int)rebar_band_min_w(h, rs, b);
+        bool force_break = (b.fStyle & 0x0001u /* RBBS_BREAK */) != 0;
+        if (rows.empty() || force_break || (cur_min_sum + (int)sep + mw > extent)) {
+            rows.push_back({ idx });
+            cur_min_sum = mw;
+        } else {
+            rows.back().push_back(idx);
+            cur_min_sum += (int)sep + mw;
+        }
+    }
+
+    int y = 0;
+    bool var_h = (style & 0x0200u /* RBS_VARHEIGHT */) != 0;
+    UINT max_row_h = 0;
+    std::vector<UINT> raw_row_h(rows.size(), 0);
+    for (size_t r = 0; r < rows.size(); r++) {
+        UINT rh = 0;
+        for (size_t idx : rows[r]) {
+            UINT bh = rebar_band_height(h, rs, rs->bands[idx], font_h);
+            if (bh > rh) rh = bh;
+        }
+        raw_row_h[r] = rh;
+        if (rh > max_row_h) max_row_h = rh;
+    }
+
+    for (size_t r = 0; r < rows.size(); r++) {
+        UINT rh = var_h ? raw_row_h[r] : max_row_h;
+        rs->row_heights.push_back(rh);
+        auto &rb = rows[r];
+        size_t k = rb.size();
+        std::vector<int> mw(k), w(k);
+        int sum_w = (int)((k > 0 ? k - 1 : 0) * sep);
+        for (size_t j = 0; j < k; j++) {
+            auto &b = rs->bands[rb[j]];
+            b.row = (int)r;
+            mw[j] = (int)rebar_band_min_w(h, rs, b);
+            w[j] = std::max((int)b.cx, mw[j]);
+            sum_w += w[j];
+        }
+        if (extent > 0 && sum_w > extent) {
+            int excess = sum_w - extent;
+            for (int j = (int)k - 1; j >= 0 && excess > 0; j--) {
+                int cut = std::min(excess, w[j] - mw[j]);
+                w[j] -= cut;
+                excess -= cut;
+            }
+        } else if (extent > 0 && sum_w < extent && k > 0) {
+            if (r == 0 && k >= 2 && rs->bands[rb[k - 1]].cx > 0 && (int)rs->bands[rb[k - 1]].cx == w[k - 1] && w[k - 1] < w[k - 2])
+                w[k - 2] += (extent - sum_w);
+            else
+                w[k - 1] += (extent - sum_w);
+        }
+        int x = 0;
+        for (size_t j = 0; j < k; j++) {
+            auto &b = rs->bands[rb[j]];
+            b.eff_w = w[j];
+            b.rc = { x, y, x + w[j], y + (int)rh };
+            /* Chevron check: RBBS_USECHEVRON (0x0200) when band narrower than header + cxIdeal + 4 */
+            UINT need = rebar_band_overhead(h, rs, b) + b.cxIdeal;
+            if ((b.fStyle & 0x0200u /* RBBS_USECHEVRON */) && b.cxIdeal > 0 && w[j] < (int)need)
+                b.rcChevron = { b.rc.right - 12, b.rc.top, b.rc.right, b.rc.bottom };
+            else
+                b.rcChevron = {};
+            x += w[j] + (int)sep;
+        }
+        y += (int)rh + (r + 1 < rows.size() ? (int)sep : 0);
+    }
+
+    int total_h = rows.empty() ? (rs->has_sized && rs->bar_height > 0 ? rs->bar_height : 0) : y;
+    if (update_size) rebar_sync_window_size(h, rs, style, total_h, notify_hc);
+    else { rs->bar_height = total_h; if (rs->last_notified_h < 0) rs->last_notified_h = total_h; }
+}
+
+static void rebar_max_min_band(HWND h, rebar_state *rs, size_t idx, bool maximize, bool fIdeal)
+{
+    if (!rs || idx >= rs->bands.size() || (rs->bands[idx].fStyle & 0x0008u)) return;
+    int target_row = rs->bands[idx].row;
+    std::vector<size_t> row_bands;
+    for (size_t i = 0; i < rs->bands.size(); i++)
+        if (!(rs->bands[i].fStyle & 0x0008u) && rs->bands[i].row == target_row) row_bands.push_back(i);
+    if (row_bands.size() <= 1) return;
+
+    size_t pos = 0;
+    for (size_t j = 0; j < row_bands.size(); j++) if (row_bands[j] == idx) { pos = j; break; }
+
+    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
+    auto pGwlp = u32<gwlp_t>("GetWindowLongPtrW");
+    DWORD style = pGwlp ? (DWORD)pGwlp(h, -16) : 0;
+    int sep = (style & 0x0400u) ? 2 : 0;
+    int avail = rs->bar_extent - (int)(row_bands.size() - 1) * sep;
+    int sum_other_min = 0;
+    for (size_t j = 0; j < row_bands.size(); j++)
+        if (j != pos) sum_other_min += (int)rebar_band_min_w(h, rs, rs->bands[row_bands[j]]);
+    int max_w = std::max((int)rebar_band_min_w(h, rs, rs->bands[idx]), avail - sum_other_min);
+
+    if (maximize) {
+        int ideal_w = (int)(rebar_band_overhead(h, rs, rs->bands[idx]) + rs->bands[idx].cxIdeal);
+        int cur_w = rs->bands[idx].eff_w;
+        int want = (fIdeal && rs->bands[idx].cxIdeal > 0 && cur_w < ideal_w) ? std::min(max_w, ideal_w) : max_w;
+        int delta = want - cur_w;
+        if (delta > 0) {
+            rs->bands[idx].cx = (UINT)want;
+            /* Steal from bands to the right first, then to the left */
+            for (size_t j = pos + 1; j < row_bands.size() && delta > 0; j++) {
+                auto &ob = rs->bands[row_bands[j]];
+                int mw = (int)rebar_band_min_w(h, rs, ob);
+                int cut = std::min(delta, ob.eff_w - mw);
+                ob.cx = (UINT)(ob.eff_w - cut);
+                delta -= cut;
+            }
+            for (int j = (int)pos - 1; j >= 0 && delta > 0; j--) {
+                auto &ob = rs->bands[row_bands[(size_t)j]];
+                int mw = (int)rebar_band_min_w(h, rs, ob);
+                int cut = std::min(delta, ob.eff_w - mw);
+                ob.cx = (UINT)(ob.eff_w - cut);
+                delta -= cut;
+            }
+        }
+    } else {
+        /* Minimize: only effective if not the first band on the row */
+        if (pos == 0) return;
+        int mw = (int)rebar_band_min_w(h, rs, rs->bands[idx]);
+        int freed = rs->bands[idx].eff_w - mw;
+        if (freed > 0) {
+            rs->bands[idx].cx = (UINT)mw;
+            auto &prev = rs->bands[row_bands[pos - 1]];
+            prev.cx = (UINT)(prev.eff_w + freed);
+        }
+    }
+    rebar_layout(h, rs, false, false);
 }
 
 static void rebar_apply_band(rebar_band &b, const REBARBANDINFO_RAW_ *bi, bool unicode)
@@ -670,29 +1009,87 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef HWND (WINAPI *gp_t)(HWND);
     typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
-    typedef LONG_PTR (WINAPI *swlp_t)(HWND, int, LONG_PTR);
     typedef DWORD (WINAPI *gsc_t)(int);
     typedef BOOL (WINAPI *sw_t)(HWND, int);
-    static void *s_dwp, *s_sm, *s_gp, *s_gwlp, *s_swlp, *s_gsc, *s_sw;
+    static void *s_dwp, *s_sm, *s_gp, *s_gwlp, *s_gsc, *s_sw;
     auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
     auto pSm = (sm_t)tt_cached_builtin(&s_sm, "user32", "SendMessageW");
     auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetParent");
     auto pGwlp = (gwlp_t)tt_cached_builtin(&s_gwlp, "user32", "GetWindowLongPtrW");
-    auto pSwlp = (swlp_t)tt_cached_builtin(&s_swlp, "user32", "SetWindowLongPtrW");
     auto pGsc = (gsc_t)tt_cached_builtin(&s_gsc, "user32", "GetSysColor");
     auto pSw = (sw_t)tt_cached_builtin(&s_sw, "user32", "ShowWindow");
 
-    rebar_state *rs = pGwlp ? (rebar_state *)(uintptr_t)pGwlp(h, 0) : nullptr;
+    tt::CtlRef<rebar_state> rr = tt::ctl_pin<rebar_state>(h);
+    rebar_state *rs = rr.get();
     switch (m) {
     case 0x0081 /* WM_NCCREATE */: {
-        rs = new (std::nothrow) rebar_state();
+        rs = tt::ctl_attach<rebar_state>(h);
         if (!rs) return FALSE;
-        if (pSwlp) pSwlp(h, 0, (LONG_PTR)(uintptr_t)rs);
+        rr = tt::CtlRef<rebar_state>(rs);
+        rs->v6 = comctl_v6_active();
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
+    case 0x0001 /* WM_CREATE */: {
+        LRESULT r = pDwp ? pDwp(h, m, wp, lp) : 0;
+        if (rs && !rs->dead) {
+            rebar_layout(h, rs, true, false);
+            if (!rs->dead) rs->has_sized = true;
+        }
+        return r;
+    }
+    case 0x0005 /* WM_SIZE */:
+        if (rs && !rs->in_layout) rebar_layout(h, rs, true, true);
+        return 0;
+    case 0x007D /* WM_STYLECHANGED */: {
+        if (rs && wp == (WPARAM)-16) {
+            DWORD ss[2] = {};
+            if (lp && tt_mem_readable((const void *)lp, sizeof ss)) memcpy(ss, (const void *)lp, sizeof ss);
+            if ((ss[0] ^ ss[1]) & 0x0080u /* CCS_VERT */) rebar_layout(h, rs, true, false);
+        }
+        return 0;
+    }
+    case 0x0046 /* WM_WINDOWPOSCHANGING */: {
+        auto *wp_s = (WINDOWPOS_RB_ *)lp;
+        if (rs && !rs->in_layout && wp_s && tt_mem_writable(wp_s, sizeof(*wp_s))) {
+            DWORD style = pGwlp ? (DWORD)pGwlp(h, -16) : 0;
+            bool vert = (style & 0x0080u) != 0;
+            bool noresize = (style & 0x0004u) != 0;
+            bool nopa = (style & 0x0008u) != 0;
+            bool nomovey = ((style & 0x0003u) == 0x0002u);
+            bool nodiv = (style & 0x0040u) != 0;
+            bool border = (style & 0x00800000u) != 0;
+            bool bottom_or_right = ((style & 0x0003u) == 0x0003u);
+            int div = (nodiv || border) ? 0 : 2;
+            int bw = border ? 2 : 0;
+            if (!noresize) {
+                RECT pr = {};
+                if (HWND par = pGp ? pGp(h) : nullptr) {
+                    if (auto pGcr = u32<BOOL (WINAPI *)(HWND, RECT *)>("GetClientRect")) pGcr(par, &pr);
+                }
+                if (!(wp_s->flags & 1u /* SWP_NOSIZE */)) {
+                    if (!vert) {
+                        wp_s->cy = rs->bar_height + (border ? 2 * bw : 0);
+                        if (!nopa) wp_s->cx = (pr.right - pr.left) + (border ? 2 * bw : 0);
+                    } else {
+                        wp_s->cx = rs->bar_height + (border ? 2 * bw : 0);
+                        if (!nopa) wp_s->cy = (pr.bottom - pr.top) + (border ? 2 * bw : 0);
+                    }
+                }
+                if (!nopa && !(wp_s->flags & 2u /* SWP_NOMOVE */)) {
+                    if (!vert) {
+                        wp_s->x = border ? -bw : 0;
+                        if (!nomovey) wp_s->y = bottom_or_right ? ((pr.bottom - pr.top) - (rs->bar_height + (border ? bw : 0))) : div;
+                    } else {
+                        wp_s->y = border ? -bw : 0;
+                        if (!nomovey) wp_s->x = bottom_or_right ? ((pr.right - pr.left) - (rs->bar_height + (border ? bw : 0))) : div;
+                    }
+                }
+            }
+        }
+        return pDwp ? pDwp(h, m, wp, lp) : 0;
+    }
     case 0x0082 /* WM_NCDESTROY */:
-        if (pSwlp) pSwlp(h, 0, 0);
-        delete rs;
+        tt::ctl_detach<rebar_state>(h);
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     case 0x0030 /* WM_SETFONT */:
         if (rs) rs->font = (HANDLE)wp;
@@ -715,12 +1112,36 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         rebar_apply_band(b, bi, m == 0x040A);
         size_t idx = ((int)wp < 0 || (size_t)wp >= rs->bands.size()) ? rs->bands.size() : (size_t)wp;
         rs->bands.insert(rs->bands.begin() + (ptrdiff_t)idx, std::move(b));
+        rebar_layout(h, rs, true, true);
         return TRUE;
     }
     case 0x0402 /* RB_DELETEBAND */:
         if (!rs || (size_t)wp >= rs->bands.size()) return FALSE;
         rs->bands.erase(rs->bands.begin() + (ptrdiff_t)wp);
+        rebar_layout(h, rs, true, true);
         return TRUE;
+    case 0x0403 /* RB_GETBARINFO */: {
+        auto *ri = (REBARINFO_RAW_ *)lp;
+        if (!rs || !ri || !tt_mem_readable(ri, sizeof(UINT)) || ri->cbSize != sizeof(*ri) || !tt_mem_writable(ri, sizeof(*ri)))
+            return FALSE;
+        if (ri->fMask & 0x0001u /* RBIM_IMAGELIST */) ri->himl = rs->himl;
+        return TRUE;
+    }
+    case 0x0404 /* RB_SETBARINFO */: {
+        auto *ri = (const REBARINFO_RAW_ *)lp;
+        if (!rs || !ri || !tt_mem_readable(ri, sizeof(*ri)) || ri->cbSize != sizeof(*ri)) return FALSE;
+        if (ri->fMask & 0x0001u /* RBIM_IMAGELIST */) {
+            rs->himl = ri->himl;
+            rs->img_w = rs->img_h = 0;
+            if (rs->himl) {
+                typedef BOOL (WINAPI *gis_t)(HANDLE, int *, int *);
+                if (auto pGis = (gis_t)tt_builtin_lookup("comctl32", "ImageList_GetIconSize"))
+                    pGis(rs->himl, &rs->img_w, &rs->img_h);
+            }
+            rebar_layout(h, rs, true, true);
+        }
+        return TRUE;
+    }
     case 0x0406 /* RB_SETBANDINFOA */:
     case 0x040B /* RB_SETBANDINFOW */: {
         auto *bi = (const REBARBANDINFO_RAW_ *)lp;
@@ -728,7 +1149,45 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             bi->cbSize < kRbBandV3Size || bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_readable(bi, bi->cbSize))
             return FALSE;
         rebar_apply_band(rs->bands[(size_t)wp], bi, m == 0x040B);
+        rebar_layout(h, rs, true, true);
         return TRUE;
+    }
+    case 0x0409 /* RB_GETRECT */: {
+        RECT *rc = (RECT *)lp;
+        if (!rs || (size_t)wp >= rs->bands.size() || !rc || !tt_mem_writable(rc, sizeof(*rc))) return FALSE;
+        *rc = rs->bands[(size_t)wp].rc;
+        return TRUE;
+    }
+    case 0x040E /* RB_GETROWHEIGHT */:
+        if (!rs || (size_t)wp >= rs->row_heights.size()) return 0;
+        return (LRESULT)rs->row_heights[(size_t)wp];
+    case 0x041B /* RB_GETBARHEIGHT */:
+        return rs ? (LRESULT)rs->bar_height : 0;
+    case 0x041E /* RB_MINIMIZEBAND */:
+        if (!rs || (size_t)wp >= rs->bands.size()) return 0;
+        rebar_max_min_band(h, rs, (size_t)wp, false, false);
+        return 0;
+    case 0x041F /* RB_MAXIMIZEBAND */:
+        if (!rs || (size_t)wp >= rs->bands.size()) return 0;
+        rebar_max_min_band(h, rs, (size_t)wp, true, lp != 0);
+        return 0;
+    case 0x042B /* RB_PUSHCHEVRON */: {
+        if (!rs || (size_t)wp >= rs->bands.size()) return 0;
+        const auto &b = rs->bands[(size_t)wp];
+        HWND par = pGp ? pGp(h) : nullptr;
+        if (par && pSm) {
+            NMREBARCHEVRON_RAW_ nm = {};
+            nm.hdr.hwndFrom = h;
+            nm.hdr.idFrom = pGwlp ? (UINT_PTR)pGwlp(h, -12) : 0;
+            nm.hdr.code = (UINT)-841 /* RBN_CHEVRONPUSHED */;
+            nm.uBand = (UINT)wp;
+            nm.wID = b.wID;
+            nm.lParam = b.lParam;
+            nm.rc = b.rcChevron;
+            nm.lParamNM = lp;
+            pSm(par, 0x004E /* WM_NOTIFY */, nm.hdr.idFrom, (LPARAM)&nm);
+        }
+        return 0;
     }
     case 0x041C /* RB_GETBANDINFOW */:
     case 0x041D /* RB_GETBANDINFOA */: {
@@ -781,15 +1240,8 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x040C /* RB_GETBANDCOUNT */:
         return rs ? (LRESULT)rs->bands.size() : 0;
-    case 0x040D /* RB_GETROWCOUNT */: {
-        if (!rs) return 0;
-        LRESULT rows = 0;
-        for (const auto &b : rs->bands) {
-            if (b.fStyle & 0x0008u /* RBBS_HIDDEN */) continue;
-            if (rows == 0 || (b.fStyle & 0x0001u /* RBBS_BREAK */)) rows++;
-        }
-        return rows;
-    }
+    case 0x040D /* RB_GETROWCOUNT */:
+        return rs ? (LRESULT)rs->row_heights.size() : 0;
     case 0x0410 /* RB_IDTOINDEX */: {
         if (!rs) return -1;
         UINT id = (UINT)wp;
@@ -835,6 +1287,17 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (b.hwndChild && pSw) pSw(b.hwndChild, lp ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
         return TRUE;
     }
+    case 0x2007 /* CCM_SETVERSION */: {
+        if (!rs) return -1;
+        if (rs->v6) return 6;
+        int nv = (int)wp;
+        if (nv >= 6 || nv < 0) return -1;
+        int prev = rs->version;
+        rs->version = nv;
+        return prev;
+    }
+    case 0x2008 /* CCM_GETVERSION */:
+        return rs ? (rs->v6 ? 6 : rs->version) : 0;
     case 0x0427 /* RB_MOVEBAND */: {
         if (!rs || (size_t)wp >= rs->bands.size() || (size_t)lp >= rs->bands.size()) return FALSE;
         size_t from = (size_t)wp, to = (size_t)lp;
@@ -858,7 +1321,7 @@ struct ipaddr_state {
     BYTE min_v[4] = { 0, 0, 0, 0 };
     BYTE max_v[4] = { 255, 255, 255, 255 };
     bool blank[4] = { true, true, true, true };
-    HANDLE font = nullptr;
+    HANDLE font = nullptr; /* Win11 26100 quirk (comctl32:misc misc.c:1338): SysIPAddress32 deletes its WM_SETFONT handle on WM_NCDESTROY */
 };
 
 static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -909,6 +1372,11 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (m == 0x0082 /* WM_NCDESTROY */) {
+        if (st && st->font) {
+            typedef BOOL (WINAPI *do_t)(HANDLE);
+            if (auto pDo = (do_t)tt_builtin_lookup("gdi32", "DeleteObject")) pDo(st->font);
+            st->font = nullptr;
+        }
         if (pSwl) pSwl(h, 0, 0);
         delete st;
         return pDwp ? pDwp(h, m, wp, lp) : 0;
@@ -953,7 +1421,10 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0031: /* WM_GETFONT */
-        return (LRESULT)st->font;
+        return 0;
+    case 0x031A: /* WM_THEMECHANGED */
+        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        return 0;
     case 0x0464: /* IPM_CLEARADDRESS */ {
         auto pSwt = u32<swt_t>("SetWindowTextW");
         static const WCHAR kEmpty[] = { 0 };
@@ -1233,6 +1704,9 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case 0x0031: /* WM_GETFONT */
         return (LRESULT)st->font;
+    case 0x031A: /* WM_THEMECHANGED */
+        if (auto pIr = u32<BOOL (WINAPI *)(HWND, const RECT *, BOOL)>("InvalidateRect")) pIr(h, nullptr, TRUE);
+        return 0;
     case 0x1001: /* DTM_GETSYSTEMTIME */ {
         if (st->is_none) return 1 /* GDT_NONE */;
         if (!lp || !tt_mem_writable((void *)lp, sizeof(SYSTEMTIME_DT_))) return -1 /* GDT_ERROR */;
@@ -1760,6 +2234,12 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return TRUE;
     }
+    case 0x0030 /* WM_SETFONT */:
+        if (s->combo && pSm) pSm(s->combo, m, wp, lp);
+        if (s->edit && pSm) pSm(s->edit, m, wp, lp);
+        return 0;
+    case 0x0031 /* WM_GETFONT */:
+        return s->combo && pSm ? pSm(s->combo, m, 0, 0) : 0;
     case 0x0402 /* CBEM_SETIMAGELIST */: { HANDLE o = s->himl; s->himl = (HANDLE)lp; return (LRESULT)o; }
     case 0x0403 /* CBEM_GETIMAGELIST */: return (LRESULT)s->himl;
     case 0x0406 /* CBEM_GETCOMBOCONTROL */: return (LRESULT)s->combo;
@@ -1821,15 +2301,16 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_comboex, (void *)comboex_proc)
 static WNDPROC_ tt_comboex_proc(void) { return comboex_proc; }
 
-static void register_classes(void)
+static bool register_one_class(size_t i, bool v6)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef WORD (WINAPI *rc_t)(const WNDCLASSW_ *);
     static void *rc_slot_; rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "user32", "RegisterClassW");
     dwp_t dwp = u32<dwp_t>("DefWindowProcW");
-    if (!rc || !dwp) return;
-    /* the controls Titania implements (one source file each) */
+    if (!rc || !dwp || i >= sizeof(class_names) / sizeof(*class_names)) return false;
+    const char *n = class_names[i];
+    if (!strcmp(n, "SysLink") && !v6) return false;
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
         tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void), tt_syslink_proc(void), tt_monthcal_proc(void);
     static const struct { const char *name; WNDPROC_ (*proc)(void); } procs[] = {
@@ -1841,32 +2322,40 @@ static void register_classes(void)
         { "ReBarWindow32", tt_rebar_proc }, { "SysIPAddress32", tt_ipaddress_proc }, { "SysDateTimePick32", tt_datetime_proc },
         { "ComboBoxEx32", tt_comboex_proc },
     };
-    for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) {
-        const char *n = class_names[i];
-        WCHAR *w = tt_u2w(n, -1);
-        WNDCLASSW_ wc = {};
-        wc.style = 0x4000 /* CS_GLOBALCLASS */ | class_styles[i]; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
-        for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
-        if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
-        rc(&wc);
-        free(w);
-    }
+    UINT st = class_styles[i];
+    if (!strcmp(n, "tooltips_class32")) st = v6 ? (CS_D_ | CS_H_ | CS_V_ | CS_DROPSHADOW_) : (CS_D_ | 0x800u /* CS_SAVEBITS */);
+    WCHAR *w = tt_u2w(n, -1);
+    WNDCLASSW_ wc = {};
+    wc.style = 0x4000 /* CS_GLOBALCLASS */ | st; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
+    for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
+    if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
+    rc(&wc);
+    free(w);
+    return true;
+}
+static void register_classes(void)
+{
+    bool v6 = comctl_v6_active();
+    for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) register_one_class(i, v6);
 }
 static bool comctl32_mod_loaded;
 /* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
 bool tt_comctl32_register(const WCHAR *name)
 {
-    for (const char *n : class_names) {
+    bool v6 = comctl_v6_active();
+    for (size_t idx = 0; idx < sizeof(class_names) / sizeof(*class_names); idx++) {
+        const char *n = class_names[idx];
         size_t i = 0;
         while (n[i] && tt_downcase16_hot((WCHAR)(unsigned char)n[i]) == tt_downcase16_hot(name[i])) i++;
         if (!n[i] && !name[i]) {
+            if (!strcmp(n, "SysLink") && !v6) return false;
             /* Ensure comctl32.dll is loaded before RegisterClassW (outside pthread_once to avoid
              * AB-BA deadlock with tt_loader_lock / DllMain) so TT_IMAGE_PROCS thunks resolve into comctl32. */
             if (!__atomic_load_n(&comctl32_mod_loaded, __ATOMIC_ACQUIRE)) {
                 if (tt_load_library("comctl32.dll", nullptr))
                     __atomic_store_n(&comctl32_mod_loaded, true, __ATOMIC_RELEASE);
             }
-            pthread_once(&classes_once, register_classes);
+            register_one_class(idx, v6);
             return true;
         }
     }
@@ -1887,11 +2376,11 @@ bool comctl_v6_active()
     }
     return false;
 }
-static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
+static WINAPI void tt_InitCommonControls(void) { register_classes(); }
 static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc)
 {
     if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE;
-    pthread_once(&classes_once, register_classes);
+    register_classes();
     DWORD valid = comctl_v6_active() ? 0x0000FFFFu : 0x00007FFFu;
     return (icc[1] & ~valid) == 0 ? TRUE : FALSE;
 }
@@ -2671,6 +3160,18 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
     DWORD saved = tt_get_last_error();
     HANDLE img = li(inst, name, type, 0, 0, flags | (type == 0 ? 0x2000 /* LR_CREATEDIBSECTION */ : 0));
     if (!img) {
+        if (type == 0 && inst && (ULONG_PTR)name >= 120u && (ULONG_PTR)name <= 135u) {
+            typedef HMODULE (WINAPI *gmh_t)(const WCHAR *);
+            auto pGmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+            if (pGmh && inst == pGmh((const WCHAR *)u"comctl32.dll")) {
+                ULONG_PTR id = (ULONG_PTR)name;
+                int sz = (id == 121u || id == 125u || id == 131u) ? 24 : 16;
+                int w = cx > 0 ? cx : sz;
+                void *l = tt_ImageList_Create(w, sz, (mask != CLR_NONE_ ? ILC_MASK : 0) | 0xFEu, 15, grow);
+                if (l) tt_ImageList_SetImageCount(l, 15);
+                return l;
+            }
+        }
         if (tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved);
         return NULL;
     }
@@ -2850,16 +3351,30 @@ static WINAPI BOOL tt__TrackMouseEvent(void *tme)
 /* LoadIconMetric (#380): LIM_SMALL 0 / LIM_LARGE 1; LoadIconWithScaleDown (#381) */
 static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, int cx, int cy, HANDLE *icon)
 {
-    if (!icon) return (LONG)0x80004003;
+    if (!icon || !tt_mem_writable(icon, sizeof *icon)) return (LONG)0x80070057; /* E_INVALIDARG */
+    *icon = nullptr;
+    if (!name) return (LONG)0x80070057;
+    std::u16string name_copy;
+    const WCHAR *load_name = name;
+    if ((ULONG_PTR)name > 0xFFFFu) {
+        if (!tt_probe_copy_wstr(name, name_copy)) return (LONG)0x80070057;
+        load_name = (const WCHAR *)name_copy.c_str();
+    }
     typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
     static void *li_slot_; li_t const li = (li_t)tt_cached_builtin(&li_slot_, "user32", "LoadImageW");
-    *icon = li ? li(inst, name, 1 /* IMAGE_ICON */, cx, cy, 0) : NULL;
-    return *icon ? 0 : (LONG)0x80070714;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
+    UINT flags = (!inst && (ULONG_PTR)name > 0xFFFFu) ? 0x0010u /* LR_LOADFROMFILE */ : 0u;
+    *icon = li ? li(inst, load_name, 1 /* IMAGE_ICON */, cx, cy, flags) : nullptr;
+    return *icon ? 0 : (LONG)0x80070715;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
 }
 static WINAPI LONG tt_LoadIconMetric(HINSTANCE inst, const WCHAR *name, int metric, HANDLE *icon)
 {
-    int s = metric == 0 ? 16 : 32;
-    return tt_LoadIconWithScaleDown(inst, name, s, s, icon);
+    if (!icon || !tt_mem_writable(icon, sizeof *icon)) return (LONG)0x80070057;
+    *icon = nullptr;
+    if (metric != 0 && metric != 1) return (LONG)0x80070057;
+    auto pGsm = u32<int (WINAPI *)(int)>("GetSystemMetrics");
+    int cx = pGsm ? pGsm(metric == 0 ? 49 /* SM_CXSMICON */ : 11 /* SM_CXICON */) : (metric == 0 ? 16 : 32);
+    int cy = pGsm ? pGsm(metric == 0 ? 50 /* SM_CYSMICON */ : 12 /* SM_CYICON */) : (metric == 0 ? 16 : 32);
+    return tt_LoadIconWithScaleDown(inst, name, cx, cy, icon);
 }
 
 /* TASKDIALOGCONFIG (1-byte packed on both x86_64 and i386 per Windows commctrl.h) */
@@ -5826,10 +6341,12 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     return S_OK;
 }
 
+static WINAPI HRESULT tt_DllInstall_comctl32(BOOL, LPCWSTR) { return S_OK; }
+
 static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
 {
     if (!lpClassName) return FALSE;
-    pthread_once(&classes_once, register_classes);
+    tt_comctl32_register(lpClassName);
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef BOOL (WINAPI *gci_t)(HINSTANCE, LPCWSTR, WNDCLASSW_ *);
     auto pGci = u32<gci_t>("GetClassInfoW");
@@ -6097,7 +6614,7 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(ImageList_Merge), TT_X(ImageList_Read), TT_X(ImageList_ReadEx), TT_X(ImageList_Write), TT_X(ImageList_WriteEx),
     TT_X(ImageList_SetDragCursorImage), TT_X(ImageList_SetFilter), TT_X(ImageList_SetColorTable), { "#390", (void *)tt_ImageList_SetColorTable },
     TT_X(ImageList_CoCreateInstance), TT_X(HIMAGELIST_QueryInterface), TT_X(DrawShadowText),
-    { "DllGetVersion", (void *)tt_DllGetVersion_comctl32 },
+    { "DllGetVersion", (void *)tt_DllGetVersion_comctl32 }, { "DllInstall", (void *)tt_DllInstall_comctl32 },
     TT_X(MenuHelp), { "#2", (void *)tt_MenuHelp },
     TT_X(ShowHideMenuCtl), { "#3", (void *)tt_ShowHideMenuCtl },
     TT_X(GetEffectiveClientRect), { "#4", (void *)tt_GetEffectiveClientRect },
@@ -6120,6 +6637,7 @@ TT_EXPORTS("comctl32", comctl32,
     { "#404", (void *)tt_CreateMRUListLazyW },
     TT_X(RegisterClassNameW),
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric),
+    { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
     { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
     TT_X(SendNotify), { "#341", (void *)tt_SendNotify }, TT_X(SendNotifyEx), { "#342", (void *)tt_SendNotifyEx },

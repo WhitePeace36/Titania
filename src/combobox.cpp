@@ -648,7 +648,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(h);   /* the window may go during a notification */
     Combo *c = pin.get();
     if (m == 0x0081 /* WM_NCCREATE */ || m == 0x0001 /* WM_CREATE */)
-        tt_set_real_class(h, "ComboBox");
+        if (!comctl_v6_active()) tt_set_real_class(h, "ComboBox");
     if (m == 0x0001 /* WM_CREATE */) return create(h, (CREATESTRUCT_ *)lp);
     if (!c) return DefWindowProcW_(h, m, wp, lp);
     bool handled;
@@ -658,6 +658,9 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000F: paint(c); return 0;                                    /* WM_PAINT */
     case 0x0014: return 1;                                              /* WM_ERASEBKGND */
     case 0x0005: if (!c->resizing) layout(c); return 0;                 /* WM_SIZE */
+    case 0x007D: /* WM_STYLECHANGED */
+    case 0x031A: /* WM_THEMECHANGED */
+        { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); return 0; }
     case 0x0046: {                                                      /* WM_WINDOWPOSCHANGING: a drop-down combo keeps its closed height */
         if (!lp || !tt_mem_writable((void *)lp, sizeof(WINDOWPOS_))) return 0;
         WINDOWPOS_ *p = (WINDOWPOS_ *)lp;

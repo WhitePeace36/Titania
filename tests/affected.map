@@ -5132,3 +5132,19 @@ src/security.cpp          ^wave_1307_ntdll_conformance\b
 src/debugapi.cpp          ^wave_1307_ntdll_conformance\b
 src/powrprof.cpp          ^wave_1307_ntdll_conformance\b
 src/kernel32_sysinfo.cpp  ^wave_1307_ntdll_conformance\b
+# wave_1309_comctl32_controls: Win11 26100 comctl32 misc, rebar, treeview, toolbar, and listview closure
+tests/wave_1309_comctl32_controls.c ^wave_1309_comctl32_controls\b
+src/comctl32.cpp          ^wave_1309_comctl32_controls\b
+src/treeview.cpp          ^wave_1309_comctl32_controls\b
+src/toolbar.cpp           ^wave_1309_comctl32_controls\b
+src/listview.cpp          ^wave_1309_comctl32_controls\b
+src/tab.cpp               ^wave_1309_comctl32_controls\b
+src/trackbar.cpp          ^wave_1309_comctl32_controls\b
+src/stdctrls.cpp          ^wave_1309_comctl32_controls\b
+src/combobox.cpp          ^wave_1309_comctl32_controls\b
+src/controls.cpp          ^wave_1309_comctl32_controls\b
+src/scrollbar.cpp         ^wave_1309_comctl32_controls\b
+src/progress.cpp          ^wave_1309_comctl32_controls\b
+src/statusbar.cpp         ^wave_1309_comctl32_controls\b
+src/updown.cpp            ^wave_1309_comctl32_controls\b
+src/monthcal.cpp          ^wave_1309_comctl32_controls\b

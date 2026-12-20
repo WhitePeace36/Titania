@@ -340,7 +340,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     int t = btype(h);
     switch (m) {
     case WM_NCCREATE_: {
-        tt_set_real_class(h, "Button");
+        if (!comctl_v6_active()) tt_set_real_class(h, "Button");
         DWORD orig_style = style_of(h);
         /* Windows XP+ turns BS_USERBUTTON into BS_PUSHBUTTON at window creation. */
         if (t == BS_USERBUTTON) {
@@ -363,6 +363,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return def(h, m, wp, lp);
     }
     case 0x007D /* WM_STYLECHANGED */: b->style = (LONG)style_of(h); return 0;
+    case 0x031A /* WM_THEMECHANGED */: invalidate(h); return 0;
     case WM_NCDESTROY_: detach<button>(h); return def(h, m, wp, lp);
     case WM_GETDLGCODE_:
         if (t == BS_SPLITBUTTON) return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON | DLGC_WANTARROWS;
@@ -928,7 +929,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     ctl_ref<stat_> sr(state<stat_>(h));
     stat_ *s = sr.get();
     if (m == 0 || m == WM_NCCREATE_ || m == 0x0001 /* WM_CREATE */)
-        tt_set_real_class(h, "Static");
+        if (!comctl_v6_active()) tt_set_real_class(h, "Static");
     if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = (int)(style_of(h) & SS_TYPEMASK);
     switch (m) {
@@ -974,6 +975,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         detach<stat_>(h);
         return def(h, m, wp, lp);
     case WM_GETDLGCODE_: return DLGC_STATIC;
+    case 0x031A /* WM_THEMECHANGED */: invalidate(h); return 0;
     case WM_NCHITTEST_: return (style_of(h) & SS_NOTIFY) ? HTCLIENT : HTTRANSPARENT;
     case WM_ERASEBKGND_: return 1;
     case WM_PAINT_: static_paint(h, s); return 0;
@@ -1588,7 +1590,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!e && m != WM_NCCREATE_) return def(h, m, wp, lp);
     switch (m) {
     case WM_NCCREATE_: {
-        tt_set_real_class(h, "Edit");
+        if (!comctl_v6_active()) tt_set_real_class(h, "Edit");
         LRESULT r = def(h, m, wp, lp);
         if ((e = attach<edit>(h))) {
             e->text = title(h);
@@ -1604,6 +1606,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case 0x0002: /* WM_DESTROY */
         return e->v6 ? 1 : 0;
+    case 0x031A: /* WM_THEMECHANGED */
+        invalidate(h);
+        return 0;
     case 0x0083: /* WM_NCCALCSIZE */
         if ((style_of(h) & 0x00800000u /* WS_BORDER */) && !(exstyle_of(h) & 0x200u /* WS_EX_CLIENTEDGE */) &&
             !(style_of(h) & (0x00200000u | 0x00100000u | 0x00400000u /* WS_DLGFRAME */ | 0x00040000u)))
