@@ -839,7 +839,7 @@ static WINAPI __attribute__((no_stack_protector)) HMODULE tt_GetModuleHandleW(LP
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
-static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
+static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
     if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
         if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
@@ -896,13 +896,40 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     *out = h;
     return TRUE;
 }
-static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out)
+static inline __attribute__((always_inline)) BOOL module_handle_ex_fast(DWORD flags, const void *name, bool wide, HMODULE *out, const void *ra)
 {
-    return module_handle_ex(flags, name, true, out, __builtin_return_address(0));
+    if (__builtin_expect((flags == 2u /* UNCHANGED_REFCOUNT */ && !name) ||
+                         (flags == 6u /* FROM_ADDRESS | UNCHANGED_REFCOUNT */ && name != NULL), 1) &&
+        __builtin_expect(out != NULL, 1)) {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_write_range(out, sizeof *out, &pst), 0)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (flags == 2u) {
+            HMODULE h = peb_image_base();
+            if (__builtin_expect(h != NULL && !tt_trace_syscalls, 1)) {
+                *out = h;
+                return TRUE;
+            }
+        } else {
+            tt_module *tm = tt_main_module;
+            if (__builtin_expect(tm && (uintptr_t)name >= (uintptr_t)tm->base &&
+                                 (uintptr_t)name < (uintptr_t)tm->base + tm->size, 1)) {
+                *out = (HMODULE)tm->base;
+                return TRUE;
+            }
+        }
+    }
+    return module_handle_ex_slow(flags, name, wide, out, ra);
 }
-static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out)
 {
-    return module_handle_ex(flags, name, false, out, __builtin_return_address(0));
+    return module_handle_ex_fast(flags, name, true, out, __builtin_return_address(0));
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
+{
+    return module_handle_ex_fast(flags, name, false, out, __builtin_return_address(0));
 }
 /* the A functions: names in the ANSI code page */
 static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0)); }
@@ -1476,6 +1503,35 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
         if (tt_trace_syscalls)
             tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
     }
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) FARPROC tt_gpa_builtin_cache_hit(HMODULE h, LPCSTR name)
+{
+    tt_module *m = gpa_last;
+    if (__builtin_expect(m && (HMODULE)m->base == h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0), 1)) {
+        builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(x != NULL, 1)) {
+            uintptr_t v = (uintptr_t)name;
+            void *p = NULL;
+            if (!(v >> 16)) {
+                if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE);
+            } else {
+                uint32_t hh = 0;
+                if (gpa_hash_peek(name, &hh)) {
+                    for (unsigned i = hh;; i++) {
+                        gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                        if (!e) break;
+                        if (e->h == hh) {
+                            bool eq = false;
+                            if (!gpa_streq_peek(e->name, name, &eq)) break;
+                            if (eq) { p = e->fn; break; }
+                        }
+                    }
+                }
+            }
+            if (__builtin_expect(p != NULL && p != GPA_NOTFOUND, 1)) return (FARPROC)p;
+        }
+    }
+    return NULL;
 }
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {

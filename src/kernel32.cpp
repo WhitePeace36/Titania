@@ -251,13 +251,57 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LON
     return 0;
 }
 
-static void tm_to_st(const struct tm *tm, int ms, SYSTEMTIME *st)
+static TT_K32_AI bool ticks_to_systemtime_inline(int64_t t, WORD *f)
 {
-    st->wYear = (WORD)(tm->tm_year + 1900); st->wMonth = (WORD)(tm->tm_mon + 1); st->wDayOfWeek = (WORD)tm->tm_wday;
-    st->wDay = (WORD)tm->tm_mday; st->wHour = (WORD)tm->tm_hour; st->wMinute = (WORD)tm->tm_min; st->wSecond = (WORD)tm->tm_sec; st->wMilliseconds = (WORD)ms;
+    if (t < 0) return false;
+    int64_t ms = t / 10000, days = ms / 86400000, rem = ms % 86400000;
+    int64_t z = days + 584694, era = z / 146097, doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153, m = mp < 10 ? mp + 3 : mp - 9;
+    f[0] = (WORD)(yoe + era * 400 + (m <= 2)); f[1] = (WORD)m; f[2] = (WORD)((days + 1) % 7);   /* 1601-01-01: Monday */
+    f[3] = (WORD)(doy - (153 * mp + 2) / 5 + 1);
+    f[4] = (WORD)(rem / 3600000); f[5] = (WORD)(rem / 60000 % 60); f[6] = (WORD)(rem / 1000 % 60); f[7] = (WORD)(rem % 1000);
+    return true;
 }
-static WINAPI void tt_GetSystemTime(SYSTEMTIME *st) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm); tm_to_st(&tm, (int)(ts.tv_nsec / 1000000), st); }
-static WINAPI void tt_GetLocalTime(SYSTEMTIME *st) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; localtime_r(&ts.tv_sec, &tm); tm_to_st(&tm, (int)(ts.tv_nsec / 1000000), st); }
+/* Lock-free minute-keyed UTC->local offset cache: high 32 bits = UTC minute since 1601 (0 = invalid),
+ * low 32 bits = signed tm_gmtoff in seconds. Cleared by tt_tz_invalidate_cache(). */
+static uint64_t g_local_tz_cache;
+static WINAPI __attribute__((noinline, cold)) int64_t local_gmtoff_100ns_slow(uint64_t utc_ticks, uint32_t min_key)
+{
+    int64_t unix_sec = (int64_t)(utc_ticks / 10000000ULL) - 11644473600LL;
+    time_t sec = (time_t)unix_sec;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    int32_t off = (int32_t)tm.tm_gmtoff;
+    if (min_key) {
+        uint64_t packed = ((uint64_t)min_key << 32) | (uint32_t)off;
+        __atomic_store_n(&g_local_tz_cache, packed, __ATOMIC_RELEASE);
+    }
+    return (int64_t)off * 10000000LL;
+}
+static TT_K32_AI int64_t local_gmtoff_100ns(uint64_t utc_ticks)
+{
+    uint64_t min64 = utc_ticks / 600000000ULL;
+    uint32_t min_key = (min64 > 0 && min64 <= 0xFFFFFFFFULL) ? (uint32_t)min64 : 0u;
+    uint64_t cached = __atomic_load_n(&g_local_tz_cache, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(min_key != 0 && (uint32_t)(cached >> 32) == min_key, 1))
+        return (int64_t)(int32_t)(uint32_t)cached * 10000000LL;
+    return local_gmtoff_100ns_slow(utc_ticks, min_key);
+}
+static WINAPI TT_K32_NOSP void tt_GetSystemTime(SYSTEMTIME *st)
+{
+    if (__builtin_expect(!st, 0)) return;
+    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    ticks_to_systemtime_inline((int64_t)t, (WORD *)st);
+}
+static WINAPI TT_K32_NOSP void tt_GetLocalTime(SYSTEMTIME *st)
+{
+    if (__builtin_expect(!st, 0)) return;
+    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    int64_t lt = (int64_t)t + local_gmtoff_100ns(t);
+    if (__builtin_expect(lt < 0, 0)) lt = 0;
+    ticks_to_systemtime_inline(lt, (WORD *)st);
+}
 /* SYSTEMTIME <-> FILETIME in plain arithmetic (proleptic Gregorian; no time_t, which is 32 bits on i386).
  * f is a SYSTEMTIME as WORD[8]: year, month, day of week (ignored), day, hour, minute, second, ms. As
  * RtlTimeFieldsToTime: years 1601-30827 and every field in range, else false and nothing written (bug: an
@@ -278,18 +322,7 @@ bool tt_systemtime_to_ticks(const WORD *f, int64_t *t)
     return true;
 }
 /* false (nothing written) for negative times, as FileTimeToSystemTime */
-bool tt_ticks_to_systemtime(int64_t t, WORD *f)
-{
-    if (t < 0) return false;
-    int64_t ms = t / 10000, days = ms / 86400000, rem = ms % 86400000;
-    int64_t z = days + 584694, era = z / 146097, doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    int64_t mp = (5 * doy + 2) / 153, m = mp < 10 ? mp + 3 : mp - 9;
-    f[0] = (WORD)(yoe + era * 400 + (m <= 2)); f[1] = (WORD)m; f[2] = (WORD)((days + 1) % 7);   /* 1601-01-01: Monday */
-    f[3] = (WORD)(doy - (153 * mp + 2) / 5 + 1);
-    f[4] = (WORD)(rem / 3600000); f[5] = (WORD)(rem / 60000 % 60); f[6] = (WORD)(rem / 1000 % 60); f[7] = (WORD)(rem % 1000);
-    return true;
-}
+bool tt_ticks_to_systemtime(int64_t t, WORD *f) { return ticks_to_systemtime_inline(t, f); }
 static WINAPI BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
 {
     if (!ft || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -305,11 +338,11 @@ static WINAPI BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)((uint64_t)t >> 32);
     return TRUE;
 }
-static WINAPI BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
+static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
 {
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) + (int64_t)tm.tm_gmtoff * 10000000;
+    uint64_t now = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) + local_gmtoff_100ns(now);
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
     return TRUE;
 }
@@ -424,6 +457,7 @@ static zone_cache zcache[2];
 static pthread_mutex_t zcache_lock = PTHREAD_MUTEX_INITIALIZER;
 void tt_tz_invalidate_cache(void)
 {
+    __atomic_store_n(&g_local_tz_cache, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&zcache_lock);
     memset(zcache, 0, sizeof(zcache));
     pthread_mutex_unlock(&zcache_lock);

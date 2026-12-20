@@ -277,10 +277,21 @@ struct RumbleJob {
     int ff_id;
     WORD strong, weak;
 };
+struct RumbleJobs {
+    RumbleJob sbuf[2];
+    size_t scount = 0;
+    std::vector<RumbleJob> hbuf;
+    void push_back(const RumbleJob &j)
+    {
+        if (scount < 2) sbuf[scount++] = j;
+        else hbuf.push_back(j);
+    }
+    bool empty() const { return scount == 0; }
+};
 void free_pad(Pad *p);
 
 /* stage a motor write (xi.lock held); real evdev ioctl/write runs unlocked in run_rumble_jobs() */
-void send_rumble_locked(Pad &p, WORD strong, WORD weak, std::vector<RumbleJob> &jobs)
+void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
 {
     if (p.ff_busy) {
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
@@ -298,56 +309,59 @@ void send_rumble_locked(Pad &p, WORD strong, WORD weak, std::vector<RumbleJob> &
     jobs.push_back({ &p, p.fd, p.ff_id, strong, weak });
 }
 /* execute staged rumble ioctl/write outside xi.lock so slow Bluetooth/HID drivers never stall input */
-void run_rumble_jobs(const std::vector<RumbleJob> &jobs)
+void run_one_rumble_job(const RumbleJob &j)
 {
-    for (const RumbleJob &j : jobs) {
-        int new_id = j.ff_id;
-        bool ok = true;
-        bool stop = !j.strong && !j.weak;
-        if (stop) {
-            if (j.ff_id >= 0) {
-                struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)j.ff_id; e.value = 0;
-                ssize_t w;
-                do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
-            }
+    int new_id = j.ff_id;
+    bool ok = true;
+    bool stop = !j.strong && !j.weak;
+    if (stop) {
+        if (j.ff_id >= 0) {
+            struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)j.ff_id; e.value = 0;
+            ssize_t w;
+            do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
+        }
+    } else {
+        struct ff_effect fe = {};
+        fe.type = FF_RUMBLE;
+        fe.id = (int16_t)j.ff_id;
+        fe.u.rumble.strong_magnitude = j.strong;
+        fe.u.rumble.weak_magnitude = j.weak;
+        fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
+        if (ioctl(j.fd, EVIOCSFF, &fe) < 0) {
+            TT_TRACE("xinput: EVIOCSFF failed on fd %d: %s\n", j.fd, strerror(errno));
+            ok = false;
         } else {
-            struct ff_effect fe = {};
-            fe.type = FF_RUMBLE;
-            fe.id = (int16_t)j.ff_id;
-            fe.u.rumble.strong_magnitude = j.strong;
-            fe.u.rumble.weak_magnitude = j.weak;
-            fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
-            if (ioctl(j.fd, EVIOCSFF, &fe) < 0) {
-                TT_TRACE("xinput: EVIOCSFF failed on fd %d: %s\n", j.fd, strerror(errno));
-                ok = false;
-            } else {
-                new_id = fe.id;
-                struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)fe.id; e.value = 1;
-                ssize_t w;
-                do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
-            }
+            new_id = fe.id;
+            struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)fe.id; e.value = 1;
+            ssize_t w;
+            do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
         }
-        pthread_mutex_lock(&xi.lock);
-        Pad *p = j.p;
-        p->ff_busy = false;
-        bool kick = false;
-        if (!p->closed) {
-            if (stop) p->ff_armed_at = 0;
-            else if (!ok) p->ff_sent = false;
-            else { p->ff_id = new_id; p->ff_armed_at = now_ms(); }
-            kick = p->ff_pend && xi.wake >= 0;
-        }
-        int wake_fd = kick ? xi.wake : -1;
-        Pad *dead = (!--p->ff_pins && p->closed) ? p : nullptr;
-        pthread_mutex_unlock(&xi.lock);
-        if (dead) free_pad(dead);
-        if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
     }
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = j.p;
+    p->ff_busy = false;
+    bool kick = false;
+    if (!p->closed) {
+        if (stop) p->ff_armed_at = 0;
+        else if (!ok) p->ff_sent = false;
+        else { p->ff_id = new_id; p->ff_armed_at = now_ms(); }
+        kick = p->ff_pend && xi.wake >= 0;
+    }
+    int wake_fd = kick ? xi.wake : -1;
+    Pad *dead = (!--p->ff_pins && p->closed) ? p : nullptr;
+    pthread_mutex_unlock(&xi.lock);
+    if (dead) free_pad(dead);
+    if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
+}
+void run_rumble_jobs(const RumbleJobs &jobs)
+{
+    for (size_t i = 0; i < jobs.scount; i++) run_one_rumble_job(jobs.sbuf[i]);
+    for (const RumbleJob &j : jobs.hbuf) run_one_rumble_job(j);
 }
 /* the pad's vibration changed (xi.lock held): dropped when the motors already have it, else left to the input thread
  * (a real pad's EVIOCSFF can block: on a uinput pad, Steam's virtual ones, it waits for the owning process; bug:
  * XInputSetState stalled the game thread there). Written now (via jobs) only without an input thread to wake. */
-void rumble_locked(Pad &p, std::vector<RumbleJob> &jobs, bool xinput = true)
+void rumble_locked(Pad &p, RumbleJobs &jobs, bool xinput = true)
 {
     /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib */
     bool on = !xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
@@ -569,7 +583,7 @@ void *input_thread(void *)
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
         int wait_ms = 250;
-        std::vector<RumbleJob> rjobs;
+        RumbleJobs rjobs;
         /* the Steam overlay opened or closed (seen within one wait): motors off, or the game's vibration again */
         uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
         if (ov != xi.overlay_seen) { xi.overlay_seen = ov; for (Pad *p : xi.pads) rumble_locked(*p, rjobs); }
@@ -750,7 +764,7 @@ static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
 {
     if (i >= 4 || !v) return ERROR_BAD_ARGUMENTS;
     XINPUT_VIBRATION vib = *v;
-    std::vector<RumbleJob> rjobs;
+    RumbleJobs rjobs;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
@@ -1039,7 +1053,7 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
 
 static WINAPI void tt_XInputEnable(BOOL e)
 {
-    std::vector<RumbleJob> rjobs;
+    RumbleJobs rjobs;
     pad_locked(0);
     xi.enabled = e;
     for (int i = 0; i < 4; i++) publish(i);
@@ -1208,7 +1222,7 @@ bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 }
 int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
 {
-    std::vector<RumbleJob> rjobs;
+    RumbleJobs rjobs;
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
     if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; rumble_locked(*p, rjobs, false); }

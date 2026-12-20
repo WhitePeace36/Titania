@@ -670,17 +670,63 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
     ldr_set_lsv(saved_lsv);
     return *out ? ST_SUCCESS : (gerr == ERROR_MOD_NOT_FOUND || gerr == ERROR_INVALID_HANDLE) ? ST_DLL_NOT_FOUND : ST_ORDINAL_NOT_FOUND;
 }
-static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
+extern "C" WINAPI FARPROC tt_gpa_builtin_cache_hit(HMODULE h, LPCSTR name);   /* loader_api.cpp: 0-XMM lock-free builtin cache hit */
+static WINAPI __attribute__((noinline)) NTSTATUS ldr_get_proc_slow(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller)
 {
-    return ldr_get_proc_impl(m, name, ord, out, 0, __builtin_return_address(0));
+    return ldr_get_proc_impl(m, name, ord, out, flags, caller);
 }
-static WINAPI NTSTATUS tt_LdrGetProcedureAddressEx(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags)
+static inline __attribute__((always_inline)) NTSTATUS ldr_get_proc_fast(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller)
 {
-    return ldr_get_proc_impl(m, name, ord, out, flags, __builtin_return_address(0));
+    if (__builtin_expect(!out, 0)) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!tt_probe_write_range(out, sizeof(*out), &pst), 0)) return pst;
+    *out = nullptr;
+    if (__builtin_expect(flags == 0 && m != nullptr && !tt_trace_syscalls, 1)) {
+        if (name) {
+            if (__builtin_expect(!tt_probe_read_range(name, sizeof(ANSI_STRING_), &pst), 0)) return pst;
+            ANSI_STRING_ as;
+            memcpy(&as, name, sizeof as);
+            if (as.Length) {
+                if (__builtin_expect(!tt_probe_read_range(as.Buffer, as.Length, &pst), 0)) return pst;
+                if (__builtin_expect(as.Length < 128, 1)) {
+                    char nbuf[128];
+                    bool bad = false;
+                    for (USHORT i = 0; i < as.Length; i++) {
+                        uint8_t c = 0;
+                        if (__builtin_expect(!tt_peek_u8(as.Buffer + i, &c) || c == 0, 0)) { bad = true; break; }
+                        nbuf[i] = (char)c;
+                    }
+                    if (__builtin_expect(!bad && !(nbuf[0] == 'w' && nbuf[1] == 'g'), 1)) {
+                        nbuf[as.Length] = '\0';
+                        if (FARPROC p = tt_gpa_builtin_cache_hit(m, nbuf)) {
+                            *out = (void *)p;
+                            return ST_SUCCESS;
+                        }
+                    }
+                }
+                return ldr_get_proc_slow(m, name, ord, out, flags, caller);
+            }
+        }
+        if (__builtin_expect(ord != 0 && ord <= 0xFFFFu, 1)) {
+            if (FARPROC p = tt_gpa_builtin_cache_hit(m, (LPCSTR)(ULONG_PTR)ord)) {
+                *out = (void *)p;
+                return ST_SUCCESS;
+            }
+        }
+    }
+    return ldr_get_proc_slow(m, name, ord, out, flags, caller);
 }
-static WINAPI NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, void *caller)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
 {
-    return ldr_get_proc_impl(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
+    return ldr_get_proc_fast(m, name, ord, out, 0, __builtin_return_address(0));
+}
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddressEx(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags)
+{
+    return ldr_get_proc_fast(m, name, ord, out, flags, __builtin_return_address(0));
+}
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, void *caller)
+{
+    return ldr_get_proc_fast(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
 }
 static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size);
 /* a module's export by name, without load side effects or LastError clobber (NULL if absent or forwarded) */

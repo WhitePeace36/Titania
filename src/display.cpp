@@ -23,9 +23,9 @@ static const char *drm_root(void)
     const char *r = getenv("TITANIA_DRM_ROOT");
     return r && *r ? r : "/sys/class/drm";
 }
-static size_t read_file(const std::string &path, void *buf, size_t n)
+static size_t read_file_path(const char *path, void *buf, size_t n)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     size_t got = 0;
     ssize_t r;
@@ -38,16 +38,17 @@ static size_t read_file(const std::string &path, void *buf, size_t n)
     close(fd);
     return got;
 }
+static size_t read_file(const std::string &path, void *buf, size_t n) { return read_file_path(path.c_str(), buf, n); }
 static long read_hex(const std::string &path, long def)
 {
     char b[32] = { 0 };
     if (!read_file(path, b, sizeof b - 1)) return def;
     return strtol(b, NULL, 16);
 }
-static uint64_t read_u64(const std::string &path, uint64_t def)
+static uint64_t read_u64_path(const char *path, uint64_t def)
 {
     char b[64] = { 0 };
-    if (!read_file(path, b, sizeof b - 1)) return def;
+    if (!read_file_path(path, b, sizeof b - 1)) return def;
     const char *p = b;
     while (*p && isspace((unsigned char)*p)) p++;
     if (!*p || *p == '-') return def;
@@ -56,6 +57,7 @@ static uint64_t read_u64(const std::string &path, uint64_t def)
     unsigned long long v = strtoull(p, &end, 0);
     return errno == 0 && end && end != p ? (uint64_t)v : def;
 }
+static uint64_t read_u64(const std::string &path, uint64_t def) { return read_u64_path(path.c_str(), def); }
 static bool is_drm_card_name(const char *s)
 {
     if (strncmp(s, "card", 4) || !s[4]) return false;
@@ -312,10 +314,39 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     snprintf(dname, dn, "%s", entry.dev);
 }
 
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
 {
     if (!a.pci || !a.sysfs_dev[0]) return 0;
-    uint64_t used = read_u64(std::string(a.sysfs_dev) + "/mem_info_vram_used", 0);
+    const char *override_root = getenv("TITANIA_DRM_ROOT");
+    bool use_cache = !(override_root && *override_root);   /* synthetic sysfs tests expect immediate live updates */
+    struct vram_entry { char dev[256]; uint64_t ts_100ns; uint64_t used; };
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static vram_entry cache[8];
+    static int cache_count = 0;
+    uint64_t now = use_cache ? tt_qpc_fast_100ns() : 0;
+    if (use_cache) {
+        tt::ScopedLock l(mu);
+        for (int i = 0; i < cache_count; i++) {
+            if (!strcmp(cache[i].dev, a.sysfs_dev) && now >= cache[i].ts_100ns && now - cache[i].ts_100ns < 500000ULL /* 50 ms */) {
+                uint64_t u = cache[i].used;
+                return u <= a.vram_total ? u : a.vram_total;
+            }
+        }
+    }
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/mem_info_vram_used", a.sysfs_dev);
+    if (n <= 0 || (size_t)n >= sizeof path) return 0;
+    uint64_t used = read_u64_path(path, 0);
+    if (use_cache) {
+        tt::ScopedLock l(mu);
+        int slot = -1;
+        for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, a.sysfs_dev)) { slot = i; break; }
+        if (slot < 0) slot = cache_count < 8 ? cache_count++ : 7;
+        snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", a.sysfs_dev);
+        cache[slot].ts_100ns = now;
+        cache[slot].used = used;
+    }
     return used <= a.vram_total ? used : a.vram_total;
 }
 

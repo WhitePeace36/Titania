@@ -156,7 +156,53 @@ static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
 static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
-static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p && tt_mem_writable(p, sizeof *p)) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
+#ifdef __x86_64__
+static int rdtscp_cpu_ex_state;   /* 0 = unprobed, 1 = rdtscp available, -1 = fallback to sched_getcpu */
+static WINAPI __attribute__((noinline, cold)) DWORD get_cpu_ex_fallback_ms(void)
+{
+    int st = __atomic_load_n(&rdtscp_cpu_ex_state, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        uint32_t eax_ = 0x80000000u, ebx_ = 0, ecx_ = 0, edx_ = 0;
+        __asm__ volatile("cpuid" : "+a"(eax_), "=b"(ebx_), "+c"(ecx_), "=d"(edx_));
+        if (eax_ >= 0x80000001u) {
+            eax_ = 0x80000001u; ecx_ = 0;
+            __asm__ volatile("cpuid" : "+a"(eax_), "=b"(ebx_), "+c"(ecx_), "=d"(edx_));
+            st = (edx_ & (1u << 27)) ? 1 : -1;
+        } else {
+            st = -1;
+        }
+        __atomic_store_n(&rdtscp_cpu_ex_state, st, __ATOMIC_RELEASE);
+    }
+    if (st > 0) {
+        uint32_t a_, d_, c_;
+        __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
+        return c_ & 0xFFFu;
+    }
+    int c = sched_getcpu();
+    return c < 0 ? 0 : (DWORD)c;
+}
+#endif
+static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p)
+{
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) return;
+    DWORD cpu;
+#ifdef __x86_64__
+    if (__builtin_expect(__atomic_load_n(&rdtscp_cpu_ex_state, __ATOMIC_RELAXED) > 0, 1)) {
+        uint32_t a_, d_, c_;
+        __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
+        cpu = c_ & 0xFFFu;
+    } else {
+        cpu = get_cpu_ex_fallback_ms();
+    }
+#else
+    int c = sched_getcpu();
+    cpu = c < 0 ? 0 : (DWORD)c;
+#endif
+    p->Group = 0;
+    p->Number = (BYTE)cpu;
+    p->Reserved = 0;
+}
 
 /* ProcThreadAttributeList: Win11 ABI layout (shared with spawn.cpp CreateProcess). */
 struct proc_thread_attr_ { DWORD_PTR attr; SIZE_T size; void *value; };

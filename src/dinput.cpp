@@ -505,10 +505,11 @@ struct Device {
     void overlay_closed_locked();
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
+    static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
     bool foreground_ok_atomic() const
     {
         DWORD c = __atomic_load_n(&coop, __ATOMIC_ACQUIRE);
-        return !(c & DISCL_FOREGROUND) || tt_user_active_window() == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
+        return !(c & DISCL_FOREGROUND) || active_window_ms() == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
     }
     void sync_state_locked();
     void fill_neutral_state(void *data, DWORD size) const;
@@ -1393,33 +1394,26 @@ public:
         if (was && ver >= 0x800) update_raw_input_for(kind);
         return was ? DI_OK : DI_NOEFFECT;
     }
-    HRESULT WINAPI GetDeviceState(DWORD size, void *data) override
+    static inline __attribute__((always_inline)) void copy_small_0xmm(void *dst, const void *src, DWORD n)
     {
-        Device *dv = v_;
-        /* lock-free seqlock fast path for non-relative acquired devices (keyboard, joystick, absolute mouse) */
-        if (__builtin_expect(size <= Device::SNAP_MAX && data != nullptr &&
-                             __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED) &&
-                             !__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
-                             __atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) &&
-                             dv->foreground_ok_atomic() &&
-                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED), 1)) {
-            BYTE tmp[Device::SNAP_MAX];
-            for (int tries = 0; tries < 4; tries++) {
-                uint32_t s0 = __atomic_load_n(&dv->snap_seq, __ATOMIC_ACQUIRE);
-                if (s0 & 1) continue;
-                bool ok = __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED);
-                DWORD sz = __atomic_load_n(&dv->snap_size, __ATOMIC_RELAXED);
-                if (!ok || sz == 0 || sz > Device::SNAP_MAX || sz != size) break;
-                memcpy(tmp, dv->snap_data, sz);
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
-                    NTSTATUS pst = 0;
-                    if (!tt_probe_write_range(data, sz, &pst)) return E_POINTER_;
-                    memcpy(data, tmp, sz);
-                    return DI_OK;
-                }
-            }
+        uint8_t *d = (uint8_t *)dst;
+        const uint8_t *s = (const uint8_t *)src;
+        while (n >= 8) {
+            uint64_t w;
+            memcpy(&w, s, 8);
+            memcpy(d, &w, 8);
+            s += 8; d += 8; n -= 8;
         }
+        if (n >= 4) {
+            uint32_t w;
+            memcpy(&w, s, 4);
+            memcpy(d, &w, 4);
+            s += 4; d += 4; n -= 4;
+        }
+        while (n--) *d++ = *s++;
+    }
+    static WINAPI __attribute__((noinline)) HRESULT get_device_state_slow(Device *dv, DWORD size, void *data)
+    {
         NTSTATUS pst = 0;
         bool data_ok = !size || (data && size <= 1024u * 1024u && tt_probe_write_range(data, size, &pst));
         BYTE sbuf[512];
@@ -1452,6 +1446,36 @@ public:
         if (!hr && size) memcpy(data, tmp, size);
         return hr;
     }
+    __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+    HRESULT WINAPI GetDeviceState(DWORD size, void *data) override
+    {
+        Device *dv = v_;
+        /* lock-free seqlock fast path for non-relative acquired devices (keyboard, joystick, absolute mouse) */
+        if (__builtin_expect(size <= Device::SNAP_MAX && data != nullptr &&
+                             __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED) &&
+                             !__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
+                             __atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) &&
+                             dv->foreground_ok_atomic() &&
+                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED), 1)) {
+            uint64_t tmp[(Device::SNAP_MAX + 7) / 8];
+            for (int tries = 0; tries < 4; tries++) {
+                uint32_t s0 = __atomic_load_n(&dv->snap_seq, __ATOMIC_ACQUIRE);
+                if (s0 & 1) continue;
+                bool ok = __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED);
+                DWORD sz = __atomic_load_n(&dv->snap_size, __ATOMIC_RELAXED);
+                if (!ok || sz == 0 || sz > Device::SNAP_MAX || sz != size) break;
+                copy_small_0xmm(tmp, dv->snap_data, sz);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
+                    NTSTATUS pst = 0;
+                    if (!tt_probe_write_range(data, sz, &pst)) return E_POINTER_;
+                    copy_small_0xmm(data, tmp, sz);
+                    return DI_OK;
+                }
+            }
+        }
+        return get_device_state_slow(dv, size, data);
+    }
     HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
     {
         Device *dv = v_;
@@ -1473,14 +1497,19 @@ public:
         }
         HRESULT hr = DI_OK;
         size_t n = 0;
-        std::vector<DIDEVICEOBJECTDATA_> snap;
+        DIDEVICEOBJECTDATA_ sbuf[32];
+        std::vector<DIDEVICEOBJECTDATA_> hbuf;
+        DIDEVICEOBJECTDATA_ *snap = sbuf;
         if (!dv->buffer_size) hr = DIERR_NOTBUFFERED;
         if (!hr) {
             (void)dv->overlay_open();
             n = dv->queue.size();
             if (out) {
                 n = n < req ? n : req;
-                if (n) snap.assign(dv->queue.begin(), dv->queue.begin() + (long)n);
+                if (n) {
+                    if (n > 32) { hbuf.resize(n); snap = hbuf.data(); }
+                    for (size_t i = 0; i < n; i++) snap[i] = dv->queue[i];
+                }
             } else if (req != INFINITE_) n = n < req ? n : req;
             if (!(flags & DIGDD_PEEK)) dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
             if (dv->overflow) { if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW; if (!(flags & DIGDD_PEEK)) dv->overflow = false; }

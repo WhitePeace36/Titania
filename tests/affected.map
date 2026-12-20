@@ -6424,3 +6424,15 @@ src/gdi_text.cpp               ^wave_1394_h3b_gdi_dwrite\b
 src/gdiplus.cpp                ^wave_1394_h3b_gdi_dwrite\b
 src/dwrite.cpp                 ^wave_1394_h3b_gdi_dwrite\b
 src/dwrite_text.cpp            ^wave_1394_h3b_gdi_dwrite\b
+src/file.cpp                   ^wave_1393_h3c_core_hotpath\b
+src/winmm_timer.cpp            ^wave_1393_h3c_core_hotpath\b
+src/kernel32_heap.cpp          ^wave_1393_h3c_core_hotpath\b
+src/kernel32_ext.cpp           ^wave_1393_h3c_core_hotpath\b
+src/kernel32.cpp               ^wave_1393_h3c_core_hotpath\b
+src/dinput.cpp                 ^wave_1393_h3c_core_hotpath\b
+src/xinput.cpp                 ^wave_1393_h3c_core_hotpath\b
+src/display.cpp                ^wave_1393_h3c_core_hotpath\b
+src/msvcrt.cpp                 ^wave_1393_h3c_core_hotpath\b
+src/msvcrt_str.cpp             ^wave_1393_h3c_core_hotpath\b
+src/rtl.cpp                    ^wave_1393_h3c_core_hotpath\b
+src/loader_api.cpp             ^wave_1393_h3c_core_hotpath\b

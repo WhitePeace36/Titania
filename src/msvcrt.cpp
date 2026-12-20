@@ -23,7 +23,18 @@
 /* errno is the host's thread-local errno: Titania's CRT functions report through it, and the program's
  * own "errno = 0; strtod(...); if (errno)" sees exactly what the call set (copying the host value
  * into a separate variable on every _errno() call handed programs stale errors from unrelated calls). */
-static CDECL int *tt__errno(void) { return &errno; }
+static __thread int *tls_errno __attribute__((tls_model("local-exec")));
+static TT_COLD_FN uintptr_t errno_init_cold(uintptr_t, uintptr_t)
+{
+    int *p = &errno;
+    tls_errno = p;
+    return (uintptr_t)p;
+}
+static CDECL __attribute__((no_stack_protector)) int *tt__errno(void)
+{
+    int *p = tls_errno;
+    return __builtin_expect(p != NULL, 1) ? p : (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
+}
 int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
 static CDECL int tt__get_errno(int *e) { if (!e) { tt_crt_invalid_parameter(); return EINVAL; } *e = errno; return 0; }   /* NULL: errno is kept */
 static CDECL int tt__set_errno(int e) { errno = e; return 0; }
@@ -65,14 +76,16 @@ int tt_crt::crt_host_errno(int e)
     return 5 /* EIO */;
 }
 
-static pthread_mutex_t crt_locks[64];
+struct alignas(64) crt_lock_slot { pthread_mutex_t m; };
+static crt_lock_slot crt_locks[64];
 __attribute__((constructor)) static void locks_init(void)
 {
     pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    for (int i = 0; i < 64; i++) pthread_mutex_init(&crt_locks[i], &a);
+    for (int i = 0; i < 64; i++) pthread_mutex_init(&crt_locks[i].m, &a);
+    pthread_mutexattr_destroy(&a);
 }
-static CDECL void tt__lock(int n) { pthread_mutex_lock(&crt_locks[n & 63]); }
-static CDECL void tt__unlock(int n) { pthread_mutex_unlock(&crt_locks[n & 63]); }
+static CDECL void tt__lock(int n) { pthread_mutex_lock(&crt_locks[n & 63].m); }
+static CDECL void tt__unlock(int n) { pthread_mutex_unlock(&crt_locks[n & 63].m); }
 extern "C" void tt_crt_lock(int n) { tt__lock(n); }
 extern "C" void tt_crt_unlock(int n) { tt__unlock(n); }
 /* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen). The owner is
@@ -80,7 +93,7 @@ extern "C" void tt_crt_unlock(int n) { tt__unlock(n); }
  * mutex kinds process.cpp's region filter reads: fine on glibc, the only libc Titania builds against. */
 extern "C" bool tt_crt_trylock(int n, pid_t *owner)
 {
-    pthread_mutex_t *m = &crt_locks[n & 63];
+    pthread_mutex_t *m = &crt_locks[n & 63].m;
     if (pthread_mutex_trylock(m) == 0) return true;
     *owner = (pid_t)__atomic_load_n(&m->__data.__owner, __ATOMIC_RELAXED);
     return false;
@@ -88,8 +101,8 @@ extern "C" bool tt_crt_trylock(int n, pid_t *owner)
 /* another thread holds lock n (it may be stopped there); the calling thread does not wait */
 extern "C" bool tt_crt_lock_busy(int n)
 {
-    if (pthread_mutex_trylock(&crt_locks[n & 63])) return true;
-    pthread_mutex_unlock(&crt_locks[n & 63]);
+    if (pthread_mutex_trylock(&crt_locks[n & 63].m)) return true;
+    pthread_mutex_unlock(&crt_locks[n & 63].m);
     return false;
 }
 
@@ -641,6 +654,7 @@ static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, b
 extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
 extern WINAPI void tt_heap_free_ms(void *p);
 extern WINAPI void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new);
+extern WINAPI size_t tt_heap_size_ms(const void *p);
 static WINAPI __attribute__((noinline, cold)) void *alloc_failed_ms(void *old, size_t n, bool zero)
 {
     return alloc_failed(old, n, zero);
@@ -669,7 +683,7 @@ static CDECL __attribute__((no_stack_protector)) void *tt_realloc(void *p, size_
     return __builtin_expect(q != NULL, 1) ? q : alloc_failed_ms(p, n, false);
 }
 static CDECL __attribute__((no_stack_protector)) void tt_free(void *p) { tt_heap_free_ms(p); }
-static CDECL size_t tt__msize(void *p) { return tt_heap_size(p); }
+static CDECL __attribute__((no_stack_protector)) size_t tt__msize(void *p) { return tt_heap_size_ms(p); }
 static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
 static CDECL void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size(p); return s != (size_t)-1 && n <= s ? p : NULL; }
 static CDECL __attribute__((no_stack_protector)) void *tt__malloc_base(size_t n) { return tt_malloc(n); }
@@ -749,6 +763,12 @@ static CDECL __attribute__((noinline)) void *crt_memset_large(void *d, int c, si
 static CDECL __attribute__((noinline)) int crt_memcmp_large(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL __attribute__((noinline)) void *crt_memchr_large(const void *s, int c, size_t n) { return (void *)memchr(s, c, n); }
 
+extern "C" CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_crt_memmove_ms(void *d, const void *s, size_t n)
+{
+    if (__builtin_expect(!n, 0)) return d;
+    if (__builtin_expect(n <= 64, 1)) { crt_move_small((uint8_t *)d, (const uint8_t *)s, n); return d; }
+    return crt_memmove_large(d, s, n);
+}
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_memcpy(void *d, const void *s, size_t n)
 {
     if (__builtin_expect(!n, 0)) return d;

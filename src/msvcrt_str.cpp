@@ -26,7 +26,27 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
     return (size_t)(p - s);
 #endif
 }
-static CDECL size_t tt_strnlen(const char *s, size_t n) { return strnlen(s, n); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strnlen(const char *s, size_t n)
+{
+    const char *p = s;
+    size_t rem = n;
+#ifdef __x86_64__
+    while (rem && ((uintptr_t)p & 7u)) {
+        if (!*p) return (size_t)(p - s);
+        p++; rem--;
+    }
+    while (rem >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        if ((w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull) {
+            for (int i = 0; i < 8; i++) if (!p[i]) return (size_t)(p - s) + (size_t)i;
+        }
+        p += 8; rem -= 8;
+    }
+#endif
+    while (rem && *p) { p++; rem--; }
+    return (size_t)(p - s);
+}
 /* _stricmp/_strnicmp: every byte through the locale's tolower, as the CRT's _stricmp_l. In the "C" and UTF-8 locales
  * that is A-Z only, which is glibc's strcasecmp in the host's "C" locale.
  * NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
@@ -826,8 +846,9 @@ static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d) { return wcstok_impl(s, d, &wcstok_tls); }
 static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx ? ctx : &wcstok_tls); }
 static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx); }
-static CDECL WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { return ((WCHAR*)memcpy(d, s, n * 2)); }
-static CDECL WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { return ((WCHAR*)memmove(d, s, n * 2)); }
+extern "C" CDECL void *tt_crt_memmove_ms(void *d, const void *s, size_t n);
+static CDECL __attribute__((no_stack_protector)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { return (WCHAR *)tt_crt_memmove_ms(d, s, n * 2); }
+static CDECL __attribute__((no_stack_protector)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { return (WCHAR *)tt_crt_memmove_ms(d, s, n * 2); }
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
 static CDECL int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) { WCHAR x = rd16(a + i), y = rd16(b + i); if (x != y) return x < y ? -1 : 1; } return 0; }
 static CDECL WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) if (rd16(s + i) == c) return (WCHAR *)s + i; return NULL; }

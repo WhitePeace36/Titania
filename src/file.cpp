@@ -2884,19 +2884,60 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
  * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable */
 const DWORD tt_file::DOSATTRIB_STORED = 0x2 /* HIDDEN */ | 0x4 /* SYSTEM */ | 0x20 /* ARCHIVE */ | 0x100 /* TEMPORARY */ |
                                       0x1000 /* OFFLINE */ | 0x2000 /* NOT_CONTENT_INDEXED */;
+static bool parse_dosattrib_val(const char *v, ssize_t n, DWORD *out)
+{
+    if (n <= 0) return false;
+    char buf[32];
+    if ((size_t)n >= sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, v, (size_t)n);
+    buf[n] = 0;
+    unsigned long x = strtoul(buf, nullptr, 0);
+    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */ | 0x200 /* SPARSE_FILE: FSCTL_SET_SPARSE */);
+    return true;
+}
 static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out)
 {
     if (!path) return false;
-    struct stat ls;
-    if (!lstat(path, &ls) && S_ISLNK(ls.st_mode) && st && ls.st_dev == st->st_dev && ls.st_ino == st->st_ino)
-        return tt_link_attrs_get(path, &ls, out);
+    if (st) {
+        if (S_ISLNK(st->st_mode))
+            return tt_link_attrs_get(path, st, out);
+        /* tt_link_reparse / tt_file_link_stat rewrite symlink st_mode to S_IFREG|S_IFDIR with size=0, blocks=0, mode 0777 */
+        if ((st->st_mode & 0777) == 0777 && st->st_size == 0 && st->st_blocks == 0) {
+            struct stat ls;
+            if (!lstat(path, &ls) && S_ISLNK(ls.st_mode) && ls.st_dev == st->st_dev && ls.st_ino == st->st_ino)
+                return tt_link_attrs_get(path, &ls, out);
+        }
+    } else {
+        struct stat ls;
+        if (!lstat(path, &ls) && S_ISLNK(ls.st_mode))
+            return tt_link_attrs_get(path, &ls, out);
+    }
     char v[32];
     ssize_t n = getxattr(path, "user.DOSATTRIB", v, sizeof v - 1);
-    if (n <= 0) return false;
-    v[n] = 0;
-    unsigned long x = strtoul(v, nullptr, 0);
-    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */ | 0x200 /* SPARSE_FILE: FSCTL_SET_SPARSE */);
-    return true;
+    return parse_dosattrib_val(v, n, out);
+}
+static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, const char *fp_hint)
+{
+    bool dir = S_ISDIR(st->st_mode);
+    DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored = 0;
+    bool has_dos = false;
+    if (fd >= 0 && (!o || o->u.file.link != TT_FILE_LINK) && !S_ISLNK(st->st_mode)) {
+        char v[32];
+        ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
+        if (n > 0) has_dos = parse_dosattrib_val(v, n, &stored);
+        else if (n < 0 && errno == EBADF) {
+            /* O_PATH fd: fgetxattr returns EBADF, fall back to path lookup */
+            tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
+            has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored);
+        }
+    } else {
+        tt::Malloc<char> fp(fp_hint ? nullptr : tt_file_path_dup(o));
+        has_dos = read_dosattrib(fp_hint ? fp_hint : fp.get(), st, &stored);
+    }
+    if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
+    if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
+    if (S_ISSOCK(st->st_mode)) a |= 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
+    return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
 }
 DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const char *full)
 {
@@ -2970,7 +3011,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
-    fi->dwFileAttributes = attrs_from_stat(&st, fp) | rp;
+    fi->dwFileAttributes = attrs_from_stat_fd(fd, o.get(), &st, fp) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
@@ -2982,13 +3023,48 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
 }
 static WINAPI BOOL tt_GetFileTime(HANDLE h, FILETIME *c, FILETIME *a, FILETIME *w)
 {
-    BY_HANDLE_FILE_INFORMATION fi;
-    if (!tt_GetFileInformationByHandle(h, &fi)) return FALSE;
+    static void *s_qif;
+    if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) {
+        BY_HANDLE_FILE_INFORMATION fi;
+        if (!get_finfo_via_nt(fn, h, &fi)) return FALSE;
+        if ((c && !tt_mem_writable(c, sizeof(*c))) || (a && !tt_mem_writable(a, sizeof(*a))) || (w && !tt_mem_writable(w, sizeof(*w)))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (c) *c = fi.ftCreationTime; if (a) *a = fi.ftLastAccessTime; if (w) *w = fi.ftLastWriteTime;
+        return TRUE;
+    }
+    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    extern bool tt_pipe_is_dir(const tt_object *o);
+    if (o && tt_pipe_is_dir(o.get())) {
+        if ((c && !tt_mem_writable(c, sizeof(*c))) || (a && !tt_mem_writable(a, sizeof(*a))) || (w && !tt_mem_writable(w, sizeof(*w)))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (c) *c = { 0, 0 }; if (a) *a = { 0, 0 }; if (w) *w = { 0, 0 };
+        return TRUE;
+    }
+    if (fd < 0) {
+        if (o) {
+            extern bool tt_cmapi_has(tt_object *o);
+            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb || tt_cmapi_has(o.get());
+            tt_set_last_error(dev ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE);
+        }
+        return FALSE;
+    }
+    struct stat st; struct timespec birth;
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, c ? &birth : nullptr)) {
+        tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+        tt_set_last_error(tt_path_error(fp, errno));
+        return FALSE;
+    }
     if ((c && !tt_mem_writable(c, sizeof(*c))) || (a && !tt_mem_writable(a, sizeof(*a))) || (w && !tt_mem_writable(w, sizeof(*w)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (c) *c = fi.ftCreationTime; if (a) *a = fi.ftLastAccessTime; if (w) *w = fi.ftLastWriteTime;
+    if (c) unix_to_ft(&birth, c);
+    if (a) unix_to_ft(&st.st_atim, a);
+    if (w) unix_to_ft(&st.st_mtim, w);
     return TRUE;
 }
 /* NULL, 0 and 0xFFFFFFFF'FFFFFFFF leave a time unchanged; Linux has no settable creation time, so that one
@@ -3129,15 +3205,18 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     /* a known class with a buffer that is not there: ERROR_NOACCESS */
     if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; struct timespec birth;
-    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
-    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, cls == 0 ? &birth : nullptr)) {
+        tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+        tt_set_last_error(tt_path_error(fp, errno));
+        return FALSE;
+    }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
         unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
         unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
         unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
-        tt_wr32_le(b + 32, attrs_from_stat(&st, fp) | rp);
+        tt_wr32_le(b + 32, attrs_from_stat_fd(fd, o.get(), &st, nullptr) | rp);
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
@@ -3149,8 +3228,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         extern bool tt_fd_path(int fd, std::string *out);
         std::string cur;
-        const char *use_p = fp;
-        if (!o->u.file.link && tt_fd_path(fd, &cur)) use_p = cur.c_str();
+        bool have_fd = !o->u.file.link && tt_fd_path(fd, &cur);
+        tt::Malloc<char> fp(have_fd ? nullptr : tt_file_path_dup(o.get()));
+        const char *use_p = have_fd ? cur.c_str() : fp.get();
         char *wp = use_p ? tt_unix_to_win(use_p) : strdup("\\");
         WCHAR *w = wp ? tt_u2w(wp[0] && wp[1] == ':' ? wp + 2 : wp, -1) : NULL;
         if (!w) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* (bug: a NULL name was dereferenced) */
@@ -3162,12 +3242,13 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         }
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself or AF_UNIX socket, else 0 */
-        tt_wr32_le(buf, attrs_from_stat(&st, fp) | rp);
+        tt_wr32_le(buf, attrs_from_stat_fd(fd, o.get(), &st, nullptr) | rp);
         tt_wr32_le((uint8_t *)buf + 4, rp ? tt_file_link_tag(o.get()) : S_ISSOCK(st.st_mode) ? 0x80000023u : 0);
     } else if (cls == 16) {                /* FileStorageInfo */
         static const DWORD si[7] = { 512, 4096, 4096, 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
         memcpy(buf, si, sizeof si);
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
+        tt::Malloc<char> fp(tt_file_path_dup(o.get()));
         memset(buf, 0, 24);
         tt_wr64_le(buf, (uint64_t)tt_fp::volume_serial(st.st_dev, o->u.file.fd, fp));
         tt_wr64_le((uint8_t *)buf + 8, (uint64_t)st.st_ino);

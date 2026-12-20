@@ -2028,6 +2028,18 @@ size_t tt_heap_size(const void *p)
     if (k == HEAP_PRIVATE) return xh_user_size(p);
     return k == HEAP_GLIBC ? malloc_usable_size((void *)p) : (size_t)-1;
 }
+static WINAPI __attribute__((noinline, cold)) size_t ms_heap_size_ms_slow(const void *p)
+{
+    return tt_heap_size(p);
+}
+WINAPI TT_NOSP size_t tt_heap_size_ms(const void *p)
+{
+    size_t w;
+    if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && ((uintptr_t)p & 15) == 0 &&
+                         peek_inline((const size_t *)p - 1, &w) && w == heap_magic(p), 1))
+        return ((const size_t *)p)[-2];
+    return ms_heap_size_ms_slow(p);
+}
 /* resize one of our blocks without moving it: shrinking always works, growing while the slab slot
  * or xheap chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
 bool tt_heap_resize_in_place(void *p, size_t n)
@@ -2142,13 +2154,18 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
     return heap_realloc_status(p, n, zero_new, &e);
 }
 
-static WINAPI HANDLE tt_GetProcessHeap(void)
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
+static TT_COLD_FN uintptr_t get_process_heap_cold(uintptr_t, uintptr_t)
 {
-    if (tt_thread_has_teb()) {
+    return (uintptr_t)process_heap();
+}
+static WINAPI TT_NOSP HANDLE tt_GetProcessHeap(void)
+{
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
         uint8_t *peb = *(uint8_t *volatile *)(tt_teb() + TEB_Peb);
-        if (peb) return *(HANDLE volatile *)(peb + PEB_ProcessHeap);
+        if (__builtin_expect(peb != NULL, 1)) return *(HANDLE volatile *)(peb + PEB_ProcessHeap);
     }
-    return (HANDLE)process_heap();
+    return (HANDLE)TT_COLD_CALL(get_process_heap_cold, 0, 0);
 }
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f | 0x1000u /* HEAP_CLASS_1 */, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed

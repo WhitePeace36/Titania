@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "mmcss.h"
+#include <sys/mman.h>
 #include <time.h>
 
 namespace {
@@ -85,11 +86,32 @@ bool cb_executable(const void *p)
            mbi.State == 0x1000u && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x100u);
 }
 
+/* Cache callback executability per slot keyed on the process VM generation page so steady-state
+ * 1 ms TIME_PERIODIC ticks skip tt_virtual_query() (global mem_lock), while any VirtualFree,
+ * VirtualProtect, UnmapViewOfFile, or FreeLibrary immediately invalidates the cache. */
+const uint64_t *vm_gen_ptr()
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    static const uint64_t *ptr = nullptr;
+    pthread_once(&once, [] {
+        int fd = tt_vm_gen_fd();
+        if (fd < 0) return;
+        void *p = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) {
+            tt_vm_hide_range(p, 4096);
+            ptr = (const uint64_t *)p;
+        }
+    });
+    return ptr;
+}
+
 DWORD WINAPI timer_thread(void *)
 {
     auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
     tt_mmcss_scope mmcss("Audio");   /* bug: SetThreadPriority(TIME_CRITICAL) alone is a no-op without CAP_SYS_NICE */
     pthread_once(&wake_once, init_wake);
+    struct CbCache { UINT id = 0; void *func = nullptr; uint64_t gen = 0; bool ok = false; };
+    CbCache cb_cache[MAX_TIMERS];
     pthread_mutex_lock(&lock);
     for (;;) {
         MmTimer *next = nullptr;
@@ -120,8 +142,20 @@ DWORD WINAPI timer_thread(void *)
         bool bad_cb = false;
         if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
         else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
-        else if (cb_executable(t.func)) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
-        else bad_cb = true;
+        else {
+            const uint64_t *vg = vm_gen_ptr();
+            uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
+            CbCache &cc = cb_cache[t.id % MAX_TIMERS];
+            bool exec_ok;
+            if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
+                exec_ok = cc.ok;
+            } else {
+                exec_ok = cb_executable(t.func);
+                if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
+            }
+            if (exec_ok) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
+            else bad_cb = true;
+        }
         if (hold_cb) pthread_mutex_unlock(&cb_lock);
         pthread_mutex_lock(&lock);
         if (bad_cb && next->id == t.id) {
