@@ -326,7 +326,7 @@ static DWORD user_obj_init_sd(const SD_ *in_sd, bool desktop, std::vector<BYTE> 
     DWORD what = 0;
     if (in.part[0]) what |= 1;
     if (in.part[1]) what |= 2;
-    if (in.ctrl & 0x10) what |= 8;
+    if (in.ctrl & 0x10) what |= 0x18;
     if (in.ctrl & 0x04) what |= 4;
     if (!what) return 0;
     std::vector<BYTE> in_blob = build_sd(in, 0xF);

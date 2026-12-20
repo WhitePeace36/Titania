@@ -676,7 +676,7 @@ namespace tt_user32 { bool thread_sent_hooked_for(HWND hwnd); }
 bool tt_user32::thread_sent_hooked_for(HWND hwnd)
 {
     if (!sent_hooked()) return false;
-    if (hwnd == (HWND)(uintptr_t)0xFFFF) return true;
+    if (hwnd == (HWND)(uintptr_t)0xFFFF || hwnd == (HWND)(LONG_PTR)-1) return true;
     tt_window *w = tt_window_get(hwnd);
     if (!w || !w->thread) return false;
     return thread_sent_hooked(w->thread);

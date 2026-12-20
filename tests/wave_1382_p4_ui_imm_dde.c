@@ -522,6 +522,32 @@ static void test_live_peb_reads_and_probes(void)
 /* ------------------------------------------------------------------ 7. User object LABEL SD + protected dup */
 static void test_user_obj_label_sd_and_protected_dup(void)
 {
+    /* (a0) CreateDesktopW with mandatory label in SECURITY_ATTRIBUTES preserves label ACE */
+    PSECURITY_DESCRIPTOR sd_init = NULL;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd_init, NULL),
+          "ConvertStringSD init label");
+    SECURITY_ATTRIBUTES sa_init = { sizeof(sa_init), sd_init, FALSE };
+    HDESK hInitDesk = CreateDesktopW(L"W1382LabelInitDesk", NULL, NULL, 0, GENERIC_ALL | READ_CONTROL, &sa_init);
+    CHECK(hInitDesk != NULL, "CreateDesktopW with SA mandatory label succeeded");
+    if (hInitDesk) {
+        BYTE ibuf[512];
+        DWORD ineed = 0, si_lab = LABEL_SECURITY_INFORMATION;
+        CHECK(GetUserObjectSecurity(hInitDesk, &si_lab, ibuf, sizeof(ibuf), &ineed),
+              "GetUserObjectSecurity(LABEL) on SA-initialized desktop");
+        BOOL ipres = FALSE, idef = FALSE;
+        PACL isacl = NULL;
+        CHECK(GetSecurityDescriptorSacl((PSECURITY_DESCRIPTOR)ibuf, &ipres, &isacl, &idef) &&
+              ipres && isacl && isacl->AceCount >= 1,
+              "SA mandatory label ACE preserved on CreateDesktopW");
+        if (isacl && isacl->AceCount >= 1) {
+            ACE_HEADER *iah = NULL;
+            CHECK(GetAce(isacl, 0, (void **)&iah) && iah && iah->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+                  "SA-initialized ACE is SYSTEM_MANDATORY_LABEL_ACE_TYPE");
+        }
+        CHECK(CloseDesktop(hInitDesk), "CloseDesktop(hInitDesk)");
+    }
+    LocalFree(sd_init);
+
     HDESK hDesk = CreateDesktopW(L"W1382TestDesk", NULL, NULL, 0, GENERIC_ALL | WRITE_OWNER | READ_CONTROL, NULL);
     CHECK(hDesk != NULL, "CreateDesktopW succeeded");
     if (!hDesk) return;
