@@ -718,6 +718,7 @@ static void cwd_publish_impl(bool force_reopen)
 void tt_cwd_publish(void) { cwd_publish_impl(false); }
 void tt_cwd_publish_reopen(void) { cwd_publish_impl(true); }
 
+extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
 char *tt_win_to_unix(const char *win)
 {
     if (!win || !*win) return NULL;
@@ -863,6 +864,18 @@ char *tt_win_to_unix(const char *win)
         char drive = (char)tolower((unsigned char)s[0]);
         char *rest = s + 2;
         while (*rest == '/') rest++;
+        static __thread int dosdev_depth = 0;
+        char dos_tgt[PATH_MAX];
+        if (dosdev_depth < 8 && tt_dos_device_lookup_drive(drive, dos_tgt, sizeof dos_tgt)) {
+            std::string mapped = dos_tgt;
+            if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
+            for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
+            free_tmp();
+            dosdev_depth++;
+            char *r = tt_win_to_unix(mapped.c_str());
+            dosdev_depth--;
+            return r;
+        }
         if (!map_drive(drive, rest)) { free_tmp(); return NULL; }
     } else if (win_rooted) {
         /* "\foo" / "\": root of the current drive from tt_cwd_get() (never hardcoded drive_c or host Linux /) */

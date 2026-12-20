@@ -895,7 +895,11 @@ WINAPI bool tt_pipe_busy(tt_object *o)   /* WINAPI: called from the wait functio
            __atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || client_dropped(p);
 }
 /* iocp.cpp: an overlapped transfer on a pipe end is about to pend; one has completed (at once or later) */
-void tt_pipe_transfer_pends(tt_object *o) { __atomic_store_n(&o->u.file.pipe->transfer_busy, 1u, __ATOMIC_RELEASE); }
+void tt_pipe_transfer_pends(tt_object *o)
+{
+    __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+    __atomic_store_n(&o->u.file.pipe->transfer_busy, 1u, __ATOMIC_RELEASE);
+}
 void tt_pipe_transfer_done(tt_object *o)
 {
     tt_pipe *p = o->u.file.pipe;
@@ -1420,6 +1424,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (ov) tt_overlapped_start(ov);
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return trace_ret(FALSE); }
     if (ref->u.file.overlapped && ov) {
+        __atomic_and_fetch(&ref->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
         counted.on = false;   /* tt_pipe_accept_done takes it back */
         if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return trace_ret(FALSE); }
@@ -1430,7 +1435,10 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     tt::SyncIo sio(!ref->u.file.overlapped);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
     struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
         tt_object *o; tt_pipe *p;
-        Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) { __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); }
+        Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) {
+            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL);
+        }
         ~Busy() { pipe_idle_wake(o, &p->sync_connects); }
     } busy(ref.get(), p);
     for (;;) {
@@ -1481,6 +1489,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     __atomic_store_n(&s->disc_gen, s->gen, __ATOMIC_RELEASE);
     __atomic_store_n(&s->state, (uint32_t)S_DISCONNECTED, __ATOMIC_RELEASE);
     __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
+    __atomic_and_fetch(&ref->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
     bump(p->n);
     unguard(p->n);
     if (fd >= 0) pipe_retire_fd(p, fd);

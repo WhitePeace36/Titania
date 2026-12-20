@@ -679,10 +679,10 @@ static int test_nt_lock_file(void)
     RCHECK(GetLastError() == 0xbeef && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
     SetLastError(0);
     RCHECK(!LockFile(b, 15, 0, 1, 0) && GetLastError() == ERROR_LOCK_VIOLATION);       /* the same locks as LockFile */
-    /* unlock: exactly the range, STATUS_RANGE_NOT_LOCKED otherwise (IO_STATUS_BLOCK untouched) */
+    /* unlock: exactly the range, STATUS_RANGE_NOT_LOCKED otherwise (Win11 writes {STATUS_RANGE_NOT_LOCKED, 0} to iosb) */
     len.QuadPart = 5;
-    io.Status = 0x1234;
-    RCHECK(unlock(a, &io, &off, &len, 0) == (LONG)0xC000007E && io.Status == 0x1234);
+    io.Status = 0x1234; io.Information = 77;
+    RCHECK(unlock(a, &io, &off, &len, 0) == (LONG)0xC000007E && io.Status == (LONG)0xC000007E && io.Information == 0);
     RCHECK(unlock(b, &io, &off, &len, 0) == (LONG)0xC000007E);
     len.QuadPart = 10; io.Information = 77;
     RCHECK(unlock(b, &io, &off, &len, 0) == (LONG)0xC000007E);                           /* another handle's */
@@ -1027,11 +1027,12 @@ static int test_file_ids(void)
     f = open_by_id(h, FileIdType, &id2, 8, GENERIC_READ, 7, 0);
     RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && ((LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow) == id2);
     CloseHandle(f);
-    /* a directory: only with FILE_FLAG_BACKUP_SEMANTICS */
+    /* a directory: Win11 OpenFileById opens directories even without FILE_FLAG_BACKUP_SEMANTICS */
     RCHECK(GetFileInformationByHandle(sub, &bi2));
     LONGLONG did = (LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow;
-    SetLastError(0);
-    RCHECK(open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    f = open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, 0);
+    RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && (bi2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     f = open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
     RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && (bi2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
     CloseHandle(f);
@@ -1212,9 +1213,10 @@ static int test_file_ids(void)
         RCHECK(hroot != INVALID_HANDLE_VALUE && GetFileInformationByHandle(hroot, &bir));
         LONGLONG idroot = (LONGLONG)bir.nFileIndexHigh << 32 | bir.nFileIndexLow;
         CloseHandle(hroot);
-        /* open volume root C:\ by ID from a nested file hint: ACCESS_DENIED without BACKUP_SEMANTICS, ok with it */
-        SetLastError(0);
-        RCHECK(open_by_id(hc, FileIdType, &idroot, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        /* open volume root C:\ by ID from a nested file hint: succeeds both with and without BACKUP_SEMANTICS (Win11) */
+        HANDLE ro0 = open_by_id(hc, FileIdType, &idroot, 8, GENERIC_READ, 7, 0);
+        RCHECK(ro0 != INVALID_HANDLE_VALUE);
+        if (ro0 != INVALID_HANDLE_VALUE) CloseHandle(ro0);
         HANDLE ro = open_by_id(hc, FileIdType, &idroot, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
         BY_HANDLE_FILE_INFORMATION bir2;
         RCHECK(ro != INVALID_HANDLE_VALUE && GetFileInformationByHandle(ro, &bir2) && (bir2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
@@ -2587,9 +2589,9 @@ static int test_reparse_points(void)
         SetLastError(0xdeadbeef);
         RPCHECK(!rp_get(h, rp, 7, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
         SetLastError(0xdeadbeef);
-        RPCHECK(!rp_get(h, rp, 12, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* under sizeof(REPARSE_DATA_BUFFER) (Win11) */
+        RPCHECK(!rp_get(h, rp, 27, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);   /* under sizeof(REPARSE_GUID_DATA_BUFFER) (Win11) */
         SetLastError(0xdeadbeef);
-        RPCHECK(!rp_get(h, rp, 24, &got) && GetLastError() == ERROR_MORE_DATA && got == 24 && *(ULONG *)rp == 0xA000000C);
+        RPCHECK(!rp_get(h, rp, 28, &got) && GetLastError() == ERROR_MORE_DATA && got == 28 && *(ULONG *)rp == 0xA000000C);
         RPCHECK(rp_get(h, rp, sizeof rp, &got) && got == 20 + 2 * 2 * 9 && *(ULONG *)rp == 0xA000000C && *(USHORT *)(rp + 4) == got - 8 &&
                 *(ULONG *)(rp + 16) == 1 /* SYMLINK_FLAG_RELATIVE */ && *(USHORT *)(rp + 10) == 18 && *(USHORT *)(rp + 14) == 18 &&
                 !memcmp(rp + 20 + *(USHORT *)(rp + 8), L"..\\rp_out", 18) && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\rp_out", 18));
@@ -2604,7 +2606,7 @@ static int test_reparse_points(void)
         typedef LONG (WINAPI *fsc_fn)(HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
         fsc_fn fsc = (fsc_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFsControlFile");
         HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        RPCHECK(fsc && fsc(h, ev, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 24) == (LONG)0x80000005 && io.Information == 24 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        RPCHECK(fsc && fsc(h, ev, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 28) == (LONG)0x80000005 && io.Information == 28 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
         CloseHandle(ev);
         CloseHandle(h);
     }
@@ -2718,7 +2720,7 @@ static int test_reparse_points(void)
     RPCHECK(h != INVALID_HANDLE_VALUE);
     if (h != INVALID_HANDLE_VALUE) {
         SetLastError(0xdeadbeef);
-        RPCHECK(ReOpenFile(h, GENERIC_READ | DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        RPCHECK(ReOpenFile(h, GENERIC_READ | DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE) == INVALID_HANDLE_VALUE && GetLastError() == 4392 /* ERROR_INVALID_REPARSE_DATA */);
         CloseHandle(h);
     }
     RPCHECK(DeleteFileA("rp_tree\\dang"));
@@ -3366,7 +3368,8 @@ int main(int argc, char **argv) {
             if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
             _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_dir_382", cwd);
             u.Length = (USHORT)(wcslen(ntpath) * 2); u.MaximumLength = u.Length + 2; u.Buffer = ntpath;
-            RCHECK(pNtDel(&oa) == (LONG)0xC0000101);   /* STATUS_DIRECTORY_NOT_EMPTY */
+            RCHECK(pNtDel(&oa) == 0);   /* Win11 NtDeleteFile on non-empty dir returns STATUS_SUCCESS and leaves dir intact */
+            RCHECK(GetFileAttributesW(L"ntdel_dir_382") != INVALID_FILE_ATTRIBUTES);
             /* Delete inside file via RootDirectory */
             HANDLE d = CreateFileW(L"ntdel_dir_382", FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -3378,15 +3381,16 @@ int main(int argc, char **argv) {
                 CloseHandle(d);
             }
             RCHECK(pNtDel(&oa) == 0);   /* now empty */
-            /* Symlink deletion removes symlink itself without touching target */
+            /* Win11 NtDeleteFile opens without FILE_OPEN_REPARSE_POINT: deletes the target, leaving the symlink intact */
             f = CreateFileW(L"ntdel_tgt_382.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
             if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
             if (CreateSymbolicLinkW(L"ntdel_lnk_382.tmp", L"ntdel_tgt_382.tmp", 0)) {
                 _snwprintf(ntpath, MAX_PATH + 32, L"\\??\\%s\\ntdel_lnk_382.tmp", cwd);
                 u.Length = (USHORT)(wcslen(ntpath) * 2); u.MaximumLength = u.Length + 2; u.Buffer = ntpath;
                 RCHECK(pNtDel(&oa) == 0);
-                RCHECK(GetFileAttributesW(L"ntdel_lnk_382.tmp") == INVALID_FILE_ATTRIBUTES);
-                RCHECK(GetFileAttributesW(L"ntdel_tgt_382.tmp") != INVALID_FILE_ATTRIBUTES);
+                RCHECK(GetFileAttributesW(L"ntdel_tgt_382.tmp") == INVALID_FILE_ATTRIBUTES);
+                RCHECK(GetFileAttributesW(L"ntdel_lnk_382.tmp") != INVALID_FILE_ATTRIBUTES);
+                DeleteFileW(L"ntdel_lnk_382.tmp");
             }
             DeleteFileW(L"ntdel_tgt_382.tmp");
             /* Refuse drive root, bad syntax, pseudo-handle RootDirectory, bad/guard pointers */

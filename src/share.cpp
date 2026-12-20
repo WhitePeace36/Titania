@@ -551,11 +551,13 @@ static bool same_entry(const char *src, const char *dst)
     struct stat x, y;
     return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
+extern "C" bool tt_any_open_file_under(const char *dir_unix);
 NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
 {
     struct stat ss, ds;
     if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
+    if (S_ISDIR(ss.st_mode) && tt_any_open_file_under(src)) return ST_ACCESS_DENIED;
     bool target = !lstat(dst, &ds);
     bool one_file = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
     bool same = one_file && same_entry(src, dst);   /* a case change of one name */
@@ -630,16 +632,20 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
  * replace an existing name, 2 POSIX semantics (an open target goes too), 0x40 replace a read-only one. As Windows: no
  * directories; a replaced name is neither a directory nor open (bug: the classes failed with INVALID_INFO_CLASS, so
  * Go's os.Root.Link failed with ERROR_INVALID_PARAMETER) */
-NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags)
+NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *cased_dst = nullptr)
 {
     struct stat ss, ds;
     if (fstat(o->u.file.fd, &ss)) return (NTSTATUS)0xC000000D;   /* INVALID_PARAMETER */
     if (S_ISDIR(ss.st_mode) || o->u.file.is_dir) return (NTSTATUS)0xC00000BA;   /* FILE_IS_A_DIRECTORY (also a directory link itself) */
+    const char *final_dst = (cased_dst && *cased_dst) ? cased_dst : dst;
     bool target = !lstat(dst, &ds);
     if (target) {
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
-        if (ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) return 0;   /* already a name of the file */
+        if (ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) {
+            if (strcmp(dst, final_dst) != 0) (void)rename(dst, final_dst);
+            return 0;   /* already a name of the file (casing updated if requested) */
+        }
     }
     char from[32];
     snprintf(from, sizeof from, "/proc/self/fd/%d", o->u.file.fd);   /* (an O_PATH link's: the link itself) */
@@ -666,8 +672,9 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags)
         if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = map_err(errno);
         else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
         else {
+            if (target && strcmp(dst, final_dst) != 0) (void)rename(dst, final_dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
-            tt_shortcuts_changed_unix(dst);
+            tt_shortcuts_changed_unix(final_dst);
         }
     }
     if (ed) release_no_evict(ed);

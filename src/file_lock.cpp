@@ -816,7 +816,7 @@ static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LAR
     BOOL ok = unlock_range(h, (uint64_t)off_val, (uint64_t)len_val, key);
     NTSTATUS st = ok ? 0 : lock_status(tt_get_last_error(), (NTSTATUS)0xC0000054);
     tt_set_last_error(saved);
-    if (ok) { IO_STATUS_BLOCK_ out = { 0, 0 }; memcpy(io, &out, sizeof out); }
+    if (ok || st == (NTSTATUS)0xC000007E /* STATUS_RANGE_NOT_LOCKED */) { IO_STATUS_BLOCK_ out = { st, 0 }; memcpy(io, &out, sizeof out); }
     return st;
 }
 TT_EXPORTS("ntdll", file_nt_lock, TT_X(NtLockFile), TT_X(NtUnlockFile),

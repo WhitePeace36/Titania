@@ -928,6 +928,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dir(u"KnownDlls", DIR_KNOWNDLLS);
         add_dir(u"KnownDlls32", DIR_KNOWNDLLS32);
         add_dir(u"Sessions", DIR_SESSIONS);
+        add_link(u"SystemRoot", u"\\Device\\HarddiskVolume1\\windows");
         add_dir(u"??", DIR_DOSDEVICES);
         for (const auto &d : sys_dirs) add_dir(d.name, d.id);
         break;
@@ -1107,7 +1108,13 @@ static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bo
         for (const auto &e : ents) if (u16_eq(e.name, comp, ci)) { hit = &e; break; }
         if (!hit) return last ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
         if (trailing_slash) {
-            /* e.g. \BaseNamedObjects\: component exists, trailing slash is invalid object name */
+            /* e.g. \??\C:\ resolves C: -> \Device\HarddiskVolume1 (a Device object -> ST_REACHED_DEVICE_ -> TYPE_MISMATCH).
+             * A directory or symlink-to-directory with trailing slash is ST_OBJECT_NAME_INVALID. */
+            if (!want_symlink && hit->is_link() && hit->target.size() > 1 && hit->target[0] == u'\\') {
+                int tmp_dir = -99;
+                NTSTATUS lst = walk_namespace_raw(DIR_ROOT, hit->target.substr(1), ci, false, &tmp_dir, nullptr, depth + 1);
+                if (lst == ST_REACHED_DEVICE_) return ST_REACHED_DEVICE_;
+            }
             return (hit->subdir != -99 || hit->is_link()) ? ST_OBJECT_NAME_INVALID : ST_OBJECT_PATH_NOT_FOUND;
         }
         if (!last) {

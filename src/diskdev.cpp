@@ -196,10 +196,12 @@ HANDLE tt_disk_open(const char *path, DWORD access)
         char l = tt_fp::volume_letter(std::string(n + 6, 38));
         if (!l || !drive_present(l)) { tt_set_last_error(E_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
         which = (uint16_t)l;
+    } else if (!strcasecmp(n, "MountPointManager")) {
+        which = 0xFF00;
     } else return NULL;
     /* Raw physical disks reject data access (no raw block I/O to host disks); volume handles allow
      * GENERIC_READ/WRITE opens for IOCTL/FSCTL queries while file.cpp/file_map.cpp still reject raw I/O. */
-    if (which >= 0x100 &&
+    if (which >= 0x100 && which < 0xFF00 &&
         (access & (0x80000000u | 0x40000000u | 0x10000000u /* GENERIC_READ/WRITE/ALL */ | 0x1 | 0x2 | 0x4 /* FILE_READ/WRITE/APPEND_DATA */))) {
         tt_set_last_error(E_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
@@ -221,7 +223,7 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
 {
     struct OVL_ { ULONG_PTR ih[2]; DWORD off[2]; HANDLE ev; };
     NTSTATUS pst = 0;   /* the I/O manager probes the buffers before the driver sees them (bug: DeviceIoControl faulted in here) */
-    if ((ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) ||
+    if ((ret && !tt_mem_writable(ret, sizeof *ret)) ||
         (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL_), &pst)) ||
         (in && inl && !tt_probe_read_range(in, inl, &pst)) ||
         (out && outl && !tt_probe_write_range(out, outl, &pst))) {
@@ -229,6 +231,108 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     }
     DWORD n = 0, err = 0;
     uint16_t which = o->u.file.disk;
+    if (which == 0xFF00) {   /* \\.\MountPointManager */
+        uint8_t *ob = (uint8_t *)out;
+        if (code == 0x6D0008 /* IOCTL_MOUNTMGR_QUERY_POINTS */) {
+            if (!in || inl < 24 || !out || outl < 32) {
+                err = E_INVALID_PARAMETER;
+            } else {
+                uint32_t sym_off = 0, uid_off = 0, dev_off = 0;
+                uint16_t sym_len = 0, uid_len = 0, dev_len = 0;
+                memcpy(&sym_off, (const uint8_t *)in + 0, 4);  memcpy(&sym_len, (const uint8_t *)in + 4, 2);
+                memcpy(&uid_off, (const uint8_t *)in + 8, 4);  memcpy(&uid_len, (const uint8_t *)in + 12, 2);
+                memcpy(&dev_off, (const uint8_t *)in + 16, 4); memcpy(&dev_len, (const uint8_t *)in + 20, 2);
+                auto in_ok = [&](uint32_t off, uint16_t len) { return !len || (off <= inl && len <= inl - off); };
+                if (!in_ok(sym_off, sym_len) || !in_ok(uid_off, uid_len) || !in_ok(dev_off, dev_len)) {
+                    err = E_INVALID_PARAMETER;
+                } else {
+                    struct mp_item { std::u16string sym, dev; std::string uid; };
+                    std::vector<mp_item> items;
+                    auto to_u16 = [](const std::string &s) {
+                        std::u16string w; w.reserve(s.size());
+                        for (char c : s) w.push_back((char16_t)(unsigned char)c);
+                        return w;
+                    };
+                    auto eq_u16_ci = [&](const std::u16string &w, uint32_t off, uint16_t blen) {
+                        if (blen != w.size() * 2) return false;
+                        const uint8_t *p = (const uint8_t *)in + off;
+                        for (size_t i = 0; i < w.size(); i++) {
+                            uint16_t c = 0; memcpy(&c, p + i * 2, 2);
+                            uint16_t a = (uint16_t)w[i];
+                            if (a >= 'A' && a <= 'Z') a += 32;
+                            if (c >= 'A' && c <= 'Z') c += 32;
+                            if (a != c) return false;
+                        }
+                        return true;
+                    };
+                    for (char l = 'A'; l <= 'Z'; l++) {
+                        if (!drive_present(l)) continue;
+                        std::string nt = tt_fp::nt_volume(l);
+                        std::string uid = tt_fp::claim_mounted_device(l, tt_fp::new_mounted_device());
+                        if (uid.empty()) {
+                            uint64_t h0 = tt_fp::fnv(nt + ":uid0"), h1 = tt_fp::fnv(nt + ":uid1");
+                            uid.resize(16); memcpy(&uid[0], &h0, 8); memcpy(&uid[8], &h1, 8);
+                        }
+                        std::string vg = tt_fp::volume_guid(l);
+                        std::u16string dev_w = to_u16(nt);
+                        std::u16string dos_w = to_u16(std::string("\\DosDevices\\") + l + ":");
+                        auto push_if = [&](const std::u16string &sym_w) {
+                            if (sym_len && !eq_u16_ci(sym_w, sym_off, sym_len)) return;
+                            if (dev_len && !eq_u16_ci(dev_w, dev_off, dev_len)) return;
+                            if (uid_len && (uid_len != uid.size() || memcmp((const uint8_t *)in + uid_off, uid.data(), uid_len) != 0)) return;
+                            items.push_back({ sym_w, dev_w, uid });
+                        };
+                        push_if(dos_w);
+                        if (!vg.empty()) push_if(to_u16("\\??\\Volume" + vg));
+                    }
+                    uint32_t hdr_sz = 8u + (uint32_t)items.size() * 24u;
+                    uint32_t total = hdr_sz;
+                    for (const auto &it : items) {
+                        total += (uint32_t)(it.sym.size() * 2);
+                        total += (uint32_t)it.uid.size();
+                        total += (uint32_t)(it.dev.size() * 2);
+                    }
+                    if (outl < total) {
+                        put32(ob, 0, total);
+                        put32(ob, 4, (uint32_t)items.size());
+                        n = 8;
+                        err = E_MORE_DATA;
+                    } else {
+                        memset(ob, 0, total);
+                        put32(ob, 0, total);
+                        put32(ob, 4, (uint32_t)items.size());
+                        uint32_t cur = hdr_sz;
+                        for (size_t i = 0; i < items.size(); i++) {
+                            size_t eoff = 8 + i * 24;
+                            uint16_t sl = (uint16_t)(items[i].sym.size() * 2);
+                            put32(ob, eoff + 0, cur); memcpy(ob + eoff + 4, &sl, 2);
+                            memcpy(ob + cur, items[i].sym.data(), sl); cur += sl;
+                            uint16_t ul = (uint16_t)items[i].uid.size();
+                            put32(ob, eoff + 8, cur); memcpy(ob + eoff + 12, &ul, 2);
+                            memcpy(ob + cur, items[i].uid.data(), ul); cur += ul;
+                            uint16_t dl = (uint16_t)(items[i].dev.size() * 2);
+                            put32(ob, eoff + 16, cur); memcpy(ob + eoff + 20, &dl, 2);
+                            memcpy(ob + cur, items[i].dev.data(), dl); cur += dl;
+                        }
+                        n = total;
+                    }
+                }
+            }
+        } else {
+            err = E_INVALID_FUNCTION;
+        }
+        if (err == E_MORE_DATA) {
+            if (ret) *ret = n;
+            if (ov) tt_overlapped_complete(o, ov, 0x80000005u, n, false);
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        if (err) { tt_set_last_error(err); return FALSE; }
+        if (ret) *ret = n;
+        if (ov) tt_overlapped_complete(o, ov, 0, n, true);
+        tt_set_last_error(0);
+        return TRUE;
+    }
     bool volume = which < 0x100;
     std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
     int dn = -1;

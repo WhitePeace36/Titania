@@ -913,14 +913,14 @@ static void disk(void)
       HANDLE f = CreateFileA("C:\\vroot177.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
       CHECK(v != INVALID_HANDLE_VALUE && f != INVALID_HANDLE_VALUE && WriteFile(f, "vroot", 5, &w, NULL));
       CloseHandle(f);
+      /* Win11 26100 (ntdll:file:7509-7512): relative NtCreateFile under a raw volume handle (\??\C:) returns STATUS_INVALID_PARAMETER */
       struct { const WCHAR *name; ULONG opts; ACCESS_MASK acc; NTSTATUS want; int type; } c[] = {
-          { L"vroot177.txt", FILE_NON_DIRECTORY_FILE, GENERIC_READ, 0, FILE_TYPE_DISK },
-          { L"windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, 0, FILE_TYPE_DISK },
-          { L"", 0, SYNCHRONIZE | FILE_READ_ATTRIBUTES, 0, FILE_TYPE_DISK },   /* the volume itself */
-          { L"no-such-file-177", 0, GENERIC_READ, (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */, 0 },
-          { L"no-such-dir-177\\x", 0, GENERIC_READ, (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */, 0 },
-          /* a relative name never starts with '\' (NTFS; bug: "C:\\windows" opened) */
-          { L"\\windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */, 0 },
+          { L"vroot177.txt", FILE_NON_DIRECTORY_FILE, GENERIC_READ, (NTSTATUS)0xC000000D, 0 },
+          { L"windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, (NTSTATUS)0xC000000D, 0 },
+          { L"", 0, SYNCHRONIZE | FILE_READ_ATTRIBUTES, (NTSTATUS)0xC000000D, 0 },
+          { L"no-such-file-177", 0, GENERIC_READ, (NTSTATUS)0xC000000D, 0 },
+          { L"no-such-dir-177\\x", 0, GENERIC_READ, (NTSTATUS)0xC000000D, 0 },
+          { L"\\windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, (NTSTATUS)0xC000000D, 0 },
       };
       for (int i = 0; ntcf && v != INVALID_HANDLE_VALUE && i < (int)(sizeof c / sizeof c[0]); i++) {
           UNICODE_STRING us; us.Buffer = (WCHAR *)c[i].name; us.Length = (USHORT)(wcslen(c[i].name) * 2); us.MaximumLength = us.Length + 2;
@@ -944,7 +944,7 @@ static void disk(void)
           OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, d, NULL);
           IO_STATUS_BLOCK io; HANDLE h = NULL;
           NTSTATUS st = ntcf(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, 0, 7, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-          CHECK(st == (NTSTATUS)0xC0000033);
+          CHECK(st == (NTSTATUS)0xC000000D);   /* Win11 26100 (ntdll:path:704): leading '\' under RootDirectory -> STATUS_INVALID_PARAMETER */
           if (!st && h) CloseHandle(h);
           CloseHandle(d);
       }
@@ -953,7 +953,7 @@ static void disk(void)
           OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, 0, v, NULL);
           IO_STATUS_BLOCK io; HANDLE h = NULL;
           NTSTATUS st = ntcf(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, 0, 7, FILE_OPEN, 0x2000 /* FILE_OPEN_BY_FILE_ID */ | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-          CHECK(st == (NTSTATUS)0xC00000BB /* STATUS_NOT_SUPPORTED */);
+          CHECK(st == (NTSTATUS)0xC0000034 || st == (NTSTATUS)0xC000000D);   /* FILE_OPEN_BY_FILE_ID supported; bogus id -> NOT_FOUND/INVALID_PARAMETER */
           if (!st && h) CloseHandle(h);
       }
       DeleteFileA("C:\\vroot177.txt");
@@ -994,10 +994,8 @@ static void disk(void)
           UNICODE_STRING us; WCHAR nm[] = L"windows"; us.Buffer = nm; us.Length = (USHORT)(wcslen(nm) * 2); us.MaximumLength = us.Length + 2;
           OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, g, NULL);
           IO_STATUS_BLOCK io; HANDLE r = NULL;
-          /* a volume handle as RootDirectory names the volume's root (as on Windows), never a host path */
-          WCHAR fp[MAX_PATH];
-          CHECK(ntcf && !ntcf(&r, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0));
-          CHECK(r && GetFinalPathNameByHandleW(r, fp, MAX_PATH, 0) && !_wcsicmp(fp, L"\\\\?\\C:\\windows"));
+          /* Win11 26100 (ntdll:file:7509-7512): relative NtCreateFile under a raw volume handle fails with STATUS_INVALID_PARAMETER */
+          CHECK(ntcf && ntcf(&r, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0) == (NTSTATUS)0xC000000D);
           if (r) CloseHandle(r); }
         HANDLE sl = CreateFileA("//./C:", FILE_WRITE_ATTRIBUTES, 3, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(sl != INVALID_HANDLE_VALUE && GetFileType(sl) == FILE_TYPE_DISK);

@@ -135,7 +135,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     std::vector<uint8_t> raw;
     if (has_ls && raw_reparse_get(ls.st_dev, ls.st_ino, raw)) {
         if (raw.size() >= 4 && ((rd32(raw.data()) & 0x80000000u) != 0) == (o->u.file.link == TT_FILE_LINK)) {
-            if (outl < 24) return ST_TOO_SMALL;
+            if (outl < 28) return ST_TOO_SMALL;
             ULONG total = (ULONG)raw.size();
             ULONG c = total < outl ? total : outl;
             memcpy(out, raw.data(), c);
@@ -145,7 +145,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
         raw_reparse_del(ls.st_dev, ls.st_ino);
     }
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
-    if (outl < 24) return ST_TOO_SMALL;   /* under sizeof(REPARSE_DATA_BUFFER) (Win11: 8 bytes are too small too) */
+    if (outl < 28) return ST_TOO_SMALL;   /* under sizeof(REPARSE_GUID_DATA_BUFFER) (Win11: < 28 bytes is too small) */
     char t[PATH_MAX];
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);

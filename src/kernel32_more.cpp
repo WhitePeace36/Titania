@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -595,9 +596,32 @@ extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_
 static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags)
 {
     if (flags & 0x7FFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    if (tt::Ref po = tt::handle(h, TT_OBJ_FILE); po && po->u.file.pipe) {
+        extern std::string tt_pipe_get_name(const tt_object *o);
+        std::string pn = tt_pipe_get_name(po.get());
+        if (pn.empty()) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
+        std::string full = "\\\\.\\pipe\\" + pn;
+        typedef HANDLE (WINAPI *cfa_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        static cfa_t pCFA = (cfa_t)tt_builtin_lookup("kernel32", "CreateFileA");
+        return pCFA ? pCFA(full.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags, NULL) : INVALID_HANDLE_VALUE;
+    }
     tt::Ref o = data_file(h);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
-    if (o->u.file.is_dir || o->u.file.link == TT_FILE_LINK) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }   /* (a link opened as itself has no data) */
+    if (o->u.file.link == TT_FILE_LINK) {
+        if (!(flags & 0x00200000u /* FILE_FLAG_OPEN_REPARSE_POINT */)) {
+            tt_set_last_error(4392 /* ERROR_INVALID_REPARSE_DATA */);
+            return INVALID_HANDLE_VALUE;
+        }
+        tt::Malloc<char> up(tt_file_path_dup(o.get()));
+        char *wp = up ? tt_unix_to_win(up) : nullptr;
+        if (!wp) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
+        typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        static cfw_t pCFW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
+        tt::U16 w(wp);
+        free(wp);
+        return pCFW ? pCFW(w.c_str(), acc, share, NULL, 3 /* OPEN_EXISTING */, flags | 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : INVALID_HANDLE_VALUE;
+    }
+    if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
     bool del = flags & 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
@@ -631,17 +655,65 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
  * the writes go works as on Windows (bug: only the size itself was accepted). Beyond the end (Windows does not
  * extend the file) and 0 or below are ERROR_INVALID_PARAMETER. */
 extern bool tt_privilege_enabled(DWORD luid);
+namespace {
+struct vdl_key {
+    dev_t dev; ino_t ino;
+    bool operator==(const vdl_key &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct vdl_hash {
+    size_t operator()(const vdl_key &k) const { return std::hash<uint64_t>{}((uint64_t)k.dev * 1315423911ull ^ (uint64_t)k.ino); }
+};
+pthread_mutex_t vdl_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<vdl_key, LONGLONG, vdl_hash> *vdl_map;
+}
+void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size)
+{
+    tt::ScopedLock l(vdl_lock);
+    if (!vdl_map && new_size <= prev_size) return;
+    if (!vdl_map) vdl_map = new (std::nothrow) std::unordered_map<vdl_key, LONGLONG, vdl_hash>();
+    if (!vdl_map) return;
+    vdl_key k{ dev, ino };
+    auto it = vdl_map->find(k);
+    if (new_size > prev_size) {
+        if (it == vdl_map->end()) {
+            if (vdl_map->size() >= 4096) vdl_map->clear();
+            vdl_map->emplace(k, prev_size);
+        } else if (prev_size < it->second) {
+            it->second = prev_size;
+        }
+    } else if (it != vdl_map->end()) {
+        if (new_size <= 0) vdl_map->erase(it);
+        else if (new_size < it->second) it->second = new_size;
+    }
+}
 static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 {
     tt::Ref o = data_file(h);
     if (!o || o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    if (!tt_privilege_enabled(28 /* SeManageVolumePrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     DWORD a = tt_handle_access(h);
     if (!a) a = o->u.file.access;
     if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    if (!tt_privilege_enabled(28 /* SeManageVolumePrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
     struct stat st;
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (len <= 0 || len > (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    tt::ScopedLock l(vdl_lock);
+    vdl_key k{ st.st_dev, st.st_ino };
+    if (!vdl_map) {
+        if (len < (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        return TRUE;
+    }
+    auto it = vdl_map->find(k);
+    LONGLONG cur_vdl = (it != vdl_map->end()) ? it->second : (LONGLONG)st.st_size;
+    if (len < cur_vdl) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (len == (LONGLONG)st.st_size) {
+        if (it != vdl_map->end()) vdl_map->erase(it);
+    } else if (it != vdl_map->end()) {
+        it->second = len;
+    } else {
+        if (vdl_map->size() >= 4096) vdl_map->clear();
+        vdl_map->emplace(k, len);
+    }
     return TRUE;
 }
 /* ------------------------------------------------------------------ files by id, hard-link names */

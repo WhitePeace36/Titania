@@ -5170,7 +5170,7 @@ src/etw.cpp               ^(etw|security|wave_937|wave_1312_track1_pass2_audit)\
 src/etw_int.h             ^(etw|wave_1312_track1_pass2_audit)\b
 src/ntdll_syscalls_ext.cpp ^(ntdll|ac_syscalls_528|wave_1312_track1_pass2_audit)\b
 src/debugapi.cpp          ^(debugapi|wave_1312_track1_pass2_audit)\b
-src/diskdev.cpp           ^(fingerprint|ac_probes_527|wave_1312_track1_pass2_audit)\b
+src/diskdev.cpp           ^(fingerprint|ac_probes_527|wave_1312_track1_pass2_audit|wave_1316_file_path_volume_conformance)\b
 src/ntdll_nls_ext.cpp     ^(ntdll|wave_1312_track1_pass2_audit)\b
 src/kernelbase_state_ext.cpp ^(kernelbase_state_548|wave_1312_track1_pass2_audit)\b
 src/kernelbase_appmodel_ext.cpp ^(kernelbase_appmodel_547|wave_1312_track1_pass2_audit)\b
@@ -5182,7 +5182,22 @@ src/process_thread.cpp    ^(threads|process|wave_1312_track1_pass2_audit)\b
 src/ntdll_sysinfo.cpp     ^(ntdll|kernelext|wave_1312_track1_pass2_audit)\b
 src/loader_api.cpp        ^(rtl|wave_1312_track1_pass2_audit)\b
 src/ntdll_rtl_ext.cpp     ^(rtl|ntdll|wave_1312_track1_pass2_audit)\b
-src/file.cpp              ^(files|wave_1312_track1_pass2_audit)\b
+src/file.cpp              ^(files|wave_1312_track1_pass2_audit|wave_1316_file_path_volume_conformance)\b
+src/file_path.cpp         ^(files|wave_1316_file_path_volume_conformance)\b
+src/file_lock.cpp         ^(files|wave_1316_file_path_volume_conformance)\b
+src/file_map.cpp          ^(files|wave_1316_file_path_volume_conformance)\b
+src/file_reparse.cpp      ^(files|wave_1243_conf_k32_ntdll|wave_1316_file_path_volume_conformance)\b
+src/kernel32_more.cpp     ^(files|kernelext|wave_1316_file_path_volume_conformance)\b
+src/kernel32_p3_ext.cpp   ^(files|kernelext|wave_1316_file_path_volume_conformance)\b
+src/lzexpand.cpp          ^(files|wave_1316_file_path_volume_conformance)\b
+src/process_env.cpp       ^(files|process|wave_1316_file_path_volume_conformance)\b
+src/share.cpp             ^(files|ntdll|wave_1316_file_path_volume_conformance)\b
+src/ntdll.cpp             ^(ntdll|files|wave_1316_file_path_volume_conformance)\b
+src/ntdll_obj.cpp         ^(ntdll|wave_1316_file_path_volume_conformance)\b
+src/iocp.cpp              ^(iocp|ntdll|wave_1316_file_path_volume_conformance)\b
+src/nt_io.cpp             ^(iocp|ntdll|files|wave_1316_file_path_volume_conformance)\b
+src/sync.cpp              ^(sync|iocp|ntdll|wave_1316_file_path_volume_conformance)\b
+src/pipe.cpp              ^(pipe|iocp|wave_1316_file_path_volume_conformance)\b
 src/kernel32.cpp          ^(rtl|kernelext|wave_1312_track1_pass2_audit)\b
 
 # wave_1314_track3_pass2_audit: Track 3 Pass-2 P0/P1 audit fixes & cryptnet Win11 26100 conformance

@@ -57,6 +57,7 @@ tt_nt_req *tt_nt_req_begin(tt_object *o, void *iosb, tt_object *ev, void *apc, v
     r->ev = ev; r->file = nullptr; r->apc = apc; r->ctx = ctx; r->thread = nullptr;
     if (ev) { __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL); tt_event_reset(ev); }
     else if (o && o->type == TT_OBJ_FILE && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2)) {
+        __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&r->file, o, __ATOMIC_RELEASE);

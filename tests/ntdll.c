@@ -1860,8 +1860,8 @@ static int query_attributes_host(const char *dir)
     if (h) {
         CHECK(pNtQueryInformationFile(h, &io, tag, sizeof tag, 35) == 0 && tag[0] == 0x420 && tag[1] == 0xA000000C);
         CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 4) == (NTSTATUS)0xC0000023);   /* STATUS_BUFFER_TOO_SMALL: no header */
-        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 10) == (NTSTATUS)0xC0000023);   /* under sizeof(REPARSE_DATA_BUFFER) (Win11) */
-        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 24) == (NTSTATUS)0x80000005 && io.Information == 24);   /* BUFFER_OVERFLOW */
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 27) == (NTSTATUS)0xC0000023);   /* under sizeof(REPARSE_GUID_DATA_BUFFER) (Win11) */
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 28) == (NTSTATUS)0x80000005 && io.Information == 28);   /* BUFFER_OVERFLOW */
         CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, sizeof rp) == 0 && io.Information == 20 + 2 * 2 * 7 &&
               *(ULONG *)rp == 0xA000000C && *(USHORT *)(rp + 4) == 12 + 28 && *(ULONG *)(rp + 16) == 1 /* SYMLINK_FLAG_RELATIVE */ &&
               *(USHORT *)(rp + 14) == 14 && !memcmp(rp + 20, L"nowhere", 14) && !memcmp(rp + 20 + *(USHORT *)(rp + 8), L"nowhere", 14));

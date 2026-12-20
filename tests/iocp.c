@@ -465,7 +465,7 @@ static void test_tmpfs_files(void)
     CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT && o == NULL);
     memset(&wo, 0, sizeof wo); wo.Offset = 10;
     SetLastError(0xdeadbeef);
-    CHECK(!WriteFile(f, (const void *)(ULONG_PTR)16, 10, &done, &wo) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!WriteFile(f, (const void *)(ULONG_PTR)16, 10, &done, &wo) && GetLastError() == ERROR_INVALID_USER_BUFFER);
     CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT && o == NULL);
     /* a hole (never written) reads as zeros, at once */
     OVERLAPPED ho = { 0 }; ho.Offset = 1 << 20;

@@ -288,6 +288,14 @@ bool tt_file_map_has_section(dev_t dev, ino_t ino)
     }
     return false;
 }
+bool tt_file_map_has_image_section(dev_t dev, ino_t ino)
+{
+    tt::ScopedLock l(file_map_lock);
+    for (const auto &m : file_map_recs) {
+        if (m.dev == dev && m.ino == ino && (m.prot & 0x1000000u)) return true;
+    }
+    return false;
+}
 
 static DWORD prot_to_section_access(DWORD prot)
 {
@@ -415,7 +423,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
          * when touched. */
         bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
         if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); free(pn); return NULL; }
-        if (size > (uint64_t)st.st_size && !grows) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
+        if (size > (uint64_t)st.st_size && (!grows || size > (1ULL << 48))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
         fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
@@ -425,7 +433,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
                 /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
                  * section kept the size, its views past the end of the file took the program down when touched) */
                 close(fd);
-                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
+                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == EFBIG ? ERROR_NOT_ENOUGH_MEMORY : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
                 free(pn);
                 return NULL;
             }

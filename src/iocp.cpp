@@ -188,7 +188,10 @@ struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t
  * word) ends the wait as well. */
 enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE, W_CANCELLED };
 struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; };
+static uint64_t g_port_id_seq = 0;
+static __thread uint64_t tls_iocp_id = 0;
 struct port {
+    uint64_t id = __atomic_add_fetch(&g_port_id_seq, 1, __ATOMIC_RELAXED);
     uint32_t lock = 0;                   /* 0 free, 1 locked, 2 locked with sleepers */
     packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
     waiter *waiters = nullptr;           /* most recent first */
@@ -394,9 +397,11 @@ WINAPI TT_NOSP int port_remove(port *p, packet *out, size_t max, size_t *got, DW
     tt_thread *me = tt_current();
     port_lock(p);
     if (__builtin_expect(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_TIMEOUT; }
-    if (__builtin_expect(p->count != 0, 1)) { *got = ring_take(p, out, max); publish_count(p); port_unlock(p); return PR_OK; }
+    if (__builtin_expect(alertable && tls_iocp_id != p->id && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
+    if (__builtin_expect(p->count != 0, 1)) { tls_iocp_id = p->id; *got = ring_take(p, out, max); publish_count(p); port_unlock(p); return PR_OK; }
     if (__builtin_expect(p->closed, 0)) { port_unlock(p); return PR_ABANDONED; }
     if (__builtin_expect(alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE), 0)) { port_unlock(p); return PR_ALERTED; }
+    tls_iocp_id = p->id;
     if (ms == 0) { port_unlock(p); return PR_TIMEOUT; }
     return port_remove_wait(p, me, out, max, got, ms, alertable, cancel_flag);
 }

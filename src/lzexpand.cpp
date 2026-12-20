@@ -201,19 +201,26 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
     if (!ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return HFILE_ERROR_; }
     std::string want = mode & OF_REOPEN ? std::string(ofs->szPathName, strnlen(ofs->szPathName, sizeof ofs->szPathName)) : name ? name : "";
     WORD date0 = ofs->Reserved1, time0 = ofs->Reserved2;
-    ofs->cBytes = sizeof *ofs;
-    ofs->nErrCode = 0;
-    ofs->fFixedDisk = 1;                                    /* Titania's drives are fixed disks */
     HANDLE h = INVALID_HANDLE_VALUE;
     if (want.empty()) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
     for (unsigned char ch : want) {
         if (ch < 0x20u) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
     }
-    if (!set_path(ofs, full_path(want.c_str()))) goto fail;
-    if (mode & OF_PARSE) return 0;
-    if (mode & OF_CREATE) {
-        h = create(ofs->szPathName, 0xC0000000, share_of(mode), 2 /* CREATE_ALWAYS */);
+    if (want.size() >= sizeof ofs->szPathName) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
+    if (mode & (OF_PARSE | OF_CREATE)) {
+        std::string fp = full_path(want.c_str());
+        if (fp.empty() || fp.size() >= sizeof ofs->szPathName) {
+            tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_);
+            goto fail;
+        }
+        if (mode & OF_PARSE) {
+            ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
+            memcpy(ofs->szPathName, fp.c_str(), fp.size() + 1);
+            return 0;
+        }
+        h = create(fp.c_str(), 0xC0000000, share_of(mode), 2 /* CREATE_ALWAYS */);
         if (h == INVALID_HANDLE_VALUE) goto fail;
+        memcpy(ofs->szPathName, fp.c_str(), fp.size() + 1);
     } else {
         typedef DWORD (WINAPI *sp_t)(const char *, const char *, const char *, DWORD, char *, char **);
         char found[1024];
@@ -223,6 +230,7 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
         if (mode & OF_DELETE) {
             typedef BOOL (WINAPI *df_t)(const char *);
             if (!api<df_t>("DeleteFileA")(ofs->szPathName)) goto fail;
+            ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
             return 1;
         }
         static const DWORD access[] = { 0x80000000 /* GENERIC_READ */, 0x40000000 /* GENERIC_WRITE */, 0xC0000000 };
@@ -239,6 +247,9 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
         }
         ofs->Reserved1 = date; ofs->Reserved2 = time;
     }
+    ofs->cBytes = sizeof *ofs;
+    ofs->fFixedDisk = 1;
+    ofs->nErrCode = 0;
     if (mode & OF_EXIST) { api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return 1; }
     return (int)(LONG_PTR)h;
 fail:

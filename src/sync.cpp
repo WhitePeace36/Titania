@@ -26,6 +26,7 @@
 #include "nt_hook_call.h"
 #include "proclist.h"
 #include <unistd.h>
+#include <limits.h>
 #include <errno.h>
 #include <time.h>
 #include <sched.h>
@@ -41,6 +42,7 @@ static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (
 static uint16_t handle_free_ring[MAX_HANDLES];   /* FIFO ring of closed indices < handle_next_fresh (handle_lock) */
 static uint32_t handle_free_head, handle_free_tail;
 static uint32_t handle_next_fresh = 1;
+static uint32_t handle_high_water = 1;   /* max(handle_next_fresh, max installed inherited idx + 1) */
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t own_handle_count, *handle_count = &own_handle_count;   /* handle_lock; open handles (proclist.cpp: in the page other processes read) */
 void tt_handle_count_at(uint32_t *p)
@@ -160,6 +162,7 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
     if (!i && handle_free_head != handle_free_tail)
         i = (int)handle_free_ring[handle_free_head++ & (MAX_HANDLES - 1)];
     if (i) {
+        if ((uint32_t)i + 1 > handle_high_water) handle_high_water = (uint32_t)i + 1;
         __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
         __atomic_store_n(&handle_access[i], grant(o, access), __ATOMIC_RELAXED);
         count_handle(1);
@@ -243,6 +246,35 @@ static void handle_count_drop(tt_object *o)
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
+extern bool tt_fd_path(int fd, std::string *out);
+extern "C" bool tt_any_open_file_under(const char *dir_unix)
+{
+    if (!dir_unix || !*dir_unix) return false;
+    char rd[PATH_MAX];
+    const char *base = realpath(dir_unix, rd) ? rd : dir_unix;
+    size_t dlen = strlen(base);
+    while (dlen > 1 && base[dlen - 1] == '/') dlen--;
+    std::vector<tt_object *> snap;
+    pthread_mutex_lock(&handle_lock);
+    for (uint32_t i = 1; i < handle_high_water; i++) {
+        tt_object *o = handles[i];
+        if (o && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            snap.push_back(o);
+        }
+    }
+    pthread_mutex_unlock(&handle_lock);
+    bool found = false;
+    for (tt_object *o : snap) {
+        if (!found) {
+            std::string p;
+            if (tt_fd_path(o->u.file.fd, &p) && p.size() > dlen + 1 && !memcmp(p.c_str(), base, dlen) && p[dlen] == '/')
+                found = true;
+        }
+        tt_object_release(o);
+    }
+    return found;
+}
 NTSTATUS tt_handle_close_nt(HANDLE h) { return handle_close_impl(h, nullptr); }
 extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDLE h) { return handle_close_impl(h, nullptr); }
 
@@ -301,6 +333,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     /* Do not bump handle_next_fresh past inherited values: child allocations should fill low free slots
      * instead of landing directly on max_inherited+1 (which often collides with parent's next non-inheritable handle). */
     if (ok) {
+        if (idx + 1 > handle_high_water) handle_high_water = idx + 1;
         if (idx < handle_next_fresh) {
             for (uint32_t p = handle_free_head; p != handle_free_tail; p++) {
                 if (handle_free_ring[p & (MAX_HANDLES - 1)] == (uint16_t)idx) {
@@ -1221,7 +1254,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
-    case TT_OBJ_FILE: return !__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o));   /* event-less NT I/O (nt_io.cpp) or pipe ConnectNamedPipe/transfer (pipe.cpp) */
+    case TT_OBJ_FILE: return (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o)));   /* event-less NT I/O (nt_io.cpp) or pipe ConnectNamedPipe/transfer (pipe.cpp) */
     case TT_OBJ_CUSTOM: return o->u.custom.kind == 'J' ? tt_job_signaled(o->u.custom.data) : obj_custom_signaled(o);
     default: return true;
     }
@@ -1250,7 +1283,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
-    case TT_OBJ_FILE: return !__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o));
+    case TT_OBJ_FILE: return (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o)));
     case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
     default: return true;
     }

@@ -5158,8 +5158,8 @@ static void test_gap_files(void)
     CHECK(pGetDiskSpaceInformationW(L"C:\\windows\\win.ini", &d2) == S_OK || pGetDiskSpaceInformationW(L"C:\\windows", &d2) == S_OK);
     CHECK(pGetDiskSpaceInformationW(L"Z:\\", &d2) == S_OK && d2.at && d2.spau == 8);         /* the host's root */
     CHECK(pGetDiskSpaceInformationA("C:\\", &d2) == S_OK && d2.at == d.at);
-    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such file", &d2) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
-    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such dir\\x", &d2) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND));
+    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such file", &d2) == (HRESULT)0xD000003A);
+    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such dir\\x", &d2) == (HRESULT)0xD000003A);
     CHECK(pGetDiskSpaceInformationW(L"C:\\", NULL) == (HRESULT)0xD000000D && pGetDiskSpaceInformationW(NULL, &d2) == S_OK && d2.at);
     CHECK(pGetDiskSpaceInformationA("C:\\", NULL) == (HRESULT)0xD000000D && pGetDiskSpaceInformationA(NULL, &d2) == S_OK && d2.at);
 

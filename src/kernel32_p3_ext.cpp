@@ -21,6 +21,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/win_path.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "ktm_internal.h"
@@ -381,12 +382,25 @@ static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const 
     return define_dos_device_impl(flags, dev_w, nullptr);
 }
 
+extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap)
+{
+    if (drive_lower < 'a' || drive_lower > 'z' || !out || !cap) return false;
+    char key[3] = { drive_lower, ':', 0 };
+    tt::ScopedLock lk(g_dosdev_lock);
+    auto it = g_dosdev_map.find(key);
+    if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
+    const std::string &tgt = it->second.targets.back();
+    if (tgt.empty() || tgt.size() + 1 > cap) return false;
+    memcpy(out, tgt.c_str(), tgt.size() + 1);
+    return true;
+}
+
 static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u16string &vn_w)
 {
     std::string ms = tt_u16_to_utf8(mp_w), vs = tt_u16_to_utf8(vn_w);
     if (ms.empty() || vs.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ms.back() != '\\' || vs.back() != '\\') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
-    if (strncasecmp(vs.c_str(), "\\\\?\\Volume{", 11) != 0) {
+    if (!tt_win_path_is_prefixed_volume(vn_w.c_str(), vn_w.size()) || vn_w.size() != 49u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2003,6 +2017,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             return INVALID_HANDLE_VALUE;
         }
         o->u.file.fd = -1;
+        o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
         {
             tt::ScopedLock lk(g_mailslot_lock);
             g_mailslot_objs[o] = mh;

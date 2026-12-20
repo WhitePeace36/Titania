@@ -68,7 +68,6 @@ HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD 
 extern const DWORD DOSATTRIB_STORED;
 bool drive_present(int i);
 tt::Ref file_handle(HANDLE h);
-extern __thread char find_full_path[PATH_MAX];
 extern const volatile uint32_t *flocks_any;
 extern int flocks_locked_files;
 __attribute__((noinline)) bool io_lock_conflict(tt_object *o, int fd, const OVERLAPPED *ov, bool seek, DWORD n, bool write, ULONG key);

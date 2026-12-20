@@ -289,9 +289,12 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     struct stat del_st{};
     bool has_del_st = !lstat(u, &del_st);
-    if (!dir && has_del_st && S_ISREG(del_st.st_mode) && (attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY)) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return FALSE;
+    if (!dir && has_del_st && S_ISREG(del_st.st_mode)) {
+        extern bool tt_file_map_has_image_section(dev_t dev, ino_t ino);
+        if ((attrs_from_stat(&del_st, u) & FILE_ATTRIBUTE_READONLY) || tt_file_map_has_image_section(del_st.st_dev, del_st.st_ino)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
     }
     DWORD e = tt_share_delete_path(u, dir);
     if (e) { tt_set_last_error(name_error(w, e)); return FALSE; }
@@ -376,6 +379,8 @@ static bool path_has_wildcards(const char *p)
     if (!p) return false;
     if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
         (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/'))
+        p += 4;
+    else if ((p[0] == '\\' || p[0] == '/') && p[1] == '?' && p[2] == '?' && (p[3] == '\\' || p[3] == '/'))
         p += 4;
     return strpbrk(p, "*?") != nullptr;
 }
@@ -491,7 +496,7 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     }
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
-    if (DWORD terr = check_trailing_dir(p, u, false)) { free(u); tt_set_last_error(terr); return INVALID_FILE_ATTRIBUTES; }
+    if (DWORD terr = check_trailing_dir(p, u, true)) { free(u); tt_set_last_error(terr); return INVALID_FILE_ATTRIBUTES; }
     struct stat st; DWORD rp;
     if (stat_win(u, &st, &rp) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
@@ -573,9 +578,10 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
+    if (!strcmp(p, "\\\\?\\") || !strcmp(p, "\\??\\")) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
-    if (DWORD terr = check_trailing_dir(p, u, false)) { free(u); tt_set_last_error(terr); return FALSE; }
+    if (DWORD terr = check_trailing_dir(p, u, true)) { free(u); tt_set_last_error(terr); return FALSE; }
     struct stat st; DWORD rp; struct timespec birth;
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
@@ -665,8 +671,19 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         if (DWORD terr = check_trailing_dir(a, ua, true)) { free(ua); free(ub); tt_set_last_error(name_error(a, terr)); return FALSE; }
     }
     if (ua && ub && !strcmp(ua, ub)) ub = case_change_target(ub, b);
+    char *ub_case = nullptr;
+    if (ua && ub && (flags & 1 /* MOVEFILE_REPLACE_EXISTING */) && !case_variant(ua, ub)) {
+        char *dup = strdup(ub);
+        if (dup) {
+            case_change_target(dup, b);
+            if (strcmp(dup, ub) != 0) ub_case = dup;
+            else free(dup);
+        }
+    }
     NTSTATUS st = ua && ub && case_variant(ua, ub) ? case_rename(ua, ub, flags & 1 /* REPLACE_EXISTING */)
                 : tt_share_rename(ua, NULL, ub, flags & 1);
+    if (!st && ub_case) (void)case_rename(ub, ub_case, 0);
+    free(ub_case);
     /* another file system: MOVEFILE_COPY_ALLOWED copies a file, never a directory (ERROR_NOT_SAME_DEVICE, which the
      * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
     struct stat sd;
@@ -697,7 +714,9 @@ static WINAPI BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR ba
     }
     BOOL ok = FALSE;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
-    if (!ud || !us || access(ud, F_OK) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    struct stat dst_st{};
+    if (!ud || !us || lstat(ud, &dst_st) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
@@ -737,7 +756,12 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
     free(ub);
     if (same) { tt_handle_close(h1); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
-    HANDLE h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    bool can_delete_dst = true;
+    HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    if (h2 == INVALID_HANDLE_VALUE && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) {
+        can_delete_dst = false;
+        h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    }
     if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close(h1); tt_set_last_error(e); return FALSE; }
     tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
     int in = s->u.file.fd, out = d->u.file.fd;
@@ -781,7 +805,9 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
         char v[32]; ssize_t xl = fgetxattr(in, "user.DOSATTRIB", v, sizeof v);
         if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
         if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
-    } else d->u.file.delete_on_close = true;   /* PROGRESS_CANCEL / failure: the partial copy goes */
+    } else if (can_delete_dst) {
+        d->u.file.delete_on_close = true;
+    }
     tt_handle_close(h1); tt_handle_close(h2);
     if (err) { tt_set_last_error(err); return FALSE; }
     char *u = tt_win_to_unix(b); tt_shortcuts_changed_unix(u); free(u);
@@ -1428,7 +1454,11 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
     int r = u ? statvfs(u, &s) : (errno = ENOENT, -1);
     DWORD err = r ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
     free(u);
-    if (err) return (LONG)(0x80070000u | (err & 0xFFFF));   /* HRESULT_FROM_WIN32 */
+    if (err) {
+        if (p && *p && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND))
+            return (LONG)0xD000003Au;   /* HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND) */
+        return (LONG)(0x80070000u | (err & 0xFFFF));   /* HRESULT_FROM_WIN32 */
+    }
     const ULONGLONG unit = 4096, fr = s.f_frsize ? s.f_frsize : s.f_bsize;
     memset(info, 0, sizeof *info);
     info->ActualTotalAllocationUnits = info->CallerTotalAllocationUnits = (ULONGLONG)s.f_blocks * fr / unit;
@@ -1858,7 +1888,7 @@ void tt_link_mark_drop(const char *path, const struct stat *ls)
 {
     struct stat own;
     if (!ls) { if (lstat(path, &own)) return; ls = &own; }
-    if (!S_ISLNK(ls->st_mode)) return;
+    if (!S_ISLNK(ls->st_mode) || ls->st_nlink > 1) return;
     char name[64], rname[64];
     std::string parent = mark_key(path, ls, name, sizeof name);
     mark_key(path, ls, rname, sizeof rname, RTARGET_PREFIX);
@@ -1919,7 +1949,11 @@ static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *
 {
     *rp = 0;
     if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
-    if (!S_ISLNK(st->st_mode)) return 0;
+    if (!S_ISLNK(st->st_mode)) {
+        extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+        if (tt_reparse_custom_get(st->st_dev, st->st_ino, nullptr)) *rp = 0x400u;
+        return 0;
+    }
     struct stat ls = *st;
     struct timespec lbirth = birth ? *birth : st->st_ctim;
     int k = tt_link_kind(u, st, birth);
@@ -1929,9 +1963,12 @@ static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *
     return 0;
 }
 int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth); }
-static __thread ULONG find_tag;   /* the entry find_next returned: its reparse tag, 0 for none */
-static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
-static __thread bool find_is_pipe;            /* true when find_next returned a \\.\pipe\ entry */
+struct find_meta {
+    std::string full_path;
+    struct timespec birth{};
+    ULONG tag = 0;
+    bool is_pipe = false;
+};
 struct find_pipe_item { std::string name; uint32_t cur_inst; };
 struct find_pipe_state { std::vector<find_pipe_item> items; size_t pos = 0; };
 static pthread_mutex_t find_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2022,27 +2059,28 @@ static bool find_match_dos(const char *dir_path, const char *mask, const char *n
         return false;
     return tt_dir_short_name(dir_path, name, sh) && fsrtl_match_u8(mask, sh);
 }
-/* an entry found: its name, stat and the find_* details fill_find_meta reads */
-static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, char *name, size_t n, struct stat *st)
+/* an entry found: its name, stat and the find_meta details fill_find_meta reads */
+static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, char *name, size_t n, struct stat *st, find_meta &m)
 {
     snprintf(name, n, "%s", d_name);
     std::string full = std::string(o->u.find.dirpath) + "/" + d_name;
-    find_tag = 0;
+    m.tag = 0;
+    m.is_pipe = false;
     if (d_type == DT_LNK || d_type == DT_UNKNOWN) {
-        if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
+        if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, st, &m.birth)) { memset(st, 0, sizeof *st); m.birth = st->st_ctim; }
         else if (S_ISLNK(st->st_mode)) {   /* a dangling one: the link */
             struct stat ls = *st;
-            struct timespec lbirth = find_birth;
-            if (tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), st, &find_birth), st, &find_tag))
-                find_birth = lbirth;
+            struct timespec lbirth = m.birth;
+            if (tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), st, &m.birth), st, &m.tag))
+                m.birth = lbirth;
         }
-    } else if (tt_stat_birth(AT_FDCWD, full.c_str(), 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
-    if (S_ISSOCK(st->st_mode)) find_tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */;
-    snprintf(find_full_path, sizeof find_full_path, "%s", full.c_str());
+    } else if (tt_stat_birth(AT_FDCWD, full.c_str(), 0, st, &m.birth) != 0) { memset(st, 0, sizeof *st); m.birth = st->st_ctim; }
+    if (S_ISSOCK(st->st_mode)) m.tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */;
+    m.full_path = std::move(full);
 }
-static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
+static bool find_next(tt_object *o, char *name, size_t n, struct stat *st, find_meta &m)
 {
-    find_is_pipe = false;
+    m = {};
     if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock l(find_pipe_lock);
         if (find_pipe_map) {
@@ -2053,9 +2091,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
                 snprintf(name, n, "%s", item.name.c_str());
                 memset(st, 0, sizeof *st);
                 st->st_size = (off_t)item.cur_inst;
-                find_full_path[0] = 0;
-                find_tag = 0;
-                find_is_pipe = true;
+                m.is_pipe = true;
                 return true;
             }
         }
@@ -2065,11 +2101,26 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         char *one = (char *)o->u.find.first;
         if (!one) return false;
         o->u.find.first = nullptr;
-        find_entry(o, one, DT_UNKNOWN, name, n, st);
+        find_entry(o, one, DT_UNKNOWN, name, n, st, m);
         free(one);
         return true;
     }
+    auto is_drive_root_dir = [](const char *dp) -> bool {
+        if (!dp || !*dp) return false;
+        if (!strcmp(dp, "/")) return true;
+        if (!tt_prefix || !*tt_prefix) return false;
+        size_t plen = strlen(tt_prefix);
+        while (plen > 1 && tt_prefix[plen - 1] == '/') plen--;
+        if (strncmp(dp, tt_prefix, plen) != 0 || dp[plen] != '/') return false;
+        const char *r = dp + plen;
+        while (*r == '/') r++;
+        if (!strcmp(r, "drive_c") || !strcmp(r, "drive_c/")) return true;
+        if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
+        return false;
+    };
+    bool hide_dots = is_drive_root_dir(o->u.find.dirpath);
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
+        if (hide_dots && (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))) continue;
         if (const char *col = strchr(de->d_name, ':'); col && col > de->d_name && col[1] &&
             (de->d_type == DT_REG || de->d_type == DT_UNKNOWN)) {
             std::string bpath = std::string(o->u.find.dirpath) + "/" + std::string(de->d_name, (size_t)(col - de->d_name));
@@ -2079,35 +2130,35 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         if (!find_match_dos(o->u.find.dirpath, o->u.find.pattern, de->d_name)) continue;
         if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
-        find_entry(o, de->d_name, de->d_type, name, n, st);
+        find_entry(o, de->d_name, de->d_type, name, n, st, m);
         return true;
     }
     return false;
 }
-static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, const find_meta &m)
 {
     memset(fd, 0, sizeof *fd);
-    if (find_is_pipe) {
+    if (m.is_pipe) {
         fd->dwFileAttributes = 0x80 /* FILE_ATTRIBUTE_NORMAL */;
         fd->nFileSizeLow = (DWORD)st->st_size;
         return;
     }
-    fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
-    if (find_full_path[0] && find_tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = find_tag; }
-    unix_to_ft(find_full_path[0] ? &find_birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
+    fd->dwFileAttributes = attrs_from_stat(st, name, m.full_path.c_str());
+    if (!m.full_path.empty() && m.tag) { fd->dwFileAttributes |= 0x400 /* REPARSE_POINT */; fd->dwReserved0 = m.tag; }
+    unix_to_ft(!m.full_path.empty() ? &m.birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
     fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;
 }
 /* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */
-static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st, const find_meta &m)
 {
-    fill_find_meta(fd, name, st);
+    fill_find_meta(fd, name, st, m);
     if (tt_cp_is_utf8(tt_file_cp())) snprintf(fd->cFileName, MAX_PATH, "%s", name);
     else { tt::A16 w(name, -1, 65001); int k = tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH); if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
 }
-static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st)
+static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st, const find_meta &m)
 {
-    WIN32_FIND_DATAA a; fill_find_meta(&a, name, st);
+    WIN32_FIND_DATAA a; fill_find_meta(&a, name, st, m);
     memset(fd, 0, sizeof *fd);
     memcpy(fd, &a, offsetof(WIN32_FIND_DATAA, cFileName));
     extern int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);
@@ -2119,7 +2170,6 @@ static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct sta
 #define FIND_DEVICE_HANDLE ((HANDLE)1)
 static bool find_device(const char *wpat, char *name, size_t n, bool *is_dev)
 {
-    find_is_pipe = false;
     char dev[8];
     *is_dev = false;
     int kind = tt_path_device(wpat, dev);
@@ -2205,7 +2255,7 @@ static tt_object *find_open(const char *wpat)
     DIR *d = ud ? opendir(ud) : nullptr;
     if (!d) {
         DWORD err = !ud ? (is_unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_PATH_NOT_FOUND)
-                        : (errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
+                        : (errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
         err = name_error((dir + "\\x").c_str(), err);   /* every component of dir as a folder ("C:\a:b\*") */
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_n;
@@ -2262,14 +2312,14 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat, tt_file_cp());
-    char name[NAME_MAX + 1]; struct stat st;
+    char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool dev;
-    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); fill_find_a(fd, name, &st, fm); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
         memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
-    if (!find_next(o.get(), name, sizeof name, &st)) {
+    if (!find_next(o.get(), name, sizeof name, &st, fm)) {
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_e;
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
@@ -2278,7 +2328,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
         tt_set_last_error(find_none_error(o.get()));
         return INVALID_HANDLE_VALUE;
     }
-    fill_find_a(fd, name, &st);
+    fill_find_a(fd, name, &st, fm);
     return find_handle(o.release());
 }
 extern void tt_code_name(const void *pc, char *out, size_t n);
@@ -2305,9 +2355,9 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::U8 u8pat(pat);
-    char name[NAME_MAX + 1]; struct stat st;
+    char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool dev;
-    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); fill_find_w(fd, name, &st, fm); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
         memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
@@ -2320,7 +2370,7 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
         }
         return INVALID_HANDLE_VALUE;
     }
-    if (!find_next(o.get(), name, sizeof name, &st)) {
+    if (!find_next(o.get(), name, sizeof name, &st, fm)) {
         DWORD err = find_none_error(o.get());
         if (__builtin_expect(tt_debug >= 1, 0)) {
             extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
@@ -2342,7 +2392,7 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
         if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64u)
             log_fff_match(u8pat.c_str(), name, caller);
     }
-    fill_find_w(fd, name, &st);
+    fill_find_w(fd, name, &st, fm);
     return find_handle(o.release());
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
@@ -2368,10 +2418,10 @@ static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    char name[NAME_MAX + 1]; struct stat st;
-    bool ok = find_next(o.get(), name, sizeof name, &st);
+    char name[NAME_MAX + 1]; struct stat st; find_meta fm;
+    bool ok = find_next(o.get(), name, sizeof name, &st, fm);
     if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
-    fill_find_a(fd, name, &st);
+    fill_find_a(fd, name, &st, fm);
     return TRUE;
 }
 static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
@@ -2379,10 +2429,10 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    char name[NAME_MAX + 1]; struct stat st;
-    bool ok = find_next(o.get(), name, sizeof name, &st);
+    char name[NAME_MAX + 1]; struct stat st; find_meta fm;
+    bool ok = find_next(o.get(), name, sizeof name, &st, fm);
     if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
-    fill_find_w(fd, name, &st);
+    fill_find_w(fd, name, &st, fm);
     return TRUE;
 }
 static WINAPI BOOL tt_FindClose(HANDLE h)
