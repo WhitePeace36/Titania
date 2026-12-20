@@ -4,6 +4,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include "util/pe_view.h"
 #include <new>
 
 /* ------------------------------------------------------------------ kernel32 module exports */
@@ -123,9 +124,14 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1)
  * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
 #define ERROR_BAD_EXE_FORMAT 193
-namespace { struct datafile { uint8_t *base; size_t size; datafile *next; }; }
+namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; datafile *next; }; }
 static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
+extern "C" { void tt_tls_unregister_module(tt_module *m); }
+extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);
+extern void tt_memory_unregister_unmap(void *base, size_t size);
+extern void tt_image_view_meta_record_fd(int fd, void *base, size_t size);
+extern void tt_image_view_meta_forget(const void *base);
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
     bool bare = !strchr(name, '\\') && !strchr(name, '/');
@@ -171,17 +177,17 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     struct stat st;
     bool stat_ok = !fstat(fd, &st), empty = stat_ok && !st.st_size;
-    uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
+    uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)tt_vm_mmap_user((size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     /* an empty file cannot be mapped: ERROR_FILE_INVALID (Windows' NtCreateSection), not a bad format */
-    if (file == MAP_FAILED) { tt_set_last_error(empty && !(flags & 0x20) ? 1006 /* ERROR_FILE_INVALID */ : ERROR_BAD_EXE_FORMAT); return NULL; }
+    if (file == MAP_FAILED) { close(fd); tt_set_last_error(empty && !(flags & 0x20) ? 1006 /* ERROR_FILE_INVALID */ : ERROR_BAD_EXE_FORMAT); return NULL; }
     HMODULE r = NULL;
     const size_t fsize = (size_t)st.st_size;
     DWORD pe; memcpy(&pe, file + 0x3C, 4);
-    /* A datafile needs the DOS and NT signatures only (Windows maps the file as it is); an image resource is an image
-     * section: Windows' image checks (pe_image_ok), and a machine of the optional header's width, of any architecture
-     * (Windows 26100 oracle p10.ldr.img.*: ARM64 loads as a resource in a 64-bit process, x86-64 as PE32 does not) */
-    bool imgres = flags & 0x20;
+    /* A datafile needs the DOS and NT signatures only (Windows maps the file as it is, read-only file-backed
+     * MEM_MAPPED); an image resource is an image section (MEM_IMAGE, PAGE_READONLY): Windows' image checks
+     * (pe_image_ok), and a machine of the optional header's width, of any architecture (Windows 26100 oracle
+     * p10.ldr.img.*: ARM64 loads as a resource in a 64-bit process, x86-64 as PE32 does not). */
+    bool imgres = (flags & 0x20) != 0;
     bool pe_ok = file[0] == 'M' && file[1] == 'Z' && (uint64_t)pe + 24 <= fsize && !memcmp(file + pe, "PE\0\0", 4);
     if (pe_ok && imgres) {
         WORD mach = 0, magic = 0;
@@ -190,6 +196,15 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         bool mach_ok = magic == 0x10B ? mach == 0x14C || mach == 0x1C0 || mach == 0x1C2 || mach == 0x1C4
                                       : magic == 0x20B && (mach == 0x8664 || mach == 0xAA64 || mach == 0xA641);
         pe_ok = pe_ok && mach_ok && pe_image_ok(file, fsize);
+    }
+    if (pe_ok && !imgres) {
+        size_t map_size = (fsize + 0xFFFu) & ~(size_t)0xFFFu;
+        tt_memory_register_flags(file, map_size, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, file, 32 /* file-backed */);
+        datafile *d = new datafile{ file, fsize, map_size, false, nullptr };
+        pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
+        close(fd);
+        tt_set_last_error(0);
+        return (HMODULE)((uintptr_t)file | 1);
     }
     if (pe_ok) {
         IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
@@ -203,7 +218,6 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         uint64_t sec_end = (uint64_t)pe + 24 + fh->SizeOfOptionalHeader + (uint64_t)fh->NumberOfSections * 40;
         bool hdr_ok = opt_in && sec_end <= fsize && sec_end <= size_headers && (uint64_t)pe + 24 + 240 <= size_headers &&
                       size_headers <= size_image && size_headers <= fsize;
-        size_t map_size = size_image;
         uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
@@ -216,20 +230,18 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
              * resource lookups read back (review 116 F1) */
             memcpy(img, file, size_headers);
-        } else if (!imgres && (img = (uint8_t *)tt_vm_mmap_user(fsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED) {
-            /* headers that give no image layout (SizeOfImage 0, SizeOfHeaders past the image or the file): the file
-             * as it is, as Windows maps a datafile; resource lookups stay inside it (res_image) */
-            memcpy(img, file, fsize);
-            map_size = fsize;
-        }
-        if (img != MAP_FAILED) {
-            datafile *d = new datafile{ img, map_size, nullptr };
+            size_t map_size = ((size_t)size_image + 0xFFFu) & ~(size_t)0xFFFu;
+            mprotect(img, map_size, PROT_READ);
+            tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
+            tt_image_view_meta_record_fd(fd, img, map_size);
+            datafile *d = new datafile{ img, size_image, map_size, true, nullptr };
             pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
-            r = (HMODULE)((uintptr_t)img | (imgres ? 2 : 1));
+            r = (HMODULE)((uintptr_t)img | 2);
             tt_set_last_error(0);
-        } else tt_set_last_error(imgres ? ERROR_BAD_EXE_FORMAT : ERROR_NOT_ENOUGH_MEMORY);
+        } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
-    munmap(file, (size_t)st.st_size);
+    close(fd);
+    munmap(file, fsize);
     return r;
 }
 extern "C" void tt_alt_res_unload(HMODULE h);
@@ -237,13 +249,17 @@ extern "C" void tt_alt_res_unload(HMODULE h);
 static bool free_datafile(HMODULE h)
 {
     uint8_t *base = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
-    bool found = false;
+    datafile *d = nullptr;
     pthread_mutex_lock(&datafile_lock);
     for (datafile **p = &datafiles; *p; p = &(*p)->next)
-        if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; found = true; break; }
+        if ((*p)->base == base) { d = *p; *p = d->next; break; }
     pthread_mutex_unlock(&datafile_lock);
-    if (found) tt_alt_res_unload(h);
-    return found;
+    if (!d) return false;
+    if (d->imgres) tt_image_view_meta_forget(d->base);
+    tt_memory_unregister_unmap(d->base, d->map_size);
+    delete d;
+    tt_alt_res_unload(h);
+    return true;
 }
 static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
@@ -497,24 +513,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
-    if (m->tls_index > 0 && m->tls_index < 64) {
-        std::vector<void *> freed_tls;
-        freed_tls.reserve(64);
-        pthread_mutex_lock(&tls_lock);
-        if (tls_modules[m->tls_index] == m) {
-            tls_modules[m->tls_index] = NULL;
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (t->tls_blocks && t->tls_blocks[m->tls_index]) {
-                    freed_tls.push_back(t->tls_blocks[m->tls_index]);
-                    t->tls_blocks[m->tls_index] = NULL;
-                }
-            }
-            pthread_mutex_unlock(&tt_threads_lock);
-        }
-        pthread_mutex_unlock(&tls_lock);
-        for (void *blk : freed_tls) tt_heap_free(blk);
-    }
+    if (m->tls_index > 0) tt_tls_unregister_module(m);
     tt_module c = *m;   /* the struct goes now; the rest works on a copy */
     module_free(m);
     for (const dep_ref &dep : deps) {
@@ -766,11 +765,11 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     const char *orig_name = name;
     /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
      * to the real host DLL so callers and manual PE EAT walkers receive the host module's HMODULE. */
-    char apiset_lname[128];
-    base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
+    char lname[128];
+    base_name_lower(name, lname, sizeof lname, true);
     bool by_path = strchr(name, '\\') || strchr(name, '/');
-    if (is_apiset_name(apiset_lname)) {
-        const char *host_dll = apiset_resolve_host_dll(apiset_lname);
+    if (is_apiset_name(lname)) {
+        const char *host_dll = apiset_resolve_host_dll(lname);
         if (!host_dll) {
             if (__builtin_expect((tt_trace_syscalls || tt_debug >= 2) && caller, 0))
                 trace_gmh(api ? api : "GetModuleHandle", orig_name, NULL, caller);
@@ -779,17 +778,18 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
         }
         name = host_dll;
         by_path = false;
+        base_name_lower(name, lname, sizeof lname, true);
     }
-    HMODULE h = NULL;
-    char bname[64];
-    base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
     bool redirected = false;
-    h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname, &redirected));
-    if (!h && redirected) h = (HMODULE)sxs_module_base(bname);
+    HMODULE h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected));
+    if (!h && redirected) {
+        char bname[64];
+        base_name_lower(name, bname, sizeof bname, false);
+        h = (HMODULE)sxs_module_base(bname);
+    }
     if (!h && !by_path) {
         /* Only core KnownDLLs auto-load on bare GetModuleHandle; never auto-load unrelated satellites
          * (amsi, apphelp, softpub, wintrust, etc.) or fallback builtins (ucrtbase) from disk. */
-        char lname[64]; base_name_lower(name, lname, sizeof lname, true);
         tt_module *m = is_known_core_dll(lname) && is_builtin_only(lname)
                            ? tt_load_library(name, NULL) : NULL;
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
@@ -803,21 +803,25 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     }
     return h;
 }
-static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name)
+static WINAPI __attribute__((noinline)) HMODULE gmh_w_named(LPCWSTR name, const void *ra)
 {
-    /* read at entry: GCC splits the named path into a .part function whose return address is this one */
-    const void *ra = __builtin_return_address(0);
-    if (!name) {
-        HMODULE h = (HMODULE)tt_main_module->base;
-        if (__builtin_expect(tt_trace_syscalls, 0))
-            trace_gmh("GetModuleHandleW", NULL, h, ra);
-        return h;
-    }
     char buf[520], *s = buf;   /* no heap allocation for a name or a MAX_PATH path (programs call this per frame) */
     if (tt_utf16_to_utf8(name, -1, buf, sizeof buf) < 0) s = tt_w2u(name, -1);
     HMODULE h = u8_GetModuleHandle(s, ra, "GetModuleHandleW");
     if (s != buf) free(s);
     return h;
+}
+static WINAPI __attribute__((no_stack_protector)) HMODULE tt_GetModuleHandleW(LPCWSTR name)
+{
+    /* read at entry: GCC splits the named path into a .part function whose return address is this one */
+    const void *ra = __builtin_return_address(0);
+    if (__builtin_expect(!name, 1)) {
+        HMODULE h = (HMODULE)tt_main_module->base;
+        if (__builtin_expect(tt_trace_syscalls, 0))
+            trace_gmh("GetModuleHandleW", NULL, h, ra);
+        return h;
+    }
+    return gmh_w_named(name, ra);
 }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
@@ -886,7 +890,21 @@ static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
 /* the A functions: names in the ANSI code page */
 static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0)); }
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags, __builtin_return_address(0)); }
-static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name), __builtin_return_address(0), "GetModuleHandleA"); }
+static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name, const void *ra)
+{
+    return u8_GetModuleHandle(tt::AU(name), ra, "GetModuleHandleA");
+}
+static WINAPI __attribute__((no_stack_protector)) HMODULE tt_GetModuleHandleA(LPCSTR name)
+{
+    const void *ra = __builtin_return_address(0);
+    if (__builtin_expect(!name, 1)) {
+        HMODULE h = (HMODULE)tt_main_module->base;
+        if (__builtin_expect(tt_trace_syscalls, 0))
+            trace_gmh("GetModuleHandleA", NULL, h, ra);
+        return h;
+    }
+    return gmh_a_named(name, ra);
+}
 
 /* GetProcAddress on a builtin module: per-module export arrays, filled on first use. Ordinals are
  * an array index, names one probe of a small open-addressing table; the answers are the ones the
@@ -1111,10 +1129,14 @@ static WINAPI __attribute__((noinline, cold)) void gpa_set_not_found(LPCSTR name
 static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
     /* Builtins and tt_main_module are never unloaded, so they stay lock-free on this path.
-     * Native PE DLLs can unload concurrently via FreeLibrary: pin them under tt_loader_lock
-     * for the export lookup so neither tt_module nor its PE image mapping can be freed mid-walk. */
+     * Native PE DLLs stay mapped for the duration of tt::ModListRead (finish_unload runs
+     * modlist_synchronize() before unmapping), so non-forwarded EAT lookups finish lock-free
+     * inside the first ModListRead; tt_loader_lock is taken ONLY on forwarder RVAs. */
     tt_module *perm = nullptr;
-    bool found = false;
+    bool found = false, native_done = false, bad_name = false;
+    void *p = NULL;
+    char mod_name[64] = "";
+    bool by_name = (uintptr_t)name >> 16;
     if (!h) {
         perm = tt_main_module;
         found = perm != nullptr;
@@ -1122,10 +1144,45 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         tt::with_module_by_addr(h, [&](tt_module *m) {
             if (!m) return;
             found = true;
-            if (m->builtin || m == tt_main_module) perm = m;
+            if (m->builtin || m == tt_main_module) { perm = m; return; }
+            size_t nlen = 0;
+            if (by_name && !tt_safe_cstrnlen(name, 32768, &nlen)) { bad_name = true; return; }
+            memcpy(mod_name, m->name, sizeof mod_name);
+            const IMAGE_DATA_DIRECTORY *dd = pe_dir(m->base, DIR_EXPORT);
+            if (!dd->Size || !export_dir_ok(m->base, m->size, dd)) { native_done = true; return; }
+            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)rva(m, dd->VirtualAddress);
+            const DWORD *funcs = (const DWORD *)rva(m, ed->AddressOfFunctions);
+            const DWORD *names = (const DWORD *)rva(m, ed->AddressOfNames);
+            const WORD *ords = (const WORD *)rva(m, ed->AddressOfNameOrdinals);
+            DWORD idx = (DWORD)-1;
+            if (by_name) {
+                size_t cmp_len = nlen + 1;
+                int lo = 0, hi = (int)ed->NumberOfNames - 1;
+                while (lo <= hi) {
+                    int mid = (lo + hi) / 2;
+                    DWORD r = names[mid];
+                    if (r >= m->size) break;
+                    size_t lim = m->size - r;
+                    int c = strncmp(name, (const char *)rva(m, r), cmp_len < lim ? cmp_len : lim);
+                    if (!c && lim < cmp_len) c = 1;
+                    if (!c) { idx = ords[mid]; break; }
+                    if (c < 0) hi = mid - 1; else lo = mid + 1;
+                }
+            } else {
+                WORD ord = (WORD)(uintptr_t)name;
+                if (ord >= ed->Base && ord - ed->Base < ed->NumberOfFunctions) idx = ord - ed->Base;
+            }
+            if (idx == (DWORD)-1 || idx >= ed->NumberOfFunctions || !funcs[idx]) { native_done = true; return; }
+            DWORD f = funcs[idx];
+            if (f >= dd->VirtualAddress && f < dd->VirtualAddress + dd->Size) return;   /* forwarder -> loader lock */
+            p = rva(m, f);
+            native_done = true;
         });
     }
-    bool by_name = (uintptr_t)name >> 16;
+    if (bad_name) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+        return NULL;
+    }
     if (!found) {
         bool valid_pe = false;
         FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
@@ -1154,13 +1211,13 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         }
         return mp;
     }
-    if (by_name && !tt_safe_cstrnlen(name, 32768, nullptr)) {
+    if (!native_done && by_name && !tt_safe_cstrnlen(name, 32768, nullptr)) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
         return NULL;
     }
-    void *p = NULL;
-    char mod_name[64] = "";
-    if (perm) {
+    if (native_done) {
+        /* resolved lock-free above */
+    } else if (perm) {
         memcpy(mod_name, perm->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(perm, name, 0) : tt_get_proc_address(perm, NULL, (WORD)(uintptr_t)name);
         if (perm->builtin && (HMODULE)perm->base == h) {
@@ -1822,7 +1879,25 @@ typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } RES_DATA;
  * from it to the image end. Offsets in the tree are from the root, data entries hold RVAs. A directory,
  * name or data entry that does not fit is treated as missing; the tree is only descended to a fixed
  * depth, so a directory that points back at itself cannot loop. */
-namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; }; }
+namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; bool raw_file; }; }
+/* Translate an RVA to a raw file offset inside a file-backed LOAD_LIBRARY_AS_DATAFILE mapping. */
+static bool res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva, uint32_t need, size_t *off_out)
+{
+    if (!base || size < sizeof(IMAGE_DOS_HEADER) || !pe_readable_range(base, sizeof(IMAGE_DOS_HEADER))) return false;
+    uint32_t e = 0;
+    if (!tt_peek_u32(base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &e) || (int32_t)e <= 0 || !rva_in(size, e, 24u)) return false;
+    if (!pe_readable_range(base + e, 24u)) return false;
+    uint16_t nsec = 0, opt_sz = 0;
+    if (!tt_peek_u16(base + e + 6u, &nsec) || !tt_peek_u16(base + e + 20u, &opt_sz)) return false;
+    size_t hdr_end = (size_t)e + 24u + (size_t)opt_sz + (size_t)nsec * 40u;
+    if (hdr_end > size || !pe_readable_range(base, hdr_end)) return false;
+    tt_pe_view pv{};
+    if (!tt_pe_parse(base, size, &pv, true)) return false;
+    size_t off = tt_pe_rva_to_off(&pv, rva, need);
+    if (off == TT_PE_NO_OFF || !rva_in(size, off, need)) return false;
+    if (off_out) *off_out = off;
+    return true;
+}
 static RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
 {
     if (off > c.lim || c.lim - off < sizeof(RES_DIR)) return NULL;
@@ -1945,15 +2020,15 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
     }
     return NULL;
 }
-static bool res_root_at(uint8_t *base, size_t size, res_ctx *c);
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file = false);
 static bool res_root(HMODULE h, res_ctx *c)
 {
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
-    return base && res_root_at(base, size, c);
+    return base && res_root_at(base, size, c, ((uintptr_t)h & 3u) == 1u);
 }
 /* the tree of an image of size bytes at base (tests/fuzz/pe_fuzz.cpp: any image) */
-static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file)
 {
     /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
      * .NET runtime reads its version resource this way): its directories are where its own optional header
@@ -1980,8 +2055,12 @@ static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
     if (!tt_peek_u32(opt + (pe64 ? 108u : 92u), &ndirs) || ndirs <= 2u) return false;   /* NumberOfRvaAndSizes */
     uint32_t rva = 0, rsz = 0;
     if (!tt_peek_u32(opt + min_opt + 16u, &rva) || !tt_peek_u32(opt + min_opt + 20u, &rsz)) return false;
-    if (!rva || !rsz || !rva_in(size, rva, sizeof(RES_DIR))) return false;   /* VA 0: none (F6) */
-    *c = { base, base + rva, size, size - rva };
+    if (!rva || !rsz) return false;   /* VA 0: none (F6) */
+    size_t rsrc_off = rva;
+    if (raw_file) {
+        if (!res_rva_to_off(base, size, rva, sizeof(RES_DIR), &rsrc_off)) return false;
+    } else if (!rva_in(size, rva, sizeof(RES_DIR))) return false;
+    *c = { base, base + rsrc_off, size, size - rsrc_off, raw_file };
     int n;
     return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
 }
@@ -2033,7 +2112,9 @@ static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD la
     if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;
     if (!pe_readable_range(c->root + hit->OffsetToData, sizeof(RES_DATA))) return RES_DATA_NOT_FOUND;
     const RES_DATA *d = (const RES_DATA *)(c->root + hit->OffsetToData);
-    if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
+    if (c->raw_file) {
+        if (!res_rva_to_off(c->base, c->size, d->OffsetToData, d->Size, nullptr)) return RES_DATA_NOT_FOUND;
+    } else if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
     *out = c->root + hit->OffsetToData;
     return 0;
 }
@@ -2122,8 +2203,11 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
     size_t img_size = 0;
     uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
-    if (!rva_in(img_size, ent.OffsetToData, ent.Size)) return RES_DATA_NOT_FOUND;
-    if (ptr) *ptr = base + ent.OffsetToData;
+    size_t data_off = ent.OffsetToData;
+    if (((uintptr_t)h & 3u) == 1u) {
+        if (!res_rva_to_off(base, img_size, ent.OffsetToData, ent.Size, &data_off)) return RES_DATA_NOT_FOUND;
+    } else if (!rva_in(img_size, ent.OffsetToData, ent.Size)) return RES_DATA_NOT_FOUND;
+    if (ptr) *ptr = base + data_off;
     if (size) *size = ent.Size;
     return 0;
 }
@@ -2156,8 +2240,11 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     const RES_DATA *d = (const RES_DATA *)res;
-    if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
-    return base + d->OffsetToData;
+    size_t data_off = d->OffsetToData;
+    if (((uintptr_t)h & 3u) == 1u) {
+        if (!res_rva_to_off(base, size, d->OffsetToData, d->Size, &data_off)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+    } else if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+    return base + data_off;
 }
 
 /* EnumResourceTypes/Names/Languages: string ids are passed as NUL-terminated copies, as on Windows */
@@ -2291,10 +2378,13 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
 {
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Windows 26100 (oracle p13.res.size_null) */
     size_t img_size = 0;
-    if (!res_image(h, &img_size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    uint8_t *base = res_image(h, &img_size);
+    if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     const RES_DATA *d = (const RES_DATA *)res;
-    if (!rva_in(img_size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    if (((uintptr_t)h & 3u) == 1u) {
+        if (!res_rva_to_off(base, img_size, d->OffsetToData, d->Size, nullptr)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    } else if (!rva_in(img_size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
     return d->Size;
 }
 static WINAPI BOOL tt_FreeResource(HANDLE h)

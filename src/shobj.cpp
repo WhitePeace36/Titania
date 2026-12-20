@@ -469,7 +469,11 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
             v |= TT_PAGE_WAITERS;
         }
         struct timespec ts = { 0, 50000000 };
-        if (syscall(SYS_futex, w, FUTEX_WAIT, v, &ts, NULL, 0) == 0 || errno != ETIMEDOUT) continue;
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        long fr = syscall(SYS_futex, w, FUTEX_WAIT, v, &ts, NULL, 0);
+        int ferr = errno;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+        if (fr == 0 || ferr != ETIMEDOUT) continue;
         if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
         waits = suspect == v ? waits + 1 : 1;
         suspect = v;

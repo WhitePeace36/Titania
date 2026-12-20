@@ -718,11 +718,9 @@ void tt_thread_unref(tt_thread *t)
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
     free(t->susp_ctx); free(t->susp_shown); free(t->init_ctx); free(t->description);
     t->susp_ctx = NULL; t->susp_shown = NULL; t->init_ctx = NULL; t->description = NULL;
-    tt_nosuspend_enter();
     pthread_mutex_lock(&thread_pool_lock);
     t->reap_next = thread_pool; thread_pool = t;
     pthread_mutex_unlock(&thread_pool_lock);
-    tt_nosuspend_leave();
 }
 void tt_thread_pin_slow(tt_thread *t) { if (!__atomic_exchange_n(&t->pinned, 1, __ATOMIC_ACQ_REL)) tt_thread_ref(t); }
 /* the thread object is being destroyed (its last reference went): nothing names it through the thread any more */
@@ -798,8 +796,8 @@ static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
 /* dead_lock is a no-suspend region, like every lock a later thread start needs: a thread stopped for good
  * while holding it (TerminateThread, ExitProcess) would block every CreateThread and every ending thread.
  * Bug: it was a plain mutex, taken on every CreateThread. */
-static inline void dead_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&dead_lock); }
-static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); tt_nosuspend_leave(); }
+static inline void dead_lock_enter(void) { pthread_mutex_lock(&dead_lock); }
+static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
@@ -825,13 +823,11 @@ static tt_thread *thread_alloc(void)
     void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
     if (!blk) { tt_heap_free(exp); return NULL; }
-    tt_nosuspend_enter();
     pthread_mutex_lock(&thread_pool_lock);
     tt_thread *t = thread_pool;
     if (t) thread_pool = t->reap_next;
     uint64_t serial = ++thread_serial;
     pthread_mutex_unlock(&thread_pool_lock);
-    tt_nosuspend_leave();
     if (t) {   /* recycled (see tt_thread_unref): everything but wake_seq, which a late waker may still bump */
         size_t a = offsetof(tt_thread, wake_seq), b = a + sizeof t->wake_seq;
         memset(t, 0, a); memset((uint8_t *)t + b, 0, sz - b);
@@ -861,6 +857,7 @@ static tt_thread *thread_alloc(void)
 }
 /* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap
  * calls stay outside it) */
+extern "C" { void tt_tls_free_thread(tt_thread *t); }
 static void thread_free_memory(tt_thread *t)
 {
     extern void tt_actctx_thread_cancel(uint64_t serial);
@@ -871,7 +868,7 @@ static void thread_free_memory(tt_thread *t)
     tt_heap_free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
     __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
-    if (t->tls_blocks) { for (int i = 0; i < 64; i++) tt_heap_free(t->tls_blocks[i]); tt_heap_free(t->tls_blocks); t->tls_blocks = NULL; }
+    tt_tls_free_thread(t);
     free(t->init_ctx); t->init_ctx = NULL;
     if (t->owned_stack) {
         syscall(SYS_munmap, t->owned_stack, t->owned_stack_size);

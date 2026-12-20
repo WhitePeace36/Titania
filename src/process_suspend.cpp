@@ -1374,6 +1374,7 @@ extern "C" bool tt_pe_ret_apply(void *uc)
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 /* Normal-context teardown trampoline for threads declared terminated while inside a no-suspend region
  * (tt_thread_terminated_at_exit): never run tt_thread_teardown (locks/free) inside SIG_SUSPEND. */
+static __thread void *term_deferred_stk;
 static void __attribute__((noreturn)) term_deferred_entry(void)
 {
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
@@ -1381,6 +1382,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
+    if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, 32768); }
     tt_thread *t = tt_current();
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
@@ -1489,7 +1491,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 #endif
         if (!safe_top) {
             void *stk = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (stk != MAP_FAILED) { tt_vm_hide_range(stk, 32768); safe_top = (uintptr_t)stk + 32768u; }
+            if (stk != MAP_FAILED) { term_deferred_stk = stk; safe_top = (uintptr_t)stk + 32768u; }
         }
 #ifdef __x86_64__
         uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 8u) : (((UC_SP(ucv) - 128u) & ~(uintptr_t)15u) - 8u);
@@ -2461,8 +2463,25 @@ static WINAPI DWORD tt_GetThreadId(HANDLE h)
     if (tt_thread_obj_remote(o.get())) return tt_rthread_tid(o.get());   /* a child's primary thread */
     return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
 }
+static DWORD g_cached_pid;
+static void cached_pid_atfork_child(void) { __atomic_store_n(&g_cached_pid, 0, __ATOMIC_RELAXED); }
+static __attribute__((noinline, cold)) DWORD cached_pid_slow(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_atfork(NULL, NULL, cached_pid_atfork_child); });
+    DWORD p = (DWORD)getpid();
+    __atomic_store_n(&g_cached_pid, p, __ATOMIC_RELEASE);
+    return p;
+}
+extern "C" {
+DWORD tt_cached_pid(void)
+{
+    DWORD p = __atomic_load_n(&g_cached_pid, __ATOMIC_RELAXED);
+    return __builtin_expect(p != 0, 1) ? p : cached_pid_slow();
+}
+}
 static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
-static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }
+static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId); }
 static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
 static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
 #ifndef __x86_64__
@@ -2474,7 +2493,7 @@ TT_EXPORTS("kernel32", process_suspend_teb, TT_X(NtCurrentTeb))
 static WINAPI DWORD tt_GetProcessId(HANDLE h)
 {
     extern DWORD tt_spawn_pid(HANDLE h);
-    if (h == (HANDLE)(LONG_PTR)-1) return (DWORD)getpid();
+    if (h == (HANDLE)(LONG_PTR)-1) return tt_cached_pid();
     DWORD pid = tt_spawn_pid(h);
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return pid;

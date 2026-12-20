@@ -54,7 +54,7 @@ static void __attribute__((noinline, cold)) mem_warn_emit(uint8_t kind, uintptr_
 }
 static inline void mem_lock_enter(void)
 {
-    tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
+    pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELAXED);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -68,7 +68,7 @@ static inline void mem_lock_leave(void)
     if (__builtin_expect(wk != 0, 0)) mem_warn_kind = 0;
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave();
+    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
     if (__builtin_expect(wk != 0, 0)) mem_warn_emit(wk, wlo, whi);
 }
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
@@ -94,27 +94,47 @@ static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
 static constexpr int HIDDEN_MAX = 8192;
-/* per-slot monotonic generation/state word (gen & 3): 0 = FREE, 1/3 = WRITING, 2 = LIVE.
- * Lock-free, ABA-free, async-signal-safe (safe under mem_lock and fault/signal handlers). */
-static struct { uintptr_t gen, lo, hi; } hidden_ranges[HIDDEN_MAX];
-static int hidden_hwm;   /* atomic high-water mark in [0, HIDDEN_MAX] */
-static uintptr_t hidden_min_lo = ~(uintptr_t)0;   /* atomic: <= min(lo) of all published hidden_ranges */
-static uintptr_t hidden_max_hi = 0;               /* atomic: >= max(hi) of all published hidden_ranges */
-static inline bool hidden_slot_read(int i, uintptr_t *lo_out, uintptr_t *hi_out)
+/* Sorted, merged non-overlapping hidden spans published under hidden_seq (matching elf_spans) for
+ * O(log N) binary-search readers; raw exact entries stay sorted under leaf mutex hidden_lock so
+ * overlapping hide/unhide pairs never lose sibling spans. */
+struct hidden_span { uintptr_t lo, hi; };
+static hidden_span hidden_raw[HIDDEN_MAX];
+static int hidden_nraw;
+static hidden_span hidden_spans[HIDDEN_MAX];
+static int hidden_nspans;
+static unsigned hidden_seq;   /* seqlock over hidden_spans/hidden_nspans (odd while publishing) */
+static pthread_mutex_t hidden_lock = PTHREAD_MUTEX_INITIALIZER;
+template <class F> static bool hidden_read(F &&f)
 {
-    for (int tries = 0; tries < 64; tries++) {
-        uintptr_t g0 = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
-        if ((g0 & 3u) == 0u) return false;
-        if (g0 & 1u) { __builtin_ia32_pause(); continue; }
-        uintptr_t lo = __atomic_load_n(&hidden_ranges[i].lo, __ATOMIC_RELAXED);
-        uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_RELAXED);
+    for (int i = 0; i < 4; i++) {
+        unsigned s0 = __atomic_load_n(&hidden_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) continue;
+        f();
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_RELAXED) == g0) {
-            *lo_out = lo; *hi_out = hi;
-            return true;
-        }
+        if (__atomic_load_n(&hidden_seq, __ATOMIC_RELAXED) == s0) return true;
     }
     return false;
+}
+static void hidden_publish_locked(void)
+{
+    static hidden_span tmp[HIDDEN_MAX];
+    int m = 0;
+    for (int i = 0; i < hidden_nraw; i++) {
+        if (m && hidden_raw[i].lo <= tmp[m - 1].hi) {
+            if (hidden_raw[i].hi > tmp[m - 1].hi) tmp[m - 1].hi = hidden_raw[i].hi;
+        } else {
+            tmp[m++] = hidden_raw[i];
+        }
+    }
+    unsigned q = __atomic_load_n(&hidden_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (int i = 0; i < m; i++) {
+        __atomic_store_n(&hidden_spans[i].lo, tmp[i].lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&hidden_spans[i].hi, tmp[i].hi, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&hidden_nspans, m, __ATOMIC_RELAXED);
+    __atomic_store_n(&hidden_seq, q + 2, __ATOMIC_RELEASE);
 }
 void tt_vm_hide_range(const void *base, size_t size)
 {
@@ -122,22 +142,20 @@ void tt_vm_hide_range(const void *base, size_t size)
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
-    uintptr_t cur_lo = __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE);
-    while (lo < cur_lo && !__atomic_compare_exchange_n(&hidden_min_lo, &cur_lo, lo, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    uintptr_t cur_hi = __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE);
-    while (hi > cur_hi && !__atomic_compare_exchange_n(&hidden_max_hi, &cur_hi, hi, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    for (int i = 0; i < HIDDEN_MAX; i++) {
-        uintptr_t g = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
-        if ((g & 3u) != 0u) continue;
-        if (!__atomic_compare_exchange_n(&hidden_ranges[i].gen, &g, g + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            continue;
-        __atomic_store_n(&hidden_ranges[i].lo, lo, __ATOMIC_RELAXED);
-        __atomic_store_n(&hidden_ranges[i].hi, hi, __ATOMIC_RELAXED);
-        __atomic_store_n(&hidden_ranges[i].gen, g + 2u, __ATOMIC_RELEASE);
-        int hwm = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
-        while (i + 1 > hwm && !__atomic_compare_exchange_n(&hidden_hwm, &hwm, i + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-        return;
+    pthread_mutex_lock(&hidden_lock);
+    if (hidden_nraw < HIDDEN_MAX) {
+        int l = 0, r = hidden_nraw;
+        while (l < r) {
+            int mid = (l + r) / 2;
+            if (hidden_raw[mid].lo < lo || (hidden_raw[mid].lo == lo && hidden_raw[mid].hi < hi)) l = mid + 1;
+            else r = mid;
+        }
+        if (l < hidden_nraw) memmove(&hidden_raw[l + 1], &hidden_raw[l], (size_t)(hidden_nraw - l) * sizeof(hidden_span));
+        hidden_raw[l] = { lo, hi };
+        hidden_nraw++;
+        hidden_publish_locked();
     }
+    pthread_mutex_unlock(&hidden_lock);
 }
 void tt_vm_unhide_range(const void *base, size_t size)
 {
@@ -145,73 +163,118 @@ void tt_vm_unhide_range(const void *base, size_t size)
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
-    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
-    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-    for (int i = 0; i < n; i++) {
-        for (int tries = 0; tries < 64; tries++) {
-            uintptr_t g = __atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_ACQUIRE);
-            if ((g & 3u) == 0u) break;
-            if (g & 1u) { __builtin_ia32_pause(); continue; }
-            uintptr_t slo = __atomic_load_n(&hidden_ranges[i].lo, __ATOMIC_RELAXED);
-            uintptr_t shi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (__atomic_load_n(&hidden_ranges[i].gen, __ATOMIC_RELAXED) != g) continue;
-            if (slo != lo || shi != hi) break;
-            if (__atomic_compare_exchange_n(&hidden_ranges[i].gen, &g, g + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&hidden_ranges[i].lo, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&hidden_ranges[i].hi, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&hidden_ranges[i].gen, g + 2u, __ATOMIC_RELEASE);
-                return;
-            }
-        }
+    pthread_mutex_lock(&hidden_lock);
+    int l = 0, r = hidden_nraw;
+    while (l < r) {
+        int mid = (l + r) / 2;
+        if (hidden_raw[mid].lo < lo || (hidden_raw[mid].lo == lo && hidden_raw[mid].hi < hi)) l = mid + 1;
+        else r = mid;
     }
+    if (l < hidden_nraw && hidden_raw[l].lo == lo && hidden_raw[l].hi == hi) {
+        if (l + 1 < hidden_nraw) memmove(&hidden_raw[l], &hidden_raw[l + 1], (size_t)(hidden_nraw - l - 1) * sizeof(hidden_span));
+        hidden_nraw--;
+        hidden_publish_locked();
+    }
+    pthread_mutex_unlock(&hidden_lock);
 }
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
-    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
-    if (n <= 0 || a < __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
-        a >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
-        return false;
-    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-    uintptr_t best = 0;
-    for (int i = 0; i < n; i++) {
-        uintptr_t lo, hi;
-        if (hidden_slot_read(i, &lo, &hi) && a >= lo && a < hi && hi > best) best = hi;
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return false;
+    bool hit = false;
+    uintptr_t hhi = 0;
+    auto probe = [&]() {
+        hit = false;
+        int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
+        if (n <= 0) return;
+        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
+        if (a < __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
+            a >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+            return;
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int m = (lo + hi) / 2;
+            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
+            else hi = m;
+        }
+        if (lo < n) {
+            uintptr_t slo = __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED);
+            uintptr_t shi = __atomic_load_n(&hidden_spans[lo].hi, __ATOMIC_RELAXED);
+            if (a >= slo && a < shi) { hit = true; hhi = shi; }
+        }
+    };
+    if (!hidden_read(probe)) {
+        pthread_mutex_lock(&hidden_lock);
+        probe();
+        pthread_mutex_unlock(&hidden_lock);
     }
-    if (!best) return false;
-    *hi_out = best;
-    return true;
+    if (hit && hi_out) *hi_out = hhi;
+    return hit;
 }
-static bool hidden_range_overlaps(uintptr_t lo, uintptr_t hi)
+static bool hidden_range_overlaps(uintptr_t qlo, uintptr_t qhi)
 {
-    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
-    if (n <= 0 || hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
-        lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
-        return false;
-    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-    for (int i = 0; i < n; i++) {
-        uintptr_t hlo, hhi;
-        if (hidden_slot_read(i, &hlo, &hhi) && hlo < hi && hhi > lo) return true;
+    if (qhi <= qlo || __atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return false;
+    bool hit = false;
+    auto probe = [&]() {
+        hit = false;
+        int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
+        if (n <= 0) return;
+        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
+        if (qhi <= __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
+            qlo >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+            return;
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int m = (lo + hi) / 2;
+            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= qlo) lo = m + 1;
+            else hi = m;
+        }
+        if (lo < n && __atomic_load_n(&hidden_spans[lo].lo, __ATOMIC_RELAXED) < qhi) hit = true;
+    };
+    if (!hidden_read(probe)) {
+        pthread_mutex_lock(&hidden_lock);
+        probe();
+        pthread_mutex_unlock(&hidden_lock);
     }
-    return false;
+    return hit;
 }
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
-    int n = __atomic_load_n(&hidden_hwm, __ATOMIC_ACQUIRE);
-    if (n <= 0 || *hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE) ||
-        *lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE))
-        return;
-    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
-    for (int i = 0; i < n; i++) {
-        uintptr_t hlo, hhi;
-        if (!hidden_slot_read(i, &hlo, &hhi)) continue;
-        if (hhi <= *lo || hlo >= *hi) continue;
-        if (hhi <= page) {
-            if (hhi > *lo) *lo = hhi;
-        } else if (hlo > page) {
-            if (hlo < *hi) *hi = hlo;
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return;
+    uintptr_t out_lo = *lo, out_hi = *hi;
+    auto probe = [&]() {
+        out_lo = *lo; out_hi = *hi;
+        int n = __atomic_load_n(&hidden_nspans, __ATOMIC_RELAXED);
+        if (n <= 0) return;
+        if (n > HIDDEN_MAX) n = HIDDEN_MAX;
+        if (out_hi <= __atomic_load_n(&hidden_spans[0].lo, __ATOMIC_RELAXED) ||
+            out_lo >= __atomic_load_n(&hidden_spans[n - 1].hi, __ATOMIC_RELAXED))
+            return;
+        int l = 0, r = n;
+        while (l < r) {
+            int m = (l + r) / 2;
+            if (__atomic_load_n(&hidden_spans[m].hi, __ATOMIC_RELAXED) <= page) l = m + 1;
+            else r = m;
         }
+        if (l > 0) {
+            uintptr_t plo = __atomic_load_n(&hidden_spans[l - 1].lo, __ATOMIC_RELAXED);
+            uintptr_t phi = __atomic_load_n(&hidden_spans[l - 1].hi, __ATOMIC_RELAXED);
+            if (phi > out_lo && plo < out_hi && phi <= page) out_lo = phi;
+        }
+        int j = l;
+        if (j < n && __atomic_load_n(&hidden_spans[j].lo, __ATOMIC_RELAXED) <= page) j++;
+        if (j < n) {
+            uintptr_t nlo = __atomic_load_n(&hidden_spans[j].lo, __ATOMIC_RELAXED);
+            uintptr_t nhi = __atomic_load_n(&hidden_spans[j].hi, __ATOMIC_RELAXED);
+            if (nlo < out_hi && nhi > out_lo && nlo > page) out_hi = nlo;
+        }
+    };
+    if (!hidden_read(probe)) {
+        pthread_mutex_lock(&hidden_lock);
+        probe();
+        pthread_mutex_unlock(&hidden_lock);
     }
+    *lo = out_lo;
+    *hi = out_hi;
 }
 /* Host ELF PT_LOAD spans (including inter-segment PROT_NONE gaps and anonymous .bss VMAs):
  * populated via dl_iterate_phdr (never while holding mem_lock) so VirtualQuery / NtProtectVirtualMemory
@@ -223,8 +286,8 @@ static int elf_nspans;
 static unsigned elf_seq;   /* seqlock over elf_spans/elf_nspans (odd while elf_refresh publishes) */
 static int elf_inited;   /* atomic */
 static pthread_mutex_t elf_lock = PTHREAD_MUTEX_INITIALIZER;
-static inline void elf_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&elf_lock); }
-static inline void elf_lock_leave(void) { pthread_mutex_unlock(&elf_lock); tt_nosuspend_leave(); }
+static inline void elf_lock_enter(void) { pthread_mutex_lock(&elf_lock); }
+static inline void elf_lock_leave(void) { pthread_mutex_unlock(&elf_lock); }
 template <class F> static bool elf_read(F &&f)
 {
     for (int i = 0; i < 4; i++) {
@@ -263,7 +326,6 @@ static void elf_refresh(void)
 {
     static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
     static elf_span tmp[ELF_SPAN_MAX];
-    tt_nosuspend_enter();
     pthread_mutex_lock(&refresh_lock);
     elf_collect_ctx ctx = { tmp, ELF_SPAN_MAX, 0 };
     dl_iterate_phdr(elf_collect_cb, &ctx);
@@ -289,7 +351,6 @@ static void elf_refresh(void)
     __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&elf_lock);
     pthread_mutex_unlock(&refresh_lock);
-    tt_nosuspend_leave();
 }
 static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
 {

@@ -2598,7 +2598,7 @@ static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
 /* Alertable: queued APCs run and the call returns STATUS_USER_APC (exact 100 ns precision). */
-static __attribute__((noinline)) NTSTATUS delay_wait(int64_t v, bool alertable)
+static WINAPI __attribute__((noinline)) NTSTATUS delay_wait(int64_t v, bool alertable)
 {
     struct timespec ts;
     const struct timespec *prel = nt_timeout_val_to_rel(v, &ts);
@@ -2607,14 +2607,14 @@ static __attribute__((noinline)) NTSTATUS delay_wait(int64_t v, bool alertable)
     if (!alertable) return 0;
     return wr == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : wr == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
 }
-static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
+static WINAPI TT_NOSP NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
 {
     int64_t v = 0; NTSTATUS st = 0;
     if (!tt_probe_read_i64(interval, &v, &st)) return st;
     if (!alertable && v == 0) {
         tt_thread *me = tt_current();
         if (me && __builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
-        sched_yield();
+        ms_sched_yield();
         return 0;
     }
     return delay_wait(v, alertable != 0);
@@ -3311,7 +3311,9 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
  * completion routine for every expiry of its set (fires), whoever fired it. CLOCK_MONOTONIC is one clock for
  * all processes. Unnamed timers stay process-local: no page, no extra cost. */
 static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
-static tt_object *timer_list;
+/* Intrusive O(log N) binary min-heap of armed timers (u.timer.next stores the heap index when u.timer.listed). */
+static tt_object **timer_heap;
+static size_t timer_heap_n, timer_heap_cap;
 static uint32_t timer_seq;
 static bool timer_started;
 
@@ -3401,42 +3403,99 @@ static WINAPI LONGLONG tt_TitaniaTestClockStep(LONGLONG step)
 }
 
 /* timer_lock held */
+static inline size_t timer_heap_idx(const tt_object *o) { return (size_t)(uintptr_t)o->u.timer.next; }
+static inline void timer_heap_set_idx(tt_object *o, size_t idx) { o->u.timer.next = (tt_object *)(uintptr_t)idx; }
+static inline void timer_heap_swap(size_t i, size_t j)
+{
+    tt_object *a = timer_heap[i], *b = timer_heap[j];
+    timer_heap[i] = b; timer_heap[j] = a;
+    timer_heap_set_idx(b, i); timer_heap_set_idx(a, j);
+}
+static void timer_heap_sift_up(size_t i)
+{
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (timer_heap[p]->u.timer.ldue <= timer_heap[i]->u.timer.ldue) break;
+        timer_heap_swap(i, p);
+        i = p;
+    }
+}
+static void timer_heap_sift_down(size_t i)
+{
+    for (;;) {
+        size_t l = (i << 1) + 1, r = l + 1, s = i;
+        if (l < timer_heap_n && timer_heap[l]->u.timer.ldue < timer_heap[s]->u.timer.ldue) s = l;
+        if (r < timer_heap_n && timer_heap[r]->u.timer.ldue < timer_heap[s]->u.timer.ldue) s = r;
+        if (s == i) break;
+        timer_heap_swap(i, s);
+        i = s;
+    }
+}
 static void timer_unlink_locked(tt_object *o)
 {
     if (!o->u.timer.listed) return;
-    for (tt_object **pp = &timer_list; *pp; pp = &(*pp)->u.timer.next)
-        if (*pp == o) { *pp = o->u.timer.next; break; }
+    size_t idx = timer_heap_idx(o);
+    size_t last = --timer_heap_n;
+    if (idx != last) {
+        timer_heap[idx] = timer_heap[last];
+        timer_heap_set_idx(timer_heap[idx], idx);
+    }
     o->u.timer.next = NULL; o->u.timer.listed = false;
+    if (idx < timer_heap_n) {
+        timer_heap_sift_up(idx);
+        timer_heap_sift_down(idx);
+    }
 }
 static __thread bool on_timer_thread;
+static void timer_wake_locked(void)
+{
+    if (!on_timer_thread) {
+        __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    }
+}
 static void timer_insert_locked(tt_object *o)
 {
+    bool just_started = false;
     if (!timer_started) {
         timer_started = true;
+        just_started = true;
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 128 << 10);
         pthread_create(&th, &a, timer_main, NULL);
         pthread_attr_destroy(&a);
     }
-    tt_object **pp = &timer_list;
-    while (*pp && (*pp)->u.timer.ldue <= o->u.timer.ldue) pp = &(*pp)->u.timer.next;
-    bool is_head = (pp == &timer_list);
-    o->u.timer.next = *pp; *pp = o; o->u.timer.listed = true;
-    if (is_head && !on_timer_thread) {
-        __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (timer_heap_n == timer_heap_cap) {
+        size_t ncap = timer_heap_cap ? timer_heap_cap * 2 : 64;
+        tt_object **nh = (tt_object **)realloc(timer_heap, ncap * sizeof *nh);
+        if (!nh) return;
+        timer_heap = nh;
+        timer_heap_cap = ncap;
     }
+    int64_t old_root = timer_heap_n ? timer_heap[0]->u.timer.ldue : INT64_MAX;
+    size_t idx = timer_heap_n++;
+    timer_heap[idx] = o;
+    timer_heap_set_idx(o, idx);
+    o->u.timer.listed = true;
+    timer_heap_sift_up(idx);
+    if (!just_started && timer_heap[0]->u.timer.ldue < old_root) timer_wake_locked();
 }
-/* object (and page) locked: put o on this process's list for its state's due time, or take it off */
+/* object (and page) locked: put o on this process's heap for its state's due time, or take it off */
 static void timer_sched_locked(tt_object *o)
 {
     tt_timer_state *s = tt_tms(o);
     pthread_mutex_lock(&timer_lock);
     if (!s->armed) timer_unlink_locked(o);
-    else if (!o->u.timer.listed || o->u.timer.ldue != s->due) {
-        timer_unlink_locked(o);
+    else if (!o->u.timer.listed) {
         o->u.timer.ldue = s->due;
         timer_insert_locked(o);
+    } else if (o->u.timer.ldue != s->due) {
+        int64_t old_root = timer_heap[0]->u.timer.ldue;
+        o->u.timer.ldue = s->due;
+        size_t idx = timer_heap_idx(o);
+        timer_heap_sift_up(idx);
+        timer_heap_sift_down(timer_heap_idx(o));
+        if (timer_heap[0]->u.timer.ldue < old_root) timer_wake_locked();
     }
     pthread_mutex_unlock(&timer_lock);
 }
@@ -3473,10 +3532,10 @@ static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
 static void timer_clock_set(void)
 {
     pthread_mutex_lock(&timer_lock);
-    size_t n = 0, cap = 0;
-    for (tt_object *o = timer_list; o; o = o->u.timer.next) cap++;
+    size_t n = 0, cap = timer_heap_n;
     tt_object **v = cap ? (tt_object **)malloc(cap * sizeof *v) : NULL;
-    for (tt_object *o = timer_list; o && v; o = o->u.timer.next) {
+    for (size_t i = 0; i < timer_heap_n && v; i++) {
+        tt_object *o = timer_heap[i];
         int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
         while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         if (r > 0) v[n++] = o;
@@ -3539,7 +3598,8 @@ void tt_timer_rundown(tt_thread *t)
     for (;;) {
         tt_object *v[32]; int n = 0;
         pthread_mutex_lock(&timer_lock);
-        for (tt_object *o = timer_list; o && n < 32; o = o->u.timer.next) {
+        for (size_t i = 0; i < timer_heap_n && n < 32; i++) {
+            tt_object *o = timer_heap[i];
             tt_thread *at = __atomic_load_n(&o->u.timer.apc_thread, __ATOMIC_RELAXED);
             if (!at || (t && at != t)) continue;
             int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
@@ -3584,20 +3644,20 @@ static void *timer_main(void *)
     for (;;) {
         tt_object *fire[32]; int n = 0;
         pthread_mutex_lock(&timer_lock);
-        if (__builtin_expect(lag_ms > 0, 0) && timer_list && timer_list->u.timer.ldue <= mono_ns()) {
+        if (__builtin_expect(lag_ms > 0, 0) && timer_heap_n && timer_heap[0]->u.timer.ldue <= mono_ns()) {
             pthread_mutex_unlock(&timer_lock);
             usleep((useconds_t)lag_ms * 1000); lag_ms = 0;
             continue;
         }
         int64_t now = mono_ns();
-        while (timer_list && timer_list->u.timer.ldue <= now && n < 32) {
-            tt_object *o = timer_list;
-            timer_list = o->u.timer.next; o->u.timer.next = NULL; o->u.timer.listed = false;
+        while (timer_heap_n && timer_heap[0]->u.timer.ldue <= now && n < 32) {
+            tt_object *o = timer_heap[0];
+            timer_unlink_locked(o);
             int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
             while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (r > 0) fire[n++] = o;
         }
-        int64_t next = timer_list ? timer_list->u.timer.ldue : -1;
+        int64_t next = timer_heap_n ? timer_heap[0]->u.timer.ldue : -1;
         uint32_t seq = __atomic_load_n(&timer_seq, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&timer_lock);
         for (int i = 0; i < n; i++) {

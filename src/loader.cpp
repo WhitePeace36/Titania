@@ -36,6 +36,28 @@ unsigned tt_modlist_epoch, tt_modlist_readers[2];
 tt_modtab *tt_modtab_cur;
 unsigned tt_modtab_seq;
 static bool modtab_off;   /* a table could not be allocated: lookups walk the list for good */
+static void modtab_fill_names(tt_modtab *t)
+{
+    unsigned hcap = t->cap * 2u;
+    unsigned mask = hcap - 1u;
+    tt::modname_slot *slots = (tt::modname_slot *)(t->r + t->cap);
+    for (unsigned k = 0; k < hcap; k++) {
+        __atomic_store_n(&slots[k].hash, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&slots[k].mod, (tt_module *)NULL, __ATOMIC_RELAXED);
+    }
+    unsigned inserted = 0;
+    char lname[64];
+    TT_FOR_EACH_MODULE(x) {
+        if (inserted + 1u >= hcap) break;   /* always keep at least one empty sentinel slot */
+        tt::module_lname_normalize(x->name, lname, sizeof lname);
+        uint32_t h = tt::module_lname_hash(lname, strlen(lname));
+        unsigned idx = h & mask;
+        while (slots[idx].mod) idx = (idx + 1u) & mask;
+        __atomic_store_n(&slots[idx].hash, h, __ATOMIC_RELAXED);
+        __atomic_store_n(&slots[idx].mod, x, __ATOMIC_RELAXED);
+        inserted++;
+    }
+}
 /* adds or removes m's range in tt_modtab_cur (include/titania.h; loader lock held) */
 static void modtab_update(tt_module *m, bool add)
 {
@@ -44,14 +66,18 @@ static void modtab_update(tt_module *m, bool add)
     uintptr_t b = (uintptr_t)m->base;
     unsigned n = t ? t->n : 0, i = 0;
     while (i < n && t->r[i].base < b) i++;   /* (linear: loads are rare next to lookups) */
+    bool grew = false;
     if (add && (!t || n == t->cap)) {
         unsigned cap = t ? t->cap * 2 : 64;
-        tt_modtab *nt = (tt_modtab *)malloc(sizeof(tt_modtab) + cap * sizeof(tt_modrange));
+        size_t bytes = sizeof(tt_modtab) + cap * sizeof(tt_modrange) + (cap * 2u) * sizeof(tt::modname_slot);
+        tt_modtab *nt = (tt_modtab *)malloc(bytes);
         if (!nt) { modtab_off = true; __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE); return; }
         nt->cap = cap; nt->n = n;
         if (n) memcpy(nt->r, t->r, n * sizeof(tt_modrange));
+        modtab_fill_names(nt);
         __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);   /* the old table is not freed: a reader may be in it */
         t = nt;
+        grew = true;
     }
     if (!add) {
         while (i < n && t->r[i].base == b && t->r[i].mod != m) i++;
@@ -75,15 +101,22 @@ static void modtab_update(tt_module *m, bool add)
             range_store(t->r[k], t->r[k + 1].base, t->r[k + 1].end, t->r[k + 1].mod);
         __atomic_store_n(&t->n, n - 1, __ATOMIC_RELAXED);
     }
+    if (!grew) modtab_fill_names(t);
     __atomic_store_n(&tt_modtab_seq, s + 2, __ATOMIC_RELEASE);
 }
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static bool loading_exe_imports;
 tt_export_table *tt_loader::export_tables;
-tt_module *tt_loader::tls_modules[64];
-pthread_mutex_t tt_loader::tls_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_module **dyn_tls_modules;
+static int dyn_tls_cap;
+static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tls_module_count;
+static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
+{
+    static auto *m = new std::unordered_map<tt_thread *, std::vector<void **>>();
+    return *m;
+}
 static PEB_LDR_DATA *ldr_data;
 static LIST_ENTRY *ldr_hash_table;
 char *tt_dll_path;   /* TITANIA_DLL_PATH */
@@ -340,15 +373,38 @@ bool tt_pe_code_addr(uintptr_t addr)
  * FreeLibrary once the section ends). */
 void *tt_loader::module_base_by_name(const char *name, bool *redirected)
 {
-    char want[64];
-    tt::module_lname_normalize(name, want, sizeof want);
-    size_t wl = strlen(want);
+    size_t wl = strlen(name);
+    uint32_t h = tt::module_lname_hash(name, wl);
     tt::ModListRead rd;
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (!t || !t->cap) break;
+        if (s & 1) { __builtin_ia32_pause(); continue; }
+        unsigned mask = t->cap * 2u - 1u;
+        const tt::modname_slot *slots = tt::modtab_name_slots(t);
+        void *live = NULL, *dying = NULL;
+        bool saw_redir = false;
+        for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+            tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+            if (!m) break;
+            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) != h) continue;
+            if (!tt::module_lname_eq(m->name, name, wl)) continue;
+            if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { saw_redir = true; continue; }
+            if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+            if (!module_dying(m)) { live = m->base; break; }
+            if (!dying) dying = m->base;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) {
+            if (!live && saw_redir && redirected) *redirected = true;
+            return live ? live : dying;
+        }
+    }
     void *dying = NULL;
     TT_FOR_EACH_MODULE(m) {
-        if (strncmp(m->name, want, wl)) continue;
-        if (m->name[wl] && (!wl || strcmp(m->name + wl, ".dll"))) continue;
-        if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { *redirected = true; continue; }   /* as find_live_module_by_name_locked */
+        if (!tt::module_lname_eq(m->name, name, wl)) continue;
+        if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { if (redirected) *redirected = true; continue; }   /* as find_live_module_by_name_locked */
         if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (!module_dying(m)) return m->base;
         if (!dying) dying = m->base;
@@ -1189,6 +1245,9 @@ static constexpr uint64_t TT_MANUAL_BUILTIN_SENTINEL = 0x4B7E1D93A5C04B7EULL;
 static_assert((TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0 && (TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0xFF, "sentinel is non-canonical on LA57");
 #endif
 static int lazy_dir_count;
+static int lazy_unbuilt_count;
+static uintptr_t lazy_unbuilt_lo = ~(uintptr_t)0;
+static uintptr_t lazy_unbuilt_hi = 0;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
 static uint8_t *scratch_map(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : (uint8_t *)p; }
@@ -2781,6 +2840,7 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay = false)
     if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         lazy_dir_build(d, relay);
         __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
         syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         tt_nosuspend_leave();
     } else {
@@ -2794,10 +2854,14 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay = false)
  * sleeps on the state (futex), it does not spin. */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
 {
-    int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&lazy_unbuilt_count, __ATOMIC_ACQUIRE) <= 0, 1)) return false;
     uintptr_t a = (uintptr_t)addr;
     uintptr_t e = a + (len ? len : 1);
     if (e <= a) return false;   /* wraparound (e.g. addr == (void *)-1, len == 0) */
+    if (e <= __atomic_load_n(&lazy_unbuilt_lo, __ATOMIC_ACQUIRE) ||
+        a >= __atomic_load_n(&lazy_unbuilt_hi, __ATOMIC_ACQUIRE))
+        return false;
+    int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     bool hit = false;
     for (int i = 0; i < n; i++) {
         lazy_dir &d = lazy_dirs[i];
@@ -4470,7 +4534,24 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, fsize);
         /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
          * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
-        if (relay_enabled()) { lazy_dir_build(d, true); d.state = 2; }
+        if (relay_enabled()) {
+            lazy_dir_build(d, true);
+            d.state = 2;
+        } else {
+            auto expand_unbuilt = [](uintptr_t lo, uintptr_t hi) {
+                if (hi <= lo) return;
+                uintptr_t clo = __atomic_load_n(&lazy_unbuilt_lo, __ATOMIC_ACQUIRE);
+                while (lo < clo && !__atomic_compare_exchange_n(&lazy_unbuilt_lo, &clo, lo, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                uintptr_t chi = __atomic_load_n(&lazy_unbuilt_hi, __ATOMIC_ACQUIRE);
+                while (hi > chi && !__atomic_compare_exchange_n(&lazy_unbuilt_hi, &chi, hi, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            };
+            expand_unbuilt((uintptr_t)d.base + L.thunk_rva, (uintptr_t)d.base + L.thunk_end);
+            expand_unbuilt((uintptr_t)d.base + L.dir_rva, (uintptr_t)d.base + L.dir_end);
+            if (L.pdata_span && L.pdata_rva) expand_unbuilt((uintptr_t)d.base + L.pdata_rva, (uintptr_t)d.base + L.pdata_rva + L.pdata_span);
+            expand_unbuilt((uintptr_t)d.table, (uintptr_t)d.table + L.table_span);
+            if (L.reloc_span && L.reloc_rva) expand_unbuilt((uintptr_t)d.base + L.reloc_rva, (uintptr_t)d.base + L.reloc_rva + L.reloc_span);
+            __atomic_add_fetch(&lazy_unbuilt_count, 1, __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
     } else {
         uint8_t hdr_disk[0x1000];
@@ -7385,6 +7466,19 @@ static uint8_t *tls_alloc_block(tt_module *m)
     if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
     return b;
 }
+static bool tls_grow_modules_locked(int need)
+{
+    if (need <= dyn_tls_cap) return true;
+    int ncap = dyn_tls_cap ? dyn_tls_cap : 64;
+    while (ncap < need && ncap < 0xFFFE) ncap = ncap < 0x7FFF ? ncap * 2 : 0xFFFE;
+    if (ncap < need) return false;
+    tt_module **nm = (tt_module **)realloc(dyn_tls_modules, (size_t)ncap * sizeof(tt_module *));
+    if (!nm) return false;
+    memset(nm + dyn_tls_cap, 0, (size_t)(ncap - dyn_tls_cap) * sizeof(tt_module *));
+    dyn_tls_modules = nm;
+    dyn_tls_cap = ncap;
+    return true;
+}
 bool tt_loader::tls_register(tt_module *m)
 {
     const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
@@ -7397,74 +7491,100 @@ bool tt_loader::tls_register(tt_module *m)
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
     pthread_mutex_lock(&tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
-    if (exe && m == tt_main_module && !tls_modules[0]) m->tls_index = 0;   /* slot 0 only for the program itself (review 76 F2) */
+    int slot = -1;
+    if (exe && m == tt_main_module && (!dyn_tls_cap || !dyn_tls_modules[0])) slot = 0;   /* slot 0 only for the program itself (review 76 F2) */
     else {
-        int free_slot = -1;   /* a slot an unloaded DLL left */
-        for (int i = 1; i < tls_module_count && free_slot < 0; i++) if (!tls_modules[i]) free_slot = i;
-        /* shortcut: hard 64-slot cap (Windows grows the array); upgrade to a growable per-thread array (republished in
-         * TEB.ThreadLocalStoragePointer, old arrays kept) when a real program needs more than 63 TLS DLLs */
-        if (free_slot < 0 && tls_module_count >= 64) { pthread_mutex_unlock(&tls_lock); tt_log("%s: too many TLS modules\n", m->name); return false; }
-        m->tls_index = free_slot >= 0 ? free_slot : tls_module_count++;
+        for (int i = 1; i < tls_module_count && slot < 0; i++)
+            if (i >= dyn_tls_cap || !dyn_tls_modules[i]) slot = i;
+        if (slot < 0) slot = tls_module_count;
     }
-    tls_modules[m->tls_index] = m;
+    if (slot >= 0xFFFE || !tls_grow_modules_locked(slot + 1)) {
+        pthread_mutex_unlock(&tls_lock);
+        tt_log("%s: too many TLS modules\n", m->name);
+        return false;
+    }
+    if (slot >= tls_module_count) tls_module_count = slot + 1;
+    m->tls_index = slot;
+    dyn_tls_modules[m->tls_index] = m;
     if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)m->tls_index, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
-    /* Existing threads need a block for this module too. Never call tt_heap_alloc/tt_heap_free while
-     * holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
+    /* Existing threads need a block for this module too. Never call tt_heap_alloc/tt_heap_free/STL alloc
+     * while holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
     int nmods = tls_module_count;
+    int want_cap = dyn_tls_cap;
     for (;;) {
         size_t need_arr = 0;
-        size_t need_slot[64] = {};
+        std::vector<size_t> need_slot((size_t)nmods, 0);
         size_t total_need = 0;
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (!t->tls_blocks) {
+            if (!t->tls_blocks || t->tls_count < want_cap) {
                 need_arr++;
                 total_need++;
-                for (int i = 0; i < nmods; i++) if (tls_modules[i]) { need_slot[i]++; total_need++; }
-            } else {
-                for (int i = 0; i < nmods; i++) if (tls_modules[i] && !t->tls_blocks[i]) { need_slot[i]++; total_need++; }
+            }
+            for (int i = 0; i < nmods; i++) {
+                if (dyn_tls_modules[i] && (!t->tls_blocks || i >= t->tls_count || !t->tls_blocks[i])) {
+                    need_slot[i]++;
+                    total_need++;
+                }
             }
         }
         pthread_mutex_unlock(&tt_threads_lock);
         if (!total_need) break;
         std::vector<void **> spare_arrs;
-        std::vector<void *> spare_blks[64];
+        std::vector<std::vector<void *>> spare_blks((size_t)nmods);
         bool oom = false;
         spare_arrs.reserve(need_arr);
         for (size_t k = 0; k < need_arr; k++) {
-            void **a = (void **)tt_heap_alloc(64 * sizeof(void *), true);
+            void **a = (void **)tt_heap_alloc((size_t)want_cap * sizeof(void *), true);
             if (!a) { oom = true; break; }
             spare_arrs.push_back(a);
         }
         for (int i = 0; i < nmods; i++) {
-            if (!need_slot[i] || !tls_modules[i]) continue;
+            if (!need_slot[i] || !dyn_tls_modules[i]) continue;
             spare_blks[i].reserve(need_slot[i]);
             for (size_t k = 0; k < need_slot[i]; k++) {
-                uint8_t *b = tls_alloc_block(tls_modules[i]);
+                uint8_t *b = tls_alloc_block(dyn_tls_modules[i]);
                 if (!b) { oom = true; break; }
                 spare_blks[i].push_back(b);
             }
         }
+        std::vector<std::pair<tt_thread *, void **>> retired_batch;
+        retired_batch.reserve(spare_arrs.size());
         bool more = false;
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (!t->tls_blocks) {
+            if (!t->tls_blocks || t->tls_count < want_cap) {
                 if (spare_arrs.empty()) { more = true; continue; }
-                t->tls_blocks = spare_arrs.back();
+                void **new_arr = spare_arrs.back();
                 spare_arrs.pop_back();
+                void **old_arr = t->tls_blocks;
+                int old_cnt = t->tls_count;
+                if (old_arr && old_cnt > 0) memcpy(new_arr, old_arr, (size_t)old_cnt * sizeof(void *));
+                for (int i = 0; i < nmods; i++) {
+                    if (!dyn_tls_modules[i] || new_arr[i]) continue;
+                    if (spare_blks[i].empty()) { more = true; continue; }
+                    new_arr[i] = spare_blks[i].back();
+                    spare_blks[i].pop_back();
+                }
+                t->tls_blocks = new_arr;
+                t->tls_count = want_cap;
+                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), new_arr, __ATOMIC_RELEASE);
+                if (old_arr) retired_batch.push_back({ t, old_arr });
+            } else {
+                for (int i = 0; i < nmods; i++) {
+                    if (!dyn_tls_modules[i] || t->tls_blocks[i]) continue;
+                    if (spare_blks[i].empty()) { more = true; continue; }
+                    __atomic_store_n(&t->tls_blocks[i], spare_blks[i].back(), __ATOMIC_RELEASE);
+                    spare_blks[i].pop_back();
+                }
+                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), t->tls_blocks, __ATOMIC_RELEASE);
             }
-            for (int i = 0; i < nmods; i++) {
-                if (!tls_modules[i] || t->tls_blocks[i]) continue;
-                if (spare_blks[i].empty()) { more = true; continue; }
-                t->tls_blocks[i] = spare_blks[i].back();
-                spare_blks[i].pop_back();
-            }
-            t->tls_count = nmods;
-            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-            if (teb) *(void ***)(teb + TEB_ThreadLocalStoragePointer) = t->tls_blocks;
         }
         pthread_mutex_unlock(&tt_threads_lock);
+        for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
         for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tt_heap_free(b);
         if (!more || oom) break;
@@ -7476,18 +7596,28 @@ bool tt_loader::tls_register(tt_module *m)
 /* every registered module's block (slot 0 may be filled after later ones); tls_lock held, tt_threads_lock NOT held */
 static void tls_alloc_for_thread_locked(tt_thread *t)
 {
-    void **blocks = t->tls_blocks ? t->tls_blocks : (void **)tt_heap_alloc(64 * sizeof(void *), true);
-    if (!blocks) return;
+    int want_cap = dyn_tls_cap > 0 ? dyn_tls_cap : 64;
+    void **blocks = t->tls_blocks;
+    void **old_arr = NULL;
+    int old_cnt = t->tls_count;
+    if (!blocks || old_cnt < want_cap) {
+        void **new_arr = (void **)tt_heap_alloc((size_t)want_cap * sizeof(void *), true);
+        if (!new_arr) return;
+        if (blocks && old_cnt > 0) memcpy(new_arr, blocks, (size_t)old_cnt * sizeof(void *));
+        old_arr = blocks;
+        blocks = new_arr;
+    }
     for (int i = 0; i < tls_module_count; i++) {
-        if (blocks[i] || !tls_modules[i]) continue;
-        uint8_t *b = tls_alloc_block(tls_modules[i]);
+        if (blocks[i] || !dyn_tls_modules || !dyn_tls_modules[i]) continue;
+        uint8_t *b = tls_alloc_block(dyn_tls_modules[i]);
         if (!b) continue;
-        blocks[i] = b;
+        __atomic_store_n(&blocks[i], (void *)b, __ATOMIC_RELEASE);
     }
     t->tls_blocks = blocks;
-    t->tls_count = tls_module_count;
+    if (old_arr || old_cnt < want_cap) t->tls_count = want_cap;
     uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-    if (teb) *(void ***)(teb + TEB_ThreadLocalStoragePointer) = blocks;
+    if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), blocks, __ATOMIC_RELEASE);
+    if (old_arr) tls_retired_map()[t].push_back(old_arr);
 }
 
 void tt_tls_alloc_for_thread(tt_thread *t)
@@ -7495,6 +7625,63 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     pthread_mutex_lock(&tls_lock);
     tls_alloc_for_thread_locked(t);
     pthread_mutex_unlock(&tls_lock);
+}
+
+/* Free a module's static TLS slot across all live threads before unmapping its .tls section. */
+extern "C" {
+void tt_tls_unregister_module(tt_module *m)
+{
+    if (!m || m->tls_index <= 0) return;
+    int idx = m->tls_index;
+    std::vector<void *> freed_tls;
+    pthread_mutex_lock(&tls_lock);
+    if (idx < tls_module_count && dyn_tls_modules && dyn_tls_modules[idx] == m) {
+        dyn_tls_modules[idx] = NULL;
+        for (;;) {
+            void *batch[64];
+            size_t nb = 0;
+            pthread_mutex_lock(&tt_threads_lock);
+            for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
+                if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
+                    batch[nb++] = t->tls_blocks[idx];
+                    t->tls_blocks[idx] = NULL;
+                }
+            }
+            pthread_mutex_unlock(&tt_threads_lock);
+            if (!nb) break;
+            freed_tls.insert(freed_tls.end(), batch, batch + nb);
+            if (nb < 64) break;
+        }
+    }
+    pthread_mutex_unlock(&tls_lock);
+    for (void *blk : freed_tls) tt_heap_free(blk);
+}
+
+/* Reclaim a dead thread's static TLS blocks plus any pointer arrays retired while it ran. */
+void tt_tls_free_thread(tt_thread *t)
+{
+    if (!t) return;
+    void **blocks = NULL;
+    int count = 0;
+    std::vector<void **> retired;
+    pthread_mutex_lock(&tls_lock);
+    blocks = t->tls_blocks;
+    count = t->tls_count;
+    t->tls_blocks = NULL;
+    t->tls_count = 0;
+    auto &rm = tls_retired_map();
+    auto it = rm.find(t);
+    if (it != rm.end()) {
+        retired = std::move(it->second);
+        rm.erase(it);
+    }
+    pthread_mutex_unlock(&tls_lock);
+    if (blocks) {
+        for (int i = 0; i < count; i++) tt_heap_free(blocks[i]);
+        tt_heap_free(blocks);
+    }
+    for (void **old_arr : retired) tt_heap_free(old_arr);
+}
 }
 
 /* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows).

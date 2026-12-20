@@ -387,12 +387,7 @@ struct shared_lock {
     explicit shared_lock(shared_file *file) : f(file)
     {
         uint32_t me = (uint32_t)getpid() | WORD_NEW;
-        tt_nosuspend_enter();
-        if (pthread_mutex_trylock(&local_lock)) {   /* another thread of ours has the table: wait for it */
-            tt_ns_blocked++;
-            pthread_mutex_lock(&local_lock);
-            tt_ns_blocked--;
-        }
+        pthread_mutex_lock(&local_lock);
         uint32_t seen = 0; uint64_t since = 0;
         for (int spin = 0;; spin++) {
             uint32_t cur = 0;
@@ -410,9 +405,9 @@ struct shared_lock {
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
-            tt_ns_blocked++;                        /* waiting, holding no shared word: it may be stopped meanwhile */
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
-            tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }
     }
     ~shared_lock()
@@ -420,7 +415,6 @@ struct shared_lock {
         __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
         syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
         pthread_mutex_unlock(&local_lock);
-        tt_nosuspend_leave();
     }
 };
 int shared_lookup(shared_table *t, uint32_t first, const char16_t *name, size_t len, uint32_t h)

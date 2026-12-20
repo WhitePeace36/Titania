@@ -63,12 +63,55 @@ static inline tt_module *find_module_by_addr_locked(const void *addr)
     return NULL;
 }
 
+/* Open-addressed lname hash index trailing tt_modtab::r[cap] (2 * cap slots, power-of-two,
+ * rebuilt in modtab_update under tt_modtab_seq so O(1) lookups stay lock-free under ModListRead). */
+struct modname_slot { uint32_t hash; tt_module *mod; };
+
+static inline uint32_t module_lname_hash(const char *s, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static inline bool module_lname_eq(const char *mname, const char *want, size_t wl)
+{
+    return !strncmp(mname, want, wl) && (!mname[wl] || (wl && !strcmp(mname + wl, ".dll")));
+}
+
+static inline const modname_slot *modtab_name_slots(const tt_modtab *t)
+{
+    return (const modname_slot *)(t->r + t->cap);
+}
+
 static inline tt_module *find_module_by_lname_locked(const char *want)
 {
     size_t wl = strlen(want);
+    uint32_t h = module_lname_hash(want, wl);
+    for (int tries = 0; tries < 4; tries++) {
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (!t || !t->cap) break;
+        if (s & 1) { __builtin_ia32_pause(); continue; }
+        unsigned mask = t->cap * 2u - 1u;
+        const modname_slot *slots = modtab_name_slots(t);
+        tt_module *hit = NULL;
+        for (unsigned step = 0, idx = h & mask; step <= mask; step++, idx = (idx + 1u) & mask) {
+            tt_module *m = __atomic_load_n(&slots[idx].mod, __ATOMIC_RELAXED);
+            if (!m) break;
+            if (__atomic_load_n(&slots[idx].hash, __ATOMIC_RELAXED) == h && module_lname_eq(m->name, want, wl)) {
+                hit = m;
+                break;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return hit;
+    }
     TT_FOR_EACH_MODULE(m) {   /* m->name is the lower-case base name already: normalized, it only loses ".dll" */
-        if (strncmp(m->name, want, wl)) continue;
-        if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
+        if (module_lname_eq(m->name, want, wl)) return m;
     }
     return NULL;
 }

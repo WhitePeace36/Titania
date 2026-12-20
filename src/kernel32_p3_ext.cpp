@@ -302,6 +302,7 @@ struct VolMountEntry {
     std::string vol_name;
 };
 static pthread_mutex_t g_dosdev_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a') set iff "X:" is in g_dosdev_map */
 static std::unordered_map<std::string, DosDevEntry> g_dosdev_map;
 static std::unordered_map<std::string, VolMountEntry> g_vol_mounts;
 static std::unordered_map<std::string, std::u16string> g_vol_labels;
@@ -345,7 +346,11 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         } else {
             it->second.targets.pop_back();
         }
-        if (it->second.targets.empty()) g_dosdev_map.erase(it);
+        if (it->second.targets.empty()) {
+            g_dosdev_map.erase(it);
+            if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
+                __atomic_fetch_and(&g_dosdev_drive_mask, ~(1u << (key[0] - 'a')), __ATOMIC_RELEASE);
+        }
         return TRUE;
     }
 
@@ -357,6 +362,8 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
     auto &entry = g_dosdev_map[key];
     if (entry.orig_name.empty()) entry.orig_name = dev_u8;
     entry.targets.push_back(std::move(stored));
+    if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
+        __atomic_fetch_or(&g_dosdev_drive_mask, 1u << (key[0] - 'a'), __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -389,6 +396,8 @@ static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const 
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap)
 {
     if (drive_lower < 'a' || drive_lower > 'z' || !out || !cap) return false;
+    if (__builtin_expect(!(__atomic_load_n(&g_dosdev_drive_mask, __ATOMIC_ACQUIRE) & (1u << (drive_lower - 'a'))), 1))
+        return false;
     char key[3] = { drive_lower, ':', 0 };
     tt::ScopedLock lk(g_dosdev_lock);
     auto it = g_dosdev_map.find(key);

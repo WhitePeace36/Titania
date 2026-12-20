@@ -2619,23 +2619,40 @@ static NTSTATUS actctx_err_to_nt(DWORD err)
     }
 }
 
-static WINAPI NTSTATUS tt_RtlCreateActivationContext(void **handle, const void *data)
+static WINAPI NTSTATUS tt_RtlCreateActivationContext(ULONG Flags, const void *Data, ULONG ExtraBytes, void *Notify, void *NotifyCtx, HANDLE *ActCtx)
 {
+    (void)ExtraBytes; (void)Notify; (void)NotifyCtx;
     NTSTATUS pst = 0;
-    if (!handle) return (NTSTATUS)0xC000000D;
-    if (!tt_probe_write_val(handle, (void *)nullptr, &pst)) return pst;
-    if (!data) return (NTSTATUS)0xC000000D;
-    ULONG cb = 0;
-    if (!tt_probe_read_val((const ULONG *)data, &cb, &pst)) return pst;
-    if (cb < offsetof(ACTCTXW_, lpSource) + sizeof(LPCWSTR) || cb > sizeof(ACTCTXW_))
+    if (!ActCtx) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_val(ActCtx, (HANDLE)nullptr, &pst)) return pst;
+    if (Flags != 0 || !Data) return (NTSTATUS)0xC000000D;
+    ULONG hdr = 0;
+    if (!tt_probe_read_val((const ULONG *)Data, &hdr, &pst)) return pst;
+    if (hdr == 0x78746341u /* 'Actx' ACTIVATION_CONTEXT_DATA */) {
+        struct actctx_data_hdr { ULONG Magic, HeaderSize, FormatVersion, TotalSize; };
+        actctx_data_hdr dh = {};
+        if (!tt_probe_read_range(Data, sizeof dh, &pst)) return pst;
+        memcpy(&dh, Data, sizeof dh);
+        if (dh.HeaderSize < 36 || dh.TotalSize < dh.HeaderSize) return (NTSTATUS)0xC000000D;
+        if (!tt_probe_read_range(Data, dh.HeaderSize, &pst)) return pst;
+        actctx *c = (actctx *)calloc(1, sizeof *c);
+        if (!c) return (NTSTATUS)0xC0000017;
+        c->magic = ACTCTX_MAGIC; c->refs = 1;
+        pthread_mutex_lock(&live_lock);
+        live().insert(c);
+        pthread_mutex_unlock(&live_lock);
+        *ActCtx = (HANDLE)c;
+        return 0;
+    }
+    if (hdr < offsetof(ACTCTXW_, lpSource) + sizeof(LPCWSTR) || hdr > sizeof(ACTCTXW_))
         return (NTSTATUS)0xC000000D;
-    if (!tt_probe_read_range(data, cb, &pst)) return pst;
+    if (!tt_probe_read_range(Data, hdr, &pst)) return pst;
     DWORD saved = tt_get_last_error();
-    HANDLE h = tt_CreateActCtxW((const ACTCTXW_ *)data);
+    HANDLE h = tt_CreateActCtxW((const ACTCTXW_ *)Data);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved);
     if (h == INVALID_HANDLE_VALUE) return actctx_err_to_nt(err);
-    *handle = h;
+    *ActCtx = h;
     return 0;
 }
 

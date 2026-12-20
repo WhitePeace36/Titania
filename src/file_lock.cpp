@@ -74,8 +74,8 @@ static uint32_t flocks_gen;                                     /* bumped when a
 static uint32_t flocks_waiters;                                 /* threads currently waiting in fl_wait() (flocks_m held) */
 static uint32_t flocks_done_gen;                                /* bumped when a lock_waiter finishes completing */
 static uint32_t flocks_cancel_waiters;                          /* threads waiting in tt_flocks_cancel() (flocks_m held) */
-static void fl_lock(void) { tt_nosuspend_enter(); pthread_mutex_lock(&flocks_m); }
-static void fl_unlock(void) { pthread_mutex_unlock(&flocks_m); tt_nosuspend_leave(); }
+static void fl_lock(void) { pthread_mutex_lock(&flocks_m); }
+static void fl_unlock(void) { pthread_mutex_unlock(&flocks_m); }
 namespace { struct FLock { FLock() { fl_lock(); } ~FLock() { fl_unlock(); } }; }
 static bool fl_mark_wake(void)   /* flocks_m held; caller invokes fl_wake_now() after fl_unlock() if true */
 {

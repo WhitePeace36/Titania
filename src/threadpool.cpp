@@ -706,32 +706,88 @@ void apply_env(item_owner *o, const callback_env *env)
 /* ---- timers (host thread; queues callbacks) ---- */
 /* due_ns: CLOCK_MONOTONIC, INT64_MAX never; due_ft: an absolute timer's next expiry (UTC FILETIME, 0: relative), which
  * a wall-clock set re-converts (timer_clock_set) */
-struct timer_entry { item_owner *owner; int64_t due_ns; DWORD period_ms; bool armed; bool is_set; int64_t due_ft; bool dead; };
+struct timer_entry { item_owner *owner = nullptr; int64_t due_ns = 0; DWORD period_ms = 0; bool armed = false; bool is_set = false; int64_t due_ft = 0; bool dead = false; int heap_idx = -1; };
 pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t t_cond = PTHREAD_COND_INITIALIZER;
-std::deque<timer_entry *> *timers;
+std::vector<timer_entry *> *timers;   /* intrusive binary min-heap of armed timers (ordered by due_ns) */
 bool timer_thread_started;
 int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+inline void theap_swap(std::vector<timer_entry *> &h, int i, int j)
+{
+    timer_entry *a = h[i], *b = h[j];
+    h[i] = b; h[j] = a;
+    b->heap_idx = i; a->heap_idx = j;
+}
+void theap_sift_up(std::vector<timer_entry *> &h, int i)
+{
+    while (i > 0) {
+        int p = (i - 1) >> 1;
+        if (h[p]->due_ns <= h[i]->due_ns) break;
+        theap_swap(h, i, p);
+        i = p;
+    }
+}
+void theap_sift_down(std::vector<timer_entry *> &h, int i)
+{
+    int n = (int)h.size();
+    for (;;) {
+        int l = (i << 1) + 1, r = l + 1, s = i;
+        if (l < n && h[l]->due_ns < h[s]->due_ns) s = l;
+        if (r < n && h[r]->due_ns < h[s]->due_ns) s = r;
+        if (s == i) break;
+        theap_swap(h, i, s);
+        i = s;
+    }
+}
+void theap_push(std::vector<timer_entry *> &h, timer_entry *t)
+{
+    t->heap_idx = (int)h.size();
+    h.push_back(t);
+    theap_sift_up(h, t->heap_idx);
+}
+void theap_remove(std::vector<timer_entry *> &h, timer_entry *t)
+{
+    int idx = t->heap_idx;
+    if (idx < 0) return;
+    int last = (int)h.size() - 1;
+    if (idx != last) {
+        h[idx] = h[last];
+        h[idx]->heap_idx = idx;
+    }
+    h.pop_back();
+    t->heap_idx = -1;
+    if (idx < (int)h.size()) {
+        theap_sift_up(h, idx);
+        theap_sift_down(h, idx);
+    }
+}
+void theap_update(std::vector<timer_entry *> &h, timer_entry *t)
+{
+    int idx = t->heap_idx;
+    if (idx < 0) return;
+    theap_sift_up(h, idx);
+    theap_sift_down(h, t->heap_idx);
+}
 void *timer_main(void *)
 {
     std::vector<item_owner *> fire;
     pthread_mutex_lock(&t_lock);
     for (;;) {
-        int64_t now = mono_ns(), next = INT64_MAX;
-        for (timer_entry *t : *timers) {
-            if (!t->armed) continue;
-            if (t->due_ns <= now) {
-                /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
-                __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-                fire.push_back(t->owner);
-                if (t->period_ms) {
-                    t->due_ns += (int64_t)t->period_ms * 1000000;
-                    t->due_ft = 0;   /* relative from now on, as Windows re-inserts it: only the first expiry follows a clock set */
-                    if (t->due_ns < now) t->due_ns = now + (int64_t)t->period_ms * 1000000;
-                }
-                else t->armed = false;
+        int64_t now = mono_ns();
+        while (timers && !timers->empty() && (*timers)[0]->due_ns <= now) {
+            timer_entry *t = (*timers)[0];
+            /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
+            __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
+            fire.push_back(t->owner);
+            if (t->period_ms) {
+                t->due_ns += (int64_t)t->period_ms * 1000000;
+                t->due_ft = 0;   /* relative from now on, as Windows re-inserts it: only the first expiry follows a clock set */
+                if (t->due_ns < now) t->due_ns = now + (int64_t)t->period_ms * 1000000;
+                theap_sift_down(*timers, 0);
+            } else {
+                t->armed = false;
+                theap_remove(*timers, t);
             }
-            if (t->armed && t->due_ns < next) next = t->due_ns;
         }
         if (!fire.empty()) {
             pthread_mutex_unlock(&t_lock);
@@ -740,6 +796,7 @@ void *timer_main(void *)
             pthread_mutex_lock(&t_lock);
             continue;
         }
+        int64_t next = (timers && !timers->empty()) ? (*timers)[0]->due_ns : INT64_MAX;
         /* on CLOCK_MONOTONIC, as the deadlines (bug, audit2 9.12: a CLOCK_REALTIME wait, so setting the clock back
          * by an hour stopped every threadpool and timer-queue timer for that hour). INT64_MAX: none due ever (a
          * "forever" due time). A far one is slept for a day at a time (bug, audit2 9.11: realtime + a due time
@@ -758,31 +815,34 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
     pthread_mutex_lock(&t_lock);
     if (!armed || t->dead) {
         t->armed = false; t->is_set = false; t->due_ft = 0;
+        if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
         pthread_mutex_unlock(&t_lock);
         return;
     }
-    if (!timers) timers = new std::deque<timer_entry *>();
-    bool known = false;
-    for (timer_entry *x : *timers) if (x == t) known = true;
-    if (!known) timers->push_back(t);
-    t->due_ns = due_ns; t->period_ms = period; t->armed = armed; t->is_set = true; t->due_ft = armed ? due_ft : 0;
+    if (!timers) timers = new std::vector<timer_entry *>();
+    int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
+    t->due_ns = due_ns; t->period_ms = period; t->armed = true; t->is_set = true; t->due_ft = due_ft;
     /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
      * conversion and here) */
     if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, tt_timer_ft_now()), mono_ns());
+    if (t->heap_idx >= 0) theap_update(*timers, t);
+    else theap_push(*timers, t);
+    bool wake = (*timers)[0]->due_ns < old_root;
     if (!timer_thread_started) {
         timer_thread_started = true;
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_create(&th, &a, timer_main, nullptr); pthread_attr_destroy(&a);
+        wake = false;
     }
     pthread_mutex_unlock(&t_lock);
-    pthread_cond_signal(&t_cond);
+    if (wake) pthread_cond_signal(&t_cond);
 }
 void timer_forget(timer_entry *t)
 {
     pthread_mutex_lock(&t_lock);
     t->dead = true;
     t->armed = false;
-    if (timers) for (auto it = timers->begin(); it != timers->end(); ++it) if (*it == t) { timers->erase(it); break; }
+    if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
     pthread_mutex_unlock(&t_lock);
 }
 /* the wall clock was set (tt_clock_watch): absolute timers' deadlines from their FILETIMEs again */
@@ -790,9 +850,20 @@ void timer_clock_set(void)
 {
     pthread_mutex_lock(&t_lock);
     int64_t now = mono_ns(); uint64_t ft = tt_timer_ft_now();
-    if (timers) for (timer_entry *t : *timers) if (t->armed && t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, ft), now);
+    bool any = false;
+    if (timers && !timers->empty()) {
+        for (timer_entry *t : *timers) {
+            if (t->due_ft) {
+                t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, ft), now);
+                any = true;
+            }
+        }
+        if (any) {
+            for (int i = (int)timers->size() / 2 - 1; i >= 0; i--) theap_sift_down(*timers, i);
+        }
+    }
     pthread_mutex_unlock(&t_lock);
-    pthread_cond_signal(&t_cond);
+    if (any) pthread_cond_signal(&t_cond);
 }
 bool timer_watching;
 /* FILETIME due time: negative = relative 100 ns units, positive = absolute UTC, 0 = now; a CLOCK_MONOTONIC deadline,

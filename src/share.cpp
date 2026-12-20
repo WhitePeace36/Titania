@@ -93,7 +93,12 @@ bool others(int fd, int byte)
     return f.l_type != F_UNLCK;
 }
 bool held(entry *e, int byte) { return e->cnt[byte] > 0 || others(e->fd, byte); }
-void guard(int fd) { lk(fd, F_OFD_SETLKW, F_WRLCK, B_GUARD); }
+void guard(int fd)
+{
+    tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    lk(fd, F_OFD_SETLKW, F_WRLCK, B_GUARD);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+}
 void unguard(int fd) { lk(fd, F_OFD_SETLK, F_UNLCK, B_GUARD); }
 void count(entry *e, int byte, int d)
 {
@@ -282,7 +287,7 @@ bool tt_handle_name(tt_object *o, std::string *out)
     return true;
 }
 namespace {
-struct Locked { Locked() { tt_nosuspend_enter(); pthread_mutex_lock(&share_lock); } ~Locked() { pthread_mutex_unlock(&share_lock); tt_nosuspend_leave(); } };
+struct Locked { Locked() { pthread_mutex_lock(&share_lock); } ~Locked() { pthread_mutex_unlock(&share_lock); } };
 }
 
 struct tt_share { entry *e; uint8_t acc, deny; };

@@ -3201,8 +3201,8 @@ static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entr
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
 alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
 static pthread_mutex_t mem_handle_lock = PTHREAD_MUTEX_INITIALIZER;
-static inline void mem_handles_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_handle_lock); }
-static inline void mem_handles_leave(void) { pthread_mutex_unlock(&mem_handle_lock); tt_nosuspend_leave(); }
+static inline void mem_handles_enter(void) { pthread_mutex_lock(&mem_handle_lock); }
+static inline void mem_handles_leave(void) { pthread_mutex_unlock(&mem_handle_lock); }
 
 /* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
 static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }

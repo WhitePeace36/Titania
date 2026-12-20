@@ -562,7 +562,46 @@ extern "C" WINAPI __attribute__((no_stack_protector)) bool tt_yield_ms(void)
 }
 bool tt_yield(void) { return tt_yield_ms(); }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_SwitchToThread(void) { return tt_yield_ms(); }
-static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
+#ifdef __x86_64__
+static int rdtscp_cpu_state;   /* 0 = unchecked, 1 = RDTSCP supported, -1 = fallback to sched_getcpu */
+static WINAPI __attribute__((noinline, cold)) DWORD get_cpu_fallback_ms(void)
+{
+    int st = __atomic_load_n(&rdtscp_cpu_state, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        uint32_t eax_ = 0x80000000u, ebx_ = 0, ecx_ = 0, edx_ = 0;
+        __asm__ volatile("cpuid" : "+a"(eax_), "=b"(ebx_), "+c"(ecx_), "=d"(edx_));
+        if (eax_ >= 0x80000001u) {
+            eax_ = 0x80000001u; ecx_ = 0;
+            __asm__ volatile("cpuid" : "+a"(eax_), "=b"(ebx_), "+c"(ecx_), "=d"(edx_));
+            st = (edx_ & (1u << 27)) ? 1 : -1;
+        } else {
+            st = -1;
+        }
+        __atomic_store_n(&rdtscp_cpu_state, st, __ATOMIC_RELEASE);
+    }
+    if (st > 0) {
+        uint32_t a_, d_, c_;
+        __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
+        return c_ & 0xFFFu;
+    }
+    int c = sched_getcpu();
+    return c < 0 ? 0 : (DWORD)c;
+}
+#endif
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNumber(void)
+{
+#ifdef __x86_64__
+    if (__builtin_expect(__atomic_load_n(&rdtscp_cpu_state, __ATOMIC_RELAXED) > 0, 1)) {
+        uint32_t a_, d_, c_;
+        __asm__ volatile("rdtscp" : "=a"(a_), "=d"(d_), "=c"(c_));
+        return c_ & 0xFFFu;
+    }
+    return get_cpu_fallback_ms();
+#else
+    int c = sched_getcpu();
+    return c < 0 ? 0 : (DWORD)c;
+#endif
+}
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */
 static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
