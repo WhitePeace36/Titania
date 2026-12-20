@@ -1395,10 +1395,10 @@ void tt_user32::sync_toplevel(tt_window *w)
             return;
         }
         TT_TRACE("window %p: embedded in another process's window, its own surface goes\n", w->hwnd);
+        struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL);
         { tt_gl_window_destroyed(w->hwnd, true); }
         tt_wlhints_destroyed(w);
-        tt_wl_destroy(w->wl);
-        w->wl = NULL;
+        if (old_wl) tt_wl_destroy(old_wl);
         w->wl_parked = false;   /* (a surface made later is shown and hidden again: review 107 R2-L3) */
         w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
@@ -1412,11 +1412,12 @@ void tt_user32::sync_toplevel(tt_window *w)
     } else if (!embedded && !w->wl && (!w->parent || foreign) && tt_wl_available()) {
         /* review 107 L1: a top-level window again, also with WS_CHILD left set (SetParent(h, NULL): the desktop's
          * child), or a non-child window under another process's window */
-        w->wl = tt_wl_create_toplevel(w);
-        if (w->wl) {
-            if (w->maximized) tt_wl_set_maximized(w->wl, true);
-            if (w->minimized) tt_wl_set_minimized(w->wl);
-            if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
+        struct tt_wl_window *new_wl = tt_wl_create_toplevel(w);
+        __atomic_store_n(&w->wl, new_wl, __ATOMIC_RELEASE);
+        if (new_wl) {
+            if (w->maximized) tt_wl_set_maximized(new_wl, true);
+            if (w->minimized) tt_wl_set_minimized(new_wl);
+            if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(new_wl, true); }
         }
     }
 }

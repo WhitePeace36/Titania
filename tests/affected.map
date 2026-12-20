@@ -5670,3 +5670,15 @@ src/crypt_cmsg_encode.cpp ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
 src/kernel32_heap.cpp     ^(heapexec|wave_1330_vm_heap_conformance|wave_1347_net_crypto_heap_tp_siblings)\b
 src/threadpool.cpp        ^(ntdll|wave_1347_net_crypto_heap_tp_siblings)\b
 src/services.cpp          ^(services|wave_1347_net_crypto_heap_tp_siblings)\b
+# wave_1346_gfx_wsi_audio_siblings: Pass-4A/4C Graphics/WSI/Vulkan/OpenGL + Audio/MCI/DSound/WinMM sibling closure
+tests/wave_1346_gfx_wsi_audio_siblings.c ^wave_1346_gfx_wsi_audio_siblings\b
+src/user32_events.cpp     ^(window|combobox|wave_1346_gfx_wsi_audio_siblings)\b
+src/opengl.cpp            ^(opengl|wave_1346_gfx_wsi_audio_siblings)\b
+src/vulkan.cpp            ^(vkinfo|vkwsi|vk32_tagged_unions_505|wave_1346_gfx_wsi_audio_siblings)\b
+src/vulkan32.h            ^(vkinfo|vkwsi|vk32_tagged_unions_505|wave_1346_gfx_wsi_audio_siblings)\b
+gen/gen_vulkan32.py       ^(vk32_tagged_unions_505|wave_1346_gfx_wsi_audio_siblings)\b
+src/winmm_mci.cpp         ^(mci|wave_1346_gfx_wsi_audio_siblings)\b
+src/dsound.cpp            ^(dsound|wave_1346_gfx_wsi_audio_siblings)\b
+src/dsound_internal.h     ^(dsound|wave_1346_gfx_wsi_audio_siblings)\b
+src/winmm_wave.cpp        ^(winmm|wave_1346_gfx_wsi_audio_siblings)\b
+src/winmm_midi.cpp        ^(midi|wave_1346_gfx_wsi_audio_siblings)\b

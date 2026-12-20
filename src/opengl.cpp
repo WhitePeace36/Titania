@@ -1248,7 +1248,7 @@ static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale h
 
 static tt_window *top_level(tt_window *w)
 {
-    for (int i = 0; w && !w->wl && w->parent && i < 64; i++) w = tt_window_get(w->parent);
+    for (int i = 0; w && !__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) && w->parent && i < 64; i++) w = tt_window_get(w->parent);
     return w;
 }
 static void client_size(HWND hwnd, int *cw, int *ch)
@@ -1281,13 +1281,14 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
     client_size(hwnd, &s->w, &s->h);
     tt_window *w = tt_window_get(hwnd);
     tt_window *top = top_level(w);
-    if (gl_wayland && top && top->wl && f.dbl) {
+    struct tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : nullptr;
+    if (gl_wayland && ww && f.dbl) {
         void *display = NULL;
         bool is_child = w && w != top;
-        struct tt_wl_child *ch = is_child ? tt_wl_child_create(top->wl, hwnd, &display) : nullptr;
-        void *wls = is_child ? tt_wl_child_surface(ch) : tt_wl_content_surface(top->wl, &display);
+        struct tt_wl_child *ch = is_child ? tt_wl_child_create(ww, hwnd, &display) : nullptr;
+        void *wls = is_child ? tt_wl_child_surface(ch) : tt_wl_content_surface(ww, &display);
         if (wls) {
-            s->ww = top->wl;
+            s->ww = ww;
             s->wl_child = ch;
             s->wls = is_child ? nullptr : wls;
             s->ew = h_wl_egl_window_create(wls, s->w, s->h);
@@ -1329,7 +1330,7 @@ static bool sync_child_locked(glsurf *s)
     if (!s || !s->wl_child || !s->hwnd) return false;
     tt_window *w = tt_window_get(s->hwnd);
     tt_window *top = top_level(w);
-    struct tt_wl_window *nww = (w && top && top->wl) ? top->wl : nullptr;
+    struct tt_wl_window *nww = (w && top) ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : nullptr;
     s->ww = nww;
     return tt_wl_child_sync(s->wl_child, nww);
 }

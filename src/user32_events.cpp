@@ -724,11 +724,10 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         if (w->wl_popup) return true;
         if (!tt_window_popups_free(owner)) return false;
         tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
-        if (w->wl) {
+        if (struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL)) {
             tt_gl_window_destroyed(w->hwnd, true);
             tt_wlhints_destroyed(w);
-            tt_wl_destroy(w->wl);
-            w->wl = NULL;
+            tt_wl_destroy(old_wl);
             w->wl_parked = false;
             w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         }
@@ -738,10 +737,14 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         w->zorder = --zorder_top;
         pthread_mutex_unlock(&win_lock);
         w->wl_popup = true;
-        w->wl = tt_wl_create_popup(w, o->wl, true);
+        __atomic_store_n(&w->wl, tt_wl_create_popup(w, o->wl, true), __ATOMIC_RELEASE);
     } else {
         if (!w->wl_popup) return true;
-        if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+        if (struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL)) {
+            tt_gl_window_destroyed(w->hwnd, true);
+            tt_wlhints_destroyed(w);
+            tt_wl_destroy(old_wl);
+        }
         w->wl_popup = false;
         w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         pthread_mutex_lock(&win_lock);

@@ -339,7 +339,6 @@ struct Device {
     bool stop_req = false, running = false, paused = false, repeat = false;
     double pos_ms = 0, from_ms = 0, to_ms = 0;
     uint64_t started_at = 0;      /* 100 ns clock when the thread started playing at pos_ms */
-    HANDLE end_event = nullptr;   /* manual reset: set when the player thread ends (any reason) */
     HWND notify_hwnd = nullptr;   /* a pending play notification */
     bool notify_pending = false;
     /* mciSetYieldProc / mciSetDriverData: per device, as on Windows */
@@ -364,7 +363,6 @@ struct Device {
     ~Device()
     {
         delete src;
-        if (end_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(end_event);
         pthread_cond_destroy(&cv);
         pthread_mutex_destroy(&lock);
     }
@@ -749,7 +747,6 @@ DWORD WINAPI player(void *arg)
             if (d->notify_pending) { notify = d->notify_hwnd; d->notify_pending = false; }
             if (d->auto_open) d->zombie = true;   /* auto-opened: closed when it is done (cleaned up by the next command) */
         }
-        K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(d->end_event);
     }
     pthread_cond_broadcast(&d->cv);
     if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
@@ -782,9 +779,8 @@ MCIERROR start_player(Device *d)
     tt::ScopedLock l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
-    if (!d->end_event) d->end_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
-    K32(BOOL (WINAPI *)(HANDLE), "ResetEvent")(d->end_event);
     d->play_gen++;
+    pthread_cond_broadcast(&d->cv);
     d->thread = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, player, d, 0, nullptr);
     if (!d->thread) {
         d->running = false;
@@ -820,8 +816,16 @@ void destroy(Device *d, pthread_mutex_t *lk = nullptr)
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
     HWND vh = d->video_hwnd, ch = d->child_hwnd;
     d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
-    if (d->waiters) {
-        d->closed = true;
+    bool has_waiters = false;
+    {
+        tt::ScopedLock l(d->lock);
+        has_waiters = d->waiters != 0;
+        if (has_waiters) {
+            d->closed = true;
+            pthread_cond_broadcast(&d->cv);
+        }
+    }
+    if (has_waiters) {
         destroy_video_hwnds(vh, ch, lk);
         return;
     }
@@ -1083,6 +1087,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             d->notify_pending = false;
             return r2;
         }
+        uint64_t gen;
+        { tt::ScopedLock l(d->lock); gen = d->play_gen; }
         if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) {
             HWND show_h = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
             d->video_shown = true;
@@ -1097,15 +1103,28 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (flags & MCI_WAIT) {
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
-            HANDLE ev = d->end_event;
-            uint64_t gen = d->play_gen;
-            d->waiters++;
+            {
+                tt::ScopedLock l(d->lock);
+                if (d->play_gen != gen) return 0;   /* superseded while showing video window */
+                d->waiters++;
+            }
             if (cx.lk) pthread_mutex_unlock(cx.lk);
-            K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(ev, 0xFFFFFFFF);
+            {
+                tt::ScopedLock l(d->lock);
+                while (!d->closed && d->play_gen == gen && d->running)
+                    pthread_cond_wait(&d->cv, &d->lock);
+            }
             if (cx.lk) pthread_mutex_lock(cx.lk);
-            d->waiters--;
-            if (d->closed) {
-                if (!d->waiters) {
+            bool is_closed, last_waiter, superseded;
+            {
+                tt::ScopedLock l(d->lock);
+                d->waiters--;
+                is_closed = d->closed;
+                last_waiter = (d->waiters == 0);
+                superseded = (d->play_gen != gen);
+            }
+            if (is_closed) {
+                if (last_waiter) {
                     HWND vh = d->video_hwnd, ch = d->child_hwnd;
                     d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
                     delete d;
@@ -1113,7 +1132,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
                 return 0;
             }   /* closed meanwhile by another thread */
-            if (d->play_gen != gen) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
+            if (superseded) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
             bool z, paused;
             { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
             if (!paused) stop_player(d, false);

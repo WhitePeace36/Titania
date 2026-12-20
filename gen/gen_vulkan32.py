@@ -500,7 +500,7 @@ def main():
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
             # forget before the host destroy: once it returns the handle value may be reused by another thread
-            hook = (" vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else
+            hook = (" vk32_gpl_forget(device, pipeline);" if name == "vkDestroyPipeline" else
                     " vk32_deferred_forget(device, operation);" if name == "vkDestroyDeferredOperationKHR" else "")
             if guard:
                 if ret == "void":
@@ -527,7 +527,11 @@ def main():
         else:
             o.append("    vk32_arena ar_s, *ar = &ar_s; vk32_arena_init(ar);")
             free_ar = "vk32_arena_free(ar);"
+        if name == "vkCreateGraphicsPipelines":
+            o.append("    VkDevice _prev_dev = vk32_cur_dev; vk32_cur_dev = device;")
         o.extend(pre)
+        if name == "vkCreateGraphicsPipelines":
+            o.append("    vk32_cur_dev = _prev_dev;")
         if pre:   # a conversion out of memory: fail like the host would rather than pass it a NULL
             fail = "VK_ERROR_OUT_OF_HOST_MEMORY" if ret == "VkResult" else "" if ret == "void" else f"({ret})0"
             o.append(f"    if (ar->oom) {{ {free_ar.format(r='VK_ERROR_OUT_OF_HOST_MEMORY')} return{' ' + fail if fail else ''}; }}")
@@ -536,7 +540,7 @@ def main():
         else: o.append(f"    {ret} r = {target}({', '.join(call)});")
         if guard: o.append("    tt_nosuspend_leave();")
         if name == "vkCreateGraphicsPipelines":
-            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record((const char *)pCreateInfos, createInfoCount, pPipelines);")
+            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const char *)pCreateInfos, createInfoCount, pPipelines);")
         if post:
             if ret == "VkResult":
                 o.append("    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {")

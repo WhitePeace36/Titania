@@ -378,7 +378,7 @@ const DS3DBUFFER default_3d = { sizeof(DS3DBUFFER), { 0, 0, 0 }, { 0, 0, 0 }, 36
 struct Device {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    bool ds8 = false, dead = false;
+    bool ds8 = false, dead = false, self_shutdown = false;
     GUID guid = {};
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;

@@ -13,8 +13,12 @@ extern "C" void tt_shell_window_destroyed(HWND h);
 static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
-    for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
-    return w ? w->wl : NULL;
+    for (int d = 0; w && d < 64; d++) {
+        if (struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE)) return wl;
+        if (!w->parent) return NULL;
+        w = tt_window_get(w->parent);
+    }
+    return w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
 }
 
 /* ------------------------------------------------------------------ WinEvent hooks (SetWinEventHook)
@@ -492,17 +496,18 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         const char *env = getenv("TITANIA_XDG_POPUP");
         bool allow_popup = !(env && env[0] == '0');
         tt_window *o = (w->owner && tt_window_get(w->owner)) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
-        struct tt_wl_window *owl = o ? o->wl : NULL;
+        struct tt_wl_window *owl = o ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
         if (o && allow_popup && (is_tip ? (owl || (o->in_create && !o->message_only && tt_wl_available())) : (o->visible && owl))) {
             w->wl_popup = true;
-            if (owl) w->wl = tt_wl_create_popup(w, owl, is_menu);
+            if (owl) __atomic_store_n(&w->wl, tt_wl_create_popup(w, owl, is_menu), __ATOMIC_RELEASE);
         } else if (is_tip && !w->owner && allow_popup && tt_wl_available()) {
             w->wl_popup = true;
         } else if (o) {
             w->overlay = o->visible;
         }
     }
-    if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+    if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup)
+        __atomic_store_n(&w->wl, tt_wl_available() ? tt_wl_create_toplevel(w) : NULL, __ATOMIC_RELEASE);
     if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
@@ -552,9 +557,9 @@ void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
     tt_window *w = tt_window_get(h);
     if (!w || w->destroyed || !w->wl_popup || !tool_hwnd || !tt_window_get(tool_hwnd)) return;
     tt_window *o = tt_window_get(tt_GetAncestor(tool_hwnd, 2 /* GA_ROOT */));
-    struct tt_wl_window *owl = o ? o->wl : NULL;
+    struct tt_wl_window *owl = o ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
     if (!o || o == w || !owl) return;
-    if (!w->wl) w->wl = tt_wl_create_popup(w, owl, false);
+    if (!w->wl) __atomic_store_n(&w->wl, tt_wl_create_popup(w, owl, false), __ATOMIC_RELEASE);
     else tt_wl_set_popup_parent(w->wl, owl);
 }
 
@@ -995,9 +1000,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         pthread_mutex_unlock(&tt_wrgn_lock);
         pixman_region32_fini(r); free(r);
     }
+    struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL);
     { tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
-    if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+    if (old_wl) tt_wl_destroy(old_wl);
     w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
     tt_wlhints_destroyed(w);
     {
@@ -1286,13 +1292,13 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (show && w->wl_popup && !w->wl && !w->wl_parked && tt_wl_available()) {
         HWND ph = w->owner ? w->owner : __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *o = (ph && tt_window_get(ph)) ? tt_window_get(tt_GetAncestor(ph, 2 /* GA_ROOT */)) : NULL;
-        struct tt_wl_window *owl = o ? o->wl : NULL;
+        struct tt_wl_window *owl = o ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
         bool is_menu = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"#32768");
         if (o && o != w && owl) {
-            w->wl = tt_wl_create_popup(w, owl, is_menu);
+            __atomic_store_n(&w->wl, tt_wl_create_popup(w, owl, is_menu), __ATOMIC_RELEASE);
         } else if (!w->owner) {
             w->wl_popup = false;
-            w->wl = tt_wl_create_toplevel(w);
+            __atomic_store_n(&w->wl, tt_wl_create_toplevel(w), __ATOMIC_RELEASE);
         }
     }
     if (w->wl && !w->wl_parked) {   /* (a parked surface: embedded elsewhere, review 107 R-L4) */

@@ -2980,6 +2980,7 @@ run "wave_1343_track3_siblings_pass4_sax_hlink (Wave 1343: Track 3 siblings SIB-
 run "wave_1340_siblings_async_locks_xproc (Wave 1340: Whole-codebase async/lock/IPC/access sibling closure part 1)" "WAVE_1340_SIBLINGS_ASYNC_LOCKS_XPROC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1340_siblings_async_locks_xproc.exe
 run "wave_1345_winstack_livegame_regressions (Wave 1345: ARC Raiders x64 t->win_stack teardown SEH + off-TEB UEF guard, AoE3DE mem_lock stack growth)" "WAVE_1345_WINSTACK_LIVEGAME_REGRESSIONS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1345_winstack_livegame_regressions.exe
 run "wave_1347_net_crypto_heap_tp_siblings (Wave 1347: Pass-4C Net/Crypto + Pass-4B Heap/TP + Pass-3C Services 7 sibling fixes)" "WAVE_1347_NET_CRYPTO_HEAP_TP_SIBLINGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1347_net_crypto_heap_tp_siblings.exe
+run "wave_1346_gfx_wsi_audio_siblings (Wave 1346: Pass-4A/4C Graphics/WSI/Vulkan/OpenGL + Audio/MCI/DSound/WinMM sibling closure — SIB4-A1/A2/A3/C1/C2/C7)" "WAVE_1346_GFX_WSI_AUDIO_SIBLINGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1346_gfx_wsi_audio_siblings.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

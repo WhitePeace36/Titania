@@ -55,7 +55,7 @@ namespace tt_ds {
 namespace {
 LONG g_fx_getobj_inflight[64] = {};
 inline size_t fx_inflight_slot(const void *p) { return ((uintptr_t)p >> 4) & 63u; }
-thread_local bool t_mixer;   /* this is a device's mixer thread (application effects run on it) */
+thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
 }
 
 /* ------------------------------------------------------------------ kernel32 */
@@ -383,7 +383,7 @@ HRESULT Device::open(IMMDevice_ *dev)
     addref();   /* the mixer thread's reference, dropped in shutdown() */
     thread = start_thread([](void *p) WINAPI -> DWORD {
         Device *d = (Device *)p;
-        t_mixer = true;
+        t_mixer_dev = d;
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
         for (;;) {
@@ -403,6 +403,15 @@ HRESULT Device::open(IMMDevice_ *dev)
             pthread_mutex_unlock(&d->lock);
             d->drop_fx_jobs();
         }
+        t_mixer_dev = nullptr;
+        HANDLE self_th = nullptr;
+        pthread_mutex_lock(&d->lock);
+        if (d->self_shutdown) { self_th = d->thread; d->thread = nullptr; }
+        pthread_mutex_unlock(&d->lock);
+        if (self_th) {
+            k32().CloseHandle(self_th);
+            d->release();
+        }
         return 0;
     }, this);
     if (!thread) {
@@ -416,6 +425,17 @@ HRESULT Device::open(IMMDevice_ *dev)
 void Device::shutdown()
 {
     if (thread) {
+        if (t_mixer_dev == this) {
+            /* final IDirectSound::Release() on this device's mixer thread: cannot join itself;
+             * signal quit and let the mixer thread close its handle and drop its ref on exit */
+            pthread_mutex_lock(&lock);
+            dead = true;
+            self_shutdown = true;
+            if (client) client->Stop();
+            pthread_mutex_unlock(&lock);
+            k32().SetEvent(quit);
+            return;
+        }
         k32().SetEvent(quit);
         k32().WaitForSingleObject(thread, INFINITE);
         k32().CloseHandle(thread);
@@ -1098,7 +1118,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
         pthread_mutex_unlock(&dev->lock);
         pthread_mutex_unlock(&fx_lock);
-        if (t_mixer) {   /* from an effect's own code on the mixer thread: waiting would never end */
+        if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
             for (FxSlot &s : slots) s.release();
             return DSERR_INVALIDCALL;
         }

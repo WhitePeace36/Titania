@@ -1744,7 +1744,7 @@ static bool gl_child_reparent_locked(struct tt_wl_child *c, struct tt_wl_window 
 }
 static tt_window *gl_child_toplevel(tt_window *w)
 {
-    for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
+    for (int d = 0; w && !__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) && w->parent && d < 64; d++) w = tt_window_get(w->parent);
     return w;
 }
 void tt_wl_sync_gl_children(struct tt_wl_window *ww)
@@ -1757,7 +1757,8 @@ void tt_wl_sync_gl_children(struct tt_wl_window *ww)
         next = c->next;
         tt_window *cw = c->hwnd ? tt_window_get(c->hwnd) : NULL;
         tt_window *top = gl_child_toplevel(cw);
-        struct tt_wl_window *target = (cw && top && top->wl && top->wl->win) ? top->wl : NULL;
+        struct tt_wl_window *twl = (cw && top) ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
+        struct tt_wl_window *target = (twl && twl->win) ? twl : NULL;
         if (target != ww) {
             flushed |= gl_child_reparent_locked(c, target);
             if (c->owner) flushed |= sync_gl_child_locked(c->owner, c, true);

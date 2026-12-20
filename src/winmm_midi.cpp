@@ -994,25 +994,27 @@ static WINAPI UINT tt_midiOutGetNumDevs(void) { return NUM_DEVS; }
 static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    if (!caps) return MMSYSERR_INVALPARAM;
+    UINT copy_sz = size < sizeof(MIDIOUTCAPSW_) ? size : sizeof(MIDIOUTCAPSW_);
+    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     UINT dev;
     if (!resolve((HANDLE)id, &dev)) return MMSYSERR_BADDEVICEID;
     MIDIOUTCAPSW_ c;
     fill_caps(dev, &c);
-    memcpy(caps, &c, size < sizeof c ? size : sizeof c);
+    memcpy(caps, &c, copy_sz);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
-    if (!caps) return MMSYSERR_INVALPARAM;
+    UINT copy_sz = size < sizeof(MIDIOUTCAPSA_) ? size : sizeof(MIDIOUTCAPSA_);
+    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
     MIDIOUTCAPSW_ w;
     if (MMRESULT r = tt_midiOutGetDevCapsW(id, &w, sizeof w)) return r;
     MIDIOUTCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     for (int i = 0; i < 32; i++) a.szPname[i] = (char)w.szPname[i];   /* ASCII names */
     a.wTechnology = w.wTechnology; a.wVoices = w.wVoices; a.wNotes = w.wNotes; a.wChannelMask = w.wChannelMask; a.dwSupport = w.dwSupport;
-    memcpy(caps, &a, size < sizeof a ? size : sizeof a);
+    memcpy(caps, &a, copy_sz);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
@@ -1021,7 +1023,7 @@ static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_
     if (flags & ~CALLBACK_TYPEMASK) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!out) return MMSYSERR_INVALPARAM;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     if (id >= NUM_DEVS && id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
@@ -1118,7 +1120,7 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
 }
 static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
 {
-    if (!id) return MMSYSERR_INVALPARAM;
+    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
@@ -1177,9 +1179,9 @@ static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 
 static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
-    if (!out) return MMSYSERR_INVALPARAM;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
-    if (!id || n != 1) return MMSYSERR_INVALPARAM;
+    if (!id || n != 1 || !tt_mem_readable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     if (*id >= NUM_DEVS && *id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, *id, cb, inst, flags, true);
