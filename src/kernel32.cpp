@@ -976,9 +976,9 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
         ods_ansi(a, an, s);   /* not continued: the ANSI one, as Windows */
     free(a);
 }
-/* PEB.BeingDebugged, as Windows reads it: set while a Windows debugger is attached through the debugger API (never for
- * a Linux tracer) */
-static WINAPI BOOL tt_IsDebuggerPresent(void) { return *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) != 0; }
+/* PEB.BeingDebugged, as Windows reads it: Win11 kernelbase!IsDebuggerPresent zero-extends the raw byte
+ * (movzx eax, byte ptr [peb+2]) without booleanizing != 0 (BO4 canary check writes 0x1d and checks eax == 0x1d). */
+static WINAPI BOOL tt_IsDebuggerPresent(void) { return *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged); }
 /* ProcessDebugPort of the process (another Titania process answers for itself) */
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
 {
