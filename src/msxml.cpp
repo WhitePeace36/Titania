@@ -1219,6 +1219,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
          inline_schema = false, multi_errors = false, forced_resync = true, server_http = false, populate_defaults = false;
     LONG max_depth = 256, max_size = 0;
     bool dirty = false;
+    bool sax_writing = false;
+    std::vector<xmlNodePtr> sax_stack;
     uint64_t write_stream_gen = 0;
     IUnknown *schemas = NULL;     /* an XMLSchemaCache of ours (putref_schemas) */
     IUnknown *doc_ns_coll = NULL; /* cached IXMLDOMSchemaCollection for get_namespaces */
@@ -1628,6 +1630,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             *out = static_cast<::IStream_ *>(s);
             return true;
         }
+        static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
+        if (same(iid, kIID_TT_DOMDoc)) { AddRef(); *out = this; return true; }
         if ((free_threaded || ver >= 6) && tt_com_qi_ftm(this, iid, out, ver >= 6) == S_OK) return true;
         return false;
     }
@@ -1752,6 +1756,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         retired.push_back(xdoc);
         dtd_order.clear();
         set_attrs.clear();
+        sax_stack.clear();
+        sax_writing = false;
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
         dom_gen++;
     }
@@ -1830,6 +1836,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         if (!*name) return E_FAIL;   /* no name: out stays untouched */
         *out = NULL;
         LOCK;
+        if (sax_writing) return E_FAIL;
         std::string n = utf8(name);
         if (n.empty() || xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1bad") */
         return created(new_element(n, ""), out);
@@ -2839,6 +2846,8 @@ struct DocTearOff final : IXMLDOMDocument3 {
         }
         if (same(g, IID_IXTLRuntime)) { *out = create_xtl_runtime(this); return S_OK; }
         if (same(g, IID_IDSOControl_)) return tt_p2_web_create_dso_control_for_doc(this, g, out);
+        static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
+        if (same(g, kIID_TT_DOMDoc)) { d->AddRef(); *out = d; return S_OK; }
         if ((d->free_threaded || d->ver >= 6) && tt_com_qi_ftm(this, g, out, d->ver >= 6) == S_OK) return S_OK;
         return E_NOINTERFACE;
     }
@@ -8490,6 +8499,106 @@ __attribute__((constructor)) static void msxml_progids(void)
     tt_com_register_progid("Msxml2.XSLTemplate.2.6", &CLSID_XSLTemplate26);
     tt_com_register_progid("Msxml2.XSLTemplate.3.0", &CLSID_XSLTemplate30);
     tt_com_register_progid("Msxml2.XSLTemplate.6.0", &CLSID_XSLTemplate60);
+}
+
+static msx::Document *msxml_qi_doc(tt::IUnknown *unk)
+{
+    if (!unk) return nullptr;
+    static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
+    void *pv = nullptr;
+    if (unk->QueryInterface(kIID_TT_DOMDoc, &pv) < 0 || !pv) return nullptr;
+    return static_cast<msx::Document *>(pv);
+}
+namespace tt_p2_web_script {
+bool tt_msxml_is_domdoc(tt::IUnknown *unk)
+{
+    msx::Document *d = msxml_qi_doc(unk);
+    if (!d) return false;
+    d->Release();
+    return true;
+}
+HRESULT tt_msxml_sax_start_doc(tt::IUnknown *unk)
+{
+    using namespace msx;
+    Document *d = msxml_qi_doc(unk);
+    if (!d) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    {
+        LOCK;
+        xmlDocPtr nd = xmlNewDoc(X("1.0"));
+        if (!nd) hr = E_OUTOFMEMORY;
+        else {
+            d->replace(nd);
+            d->sax_stack.clear();
+            d->sax_writing = true;
+        }
+    }
+    d->Release();
+    return hr;
+}
+HRESULT tt_msxml_sax_start_elem(tt::IUnknown *unk, const char *uri, const char *qn,
+                                const std::vector<std::pair<std::string, std::string>> &attrs,
+                                const char *pending_text)
+{
+    using namespace msx;
+    Document *d = msxml_qi_doc(unk);
+    if (!d) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    {
+        LOCK;
+        if (!d->xdoc) hr = E_FAIL;
+        else {
+            xmlNodePtr parent = d->sax_stack.empty() ? (xmlNodePtr)d->xdoc : d->sax_stack.back();
+            if (pending_text && *pending_text && !d->sax_stack.empty()) {
+                xmlNodePtr tn = xmlNewDocText(d->xdoc, X(pending_text));
+                if (tn) xmlAddChild(parent, tn);
+            }
+            xmlNodePtr el = d->new_element(qn ? qn : "", uri ? uri : "");
+            if (!el) hr = E_OUTOFMEMORY;
+            else {
+                for (const auto &kv : attrs) xmlNewProp(el, X(kv.first), X(kv.second));
+                xmlAddChild(parent, el);
+                d->sax_stack.push_back(el);
+                d->dom_gen++;
+            }
+        }
+    }
+    d->Release();
+    return hr;
+}
+HRESULT tt_msxml_sax_end_elem(tt::IUnknown *unk, const char *pending_text)
+{
+    using namespace msx;
+    Document *d = msxml_qi_doc(unk);
+    if (!d) return E_INVALIDARG;
+    {
+        LOCK;
+        if (!d->sax_stack.empty()) {
+            xmlNodePtr cur = d->sax_stack.back();
+            if (pending_text && *pending_text && d->xdoc) {
+                xmlNodePtr tn = xmlNewDocText(d->xdoc, X(pending_text));
+                if (tn) xmlAddChild(cur, tn);
+            }
+            d->sax_stack.pop_back();
+            d->dom_gen++;
+        }
+    }
+    d->Release();
+    return S_OK;
+}
+HRESULT tt_msxml_sax_end_doc(tt::IUnknown *unk)
+{
+    using namespace msx;
+    Document *d = msxml_qi_doc(unk);
+    if (!d) return S_OK;
+    {
+        LOCK;
+        d->sax_writing = false;
+        d->sax_stack.clear();
+    }
+    d->Release();
+    return S_OK;
+}
 }
 
 /* msxml3.dll/msxml6.dll are loaded for their class factories; DllGetClassObject reaches the registry above */

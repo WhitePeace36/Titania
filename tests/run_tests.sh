@@ -2976,6 +2976,7 @@ run "wave_1342_ui_pass4_combo_dce (Wave 1342: UI Pass-4 P0/P1 audit + Pass-2 #1/
 run "wave_1336_track1_pass4_console (Wave 1336: Track 1 Pass-4 audit fixes + Win11 10.0.26100 kernel32:console closure)" "WAVE_1336_TRACK1_PASS4_CONSOLE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1336_track1_pass4_console.exe
 run "wave_1341_media_patch_closure (Wave 1341: Win11 10.0.26100 0-BUG closure of mspatcha, msvfw32, mp3dmod, dmusic, mfreadwrite — 324->0 BUGs)" "WAVE_1341_MEDIA_PATCH_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1341_media_patch_closure.exe
 run "wave_1344_siblings_handles_dshow (Wave 1344: DirectShow lock-inversions, 1-cycle thread-exit collisions, 127-cycle GDI ABA, D3DKMT/DRM/Job/Console & recycled-HWND side maps)" "WAVE_1344_SIBLINGS_HANDLES_DSHOW OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1344_siblings_handles_dshow.exe
+run "wave_1343_track3_siblings_pass4_sax_hlink (Wave 1343: Track 3 siblings SIB-NET1/2 + SIB2-A7/A8/C2 + Pass-4 audits + msxml3/6:saxreader + hlink:hlink 0-BUG closure)" "WAVE_1343_TRACK3_SIBLINGS_PASS4_SAX_HLINK OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1343_track3_siblings_pass4_sax_hlink.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

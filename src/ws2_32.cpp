@@ -1768,6 +1768,20 @@ WINAPI void tt_ws2::apc_tramp(ULONG_PTR p)
     if (c.file_ex) ((void (WINAPI *)(DWORD, DWORD, WSAOV *))(void *)c.cb)(c.err, c.bytes, c.ov);
     else c.cb(c.err, c.bytes, c.ov, 0);
 }
+void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD bytes, bool file_ex)
+{
+    if (!cb) tt_overlapped_complete(o, ov, st, bytes, true);
+    else {
+        ov->InternalHigh = bytes;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
+        apc_args *a = (apc_args *)malloc(sizeof *a);
+        if (a) {
+            *a = { (ws_cb)cb, (DWORD)status_wsa(st), bytes, ov, file_ex };
+            tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a);
+        }
+    }
+}
 void tt_ws2::op_mark_busy(sock_op *op)
 {
     if (!op->cb && op->ov && !tt_is_nt_req(op->ov) &&
@@ -3209,7 +3223,8 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         }
         return (ssize_t)total;
     }
-    bool nb_tcp_buf = (r.s->type == SOCK_STREAM && !force_block && r.s->nonblock && !(flags & MSG_OOB) && !ctl_len);
+    bool nb_tcp_buf = (r.s->type == SOCK_STREAM && !force_block && r.s->nonblock && !(flags & MSG_OOB) && !ctl_len &&
+                       !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE));
     if (nb_tcp_buf) {
         /* Serialize non-blocking TCP send + snd_buf tail under s->m so concurrent sends never
          * reorder or overwrite snd_buf; sendmsg(MSG_DONTWAIT) never blocks. */
@@ -3242,7 +3257,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         std::vector<afd_poll *> afd_done;
         if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting_locked(r.s, &afd_done);
         sent = (size_t)k;
-        if (sent < total && !r.s->closed) {
+        if (sent < total && !r.s->closed && !__atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
             size_t rem = total - sent;
             if (rem <= SND_BUF_MAX) {
                 uint8_t *tail = (uint8_t *)malloc(rem);
@@ -3321,6 +3336,34 @@ ssize_t tt_ws2::do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *
     return do_sendmsg_raw(r, iov, niov, to, tl, flags, ctl && !ctl->empty() ? ctl->data() : nullptr, ctl ? ctl->size() : 0, alertable, force_block);
 }
 
+void tt_sock_mark_shared(tt_object *o)
+{
+    if (!o || !o->u.file.sock) return;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
+    bool held = r.hold();
+    pthread_mutex_lock(&r.s->m);
+    __atomic_store_n(&r.s->dup_other_proc, true, __ATOMIC_RELEASE);
+    bool has_tail = (held && r.fd >= 0 && !r.s->closed && r.s->snd_buf != nullptr);
+    if (has_tail && drain_snd_buf_locked(r.s, r.fd)) has_tail = false;
+    pthread_mutex_unlock(&r.s->m);
+    if (has_tail) {
+        int64_t end = mono_ns() + 2000LL * 1000000LL;
+        for (;;) {
+            int64_t left_ms = (end - mono_ns() + 999999LL) / 1000000LL;
+            if (left_ms <= 0) break;
+            pollfd p = { r.fd, POLLOUT, 0 };
+            int pr = poll(&p, 1, (int)left_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
+            pthread_mutex_lock(&r.s->m);
+            bool done = r.s->closed || !r.s->snd_buf || drain_snd_buf_locked(r.s, r.fd);
+            pthread_mutex_unlock(&r.s->m);
+            if (done) break;
+        }
+    }
+}
+
 /* ReadFile/WriteFile/ReadFileEx/WriteFileEx on a socket handle */
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write, void *cb)
 {
@@ -3333,12 +3376,15 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
         if (write && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
         if (!write && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
         if (!write && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return 0; }
-        WSABUF wb = { n, (char *)buf };
-        int rc = write
-            ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, (WSAOV *)ovp, cb, done, cb != nullptr)
-            : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, (WSAOV *)ovp, cb, done, nullptr, cb != nullptr);
-        if (rc == 0) return 1;
-        return wsa_error == WSA_IO_PENDING ? -1 : 0;
+        if (!r.s->sync_io) {
+            WSABUF wb = { n, (char *)buf };
+            int rc = write
+                ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, (WSAOV *)ovp, cb, done, cb != nullptr)
+                : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, (WSAOV *)ovp, cb, done, nullptr, cb != nullptr);
+            if (rc == 0) return 1;
+            return wsa_error == WSA_IO_PENDING ? -1 : 0;
+        }
+        if (!user_writable(ovp, sizeof(WSAOV))) { set_wsa(WSAEFAULT); return 0; }
     }
     iovec v = { buf, n };
     ssize_t k;
@@ -3347,6 +3393,7 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0, false, true); }
     if (k < 0) { fail(); return 0; }
     if (done) *done = (DWORD)k;
+    if (ovp) complete_sync_ov(o, (WSAOV *)ovp, cb, 0, (DWORD)k, cb != nullptr);
     return 1;
 }
 

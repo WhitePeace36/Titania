@@ -5607,3 +5607,21 @@ src/p4_satellites.cpp     ^wave_1344_siblings_handles_dshow\b
 src/p2_launcher_ui_classes.cpp ^wave_1344_siblings_handles_dshow\b
 src/avicap32.cpp          ^wave_1344_siblings_handles_dshow\b
 src/atl.cpp               ^wave_1344_siblings_handles_dshow\b
+# wave_1343_track3_siblings_pass4_sax_hlink: Track 3 siblings + Pass-4 audits + msxml3/6:saxreader + hlink:hlink closure
+tests/wave_1343_track3_siblings_pass4_sax_hlink.c ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/ws2_32.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/ws2_32_sock.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/ws2_32_afd.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/httpapi.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/credman.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/winhttp.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/wmi.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/crypto.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/wintrust_cat.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/p3_nobuiltin_c.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/p2_web_ifaces.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/p2_web_script_classes.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/msxml.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/oleaut32.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/hlink.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b
+src/ole32_moniker.cpp ^wave_1343_track3_siblings_pass4_sax_hlink\b

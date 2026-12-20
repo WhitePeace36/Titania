@@ -2203,11 +2203,12 @@ struct wsock {
     /* receive side (one receive at a time) */
     std::string rbuf; size_t rpos = 0;
     uint64_t frame_left = 0; bool frame_fin = true; int msg_op = 0; DWORD proto_err = 0;
+    pthread_mutex_t close_mu = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<bool> close_received{ false }; DWORD close_err = 0; USHORT close_status = 1005; std::string close_reason;
     std::atomic<bool> recv_pending{ false }, send_pending{ false };
     pthread_mutex_t worker_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_worker *rworker = nullptr, *sworker = nullptr;
-    ~wsock() { delete rworker; delete sworker; tt_ws_free(conn); pthread_mutex_destroy(&send_mu); pthread_mutex_destroy(&worker_mu); }
+    ~wsock() { delete rworker; delete sworker; tt_ws_free(conn); pthread_mutex_destroy(&send_mu); pthread_mutex_destroy(&close_mu); pthread_mutex_destroy(&worker_mu); }
 };
 tt_http_worker *ws_sworker(wsock *w)
 {
@@ -2311,12 +2312,18 @@ static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type,
             if (op == WS_OP_PING) { if (w->state.load() == WS_OPEN || !w->close_received) ws_send_frame(w, WS_OP_PONG, true, pl, (size_t)n); continue; }
             if (op == WS_OP_PONG) continue;
             if (op != WS_OP_CLOSE) return bad();
-            if (n == 1) w->close_err = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
-            else if (n >= 2) { w->close_status = (USHORT)(pl[0] << 8 | pl[1]); w->close_reason.assign((const char *)pl + 2, (size_t)n - 2); }
-            else w->close_status = 1005;   /* WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS */
-            w->close_received = true;
+            DWORD ce = 0;
+            pthread_mutex_lock(&w->close_mu);
+            if (!w->close_received.load(std::memory_order_relaxed)) {
+                if (n == 1) w->close_err = ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+                else if (n >= 2) { w->close_status = (USHORT)(pl[0] << 8 | pl[1]); w->close_reason.assign((const char *)pl + 2, (size_t)n - 2); }
+                else w->close_status = 1005;   /* WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS */
+                w->close_received.store(true, std::memory_order_release);
+            }
+            ce = w->close_err;
+            pthread_mutex_unlock(&w->close_mu);
             *type = WS_CLOSE;
-            return w->close_err;
+            return ce;
         }
         if (op == WS_OP_TEXT || op == WS_OP_BINARY) { if (w->msg_op) return bad(); w->msg_op = op; }
         else if (op != WS_OP_CONT || !w->msg_op) return bad();
@@ -2358,7 +2365,10 @@ static DWORD ws_close_wait(wsock *w)
         DWORD got, type;
         if (DWORD e = ws_receive(w, sink, sizeof sink, &got, &type)) return e;
     }
-    return w->close_err;
+    pthread_mutex_lock(&w->close_mu);
+    DWORD ce = w->close_err;
+    pthread_mutex_unlock(&w->close_mu);
+    return ce;
 }
 /* a call on a socket handle: CloseHandle waits until the calls inside have left before it frees */
 /* (The count is in the handle, which is never freed, and taken before closed and ws are read: bug: it
@@ -2608,10 +2618,15 @@ static WINAPI DWORD tt_WinHttpWebSocketQueryCloseStatus(void *s, USHORT *status,
         ws_use use(h.get());
         if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
         wsock *w = use.w;
-        if (!w->close_received) return ERROR_INVALID_OPERATION;
-        if (w->close_err) return w->close_err;
-        st = w->close_status;
-        r = w->close_reason;
+        pthread_mutex_lock(&w->close_mu);
+        if (!w->close_received.load(std::memory_order_acquire)) { pthread_mutex_unlock(&w->close_mu); return ERROR_INVALID_OPERATION; }
+        DWORD ce = w->close_err;
+        if (!ce) {
+            st = w->close_status;
+            r = w->close_reason;
+        }
+        pthread_mutex_unlock(&w->close_mu);
+        if (ce) return ce;
     }
     if (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size()))
         return ERROR_INVALID_PARAMETER;

@@ -10,6 +10,7 @@
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include "nls.h"
 #include "com.h"
@@ -4630,16 +4631,9 @@ static WINAPI DWORD tt_GetClassIDFromBlob(HBLOB hBlob, const char *pOwnerName, c
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
     }
-    unsigned d1 = 0, d2 = 0, d3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
-    const char *p = val.c_str();
-    if (*p == '{') p++;
-    if (sscanf(p, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
-               &d1, &d2, &d3, &b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7) != 11)
-        return NMERR_BLOB_CONVERSION_ERROR_;
     GUID g;
-    g.d1 = (uint32_t)d1; g.d2 = (uint16_t)d2; g.d3 = (uint16_t)d3;
-    g.d4[0] = (uint8_t)b0; g.d4[1] = (uint8_t)b1; g.d4[2] = (uint8_t)b2; g.d4[3] = (uint8_t)b3;
-    g.d4[4] = (uint8_t)b4; g.d4[5] = (uint8_t)b5; g.d4[6] = (uint8_t)b6; g.d4[7] = (uint8_t)b7;
+    if (!tt_guid_parse_a(val.data(), val.size(), &g, TT_GUID_BRACES_OPT))
+        return NMERR_BLOB_CONVERSION_ERROR_;
     memcpy(pClsID, &g, sizeof(g));
     return NMERR_SUCCESS_;
 }

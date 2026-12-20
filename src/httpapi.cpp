@@ -19,6 +19,7 @@
  *     ports before returning.
  */
 #include "titania.h"
+extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1271,6 +1272,8 @@ ULONG acquire_listener_ep_locked(const BindEndpoint &ep, HttpListener **out)
         *out = l;
         return NO_ERROR;
     }
+    if (tt_ws2_tcp_ep_in_use(ep.family, ep.addr4, ep.addr6, ep.port))
+        return ERR_SHARING_VIOLATION;
     if (!ensure_io_thread_locked()) return ERR_NOT_ENOUGH_MEMORY;
 
     int fd = socket(ep.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -3842,10 +3845,8 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
                 tt_overlapped_start(ov);
                 tt_overlapped_complete(qobj.get(), ov, 0, bytes, true);
             } else if (err == ERR_MORE_DATA) {
-                auto *ovp = (OVERLAPPED_ *)ov;
-                ovp->InternalHigh = bytes;
-                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_SEQ_CST);
-                tt_ov_wake_if_needed(ovp);
+                tt_overlapped_start(ov);
+                tt_overlapped_complete(qobj.get(), ov, ST_BUFFER_OVERFLOW, bytes, false);
             }
         }
         return err;
@@ -3864,10 +3865,8 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
                 tt_overlapped_start(ov);
                 tt_overlapped_complete(qobj.get(), ov, 0, bytes, true);
             } else if (err == ERR_MORE_DATA) {
-                auto *ovp = (OVERLAPPED_ *)ov;
-                ovp->InternalHigh = bytes;
-                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_SEQ_CST);
-                tt_ov_wake_if_needed(ovp);
+                tt_overlapped_start(ov);
+                tt_overlapped_complete(qobj.get(), ov, ST_BUFFER_OVERFLOW, bytes, false);
             }
         }
         return err;
@@ -4540,6 +4539,10 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     ULONG need = (ULONG)want;
     if (need > 0 && (!buf || buf_len < need)) {
         if (bytes_read) *bytes_read = need;
+        if (ov) {
+            tt_overlapped_start(ov);
+            tt_overlapped_complete(qobj.get(), ov, ST_BUFFER_OVERFLOW, need, false);
+        }
         return ERR_MORE_DATA;
     }
     if (need > 0) memcpy(buf, data.data() + br.StartingOffset, need);

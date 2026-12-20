@@ -57,7 +57,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
     tt_object *o = sock_create(fd, family, type, proto);
     if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
-    if (!(flags & WSA_FLAG_OVERLAPPED)) o->u.file.sock->sync_io = true;
+    if (!(flags & WSA_FLAG_OVERLAPPED)) { o->u.file.sock->sync_io = true; o->u.file.overlapped = false; }
     SOCKET s = sock_publish(o, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
     if (s == INVALID_SOCKET) { close(fd); return s; }
@@ -145,6 +145,33 @@ static int bind_overlap(const tcp_bind_ent &e, const tcp_bind_ent &b)
     if (ke == 3 && kb == 2) return 2;                           /* v6only :: covers specific v6 */
     if (kb == 3 && ke == 2) return 3;
     return 0;
+}
+extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host)
+{
+    tcp_bind_ent q = {};
+    q.type = SOCK_STREAM;
+    q.family = family;
+    q.port = htons(port_host);
+    if (family == AF_INET) {
+        q.v4_addr = addr4;
+        q.wild = (addr4 == 0);
+    } else if (family == AF_INET6) {
+        memcpy(q.v6_addr, addr6, 16);
+        in6_addr a6;
+        memcpy(&a6, addr6, 16);
+        q.wild = IN6_IS_ADDR_UNSPECIFIED(&a6);
+        q.v4mapped = IN6_IS_ADDR_V4MAPPED(&a6);
+        if (q.v4mapped) memcpy(&q.v4_addr, q.v6_addr + 12, 4);
+        q.v6only = true;
+    } else {
+        return false;
+    }
+    tt::ScopedLock lk(excl_bind_m);
+    for (const auto &e : excl_binds) {
+        if (e.type != SOCK_STREAM || e.port != q.port) continue;
+        if (bind_overlap(e, q) != 0) return true;
+    }
+    return false;
 }
 /* Atomically check bind conflicts (and duplicate bind on the same socket) and reserve an entry
  * under excl_bind_m to prevent TOCTOU races between concurrent bind() calls. Returns 0 on success. */
@@ -435,7 +462,6 @@ static void sock_teardown(tt_object *o)
  * operations and the reactor's registration kept the object, so its completions never came and
  * the connection stayed open. */
 void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
-void tt_sock_mark_shared(tt_object *o) { if (o && o->u.file.sock) __atomic_store_n(&o->u.file.sock->dup_other_proc, true, __ATOMIC_RELEASE); }
 /* closesocket frees this descriptor; the socket itself ends with its last handle (WSADuplicateSocket,
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
@@ -680,6 +706,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     ns->peer = ss; ns->peer_len = n;
     if (r.s->family == AF_UNIX) un_name_inherit(ns, r.s);   /* its local name: the listener's */
     ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
+    o->u.file.overlapped = !ns->sync_io;
     ns->snd_ms = r.s->snd_ms; ns->rcv_ms = r.s->rcv_ms;
     /* FIONBIO too (bug: an accepted socket was blocking, so mio/tokio's first read on it, which must fail with
      * WSAEWOULDBLOCK, hung) */
@@ -2259,26 +2286,28 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
             }
         }
     }
-    if (ov) {
+    if (ov && !r.s->sync_io) {
         DWORD local_sent = 0;
         int rc = submit_send_ov(r.o.get(), r.s, bufs, n, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent ? sent : &local_sent);
         /* Never dereference caller's *sent after submit()/finish(): an IOCP worker may have freed it. */
         if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, !(rc == 0 && sent), (rc == 0 && !sent) ? local_sent : 0, rc == 0 ? 0 : wsa_error, dbg_head, dbg_head_n);
         return wsa_ok(rc);
     }
+    if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v;
     if (!v.set(r.s, bufs, n)) {
-        if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
+        if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
         return SOCKET_ERROR;
     }
-    ssize_t k = do_sendmsg(r, v.p, (int)n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags);
+    ssize_t k = do_sendmsg(r, v.p, (int)n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, nullptr, true, ov != nullptr);
     if (k < 0) {
         int rc = fail();
-        if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, rc, true, 0, wsa_error, dbg_head, dbg_head_n);
+        if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, true, 0, wsa_error, dbg_head, dbg_head_n);
         return rc;
     }
     if (sent) *sent = (DWORD)k;
-    if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
+    if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
+    if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
     return wsa_ok(0);
 }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
@@ -2316,17 +2345,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (recvd) *recvd = (DWORD)k;
     if (flags) *flags = 0;
     bool trunc = (m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
-    if (ov) {
-        DWORD st = trunc ? S_BUFFER_OVERFLOW : 0;
-        if (!cb) tt_overlapped_complete(r.o.get(), ov, st, (DWORD)k, true);
-        else {
-            ov->InternalHigh = (DWORD)k;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
-            tt_ov_wake_if_needed(ov);
-            apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, (DWORD)status_wsa(st), (DWORD)k, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
-        }
-    }
+    if (ov) complete_sync_ov(r.o.get(), ov, cb, trunc ? S_BUFFER_OVERFLOW : 0, (DWORD)k);
     if (trunc) { if (flags) *flags = 0x8000; /* MSG_PARTIAL */ set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
     return wsa_ok(0);
 }
@@ -2351,8 +2370,9 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     int *namelen = name ? &m->namelen : nullptr;
     int hf_raw = host_rflags((int)m->dwFlags);
     int hf = hf_raw & ~MSG_WAITALL;
-    if (ov)
+    if (ov && !r.s->sync_io)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
+    if (ov && !user_writable(ov, sizeof *ov)) return fault();
     /* (the WSAMSG is program memory another thread may change: its count is read once, bug: a raised second read
      * had recvmsg take iovecs from beyond the stack array) */
     iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
@@ -2360,13 +2380,15 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = v.n;
     if (name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
     hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
-    ssize_t k = do_recvmsg(r, &hm, hf);
+    ssize_t k = do_recvmsg(r, &hm, hf, true, ov != nullptr);
     if (k < 0) return fail();
     if (name && hm.msg_namelen) addr_out(&ss, hm.msg_namelen, name, namelen);
     bool trunc = (hm.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
     m->dwFlags = ctl_to_win(r.s, &hm, m) | (trunc ? WMSG_TRUNC : 0);
     if (recvd) *recvd = (DWORD)k;
-    if (trunc || (m->dwFlags & WMSG_CTRUNC)) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
+    bool ctrunc = (m->dwFlags & WMSG_CTRUNC) != 0;
+    if (ov) complete_sync_ov(r.o.get(), ov, cb, (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0, (DWORD)k);
+    if (trunc || ctrunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
     return wsa_ok(0);
 }
 /* WSASendMsg: with control messages (IP_PKTINFO/IPV6_PKTINFO pick the source, IP_ECN/IP_TOS,
@@ -2397,12 +2419,14 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (m->Control.buf && m->Control.len && !ctl_from_win_buf(m, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
-    if (ov)
+    if (ov && !r.s->sync_io)
         return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
+    if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
-    ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
+    ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len, true, ov != nullptr);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
+    if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     return wsa_ok(0);
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)

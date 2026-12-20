@@ -20,12 +20,11 @@ extern "C" void tt_com_safe_release(void *);
 
 /* ------------------------------------------------------------------ BSTR */
 /* Windows BSTRs are aligned to sizeof(void *) (8 on x64, 4 on x86) with the 4-byte length immediately before
- * the characters, and use a 4-bucket (32/64/128/256 byte, 6-slot FIFO) cache unless OANOCACHE is set. */
+ * the characters, and use a 4-bucket (32/64/128/256 byte, 6-slot lowest-index) cache unless OANOCACHE is set. */
 static constexpr size_t BSTR_HDR = sizeof(void *);
 static constexpr size_t BSTR_BUCKETS[4] = { 32, 64, 128, 256 };
 static pthread_mutex_t g_bstr_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_bstr_cache[4][6];
-static int g_bstr_cache_cnt[4];
 static bool bstr_cache_enabled()
 {
     static int cached = -1;
@@ -57,10 +56,12 @@ extern "C" WINAPI BSTR tt_SysAllocStringByteLen(const char *s, UINT bytes)
     int bi = bstr_cache_enabled() ? bstr_bucket_for_alloc(need) : -1;
     if (bi >= 0) {
         tt::ScopedLock l(g_bstr_cache_lock);
-        if (g_bstr_cache_cnt[bi] > 0) {
-            p = g_bstr_cache[bi][0];
-            for (int k = 1; k < g_bstr_cache_cnt[bi]; k++) g_bstr_cache[bi][k - 1] = g_bstr_cache[bi][k];
-            g_bstr_cache_cnt[bi]--;
+        for (int k = 0; k < 6; k++) {
+            if (g_bstr_cache[bi][k]) {
+                p = g_bstr_cache[bi][k];
+                g_bstr_cache[bi][k] = nullptr;
+                break;
+            }
         }
     }
     if (!p) p = (uint8_t *)tt_heap_alloc(bi >= 0 ? BSTR_BUCKETS[bi] : need, false);
@@ -107,9 +108,13 @@ extern "C" WINAPI void tt_SysFreeString(BSTR s)
         int bi = bstr_bucket_for_free(hsz);
         if (bi >= 0) {
             tt::ScopedLock l(g_bstr_cache_lock);
-            for (int k = 0; k < g_bstr_cache_cnt[bi]; k++) if (g_bstr_cache[bi][k] == base) return;   /* already cached */
-            if (g_bstr_cache_cnt[bi] < 6) {
-                g_bstr_cache[bi][g_bstr_cache_cnt[bi]++] = base;
+            int empty = -1;
+            for (int k = 0; k < 6; k++) {
+                if (g_bstr_cache[bi][k] == base) return;   /* already cached */
+                if (!g_bstr_cache[bi][k] && empty < 0) empty = k;
+            }
+            if (empty >= 0) {
+                g_bstr_cache[bi][empty] = base;
                 return;
             }
         }

@@ -302,7 +302,7 @@ struct file_lock {
     bool locked = false;
     explicit file_lock(const std::string &path)
     {
-        fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { err = errno; return; }
         int r;
         do r = flock(fd, LOCK_EX); while (r < 0 && errno == EINTR);
@@ -322,8 +322,13 @@ std::string prefix_root()
 std::string persistent_file() { return std::string(tt_prefix) + "/credentials.dat"; }
 std::string session_file()
 {
+    std::string dir;
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    std::string dir = (rt && *rt && !access(rt, W_OK | X_OK)) ? rt : "";
+    if (rt && *rt && tt_safe_parent_dir(rt)) {
+        char d[PATH_MAX];
+        if ((size_t)snprintf(d, sizeof d, "%s/titania-cred-%u", rt, (unsigned)getuid()) < sizeof d && tt_private_dir(d))
+            dir = d;
+    }
     if (dir.empty()) {
         char t[PATH_MAX];
         dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";

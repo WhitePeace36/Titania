@@ -5,6 +5,7 @@
  */
 #include "crypt_int.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -384,15 +385,7 @@ int asn1_len(const ASN1_STRING *a)
 
 bool parse_braced_guid(const std::string &s, GUID_ &g)
 {
-    unsigned int a = 0, b = 0, c = 0, d[8] = {};
-    if (sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
-               &a, &b, &c, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7]) != 11 &&
-        sscanf(s.c_str(), "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
-               &a, &b, &c, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7]) != 11)
-        return false;
-    g.a = a; g.b = (WORD)b; g.c = (WORD)c;
-    for (int i = 0; i < 8; i++) g.d[i] = (BYTE)d[i];
-    return true;
+    return tt_guid_parse_a(s.data(), s.size(), &g, TT_GUID_BRACES_OPT);
 }
 
 /* ---- DER helpers for BMPString (UTF-16BE), CatNameValue, CatMemberInfo, SpcIndirectDataContent ---- */

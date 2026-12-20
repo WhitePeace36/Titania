@@ -1178,11 +1178,11 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_b(o, "ConfigManagerUserConfig", false);
             add_i(o, "DeviceInterface", 162, CIM_UINT16);
             add_i(o, "PointingType", 2, CIM_UINT16);
-            add_i(o, "NumberOfButtons", 3, CIM_UINT8);
+            add_i(o, "NumberOfButtons", 5, CIM_UINT8);
             add_i(o, "Handedness", 2, CIM_UINT16);
             add_b(o, "IsLocked", false);
             add_b(o, "PowerManagementSupported", false);
-            add_i(o, "SampleRate", 125);
+            add_i(o, "SampleRate", 1000);
             add_s(o, "SystemName", comp);
             add_s(o, "CreationClassName", "Win32_PointingDevice");
             add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
@@ -5849,6 +5849,21 @@ std::vector<unsigned char> smbios_table()
 #define FW_RSMB 0x52534D42u   /* 'RSMB' */
 #define FW_ACPI 0x41435049u   /* 'ACPI' */
 /* ACPI: the host's tables, an id being the table's 4-byte signature as a DWORD (sysfs numbers several of a kind "SSDT1".."SSDTn") */
+static void acpi_copy_id(unsigned char *dst, size_t n, const std::string &src, const char *fallback)
+{
+    size_t k = 0;
+    for (unsigned char c : src) {
+        if (k >= n) break;
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' ')
+            dst[k++] = c;
+    }
+    if (k == 0) {
+        memcpy(dst, fallback, n);
+        return;
+    }
+    while (k < n) dst[k++] = ' ';
+}
 static void acpi_synth_xsdt(std::vector<unsigned char> &t)
 {
     t.assign(36, 0);
@@ -5856,8 +5871,13 @@ static void acpi_synth_xsdt(std::vector<unsigned char> &t)
     uint32_t len = 36;
     memcpy(t.data() + 4, &len, 4);
     t[8] = 1;
-    memcpy(t.data() + 10, "ALASKA", 6);
-    memcpy(t.data() + 16, "A M I   ", 8);
+    std::string oem = dmi("board_vendor");
+    if (oem.empty()) oem = dmi("sys_vendor");
+    if (oem.empty()) oem = dmi("bios_vendor");
+    std::string tid = dmi("board_name");
+    if (tid.empty()) tid = dmi("product_name");
+    acpi_copy_id(t.data() + 10, 6, oem, "ALASKA");
+    acpi_copy_id(t.data() + 16, 8, tid, "A M I   ");
     unsigned char sum = 0;
     for (unsigned char b : t) sum = (unsigned char)(sum + b);
     t[9] = (unsigned char)(0 - sum);
@@ -5909,7 +5929,7 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t, bool allow_synth
             acpi_synth_xsdt(t);
             return true;
         }
-        tt_set_last_error(errno == ENOENT ? 1168 : tt_errno_to_win(errno));
+        tt_set_last_error((errno == ENOENT || errno == EACCES || errno == EPERM) ? 1168 : tt_errno_to_win(errno));
         return false;
     }
     unsigned char chunk[4096];

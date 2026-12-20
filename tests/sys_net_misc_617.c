@@ -854,7 +854,7 @@ static void test_rev617_fixes(void)
         HRESULT hr = IHlink_Navigate(g_hl_link, 0, g_hl_caller_bc, &g_hl_bsc, &g_hl_bc);
         CHECK(hr == S_OK, "H1 sync Navigate hr=%#lx", hr);
         CHECK(g_hl_target_nav_calls == 1, "H1 IHlinkTarget::Navigate once, not again after the bind (%d)", g_hl_target_nav_calls);
-        CHECK(g_hl_onnav_calls == 1, "H1 OnNavigateHlink once (%d)", g_hl_onnav_calls);
+        CHECK(g_hl_onnav_calls == 0, "Win11: StdHlink::Navigate does not call OnNavigateHlink directly (%d)", g_hl_onnav_calls);
         CHECK(g_hl_reentrant_hr == E_UNEXPECTED, "M2 Navigate reentered during the bind -> E_UNEXPECTED (%#lx)", g_hl_reentrant_hr);
         if (g_hl_async_bsc) { IBindStatusCallback_Release(g_hl_async_bsc); g_hl_async_bsc = NULL; }
         CHECK(g_hl_bc_refs == 1 && g_hl_bsc_refs == 1, "H1 refs released bc=%ld bsc=%ld", g_hl_bc_refs, g_hl_bsc_refs);
@@ -863,7 +863,7 @@ static void test_rev617_fixes(void)
         hr = IHlink_Navigate(g_hl_link, 0, g_hl_caller_bc, &g_hl_bsc, &g_hl_bc);
         CHECK(hr == S_OK, "H1 BindToStorage fallback Navigate hr=%#lx (claim released after the sync bind)", hr);
         CHECK(g_hl_bsc_start_calls == 1, "H1 BindToStorage fallback reaches the caller's IBindStatusCallback (%d)", g_hl_bsc_start_calls);
-        CHECK(g_hl_onnav_calls == 1, "H1 fallback OnNavigateHlink once (%d)", g_hl_onnav_calls);
+        CHECK(g_hl_onnav_calls == 0, "Win11: BindToStorage fallback does not call OnNavigateHlink directly (%d)", g_hl_onnav_calls);
         if (g_hl_async_bsc) { IBindStatusCallback_Release(g_hl_async_bsc); g_hl_async_bsc = NULL; }
         CHECK(g_hl_bc_refs == 1 && g_hl_bsc_refs == 1, "H1 fallback refs released bc=%ld bsc=%ld", g_hl_bc_refs, g_hl_bsc_refs);
         g_hl_mk_mode = 0;

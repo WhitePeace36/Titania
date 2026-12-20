@@ -2735,7 +2735,47 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res) {
+            if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit(res);
+        }
+        bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
+        bool is_get = (flags & 2u /* DISPATCH_PROPERTYGET */) != 0;
+        auto get_arg_unk = [&](IUnknown **out_u) -> HRESULT {
+            *out_u = nullptr;
+            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT)))
+                return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
+            VARIANT a = dp->rgvarg[0];
+            if (a.vt == (VT_VARIANT | VT_BYREF) && a.pvarVal && tt_mem_readable(a.pvarVal, sizeof(VARIANT))) a = *a.pvarVal;
+            if (a.vt == VT_EMPTY || a.vt == VT_NULL) return S_OK;
+            if (a.vt == VT_DISPATCH) { *out_u = a.pdispVal; return S_OK; }
+            if (a.vt == VT_UNKNOWN) { *out_u = a.punkVal; return S_OK; }
+            return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
+        };
+        auto finish_get = [&](IDispatch *h, HRESULT hr) -> HRESULT {
+            if (hr >= 0) {
+                if (res) { res->vt = VT_DISPATCH; res->pdispVal = h; }
+                else if (h) h->Release();
+            }
+            return hr;
+        };
+        if (id == 0x507 /* DISPID_SAX_XMLREADER_CONTENTHANDLER */) {
+            if (is_put) { IUnknown *u = nullptr; HRESULT hr = get_arg_unk(&u); return hr < 0 ? hr : putref_contentHandler(reinterpret_cast<IVBSAXContentHandler *>(u)); }
+            if (is_get) { IVBSAXContentHandler *h = nullptr; HRESULT hr = get_contentHandler(&h); return finish_get(h, hr); }
+        } else if (id == 0x506 /* DISPID_SAX_XMLREADER_ENTITYRESOLVER */) {
+            if (is_put) { IUnknown *u = nullptr; HRESULT hr = get_arg_unk(&u); return hr < 0 ? hr : putref_entityResolver(reinterpret_cast<IVBSAXEntityResolver *>(u)); }
+            if (is_get) { IVBSAXEntityResolver *h = nullptr; HRESULT hr = get_entityResolver(&h); return finish_get(h, hr); }
+        } else if (id == 0x508 /* DISPID_SAX_XMLREADER_DTDHANDLER */) {
+            if (is_put) { IUnknown *u = nullptr; HRESULT hr = get_arg_unk(&u); return hr < 0 ? hr : putref_dtdHandler(reinterpret_cast<IVBSAXDTDHandler *>(u)); }
+            if (is_get) { IVBSAXDTDHandler *h = nullptr; HRESULT hr = get_dtdHandler(&h); return finish_get(h, hr); }
+        } else if (id == 0x509 /* DISPID_SAX_XMLREADER_ERRORHANDLER */) {
+            if (is_put) { IUnknown *u = nullptr; HRESULT hr = get_arg_unk(&u); return hr < 0 ? hr : putref_errorHandler(reinterpret_cast<IVBSAXErrorHandler *>(u)); }
+            if (is_get) { IVBSAXErrorHandler *h = nullptr; HRESULT hr = get_errorHandler(&h); return finish_get(h, hr); }
+        }
+        return DISP_E_MEMBER_;
+    }
 
     HRESULT WINAPI getFeature(BSTR pFeature, VARIANT_BOOL *pValue) override
     {
@@ -2753,7 +2793,35 @@ public:
     {
         std::u16string p;
         if (!safe_read_wstr(pProp, &p, false) || p.empty()) return E_INVALIDARG_;
-        return sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), pValue);
+        HRESULT hr = sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), pValue);
+        auto ieq_ascii = [](const std::u16string &s, const char *lit) -> bool {
+            size_t i = 0;
+            for (; lit[i]; i++) {
+                if (i >= s.size()) return false;
+                char16_t a = s[i];
+                if (a >= 'A' && a <= 'Z') a = (char16_t)(a + ('a' - 'A'));
+                unsigned char b = (unsigned char)lit[i];
+                if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+                if (a != (char16_t)b) return false;
+            }
+            return i == s.size();
+        };
+        if (hr >= 0 && pValue && pValue->vt == VT_UNKNOWN &&
+            (ieq_ascii(p, "http://xml.org/sax/properties/lexical-handler") ||
+             ieq_ascii(p, "http://xml.org/sax/properties/declaration-handler"))) {
+            if (!pValue->punkVal) {
+                pValue->vt = VT_DISPATCH;
+                pValue->pdispVal = nullptr;
+            } else if (probe_vtable(pValue->punkVal, 3)) {
+                IDispatch *disp = nullptr;
+                if (pValue->punkVal->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)) >= 0 && disp) {
+                    pValue->punkVal->Release();
+                    pValue->vt = VT_DISPATCH;
+                    pValue->pdispVal = disp;
+                }
+            }
+        }
+        return hr;
     }
     HRESULT WINAPI putProperty(BSTR pProp, VARIANT value) override
     {

@@ -1543,7 +1543,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
         OPENSSL_cleanse(buf, sizeof buf);
         r = TRUE;
     }
-    if (tt_debug) TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
+    TT_TRACE("CryptDeriveKey(alg %#x, flags %#x) -> %d\n", a, f, r);
     return r;
 }
 static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)

@@ -374,7 +374,11 @@ public:
         if (hr >= 0) hr = put(s, &version, 2);
         if (hr >= 0) hr = put(s, reserved, 20);
         if (hr < 0) return hr;
-        if (!lossy) return put32(s, 0);
+        /* Win11 CFileMoniker::Save writes the Unicode extent for lossy paths and drive/UNC paths (e.g. "c:\\"). */
+        bool has_drive_or_unc = path.size() >= 2 &&
+            ((path[1] == u':' && ((path[0] >= u'A' && path[0] <= u'Z') || (path[0] >= u'a' && path[0] <= u'z'))) ||
+             (path[0] == u'\\' && path[1] == u'\\'));
+        if (!lossy && !has_drive_or_unc) return put32(s, 0);
         DWORD cb = (DWORD)path.size() * 2;
         WORD key = 3;
         if ((hr = put32(s, cb + 6)) >= 0 && (hr = put32(s, cb)) >= 0 && (hr = put(s, &key, 2)) >= 0) hr = put(s, path.data(), cb);

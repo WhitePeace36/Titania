@@ -311,6 +311,7 @@ int host_connect(int fd, const sockaddr *a, socklen_t n);
 int sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);
 WINAPI void apc_tramp(ULONG_PTR p);
+void complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD bytes, bool file_ex = false);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);

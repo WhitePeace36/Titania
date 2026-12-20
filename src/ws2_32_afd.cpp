@@ -337,6 +337,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     std::vector<tt_object *> arm;   /* own references: the poll may be over, and freed, as soon as it is linked */
     bool wake = false;
     for (ULONG i = 0; i < h.count; i++) { __atomic_add_fetch(&e[i].o->refs, 1, __ATOMIC_ACQ_REL); arm.push_back(e[i].o); }
+    __atomic_store_n(&r->ov.Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
     {
         tt::ScopedLock l(afd_lock);
         p->linked = true;
@@ -579,6 +580,16 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
         now:
             if (!st) { tt_overlapped_complete(o, &q->ov, 0, info, true); err = 0; }
         }
+    }
+    bool sync_handle = o->u.file.sock->sync_io || !o->u.file.overlapped;
+    if (sync_handle && err == 997) {
+        tt_ov_wait_sync(&q->ov);
+        /* Ensure tt_nt_req_complete has finished signaling ev/APC/IOCP before returning synchronously. */
+        while (__atomic_load_n(&q->refs, __ATOMIC_ACQUIRE) > 1) sched_yield();
+        st = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
+        *res = tt_nt_req_end(q, st == 0, 0, st);
+        tt_set_last_error(saved);
+        return true;
     }
     *res = tt_nt_req_end(q, err == 0, err, st);
     tt_set_last_error(saved);
