@@ -939,6 +939,8 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
+    uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
+    if (limit >= lo && limit <= hi && page >= limit) return 0;
     if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) {
         *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
         __atomic_store_n(&t->stack_limit, (void *)page, __ATOMIC_RELEASE);
@@ -3934,12 +3936,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     return true;
                 };
 #endif
-#ifdef __x86_64__
-                uintptr_t mm_lo = (tt_main_module && tt_main_module->base && tt_main_module->size) ? (uintptr_t)tt_main_module->base : 0;
-                uintptr_t mm_hi = mm_lo ? mm_lo + tt_main_module->size : 0;
-                uintptr_t bo4_test_g = 0;
-#endif
-                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget, int max_depth, uintptr_t *cap_test_g = nullptr) {
+                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget, int max_depth) {
                     uintptr_t visited[256];
                     int nvis = 0;
                     int used_hops = 0;
@@ -3993,18 +3990,8 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                     stop_kind = VP_DEC_UNK;
                                     break;
                                 }
-                                const uint8_t *ib = blk + pos;
                                 pos += ilen;
                                 uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
-#ifdef __x86_64__
-                                if (cap_test_g && !*cap_test_g && mm_lo && ilen == 7u &&
-                                    (ib[0] == 0x48u || ib[0] == 0x4Cu) && ib[1] == 0x85u && (ib[2] & 0xC7u) == 0x05u && fall) {
-                                    uintptr_t g = fall + (uintptr_t)(intptr_t)(int32_t)tt_rd32_le(ib + 3);
-                                    if (g >= mm_lo && g < mm_hi) *cap_test_g = g;
-                                }
-#else
-                                (void)ib;
-#endif
 #ifdef __x86_64__
                                 if (d.has_rip && nrip < 4 && fall) {
                                     uintptr_t raddr = fall + (uintptr_t)(intptr_t)d.rip_disp;
@@ -4108,68 +4095,8 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 for (int s = 0; s < ndist; s++) {
                     char tag[32];
                     snprintf(tag, sizeof tag, "vp sleep-chain[%d]", s);
-#ifdef __x86_64__
-                    run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 24, s == 0 ? 96 : 48, s == 0 ? 6 : 5, s == 0 ? &bo4_test_g : nullptr);
-#else
                     run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 24, s == 0 ? 96 : 48, s == 0 ? 6 : 5);
-#endif
                 }
-#ifdef __x86_64__
-                static uintptr_t bo4_last_g;
-                if (bo4_test_g && mm_lo && __atomic_exchange_n(&bo4_last_g, bo4_test_g, __ATOMIC_ACQ_REL) != bo4_test_g) {
-                    uintptr_t sites[64];
-                    int nsites = 0;
-                    if (uint8_t *cbuf = (uint8_t *)malloc(65536u + 8u)) {
-                        for (uintptr_t a = mm_lo; a < mm_hi && nsites < 64; ) {
-                            MEMORY_BASIC_INFORMATION mbi = {};
-                            DWORD err = 0;
-                            if (!tt_virtual_query((const void *)a, &mbi, sizeof mbi, &err) || !mbi.RegionSize) break;
-                            uintptr_t rend = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-                            if (rend <= a) break;
-                            if (rend > mm_hi) rend = mm_hi;
-                            if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x101u)) {
-                                for (uintptr_t p = a; p < rend && nsites < 64; ) {
-                                    size_t n = (rend - p > 65536u) ? 65536u : (size_t)(rend - p);
-                                    size_t extra = (rend - p > n) ? ((rend - p - n < 6u) ? (size_t)(rend - p - n) : 6u) : 0u;
-                                    struct iovec lv = { cbuf, n + extra }, rv = { (void *)p, n + extra };
-                                    ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-                                    if (got >= 7) {
-                                        size_t lim = (size_t)got - 6u;
-                                        if (lim > n) lim = n;
-                                        for (size_t i = 0; i < lim && nsites < 64; i++) {
-                                            if ((cbuf[i] == 0x48u || cbuf[i] == 0x4Cu) &&
-                                                (cbuf[i + 1] == 0x8Bu || cbuf[i + 1] == 0x89u || cbuf[i + 1] == 0x8Du ||
-                                                 cbuf[i + 1] == 0x09u || cbuf[i + 1] == 0x0Bu || cbuf[i + 1] == 0x31u || cbuf[i + 1] == 0x33u) &&
-                                                (cbuf[i + 2] & 0xC7u) == 0x05u) {
-                                                uintptr_t site = p + i;
-                                                if ((site + 7u) + (uintptr_t)(intptr_t)(int32_t)tt_rd32_le(cbuf + i + 3) == bo4_test_g)
-                                                    sites[nsites++] = site;
-                                            }
-                                        }
-                                    }
-                                    p += n;
-                                }
-                            }
-                            a = rend;
-                        }
-                        free(cbuf);
-                    }
-                    tt_log("  vp sleep-g-scan G=0x%lx (RVA +0x%lx): %d loads in main\n",
-                           (unsigned long)bo4_test_g, (unsigned long)(bo4_test_g - mm_lo), nsites);
-                    for (int idx = 0; idx < nsites; idx++) {
-                        unsigned char pre[64];
-                        uintptr_t pbase = 0;
-                        size_t pg = read_code_window(sites[idx], 64u, 0u, pre, sizeof pre, &pbase);
-                        char lhex[sizeof pre * 2 + 1], ltag[40];
-                        for (size_t k = 0; k < pg; k++) { lhex[k * 2] = hx[pre[k] >> 4]; lhex[k * 2 + 1] = hx[pre[k] & 0xF]; }
-                        lhex[pg * 2] = '\0';
-                        tt_log("  vp sleep-g-load[%d] RVA +0x%lx (0x%lx) [-0x%zx..+0]: %s\n",
-                               idx, (unsigned long)(sites[idx] - mm_lo), (unsigned long)sites[idx], pg, lhex);
-                        snprintf(ltag, sizeof ltag, "vp sleep-g-load[%d]", idx);
-                        run_bfs(ltag, sites[idx], 8, 24, 3);
-                    }
-                }
-#endif
                 if (have_enumwin)
                     run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 48, 160, 8);
             }

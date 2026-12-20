@@ -954,6 +954,59 @@ static CDECL BOOL tt__IsExceptionObjectToBeDestroyed(const void *obj)
 /* the active catch frame list programs maintain through these: kept as a no-op chain */
 struct frame_info_ { void *object; frame_info_ *next; };
 static __thread frame_info_ *frame_chain;
+struct cxx_eh_fiber_state {
+    catch_entry *cstack;
+    int cdepth;
+    CrtEhTls64 eh_tls;
+    translator_mark tmark;
+    unwind_mark umarks[8];
+    unsigned umark_n;
+    frame_info_ *frame_chain;
+};
+extern "C" void *tt_cxx_eh_fiber_swap(void *to_raw)
+{
+    cxx_eh_fiber_state cur = {};
+    cur.cstack = cstack;
+    cur.cdepth = cdepth;
+    cur.eh_tls = eh_tls;
+    cur.tmark = tmark;
+    memcpy(cur.umarks, umarks, sizeof umarks);
+    cur.umark_n = umark_n;
+    cur.frame_chain = frame_chain;
+    if (auto *slot = (cxx_eh_fiber_state *)to_raw) {
+        cstack = slot->cstack;
+        cdepth = slot->cdepth;
+        eh_tls = slot->eh_tls;
+        tmark = slot->tmark;
+        memcpy(umarks, slot->umarks, sizeof umarks);
+        umark_n = slot->umark_n;
+        frame_chain = slot->frame_chain;
+        *slot = cur;
+        pthread_setspecific(cstack_key, cstack);
+        return slot;
+    }
+    auto *slot = (cxx_eh_fiber_state *)calloc(1, sizeof(cxx_eh_fiber_state));
+    if (slot) *slot = cur;
+    cstack = nullptr;
+    cdepth = 0;
+    memset(&eh_tls, 0, sizeof eh_tls);
+    tmark = {};
+    memset(umarks, 0, sizeof umarks);
+    umark_n = 0;
+    frame_chain = nullptr;
+    pthread_setspecific(cstack_key, cstack);
+    return slot;
+}
+extern "C" void tt_cxx_eh_fiber_free(void *raw)
+{
+    auto *s = (cxx_eh_fiber_state *)raw;
+    if (!s) return;
+    if (s->cstack) {
+        tt_vm_unhide_range(s->cstack, MAX_CATCH * sizeof(catch_entry));
+        munmap(s->cstack, MAX_CATCH * sizeof(catch_entry));
+    }
+    free(s);
+}
 static CDECL frame_info_ *tt__CreateFrameInfo(frame_info_ *fi, void *obj) { fi->object = obj; fi->next = frame_chain; frame_chain = fi; return fi; }
 static CDECL void tt__FindAndUnlinkFrame(frame_info_ *fi)
 {

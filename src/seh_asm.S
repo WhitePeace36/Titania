@@ -346,6 +346,64 @@ SELF_CTX_ENTRY tt_NtSetContextThread, tt_nt_set_context_entry
 SELF_CTX_ENTRY tt_GetThreadContext, tt_get_thread_context_entry
 SELF_CTX_ENTRY tt_SetThreadContext, tt_set_thread_context_entry
 
+/* Save all 16 caller GP regs before any C++ prologue into CONTEXT at 0x30(%rsp); keeps %rcx, %rdx intact,
+ * passes &CONTEXT in %r8 and caller %rbp in %r9 (ms_abi). */
+.macro NT_CONT_PROLOGUE
+    .cfi_startproc
+    pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
+    movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp
+    movq %rax, 0x30+0x78(%rsp)
+    movq %rcx, 0x30+0x80(%rsp)
+    movq %rdx, 0x30+0x88(%rsp)
+    movq %rbx, 0x30+0x90(%rsp)
+    movq %rsi, 0x30+0xa8(%rsp)
+    movq %rdi, 0x30+0xb0(%rsp)
+    movq %r8,  0x30+0xb8(%rsp)
+    movq %r9,  0x30+0xc0(%rsp)
+    movq %r10, 0x30+0xc8(%rsp)
+    movq %r11, 0x30+0xd0(%rsp)
+    movq %r12, 0x30+0xd8(%rsp)
+    movq %r13, 0x30+0xe0(%rsp)
+    movq %r14, 0x30+0xe8(%rsp)
+    movq %r15, 0x30+0xf0(%rsp)
+    movq (%rbp), %rax
+    movq %rax, 0x30+0xa0(%rsp)
+    leaq 16(%rbp), %rax
+    movq %rax, 0x30+0x98(%rsp)
+    movq 8(%rbp), %rax
+    movq %rax, 0x30+0xf8(%rsp)
+    leaq 0x30(%rsp), %r8
+    movq %rbp, %r9
+.endm
+
+    .globl tt_NtContinue
+    .hidden tt_NtContinue
+    .type tt_NtContinue, @function
+tt_NtContinue:
+    NT_CONT_PROLOGUE
+    call tt_nt_continue_c
+    movq %rbp, %rsp
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+
+    .globl tt_NtContinueEx
+    .type tt_NtContinueEx, @function
+tt_NtContinueEx:
+    NT_CONT_PROLOGUE
+    call tt_nt_continue_ex_c
+    movq %rbp, %rsp
+    popq %rbp
+    .cfi_def_cfa %rsp, 8
+    ret
+    .cfi_endproc
+
 /* void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException
     .type tt_RaiseException, @function
@@ -1356,6 +1414,46 @@ tt_restore_context32:
 /* a CONTEXT on the stack for the stdcall entries below, with room behind it for its CONTEXT_EX and XSTATE (a raise's,
  * tt_xstate_raise: up to 0x460) and the saved ebp at CTX-4 (tt_raise_exception_impl32) */
 #define CTX 0x470
+
+/* Snapshot caller GP regs before any C++ prologue for NtContinue/NtContinueEx (stdcall 2 args = ret $8). */
+.macro NT_CONT32_BODY target
+    pushl %ebp
+    movl %esp, %ebp
+    andl $-16, %esp
+    subl $0x2e0, %esp
+    movl %edi, 0x9c(%esp)
+    movl %esi, 0xa0(%esp)
+    movl %ebx, 0xa4(%esp)
+    movl %edx, 0xa8(%esp)
+    movl %ecx, 0xac(%esp)
+    movl %eax, 0xb0(%esp)
+    movl (%ebp), %eax
+    movl %eax, 0xb4(%esp)
+    movl 4(%ebp), %eax
+    movl %eax, 0xb8(%esp)
+    leal 16(%ebp), %eax
+    movl %eax, 0xc4(%esp)
+    movl %esp, %edx
+    subl $4, %esp                      /* 16-byte align before 3 pushes (12 bytes) */
+    pushl %edx                         /* const CONTEXT *caller_gp */
+    pushl 12(%ebp)                     /* alert / arg */
+    pushl 8(%ebp)                      /* ctx */
+    call \target
+    movl %ebp, %esp
+    popl %ebp
+    ret $8
+.endm
+
+    .globl tt_NtContinue
+    .hidden tt_NtContinue
+    .type tt_NtContinue, @function
+tt_NtContinue:
+    NT_CONT32_BODY tt_nt_continue_c
+
+    .globl tt_NtContinueEx
+    .type tt_NtContinueEx, @function
+tt_NtContinueEx:
+    NT_CONT32_BODY tt_nt_continue_ex_c
 
 /* void WINAPI RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException

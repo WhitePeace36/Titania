@@ -245,11 +245,24 @@ bool tt_loader::is_apiset_name(const char *lname)
                      !strncmp(lname, "api-ms-onecoreuap-", 18) || !strncmp(lname, "ext-ms-net-", 11));
 }
 
-/* a contract name's version suffix "-l<digit>" (not the "-l" of "-libraryloader", "-localization", "-legacy"); bug: the
- * first "-l" was taken, so those sets were "no contract name" */
+/* a contract name's version suffix "-l<major>-<minor>(-<rev>)?$" (not the "-l" of "-libraryloader",
+ * "-localization", "-legacy", and rejecting non-numeric or trailing garbage revisions). */
 static const char *contract_suffix(const char *lname)
 {
-    for (const char *p = lname; (p = strstr(p, "-l")); p++) if (isdigit((unsigned char)p[2])) return p;
+    for (const char *p = lname; (p = strstr(p, "-l")); p++) {
+        if (!isdigit((unsigned char)p[2])) continue;
+        const char *q = p + 2;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q != '-' || !isdigit((unsigned char)q[1])) continue;
+        q++;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q == '-') {
+            q++;
+            if (!isdigit((unsigned char)*q)) continue;
+            while (isdigit((unsigned char)*q)) q++;
+        }
+        if (*q == '\0') return p;
+    }
     return nullptr;
 }
 
@@ -289,11 +302,15 @@ static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_h
         int c = memcmp(en, lname, minlen);
         if (!c) c = (eplen < plen) ? -1 : (eplen > plen) ? 1 : 0;
         if (!c) {
-            if (dash && ed && isdigit((unsigned char)dash[1]) && isdigit((unsigned char)ed[1])) {
+            if (dash && ed) {
+                if (!isdigit((unsigned char)dash[1]) || !isdigit((unsigned char)ed[1]))
+                    return nullptr;
                 char *e1 = nullptr, *e2 = nullptr;
                 unsigned long r_req = strtoul(dash + 1, &e1, 10);
                 unsigned long r_ent = strtoul(ed + 1, &e2, 10);
-                if (e1 && !*e1 && e2 && !*e2 && r_req > r_ent) {
+                if (!e1 || *e1 || !e2 || *e2)
+                    return nullptr;
+                if (r_req > r_ent) {
                     if (rev_too_high) *rev_too_high = true;
                     return nullptr;
                 }

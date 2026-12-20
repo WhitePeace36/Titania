@@ -59,7 +59,7 @@ bool absolute_path(const std::u16string &p)
 static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 {
     if (flags & ~1u) return ST_INVALID_PARAMETER;
-    if (!tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h; }))
+    if (!tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0); }))
         return ST_DLL_NOT_FOUND;
     API(gmh, "kernel32", GetModuleHandleExW, BOOL (WINAPI *GetModuleHandleExW_t)(DWORD, const void *, HMODULE *));
     KeepLastError keep;
@@ -76,7 +76,7 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     void *base = tt_loader::module_base_by_addr(addr);
     if (!base) return ST_DLL_NOT_FOUND;
     LDR_DATA_TABLE_ENTRY *ldr = tt::with_module_by_addr(base, [](tt_module *m) {
-        return m ? m->ldr : nullptr;
+        return (m && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) ? m->ldr : nullptr;
     });
     if (!ldr) return ST_DLL_NOT_FOUND;
     *out = ldr;
@@ -224,7 +224,7 @@ static WINAPI NTSTATUS tt_LdrSetDllDirectory(const UNICODE_STRING *dir)
     }
     API(sd, "kernel32", SetDllDirectoryW, BOOL (WINAPI *SetDllDirectoryW_t)(const WCHAR *));
     KeepLastError keep;
-    return sd(d.empty() ? NULL : (const WCHAR *)d.c_str()) ? ST_SUCCESS : ST_INVALID_PARAMETER;
+    return sd(dir ? (const WCHAR *)d.c_str() : NULL) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 /* too small: Length is the size needed (with the NUL), STATUS_BUFFER_TOO_SMALL */
 static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
@@ -938,8 +938,8 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
         return true;
     }
     size_t sz = 0;
-    const uint8_t *b = tt::with_module_by_addr(h, [&sz](tt_module *m) -> const uint8_t * {
-        if (!m) return nullptr;
+    const uint8_t *b = tt::with_module_by_addr(h, [h, &sz](tt_module *m) -> const uint8_t * {
+        if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return nullptr;
         sz = m->size;
         return m->base;
     });
@@ -1421,8 +1421,9 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
 
     /* Locate module's on-disk path and probe companion .mui/.mun file */
     std::u16string mod_path;
-    tt::with_module_by_addr(h, [&mod_path](tt_module *m) {
-        if (m && m->win_path) mod_path.assign((const char16_t *)m->win_path);
+    tt::with_module_by_addr(h, [h, &mod_path](tt_module *m) {
+        if (m && m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) && m->win_path)
+            mod_path.assign((const char16_t *)m->win_path);
     });
     if (mod_path.empty()) return ST_MUI_FILE_NOT_FOUND;
 
@@ -1570,7 +1571,7 @@ static WINAPI BOOLEAN tt_LdrInitShimEngineDynamic(void *base_address)
 {
     if (!base_address) return FALSE;
     bool valid = tt::with_module_by_addr(base_address, [base_address](tt_module *m) {
-        return m && m->base == (uint8_t *)base_address;
+        return m && m->base == (uint8_t *)base_address && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
     });
     if (!valid) return FALSE;
     __atomic_store_n(&g_shim_engine_base, base_address, __ATOMIC_RELEASE);
@@ -1642,6 +1643,8 @@ static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dl
     }
     return ST_SUCCESS;
 }
+
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);
 
 static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
     ULONG flags, const UNICODE_STRING *original_name, const UNICODE_STRING *extension,
@@ -1720,14 +1723,27 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         static_assert(sizeof(KEYED_DATA_ASM_META_) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
         static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
         {
-            UNICODE_STRING qs = {};
-            qs.Length = qs.MaximumLength = (USHORT)(query.size() * 2);
-            qs.Buffer = (WCHAR *)query.c_str();
-            ACTCTX_SECTION_KEYED_DATA_ kd = {};
-            kd.cbSize = sizeof(kd);
-            if (tt_rtl_find_actctx_section_string_internal(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &qs, &kd) == ST_SUCCESS) {
-                /* Active ActCtx matched the DLL name */
-                redirected = query;
+            char *q8 = tt_w2u((const WCHAR *)query.c_str(), -1);
+            char unix_out[4096];
+            if (q8 && tt_sxs_find_dll(nullptr, q8, unix_out, sizeof unix_out)) {
+                if (char *wp = tt_unix_to_win(unix_out)) {
+                    if (WCHAR *ww = tt_u2w(wp, -1)) {
+                        redirected.assign((const char16_t *)ww);
+                        free(ww);
+                    }
+                    free(wp);
+                }
+            }
+            free(q8);
+            if (redirected.empty()) {
+                UNICODE_STRING qs = {};
+                qs.Length = qs.MaximumLength = (USHORT)(query.size() * 2);
+                qs.Buffer = (WCHAR *)query.c_str();
+                ACTCTX_SECTION_KEYED_DATA_ kd = {};
+                kd.cbSize = sizeof(kd);
+                if (tt_rtl_find_actctx_section_string_internal(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &qs, &kd) == ST_SUCCESS) {
+                    redirected = query;
+                }
             }
         }
     }
@@ -1945,7 +1961,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByMapping(void *base_addr, HMODULE *dll
     LDR_DATA_TABLE_ENTRY *ent = nullptr;
     NTSTATUS st = tt_LdrFindEntryForAddress(base_addr, &ent);
     if (st) return st;
-    if (ent && ent->DllBase) {
+    if (ent && ent->DllBase && ent->DllBase == base_addr) {
         *dll_handle = (HMODULE)ent->DllBase;
         return ST_SUCCESS;
     }
@@ -1992,8 +2008,9 @@ static WINAPI NTSTATUS tt_LdrHotPatchNotify(ULONG flags, void *info)
 static WINAPI BOOLEAN tt_LdrIsModuleSxsRedirected(HMODULE dll_handle)
 {
     LDR_DATA_TABLE_ENTRY *ent = nullptr;
-    if (!dll_handle || tt_LdrFindEntryForAddress(dll_handle, &ent) != ST_SUCCESS) return FALSE;
-    return FALSE;
+    if (!dll_handle || tt_LdrFindEntryForAddress(dll_handle, &ent) != ST_SUCCESS || !ent || ent->DllBase != (void *)dll_handle)
+        return FALSE;
+    return (__atomic_load_n(&ent->Flags, __ATOMIC_ACQUIRE) & 0x10000000u /* LDRP_REDIRECTED */) ? TRUE : FALSE;
 }
 
 static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_key, BOOLEAN wow64, HANDLE *out_key)
@@ -2022,10 +2039,10 @@ static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_k
 static WINAPI NTSTATUS tt_LdrProcessInitializationComplete(void) { return ST_SUCCESS; }
 
 static WINAPI void *tt_LdrProcessRelocationBlockEx(ULONG machine, void *va, ULONG size_of_block,
-                                                   USHORT *next_offset, LONG_PTR diff)
+                                                   USHORT *next_offset, LONGLONG diff)
 {
     (void)machine;
-    return tt_LdrProcessRelocationBlock(va, size_of_block, next_offset, diff);
+    return tt_LdrProcessRelocationBlock(va, size_of_block, next_offset, (LONG_PTR)diff);
 }
 
 static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptionsEx(const UNICODE_STRING *sub_key, const WCHAR *val_name,
@@ -2101,10 +2118,46 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
 
 static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const char *target_dll, ULONG flags)
 {
-    (void)target_dll; (void)flags;
-    if (!parent_base) return ST_INVALID_PARAMETER;
+    if (!parent_base || flags) return ST_INVALID_PARAMETER;
+    if (target_dll) {
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen(target_dll, 4096, &slen)) return ST_ACCESS_VIOLATION;
+    }
     SIZE_T sz = 0;
     if (!pe_get_image_info(parent_base, &sz, nullptr, nullptr)) return ST_INVALID_IMAGE_FORMAT;
+    const uint8_t *base = (const uint8_t *)parent_base;
+    uint32_t lfanew = 0;
+    if (!tt_peek_u32(base + 0x3C, &lfanew) || lfanew >= sz || sz - lfanew <= 24u) return ST_INVALID_IMAGE_FORMAT;
+    uint16_t magic = 0;
+    if (!tt_peek_u16(base + lfanew + 24u, &magic) || magic != (TT_64 ? 0x20Bu : 0x10Bu)) return ST_INVALID_IMAGE_FORMAT;
+    size_t dd_off = (size_t)lfanew + 24u + (TT_64 ? 112u : 96u) + 13u * 8u; /* IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT */
+    if (dd_off > sz || sz - dd_off < 8u) return ST_SUCCESS;
+    uint32_t dir_rva = 0, dir_sz = 0;
+    if (!tt_peek_u32(base + dd_off, &dir_rva) || !tt_peek_u32(base + dd_off + 4u, &dir_sz)) return ST_SUCCESS;
+    if (!dir_rva || dir_sz < 32u || dir_rva >= sz || sz - dir_rva < 32u) return ST_SUCCESS;
+    struct delay_desc_ { DWORD attrs, dll_name, module_handle, iat, int_, bound_iat, unload_iat, timestamp; };
+    API(resolve_api, "kernel32", ResolveDelayLoadedAPI,
+        void *(WINAPI *ResolveDelayLoadedAPI_t)(void *, const void *, void *, void *, void **, ULONG));
+    if (!resolve_api) return ST_SUCCESS;
+    for (size_t off = dir_rva; off + sizeof(delay_desc_) <= sz && off - dir_rva < dir_sz; off += sizeof(delay_desc_)) {
+        delay_desc_ d = {};
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_val((const delay_desc_ *)(base + off), &d, &pst)) break;
+        if (!d.dll_name || !d.iat || !d.int_) break;
+        if (d.dll_name >= sz || d.iat >= sz || d.int_ >= sz) continue;
+        const char *dname = (const char *)(base + d.dll_name);
+        size_t dlen = 0;
+        if (!tt_safe_cstrnlen(dname, 4096, &dlen)) continue;
+        if (target_dll && strcasecmp(dname, target_dll) != 0) continue;
+        for (size_t k = 0; ; k++) {
+            size_t int_pos = (size_t)d.int_ + k * sizeof(ULONG_PTR);
+            size_t iat_pos = (size_t)d.iat + k * sizeof(void *);
+            if (int_pos + sizeof(ULONG_PTR) > sz || iat_pos + sizeof(void *) > sz) break;
+            ULONG_PTR val = 0;
+            if (!tt_probe_read_val((const ULONG_PTR *)(base + int_pos), &val, &pst) || !val) break;
+            resolve_api((void *)parent_base, base + off, nullptr, nullptr, (void **)(base + iat_pos), 0);
+        }
+    }
     return ST_SUCCESS;
 }
 

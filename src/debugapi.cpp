@@ -658,10 +658,11 @@ bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3
         for (DWORD i = 0; i < m.exc_nparams; i++) m.exc_info[i] = rec->ExceptionInformation[i];
     }
     if (int3) set_pc(ctx, get_pc(ctx) + 1);   /* the debugger sees the instruction after the int3, as on Windows */
+    uint64_t expected_pc = int3 ? get_pc(ctx) : 0;
     uint32_t st = send_event(&m, ctx);
     if (m.code == 8) return st != DBG_EXCEPTION_NOT_HANDLED_;
     if (st == DBG_CONTINUE_ || st == DBG_EXCEPTION_HANDLED_) return true;
-    if (int3) set_pc(ctx, get_pc(ctx) - 1);
+    if (int3 && get_pc(ctx) == expected_pc) set_pc(ctx, expected_pc - 1);
     return false;
 }
 void tt_dbg_thread_start(tt_thread *t)
@@ -2183,6 +2184,7 @@ int dr_open(pid_t tid, uint64_t addr, unsigned rw, unsigned len, int idx)
     return (int)syscall(SYS_perf_event_open, &a, tid, -1, -1, 8 /* PERF_FLAG_FD_CLOEXEC */);
 }
 }
+static pthread_mutex_t dr_lock = PTHREAD_MUTEX_INITIALIZER;
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
@@ -2194,12 +2196,14 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
     uint32_t dr7 = (uint32_t)c->Dr7 & ~0xFC00u;
     uint32_t dr6 = (uint32_t)c->Dr6 & 0xF00Fu;
     if (!(dr7 & 0x55u)) { dr7 = 0; dr6 = 0; }
+    tt::ScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) {
         bool on = (dr7 >> (2 * i)) & 1;
         unsigned rw = (dr7 >> (16 + 4 * i)) & 3, len = (dr7 >> (18 + 4 * i)) & 3;
-        uint32_t old7 = t->dr7;
+        uint32_t old7 = __atomic_load_n(&t->dr7, __ATOMIC_RELAXED);
         bool was = (old7 >> (2 * i)) & 1;
-        bool same = was == on && t->dr[i] == dr[i] && ((old7 >> (16 + 4 * i)) & 15) == ((dr7 >> (16 + 4 * i)) & 15);
+        bool same = was == on && __atomic_load_n(&t->dr[i], __ATOMIC_RELAXED) == dr[i] &&
+                    ((old7 >> (16 + 4 * i)) & 15) == ((dr7 >> (16 + 4 * i)) & 15);
         if (same && (!on || __atomic_load_n(&t->dr_fd1[i], __ATOMIC_ACQUIRE))) continue;
         /* the descriptors change hands atomically: the thread itself (tt_dr_restore) and a SetThreadContext of
          * another one may race; each is closed once (bug: twice, the second time someone else's; review 157 L7) */
@@ -2210,15 +2214,20 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
             else { static int said; if (!said++) tt_log("hardware breakpoints: perf_event_open refused (%s): Dr0-3 are kept but never hit\n", strerror(errno)); }
         }
     }
-    for (int i = 0; i < 4; i++) t->dr[i] = dr[i];
-    t->dr7 = dr7;
-    t->dr6 = dr6;
+    for (int i = 0; i < 4; i++) __atomic_store_n(&t->dr[i], dr[i], __ATOMIC_RELEASE);
+    __atomic_store_n(&t->dr6, dr6, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->dr7, dr7, __ATOMIC_RELEASE);
 }
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {
-    c->Dr0 = t->dr[0]; c->Dr1 = t->dr[1]; c->Dr2 = t->dr[2]; c->Dr3 = t->dr[3];
-    if (t->dr7 & 0x55u) {
-        c->Dr6 = t->dr6; c->Dr7 = t->dr7;
+    uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+    c->Dr0 = __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED);
+    c->Dr1 = __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED);
+    c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
+    c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
+    if (dr7 & 0x55u) {
+        c->Dr6 = __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
+        c->Dr7 = dr7;
     } else {
         c->Dr6 = 0; c->Dr7 = 0;
     }
@@ -2232,8 +2241,10 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
 }
 void tt_dr_clear(tt_thread *t)
 {
+    tt::ScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
-    t->dr7 = 0;
+    __atomic_store_n(&t->dr7, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->dr6, 0u, __ATOMIC_RELEASE);
 }
 /* the signal handler (async-signal-safe): a single step or a breakpoint hit, Dr6 says which (B0-B3, BS) */
 void tt_dr_trap(CONTEXT *c, const void *siginfo)
@@ -2270,7 +2281,17 @@ void tt_dr_restore(const CONTEXT *c)
 {
     if (!tt_thread_has_teb()) return;   /* (the callers test CONTEXT_DEBUG_REGISTERS inline) */
     tt_thread *t = tt_current();
-    if (c->Dr7 == t->dr7 && c->Dr0 == t->dr[0] && c->Dr1 == t->dr[1] && c->Dr2 == t->dr[2] && c->Dr3 == t->dr[3]) return;
+    uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+    uint32_t want6 = (dr7 & 0x55u) ? ((uint32_t)c->Dr6 & 0xF00Fu) : 0u;
+    if (c->Dr7 == dr7 &&
+        c->Dr0 == __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED) &&
+        c->Dr1 == __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED) &&
+        c->Dr2 == __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED) &&
+        c->Dr3 == __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED)) {
+        if (want6 != __atomic_load_n(&t->dr6, __ATOMIC_RELAXED))
+            __atomic_store_n(&t->dr6, want6, __ATOMIC_RELEASE);
+        return;
+    }
     tt_dr_set(t, c);
 }
 

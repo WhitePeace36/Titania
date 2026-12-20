@@ -140,8 +140,8 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         tt_module *loaded = find_live_module_by_name_locked(name);
         if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
-    char *path = tt_win_to_unix(name);
-    if (bare && (!path || access(path, R_OK) != 0)) {
+    char *path = NULL;
+    if (bare) {
         char found[4096];
         bool ok = false;
         {
@@ -155,7 +155,9 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             }
             load_flags = prev_flags;
         }
-        if (ok) { free(path); path = strdup(found); }
+        if (ok) path = strdup(found);
+    } else {
+        path = tt_win_to_unix(name);
     }
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     {
@@ -495,6 +497,7 @@ void tt_loader::module_free(tt_module *m)
 
 /* after the detach: the module leaves the lists, gives back its TLS slot and is unmapped, then releases what it held
  * outside its unit (the members are going too, possibly freed already) */
+extern "C" void tt_sxs_module_unloaded(const void *base);
 static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 {
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
@@ -527,6 +530,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
      * share hold for MEM_IMAGE), and never double-unmap an already-unmapped image or touch unrelated
      * MEM_PRIVATE allocations. */
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
+    tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
     if (c.ldr) tt_heap_free(c.ldr->DdagNode);
@@ -558,7 +562,7 @@ static void unload_module(tt_module *m)
  * the rest is a garbage cycle and unloads as one unit. */
 static bool collectable(const tt_module *m)   /* not while a load still initialises it (Windows: a node ready to run) */
 {
-    return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching && (m->initialized || m->init_failed);
+    return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
 static void collect_cycle(tt_module *m)
 {
@@ -754,10 +758,18 @@ static bool is_known_core_dll(const char *lname)
     return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
            !strcmp(lname, "msvcrt") || !strcmp(lname, "advapi32");
 }
+static inline HMODULE peb_image_base(void)
+{
+    if (tt_thread_has_teb()) {
+        uint8_t *peb = *(uint8_t *volatile *)(tt_teb() + TEB_Peb);
+        if (peb) return *(HMODULE volatile *)(peb + PEB_ImageBaseAddress);
+    }
+    return tt_main_module ? (HMODULE)tt_main_module->base : NULL;
+}
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL, const char *api = NULL)
 {
     if (!name) {
-        HMODULE h = (HMODULE)tt_main_module->base;
+        HMODULE h = peb_image_base();
         if (__builtin_expect(tt_trace_syscalls && caller, 0))
             trace_gmh(api ? api : "GetModuleHandle", NULL, h, caller);
         return h;
@@ -816,7 +828,7 @@ static WINAPI __attribute__((no_stack_protector)) HMODULE tt_GetModuleHandleW(LP
     /* read at entry: GCC splits the named path into a .part function whose return address is this one */
     const void *ra = __builtin_return_address(0);
     if (__builtin_expect(!name, 1)) {
-        HMODULE h = (HMODULE)tt_main_module->base;
+        HMODULE h = peb_image_base();
         if (__builtin_expect(tt_trace_syscalls, 0))
             trace_gmh("GetModuleHandleW", NULL, h, ra);
         return h;
@@ -848,15 +860,19 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
         u8 = wide ? tt_w2u((const WCHAR *)name, (int)slen) : tt_a2u((const char *)name, (int)slen, tt_acp);
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
+    bool null_name = !(flags & 4 /* FROM_ADDRESS */) && !name;
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
                                                : u8_GetModuleHandle(u8);
     /* checked again where FreeLibrary cannot unload it in between: a plain lookup (UNCHANGED_REFCOUNT) in a module
      * list read section, so it never waits for a DllMain running on another thread; a pin or reference under the
-     * loader lock, which orders reference counts with FreeLibrary */
+     * loader lock, which orders reference counts with FreeLibrary. For NULL module name, Win11 reads live
+     * PEB->ImageBaseAddress directly even if guest code wrote a canary there. */
     if (h && (flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
-        tt::ModListRead rd;
-        tt_module *m = tt::find_module_by_addr_locked(h);
-        if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) h = NULL;
+        if (!null_name) {
+            tt::ModListRead rd;
+            tt_module *m = tt::find_module_by_addr_locked(h);
+            if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) h = NULL;
+        }
     } else if (h) {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
@@ -864,7 +880,7 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
             tt_module_sync_loadcount(m);
-        } else {
+        } else if (!null_name) {
             h = NULL;
         }
     }
@@ -898,7 +914,7 @@ static WINAPI __attribute__((no_stack_protector)) HMODULE tt_GetModuleHandleA(LP
 {
     const void *ra = __builtin_return_address(0);
     if (__builtin_expect(!name, 1)) {
-        HMODULE h = (HMODULE)tt_main_module->base;
+        HMODULE h = peb_image_base();
         if (__builtin_expect(tt_trace_syscalls, 0))
             trace_gmh("GetModuleHandleA", NULL, h, ra);
         return h;
@@ -1142,7 +1158,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         found = perm != nullptr;
     } else {
         tt::with_module_by_addr(h, [&](tt_module *m) {
-            if (!m) return;
+            if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return;
             found = true;
             if (m->builtin || m == tt_main_module) { perm = m; return; }
             size_t nlen = 0;
@@ -1244,7 +1260,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     } else {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (!m) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
+        if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
         memcpy(mod_name, m->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
@@ -1367,7 +1383,7 @@ static inline bool wine_name(const char *n)   /* inline: no SysV call on the hot
 bool tt_is_wine_name(const char *n) { return (uintptr_t)n >> 16 && wine_name(n); }
 static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only the builtins have them */
 {
-    bool is_builtin = h ? tt::with_module_by_addr(h, [](tt_module *m) { return m && m->builtin; })
+    bool is_builtin = h ? tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h && m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0; })
                         : (tt_main_module && tt_main_module->builtin);
     if (!is_builtin) return false;
     return ctx ? !wine_name_allowed_stack(ctx) : !tt_wine_name_allowed(caller);
@@ -1463,7 +1479,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
     tt_module *m = gpa_last;
-    if (m && (HMODULE)m->base == h) {
+    if (m && (HMODULE)m->base == h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
         builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
         if (x) {
             uintptr_t v = (uintptr_t)name;
@@ -1528,12 +1544,28 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
 #endif
     return (void *)delay_failed_proc;
 }
+static pthread_mutex_t delay_iat_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool write_delay_thunk(void **thunk, void *val)
+{
+    tt::ScopedLock l(delay_iat_lock);
+    if (tt_mem_writable(thunk, sizeof(*thunk))) {
+        __atomic_store_n(thunk, val, __ATOMIC_RELEASE);
+        return true;
+    }
+    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
+    auto vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
+    DWORD old_prot = 0, tmp = 0;
+    if (!vp || !vp(thunk, sizeof(*thunk), 0x04 /* PAGE_READWRITE */, &old_prot)) return false;
+    __atomic_store_n(thunk, val, __ATOMIC_RELEASE);
+    vp(thunk, sizeof(*thunk), old_prot, &tmp);
+    return true;
+}
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
 {
     if (!base || !d || !thunk || flags) return nullptr;
     delay_desc desc{};
     NTSTATUS pst = 0;
-    if (!tt_probe_read_val(d, &desc, &pst) || !tt_probe_write_range(thunk, sizeof(*thunk), &pst))
+    if (!tt_probe_read_val(d, &desc, &pst) || !tt_probe_read_range(thunk, sizeof(*thunk), &pst))
         return nullptr;
     if (!tt_mem_readable(base, 2)) return nullptr;
     uintptr_t b = (uintptr_t)base;
@@ -1569,18 +1601,25 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
             return nullptr;
         slot = (HMODULE *)slot_addr;
     }
-    HMODULE m = slot ? *slot : nullptr;
+    HMODULE m = slot ? __atomic_load_n(slot, __ATOMIC_ACQUIRE) : nullptr;
     if (!m) {
+        bool from_load = false;
         m = u8_LoadLibrary(info.dll);
-        if (!m) {
-            info.error = ERROR_MOD_NOT_FOUND;
+        if (m) {
+            from_load = true;
+        } else {
+            DWORD le = tt_get_last_error();
+            info.error = le ? le : ERROR_MOD_NOT_FOUND;
             void *r = dll_hook ? dll_hook(3 /* dliFailLoadLib */, &info) : nullptr;
             if (r) m = (HMODULE)r;
-            else { void *f = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc); *thunk = f; return f; }
+            else { void *f = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc); write_delay_thunk(thunk, f); return f; }
         }
         if (slot) {
-            HMODULE prev = __atomic_exchange_n(slot, m, __ATOMIC_ACQ_REL);
-            if (prev && prev != m) tt_FreeLibrary(m), m = prev;
+            HMODULE expected = nullptr;
+            if (!__atomic_compare_exchange_n(slot, &expected, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (from_load) tt_FreeLibrary(m);
+                m = expected;
+            }
         }
     }
     info.mod = m;
@@ -1588,11 +1627,12 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
      * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46) */
     void *p = tt_is_wine_name(proc) ? (void *)gpa_wine(m, proc, base, nullptr) : (void *)tt_GetProcAddress(m, proc);
     if (!p) {
-        info.error = ERROR_PROC_NOT_FOUND;
+        DWORD le = tt_get_last_error();
+        info.error = le ? le : ERROR_PROC_NOT_FOUND;
         p = dll_hook ? dll_hook(4 /* dliFailGetProc */, &info) : nullptr;
         if (!p) p = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc);
     }
-    *thunk = p;
+    write_delay_thunk(thunk, p);
     return p;
 }
 
@@ -1604,7 +1644,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
      * the caller's buffer is written outside it (a fault there raises an exception) */
     WCHAR *path = NULL;
     auto copy_win_path = [&](tt_module *m) {
-        if (m && m->win_path && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
+        if (m && (!h || m->base == (uint8_t *)h) && m->win_path && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
             size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
             if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
         }
@@ -1744,7 +1784,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 {
     bool found = h && tt::with_module_by_addr(h, [h](tt_module *m) {
-        if (!m || m->base != (uint8_t *)h) return false;
+        if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return false;
         __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
         if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_DONT_CALL_FOR_THREADS, __ATOMIC_RELEASE);
         return true;
@@ -2005,8 +2045,8 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
         if (size) *size = tt_main_module->size;
         return tt_main_module->base;
     }
-    uint8_t *mod_base = tt::with_module_by_addr(h, [size](tt_module *m) -> uint8_t * {
-        if (!m) return NULL;
+    uint8_t *mod_base = tt::with_module_by_addr(h, [h, size](tt_module *m) -> uint8_t * {
+        if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return NULL;
         if (size) *size = m->size;
         return m->base;
     });
@@ -2342,7 +2382,7 @@ static bool res_enum_ln(HMODULE h, DWORD flags)
 {
     if (!flags || (flags & 1u)) return true;
     if ((flags & 2u) && h && !((uintptr_t)h & 3u))
-        return tt::with_module_by_addr(h, [](tt_module *m) { return m && m->builtin; });
+        return tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h && m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0; });
     return false;
 }
 static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p, DWORD flags, WORD lang)

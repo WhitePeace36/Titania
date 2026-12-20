@@ -2121,7 +2121,14 @@ void *tt_heap_realloc(void *p, size_t n, bool zero_new)
     return heap_realloc_status(p, n, zero_new, &e);
 }
 
-static WINAPI HANDLE tt_GetProcessHeap(void) { return (HANDLE)process_heap(); }
+static WINAPI HANDLE tt_GetProcessHeap(void)
+{
+    if (tt_thread_has_teb()) {
+        uint8_t *peb = *(uint8_t *volatile *)(tt_teb() + TEB_Peb);
+        if (peb) return *(HANDLE volatile *)(peb + PEB_ProcessHeap);
+    }
+    return (HANDLE)process_heap();
+}
 static WINAPI HANDLE tt_HeapCreate(DWORD f, SIZE_T i, SIZE_T m) { return xheap_create(f | 0x1000u /* HEAP_CLASS_1 */, i, m); }
 /* Windows (RtlDestroyHeap): the process heap cannot go; another handle that is no heap (one destroyed
  * before, too) fails with ERROR_INVALID_HANDLE. Bug: TRUE for anything */

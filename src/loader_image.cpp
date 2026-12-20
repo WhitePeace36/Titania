@@ -664,11 +664,13 @@ void tt_loader::protect_sections(tt_module *m)
         uint8_t prot = pp[p];
         size_t q = p + 1;
         while (q < npages && pp[q] == prot) q++;
+        uint8_t *start = m->base + (p << 12);
+        size_t len = (q - p) << 12;
         if (prot) {
-            uint8_t *start = m->base + (p << 12);
-            size_t len = (q - p) << 12;
             mprotect(start, len, prot);
             tt_memory_register(start, len, prot_to_win(prot), 0x1000000, m->base);
+        } else {
+            mprotect(start, len, PROT_READ);
         }
         p = q;
     }

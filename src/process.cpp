@@ -1255,9 +1255,9 @@ void tt_thread_initial_context(tt_thread *t, CONTEXT *c) { initial_context(t, c)
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
 #ifdef __x86_64__
-extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
+extern "C" void __attribute__((noreturn)) tt_restore_context_ymm(CONTEXT *ctx, const uint8_t *ymmh);
 #else
-extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
+extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *c, const uint8_t *ymmh);
 #endif
 /* the YMM upper halves a SetThreadContext gave the thread before its start (process_suspend.cpp), at its entry call.
  * shortcut: host code on the way to the entry (tt_call_entry's, thread_start_at's) may still clear them (glibc's
@@ -1267,36 +1267,17 @@ static void start_ymm(tt_thread *t)
     if (t->susp_ymm & 2) tt_ymmh_load(t->susp_ymmh);
     t->susp_ymm = 0;
 }
-static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
+static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c, const uint8_t *ymmh = nullptr)
 {
-    if (c->EFlags & 0x10100u) {
-        alignas(16) CONTEXT sc = *c;
+    alignas(16) CONTEXT sc = *c;
+    sc.ContextFlags &= ~0x40u;   /* stack copy has no CONTEXT_EX/XSTATE behind it */
 #ifdef __x86_64__
-        tt_RtlRestoreContext(&sc, NULL);
+    sc.ContextFlags |= CONTEXT_FULL;
+    tt_restore_context_ymm(&sc, ymmh);
 #else
-        tt_restore_context32_iret(&sc);
+    sc.ContextFlags |= CONTEXT_FULL | CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+    tt_restore_context_self32(&sc, ymmh);
 #endif
-    }
-#ifdef __x86_64__
-    __asm__ volatile("movq %c[sp](%%rax), %%rsp\n    pushq %c[ip](%%rax)\n"
-                     "movq %c[cx](%%rax), %%rcx\n    movq %c[dx](%%rax), %%rdx\n    movq %c[bx](%%rax), %%rbx\n    movq %c[bp](%%rax), %%rbp\n"
-                     "movq %c[si](%%rax), %%rsi\n    movq %c[di](%%rax), %%rdi\n    movq %c[r8](%%rax), %%r8\n    movq %c[r9](%%rax), %%r9\n"
-                     "movq %c[r10](%%rax), %%r10\n    movq %c[r11](%%rax), %%r11\n    movq %c[r12](%%rax), %%r12\n    movq %c[r13](%%rax), %%r13\n"
-                     "movq %c[r14](%%rax), %%r14\n    movq %c[r15](%%rax), %%r15\n    movq %c[ax](%%rax), %%rax\n    ret"
-                     : : "a"(c), [sp] "i"(offsetof(CONTEXT, Rsp)), [ip] "i"(offsetof(CONTEXT, Rip)), [cx] "i"(offsetof(CONTEXT, Rcx)),
-                     [dx] "i"(offsetof(CONTEXT, Rdx)), [bx] "i"(offsetof(CONTEXT, Rbx)), [bp] "i"(offsetof(CONTEXT, Rbp)), [si] "i"(offsetof(CONTEXT, Rsi)),
-                     [di] "i"(offsetof(CONTEXT, Rdi)), [r8] "i"(offsetof(CONTEXT, R8)), [r9] "i"(offsetof(CONTEXT, R9)), [r10] "i"(offsetof(CONTEXT, R10)),
-                     [r11] "i"(offsetof(CONTEXT, R11)), [r12] "i"(offsetof(CONTEXT, R12)), [r13] "i"(offsetof(CONTEXT, R13)), [r14] "i"(offsetof(CONTEXT, R14)),
-                     [r15] "i"(offsetof(CONTEXT, R15)), [ax] "i"(offsetof(CONTEXT, Rax)));
-#else
-    __asm__ volatile("movl %c[sp](%%eax), %%esp\n    pushl %c[ip](%%eax)\n"
-                     "movl %c[cx](%%eax), %%ecx\n    movl %c[dx](%%eax), %%edx\n    movl %c[bx](%%eax), %%ebx\n    movl %c[bp](%%eax), %%ebp\n"
-                     "movl %c[si](%%eax), %%esi\n    movl %c[di](%%eax), %%edi\n    movl %c[ax](%%eax), %%eax\n    ret"
-                     : : "a"(c), [sp] "i"(offsetof(CONTEXT, Esp)), [ip] "i"(offsetof(CONTEXT, Eip)), [cx] "i"(offsetof(CONTEXT, Ecx)),
-                     [dx] "i"(offsetof(CONTEXT, Edx)), [bx] "i"(offsetof(CONTEXT, Ebx)), [bp] "i"(offsetof(CONTEXT, Ebp)), [si] "i"(offsetof(CONTEXT, Esi)),
-                     [di] "i"(offsetof(CONTEXT, Edi)), [ax] "i"(offsetof(CONTEXT, Eax)));
-#endif
-    __builtin_unreachable();
 }
 static inline uint16_t thread_same_teb_flags(const tt_thread *t)
 {
@@ -1613,12 +1594,13 @@ static void *thread_trampoline(void *p)
                     if ((void *)(uintptr_t)ic->Eax != t->win32_start) start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax;
                     arg = (void *)(uintptr_t)ic->Ebx;
 #endif
+                    const uint8_t *ymmh = (t->susp_ymm & 2) ? t->susp_ymmh : nullptr;
+                    t->susp_ymm = 0;
                     if (moved) {
                         /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
                         if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
-                        start_ymm(t);
-                        thread_start_at(ic);
-                    } else if (ic->EFlags & 0x100u) {
+                        thread_start_at(ic, ymmh);
+                    } else {
                         alignas(16) CONTEXT sc = *ic;
 #ifdef __x86_64__
                         *(void **)t->init_sp = (void *)tt_thread_start_ret;
@@ -1626,14 +1608,13 @@ static void *thread_trampoline(void *p)
                         sc.Rsp = (DWORD64)t->init_sp;
                         sc.Rcx = (DWORD64)(uintptr_t)arg;
 #else
-                        uintptr_t sp = t->init_sp - 16;
+                        uintptr_t sp = ((t->init_sp - 16u) & ~(uintptr_t)15u) + 4u;
                         ((void **)sp)[0] = (void *)tt_thread_start_ret;
                         ((void **)sp)[1] = arg;
                         sc.Eip = (DWORD)(uintptr_t)start;
                         sc.Esp = (DWORD)sp;
 #endif
-                        start_ymm(t);
-                        thread_start_at(&sc);
+                        thread_start_at(&sc, ymmh);
                     }
                 }
 #ifdef __x86_64__
@@ -2035,6 +2016,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
 #else
     (void)zero_bits;
+    (void)image_commit;
 #endif
 #ifndef __x86_64__
     if (tt_max_app_address() < 0xFFFEFFFFu) {
@@ -2392,7 +2374,7 @@ static void *win_main_thread(void *p)
             /* a return on the stack it was given ends the thread (Windows has no return address there) */
             if ((uintptr_t)ic->TT_CTX_SP == init_sp) *(void **)init_sp = (void *)tt_thread_start_ret;
             thread_start_at(ic);
-        } else if (ic->EFlags & 0x100u) {
+        } else {
             alignas(16) CONTEXT sc = *ic;
 #ifdef __x86_64__
             *(void **)init_sp = (void *)tt_thread_start_ret;
@@ -2400,7 +2382,7 @@ static void *win_main_thread(void *p)
             sc.Rsp = (DWORD64)init_sp;
             sc.Rcx = (DWORD64)(uintptr_t)entry_arg;
 #else
-            uintptr_t sp = init_sp - 16;
+            uintptr_t sp = ((init_sp - 16u) & ~(uintptr_t)15u) + 4u;
             ((void **)sp)[0] = (void *)tt_thread_start_ret;
             ((void **)sp)[1] = entry_arg;
             sc.Eip = (DWORD)(uintptr_t)entry;

@@ -1547,9 +1547,16 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
 }
-__thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
+__thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
 void tt_nosuspend_leave_slow(void)
 {
+    if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
+        /* Inside SIGSEGV/SIGBUS fault_handler (SIG_SUSPEND is masked in sa_mask): never run
+         * term_deferred_entry() on the signal altstack; queue SIG_SUSPEND to fire right after rt_sigreturn. */
+        tt_suspend_pending = 0;
+        stop_signal((pid_t)syscall(SYS_gettid), true);
+        return;
+    }
     tt_suspend_pending = 0;
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST)) {
@@ -2112,8 +2119,19 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
 /* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp).
  * ymm: a CONTEXT_XSTATE call's YMM upper halves (tt_ymm) */
+#ifdef __x86_64__
+static inline void sync_mxcsr_set(CONTEXT *dst, const CONTEXT *src, DWORD prev_mxcsr, DWORD prev_flt_mxcsr)
+{
+    if (src->MxCsr != prev_mxcsr) dst->FltSave.MxCsr = dst->MxCsr = src->MxCsr;
+    else if (src->FltSave.MxCsr != prev_flt_mxcsr) dst->MxCsr = dst->FltSave.MxCsr = src->FltSave.MxCsr;
+    else dst->FltSave.MxCsr = dst->MxCsr;
+}
+#endif
+extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
 DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
+    /* stopped at a debug event: dbg_ctx already carries its own DRs; do NOT clobber with live t->dr[] */
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && ::tt_dbg_thread_context_ex(t, c, set, ymm)) return 0;
     DWORD err = thread_context_regs(t, c, set, ymm);
     if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
     return err;
@@ -2164,7 +2182,14 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
                 DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0x40) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
+#ifdef __x86_64__
+                DWORD prev_mx = t->init_ctx->MxCsr, prev_fmx = t->init_ctx->FltSave.MxCsr;
+#endif
                 if (sf) tt_context_copy(t->init_ctx, &local, sf);
+#ifdef __x86_64__
+                if ((sf & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+                    sync_mxcsr_set(t->init_ctx, &local, prev_mx, prev_fmx);
+#endif
                 if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
                 t->init_ctx->ContextFlags = all;
             }
@@ -2174,6 +2199,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             if (!set) {
                 extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
                 if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &local, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
+#ifdef __x86_64__
+                if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+#endif
                 c->ContextFlags = f | CONTEXT_ARCH;
             }
             return 0;
@@ -2227,7 +2255,14 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
         DWORD sf = f & ~(DWORD)0x40;
+#ifdef __x86_64__
+        DWORD prev_mx = s->MxCsr, prev_fmx = s->FltSave.MxCsr;
+#endif
         if (sf) tt_context_copy(s, &mine, sf);
+#ifdef __x86_64__
+        if ((sf & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+            sync_mxcsr_set(s, &mine, prev_mx, prev_fmx);
+#endif
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | sf;
         bool ymm_set = f && ymm && ymm->state;
@@ -2241,10 +2276,16 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         mine.ContextFlags = CONTEXT_ARCH | (TT_64 ? 0x1Fu : 0x3Fu);
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &mine, f & ~(DWORD)0x40);
+#ifdef __x86_64__
+        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+#endif
         c->ContextFlags = f | CONTEXT_ARCH;
     }
     return err;
 }
+#ifndef __x86_64__
+extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *ctx, const uint8_t *ymmh);
+#endif
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt_ymm *ymm)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
@@ -2275,13 +2316,13 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
              * the registers. */
             DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
+#ifdef __x86_64__
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
             if (parts & 0x10) tt_dr_set(t, c);
             if ((parts & 0x40) && ymm && ymm->state) {
                 if (self) memcpy(self->ymmh, ymm->h, 256);
                 else tt_ymmh_load(ymm->h);
             }
-#ifdef __x86_64__
             if (regs) {
                 CONTEXT *d = &self->ctx;
                 if (regs & 1) { d->Rip = c->Rip; d->Rsp = c->Rsp; d->EFlags = c->EFlags; d->SegCs = c->SegCs; }
@@ -2291,9 +2332,32 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
                     d->Rbx = c->Rbx; d->Rbp = c->Rbp; d->Rsi = c->Rsi; d->Rdi = c->Rdi;
                     d->R12 = c->R12; d->R13 = c->R13; d->R14 = c->R14; d->R15 = c->R15;
                 }
-                if (regs & 8) { memcpy(&d->FltSave, &c->FltSave, sizeof d->FltSave); d->MxCsr = c->MxCsr; }
+                if (regs & 8) {
+                    DWORD prev_mx = d->MxCsr, prev_fmx = d->FltSave.MxCsr;
+                    memcpy(&d->FltSave, &c->FltSave, sizeof d->FltSave);
+                    d->MxCsr = c->MxCsr;
+                    sync_mxcsr_set(d, c, prev_mx, prev_fmx);
+                }
                 self->apply = 1;
             }
+#else
+            if ((regs & 2u) && !(regs & 1u) && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+            if (parts & 0x10) tt_dr_set(t, c);
+            if (regs & 1u) {
+                extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+                extern void tt_capture_fp_context32(CONTEXT *ctx);
+                alignas(16) CONTEXT sc{};
+                tt_capture_context_self(&sc);
+                tt_capture_fp_context32(&sc);
+                tt_context_copy(&sc, c, CONTEXT_ARCH | regs);
+                sc.ContextFlags = CONTEXT_ARCH | regs | (parts & 0x10u);
+                tt_restore_context_self32(&sc, ((parts & 0x40u) && ymm && ymm->state) ? ymm->h : nullptr);
+            }
+            if (regs & 0x28u) {
+                extern void tt_apply_fp_context32(const CONTEXT *ctx, DWORD regs_mask);
+                tt_apply_fp_context32(c, regs);
+            }
+            if ((parts & 0x40) && ymm && ymm->state) tt_ymmh_load(ymm->h);
 #endif
             return TRUE;
         }
@@ -2312,6 +2376,9 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
 #endif
         }
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
+#ifdef __x86_64__
+        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+#endif
         c->ContextFlags = f | CONTEXT_ARCH;
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
@@ -2480,8 +2547,8 @@ DWORD tt_cached_pid(void)
     return __builtin_expect(p != 0, 1) ? p : cached_pid_slow();
 }
 }
-static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
-static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId); }
+static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
+static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId); }
 static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
 static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
 #ifndef __x86_64__

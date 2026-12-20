@@ -4869,7 +4869,7 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     if (user_dirs)
         for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i]))
             if (real_hit(file_exists_ci(user_dll_dirs[i], fname, out, outsz))) return true;
-    if (set_dir && set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
+    if (set_dir && set_dll_dir && *set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
         char *copy = strdup(tt_dll_path), *save = NULL;
@@ -4903,7 +4903,7 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     if (*sys && take(file_exists_ci(sys, fname, out, outsz))) return true;
     if (system) return last(false);
     if (lf) return last(search_wine_dll(fname, out, outsz));   /* no current directory, no PATH */
-    if (take(file_exists_ci(".", fname, out, outsz))) return true;
+    if (!set_dll_dir && take(file_exists_ci(".", fname, out, outsz))) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
     if (char *path = tt_env_get("PATH")) {
         char *save = NULL;
@@ -5370,9 +5370,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 module_unlink(m);
                 modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
-                for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
+                for (int i = 0; i < m->nfwd_deps; i++) release_and_collect(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
-                for (int i = 0; i < m->nimport_deps; i++) release_module(m->import_deps[i]);   /* (resolve_imports succeeded) */
+                for (int i = 0; i < m->nimport_deps; i++) release_and_collect(m->import_deps[i]);   /* (resolve_imports succeeded) */
                 free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
                 tt_memory_unregister(m->base);
                 tt_vm_unmap(m->base, m->size);
@@ -5444,25 +5444,42 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
  * (one reference) the first time one of m's forwarders names it, released when m unloads. */
 static bool init_module(tt_module *m, void *attach_reserved = nullptr);
-static __thread std::vector<tt_module *> *fwd_sink;   /* active tt_get_proc_address: targets newly loaded by forwarders */
+struct FwdEntry { tt_module *owner; tt_module *target; bool owned_ref; };
+static __thread std::vector<FwdEntry> *fwd_sink;   /* active tt_get_proc_address: targets newly loaded by forwarders */
 struct FwdAttachGuard {
-    std::vector<tt_module *> targets;
-    std::vector<tt_module *> *prev;
+    std::vector<FwdEntry> targets;
+    std::vector<FwdEntry> *prev;
     bool active;
     FwdAttachGuard() : prev(fwd_sink), active(true) { fwd_sink = &targets; }
     ~FwdAttachGuard() { attach(); }
-    void attach()
+    bool attach()
     {
         if (active) { fwd_sink = prev; active = false; }
-        if (targets.empty()) return;
-        std::vector<tt_module *> local;
+        if (targets.empty()) return true;
+        std::vector<FwdEntry> local;
         local.swap(targets);
+        bool ok = true;
         pthread_mutex_lock(&tt_loader_lock);
         loader_mirror_enter();
-        for (tt_module *t : local) init_module(t);
+        for (const FwdEntry &e : local) {
+            if (!init_module(e.target) || e.target->init_failed) ok = false;
+        }
         loader_mirror_leave();
-        for (tt_module *t : local) release_and_collect(t);   /* a DllMain may have dropped the last outside ref on a cycle */
+        for (const FwdEntry &e : local) {
+            if (e.target->init_failed && e.owned_ref && e.owner) {
+                int k = 0;
+                bool removed = false;
+                for (int i = 0; i < e.owner->nfwd_deps; i++) {
+                    if (!removed && e.owner->fwd_deps[i] == e.target) { removed = true; continue; }
+                    e.owner->fwd_deps[k++] = e.owner->fwd_deps[i];
+                }
+                e.owner->nfwd_deps = k;
+                if (removed) release_and_collect(e.target);
+            }
+            release_and_collect(e.target);   /* a DllMain may have dropped the last outside ref on a cycle */
+        }
         pthread_mutex_unlock(&tt_loader_lock);
+        return ok;
     }
 };
 
@@ -5491,18 +5508,18 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             for (int i = 0; !dup && i < owner->nfwd_deps; i++) dup = owner->fwd_deps[i] == t;
             if (dup) {
                 release_module(t);
-                if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back(t); }
+                if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back({ owner, t, false }); }
             } else {
                 tt_module **n = (tt_module **)realloc(owner->fwd_deps, (size_t)(owner->nfwd_deps + 1) * sizeof *n);
                 if (n) {
                     owner->fwd_deps = n; n[owner->nfwd_deps++] = t;
-                    if (fwd_sink) { t->refcount++; fwd_sink->push_back(t); }
+                    if (fwd_sink) { t->refcount++; fwd_sink->push_back({ owner, t, true }); }
                 } else { release_module(t); t = NULL; }
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
             tt_module_sync_loadcount(t);
-            fwd_sink->push_back(t);
+            fwd_sink->push_back({ owner, t, false });
         }
     }
     if (!t) return NULL;
@@ -5514,10 +5531,29 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
-    char dll[128]; const char *dot = strrchr(fwd, '.');
-    if (!dot || depth > 8) return NULL;
-    snprintf(dll, sizeof dll, "%.*s", (int)(dot - fwd), fwd);
-    if (dot[1] == '#') return resolve_forwarder_target(m, dll, NULL, (WORD)atoi(dot + 2), depth);
+    char dll[260]; const char *dot = strrchr(fwd, '.');
+    if (!dot || dot == fwd || depth > 8) return NULL;
+    size_t dlen = (size_t)(dot - fwd);
+    if (dlen >= sizeof dll - 5) return NULL;
+    memcpy(dll, fwd, dlen);
+    dll[dlen] = '\0';
+    /* Dotted forwarder DLL names (e.g. foo.bar.Export) omit ".dll", while search_dll only appends
+     * ".dll" when the base name contains no dot. Append ".dll" unless it already ends in ".dll". */
+    if (strchr(dll, '.') && (dlen < 4 || strcasecmp(dll + dlen - 4, ".dll") != 0)) {
+        memcpy(dll + dlen, ".dll", 5);
+    }
+    if (dot[1] == '#') {
+        const char *p = dot + 2;
+        if (*p < '0' || *p > '9') return NULL;
+        unsigned long ord = 0;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9') return NULL;
+            ord = ord * 10u + (unsigned long)(*p - '0');
+            if (ord > 0xFFFFu) return NULL;
+        }
+        if (!ord) return NULL;
+        return resolve_forwarder_target(m, dll, NULL, (WORD)ord, depth);
+    }
     return resolve_forwarder_target(m, dll, dot + 1, 0, depth);
 }
 
@@ -7212,7 +7248,7 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
     FwdAttachGuard fwd_guard;
     void *p = find_export(m, name, ordinal, 0);
-    fwd_guard.attach();   /* a forwarder loaded its target: DllMain */
+    if (!fwd_guard.attach()) return NULL;   /* a forwarder loaded its target: DllMain failed */
     return p;
 }
 
@@ -7373,7 +7409,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     unsigned repeated = 0;     /* unresolved imports already logged for another module or an earlier load */
     std::vector<tt_module *> loaded_deps;
     auto rollback_deps = [&]() {
-        for (tt_module *dep : loaded_deps) release_module(dep);
+        for (tt_module *dep : loaded_deps) release_and_collect(dep);
     };
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them);
@@ -7512,6 +7548,7 @@ bool tt_loader::tls_register(tt_module *m)
      * while holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
     int nmods = tls_module_count;
     int want_cap = dyn_tls_cap;
+    bool backfill_oom = false;
     for (;;) {
         size_t need_arr = 0;
         std::vector<size_t> need_slot((size_t)nmods, 0);
@@ -7540,7 +7577,7 @@ bool tt_loader::tls_register(tt_module *m)
             if (!a) { oom = true; break; }
             spare_arrs.push_back(a);
         }
-        for (int i = 0; i < nmods; i++) {
+        for (int i = 0; i < nmods && !oom; i++) {
             if (!need_slot[i] || !dyn_tls_modules[i]) continue;
             spare_blks[i].reserve(need_slot[i]);
             for (size_t k = 0; k < need_slot[i]; k++) {
@@ -7552,42 +7589,63 @@ bool tt_loader::tls_register(tt_module *m)
         std::vector<std::pair<tt_thread *, void **>> retired_batch;
         retired_batch.reserve(spare_arrs.size());
         bool more = false;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (!t->tls_blocks || t->tls_count < want_cap) {
-                if (spare_arrs.empty()) { more = true; continue; }
-                void **new_arr = spare_arrs.back();
-                spare_arrs.pop_back();
-                void **old_arr = t->tls_blocks;
-                int old_cnt = t->tls_count;
-                if (old_arr && old_cnt > 0) memcpy(new_arr, old_arr, (size_t)old_cnt * sizeof(void *));
-                for (int i = 0; i < nmods; i++) {
-                    if (!dyn_tls_modules[i] || new_arr[i]) continue;
-                    if (spare_blks[i].empty()) { more = true; continue; }
-                    new_arr[i] = spare_blks[i].back();
-                    spare_blks[i].pop_back();
+        if (!oom) {
+            pthread_mutex_lock(&tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (!t->tls_blocks || t->tls_count < want_cap) {
+                    if (spare_arrs.empty()) { more = true; continue; }
+                    void **new_arr = spare_arrs.back();
+                    spare_arrs.pop_back();
+                    void **old_arr = t->tls_blocks;
+                    int old_cnt = t->tls_count;
+                    if (old_arr && old_cnt > 0) memcpy(new_arr, old_arr, (size_t)old_cnt * sizeof(void *));
+                    for (int i = 0; i < nmods; i++) {
+                        if (!dyn_tls_modules[i] || new_arr[i]) continue;
+                        if (spare_blks[i].empty()) { more = true; continue; }
+                        new_arr[i] = spare_blks[i].back();
+                        spare_blks[i].pop_back();
+                    }
+                    t->tls_blocks = new_arr;
+                    t->tls_count = want_cap;
+                    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                    if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), new_arr, __ATOMIC_RELEASE);
+                    if (old_arr) retired_batch.push_back({ t, old_arr });
+                } else {
+                    for (int i = 0; i < nmods; i++) {
+                        if (!dyn_tls_modules[i] || t->tls_blocks[i]) continue;
+                        if (spare_blks[i].empty()) { more = true; continue; }
+                        __atomic_store_n(&t->tls_blocks[i], spare_blks[i].back(), __ATOMIC_RELEASE);
+                        spare_blks[i].pop_back();
+                    }
+                    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                    if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), t->tls_blocks, __ATOMIC_RELEASE);
                 }
-                t->tls_blocks = new_arr;
-                t->tls_count = want_cap;
-                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-                if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), new_arr, __ATOMIC_RELEASE);
-                if (old_arr) retired_batch.push_back({ t, old_arr });
-            } else {
-                for (int i = 0; i < nmods; i++) {
-                    if (!dyn_tls_modules[i] || t->tls_blocks[i]) continue;
-                    if (spare_blks[i].empty()) { more = true; continue; }
-                    __atomic_store_n(&t->tls_blocks[i], spare_blks[i].back(), __ATOMIC_RELEASE);
-                    spare_blks[i].pop_back();
-                }
-                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-                if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), t->tls_blocks, __ATOMIC_RELEASE);
             }
+            pthread_mutex_unlock(&tt_threads_lock);
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
         for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tt_heap_free(b);
-        if (!more || oom) break;
+        if (oom) { backfill_oom = true; break; }
+        if (!more) break;
+    }
+    if (backfill_oom) {
+        std::vector<void *> rollback_blks;
+        dyn_tls_modules[slot] = NULL;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
+                rollback_blks.push_back(t->tls_blocks[slot]);
+                t->tls_blocks[slot] = NULL;
+            }
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        m->tls_index = -1;
+        m->tls_dir = NULL;
+        if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&tls_lock);
+        for (void *b : rollback_blks) tt_heap_free(b);
+        return false;
     }
     pthread_mutex_unlock(&tls_lock);
     return true;
@@ -7864,6 +7922,12 @@ void tt_loader::loader_mirror_leave(void)
 }
 /* After NtTerminateProcess(NULL, code) / ExitProcess terminates a thread that was holding LdrLockLoaderLock,
  * reset both the underlying recursive mutex and its PEB.LoaderLock mirror so the surviving thread never deadlocks. */
+static std::vector<ULONG_PTR> &ldr_lock_cookies(void)
+{
+    static auto *v = new std::vector<ULONG_PTR>;
+    return *v;
+}
+static ULONG_PTR ldr_cookie_seq;
 void tt_loader_reset_abandoned_lock(void)
 {
     pthread_mutexattr_t a;
@@ -7875,6 +7939,7 @@ void tt_loader_reset_abandoned_lock(void)
     cs.LockCount = -1;
     cs.RecursionCount = 0;
     cs.OwningThread = NULL;
+    ldr_lock_cookies().clear();
 }
 /* Release tt_loader_lock (and unwind active attaching modules, snapshot refs, and PEB.LoaderLock mirror)
  * if the exiting thread still owns it (e.g. ExitThread siglongjmp'd out of DllMain/TLS callback). */
@@ -7904,25 +7969,34 @@ void tt_loader_unlock_for_thread_exit(void)
     cs.RecursionCount = 0;
     cs.OwningThread = NULL;
     cs.LockCount = -1;
+    ldr_lock_cookies().clear();
     while ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me)
         tt_mutex_unlock_plain(&tt_loader_lock);
 }
-/* LdrLockLoaderLock / LdrUnlockLoaderLock: the cookie is the owner's thread id (as Wine); flags 1
- * (RAISE_ON_ERRORS) is accepted, 2 (TRY_ONLY) reports 1 entered / 2 busy */
+static NTSTATUS ldr_lock_fail(ULONG flags, NTSTATUS st)
+{
+    if (flags & 1u /* LDR_LOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS */) {
+        typedef void (WINAPI *raise_st_t)(NTSTATUS);
+        if (auto fn = (raise_st_t)tt_builtin_lookup("ntdll", "RtlRaiseStatus")) fn(st);
+    }
+    return st;
+}
+/* LdrLockLoaderLock / LdrUnlockLoaderLock: unique per-acquisition cookies prevent unlocking outer DllMain
+ * locks; flags 1 (RAISE_ON_ERRORS) raises via RtlRaiseStatus, 2 (TRY_ONLY) reports 1 entered / 2 busy. */
 static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR *cookie)
 {
     NTSTATUS pst = 0;
     if (disp) {
-        if (!tt_probe_write_range(disp, sizeof *disp, &pst)) return pst;
+        if (!tt_probe_write_range(disp, sizeof *disp, &pst)) return ldr_lock_fail(flags, pst);
         *disp = 0;
     }
     if (cookie) {
-        if (!tt_probe_write_range(cookie, sizeof *cookie, &pst)) return pst;
+        if (!tt_probe_write_range(cookie, sizeof *cookie, &pst)) return ldr_lock_fail(flags, pst);
         *cookie = 0;
     }
-    if (flags & ~3u) return (NTSTATUS)0xC00000EF;              /* STATUS_INVALID_PARAMETER_1 */
-    if (!disp && (flags & 2)) return (NTSTATUS)0xC00000F0;     /* _2 */
-    if (!cookie) return (NTSTATUS)0xC00000F1;                  /* _3 */
+    if (flags & ~3u) return ldr_lock_fail(flags, (NTSTATUS)0xC00000EF);              /* STATUS_INVALID_PARAMETER_1 */
+    if (!disp && (flags & 2)) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);     /* _2 */
+    if (!cookie) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F1);                  /* _3 */
     if (flags & 2) {
         if (tt_mutex_trylock_plain(&tt_loader_lock)) { *disp = 2; return 0; }   /* plain: the program holds it from here, no no-suspend region */
         *disp = 1;
@@ -7931,15 +8005,23 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
         if (disp) *disp = 1;
     }
     loader_mirror_enter();
-    *cookie = *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));
+    ULONG_PTR k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
+    if (!k) k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
+    ldr_lock_cookies().push_back(k);
+    *cookie = k;
     return 0;
 }
 static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
 {
-    if (flags & ~1u) return (NTSTATUS)0xC00000EF;
+    if (flags & ~1u) return ldr_lock_fail(flags, (NTSTATUS)0xC00000EF);
     if (!cookie) return 0;
-    if (cookie != *(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)) || loader_lock_mirror().OwningThread != (HANDLE)cookie)
-        return (NTSTATUS)0xC00000F0;   /* not this thread's (or not held) */
+    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));
+    if (loader_lock_mirror().OwningThread != me)
+        return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* not this thread's (or not held) */
+    auto &ck = ldr_lock_cookies();
+    if (ck.empty() || ck.back() != cookie)
+        return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* forged/out-of-order/outer DllMain lock */
+    ck.pop_back();
     loader_mirror_leave();
     tt_mutex_unlock_plain(&tt_loader_lock);
     return 0;

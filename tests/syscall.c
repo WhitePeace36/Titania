@@ -387,7 +387,8 @@ static void test_review(void)
     DWORD entry = (DWORD)region(42, 0);
     int hits = 0, tries = 0;
     for (; tries < 400 && hits < 5; tries++) {
-        HANDLE t = CreateThread(NULL, 0, host_loop, NULL, 0, NULL);
+        /* Commit 256 KiB upfront so jumping c.Rsp -= 0x4000 lands inside committed stack on Windows-layout x64 win_stack. */
+        HANDLE t = CreateThread(NULL, 0x40000, host_loop, NULL, 0, NULL);
         Sleep(2);
         LONG before = region(42, 1);
         CHECK(SuspendThread(t) == 0);
@@ -412,7 +413,7 @@ static void test_review(void)
     /* one thread moved out of the host entry again and again: each move gives up the resume slot of the call it
      * left (bug: a slot leaked per move; the 9th overflowed the 8 slots) */
     depth_entry = entry;
-    HANDLE t = CreateThread(NULL, 0, depth_loop, NULL, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0x40000, depth_loop, NULL, 0, NULL);
     hits = 0;
     for (tries = 0; tries < 2000 && hits < 12; tries++) {
         Sleep(1);

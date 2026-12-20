@@ -40,20 +40,40 @@ struct tt_fiber {
     void *rsp;                    /* saved stack pointer while not running */
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
+    void *seh_state;              /* per-fiber SEH TLS (dstack/veh_calls/top_filter) while not running */
 #ifdef __x86_64__
+    void *cxx_eh_state;           /* x64: per-fiber C++ EH TLS while not running (cxx_eh64.cpp) */
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
 #endif
     void *stack_base, *stack_limit, *dealloc;
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
     ULONG guaranteed;             /* and its SetThreadStackGuarantee */
+    DWORD flags;                  /* FIBER_FLAG_FLOAT_SWITCH (1) */
     size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
     void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
     tt_conv_stack *conv;          /* for alloc_size == 0: owning/borrowed pthread stack record (conv_fiber_lock) */
     uint32_t magic;
+    alignas(16) uint8_t fx[512];  /* FXSAVE area for FIBER_FLAG_FLOAT_SWITCH */
 };
+static tt_fiber *fiber_alloc(void)
+{
+    size_t sz = (sizeof(tt_fiber) + 15u) & ~(size_t)15u;
+    tt_fiber *f = (tt_fiber *)aligned_alloc(16, sz);
+    if (f) memset(f, 0, sizeof *f);
+    return f;
+}
+static void fiber_init_fx(uint8_t fx[512])
+{
+    memset(fx, 0, 512);
+    uint16_t fcw = 0x027Fu;
+    uint32_t mxcsr = 0x1F80u, mxcsr_mask = 0xFFBFu;
+    memcpy(fx + 0, &fcw, 2);
+    memcpy(fx + 24, &mxcsr, 4);
+    memcpy(fx + 28, &mxcsr_mask, 4);
+}
 constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
 
 static pthread_mutex_t conv_fiber_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -319,16 +339,22 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
     }
 }
 
-extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp);
+extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp, void *save_fx, const void *load_fx);
 extern "C" void tt_fiber_trampoline(void);
 extern "C" void *tt_seh_guard_swap(void *top);   /* seh.cpp, x64 */
+extern "C" void *tt_seh_fiber_swap(void *to);
+extern "C" void tt_seh_fiber_free(void *state);
+#ifdef __x86_64__
+extern "C" void *tt_cxx_eh_fiber_swap(void *to);
+extern "C" void tt_cxx_eh_fiber_free(void *state);
+#endif
 extern void **tt_fls_swap(void **values);
 extern void tt_fls_destroy(void **values);
 extern void *tt_actctx_fiber_new(void), *tt_actctx_fiber_promote(void), *tt_actctx_fiber_switch(void *to);   /* actctx.cpp */
 extern void tt_actctx_fiber_demote(void), tt_actctx_fiber_free(void *state);
 
-/* rdi: where to store the old stack pointer, rsi: the new one. Frame: [rsp] MXCSR, [rsp+4] x87 CW,
- * then r15, r14, r13, r12, rbx, rbp, return address. */
+/* rdi: where to store the old stack pointer, rsi: the new one, rdx: save_fx (or NULL), rcx: load_fx (or NULL).
+ * Frame: [rsp] MXCSR, [rsp+4] x87 CW, then r15, r14, r13, r12, rbx, rbp, return address. */
 #ifdef __x86_64__
 __asm__(
     ".text\n"
@@ -344,10 +370,20 @@ __asm__(
     "    subq $8, %rsp\n"
     "    stmxcsr (%rsp)\n"
     "    fnstcw 4(%rsp)\n"
+    "    testq %rdx, %rdx\n"
+    "    jz 1f\n"
+    "    fxsave (%rdx)\n"
+    "1:\n"
     "    movq %rsp, (%rdi)\n"
     "    movq %rsi, %rsp\n"
+    "    testq %rcx, %rcx\n"
+    "    jz 2f\n"
+    "    fxrstor (%rcx)\n"
+    "    jmp 3f\n"
+    "2:\n"
     "    ldmxcsr (%rsp)\n"
     "    fldcw 4(%rsp)\n"
+    "3:\n"
     "    addq $8, %rsp\n"
     "    popq %r15\n"
     "    popq %r14\n"
@@ -371,20 +407,32 @@ __asm__(
     ".text\n"
     ".globl tt_fiber_switch\n"
     ".type tt_fiber_switch, @function\n"
-    "tt_fiber_switch:\n"            /* cdecl (void **save_esp, void *new_esp) */
+    "tt_fiber_switch:\n"            /* cdecl (void **save_esp, void *new_esp, void *save_fx, const void *load_fx) */
     "    movl 4(%esp), %eax\n"
     "    movl 8(%esp), %edx\n"
+    "    movl 12(%esp), %ecx\n"
     "    pushl %ebp\n"
     "    pushl %ebx\n"
     "    pushl %esi\n"
     "    pushl %edi\n"
+    "    movl 32(%esp), %ebx\n"     /* load_fx (16 + 4*4 = 32) */
     "    subl $8, %esp\n"
     "    stmxcsr (%esp)\n"
     "    fnstcw 4(%esp)\n"
+    "    testl %ecx, %ecx\n"
+    "    jz 1f\n"
+    "    fxsave (%ecx)\n"
+    "1:\n"
     "    movl %esp, (%eax)\n"
     "    movl %edx, %esp\n"
+    "    testl %ebx, %ebx\n"
+    "    jz 2f\n"
+    "    fxrstor (%ebx)\n"
+    "    jmp 3f\n"
+    "2:\n"
     "    ldmxcsr (%esp)\n"
     "    fldcw 4(%esp)\n"
+    "3:\n"
     "    addl $8, %esp\n"
     "    popl %edi\n"
     "    popl %esi\n"
@@ -431,12 +479,12 @@ static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberDa
 
 static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
 {
-    /* FIBER_FLAG_FLOAT_SWITCH (1) is the only flag; floating-point state is always switched */
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (current()) { tt_set_last_error(1280 /* ERROR_ALREADY_FIBER */); return NULL; }
-    tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
+    tt_fiber *f = fiber_alloc();
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    f->param = param; f->magic = FIBER_MAGIC;
+    f->param = param; f->flags = flags; f->magic = FIBER_MAGIC;
+    fiber_init_fx(f->fx);
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     f->actctx = tt_actctx_fiber_promote();
@@ -509,7 +557,10 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     free(f);
     return TRUE;
 }
-static WINAPI BOOL tt_IsThreadAFiber(void) { return current() != NULL; }
+static WINAPI BOOL tt_IsThreadAFiber(void)
+{
+    return (BOOL)((__atomic_load_n((const volatile uint16_t *)(tt_teb() + TEB_SameTebFlags), __ATOMIC_ACQUIRE) >> 2) & 1u);
+}
 
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
@@ -521,9 +572,10 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mprotect(mem, TT_FIBER_GUARD, PROT_NONE);                /* opened at its first touch, STATUS_STACK_OVERFLOW (kernel32_vm.cpp) */
-    tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
+    tt_fiber *f = fiber_alloc();
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    f->param = param; f->proc = proc; f->magic = FIBER_MAGIC;
+    f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
+    fiber_init_fx(f->fx);
     f->dealloc = mem; f->alloc_size = size;
     f->stack_limit = mem + TT_FIBER_GUARD; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
@@ -571,13 +623,17 @@ static WINAPI void tt_SwitchToFiber(void *target)
     from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
     TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
+    from->seh_state = tt_seh_fiber_swap(to->seh_state);
+    to->seh_state = NULL;
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
     TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
-#else                /* and its own guards */
+#else                /* and its own guards & C++ EH TLS */
     tt_fiber_reclaim_parked(t);       /* before swapping tt_ntb_host_rec so held/reclaim sees from's live frames */
     from->guards = tt_seh_guard_swap(to->guards);
     to->guards = NULL;
+    from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);
+    to->cxx_eh_state = NULL;
     from->ntb_frame = tt_ntb_frame;   /* its tt_ntb_bridge records are on its own stack */
     tt_ntb_frame = to->ntb_frame;
     to->ntb_frame = NULL;
@@ -625,7 +681,7 @@ static WINAPI void tt_SwitchToFiber(void *target)
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 #endif
-    tt_fiber_switch(&from->rsp, to->rsp);
+    tt_fiber_switch(&from->rsp, to->rsp, (from->flags & 1u) ? from->fx : nullptr, (to->flags & 1u) ? to->fx : nullptr);
 #ifdef __x86_64__
     tt_thread *resumed = tt_current();
     if (resumed->serial == owner_serial) {
@@ -712,6 +768,10 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         }
         pthread_mutex_unlock(&conv_fiber_lock);
     }
+    if (f->seh_state) tt_seh_fiber_free(f->seh_state);
+#ifdef __x86_64__
+    if (f->cxx_eh_state) tt_cxx_eh_fiber_free(f->cxx_eh_state);
+#endif
     if (f->actctx) tt_actctx_fiber_free(f->actctx);
     if (unmap_size) munmap(unmap_addr, unmap_size);
     free(f);

@@ -47,7 +47,10 @@
 
 #define ERROR_SXS_KEY_NOT_FOUND 14007
 #define ERROR_SXS_SECTION_NOT_FOUND 14000   /* (bug: 14001, ERROR_SXS_CANT_GEN_ACTCTX) */
+#define ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET 14011
+#define ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID 0x4
 #define ACTCTX_FLAG_RESOURCE_NAME_VALID 0x8
+#define ACTCTX_FLAG_SET_PROCESS_DEFAULT 0x10
 #define ACTCTX_FLAG_HMODULE_VALID 0x80
 #define QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX 0x4
 #define QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE 0x8
@@ -67,6 +70,7 @@ struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
 struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; std::vector<std::string> files; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_set {
     bool resolved = false;
+    unsigned generation = 0;
     std::string root_manifest_win, app_dir_win;
     std::vector<std::string> own_files;
     std::vector<sxs_asm> asms;
@@ -83,7 +87,7 @@ struct sxs_set {
     std::unordered_map<std::string, sxs_wc_loc> dll_map;    /* lowercase dll -> entry in dll_sec */
     std::unordered_map<std::string, sxs_wc_loc> wndclass_map; /* lowercase windowClass -> entry in wndclass_sec */
 };
-struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
+struct actctx { DWORD magic; LONG refs; WCHAR *source; WCHAR *asm_dir; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
 /* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
  * -> ACTIVATION_CONTEXT_STACK.ActiveFrame -> RTL_ACTIVATION_CONTEXT_STACK_FRAME (Previous, ActivationContext, Flags).
  * Programs and Microsoft's DLLs read it directly (bug: the pointer stayed NULL). */
@@ -328,7 +332,7 @@ static void ctx_release(actctx *c)
     bool last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     if (last) live().erase(c);
     pthread_mutex_unlock(&live_lock);
-    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->manifest); delete c->sxs; free(c); }
+    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
 }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
 static void ctx_release_handle(HANDLE h)
@@ -339,7 +343,7 @@ static void ctx_release_handle(HANDLE h)
     bool last = false;
     if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
     pthread_mutex_unlock(&live_lock);
-    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->manifest); delete c->sxs; free(c); }
+    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
 }
 
 /* ---- manifest text: an RT_MANIFEST resource of a module, or a manifest file */
@@ -366,13 +370,13 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why 
     *len = n;
     return m;
 }
-static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len)
+static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why = nullptr)
 {
     tt::U8 u(path);
     char *p = tt_win_to_unix(u.c_str());
     FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
-    if (!f) return nullptr;
+    if (!f) { if (why) *why = ERROR_FILE_NOT_FOUND; return nullptr; }
     char head[2] = {};
     size_t got = fread(head, 1, 2, f);
     if (got == 2 && head[0] == 'M' && head[1] == 'Z') {   /* a PE file: its manifest resource */
@@ -383,9 +387,11 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len)
         free_t fl = (free_t)tt_builtin_lookup("kernel32", "FreeLibrary");
         DWORD err = tt_get_last_error();
         HMODULE m = lle ? lle(path, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */) : nullptr;
-        char *r = m ? module_manifest(m, resname ? resname : (LPCWSTR)(uintptr_t)1, len) : nullptr;
+        DWORD rwhy = 0;
+        char *r = m ? module_manifest(m, resname ? resname : (LPCWSTR)(uintptr_t)1, len, &rwhy) : nullptr;
         if (m && fl) fl(m);
         tt_set_last_error(err);
+        if (!r && why) *why = rwhy ? rwhy : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return r;
     }
     fseek(f, 0, SEEK_END);
@@ -397,15 +403,22 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len)
         else { m[n] = 0; *len = (size_t)n; }
     }
     fclose(f);
+    if (!m && why) *why = 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */;
     return m;
 }
-/* the process default context: the main executable's manifest (resource 1), read once */
+/* the process default context: the main executable's manifest (resource 1 or external <exe>.manifest),
+ * or one installed via CreateActCtx(ACTCTX_FLAG_SET_PROCESS_DEFAULT), read once */
 static char *process_manifest;
 static size_t process_manifest_len;
 static int process_manifest_state;   /* 0 not read, 1 reading, 2 done */
+static actctx *process_default_ctx;  /* atomic: set once by ACTCTX_FLAG_SET_PROCESS_DEFAULT */
 static xmlDocPtr parse_manifest(char *m, size_t *len);
 static const char *default_manifest(size_t *len)
 {
+    if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) {
+        *len = pd->manifest_len;
+        return pd->manifest;
+    }
     int st = __atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE);
     if (st != 2) {
         tt_nosuspend_enter();
@@ -415,6 +428,23 @@ static const char *default_manifest(size_t *len)
             gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
             size_t n = 0;
             char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
+            if (!m && tt_main_module && tt_main_module->unix_path) {
+                std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
+                FILE *mf = fopen(mpath.c_str(), "rbe");
+                if (mf) {
+                    fseek(mf, 0, SEEK_END);
+                    long sz = ftell(mf);
+                    if (sz > 0 && sz < (64 << 20)) {
+                        m = (char *)malloc((size_t)sz + 1);
+                        if (m) {
+                            fseek(mf, 0, SEEK_SET);
+                            if (fread(m, 1, (size_t)sz, mf) == (size_t)sz) { m[sz] = 0; n = (size_t)sz; }
+                            else { free(m); m = nullptr; }
+                        }
+                    }
+                    fclose(mf);
+                }
+            }
             if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
             process_manifest = m; process_manifest_len = n;
             __atomic_store_n(&process_manifest_state, 2, __ATOMIC_RELEASE);
@@ -1467,7 +1497,7 @@ static void build_sxs_sections(sxs_set &set)
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
 static std::vector<std::vector<BYTE>> &retired_sxs_records() { static auto *v = new std::vector<std::vector<BYTE>>; return *v; }
 
-static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::string &app_dir, const std::string &root_manifest_win = "")
+static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::string &app_dir, const std::string &root_manifest_win = "", const std::string &app_dir_win_override = "")
 {
     for (sxs_class &c : set.classes) if (!c.data.empty()) retired_sxs_records().push_back(std::move(c.data));
     for (sxs_proxy &p : set.proxies) if (!p.data.empty()) retired_sxs_records().push_back(std::move(p.data));
@@ -1495,7 +1525,7 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.dll_map.clear();
     set.wndclass_map.clear();
     set.root_manifest_win = root_manifest_win;
-    set.app_dir_win = !root_manifest_win.empty() ? win_dir_of(root_manifest_win) : unix_to_win_str(app_dir);
+    set.app_dir_win = !app_dir_win_override.empty() ? app_dir_win_override : (!root_manifest_win.empty() ? win_dir_of(root_manifest_win) : unix_to_win_str(app_dir));
     if (!set.app_dir_win.empty() && set.app_dir_win.back() != '\\') set.app_dir_win += '\\';
     if (xml && len)
         manifest_com(set, xml, len, app_dir, true, 1, set.root_manifest_win, "");
@@ -1542,22 +1572,28 @@ static std::string dir_of(const char *unix_path)
 static sxs_set process_set;
 struct module_set { std::string path; sxs_set set; };
 static std::map<const void *, module_set> &module_sets() { static auto *m = new std::map<const void *, module_set>; return *m; }
-static std::unordered_set<std::string> &bound_names() { static auto *s = new std::unordered_set<std::string>; return *s; }
 static unsigned sxs_generation;   /* tt_sxs_flush: created contexts resolve again */
 
+static const sxs_set &ctx_sxs(actctx *c);
 static const sxs_set &process_sxs()
 {
-    if (!process_set.resolved) {
+    if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE))
+        return ctx_sxs(pd);
+    if (!process_set.resolved || process_set.generation != sxs_generation) {
         size_t len = 0;
         const char *xml = default_manifest(&len);
-        std::string file, mwin;
-        if (!xml && tt_main_module && tt_main_module->unix_path) {
+        std::string mwin;
+        if (tt_main_module && tt_main_module->unix_path) {
             std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
-            if (read_file(mpath, file)) { xml = file.data(); len = file.size(); mwin = unix_to_win_str(mpath); }
-        } else if (tt_main_module && tt_main_module->unix_path) {
-            mwin = unix_to_win_str(tt_main_module->unix_path);
+            struct stat st;
+            size_t mlen = 0;
+            char *emb = module_manifest((HMODULE)tt_main_module->base, (LPCWSTR)(uintptr_t)1, &mlen);
+            bool ext = !emb && !stat(mpath.c_str(), &st);
+            free(emb);
+            mwin = unix_to_win_str(ext ? mpath : tt_main_module->unix_path);
         }
         resolve_set(process_set, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "", mwin);
+        process_set.generation = sxs_generation;
     }
     return process_set;
 }
@@ -1565,11 +1601,22 @@ static const sxs_set &ctx_sxs(actctx *c)
 {
     if (!c->sxs) c->sxs = new (std::nothrow) sxs_set();
     if (!c->sxs) { static const sxs_set empty; return empty; }
-    if (!c->sxs->resolved) {
+    if (!c->sxs->resolved || c->sxs->generation != sxs_generation) {
         static const WCHAR none[1] = { 0 };
         tt::U8 src(c->source ? c->source : none);
         char *u = tt_win_to_unix(src.c_str());
-        resolve_set(*c->sxs, c->manifest, c->manifest_len, dir_of(u), src.c_str());
+        std::string search_dir = dir_of(u);
+        std::string adir_win;
+        if (c->asm_dir && c->asm_dir[0]) {
+            tt::U8 ad(c->asm_dir);
+            adir_win = ad.c_str();
+            if (char *au = tt_win_to_unix(ad.c_str())) {
+                search_dir = au;
+                free(au);
+            }
+        }
+        resolve_set(*c->sxs, c->manifest, c->manifest_len, search_dir, src.c_str(), adir_win);
+        c->sxs->generation = sxs_generation;
         free(u);
     }
     return *c->sxs;
@@ -1587,23 +1634,28 @@ extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out
     pthread_mutex_lock(&sxs_lock);
     if (importer && importer != tt_main_module && !importer->builtin && importer->unix_path) {
         module_set &ms = module_sets()[importer->base];
-        if (!ms.set.resolved || ms.path != importer->unix_path) {
+        if (!ms.set.resolved || ms.set.generation != sxs_generation || ms.path != importer->unix_path) {
             ms.path = importer->unix_path;
             size_t len = 0;
             char *xml = module_manifest((HMODULE)importer->base, (LPCWSTR)(uintptr_t)2, &len);
             resolve_set(ms.set, xml, len, dir_of(importer->unix_path));
+            ms.set.generation = sxs_generation;
             free(xml);
         }
         found = set_find(ms.set, lname, &path);
-        /* no context of the program names it: remembered for FindActCtxSectionString, which a DLL's
-         * initialisation asks under that DLL's context on Windows */
-        if (found) bound_names().insert(lname);
     }
     if (!found && act_depth && act_stack[act_depth - 1].ctx) found = set_find(ctx_sxs(act_stack[act_depth - 1].ctx), lname, &path);
     if (!found && tt_main_module) found = set_find(process_sxs(), lname, &path);
     pthread_mutex_unlock(&sxs_lock);
     if (found) { snprintf(out, outsz, "%s", path.c_str()); TT_TRACE("sxs: %s -> %s\n", name, out); }
     return found;
+}
+extern "C" void tt_sxs_module_unloaded(const void *base)
+{
+    if (!base) return;
+    pthread_mutex_lock(&sxs_lock);
+    module_sets().erase(base);
+    pthread_mutex_unlock(&sxs_lock);
 }
 /* the loader's import scan (src/loader.cpp, redist_scan) for a DLL file not mapped yet: `xml` is its manifest (resource 2),
  * `unix_path` the file; what tt_sxs_find_dll would find through that DLL's own manifest once it is loaded */
@@ -1682,8 +1734,15 @@ typedef struct { ULONG cbSize; DWORD dwFlags; LPCWSTR lpSource; USHORT wProcesso
 typedef struct { ULONG cbSize; DWORD dwFlags; LPCSTR lpSource; USHORT wProcessorArchitecture; WORD wLangId; LPCSTR lpAssemblyDirectory;
                  LPCSTR lpResourceName; LPCSTR lpApplicationName; HMODULE hModule; } ACTCTXA_;
 
-static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR resname)
+static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR resname, const WCHAR *asm_dir, bool set_proc_default)
 {
+    if (set_proc_default) {
+        size_t dlen = 0;
+        if (__atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE) || default_manifest(&dlen)) {
+            tt_set_last_error(ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     WCHAR path[1024] = {};
     if (from_module || !source) {
         if (from_module && mod && !((uintptr_t)mod & 3) && !tt::locate_module_by_addr(mod).found) {
@@ -1716,15 +1775,29 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     c->source = (WCHAR *)malloc((n + 1) * 2);
     if (!c->source) { free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     memcpy(c->source, source, (n + 1) * 2);
+    if (asm_dir && asm_dir[0]) {
+        WCHAR ad_full[1024] = {};
+        const WCHAR *ad_use = asm_dir;
+        typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+        gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+        if (gfpn) {
+            DWORD fn = gfpn(asm_dir, 1024, ad_full, nullptr);
+            if (fn > 0 && fn < 1024) ad_use = ad_full;
+        }
+        size_t an = tt_wcslen(ad_use);
+        c->asm_dir = (WCHAR *)malloc((an + 1) * 2);
+        if (!c->asm_dir) { free(c->source); free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        memcpy(c->asm_dir, ad_use, (an + 1) * 2);
+    }
     DWORD why = 0;
     if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len, &why);
-    else c->manifest = file_manifest(source, resname, &c->manifest_len);
-    if (from_module && !c->manifest) {   /* no such manifest resource: FindResource's error, as Windows */
-        free(c->source); free(c);
-        tt_set_last_error(why ? why : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+    else c->manifest = file_manifest(source, resname, &c->manifest_len, &why);
+    if (!c->manifest) {
+        free(c->asm_dir); free(c->source); free(c);
+        tt_set_last_error(why ? why : (from_module ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */));
         return INVALID_HANDLE_VALUE;
     }
-    if (c->manifest) {   /* malformed: no context */
+    {   /* malformed: no context */
         xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
         bool bad_ws = false;
         if (d) {
@@ -1742,7 +1815,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         }
         if (!d || bad_ws) {
             if (d) xmlFreeDoc(d);
-            free(c->manifest); free(c->source); free(c);
+            free(c->manifest); free(c->asm_dir); free(c->source); free(c);
             tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
             return INVALID_HANDLE_VALUE;
         }
@@ -1752,6 +1825,19 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     pthread_mutex_lock(&sxs_lock);
     ctx_sxs(c);
     pthread_mutex_unlock(&sxs_lock);
+    if (set_proc_default) {
+        actctx *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            delete c->sxs; free(c->manifest); free(c->asm_dir); free(c->source); free(c);
+            tt_set_last_error(ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET);
+            return INVALID_HANDLE_VALUE;
+        }
+        pthread_mutex_lock(&live_lock);
+        live().insert(c);
+        pthread_mutex_unlock(&live_lock);
+        tt_set_last_error(0);
+        return nullptr;   /* Win11: CreateActCtx(ACTCTX_FLAG_SET_PROCESS_DEFAULT) returns NULL on success */
+    }
     pthread_mutex_lock(&live_lock);
     live().insert(c);
     pthread_mutex_unlock(&live_lock);
@@ -1781,9 +1867,11 @@ static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (a->lpSource && !tt_safe_cwcsnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    LPCWSTR adir = (a->dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && a->cbSize >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(a->lpAssemblyDirectory) ? a->lpAssemblyDirectory : nullptr;
+    if (adir && !tt_safe_cwcsnlen(adir, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize >= offsetof(ACTCTXW_, lpResourceName) + sizeof(a->lpResourceName) ? a->lpResourceName : nullptr;
     if (res && ((uintptr_t)res >> 16) && !tt_safe_cwcsnlen(res, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    return create(a->lpSource, mod, mod ? a->hModule : nullptr, res);
+    return create(a->lpSource, mod, mod ? a->hModule : nullptr, res, adir, (a->dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
@@ -1796,12 +1884,16 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (a->lpSource && !tt_safe_cstrnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    LPCSTR adira = (a->dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && a->cbSize >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(a->lpAssemblyDirectory) ? a->lpAssemblyDirectory : nullptr;
+    if (adira && !tt_safe_cstrnlen(adira, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize >= offsetof(ACTCTXA_, lpResourceName) + sizeof(a->lpResourceName) ? a->lpResourceName : nullptr;
     if (resa && ((uintptr_t)resa >> 16) && !tt_safe_cstrnlen(resa, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
+    WCHAR *adir = adira ? tt_acp2w(adira, -1) : nullptr;
     WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
-    HANDLE h = create(src, mod, mod ? a->hModule : nullptr, res);
+    HANDLE h = create(src, mod, mod ? a->hModule : nullptr, res, adir, (a->dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
     if (resa && ((uintptr_t)resa >> 16)) free(res);
+    free(adir);
     free(src);
     return h;
 }
@@ -1838,8 +1930,15 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
      * for cookies below the top even with FORCE_EARLY_DEACTIVATION (continuable when forced, non-continuable else). */
     if (i < 0) { tt_RaiseException(0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
     if (i != act_depth - 1) {
-        tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, (flags & 1) ? 0 : EXCEPTION_NONCONTINUABLE, 0, nullptr);
-        if (!(flags & 1)) return FALSE;
+        if (flags & 1) {
+            /* Unwind stack BEFORE raising continuable STATUS_SXS_EARLY_DEACTIVATION so __except catchers see unwound stack. */
+            while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
+            act_publish();
+            tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, 0, 0, nullptr);
+            return TRUE;
+        }
+        tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        return FALSE;
     }
     while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
     act_publish();
@@ -1849,9 +1948,17 @@ static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(h, sizeof *h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
-    if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-    *h = (HANDLE)c;
+    HANDLE cur = nullptr;
+    ACTCTX_STACK_ *stk = *(ACTCTX_STACK_ *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
+    RTL_ACTCTX_FRAME_ *fr = nullptr;
+    NTSTATUS pst = 0;
+    if (stk && tt_probe_read_val(&stk->ActiveFrame, &fr, &pst) && fr) {
+        void *ctx_ptr = nullptr;
+        if (tt_probe_read_val(&fr->ActivationContext, &ctx_ptr, &pst))
+            cur = (HANDLE)ctx_ptr;
+    }
+    if (cur) (void)ctx_ref(cur);
+    *h = cur;
     return TRUE;
 }
 /* classes: 1 ActivationContextBasicInformation, 2 ActivationContextDetailedInformation,
@@ -2262,8 +2369,9 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
     free(v);
     SIZE_T n = tt_wcslen(w);
     if (written) *written = n + 1;
-    /* Windows accepts a buffer of exactly the string's length (the terminator is written past it) */
+    /* Win11 26100 accepts size == n and writes the NUL at buf[n]; probe full (n + 1) WCHARs so page-end/bad buf never crashes host. */
     if (size < n || !buf) { free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) { free(w); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(buf, w, (n + 1) * sizeof(WCHAR));
     free(w);
     return TRUE;
@@ -2382,7 +2490,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     const size_t n = slen;
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
-    if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
+    if (ext || (id != 1 /* ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION */ &&
+                id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
                 id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */ &&
                 id != 7 /* ACTIVATION_CONTEXT_SECTION_COM_PROGID_REDIRECTION */)) {
         tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
@@ -2404,7 +2513,32 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     ULONG global_len = 0;
     KEYED_DATA_ASM_META asm_meta = {};
 
-    if (id == 7) {
+    if (id == 1) {
+        pthread_mutex_lock(&sxs_lock);
+        auto in_asm = [&](const sxs_set &set) -> bool {
+            if (set.asm_info_sec.size() < sizeof(sxs_strsection_hdr)) return false;
+            for (size_t i = 0; i < set.asm_infos.size(); i++) {
+                const sxs_asm_info &ai = set.asm_infos[i];
+                std::string eid = lower(ai.encoded_id.c_str());
+                size_t comma = eid.find(',');
+                std::string aname = (comma == std::string::npos) ? eid : eid.substr(0, comma);
+                if ((!eid.empty() && eid == lname) || (!aname.empty() && aname == lname)) {
+                    sec_base = set.asm_info_sec.data();
+                    sec_len = (ULONG)set.asm_info_sec.size();
+                    lp_data = set.asm_info_sec.data() + ai.sec_off;
+                    data_len = ai.sec_len;
+                    roster = (ULONG)(i + 1);
+                    fill_asm_meta(asm_meta, flags, size, set, roster);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (c && in_asm(ctx_sxs(c))) { found = true; owner = c; }
+        if (!found && tt_main_module && in_asm(process_sxs())) found = true;
+        pthread_mutex_unlock(&sxs_lock);
+        if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
+    } else if (id == 7) {
         pthread_mutex_lock(&sxs_lock);
         auto in_progid = [&](const sxs_set &set) -> bool {
             auto it = set.progid_map.find(lname);
@@ -2476,7 +2610,6 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         };
         if (c && in_dll(ctx_sxs(c))) { found = true; owner = c; }
         if (!found && tt_main_module && in_dll(process_sxs())) found = true;
-        if (!found && bound_names().count(lname)) { found = true; roster = 2; }
         pthread_mutex_unlock(&sxs_lock);
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     }
@@ -2492,6 +2625,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         out.hActCtx = (HANDLE)owner;
     }
     if (size >= offsetof(KEYED_DATA, ulAssemblyRosterIndex) + sizeof(ULONG)) out.ulAssemblyRosterIndex = roster;
+    if (size >= offsetof(KEYED_DATA, ulFlags) + sizeof(ULONG) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS))
+        out.ulFlags = owner ? 0u : 1u /* ACTIVATION_CONTEXT_SECTION_KEYED_DATA_FLAG_FOUND_IN_PROCESS_DEFAULT */;
     if (size >= sizeof(KEYED_DATA) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA)) out.AssemblyMetadata = asm_meta;
     memcpy(data, &out, fill);
     return TRUE;
@@ -2577,6 +2712,8 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     out.ulSectionTotalLength = sec_len;
     if (want_hactctx) out.hActCtx = (HANDLE)owner;
     if (size >= offsetof(KEYED_DATA, ulAssemblyRosterIndex) + sizeof(ULONG)) out.ulAssemblyRosterIndex = roster;
+    if (size >= offsetof(KEYED_DATA, ulFlags) + sizeof(ULONG) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS))
+        out.ulFlags = owner ? 0u : 1u /* ACTIVATION_CONTEXT_SECTION_KEYED_DATA_FLAG_FOUND_IN_PROCESS_DEFAULT */;
     if (size >= sizeof(KEYED_DATA) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA)) out.AssemblyMetadata = asm_meta;
     memcpy(data, &out, out.cbSize);
     return TRUE;
@@ -2694,12 +2831,13 @@ static TT_ACTCTX_FASTCALL RTL_ACTCTX_FRAME_ *tt_RtlActivateActivationContextUnsa
     DWORD saved = tt_get_last_error();
     BOOL ok = tt_ActivateActCtx((HANDLE)h, &cookie);
     tt_set_last_error(saved);
+    if (!ok) return nullptr;
     /* the caller's frame is the one the TEB's chain shows, flags 0 (not Titania's own with "heap allocated"); only
      * Frame is written: in the basic format the structure ends after it */
-    ext->Frame.Previous = ok && act_depth > 1 ? act_stack[act_depth - 2].shown : nullptr;
+    ext->Frame.Previous = act_depth > 1 ? act_stack[act_depth - 2].shown : nullptr;
     ext->Frame.ActivationContext = h;
     ext->Frame.Flags = 0;
-    if (ok && act_depth) { act_stack[act_depth - 1].shown = &ext->Frame; act_publish(); }
+    if (act_depth) { act_stack[act_depth - 1].shown = &ext->Frame; act_publish(); }
     return &ext->Frame;
 }
 
@@ -2707,11 +2845,13 @@ static TT_ACTCTX_FASTCALL void tt_RtlDeactivateActivationContextUnsafeFast(RTL_C
 {
     NTSTATUS pst = 0;
     if (!ext || !tt_probe_read_range(&ext->Frame, sizeof(ext->Frame), &pst)) return;
-    ULONG_PTR cookie = 0;
-    for (int i = act_depth - 1; i >= 0 && !cookie; i--) if (act_stack[i].shown == &ext->Frame) cookie = act_stack[i].cookie;
-    DWORD saved = tt_get_last_error();
-    tt_DeactivateActCtx(1 /* shortcut: unwinds an out-of-order frame silently, no Win11 probe of this path yet */, cookie);
-    tt_set_last_error(saved);
+    int idx = -1;
+    for (int i = act_depth - 1; i >= 0; i--) {
+        if (act_stack[i].shown == &ext->Frame) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    while (act_depth > idx) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
+    act_publish();
 }
 
 static WINAPI void tt_RtlDeactivateActivationContext(DWORD flags, ULONG_PTR cookie)
@@ -2725,10 +2865,13 @@ static WINAPI void tt_RtlFreeActivationContextStack(ACTCTX_STACK_ *stack)
 {
     NTSTATUS pst = 0;
     if (!stack) return;
+    if (stack == &act_teb || (tt_thread_has_teb() && stack == (ACTCTX_STACK_ *)TEB_ACT_STACK)) {
+        tt_RtlFreeThreadActivationContextStack();
+        return;
+    }
     if (tt_probe_write_range(stack, sizeof(ACTCTX_STACK_), &pst)) {
         stack->ActiveFrame = nullptr;
     }
-    tt_RtlFreeThreadActivationContextStack();
 }
 
 static WINAPI NTSTATUS tt_RtlGetActiveActivationContext(void **out)

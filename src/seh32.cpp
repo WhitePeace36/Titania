@@ -584,39 +584,63 @@ static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
 {
     return (fpu->ControlWord | fpu->StatusWord | fpu->TagWord) != 0;
 }
-/* xs: where the CONTEXT_XSTATE part is (the program's context a copy c was made of; NULL: c) */
-static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr)
+/* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c */
+static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr, const CONTEXT *live_gp = nullptr)
 {
+    alignas(16) CONTEXT sc = *c;
+    if (live_gp && (sc.ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) {
+        sc.Eax = live_gp->Eax; sc.Ecx = live_gp->Ecx; sc.Edx = live_gp->Edx;
+        sc.Ebx = live_gp->Ebx; sc.Esi = live_gp->Esi; sc.Edi = live_gp->Edi;
+    }
     alignas(16) uint8_t ymmh_buf[256];
-    NTSTATUS xst;
-    const uint8_t *ymmh = tt_xstate_ymm_in(xs ? xs : c, ymmh_buf, &xst);   /* the YMM upper halves to load, if any */
-    tt_seh_frames_left(c->Esp);
+    NTSTATUS xst = 0;
+    const uint8_t *ymmh = ymmh_pre ? ymmh_pre : (xs ? tt_xstate_ymm_in(xs, ymmh_buf, &xst) : tt_xstate_ymm_in(c, ymmh_buf, &xst));
+    tt_seh_frames_left(sc.Esp);
     {
         uint8_t *teb = tt_teb();
         uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
         if (!lo) lo = *(uintptr_t *)(teb + TEB_StackLimit);
-        tt_exc_bt_trim((uintptr_t)c->Esp, lo, hi);
+        tt_exc_bt_trim((uintptr_t)sc.Esp, lo, hi);
     }
-    const bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
-    const bool has_fp  = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+    const bool has_ext = (sc.ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+    const bool has_fp  = (sc.ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
     if (has_ext || has_fp) {
         alignas(16) uint8_t fx[512] = {};
-        if (has_ext) memcpy(fx, c->ExtendedRegisters, 512);
+        if (has_ext) memcpy(fx, sc.ExtendedRegisters, 512);
         else __asm__ volatile("fxsave %0" : "=m"(fx));
         if (has_fp) {
             bool use_fpu = !has_ext
-                || (orig_fp ? memcmp(&c->FloatSave, orig_fp, sizeof *orig_fp) != 0 : float_save_nonempty(&c->FloatSave));
-            if (use_fpu) fpu_to_fpux(fx, &c->FloatSave);
+                || (orig_fp ? memcmp(&sc.FloatSave, orig_fp, sizeof *orig_fp) != 0 : float_save_nonempty(&sc.FloatSave));
+            if (use_fpu) fpu_to_fpux(fx, &sc.FloatSave);
         }
         uint32_t mxcsr = 0; memcpy(&mxcsr, fx + 24, 4);
         mxcsr &= host_mxcsr_mask;
         memcpy(fx + 24, &mxcsr, 4);
         __asm__ volatile("fxrstor %0" : : "m"(fx));
     }
-    if ((c->ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(c);   /* (inline: every restore passes here) */
+    if ((sc.ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(&sc);   /* (inline: every restore passes here) */
     if (ymmh) tt_ymmh_load(ymmh);   /* last: no host code after it (the fxrstor above kept them) */
-    if (c->EFlags & 0x10100u) tt_restore_context32_iret(c);   /* TF/RF: iretl (seh.cpp) */
-    tt_restore_context32(c);
+    if (sc.EFlags & 0x10100u) tt_restore_context32_iret(&sc);   /* TF/RF: iretl (seh.cpp) */
+    tt_restore_context32(&sc);
+}
+extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *c, const uint8_t *ymmh)
+{
+    restore_context(c, nullptr, nullptr, ymmh);
+}
+void tt_apply_fp_context32(const CONTEXT *c, DWORD regs_mask)
+{
+    const bool has_ext = (regs_mask & 0x20u) != 0;
+    const bool has_fp  = (regs_mask & 0x08u) != 0;
+    if (!has_ext && !has_fp) return;
+    alignas(16) uint8_t fx[512] = {};
+    if (has_ext) memcpy(fx, c->ExtendedRegisters, 512);
+    else __asm__ volatile("fxsave %0" : "=m"(fx));
+    if (has_fp && (!has_ext || float_save_nonempty(&c->FloatSave)))
+        fpu_to_fpux(fx, &c->FloatSave);
+    uint32_t mxcsr = 0; memcpy(&mxcsr, fx + 24, 4);
+    mxcsr &= host_mxcsr_mask;
+    memcpy(fx + 24, &mxcsr, 4);
+    __asm__ volatile("fxrstor %0" : : "m"(fx));
 }
 
 static EXCEPTION_REGISTRATION_RECORD *chain_head(void) { return *(EXCEPTION_REGISTRATION_RECORD **)(tt_teb() + TEB_ExceptionList); }
@@ -658,7 +682,15 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
     else {
         LONG tf = call_top_filter(&ep);
-        if (tf == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }   /* EXCEPTION_CONTINUE_EXECUTION */
+        if (tf == -1) {
+            tt_nosuspend = region; tt_ns_blocked = blocked;
+            if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
+                EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
+                tt_RtlRaiseException(&nr);
+            }
+            call_veh(&vch_list, rec, ctx);
+            restore_context(ctx, orig_fp);
+        }   /* EXCEPTION_CONTINUE_EXECUTION */
         else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }
     }
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
@@ -737,6 +769,88 @@ static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTI
     *(EXCEPTION_REGISTRATION_RECORD **)dc = ((nest_record *)frame)->frame;
     return ExceptionNestedException;
 }
+struct seh32_fiber_state {
+    veh_call_stack veh_calls;
+    uintptr_t top_filter_frame;
+    veh_fn top_filter_fn;
+    int top_filter_depth;
+    bool top_filter_unhandled;
+    int dispatch_held;
+};
+extern "C" void *tt_seh_fiber_swap(void *to_raw)
+{
+    seh32_fiber_state cur = {};
+    cur.veh_calls = veh_calls;
+    cur.top_filter_frame = top_filter_frame;
+    cur.top_filter_fn = top_filter_fn;
+    cur.top_filter_depth = top_filter_depth;
+    cur.top_filter_unhandled = top_filter_unhandled;
+    cur.dispatch_held = dispatch_held;
+    if (auto *slot = (seh32_fiber_state *)to_raw) {
+        veh_calls = slot->veh_calls;
+        top_filter_frame = slot->top_filter_frame;
+        top_filter_fn = slot->top_filter_fn;
+        top_filter_depth = slot->top_filter_depth;
+        top_filter_unhandled = slot->top_filter_unhandled;
+        dispatch_held = slot->dispatch_held;
+        *slot = cur;
+        return slot;
+    }
+    auto *slot = (seh32_fiber_state *)calloc(1, sizeof(seh32_fiber_state));
+    if (slot) *slot = cur;
+    veh_calls = {};
+    top_filter_frame = 0;
+    top_filter_fn = nullptr;
+    top_filter_depth = 0;
+    top_filter_unhandled = false;
+    dispatch_held = 0;
+    return slot;
+}
+extern "C" void tt_seh_fiber_free(void *raw) { free(raw); }
+
+/* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
+ * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present. */
+static bool safeseh_valid(const void *handler)
+{
+    return tt::with_module_by_addr(handler, [handler](tt_module *m) -> bool {
+        if (!m || m->builtin || !m->base || m->size < 0x100) return true;
+        uint32_t lfanew = 0;
+        if (!tt_peek_u32(m->base + 0x3C, &lfanew) || lfanew >= m->size || m->size - lfanew < 24u + 96u) return true;
+        uint16_t magic = 0;
+        if (!tt_peek_u16(m->base + lfanew + 24u, &magic) || magic != 0x10Bu) return true;
+        uint16_t dll_chars = 0;
+        if (!tt_peek_u16(m->base + lfanew + 24u + 70u, &dll_chars)) return true;
+        if (dll_chars & 0x0400u /* IMAGE_DLLCHARACTERISTICS_NO_SEH */) return false;
+        uint32_t ndirs = 0;
+        if (!tt_peek_u32(m->base + lfanew + 24u + 92u, &ndirs) || ndirs <= 10u) return true;
+        if (m->size - lfanew < 24u + 96u + 11u * 8u) return true;
+        uint32_t lc_rva = 0, lc_sz = 0;
+        size_t dd10 = (size_t)lfanew + 24u + 96u + 10u * 8u;
+        if (!tt_peek_u32(m->base + dd10, &lc_rva) || !tt_peek_u32(m->base + dd10 + 4u, &lc_sz)) return true;
+        /* MSVC linker sets DataDirectory[LOAD_CONFIG].Size to 0x40 (64) even when struct_sz >= 72. */
+        if (!lc_rva || lc_sz < 64u || lc_rva >= m->size || m->size - lc_rva < 72u) return true;
+        uint32_t struct_sz = 0, tbl_va = 0, tbl_cnt = 0;
+        const uint8_t *lc = m->base + lc_rva;
+        if (!tt_peek_u32(lc, &struct_sz) || struct_sz < 72u) return true;
+        if (!tt_peek_u32(lc + 64u, &tbl_va) || !tt_peek_u32(lc + 68u, &tbl_cnt)) return true;
+        if (!tbl_va || !tbl_cnt) return true;
+        uintptr_t base = (uintptr_t)m->base;
+        if ((uintptr_t)tbl_va < base || (uintptr_t)tbl_va >= base + m->size) return true;
+        size_t max_cnt = (base + m->size - (uintptr_t)tbl_va) / 4u;
+        if (tbl_cnt > max_cnt) tbl_cnt = (uint32_t)max_cnt;
+        uint32_t want = (uint32_t)((uintptr_t)handler - base);
+        uint32_t lo = 0, hi = tbl_cnt;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            uint32_t v = 0;
+            if (!tt_peek_u32((const uint8_t *)(uintptr_t)tbl_va + mid * 4u, &v)) return false;
+            if (v == want) return true;
+            if (v < want) lo = mid + 1u; else hi = mid;
+        }
+        return false;
+    });
+}
+
 static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, const void *handler, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **dc)
 {
     nest_record n;
@@ -808,7 +922,12 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
-        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) {
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
+            !safeseh_valid(handler_raw)) {
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
+        if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             break;
         }
@@ -820,6 +939,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
             if ((uintptr_t)dispatcher > (uintptr_t)nested) nested = (EXCEPTION_REGISTRATION_RECORD *)dispatcher;
             if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+            if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
             f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
             continue;
         }
@@ -835,6 +955,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
             tt_log("exception handler %p returned invalid disposition %d\n", handler_raw, r);
         if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
     unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
@@ -896,6 +1017,14 @@ static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD 
     tt_RtlRaiseException(&nr);
     tt_exit_process((int)code);   /* (noncontinuable: the dispatch never comes back) */
 }
+struct unwind_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
+static EXCEPTION_DISPOSITION CDECL unwind_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
+{
+    (void)ctx;
+    if (!(rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND))) return ExceptionContinueSearch;
+    *(EXCEPTION_REGISTRATION_RECORD **)dc = ((unwind_record *)frame)->frame;
+    return ExceptionCollidedUnwind;
+}
 extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx)
 {
     (void)ip;   /* x86 RtlUnwind returns to its caller; the caller jumps to the target itself */
@@ -914,15 +1043,28 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
         EXCEPTION_REGISTRATION_RECORD *dispatcher = nullptr;
         unwind_calls_left((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        /* Push unwind dispatcher record on FS:[0] (RtlpExecuteHandlerForUnwind) so collided unwinds
+         * report ExceptionCollidedUnwind with f instead of re-executing f's handler. */
+        unwind_record urec;
+        urec.r.Next = chain_head();
+        urec.r.Handler = unwind_handler;
+        urec.frame = f;
+        chain_set(&urec.r);
         /* caller-relative, as Proton 11: its RtlUnwind keeps 8-byte alignment of the caller's stack (ctx->Esp after
          * "ret 16"), so the handler gets esp = 4 or 12 mod 16 (bug: always 12) */
         const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)&dispatcher };
         EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n(handler_raw, ((ctx->Esp + 4) & 8) | 4, 4, a);
-        /* this unwind ran into another one (MSVC's _local_unwind record names the frame it was unwinding): it goes on
-         * above that frame, as NT's RtlUnwind (bug: ignored, that frame's handler ran its __finally blocks again) */
+        chain_set(((volatile unwind_record *)&urec)->r.Next);
+        /* this unwind ran into another one (MSVC's _local_unwind record or our unwind_handler names the frame it was
+         * unwinding): it goes on above that frame, as NT's RtlUnwind */
         if (r == ExceptionCollidedUnwind && dispatcher) {
+            if (end && dispatcher == end) {
+                chain_set((EXCEPTION_REGISTRATION_RECORD *)end);
+                f = (EXCEPTION_REGISTRATION_RECORD *)end;
+                break;
+            }
             /* the named frame is unwound too: it must lie at or above this one and below the target */
-            if (end && (uintptr_t)dispatcher >= (uintptr_t)end) unwind_raise(0xC0000029u, rec);
+            if (end && (uintptr_t)dispatcher > (uintptr_t)end) unwind_raise(0xC0000029u, rec);
             if (dispatcher == REG_END || (uintptr_t)dispatcher < (uintptr_t)f || !frame_ok(dispatcher)) unwind_raise(0xC0000028u, rec);
             f = dispatcher;
         }
@@ -1504,6 +1646,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (write(2, msg, sizeof msg - 1) < 0) { }
         abort();
     }
+    extern __thread int tt_in_fault_handler;
+    struct FaultHandlerGuard {
+        FaultHandlerGuard() { tt_in_fault_handler++; }
+        ~FaultHandlerGuard() { tt_in_fault_handler--; }
+    } fh_guard;
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
     if (sig == SIGABRT) {
         /* Strictly async-signal-safe Phase 1 only: SIGABRT frequently originates inside glibc
@@ -1884,21 +2031,27 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx,
            (unsigned)ctx->Edx, (unsigned)ctx->Ebx, got, hex);
 }
-static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller_gp)
 {
+    NTSTATUS pst = 0;
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
+    alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE APCs run (avoid TOCTOU & propagate error) */
+    const uint8_t *ymmh = tt_xstate_ymm_in(ctx, ymmh_buf, &pst);
+    if (pst) return pst;
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
         trace_veh_ntcontinue32(&local_ctx);
-    restore_context(&local_ctx, nullptr, ctx);   /* (the XSTATE part: behind the program's context) */
+    restore_context(&local_ctx, nullptr, nullptr, ymmh, caller_gp);
 }
-extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);
+extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);
+extern "C" NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller_gp)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    return nt_continue_impl(ctx, alert != 0, false);
+    return nt_continue_impl(ctx, alert != 0, false, caller_gp);
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -1906,13 +2059,13 @@ struct KCONTINUE_ARGUMENT_ {
     ULONGLONG Reserved[2];
 };
 static_assert(sizeof(KCONTINUE_ARGUMENT_) == 24, "KCONTINUE_ARGUMENT ABI size");
-extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
+extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller_gp)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     bool test_alert = false, deliver_apc = false;
     if ((ULONG_PTR)arg > 0xFFu) {
-        if ((uintptr_t)arg & 7) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT */
+        if ((uintptr_t)arg & 3) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT (4-byte aligned on i386) */
         KCONTINUE_ARGUMENT_ ka = {};
         if (!tt_probe_read_range(arg, sizeof ka, &pst)) return pst;
         memcpy(&ka, arg, sizeof ka);
@@ -1923,12 +2076,14 @@ extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
     } else {
         test_alert = (ULONG_PTR)arg != 0;
     }
-    return nt_continue_impl(ctx, test_alert, deliver_apc);
+    return nt_continue_impl(ctx, test_alert, deliver_apc, caller_gp);
 }
 extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     (void)rec;
-    (void)tt_NtContinue(ctx, FALSE);
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return;
+    (void)nt_continue_impl(ctx, false, false, nullptr);
 }
 
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
