@@ -2643,25 +2643,28 @@ static bool reset_writable(const region &r)
     DWORD p = r.prot & 0x1FF;   /* (PAGE_GUARD included: such a page is not writable yet) */
     return r.state == MEM_COMMIT && r.type == MEM_PRIVATE && (p == 0x04 || p == 0x40);
 }
+static uint64_t vm_unmap_gen;   /* bumped under mem_lock on MEM_RELEASE / MEM_DECOMMIT */
+
 /* MEM_RESET: like Windows the kernel takes the pages only when it needs memory (MADV_FREE; a write cancels that).
  * Without MADV_FREE the data simply stays. Bug: MADV_DONTNEED zeroed them at once, and put an image's written pages
- * back to the file's. Collect writable ranges under mem_lock and run madvise() after dropping mem_lock so concurrent
- * VirtualAlloc/VirtualProtect/fault handlers never stall behind page-table walks. */
-struct vm_reset_range { uint8_t *s; size_t len; };
-static size_t vm_reset_collect(region_node *n, uint8_t *a, size_t size,
-                               vm_reset_range *stack_buf, size_t stack_cap,
-                               std::vector<vm_reset_range> &overflow)
+ * back to the file's. Run madvise() under mem_lock in 64-page chunks (matching vm_reset_undo) so other threads' VM
+ * calls do not stall behind multi-MB resets while a concurrent MEM_RELEASE + VirtualAlloc can never suffer a stale
+ * MADV_FREE on a reused VA. */
+static void vm_reset(uint8_t *a, size_t size)
 {
-    size_t cnt = 0;
-    for (uint8_t *end = a + size; n && n->r.base < end; n = region_next(n)) {
-        uint8_t *s = n->r.base > a ? n->r.base : a, *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
-        if (e > s && reset_writable(n->r)) {
-            vm_reset_range rr = { s, (size_t)(e - s) };
-            if (cnt < stack_cap) stack_buf[cnt++] = rr;
-            else overflow.push_back(rr);
-        }
+    uint64_t gen = vm_unmap_gen;
+    uint8_t *ab = NULL;
+    for (uint8_t *cur = a, *end = a + size; cur < end;) {
+        if (vm_unmap_gen != gen) return;
+        region_node *n = region_find(cur);
+        if (!n || (ab && n->r.alloc_base != ab)) return;
+        ab = n->r.alloc_base;
+        uint8_t *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
+        if ((size_t)(e - cur) > 64 * 4096) e = cur + 64 * 4096;
+        if (e > cur && reset_writable(n->r)) madvise(cur, (size_t)(e - cur), MADV_FREE);
+        cur = e;
+        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
     }
-    return cnt;
 }
 /* MEM_RESET_UNDO: success means every page kept its data. A page counts as kept when it holds a nonzero word that a
  * compare-exchange writes back unchanged: the write cancels the lazy free, and a page the kernel took reads as zeroes
@@ -2829,15 +2832,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             }
             goto commit_again;
         }
-        if (type & MEM_RESET) {
-            vm_reset_range stack_r[8];
-            std::vector<vm_reset_range> extra_r;
-            size_t n_stack = vm_reset_collect(n, a, size, stack_r, 8, extra_r);
-            mem_lock_leave();
-            for (size_t i = 0; i < n_stack; i++) madvise(stack_r[i].s, stack_r[i].len, MADV_FREE);
-            for (const auto &rr : extra_r) madvise(rr.s, rr.len, MADV_FREE);
-            return a;
-        }
+        if (type & MEM_RESET) { vm_reset(a, size); res = a; }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
             if (DWORD e = vm_reset_undo(a, size)) { mem_lock_leave(); *err = e; return NULL; }
             res = a;
@@ -3145,6 +3140,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         }
         wb_base = a; wb_size = size;
     }
+    vm_unmap_gen++;
     mem_lock_leave();
     if (__builtin_expect(vf_tr_kind != 0, 0) && tt_trace_budget(&vfree_traces, "VirtualFree")) {
         if (vf_tr_kind == 1)

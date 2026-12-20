@@ -13,6 +13,7 @@
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/random.h"
+#include "util/rwlock.h"
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -74,36 +75,6 @@ static inline uint64_t tp_magic_val(const void *p, uint8_t kind)
     /* Both 32-bit halves forced non-zero so a torn i386 read during zeroing can never match. */
     return ((uint64_t)(uintptr_t)p ^ c ^ ((uint64_t)kind * 0x9e3779b97f4a7c15ULL)) | 0x0000000100000001ULL;
 }
-struct TpRdLock {
-    pthread_rwlock_t *l_;
-    explicit TpRdLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_rdlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~TpRdLock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); } }
-    void unlock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); l_ = nullptr; } }
-    TpRdLock(const TpRdLock &) = delete;
-    TpRdLock &operator=(const TpRdLock &) = delete;
-};
-struct TpWrLock {
-    pthread_rwlock_t *l_;
-    explicit TpWrLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_wrlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~TpWrLock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); } }
-    void unlock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); l_ = nullptr; } }
-    TpWrLock(const TpWrLock &) = delete;
-    TpWrLock &operator=(const TpWrLock &) = delete;
-};
 struct alignas(64) TpRegShard {
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
 };
@@ -117,7 +88,7 @@ static inline pthread_rwlock_t &tp_reg_shard(const void *p)
 void tp_reg(void *p, uint8_t kind)
 {
     if (!p) return;
-    TpWrLock l(tp_reg_shard(p));
+    tt::ScopedWrLock l(tp_reg_shard(p));
     __atomic_store_n((uint64_t *)p, tp_magic_val(p, kind), __ATOMIC_RELEASE);
 }
 bool tp_valid_locked(const void *p, uint8_t kind)
@@ -131,7 +102,7 @@ bool tp_unreg(void *p, uint8_t kind)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     uint64_t expected = tp_magic_val(p, kind);
-    TpWrLock l(tp_reg_shard(p));
+    tt::ScopedWrLock l(tp_reg_shard(p));
     int64_t m = 0;
     bool ok = tt_peek_i64(p, &m) && (uint64_t)m == expected &&
               __atomic_compare_exchange_n((uint64_t *)p, &expected, (uint64_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -238,7 +209,7 @@ inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __A
 item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
     if (!tp_valid(p, kind)) return nullptr;
-    TpRdLock l(tp_reg_shard(p));
+    tt::ScopedRdLock l(tp_reg_shard(p));
     item_owner *o = nullptr;
     if (tp_valid_locked(p, kind)) {
         o = (item_owner *)p;
@@ -1635,7 +1606,7 @@ static item_owner legacy_io_owner = make_legacy_io_owner();
 /* a completion of a bound handle (any thread, also a native one) */
 static void io_erase_if_drained(tp_io *io)
 {
-    TpWrLock wl(io_lock);
+    tt::ScopedWrLock wl(io_lock);
     if (!io_bindings) return;
     auto eit = io_bindings->find(io->id);
     if (eit != io_bindings->end() && eit->second.io == io) {
@@ -1650,7 +1621,7 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     item_owner *o = nullptr;
     bool run = false, drop_op_ref = false, need_erase = false;
     {
-        TpRdLock rl(io_lock);
+        tt::ScopedRdLock rl(io_lock);
         auto it = io_bindings->find((uint64_t)key);   /* (set up before the port exists) */
         if (it == io_bindings->end()) return;
         io_binding b = it->second;
@@ -1698,7 +1669,7 @@ static void io_unbind(ULONG_PTR key)
     tp_io *unref_io = nullptr;
     int unref_n = 0;
     {
-        TpWrLock wl(io_lock);
+        tt::ScopedWrLock wl(io_lock);
         auto it = io_bindings->find((uint64_t)key);
         if (it != io_bindings->end()) {
             if (it->second.legacy_fn) {
@@ -1723,7 +1694,7 @@ static WINAPI LONG tt_TitaniaTestIoBindings(void)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
-    TpRdLock rl(io_lock);
+    tt::ScopedRdLock rl(io_lock);
     return io_bindings ? (LONG)io_bindings->size() : 0;
 }
 /* binds h to the thread-pool port: 0 or the Win32 error */
@@ -1731,7 +1702,7 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 {
     uint64_t id;
     {
-        TpWrLock wl(io_lock);
+        tt::ScopedWrLock wl(io_lock);
         if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
         if (!io_port) return ERROR_NOT_ENOUGH_MEMORY;   /* the next bind tries again */
         if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
@@ -1739,7 +1710,7 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
         (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
     }
     DWORD err = tt_iocp_bind(h, io_port, (ULONG_PTR)id);
-    if (err) { TpWrLock wl(io_lock); io_bindings->erase(id); }
+    if (err) { tt::ScopedWrLock wl(io_lock); io_bindings->erase(id); }
     else if (id_out) *id_out = id;
     return err;
 }
@@ -1754,7 +1725,7 @@ static void destroy_io(item_owner *o)
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
     tp_unreg(io, TP_KIND_IO);
     {
-        TpWrLock wl(io_lock);
+        tt::ScopedWrLock wl(io_lock);
         pthread_mutex_lock(&o->lock);
         io->destroyed = true;
         if (io->pending_ops == 0) io_bindings->erase(io->id);
@@ -1792,7 +1763,7 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
     if (!o) return;
     bool started = false;
     {
-        TpRdLock rl(io_lock);
+        tt::ScopedRdLock rl(io_lock);
         pthread_mutex_lock(&o->lock);
         if (!io->destroyed) {
             io->pending_ops++;
@@ -1814,7 +1785,7 @@ static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
     if (!o) return;
     bool drop_op_ref = false, need_erase = false;
     {
-        TpRdLock rl(io_lock);
+        tt::ScopedRdLock rl(io_lock);
         pthread_mutex_lock(&o->lock);
         if (io->pending_ops > 0) {
             io->pending_ops--;
@@ -2044,7 +2015,7 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 static cleanup_group *tp_pin_group(cleanup_group *g)
 {
     if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
-    TpRdLock l(tp_reg_shard(g));
+    tt::ScopedRdLock l(tp_reg_shard(g));
     cleanup_group *res = nullptr;
     if (tp_valid_locked(g, TP_KIND_GROUP)) {
         res = g;
@@ -2251,7 +2222,7 @@ static inline void lt_unref(legacy_timer *l) { if (__atomic_sub_fetch(&l->refs, 
 static timer_queue *tp_pin_tqueue(HANDLE queue)
 {
     if (!tp_valid(queue, TP_KIND_TQUEUE)) return nullptr;
-    TpRdLock l(tp_reg_shard(queue));
+    tt::ScopedRdLock l(tp_reg_shard(queue));
     timer_queue *q = nullptr;
     if (tp_valid_locked(queue, TP_KIND_TQUEUE)) { q = (timer_queue *)queue; tq_ref(q); }
     return q;
@@ -2259,7 +2230,7 @@ static timer_queue *tp_pin_tqueue(HANDLE queue)
 static legacy_timer *tp_pin_ltimer(HANDLE timer, timer_queue **q_out, tp_timer **tp_out)
 {
     if (!tp_valid(timer, TP_KIND_LTIMER)) return nullptr;
-    TpRdLock l(tp_reg_shard(timer));
+    tt::ScopedRdLock l(tp_reg_shard(timer));
     legacy_timer *l_res = nullptr;
     if (tp_valid_locked(timer, TP_KIND_LTIMER)) {
         l_res = (legacy_timer *)timer;

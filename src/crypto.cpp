@@ -10,6 +10,7 @@
  * crypt_msg.cpp (see crypt_int.h).
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "com.h"
 #include "crypt_int.h"
 #include "nls.h"
@@ -224,34 +225,8 @@ struct hasher {
     }
 };
 
-struct CryptoRdLock {
-    pthread_rwlock_t *l_;
-    explicit CryptoRdLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_rdlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~CryptoRdLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    CryptoRdLock(const CryptoRdLock &) = delete;
-    CryptoRdLock &operator=(const CryptoRdLock &) = delete;
-};
-struct CryptoWrLock {
-    pthread_rwlock_t *l_;
-    explicit CryptoWrLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_wrlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~CryptoWrLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    CryptoWrLock(const CryptoWrLock &) = delete;
-    CryptoWrLock &operator=(const CryptoWrLock &) = delete;
-};
+using CryptoRdLock = tt::ScopedRdLock;
+using CryptoWrLock = tt::ScopedWrLock;
 
 } // namespace
 

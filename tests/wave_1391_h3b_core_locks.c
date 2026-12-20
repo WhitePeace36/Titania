@@ -318,16 +318,17 @@ static void test_env_cwd(void)
     if (orig_n > 0) SetCurrentDirectoryW(orig_cwd);
 }
 
-/* ---- 5. Off-lock VirtualAlloc(MEM_RESET) + concurrent VM ops ---- */
+/* ---- 5. Chunked VirtualAlloc(MEM_RESET) + concurrent free/realloc VA-reuse race ---- */
 static DWORD WINAPI vm_reset_thread(LPVOID arg)
 {
     int id = (int)(INT_PTR)arg;
-    SIZE_T sz = 256 * 1024;
-    for (int i = 0; i < 40; i++) {
+    /* 1 MiB = 256 pages = 4 chunks of 64 pages so multi-chunk yield/re-check runs on every iter */
+    SIZE_T sz = 1024 * 1024;
+    for (int i = 0; i < 20; i++) {
         BYTE *p = (BYTE *)VirtualAlloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(p != NULL, "vm[%d]: VirtualAlloc failed", id);
         if (!p) break;
-        memset(p, (BYTE)(0xA0 + id), sz);
+        for (SIZE_T off = 0; off < sz; off += 4096) p[off] = (BYTE)(0xA0 + id);
         void *r = VirtualAlloc(p, sz, MEM_RESET, PAGE_READWRITE);
         CHECK(r == p, "vm[%d]: MEM_RESET returned %p expected %p", id, r, p);
         /* Pages remain committed and writable after MEM_RESET */
@@ -339,6 +340,25 @@ static DWORD WINAPI vm_reset_thread(LPVOID arg)
     return 0;
 }
 
+typedef struct {
+    void *volatile ptr;
+    SIZE_T sz;
+    volatile LONG stop;
+} VmRaceCtx;
+
+static DWORD WINAPI vm_reset_racer_thread(LPVOID arg)
+{
+    VmRaceCtx *c = (VmRaceCtx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        void *p = InterlockedCompareExchangePointer(&c->ptr, NULL, NULL);
+        if (p) {
+            /* May succeed or fail with ERROR_INVALID_ADDRESS if freed concurrently — must never crash or corrupt */
+            VirtualAlloc(p, c->sz, MEM_RESET, PAGE_READWRITE);
+        }
+    }
+    return 0;
+}
+
 static void test_vm_reset(void)
 {
     HANDLE th[6];
@@ -346,6 +366,39 @@ static void test_vm_reset(void)
     DWORD w = WaitForMultipleObjects(6, th, TRUE, 15000);
     CHECK(w == WAIT_OBJECT_0, "test_vm_reset: wait=%lu", (unsigned long)w);
     for (int i = 0; i < 6; i++) if (th[i]) CloseHandle(th[i]);
+
+    /* Regression test (review #510): multi-chunk MEM_RESET racing against VirtualFree(MEM_RELEASE)
+     * + VirtualAlloc at the same VA + live writes (vm_unmap_gen must stop stale MADV_FREE). */
+    VmRaceCtx rctx = { NULL, 2 * 1024 * 1024, 0 };
+    HANDLE racer = CreateThread(NULL, 0, vm_reset_racer_thread, &rctx, 0, NULL);
+    for (int i = 0; i < 60; i++) {
+        BYTE *p = (BYTE *)VirtualAlloc(NULL, rctx.sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(p != NULL, "vm_race: alloc %d failed", i);
+        if (!p) break;
+        p[0] = (BYTE)(i + 1);
+        p[rctx.sz - 4096] = (BYTE)(i + 2);
+        InterlockedExchangePointer(&rctx.ptr, p);
+        Sleep(0);
+        CHECK(VirtualFree(p, 0, MEM_RELEASE), "vm_race: free %d failed", i);
+        /* Immediately reallocate at same size (likely reusing VA) and verify live writes stay intact */
+        BYTE *q = (BYTE *)VirtualAlloc(p, rctx.sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!q) q = (BYTE *)VirtualAlloc(NULL, rctx.sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(q != NULL, "vm_race: realloc %d failed", i);
+        if (q) {
+            BYTE pat = (BYTE)(0x5A ^ (i & 0xFF));
+            for (SIZE_T off = 0; off < rctx.sz; off += 4096) q[off] = pat;
+            for (SIZE_T off = 0; off < rctx.sz; off += 4096) {
+                if (q[off] != pat) { CHECK(0, "vm_race: corrupted byte at off=%zu", (size_t)off); break; }
+            }
+            InterlockedExchangePointer(&rctx.ptr, NULL);
+            CHECK(VirtualFree(q, 0, MEM_RELEASE), "vm_race: free2 %d failed", i);
+        } else {
+            InterlockedExchangePointer(&rctx.ptr, NULL);
+        }
+    }
+    InterlockedExchange(&rctx.stop, 1);
+    WaitForSingleObject(racer, 5000);
+    CloseHandle(racer);
 }
 
 /* ---- 6. Per-inode file_lock wait_gen ---- */

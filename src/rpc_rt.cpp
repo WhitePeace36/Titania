@@ -18,6 +18,7 @@
  *    a binding without an endpoint resolves to a live registrant (or the interface's well-known endpoint).
  */
 #include "ndr.h"
+#include "util/rwlock.h"
 #include "orpc.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -166,39 +167,11 @@ struct Binding {
     ~Binding() { for (int fd : idle) close(fd); }
 };
 /* the handles this process gave out (leaf lock): a handle is looked up here, never dereferenced unchecked */
-struct BindRdLock {
-    pthread_rwlock_t *l_;
-    explicit BindRdLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_rdlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~BindRdLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    BindRdLock(const BindRdLock &) = delete;
-    BindRdLock &operator=(const BindRdLock &) = delete;
-};
-struct BindWrLock {
-    pthread_rwlock_t *l_;
-    explicit BindWrLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_wrlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~BindWrLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    BindWrLock(const BindWrLock &) = delete;
-    BindWrLock &operator=(const BindWrLock &) = delete;
-};
 pthread_rwlock_t g_bind_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_mutex_t g_srv_drain_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_bind_cv = PTHREAD_COND_INITIALIZER;
 std::unordered_set<void *> g_live_bindings, g_live_cctx;
-void *binding_publish(Binding *b) { BindWrLock l(g_bind_lock); g_live_bindings.insert(b); return b; }
+void *binding_publish(Binding *b) { tt::ScopedWrLock l(g_bind_lock); g_live_bindings.insert(b); return b; }
 extern "C" {
 void tt_rpcrt4_ext_binding_freed(void *binding);
 }
@@ -220,7 +193,7 @@ void binding_release(Binding *b)
     }
     bool del = false;
     {
-        BindWrLock l(g_bind_lock);
+        tt::ScopedWrLock l(g_bind_lock);
         del = (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0);
         if (del) g_live_bindings.erase(b);
     }
@@ -242,7 +215,7 @@ struct BindingRef {
 };
 BindingRef binding_acquire(void *h)
 {
-    BindRdLock l(g_bind_lock);
+    tt::ScopedRdLock l(g_bind_lock);
     if (!h || !g_live_bindings.count(h)) return BindingRef();
     Binding *b = (Binding *)h;
     __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);
@@ -254,7 +227,7 @@ bool binding_free_handle(void *h)
     Binding *b = nullptr;
     bool del = false;
     {
-        BindWrLock l(g_bind_lock);
+        tt::ScopedWrLock l(g_bind_lock);
         if (!h || !g_live_bindings.count(h)) return false;
         b = (Binding *)h;
         if (b->server || b->freed) return false;
@@ -492,7 +465,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         ~Published()
         {
             {
-                BindWrLock l(g_bind_lock);
+                tt::ScopedWrLock l(g_bind_lock);
                 g_live_bindings.erase(b);
             }
             {
@@ -904,7 +877,7 @@ struct CCtx { Binding *b; uint32_t attr; GUID uuid; };   /* live while in g_live
 static bool cctx_destroy(void *p)
 {
     {
-        BindWrLock l(g_bind_lock);
+        tt::ScopedWrLock l(g_bind_lock);
         if (!p || !g_live_cctx.erase(p)) return false;
     }
     CCtx *c = (CCtx *)p;
@@ -915,7 +888,7 @@ static bool cctx_destroy(void *p)
 void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
 {
     memset(wire, 0, 20);
-    BindRdLock l(g_bind_lock);
+    tt::ScopedRdLock l(g_bind_lock);
     if (ctx && g_live_cctx.count(ctx)) { CCtx *c = (CCtx *)ctx; memcpy(wire, &c->attr, 4); memcpy(wire + 4, &c->uuid, 16); }
 }
 DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
@@ -929,7 +902,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
         return 0;
     }
     {
-        BindRdLock l(g_bind_lock);
+        tt::ScopedRdLock l(g_bind_lock);
         if (old && g_live_cctx.count(old) && ((CCtx *)old)->uuid == g) return 0;
     }
     BindingRef b = binding_acquire(binding);
@@ -937,7 +910,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
     CCtx *c = new (std::nothrow) CCtx{ b.p, attr, g };
     if (!c) return RPC_S_OUT_OF_MEMORY;
     {
-        BindWrLock l(g_bind_lock);
+        tt::ScopedWrLock l(g_bind_lock);
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);   /* the context handle keeps the association */
         g_live_cctx.insert(c);
     }
@@ -947,7 +920,7 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
 }
 void *tt_rpc_cctx_binding(void *ctx)
 {
-    BindRdLock l(g_bind_lock);
+    tt::ScopedRdLock l(g_bind_lock);
     return ctx && g_live_cctx.count(ctx) ? ((CCtx *)ctx)->b : nullptr;
 }
 

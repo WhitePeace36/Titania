@@ -6402,3 +6402,5 @@ src/winhttp.cpp                ^wave_1391_h3b_core_locks\b
 src/wininet.cpp                ^wave_1391_h3b_core_locks\b
 src/http.cpp                   ^wave_1391_h3b_core_locks\b
 src/rpc_rt.cpp                 ^wave_1391_h3b_core_locks\b
+src/util/rwlock.h              ^wave_1391_h3b_core_locks\b
+src/crypto.cpp                 ^wave_1391_h3b_core_locks\b

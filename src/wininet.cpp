@@ -13,6 +13,7 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/rwlock.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -330,34 +331,6 @@ struct inet {
         pthread_mutex_destroy(&mu);
     }
 };
-struct InetRdLock {
-    pthread_rwlock_t *l_;
-    explicit InetRdLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_rdlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~InetRdLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    InetRdLock(const InetRdLock &) = delete;
-    InetRdLock &operator=(const InetRdLock &) = delete;
-};
-struct InetWrLock {
-    pthread_rwlock_t *l_;
-    explicit InetWrLock(pthread_rwlock_t &l) : l_(&l) {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_wrlock(l_);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        }
-    }
-    ~InetWrLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
-    InetWrLock(const InetWrLock &) = delete;
-    InetWrLock &operator=(const InetWrLock &) = delete;
-};
 pthread_rwlock_t hmap_mu = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<uintptr_t, inet *> *hmap;
 uintptr_t hnext = 0x20000;
@@ -381,7 +354,7 @@ href get(void *hh, int kind = 0)
 {
     inet *i = nullptr;
     {
-        InetRdLock l(hmap_mu);
+        tt::ScopedRdLock l(hmap_mu);
         if (hmap) {
             auto it = hmap->find((uintptr_t)hh);
             if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
@@ -398,7 +371,7 @@ inet *detach(void *hh)
 {
     inet *i = nullptr;
     {
-        InetWrLock l(hmap_mu);
+        tt::ScopedWrLock l(hmap_mu);
         if (hmap) {
             auto it = hmap->find((uintptr_t)hh);
             if (it != hmap->end()) {
@@ -510,7 +483,7 @@ href create(int kind, inet *parent, DWORD_PTR ctx)
 }
 void *publish(inet *h)
 {
-    InetWrLock l(hmap_mu);
+    tt::ScopedWrLock l(hmap_mu);
     if (!hmap) hmap = new std::unordered_map<uintptr_t, inet *>();
     uintptr_t id = ++hnext;
     h->self = (void *)id;
@@ -2538,7 +2511,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     /* Recursively close child handles first (Windows WinINet closes request/connect children when a parent closes). */
     std::vector<void *> children;
     {
-        InetRdLock l(hmap_mu);
+        tt::ScopedRdLock l(hmap_mu);
         if (hmap) {
             for (const auto &kv : *hmap)
                 if (kv.second && (kv.second->parent == h ||
