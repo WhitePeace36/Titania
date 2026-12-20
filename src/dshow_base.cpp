@@ -923,6 +923,7 @@ HRESULT OutputPin::Disconnect()
 HRESULT MemInput::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
 ULONG MemInput::AddRef() { return pin_->AddRef(); }
 ULONG MemInput::Release() { return pin_->Release(); }
+HRESULT InputPin::create_pin_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
 HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
 {
     if (!alloc) return E_POINTER;
@@ -930,7 +931,7 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
     IMemAllocator_ *cur = static_cast<IMemAllocator_ *>(slot_addref(&pin_->alloc_));
     if (cur) { *alloc = cur; return S_OK; }
     IMemAllocator_ *fresh = nullptr;
-    HRESULT hr = create_mem_allocator(&fresh);
+    HRESULT hr = pin_->create_pin_allocator(&fresh);
     if (hr < 0 || !fresh) { *alloc = nullptr; return hr < 0 ? hr : E_OUTOFMEMORY; }
     auto fbox = slot_make(fresh);
     if (!fbox) { fresh->Release(); *alloc = nullptr; return E_OUTOFMEMORY; }
@@ -954,6 +955,7 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
 }
 HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
 {
+    if (!alloc) return E_POINTER;
     alloc->AddRef();
     auto abox = slot_make(alloc);
     if (!abox) { alloc->Release(); return E_OUTOFMEMORY; }
@@ -969,7 +971,6 @@ HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
 }
 HRESULT MemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly)
 {
-    if (!alloc) return E_POINTER;
     return pin_->notify_allocator(alloc, readonly);
 }
 HRESULT MemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props)
@@ -1265,6 +1266,22 @@ IMediaSeeking_ *PassThruSeeking::up()
     peer->Release();
     return s;
 }
+HRESULT WINAPI PassThruSeeking::GetCurrentPosition(LONGLONG *c)
+{
+    if (renderer_ && renderer_->track_current_position()) {
+        if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+        tt::ScopedLock l(renderer_->lock_);
+        if (renderer_->have_cur_time_) {
+            *c = renderer_->cur_sample_start_;
+            return S_OK;
+        }
+    }
+    IMediaSeeking_ *s = up();
+    if (!s) return E_NOTIMPL;
+    HRESULT hr = s->GetCurrentPosition(c);
+    s->Release();
+    return hr;
+}
 
 HRESULT PassThruPosition::get_Duration(REFTIME *t)
 {
@@ -1343,6 +1360,8 @@ HRESULT RendererPin::check_type(const AM_MEDIA_TYPE *mt) { return r_->accept(mt)
 HRESULT RendererPin::get_type(int i, AM_MEDIA_TYPE *mt) { return r_->type_at(i, mt); }
 HRESULT RendererPin::on_connect(IPin_ *) { return r_->connected(&mt_); }
 void RendererPin::on_disconnect() { r_->disconnected(); }
+HRESULT RendererPin::create_pin_allocator(IMemAllocator_ **out) { return r_->create_allocator(out); }
+HRESULT RendererPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly) { return r_->notify_allocator(alloc, readonly); }
 HRESULT RendererPin::query_extra(const GUID &iid, void **out)
 {
     if (r_->pin_query_extra(iid, out) == S_OK) return S_OK;
@@ -1350,10 +1369,12 @@ HRESULT RendererPin::query_extra(const GUID &iid, void **out)
 }
 
 Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id)
-    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_), position_(this, &seeking_)
+    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_, this), position_(this, &seeking_)
 {
     pins_.push_back(in_);
 }
+HRESULT Renderer::create_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
+HRESULT Renderer::notify_allocator(IMemAllocator_ *alloc, BOOL readonly) { return in_->InputPin::notify_allocator(alloc, readonly); }
 Renderer::~Renderer() { stop_eos_thread(); }
 void Renderer::destroy() { stop_eos_thread(); }
 void Renderer::stop_eos_thread()
@@ -1418,7 +1439,7 @@ HRESULT Renderer::on_stop()
     cond_broadcast();
     wait_render();
     if (th) { pthread_mutex_unlock(&lock_); thread_join(th); pthread_mutex_lock(&lock_); }
-    ready_ = false; last_end_ = 0;
+    ready_ = false; last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     stopped();
     return S_OK;
 }
@@ -1426,7 +1447,8 @@ HRESULT Renderer::on_pause()
 {
     if (state_ == State_Stopped) {
         if (decommit_on_stop() && in_->alloc_ && in_->peer_) in_->alloc_->Commit();
-        ready_ = !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false; last_end_ = 0;
+        ready_ = !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false;
+        last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     } else {
         if (block_in_pause()) ready_ = !in_->connected();
         if (!in_->connected()) complete_sent_ = false;
@@ -1490,6 +1512,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     if (state_ == State_Stopped) { hr = stopped_receive_hr(); goto out; }
     if (flushing_) { hr = flushing_receive_hr(); goto out; }
     if (eos_) { hr = eos_receive_hr(); goto out; }
+    if (timed) { have_cur_time_ = true; cur_sample_start_ = st; }
     prepare(s);
     paused_noblock = state_ == State_Paused && !block_in_pause();
     if (!ready_ && !paused_noblock) {
@@ -1540,6 +1563,7 @@ HRESULT Renderer::end_of_stream(InputPin *)
     if (state_ == State_Stopped || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
     eos_ = true;
     ready_ = true;
+    have_cur_time_ = false;
     cond_broadcast();
     deliver_eos();   /* paused: Run delivers it */
     return S_OK;
@@ -1550,7 +1574,7 @@ void Renderer::deliver_eos()
 {
     if (state_ != State_Running || !eos_ || flushing_ || complete_sent_) { pthread_mutex_unlock(&lock_); return; }
     REFERENCE_TIME due = eos_due_time();
-    if (clock_ && due > stream_now()) {
+    if (clock_ && due > 0 && due > stream_now()) {
         HANDLE old_th = eos_thread_; eos_thread_ = nullptr;
         unsigned gen = ++eos_gen_;
         auto *ctx = new (std::nothrow) EosWaitCtx{ this, gen, due };
@@ -1595,6 +1619,8 @@ HRESULT Renderer::end_flush(InputPin *)
     tt::ScopedLock l(lock_);
     flushing_ = false;
     last_end_ = 0;
+    have_cur_time_ = false;
+    cur_sample_start_ = 0;
     cond_broadcast();
     return S_OK;
 }

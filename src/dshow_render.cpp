@@ -92,7 +92,17 @@ struct IDirect3DDevice9_ : tt::IUnknown {
     virtual HRESULT WINAPI ColorFill(IDirect3DSurface9_ *s, const RECT *r, DWORD c) = 0;
     virtual HRESULT WINAPI CreateOffscreenPlainSurface(UINT w, UINT h, UINT fmt, UINT pool, IDirect3DSurface9_ **s, HANDLE *sh) = 0;
 };
-enum : UINT { D3DFMT_UNKNOWN = 0, D3DFMT_A8R8G8B8 = 21, D3DFMT_X8R8G8B8 = 22, D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2 };
+enum : UINT {
+    D3DFMT_UNKNOWN = 0,
+    D3DFMT_R8G8B8 = 20, D3DFMT_A8R8G8B8 = 21, D3DFMT_X8R8G8B8 = 22,
+    D3DFMT_R5G6B5 = 23, D3DFMT_X1R5G5B5 = 24, D3DFMT_A1R5G5B5 = 25, D3DFMT_A4R4G4B4 = 26,
+    D3DFMT_UYVY = 0x59565955u, D3DFMT_YUY2 = 0x32595559u,
+    D3DFMT_NV12 = 0x3231564Eu, D3DFMT_YV12 = 0x32315659u,
+    D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2
+};
+TT_GUID(MEDIASUBTYPE_UYVY_r, 0x59565955, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
+TT_GUID(MEDIASUBTYPE_ARGB1555_r, 0x297c55af, 0xe209, 0x4cb3, 0xb7, 0x57, 0xc7, 0x6d, 0x6b, 0x9c, 0x88, 0xa8);
+TT_GUID(MEDIASUBTYPE_ARGB4444_r, 0x6e6415e6, 0x5c24, 0x425f, 0x93, 0xcd, 0x80, 0x10, 0x2b, 0x3d, 0x1c, 0xca);
 
 /* VMR-9 (vmr9.h) */
 struct VMR9AllocationInfo { DWORD dwFlags, dwWidth, dwHeight; UINT Format, Pool; DWORD MinBuffers; SIZE szAspectRatio, szNativeSize; };
@@ -118,8 +128,46 @@ struct IVMRSurfaceAllocatorNotify9_ : tt::IUnknown {
     virtual HRESULT WINAPI AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s) = 0;
     virtual HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) = 0;
 };
-/* VMR-7 (strmif.h) */
+/* VMR-7 (strmif.h / vmrender.idl) */
 static const GUID IID_IVMRSurfaceAllocatorNotify_ = { 0xaada05a8, 0x5a4e, 0x4729, { 0xaf, 0x0b, 0xce, 0xa2, 0x7a, 0xed, 0x51, 0xe2 } };
+static const GUID IID_IVMRImagePresenter7_ = { 0xce704fe7, 0xe71e, 0x41fb, { 0xba, 0xa2, 0xc4, 0x40, 0x3e, 0x11, 0x82, 0xf5 } };
+struct VMRALLOCATIONINFO7_ {
+    DWORD dwFlags;
+    BITMAPINFOHEADER_ *lpHdr;
+    void *lpPixFmt;
+    SIZE szAspectRatio;
+    DWORD dwMinBuffers;
+    DWORD dwMaxBuffers;
+    DWORD dwInterlaceFlags;
+    SIZE szNativeSize;
+};
+struct VMRPRESENTATIONINFO7_ {
+    DWORD dwFlags;
+    void *lpSurf;
+    REFERENCE_TIME rtStart, rtEnd;
+    SIZE szAspectRatio;
+    RECT rcSrc, rcDst;
+    DWORD dwTypeSpecificFlags;
+    DWORD dwInterlaceFlags;
+};
+struct DDSCAPS2_VMR7 { DWORD dwCaps, dwCaps2, dwCaps3, dwCaps4; };
+struct IDirectDrawSurface7_r_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddAttachedSurface(void *) = 0;
+    virtual HRESULT WINAPI AddOverlayDirtyRect(RECT *) = 0;
+    virtual HRESULT WINAPI Blt(RECT *, void *, RECT *, DWORD, void *) = 0;
+    virtual HRESULT WINAPI BltBatch(void *, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI BltFast(DWORD, DWORD, void *, RECT *, DWORD) = 0;
+    virtual HRESULT WINAPI DeleteAttachedSurface(DWORD, void *) = 0;
+    virtual HRESULT WINAPI EnumAttachedSurfaces(void *, void *) = 0;
+    virtual HRESULT WINAPI EnumOverlayZOrders(DWORD, void *, void *) = 0;
+    virtual HRESULT WINAPI Flip(void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetAttachedSurface(DDSCAPS2_VMR7 *caps, IDirectDrawSurface7_r_ **out) = 0;
+};
+struct IVMRImagePresenter7_ : tt::IUnknown {
+    virtual HRESULT WINAPI StartPresenting(DWORD_PTR id) = 0;
+    virtual HRESULT WINAPI StopPresenting(DWORD_PTR id) = 0;
+    virtual HRESULT WINAPI PresentImage(DWORD_PTR id, VMRPRESENTATIONINFO7_ *info) = 0;
+};
 struct IVMRSurfaceAllocatorNotify7_;
 struct IVMRSurfaceAllocator7_ : tt::IUnknown {
     virtual HRESULT WINAPI AllocateSurface(DWORD_PTR id, void *info, DWORD *n, void **s) = 0;
@@ -382,8 +430,15 @@ constexpr LONG WS_OVERLAPPEDWINDOW_ = 0x00CF0000, WS_CHILD_ = 0x40000000, WS_POP
 constexpr int GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, GWLP_USERDATA_ = -21;
 constexpr UINT SWP_NOSIZE_ = 1, SWP_NOMOVE_ = 2, SWP_NOZORDER_ = 4, SWP_NOACTIVATE_ = 0x10, SWP_FRAMECHANGED_ = 0x20;
 constexpr UINT WM_DSHOW_DESTROY_ = 0x8000 + 0x47; /* WM_APP + 0x47: cross-thread safe destroy */
+constexpr UINT WM_DSHOW_CREATE_  = 0x8000 + 0x48; /* WM_APP + 0x48: create renderer window on quartz UI thread */
 
 class VideoRenderer;
+static thread_local bool tls_in_threaded_graph = false;
+} // namespace
+void dshow_set_threaded_graph(bool on) { tls_in_threaded_graph = on; }
+bool dshow_in_threaded_graph() { return tls_in_threaded_graph; }
+namespace {
+
 pthread_once_t class_once = PTHREAD_ONCE_INIT;
 LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l);
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
@@ -395,6 +450,50 @@ void register_class()
     wc.proc = video_wndproc;
     wc.name = DSW("VideoRenderer");
     w32.RegisterClassW(&wc);
+}
+
+static pthread_mutex_t g_ui_lock = PTHREAD_MUTEX_INITIALIZER;
+static HWND g_quartz_ui_hwnd = nullptr;
+static DWORD g_quartz_ui_tid = 0;
+struct QuartzUiInit { HANDLE ready; };
+static void quartz_ui_thread_proc(void *arg)
+{
+    auto *init = (QuartzUiInit *)arg;
+    pthread_once(&class_once, register_class);
+    HWND h = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW(""), 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    __atomic_store_n(&g_quartz_ui_tid, w32.GetCurrentThreadId(), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_quartz_ui_hwnd, h, __ATOMIC_RELEASE);
+    if (init) {
+        if (init->ready) w32.SetEvent(init->ready);
+        delete init;
+    }
+    if (!h) return;
+    MSG msg{};
+    while (w32.GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        w32.TranslateMessage(&msg);
+        w32.DispatchMessageW(&msg);
+    }
+}
+static HWND ensure_quartz_ui_thread()
+{
+    HWND h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+    if (h && w32.IsWindow(h)) return h;
+    tt::ScopedLock l(g_ui_lock);
+    h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+    if (h && w32.IsWindow(h)) return h;
+    HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return nullptr;
+    auto *init = new (std::nothrow) QuartzUiInit{ ev };
+    if (!init) { w32.CloseHandle(ev); return nullptr; }
+    HANDLE th = thread_start(quartz_ui_thread_proc, init);
+    if (th) {
+        w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
+        w32.CloseHandle(th);
+    } else {
+        delete init;
+    }
+    w32.CloseHandle(ev);
+    return __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
 }
 
 class VideoWindowImpl final : public IVideoWindow_ {
@@ -529,18 +628,93 @@ public:
     HRESULT WINAPI GetAspectRatioMode(DWORD *m) override;
     HRESULT WINAPI SetAspectRatioMode(DWORD m) override;
 };
+struct Notify9State {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    VideoRenderer *r = nullptr;
+    std::vector<DWORD> active_tids;
+    ~Notify9State()
+    {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+};
+struct Notify9Pin {
+    std::shared_ptr<Notify9State> st;
+    VideoRenderer *r = nullptr;
+    DWORD tid = 0;
+    explicit Notify9Pin(const std::shared_ptr<Notify9State> &s) : st(s)
+    {
+        if (!st) return;
+        tt::ScopedLock l(st->mu);
+        if (st->r) {
+            r = st->r;
+            tid = w32.GetCurrentThreadId();
+            st->active_tids.push_back(tid);
+        }
+    }
+    ~Notify9Pin()
+    {
+        if (!r || !st) return;
+        tt::ScopedLock l(st->mu);
+        for (size_t i = st->active_tids.size(); i-- > 0; ) {
+            if (st->active_tids[i] == tid) { st->active_tids.erase(st->active_tids.begin() + (ptrdiff_t)i); break; }
+        }
+        pthread_cond_broadcast(&st->cv);
+    }
+};
 class AllocNotify final : public IVMRSurfaceAllocatorNotify9_ {
 public:
-    VideoRenderer *r;
-    explicit AllocNotify(VideoRenderer *v) : r(v) {}
+    std::atomic<LONG> refs_{ 1 };
+    std::shared_ptr<Notify9State> state_;
+    explicit AllocNotify(std::shared_ptr<Notify9State> st) : state_(std::move(st)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
+    ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG c = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
     HRESULT WINAPI AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_ *a) override;
     HRESULT WINAPI SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR m) override;
     HRESULT WINAPI ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m) override;
     HRESULT WINAPI AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s) override;
     HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) override;
+};
+class VmrAllocator final : public IMemAllocator_ {
+public:
+    std::atomic<LONG> refs_{ 1 };
+    std::shared_ptr<Notify9State> state_;
+    IMemAllocator_ *inner_ = nullptr;
+    VmrAllocator(std::shared_ptr<Notify9State> st, IMemAllocator_ *inner) : state_(std::move(st)), inner_(inner) {}
+    ~VmrAllocator() { if (inner_) inner_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IMemAllocator) {
+            AddRef();
+            *out = static_cast<IMemAllocator_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs_.fetch_add(1, std::memory_order_acq_rel) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG c = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return (ULONG)c;
+    }
+    HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override;
+    HRESULT WINAPI GetProperties(ALLOCATOR_PROPERTIES *props) override { return inner_->GetProperties(props); }
+    HRESULT WINAPI Commit() override { return inner_->Commit(); }
+    HRESULT WINAPI Decommit() override { return inner_->Decommit(); }
+    HRESULT WINAPI GetBuffer(IMediaSample_ **s, REFERENCE_TIME *st, REFERENCE_TIME *en, DWORD fl) override { return inner_->GetBuffer(s, st, en, fl); }
+    HRESULT WINAPI ReleaseBuffer(IMediaSample_ *s) override { return inner_->ReleaseBuffer(s); }
 };
 class AllocNotify7 final : public IVMRSurfaceAllocatorNotify7_ {
 public:
@@ -678,8 +852,9 @@ public:
     FilterConfig cfg_{ this };
     WindowlessControl wl_{ this };
     AspectRatioControl ar_{ this };
-    AllocNotify an_{ this };
+    std::shared_ptr<Notify9State> notify9_state_;
     AllocNotify7 an7_{ this };
+    DWORD req_buffers_ = 1;
     EvrService evs_{ this };
     EvrDisplay evd_{ this };
     EvrConfig evc_{ this };
@@ -717,17 +892,32 @@ public:
         void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (p) p->Release(); delete this; } }
         static ApBox *adopt(tt::IUnknown *owned) { auto *b = owned ? new (std::nothrow) ApBox(owned) : nullptr; if (!b && owned) owned->Release(); return b; }
     };
+    struct Surfaces9Box {
+        std::vector<IDirect3DSurface9_ *> v;
+        ~Surfaces9Box() { for (auto *s : v) if (s) s->Release(); }
+    };
+    struct Surfaces7Box {
+        std::vector<IDirectDrawSurface7_r_ *> v; /* [0] unowned (AllocateSurface does not AddRef), [1..] AddRef'd via GetAttachedSurface */
+        ~Surfaces7Box() { for (size_t i = 1; i < v.size(); ++i) if (v[i]) v[i]->Release(); }
+    };
     ApBox *alloc9_box_ = nullptr;
     ApBox *presenter_box_ = nullptr;
     DWORD_PTR alloc_id_ = 0;
     ApBox *dev_box_ = nullptr;
-    IVMRSurfaceAllocator7_ *alloc7_ = nullptr;
+    ApBox *alloc7_box_ = nullptr;
+    ApBox *pres7_box_ = nullptr;
     tt::IUnknown *ddraw7_ = nullptr;
     DWORD_PTR alloc7_id_ = 0;
+    std::shared_ptr<Surfaces7Box> surfaces7_;
+    DWORD present7_idx_ = 0;
+    bool presenting7_ = false;
+    bool ap7_allocated_ = false;
+    std::shared_ptr<Surfaces9Box> surfaces9_; /* acquired via GetSurface during init_device, released before TerminateDevice */
     DWORD surfaces_ = 0, next_surface_ = 0;
     IDirect3DSurface9_ *staging_ = nullptr;
     bool presenting_ = false;
     bool ap_connected_ = false;   /* the allocator-presenter's device is set up for the connection */
+    bool alloc9_terminated_ = false;
     /* renderless: the allocator-presenter, device and surfaces against the game's thread changing them
      * (bug: ChangeD3DDevice after a device reset freed the staging surface under the streaming thread).
      * Recursive (the allocator calls AllocateSurfaceHelper from InitializeDevice); taken after lock_,
@@ -879,24 +1069,78 @@ public:
         pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&present_lock_, &a);
         pthread_mutexattr_destroy(&a);
+        notify9_state_ = std::make_shared<Notify9State>();
+        notify9_state_->r = this;
         if (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9) create_window();
     }
     void destroy() override
     {
+        if (notify9_state_) {
+            DWORD self_tid = w32.GetCurrentThreadId();
+            pthread_mutex_lock(&notify9_state_->mu);
+            notify9_state_->r = nullptr;
+            for (;;) {
+                size_t other = 0;
+                for (DWORD t : notify9_state_->active_tids) if (t != self_tid) ++other;
+                if (other == 0) break;
+                pthread_cond_wait(&notify9_state_->cv, &notify9_state_->mu);
+            }
+            pthread_mutex_unlock(&notify9_state_->mu);
+        }
         destroy_window();
         Renderer::destroy();
+        free_surfaces7();
+        ApBox *term_alloc = nullptr, *old_alloc = nullptr, *old_pres = nullptr, *old_dev = nullptr;
+        ApBox *old_a7 = nullptr, *old_p7 = nullptr;
+        IDirect3DSurface9_ *old_staging = nullptr;
+        tt::IUnknown *old_dd7 = nullptr;
+        DWORD_PTR term_id = 0;
+        std::shared_ptr<Surfaces9Box> old_surfs9;
+        {
+            tt::ScopedLock p(present_lock_);
+            old_surfs9.swap(surfaces9_);
+            if (alloc9_box_ && !alloc9_terminated_) {
+                term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_;
+                alloc9_terminated_ = true;
+            }
+            old_pres = presenter_box_; presenter_box_ = nullptr;
+            old_alloc = alloc9_box_; alloc9_box_ = nullptr;
+            old_dev = dev_box_; dev_box_ = nullptr;
+            old_staging = staging_; staging_ = nullptr;
+            old_a7 = alloc7_box_; alloc7_box_ = nullptr;
+            old_p7 = pres7_box_; pres7_box_ = nullptr;
+            old_dd7 = ddraw7_; ddraw7_ = nullptr;
+            surfaces_ = 0;
+            ap_connected_ = false;
+        }
+        old_surfs9.reset();
+        if (term_alloc) {
+            static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p)->TerminateDevice(term_id);
+            term_alloc->unpin();
+        }
+        if (old_staging) old_staging->Release();
+        if (old_pres) old_pres->unpin();
+        if (old_alloc) old_alloc->unpin();
+        if (old_dev) old_dev->unpin();
+        if (old_p7) old_p7->unpin();
+        if (old_a7) old_a7->unpin();
+        if (old_dd7) old_dd7->Release();
     }
     ~VideoRenderer()
     {
         destroy_window();
+        surfaces9_.reset();
+        surfaces7_.reset();
         if (staging_) staging_->Release();
         if (presenter_box_) presenter_box_->unpin();
         if (alloc9_box_) alloc9_box_->unpin();
         if (dev_box_) dev_box_->unpin();
-        if (alloc7_) alloc7_->Release();
+        if (pres7_box_) pres7_box_->unpin();
+        if (alloc7_box_) alloc7_box_->unpin();
         if (ddraw7_) ddraw7_->Release();
     }
     bool windowed() const { return kind_ != KIND_EVR && mode_ == VMRMode_Windowed; }
+    bool track_current_position() const override { return kind_ == KIND_VR; }
     HRESULT eos_receive_hr() const override { return E_UNEXPECTED; }
     /* Win11: the Video Renderer fails a stopped or flushing Receive with E_FAIL, the VMRs a stopped one with
      * VFW_E_WRONG_STATE and a flushing one with S_FALSE */
@@ -915,7 +1159,12 @@ public:
             p = static_cast<IVMRWindowlessControl_ *>(&wl_);
         else if ((iid == IID_IVMRAspectRatioControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRAspectRatioControl_ && kind_ == KIND_VMR7))
             p = static_cast<IVMRAspectRatioControl_ *>(&ar_);
-        else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(&an_);
+        else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
+            auto *n = new (std::nothrow) AllocNotify(notify9_state_);
+            if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
+            *out = static_cast<IVMRSurfaceAllocatorNotify9_ *>(n);
+            return S_OK;
+        }
         else if (iid == IID_IVMRSurfaceAllocatorNotify_ && kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify7_ *>(&an7_);
         else if (((iid == IID_IVMRMixerControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRMixerControl_ && kind_ == KIND_VMR7)) && streams_ > 0) p = static_cast<IVMRMixerControl9_ *>(&mix_);
         else if (iid == IID_IDirectDrawVideo_ && kind_ == KIND_VR) p = static_cast<IDirectDrawVideo_r_ *>(&ddv_);
@@ -960,6 +1209,28 @@ public:
         return E_NOINTERFACE;
     }
 
+    HRESULT create_allocator(IMemAllocator_ **out) override
+    {
+        if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) return Renderer::create_allocator(out);
+        IMemAllocator_ *inner = nullptr;
+        HRESULT hr = create_mem_allocator(&inner);
+        if (hr < 0 || !inner) return hr < 0 ? hr : E_OUTOFMEMORY;
+        auto *va = new (std::nothrow) VmrAllocator(notify9_state_, inner);
+        if (!va) { inner->Release(); return E_OUTOFMEMORY; }
+        *out = va;
+        return S_OK;
+    }
+    HRESULT notify_allocator(IMemAllocator_ *alloc, BOOL readonly) override
+    {
+        if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) return Renderer::notify_allocator(alloc, readonly);
+        if (!alloc) return E_FAIL;
+        {
+            tt::ScopedLock l(lock_);
+            if (alloc != in_->alloc_) return E_FAIL;
+        }
+        return S_OK;
+    }
+
     /* ---- types ---- */
     HRESULT accept(const AM_MEDIA_TYPE *mt) override
     {
@@ -978,23 +1249,30 @@ public:
                               mt->subtype == MEDIASUBTYPE_RGB555);
             if (b->biBitCount == 32 || b->biBitCount == 24) return S_OK;
             if (known_rgb && (b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
+            if (mt->subtype == MEDIASUBTYPE_UYVY_r && b->biBitCount == 16) return S_OK;
+            if (mode_ == VMRMode_Renderless && mt->subtype == MEDIASUBTYPE_YUY2 && b->biBitCount == 16) return S_OK;
             return S_FALSE;
         }
         if (kind_ == KIND_VMR9) {
             bool ok_sub = (mt->subtype == MEDIASUBTYPE_RGB32) || (mt->subtype == MEDIASUBTYPE_ARGB32) ||
                           (mt->subtype == MEDIASUBTYPE_RGB24) || (mt->subtype == MEDIASUBTYPE_RGB565) ||
                           (mt->subtype == MEDIASUBTYPE_RGB555);
-            if (!ok_sub) return S_FALSE;
+            bool ok_rl = (mode_ == VMRMode_Renderless) && (
+                          (mt->subtype == MEDIASUBTYPE_ARGB1555_r) || (mt->subtype == MEDIASUBTYPE_ARGB4444_r) ||
+                          (mt->subtype == MEDIASUBTYPE_NV12) || (mt->subtype == MEDIASUBTYPE_UYVY_r) ||
+                          (mt->subtype == MEDIASUBTYPE_YUY2) || (mt->subtype == MEDIASUBTYPE_YV12));
+            if (!ok_sub && !ok_rl) return S_FALSE;
             if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
             if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
             LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
             if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
-            if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 15) return S_FALSE;
+            if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 15 && !(ok_rl && b->biBitCount == 12)) return S_FALSE;
             return S_OK;
         }
         bool ok_sub = (mt->subtype == MEDIASUBTYPE_RGB32) || (mt->subtype == MEDIASUBTYPE_ARGB32) ||
                       (mt->subtype == MEDIASUBTYPE_RGB24) || (mt->subtype == MEDIASUBTYPE_RGB565) ||
-                      (mt->subtype == MEDIASUBTYPE_RGB555) || (mt->subtype == MEDIASUBTYPE_RGB8);
+                      (mt->subtype == MEDIASUBTYPE_RGB555) || (mt->subtype == MEDIASUBTYPE_RGB8) ||
+                      (mt->subtype == MEDIASUBTYPE_UYVY_r);
         if (!ok_sub) return S_FALSE;
         if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
         if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
@@ -1014,6 +1292,11 @@ public:
             if (mt->formattype == FORMAT_VideoInfo2) {
                 const VIDEOINFOHEADER2_ *v2 = (const VIDEOINFOHEADER2_ *)mt->pbFormat;
                 if (v2->dwPictAspectRatioX && v2->dwPictAspectRatioY) { arx_ = (LONG)v2->dwPictAspectRatioX; ary_ = (LONG)v2->dwPictAspectRatioY; }
+            } else if (mt->formattype == FORMAT_VideoInfo && mt->cbFormat >= sizeof(VIDEOINFOHEADER_) && mt->pbFormat) {
+                const VIDEOINFOHEADER_ *v1 = (const VIDEOINFOHEADER_ *)mt->pbFormat;
+                LONG tw = v1->rcTarget.right - v1->rcTarget.left;
+                LONG th = v1->rcTarget.bottom - v1->rcTarget.top;
+                if (tw > 0 && th > 0) { arx_ = tw; ary_ = th; }
             }
             src_ = { 0, 0, w_, h_ };
             src_default_ = true;
@@ -1024,12 +1307,6 @@ public:
             raw_frame_.clear();
             next_raw_.clear();
         }
-        if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
-            HRESULT hr = init_device();
-            if (hr < 0) return hr;
-            tt::ScopedLock p(present_lock_);
-            ap_connected_ = true;
-        }
         if (windowed()) {
             if (!hwnd_) create_window();
             if (!hwnd_) return E_FAIL;
@@ -1037,17 +1314,43 @@ public:
         }
         return S_OK;
     }
+    void free_surfaces7()
+    {
+        std::shared_ptr<Surfaces7Box> old_s7;
+        ApBox *a7_box = nullptr;
+        DWORD_PTR id7 = 0;
+        {
+            tt::ScopedLock p(present_lock_);
+            old_s7.swap(surfaces7_);
+            present7_idx_ = 0;
+            if (ap7_allocated_ && alloc7_box_) {
+                a7_box = alloc7_box_;
+                a7_box->pin();
+                id7 = alloc7_id_;
+                ap7_allocated_ = false;
+            }
+        }
+        old_s7.reset();
+        if (a7_box) {
+            static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->FreeSurface(id7);
+            a7_box->unpin();
+        }
+    }
     void disconnected() override
     {
+        free_surfaces7();
         IDirect3DSurface9_ *old_staging = nullptr;
         ApBox *term_alloc = nullptr;
         DWORD_PTR term_id = 0;
+        std::shared_ptr<Surfaces9Box> old_surfs9;
         {
             tt::ScopedLock p(present_lock_);
             ap_connected_ = false;
-            if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; }
+            old_surfs9.swap(surfaces9_);
+            if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; alloc9_terminated_ = true; }
             old_staging = staging_; staging_ = nullptr;
         }
+        old_surfs9.reset();
         if (term_alloc) {
             static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p)->TerminateDevice(term_id);
             term_alloc->unpin();
@@ -1069,6 +1372,16 @@ public:
         if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return;
         LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
         if (b->biWidth > 16384 || rows > 16384) return;
+        if (mode_ == VMRMode_Renderless && (kind_ == KIND_VMR7 || kind_ == KIND_VMR9) &&
+            (b->biBitCount == 0 || b->biBitCount == 12 || in_->mt_.subtype == MEDIASUBTYPE_UYVY_r ||
+             in_->mt_.subtype == MEDIASUBTYPE_YUY2 || in_->mt_.subtype == MEDIASUBTYPE_NV12 ||
+             in_->mt_.subtype == MEDIASUBTYPE_YV12)) {
+            tt::ScopedLock l(frame_lock_);
+            next_start_ = next_end_ = 0;
+            next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
+            have_next_ = true;
+            return;
+        }
         DWORD bpp = b->biBitCount == 8 ? 1 : (b->biBitCount == 16 || b->biBitCount == 15) ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
         if (!bpp) return;
         uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
@@ -1082,8 +1395,9 @@ public:
         if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
         next_.resize((size_t)dst_bytes);
         size_t wu = (size_t)(uint32_t)w_;
+        bool is_uyvy = (in_->mt_.subtype == MEDIASUBTYPE_UYVY_r);
         for (LONG y = 0; y < h_; y++) {
-            const BYTE *row = b->biHeight > 0 ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
+            const BYTE *row = (!is_uyvy && b->biHeight > 0) ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
             BYTE *dst = next_.data() + (size_t)y * wu * 4u;
             if (bpp == 4) {
                 memcpy(dst, row, wu * 4u);
@@ -1093,6 +1407,23 @@ public:
                     dst[x * 4u + 1] = row[x * 3u + 1];
                     dst[x * 4u + 2] = row[x * 3u + 2];
                     dst[x * 4u + 3] = 0xff;
+                }
+            } else if (bpp == 2 && is_uyvy) {
+                auto clamp8 = [](int v) -> BYTE { return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
+                for (size_t x = 0; x + 1 < wu; x += 2) {
+                    int u = (int)row[x * 2u + 0] - 128;
+                    int y0 = (int)row[x * 2u + 1] - 16;
+                    int v = (int)row[x * 2u + 2] - 128;
+                    int y1 = (int)row[x * 2u + 3] - 16;
+                    int c0 = 298 * y0, c1 = 298 * y1;
+                    dst[x * 4u + 0] = clamp8((c0 + 516 * u + 128) >> 8);
+                    dst[x * 4u + 1] = clamp8((c0 - 100 * u - 208 * v + 128) >> 8);
+                    dst[x * 4u + 2] = clamp8((c0 + 409 * v + 128) >> 8);
+                    dst[x * 4u + 3] = 0xff;
+                    dst[(x + 1) * 4u + 0] = clamp8((c1 + 516 * u + 128) >> 8);
+                    dst[(x + 1) * 4u + 1] = clamp8((c1 - 100 * u - 208 * v + 128) >> 8);
+                    dst[(x + 1) * 4u + 2] = clamp8((c1 + 409 * v + 128) >> 8);
+                    dst[(x + 1) * 4u + 3] = 0xff;
                 }
             } else if (bpp == 2) {
                 bool is565 = (in_->mt_.subtype == MEDIASUBTYPE_RGB565);
@@ -1119,24 +1450,29 @@ public:
         if (kind_ == KIND_VR && total64 <= 256ull * 1024ull * 1024ull)
             next_raw_.assign(p, p + (size_t)total64);
         next_start_ = next_end_ = 0;
-        s->GetTime(&next_start_, &next_end_);
+        next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
         have_next_ = true;
     }
-    void show_preroll(IMediaSample_ *) override { output(); }
-    void render(IMediaSample_ *) override { output(); }
+    bool next_time_valid_ = false, frame_time_valid_ = false;
+    void show_preroll(IMediaSample_ *) override { output(false); }
+    void render(IMediaSample_ *) override { output(false); }
     bool drop_late() override { return true; }
-    void output()
+    void output(bool is_repaint = true)
     {
+        bool had_new = false;
         {
             tt::ScopedLock l(frame_lock_);
             if (have_next_) {
-                frame_.swap(next_);
+                if (!next_.empty()) frame_.swap(next_);
                 raw_frame_.swap(next_raw_);
                 frame_start_ = next_start_; frame_end_ = next_end_;
+                frame_time_valid_ = next_time_valid_;
                 have_next_ = false;
+                had_new = true;
             }
         }
-        if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) { present(); return; }
+        if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) { if (had_new || is_repaint) present(); return; }
+        if (kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) { if (had_new || is_repaint) present7(); return; }
         HWND h = windowed() ? hwnd_ : clip_;
         if (!h) return;
         HDC dc = w32.GetDC(h);
@@ -1196,13 +1532,30 @@ public:
         return true;
     }
 
-    /* ---- the renderer's window (created on the calling thread, matching Win11 quartz) ---- */
+    /* ---- the renderer's window (on shared quartz UI thread for CLSID_FilterGraph, calling thread otherwise) ---- */
     void create_window()
     {
         static bool quartz_loaded;
         if (!__atomic_load_n(&quartz_loaded, __ATOMIC_ACQUIRE)) {
             if (tt_load_library("quartz.dll", nullptr))
                 __atomic_store_n(&quartz_loaded, true, __ATOMIC_RELEASE);
+        }
+        if (dshow_in_threaded_graph()) {
+            HWND ui = ensure_quartz_ui_thread();
+            if (ui) {
+                HWND created = (HWND)w32.SendMessageW(ui, WM_DSHOW_CREATE_, 0, (LPARAM)this);
+                bool adopted = false;
+                {
+                    tt::ScopedLock l(wlock_);
+                    if (!hwnd_ && created) {
+                        hwnd_ = created;
+                        wtid_ = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
+                        adopted = true;
+                    }
+                }
+                if (adopted) return;
+                if (created) w32.SendMessageW(created, WM_DSHOW_DESTROY_, 0, 0);
+            }
         }
         tt::ScopedLock l(wlock_);
         if (hwnd_) return;
@@ -1225,10 +1578,16 @@ public:
         if (!h) return;
         w32.SetWindowLongPtrW(h, GWLP_USERDATA_, 0);
         if (tid && w32.GetCurrentThreadId() != tid) {
-            w32.ShowWindow(h, 0);
-            w32.SetParent(h, nullptr);
-            w32.PostMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
+            DWORD ui_tid = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
+            if (ui_tid && tid == ui_tid)
+                w32.SendMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
+            else
+                w32.PostMessageW(h, WM_DSHOW_DESTROY_, 0, 0);
         } else {
+            w32.ShowWindow(h, 0);
+            LONG st = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
+            if (st & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(st & ~WS_CHILD_));
+            if (w32.GetParent(h)) w32.SetParent(h, nullptr);
             w32.DestroyWindow(h);
         }
     }
@@ -1245,7 +1604,11 @@ public:
     {
         if (aborted_.load(std::memory_order_relaxed)) {
             tt::ScopedLock l(lock_);
-            if (state_ != State_Stopped && !flushing_) return E_UNEXPECTED;
+            if (state_ != State_Stopped && !flushing_) {
+                ready_ = true;
+                cond_broadcast();
+                return E_UNEXPECTED;
+            }
         }
         return Renderer::receive(pin, s);
     }
@@ -1262,22 +1625,30 @@ public:
             w32.ShowWindow(hwnd_, 1 /* SW_SHOWNORMAL */);
         ApBox *pres = nullptr;
         DWORD_PTR id = 0;
+        ApBox *p7 = nullptr;
+        DWORD_PTR id7 = 0;
         {
             tt::ScopedLock p(present_lock_);
             if (presenter_box_ && !presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = true; }
+            if (pres7_box_ && !presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = true; }
         }
         if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StartPresenting(id); pres->unpin(); }
+        if (p7) { static_cast<IVMRImagePresenter7_ *>(p7->p)->StartPresenting(id7); p7->unpin(); }
     }
     void stopped() override
     {
         {
             ApBox *pres = nullptr;
             DWORD_PTR id = 0;
+            ApBox *p7 = nullptr;
+            DWORD_PTR id7 = 0;
             {
                 tt::ScopedLock p(present_lock_);
                 if (presenter_box_ && presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = false; }
+                if (pres7_box_ && presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = false; }
             }
             if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StopPresenting(id); pres->unpin(); }
+            if (p7) { static_cast<IVMRImagePresenter7_ *>(p7->p)->StopPresenting(id7); p7->unpin(); }
         }
         tt::ScopedLock l(frame_lock_);
         /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
@@ -1289,15 +1660,141 @@ public:
         have_next_ = false;
     }
 
-    /* ---- renderless (VMR-9 allocator-presenter) ---- */
-    HRESULT init_device()
+    /* ---- renderless (VMR-9 and VMR-7 allocator-presenter) ---- */
+    HRESULT init_surfaces7(DWORD req_bufs)
     {
+        if (!req_bufs) req_bufs = 1;
+        ApBox *a7_box = nullptr;
+        bool need_pres = false;
+        DWORD_PTR id = 0;
+        BITMAPINFOHEADER_ bih{};
+        VMRALLOCATIONINFO7_ info{};
+        {
+            tt::ScopedLock p(present_lock_);
+            if (!alloc7_box_) return VFW_E_VMR_NO_AP_SUPPLIED;
+            a7_box = alloc7_box_;
+            a7_box->pin();
+            need_pres = (pres7_box_ == nullptr);
+            id = alloc7_id_;
+            tt::ScopedLock l(frame_lock_);
+            bih = raw_bih_;
+            info.dwFlags = 0x10u /* AMAP_DIRECTED_FLIP */ | 0x04u /* AMAP_ALLOW_SYSMEM */;
+            info.lpHdr = &bih;
+            info.lpPixFmt = nullptr;
+            info.szAspectRatio = { arx_, ary_ };
+            info.dwMinBuffers = req_bufs;
+            info.dwMaxBuffers = req_bufs;
+            info.dwInterlaceFlags = 0;
+            info.szNativeSize = { w_, h_ };
+        }
+        auto *a7 = static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p);
+        if (need_pres) {
+            IVMRImagePresenter7_ *pr = nullptr;
+            if (a7->QueryInterface(IID_IVMRImagePresenter7_, (void **)&pr) >= 0 && pr) {
+                ApBox *pb = ApBox::adopt(pr);
+                if (pb) {
+                    ApBox *drop = nullptr;
+                    {
+                        tt::ScopedLock p(present_lock_);
+                        if (alloc7_box_ == a7_box && !pres7_box_) pres7_box_ = pb;
+                        else drop = pb;
+                    }
+                    if (drop) drop->unpin();
+                }
+            }
+        }
+        DWORD n = req_bufs;
+        void *front_raw = nullptr;
+        HRESULT hr = a7->AllocateSurface(id, &info, &n, &front_raw);
+        if (hr < 0 || !front_raw) {
+            a7_box->unpin();
+            return hr < 0 ? hr : E_FAIL;
+        }
+        auto box = std::make_shared<Surfaces7Box>();
+        auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
+        box->v.push_back(front);
+        IDirectDrawSurface7_r_ *cur = front;
+        for (DWORD i = 1; i < n; ++i) {
+            DDSCAPS2_VMR7 caps{};
+            caps.dwCaps = 0x10u /* DDSCAPS_FLIP */;
+            IDirectDrawSurface7_r_ *nxt = nullptr;
+            if (cur->GetAttachedSurface(&caps, &nxt) < 0 || !nxt || nxt == front) {
+                if (nxt) nxt->Release();
+                break;
+            }
+            box->v.push_back(nxt);
+            cur = nxt;
+        }
+        std::shared_ptr<Surfaces7Box> old_box;
+        bool committed = false;
+        {
+            tt::ScopedLock p(present_lock_);
+            if (alloc7_box_ == a7_box) {
+                old_box.swap(surfaces7_);
+                surfaces7_ = std::move(box);
+                present7_idx_ = 0;
+                ap7_allocated_ = true;
+                req_buffers_ = req_bufs;
+                committed = true;
+            } else {
+                old_box = std::move(box);
+            }
+        }
+        old_box.reset();
+        if (!committed) a7->FreeSurface(id);
+        a7_box->unpin();
+        return committed ? S_OK : VFW_E_WRONG_STATE;
+    }
+    void present7()
+    {
+        ApBox *a7_box = nullptr;
+        ApBox *p7_box = nullptr;
+        DWORD_PTR id = 0;
+        std::shared_ptr<Surfaces7Box> s7_box;
+        IDirectDrawSurface7_r_ *surf = nullptr;
+        {
+            tt::ScopedLock p(present_lock_);
+            if (!alloc7_box_ || !surfaces7_ || surfaces7_->v.empty()) return;
+            a7_box = alloc7_box_; a7_box->pin();
+            p7_box = pres7_box_; if (p7_box) p7_box->pin();
+            id = alloc7_id_;
+            s7_box = surfaces7_;
+            size_t cnt = s7_box->v.size();
+            if (cnt > 1) {
+                size_t back_cnt = cnt - 1;
+                size_t idx = cnt - 1 - (present7_idx_++ % back_cnt);
+                surf = s7_box->v[idx];
+            } else {
+                surf = s7_box->v[0];
+            }
+        }
+        if (surf) {
+            static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0);
+            VMRPRESENTATIONINFO7_ pi{};
+            {
+                tt::ScopedLock l(frame_lock_);
+                pi.dwFlags = frame_time_valid_ ? 8u /* VMRSample_TimeValid */ : 0u;
+                pi.lpSurf = surf;
+                pi.rtStart = frame_start_;
+                pi.rtEnd = frame_end_;
+                pi.szAspectRatio = { arx_, ary_ };
+            }
+            if (p7_box) static_cast<IVMRImagePresenter7_ *>(p7_box->p)->PresentImage(id, &pi);
+        }
+        s7_box.reset();
+        if (p7_box) p7_box->unpin();
+        a7_box->unpin();
+    }
+    HRESULT init_device(DWORD req_bufs = 0)
+    {
+        if (!req_bufs) req_bufs = req_buffers_ ? req_buffers_ : 1;
         ApBox *alloc_b = nullptr;
         bool need_pres = false;
         DWORD_PTR id = 0;
         VMR9AllocationInfo info = {};
-        info.dwFlags = VMR9AllocFlag_3DRenderTarget;
-        info.Format = D3DFMT_X8R8G8B8; info.Pool = D3DPOOL_DEFAULT; info.MinBuffers = 1;
+        info.Pool = D3DPOOL_DEFAULT;
+        info.MinBuffers = req_bufs;
+        GUID sub{};
         {
             tt::ScopedLock p(present_lock_);
             if (!alloc9_box_) return VFW_E_VMR_NO_AP_SUPPLIED;
@@ -1305,10 +1802,26 @@ public:
             alloc_b->pin();
             need_pres = (presenter_box_ == nullptr);
             id = alloc_id_;
+            sub = in_->mt_.subtype;
             tt::ScopedLock l(frame_lock_);   /* the size, against a reconnect (ChangeD3DDevice comes from any thread) */
             info.dwWidth = (DWORD)w_; info.dwHeight = (DWORD)h_;
             info.szAspectRatio = { arx_, ary_ }; info.szNativeSize = { w_, h_ };
         }
+        UINT fmt = D3DFMT_X8R8G8B8;
+        DWORD try_flags[3] = {};
+        int ntry = 0;
+        if (sub == MEDIASUBTYPE_ARGB32) { fmt = D3DFMT_A8R8G8B8; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; try_flags[ntry++] = VMR9AllocFlag_3DRenderTarget; }
+        else if (sub == MEDIASUBTYPE_ARGB1555_r) { fmt = D3DFMT_A1R5G5B5; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
+        else if (sub == MEDIASUBTYPE_ARGB4444_r) { fmt = D3DFMT_A4R4G4B4; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
+        else if (sub == MEDIASUBTYPE_RGB24) { fmt = D3DFMT_R8G8B8; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
+        else if (sub == MEDIASUBTYPE_RGB565) { fmt = D3DFMT_R5G6B5; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
+        else if (sub == MEDIASUBTYPE_RGB555) { fmt = D3DFMT_X1R5G5B5; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
+        else if (sub == MEDIASUBTYPE_NV12) { fmt = D3DFMT_NV12; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
+        else if (sub == MEDIASUBTYPE_UYVY_r) { fmt = D3DFMT_UYVY; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
+        else if (sub == MEDIASUBTYPE_YUY2) { fmt = D3DFMT_YUY2; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
+        else if (sub == MEDIASUBTYPE_YV12) { fmt = D3DFMT_YV12; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
+        else { fmt = D3DFMT_X8R8G8B8; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; try_flags[ntry++] = VMR9AllocFlag_3DRenderTarget; }
+        info.Format = fmt;
         auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p);
         if (need_pres) {
             IVMRImagePresenter9_ *pr = nullptr;
@@ -1325,14 +1838,39 @@ public:
                 }
             }
         }
-        DWORD n = 1;
-        HRESULT hr = a9->InitializeDevice(id, &info, &n);
+        HRESULT hr = E_FAIL;
+        DWORD n = req_bufs;
+        for (int t = 0; t < ntry; ++t) {
+            VMR9AllocationInfo attempt = info;
+            attempt.dwFlags = try_flags[t];
+            n = req_bufs;
+            hr = a9->InitializeDevice(id, &attempt, &n);
+            if (hr >= 0) break;
+        }
         if (hr >= 0) {
-            tt::ScopedLock p(present_lock_);
-            if (alloc9_box_ == alloc_b) {
-                surfaces_ = n ? n : 1;
-                next_surface_ = 0;
+            DWORD cnt = n ? n : 1;
+            auto acquired = std::make_shared<Surfaces9Box>();
+            acquired->v.reserve(cnt);
+            for (DWORD i = 0; i < cnt; ++i) {
+                IDirect3DSurface9_ *sf = nullptr;
+                if (a9->GetSurface(id, i, 0, &sf) >= 0 && sf) acquired->v.push_back(sf);
             }
+            std::shared_ptr<Surfaces9Box> old_surfs9;
+            {
+                tt::ScopedLock p(present_lock_);
+                if (alloc9_box_ == alloc_b) {
+                    old_surfs9.swap(surfaces9_);
+                    surfaces9_ = std::move(acquired);
+                    surfaces_ = cnt;
+                    next_surface_ = 0;
+                    req_buffers_ = req_bufs;
+                    ap_connected_ = true;
+                    alloc9_terminated_ = false;
+                } else {
+                    old_surfs9 = std::move(acquired);
+                }
+            }
+            old_surfs9.reset();
         }
         alloc_b->unpin();
         return hr;
@@ -1343,6 +1881,9 @@ public:
         ApBox *pres_b = nullptr;
         DWORD_PTR id = 0;
         DWORD idx = 0;
+        std::shared_ptr<Surfaces9Box> s9_box;
+        IDirect3DSurface9_ *surf = nullptr;
+        bool release_surf = false;
         {
             tt::ScopedLock p(present_lock_);
             DWORD n = surfaces_;
@@ -1351,23 +1892,29 @@ public:
             id = alloc_id_;
             alloc_b = alloc9_box_; alloc_b->pin();
             pres_b = presenter_box_; if (pres_b) pres_b->pin();
+            if (surfaces9_ && idx < surfaces9_->v.size()) {
+                s9_box = surfaces9_;
+                surf = s9_box->v[idx];
+            }
         }
-        IDirect3DSurface9_ *surf = nullptr, *old_staging = nullptr;
-        if (static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p)->GetSurface(id, idx, 0, &surf) < 0 || !surf) {
-            if (pres_b) pres_b->unpin();
-            alloc_b->unpin();
-            return;
+        IDirect3DSurface9_ *old_staging = nullptr;
+        if (!surf) {
+            if (static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p)->GetSurface(id, idx, 0, &surf) < 0 || !surf) {
+                if (pres_b) pres_b->unpin();
+                alloc_b->unpin();
+                return;
+            }
+            release_surf = true;
         }
         VMR9PresentationInfo pi = {};
-        pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
         pi.lpSurf = surf;
         std::vector<uint8_t> pixels;
         LONG fw = 0, fh = 0;
         {
             tt::ScopedLock l(frame_lock_);
+            pi.dwFlags = frame_time_valid_ ? 8u /* VMR9Sample_TimeValid */ : 0u;
             pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
             pi.szAspectRatio = { arx_, ary_ };
-            pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
             if (!frame_.empty()) {
                 pixels = frame_;
                 fw = w_; fh = h_;
@@ -1376,7 +1923,8 @@ public:
         if (!pixels.empty()) old_staging = upload(surf, pixels, fw, fh);
         if (pres_b) static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi);
         if (old_staging) old_staging->Release();
-        surf->Release();
+        if (release_surf) surf->Release();
+        s9_box.reset();
         if (pres_b) pres_b->unpin();
         alloc_b->unpin();
     }
@@ -1452,11 +2000,23 @@ DS_R_UNKNOWN(BasicVideoImpl)
 DS_R_UNKNOWN(FilterConfig)
 DS_R_UNKNOWN(WindowlessControl)
 DS_R_UNKNOWN(AspectRatioControl)
-DS_R_UNKNOWN(AllocNotify)
 DS_R_UNKNOWN(AllocNotify7)
 DS_R_UNKNOWN(EvrService)
 DS_R_UNKNOWN(EvrDisplay)
 DS_R_UNKNOWN(EvrConfig)
+
+HRESULT VmrAllocator::SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual)
+{
+    HRESULT hr = inner_->SetProperties(req, actual);
+    if (hr < 0) return hr;
+    Notify9Pin pin(state_);
+    if (pin.r && pin.r->mode_ == VMRMode_Renderless) {
+        DWORD bufs = (req && req->cBuffers > 0) ? (DWORD)req->cBuffers : 1u;
+        if (pin.r->kind_ == KIND_VMR9) hr = pin.r->init_device(bufs);
+        else if (pin.r->kind_ == KIND_VMR7) hr = pin.r->init_surfaces7(bufs);
+    }
+    return hr;
+}
 
 LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -1474,9 +2034,20 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     case 0x0014: return 1;   /* WM_ERASEBKGND: painted with the frame */
     case 0x0005: w32.InvalidateRect(h, nullptr, FALSE); break;   /* WM_SIZE */
-    case WM_DSHOW_DESTROY_:
+    case WM_DSHOW_CREATE_: {
+        HWND nw = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW("ActiveMovie Window"),
+                                      WS_OVERLAPPEDWINDOW_ | WS_CLIPCHILDREN_ | WS_CLIPSIBLINGS_,
+                                      (int)0x80000000, (int)0x80000000, 320, 240, nullptr, nullptr, nullptr, (void *)l);
+        return (LRESULT)nw;
+    }
+    case WM_DSHOW_DESTROY_: {
+        w32.ShowWindow(h, 0);
+        LONG st = (LONG)w32.GetWindowLongPtrW(h, GWL_STYLE_);
+        if (st & WS_CHILD_) w32.SetWindowLongPtrW(h, GWL_STYLE_, (LONG_PTR)(ULONG)(st & ~WS_CHILD_));
+        if (w32.GetParent(h)) w32.SetParent(h, nullptr);
         w32.DestroyWindow(h);
         return 0;
+    }
     case 0x0010: /* WM_CLOSE: hidden, the application hears EC_USERABORT */
         w32.ShowWindow(h, 0);
         if (r) { r->aborted_.store(true, std::memory_order_relaxed); r->notify(EC_USERABORT, 0, 0); }
@@ -1512,7 +2083,8 @@ HRESULT VideoWindowImpl::put_WindowStyle(LONG v)
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
     if (v & (WS_DISABLED_ | WS_HSCROLL_ | WS_VSCROLL_ | WS_MAXIMIZE_ | WS_MINIMIZE_)) return E_INVALIDARG;
     LONG cur = (LONG)w32.GetWindowLongPtrW(r->hwnd_, GWL_STYLE_);
-    LONG next = (v & ~WS_VISIBLE_) | (cur & (WS_VISIBLE_ | WS_MINIMIZE_ | WS_MAXIMIZE_));
+    LONG keep_vis = w32.IsWindowVisible(r->hwnd_) ? WS_VISIBLE_ : 0;
+    LONG next = (v & ~WS_VISIBLE_) | keep_vis | (cur & (WS_MINIMIZE_ | WS_MAXIMIZE_));
     if (!(v & WS_CHILD_)) next |= WS_CLIPSIBLINGS_;
     w32.SetWindowLongPtrW(r->hwnd_, GWL_STYLE_, (LONG_PTR)(ULONG)next);
     w32.SetWindowPos(r->hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
@@ -1853,7 +2425,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     if (r->frame_.empty()) return E_UNEXPECTED;
     if (*size < 0) return E_OUTOFMEMORY;
     if ((size_t)*size < need) {
-        if (r->kind_ == KIND_VMR9) {
+        if (r->kind_ == KIND_VMR9 || r->kind_ == KIND_VMR7) {
             size_t copy_sz = (size_t)*size;
             if (copy_sz > 0) {
                 if (!tt_mem_writable(image, copy_sz)) return E_POINTER;
@@ -1920,10 +2492,12 @@ HRESULT FilterConfig::SetRenderingMode(DWORD m)
 {
     if (m != VMRMode_Windowed && m != VMRMode_Windowless && m != VMRMode_Renderless) return E_INVALIDARG;
     if (m == VMRMode_Renderless && r->kind_ != KIND_VMR9 && r->kind_ != KIND_VMR7) return E_NOTIMPL;
-    tt::ScopedLock l(r->lock_);
-    if (r->mode_set_ || r->connected_()) return VFW_E_WRONG_STATE;
-    r->mode_ = m;
-    r->mode_set_ = true;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (r->mode_set_ || r->connected_()) return VFW_E_WRONG_STATE;
+        r->mode_ = m;
+        r->mode_set_ = true;
+    }
     if (m != VMRMode_Windowed) r->destroy_window();
     return S_OK;
 }
@@ -2025,8 +2599,25 @@ HRESULT WindowlessControl::SetColorKey(DWORD c) { r->color_key_ = c; return S_OK
 HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c) return E_POINTER; *c = r->color_key_; return S_OK; }
 
 /* ---- IVMRSurfaceAllocatorNotify9 ---- */
+HRESULT AllocNotify::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IUnknown || *piid == IID_IVMRSurfaceAllocatorNotify9) {
+        AddRef();
+        *out = static_cast<IVMRSurfaceAllocatorNotify9_ *>(this);
+        return S_OK;
+    }
+    Notify9Pin pin(state_);
+    return pin.r ? pin.r->QueryInterface(*piid, out) : E_NOINTERFACE;
+}
 HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_ *a)
 {
+    Notify9Pin pin(state_);
+    VideoRenderer *r = pin.r;
+    if (!r) return E_FAIL;
     VideoRenderer::ApBox *new_alloc = nullptr;
     if (a) {
         a->AddRef();
@@ -2048,6 +2639,7 @@ HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_
             old_alloc = r->alloc9_box_;
             r->alloc9_box_ = new_alloc;
             r->alloc_id_ = id;
+            r->alloc9_terminated_ = false;
         }
     }
     if (old_pres) old_pres->unpin();
@@ -2056,6 +2648,9 @@ HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_
 }
 HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
 {
+    Notify9Pin pin(state_);
+    VideoRenderer *r = pin.r;
+    if (!r) return E_FAIL;
     if (!d) return E_POINTER;
     /* frames are uploaded from the streaming thread: Windows requires a D3DCREATE_MULTITHREADED device.
      * Without it DXVK does not lock the device, so the uploads race the game's own calls (our lock only
@@ -2084,6 +2679,9 @@ HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
 }
 HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
 {
+    Notify9Pin pin(state_);
+    VideoRenderer *r = pin.r;
+    if (!r) return E_FAIL;
     if (!d) return E_POINTER;
     (void)m;
     struct { UINT adapter, type; HWND focus; DWORD behavior; } cp = {};
@@ -2096,6 +2694,7 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     HRESULT hr = S_OK;
     VideoRenderer::ApBox *reinit_alloc = nullptr;
     DWORD_PTR reinit_id = 0;
+    std::shared_ptr<VideoRenderer::Surfaces9Box> old_surfs9;
     {
         tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
         if (warn_mt && !r->warned_mt_) {
@@ -2107,12 +2706,14 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
         old_staging = r->staging_;
         r->staging_ = nullptr;
         if (r->ap_connected_ && r->alloc9_box_) {
+            old_surfs9.swap(r->surfaces9_);
             reinit_alloc = r->alloc9_box_;
             reinit_alloc->pin();
             reinit_id = r->alloc_id_;
             r->surfaces_ = 0;
         }
     }
+    old_surfs9.reset();
     if (reinit_alloc) {
         static_cast<IVMRSurfaceAllocator9_ *>(reinit_alloc->p)->TerminateDevice(reinit_id);
         reinit_alloc->unpin();
@@ -2124,6 +2725,9 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
 }
 HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s)
 {
+    Notify9Pin pin(state_);
+    VideoRenderer *r = pin.r;
+    if (!r) return E_FAIL;
     if (!info || !n || !s) return E_POINTER;
     if (!*n || !info->dwWidth || !info->dwHeight) return E_INVALIDARG;
     constexpr DWORD offscreen_texture = VMR9AllocFlag_OffscreenSurface | VMR9AllocFlag_TextureSurface;
@@ -2166,29 +2770,43 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     for (tt::IUnknown *u : to_release) u->Release();
     return res;
 }
-HRESULT AllocNotify::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
+HRESULT AllocNotify::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2)
+{
+    Notify9Pin pin(state_);
+    if (!pin.r) return E_FAIL;
+    pin.r->notify(code, p1, p2);
+    return S_OK;
+}
 
 /* ---- IVMRSurfaceAllocatorNotify (VMR-7) ---- */
 HRESULT AllocNotify7::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator7_ *a)
 {
-    if (a) a->AddRef();
-    IVMRSurfaceAllocator7_ *old_alloc = nullptr;
+    VideoRenderer::ApBox *new_alloc = nullptr;
+    if (a) {
+        a->AddRef();
+        new_alloc = VideoRenderer::ApBox::adopt(a);
+        if (!new_alloc) return E_OUTOFMEMORY;
+    }
+    VideoRenderer::ApBox *old_alloc = nullptr;
+    VideoRenderer::ApBox *old_pres = nullptr;
     bool wrong_state = false;
     {
         tt::ScopedLock l(r->lock_);
         tt::ScopedLock p(r->present_lock_);
         if (r->connected_()) {
             wrong_state = true;
-            old_alloc = a;
+            old_alloc = new_alloc;
         } else {
-            old_alloc = r->alloc7_;
-            r->alloc7_ = a;
+            old_pres = r->pres7_box_;
+            r->pres7_box_ = nullptr;
+            old_alloc = r->alloc7_box_;
+            r->alloc7_box_ = new_alloc;
             r->alloc7_id_ = id;
         }
     }
-    if (old_alloc) old_alloc->Release();
+    if (old_pres) old_pres->unpin();
+    if (old_alloc) old_alloc->unpin();
     if (wrong_state) return VFW_E_WRONG_STATE;
-    if (a) a->AdviseNotify(this);
     return S_OK;
 }
 HRESULT AllocNotify7::SetDDrawDevice(tt::IUnknown *d, HMONITOR)

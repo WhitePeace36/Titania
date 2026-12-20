@@ -428,7 +428,7 @@ static void test_graph(void)
     CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
     f = (IBaseFilter *)1;
-    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), VFW_E_NOT_FOUND);
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     CHECK(f == (IBaseFilter *)1);   /* left alone on failure (Windows) */
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"x", L"src", NULL), E_POINTER);
     CHECK_HR(IFilterGraph2_RenderEx(g2, NULL, 2, NULL), E_INVALIDARG);
@@ -1184,7 +1184,7 @@ static void test_video_window(void)
     CHECK(IBasicVideo_GetCurrentImage(bv, &size, NULL) == S_OK && size == (LONG)(sizeof(BITMAPINFOHEADER) + 64 * 48 * 4));
     LONG *img = malloc(size);
     LONG small = 100;
-    CHECK_HR(IBasicVideo_GetCurrentImage(bv, &small, img), E_OUTOFMEMORY);
+    CHECK_HR(IBasicVideo_GetCurrentImage(bv, &small, img), S_OK);   /* VMR7 (Win11 26100): copies *size bytes and returns S_OK */
     CHECK_HR(IBasicVideo_GetCurrentImage(bv, &size, img), S_OK);
     BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)img;
     BYTE *bits = (BYTE *)(bih + 1);

@@ -5358,3 +5358,10 @@ src/registry.cpp          ^wave_1321_om_pipe_sync_conformance\b
 src/spawn.cpp             ^wave_1321_om_pipe_sync_conformance\b
 src/process.cpp           ^wave_1321_om_pipe_sync_conformance\b
 src/msvcrt_str.cpp        ^wave_1321_om_pipe_sync_conformance\b
+# wave_1328_amstream_quartz_conformance: Win11 26100 amstream + quartz burn-down
+tests/wave_1328_amstream_quartz_conformance.c ^wave_1328_amstream_quartz_conformance\b
+src/dshow.h               ^wave_1328_amstream_quartz_conformance\b
+src/dshow_base.cpp        ^wave_1328_amstream_quartz_conformance\b
+src/dshow_classes.cpp     ^wave_1328_amstream_quartz_conformance\b
+src/dshow_render.cpp      ^wave_1328_amstream_quartz_conformance\b
+src/quartz.cpp            ^wave_1328_amstream_quartz_conformance\b

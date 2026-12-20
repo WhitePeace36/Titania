@@ -452,10 +452,9 @@ static void test_amstream(void)
     if (!amm) return;
 
     CHECK_HR(IAMMultiMediaStream_Initialize(amm, STREAMTYPE_READ, 0, NULL), S_OK);
-    IGraphBuilder *gb = NULL;
+    IGraphBuilder *gb = (IGraphBuilder *)(uintptr_t)0x1234;
     CHECK_HR(IAMMultiMediaStream_GetFilterGraph(amm, &gb), S_OK);
-    CHECK(gb != NULL);
-    if (gb) IGraphBuilder_Release(gb);
+    CHECK(gb == NULL); /* Win11 26100: FilterGraph created lazily on AddMediaStream */
 
     IMediaStreamFilter *flt = NULL;
     CHECK_HR(IAMMultiMediaStream_GetFilter(amm, &flt), S_OK);
@@ -473,8 +472,7 @@ static void test_amstream(void)
         if (dds) {
             check_com_identity((IUnknown *)vstream, (IUnknown *)dds);
             STREAM_TIME ft = 0;
-            CHECK_HR(IDirectDrawMediaStream_GetTimePerFrame(dds, &ft), S_OK);
-            CHECK(ft > 0);
+            CHECK_HR(IDirectDrawMediaStream_GetTimePerFrame(dds, &ft), MS_E_NOSTREAM); /* Win11 26100: disconnected */
             IDirectDrawStreamSample *ss = NULL;
             CHECK_HR(IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &ss), S_OK);
             CHECK(ss != NULL);
@@ -522,7 +520,7 @@ static void test_amstream(void)
     CHECK(IAMMultiMediaStream_Release(amm) == 0);
     if (found) {
         IMultiMediaStream *parent = (IMultiMediaStream *)(uintptr_t)0x1234;
-        CHECK_HR(IMediaStream_GetMultiMediaStream(found, &parent), MS_E_NOSTREAM);
+        CHECK_HR(IMediaStream_GetMultiMediaStream(found, &parent), S_OK); /* Win11 26100: S_OK + NULL when detached */
         CHECK(parent == NULL);
         IMediaStream_Release(found);
     }

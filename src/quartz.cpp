@@ -154,8 +154,8 @@ public:
     HRESULT WINAPI CheckCapabilities(DWORD *caps) override;
     HRESULT WINAPI IsFormatSupported(const GUID *fmt) override;
     HRESULT WINAPI QueryPreferredFormat(GUID *fmt) override { if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI GetTimeFormat(GUID *fmt) override { if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override { if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER; return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI GetTimeFormat(GUID *fmt) override;
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override;
     HRESULT WINAPI SetTimeFormat(const GUID *fmt) override;
     HRESULT WINAPI GetDuration(LONGLONG *d) override;
     HRESULT WINAPI GetStopPosition(LONGLONG *stop) override;
@@ -447,7 +447,10 @@ public:
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
     REFERENCE_TIME resume_pos_ = -1; /* where the next start begins (after Stop) */
     LONGLONG seg_start_ = 0;         /* media time of stream time 0 */
+    LONGLONG cached_stop_ = 0;       /* last valid GetStopPosition for completed graphs */
+    GUID time_format_ = TIME_FORMAT_MEDIA_TIME;
     double rate_ = 1.0;
+    bool threaded_ = false;          /* CLSID_FilterGraph vs CLSID_FilterGraphNoThread */
     /* events */
     std::deque<Event> events_;
     HANDLE ev_handle_ = nullptr;
@@ -457,6 +460,7 @@ public:
     int renderers_ = 0, completed_ = 0;
     std::vector<IBaseFilter_ *> pending_;   /* the renderers whose EC_COMPLETE is still due (not referenced) */
     LONG completion_ = 0;            /* the code that ended playback, 0 while it runs */
+    bool completion_consumed_ = false;
     bool complete_ = false;          /* every renderer has finished */
     struct FullscreenState {
         bool active = false;
@@ -494,11 +498,12 @@ public:
             async_thread_ = nullptr;
         }
         thread_join(t);
-        if (state_ != State_Stopped) { halt(); set_state(State_Stopped); }
+        if (state_ != State_Stopped) { cancel_run(); stop_filters(); set_state(State_Stopped); }
         { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
         /* break connections on both sides first: external filters may hold refs on our pins */
         for (auto &e : filters_) disconnect_all(e.f);
         for (auto &e : filters_) {
+            e.f->SetSyncSource(nullptr);
             e.f->JoinFilterGraph(nullptr, nullptr);
             if (e.seek) e.seek->unpin();
             if (e.box) e.box->unpin();
@@ -683,6 +688,7 @@ public:
                 drop = e->box;
                 seek = e->seek;
                 filters_.erase(filters_.begin() + (e - filters_.data()));
+                cached_stop_ = 0;
                 __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
             }
         }
@@ -801,8 +807,18 @@ public:
     HRESULT WINAPI SetDefaultSyncSource() override
     {
         IReferenceClock_ *c = nullptr;
-        HRESULT hr = create_system_clock(IID_IReferenceClock, (void **)&c);
-        if (hr < 0) return hr;
+        {
+            BoxList boxes;
+            LONG ver = 0;
+            snapshot_filter_boxes(boxes.v, &ver);
+            for (size_t i = boxes.v.size(); i-- > 0; ) {
+                if (boxes.v[i]->f->QueryInterface(IID_IReferenceClock, (void **)&c) >= 0 && c) break;
+                c = nullptr;
+            }
+        }
+        HRESULT hr = S_OK;
+        if (!c) hr = create_system_clock(IID_IReferenceClock, (void **)&c);
+        if (hr < 0 || !c) return hr < 0 ? hr : E_FAIL;
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
         if (!nb) { c->Release(); return E_OUTOFMEMORY; }
         ComBoxQ *old = nullptr;
@@ -829,8 +845,14 @@ public:
     }
 
     /* ---- intelligent connect ---- */
+    struct ThreadedScope {
+        bool prev_;
+        explicit ThreadedScope(bool on) : prev_(dshow_in_threaded_graph()) { dshow_set_threaded_graph(on); }
+        ~ThreadedScope() { dshow_set_threaded_graph(prev_); }
+    };
     HRESULT add_new(HRESULT (*create)(const GUID &, void **), const WCHAR *name, IBaseFilter_ **out)
     {
+        ThreadedScope ts(threaded_);
         IBaseFilter_ *f = nullptr;
         HRESULT hr = create(IID_IBaseFilter, (void **)&f);
         if (hr < 0) return hr;
@@ -1074,13 +1096,44 @@ public:
             if (out->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
             out->Disconnect();
         }
+        /* If user-added filters exist in the graph and we are rendering an MPEG stream, try MPEG1Splitter
+         * first when its output connects directly to an existing filter (e.g. compressed MPEG sink). */
+        if (major == MEDIATYPE_Stream && !existing.empty()) {
+            static const GUID kCLSID_MPEG1Splitter = { 0x336475d0, 0x942a, 0x11ce, { 0xa8, 0x70, 0x00, 0xaa, 0x00, 0x2f, 0xea, 0xb5 } };
+            typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+            auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+            IBaseFilter_ *ms = nullptr;
+            if (cci && cci(&kCLSID_MPEG1Splitter, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&ms) >= 0 && ms) {
+                if (AddFilter(ms, DSW("MPEG-I Stream Splitter")) >= 0) {
+                    if (connect_to_filter(out, ms, nullptr) >= 0) {
+                        std::vector<IPin_ *> outs = filter_pins(ms, PINDIR_OUTPUT);
+                        bool hit_existing = false;
+                        for (auto *o : outs) {
+                            for (auto *ef : existing) {
+                                if (!find(ef)) continue;
+                                if (connect_to_filter(o, ef, nullptr) >= 0) { hit_existing = true; r->ok++; break; }
+                            }
+                        }
+                        release_all(outs);
+                        if (hit_existing) {
+                            ms->Release();
+                            if (pushed_self) visited.pop_back();
+                            return;
+                        }
+                        disconnect_all(ms);
+                    }
+                    RemoveFilter(ms);
+                }
+                ms->Release();
+            }
+        }
         /* Titania's real built-in splitter/renderers first so stub mapper entries cannot preempt playback */
         struct Cand { HRESULT (*create)(const GUID &, void **); const WCHAR *name; };
         std::vector<Cand> cands;
         if (major == MEDIATYPE_Stream) cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });
         else if (video) cands.push_back({ create_vmr7, DSW("Video Renderer") });
         else if (audio) { cands.push_back({ create_dsound_renderer, DSW("Default DirectSound Device") }); cands.push_back({ create_waveout_renderer, DSW("Default WaveOut Device") }); }
-        else if (major == GUID_NULL_) cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });
+        else if (major == GUID_NULL_) { cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") }); cands.push_back({ create_vmr7, DSW("Video Renderer") }); }
         for (auto &c : cands) {
             IBaseFilter_ *f = nullptr;
             if (add_new(c.create, c.name, &f) < 0) continue;
@@ -1261,16 +1314,241 @@ public:
             if (IBaseFilter_ *f = filters_[i].f; f != self && connect_to_filter(pin, f, nullptr) >= 0) return S_OK;
         return VFW_E_CANNOT_RENDER;
     }
+    static bool parse_guid_ascii(const char *s, GUID *out)
+    {
+        if (!s || !out) return false;
+        if (*s == '{') s++;
+        unsigned int d1 = 0, d2 = 0, d3 = 0, b[8] = {};
+        if (sscanf(s, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
+                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
+            return false;
+        GUID g = { d1, (WORD)d2, (WORD)d3, { (BYTE)b[0], (BYTE)b[1], (BYTE)b[2], (BYTE)b[3], (BYTE)b[4], (BYTE)b[5], (BYTE)b[6], (BYTE)b[7] } };
+        *out = g;
+        return true;
+    }
+    static bool parse_guid_w(const WCHAR *ws, GUID *out)
+    {
+        char buf[64];
+        size_t i = 0;
+        while (ws[i] && i + 1 < sizeof(buf)) { buf[i] = (char)ws[i]; i++; }
+        buf[i] = 0;
+        return parse_guid_ascii(buf, out);
+    }
+    static bool match_check_bytes_rule(const char *rule, HANDLE fh, LONGLONG file_size)
+    {
+        const char *p = rule;
+        bool any = false;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            if (!*p) break;
+            char *end = nullptr;
+            long long off = strtoll(p, &end, 10);
+            if (end == p || *end != ',') return false;
+            p = end + 1;
+            long long cb = strtoll(p, &end, 10);
+            if (end == p || cb <= 0 || cb > 256 || *end != ',') return false;
+            p = end + 1;
+            const char *mask_start = p;
+            while (*p && *p != ',') p++;
+            size_t mask_len = (size_t)(p - mask_start);
+            if (*p != ',') return false;
+            p++;
+            const char *val_start = p;
+            while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+            size_t val_len = (size_t)(p - val_start);
+            if (val_len < (size_t)cb * 2) return false;
+            LONGLONG pos = off < 0 ? file_size + off : off;
+            if (pos < 0 || pos > file_size || cb > file_size - pos) return false;
+            BYTE buf[256] = {};
+            if (!w32.SetFilePointerEx(fh, pos, nullptr, 0 /* FILE_BEGIN */)) return false;
+            DWORD got = 0;
+            if (!w32.ReadFile(fh, buf, (DWORD)cb, &got, nullptr) || got < (DWORD)cb) return false;
+            auto hex_nibble = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            for (long long i = 0; i < cb; i++) {
+                int vh = hex_nibble(val_start[i * 2]), vl = hex_nibble(val_start[i * 2 + 1]);
+                if (vh < 0 || vl < 0) return false;
+                BYTE vb = (BYTE)((vh << 4) | vl);
+                BYTE mb = 0xff;
+                if (mask_len >= (size_t)(i * 2 + 2)) {
+                    int mh = hex_nibble(mask_start[i * 2]), ml = hex_nibble(mask_start[i * 2 + 1]);
+                    if (mh >= 0 && ml >= 0) mb = (BYTE)((mh << 4) | ml);
+                }
+                if ((buf[i] & mb) != (vb & mb)) return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+    static bool detect_source_for_file(const WCHAR *file, HANDLE fh, LONGLONG file_size, AM_MEDIA_TYPE *mt, GUID *src_clsid)
+    {
+        memset(mt, 0, sizeof(*mt));
+        *src_clsid = GUID_NULL_;
+        /* 1. Extension lookup: HKCR\Media Type\Extensions\.ext (plus built-in .mp3). */
+        const WCHAR *dot = nullptr;
+        for (const WCHAR *q = file; *q; ++q) {
+            if (*q == u'/' || *q == u'\\') dot = nullptr;
+            else if (*q == u'.') dot = q;
+        }
+        using HKEY_q = void *;
+        typedef LONG (WINAPI *open_t)(HKEY_q, const WCHAR *, DWORD, DWORD, HKEY_q *);
+        typedef LONG (WINAPI *enumk_t)(HKEY_q, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+        typedef LONG (WINAPI *enumv_t)(HKEY_q, DWORD, char *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+        typedef LONG (WINAPI *querya_t)(HKEY_q, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
+        typedef LONG (WINAPI *close_t)(HKEY_q);
+        auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+        auto fn_enumk = (enumk_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
+        auto fn_enumv = (enumv_t)tt_builtin_lookup("advapi32", "RegEnumValueA");
+        auto fn_querya = (querya_t)tt_builtin_lookup("advapi32", "RegQueryValueExA");
+        auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        static const GUID kMEDIASUBTYPE_MPEG1Audio = { 0xe436eb87, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+        static const GUID kMEDIATYPE_Midi = { 0x7364696d, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        if (dot) {
+            char ext[16] = {};
+            size_t ei = 0;
+            for (const WCHAR *q = dot; *q && ei + 1 < sizeof(ext); ++q) {
+                WCHAR c = *q;
+                if (c >= u'A' && c <= u'Z') c = (WCHAR)(c - u'A' + u'a');
+                ext[ei++] = (char)c;
+            }
+            if (fn_open && fn_querya && fn_close) {
+                std::u16string ek = u"Media Type\\Extensions\\";
+                for (size_t i = 0; i < ei; i++) ek.push_back((char16_t)(unsigned char)ext[i]);
+                HKEY_q hk = nullptr;
+                if (fn_open((HKEY_q)(ULONG_PTR)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)ek.c_str(), 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk) {
+                    char buf[128] = {};
+                    DWORD sz = sizeof(buf) - 1, tp = 0;
+                    bool ok_mt = false;
+                    if (fn_querya(hk, "Media Type", nullptr, &tp, (BYTE *)buf, &sz) == 0 && tp == 1 /* REG_SZ */) {
+                        buf[sz] = 0;
+                        if (parse_guid_ascii(buf, &mt->majortype)) ok_mt = true;
+                    }
+                    sz = sizeof(buf) - 1; tp = 0;
+                    if (fn_querya(hk, "Subtype", nullptr, &tp, (BYTE *)buf, &sz) == 0 && tp == 1 /* REG_SZ */) {
+                        buf[sz] = 0;
+                        parse_guid_ascii(buf, &mt->subtype);
+                    }
+                    sz = sizeof(buf) - 1; tp = 0;
+                    if (fn_querya(hk, "Source Filter", nullptr, &tp, (BYTE *)buf, &sz) == 0 && tp == 1 /* REG_SZ */) {
+                        buf[sz] = 0;
+                        parse_guid_ascii(buf, src_clsid);
+                    }
+                    fn_close(hk);
+                    if (ok_mt || !(*src_clsid == GUID_NULL_)) {
+                        if (mt->majortype == GUID_NULL_) mt->majortype = MEDIATYPE_Stream;
+                        return true;
+                    }
+                }
+            }
+            if (!strcmp(ext, ".mp3") || !strcmp(ext, ".mpa") || !strcmp(ext, ".mp2")) {
+                mt->majortype = MEDIATYPE_Stream;
+                mt->subtype = kMEDIASUBTYPE_MPEG1Audio;
+                return true;
+            }
+        }
+        /* 2. Registry byte-pattern scan: HKCR\Media Type\<major>\<subkey>. */
+        if (fn_open && fn_enumk && fn_enumv && fn_querya && fn_close) {
+            HKEY_q root = nullptr;
+            if (fn_open((HKEY_q)(ULONG_PTR)0x80000000u, DSW("Media Type"), 0, 0x20019, &root) == 0 && root) {
+                for (DWORD mi = 0; ; ++mi) {
+                    WCHAR maj_name[128] = {};
+                    DWORD maj_len = 128;
+                    if (fn_enumk(root, mi, maj_name, &maj_len, nullptr, nullptr, nullptr, nullptr) != 0) break;
+                    GUID maj_g{};
+                    if (!parse_guid_w(maj_name, &maj_g)) continue;
+                    HKEY_q mk = nullptr;
+                    if (fn_open(root, maj_name, 0, 0x20019, &mk) != 0 || !mk) continue;
+                    for (DWORD si = 0; ; ++si) {
+                        WCHAR sub_name[128] = {};
+                        DWORD sub_len = 128;
+                        if (fn_enumk(mk, si, sub_name, &sub_len, nullptr, nullptr, nullptr, nullptr) != 0) break;
+                        GUID sub_g{};
+                        if (!parse_guid_w(sub_name, &sub_g)) continue;
+                        HKEY_q sk = nullptr;
+                        if (fn_open(mk, sub_name, 0, 0x20019, &sk) != 0 || !sk) continue;
+                        bool matched = false;
+                        for (DWORD vi = 0; !matched; ++vi) {
+                            char vname[64] = {}, vdata[512] = {};
+                            DWORD vnl = sizeof(vname), vdl = sizeof(vdata) - 1, tp = 0;
+                            if (fn_enumv(sk, vi, vname, &vnl, nullptr, &tp, (BYTE *)vdata, &vdl) != 0) break;
+                            if (tp != 1 /* REG_SZ */) continue;
+                            if (!strcmp(vname, "Source Filter")) continue;
+                            vdata[vdl] = 0;
+                            if (match_check_bytes_rule(vdata, fh, file_size)) matched = true;
+                        }
+                        if (matched) {
+                            mt->majortype = maj_g;
+                            mt->subtype = sub_g;
+                            char sf[128] = {};
+                            DWORD sfl = sizeof(sf) - 1, tp = 0;
+                            if (fn_querya(sk, "Source Filter", nullptr, &tp, (BYTE *)sf, &sfl) == 0 && tp == 1 /* REG_SZ */) {
+                                sf[sfl] = 0;
+                                parse_guid_ascii(sf, src_clsid);
+                            }
+                            fn_close(sk);
+                            fn_close(mk);
+                            fn_close(root);
+                            return true;
+                        }
+                        fn_close(sk);
+                    }
+                    fn_close(mk);
+                }
+                fn_close(root);
+            }
+        }
+        /* 3. Built-in byte signatures (MIDI "MThd"). */
+        if (file_size >= 4) {
+            BYTE hdr[4] = {};
+            DWORD got = 0;
+            if (w32.SetFilePointerEx(fh, 0, nullptr, 0) && w32.ReadFile(fh, hdr, 4, &got, nullptr) && got == 4) {
+                if (!memcmp(hdr, "MThd", 4)) {
+                    mt->majortype = MEDIATYPE_Stream;
+                    mt->subtype = kMEDIATYPE_Midi;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     HRESULT WINAPI AddSourceFilter(const WCHAR *file, const WCHAR *name, IBaseFilter_ **filter) override
     {
         if (!file || !filter) return E_POINTER;
         if (!*file) return VFW_E_NOT_FOUND;   /* *filter is left alone on failure (Windows) */
+        AM_MEDIA_TYPE mt{};
+        GUID src_clsid = GUID_NULL_;
+        bool have_mt = false;
+        HANDLE fh = w32.CreateFileW(file, 0x80000000u /* GENERIC_READ */, 7 /* FILE_SHARE_ALL */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
+        if (fh != INVALID_HANDLE_VALUE && fh) {
+            LONGLONG fsz = 0;
+            w32.GetFileSizeEx(fh, &fsz);
+            have_mt = detect_source_for_file(file, fh, fsz, &mt, &src_clsid);
+            w32.CloseHandle(fh);
+        }
         IBaseFilter_ *f = nullptr;
-        HRESULT hr = create_async_reader(IID_IBaseFilter, (void **)&f);
-        if (hr < 0) return hr;
-        if ((hr = async_reader_load(f, file)) < 0) {
+        HRESULT hr = S_OK;
+        static const GUID kCLSID_AsyncReader = { 0xe436ebb5, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+        if (!(src_clsid == GUID_NULL_) && !(src_clsid == kCLSID_AsyncReader)) {
+            typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+            auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+            hr = cci ? cci(&src_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&f) : E_FAIL;
+            if (hr < 0 || !f) return hr < 0 ? hr : E_FAIL;
+        } else {
+            hr = create_async_reader(IID_IBaseFilter, (void **)&f);
+            if (hr < 0) return hr;
+        }
+        IFileSourceFilter_ *fs = nullptr;
+        hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs);
+        if (hr < 0 || !fs) { f->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+        hr = fs->Load(file, have_mt ? &mt : nullptr);
+        fs->Release();
+        if (hr < 0) {
             f->Release();
-            return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
+            return hr;
         }
         if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
         *filter = f;
@@ -1286,7 +1564,7 @@ public:
             tt::ScopedLock l(lock_);
             if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             hr = AddSourceFilter(file, file, &src);
-            if (hr < 0) return hr == (HRESULT)0x80070002u ? VFW_E_NOT_FOUND : hr;
+            if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
             RenderResult r;
             std::vector<IBaseFilter_ *> visited;
             std::vector<GUID> visited_clsids;
@@ -1430,7 +1708,7 @@ public:
             if (is_renderer_filter(b->f)) rends.push_back(b->f);
         }
         tt::ScopedLock l(ev_lock_);
-        completed_ = 0; complete_ = false; completion_ = 0;
+        completed_ = 0; complete_ = false; completion_ = 0; completion_consumed_ = false;
         renderers_ = (int)rends.size();
         pending_ = std::move(rends);
     }
@@ -1779,7 +2057,9 @@ public:
         HWND hwnd; LONG msg; LONG_PTR inst; bool notify;
         {
             tt::ScopedLock l(ev_lock_);
-            if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) { if (!completion_) completion_ = code; }
+            if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) {
+                if (!completion_ || completion_consumed_) { completion_ = code; completion_consumed_ = false; }
+            }
             notify = !(notify_flags_ & AM_MEDIAEVENT_NONOTIFY);
             hwnd = notify_hwnd_; msg = notify_msg_; inst = notify_inst_;
             /* notification off: nothing queued, the handle is signalled at the end of the stream (Windows) */
@@ -2013,6 +2293,11 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
     }
     pthread_mutex_lock(&g->ev_lock_);
+    bool nonotify0 = (g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY) != 0;
+    if (g->completion_consumed_ && !nonotify0) {
+        pthread_mutex_unlock(&g->ev_lock_);
+        return VFW_E_WRONG_STATE;
+    }
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
     while (!g->completion_) {
         if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;
@@ -2022,6 +2307,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
     }
     LONG c = g->completion_;
     bool nonotify = g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY;
+    if (c && !nonotify) g->completion_consumed_ = true;
     pthread_mutex_unlock(&g->ev_lock_);
     if (!c) return E_ABORT;
     *code = nonotify ? 0 : c;   /* notification off: completed, but no event code (Windows) */
@@ -2094,6 +2380,19 @@ HRESULT Seeking::CheckCapabilities(DWORD *caps)
     if (!*caps) return E_FAIL;
     return *caps == want ? S_OK : S_FALSE;
 }
+HRESULT Seeking::GetTimeFormat(GUID *fmt)
+{
+    if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    *fmt = g->time_format_;
+    return S_OK;
+}
+HRESULT Seeking::IsUsingTimeFormat(const GUID *fmt)
+{
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    return *fmt == g->time_format_ ? S_OK : S_FALSE;
+}
 HRESULT Seeking::IsFormatSupported(const GUID *fmt)
 {
     {
@@ -2101,16 +2400,49 @@ HRESULT Seeking::IsFormatSupported(const GUID *fmt)
         if (g->filters_.empty()) return E_NOTIMPL;
     }
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
-    return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
+    if (*fmt == TIME_FORMAT_MEDIA_TIME) return S_OK;
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    HRESULT ret = S_FALSE;
+    for (auto *x : s) {
+        if (x->IsFormatSupported(fmt) == S_OK) { ret = S_OK; break; }
+    }
+    for (auto *x : s) x->Release();
+    return ret;
 }
 HRESULT Seeking::SetTimeFormat(const GUID *fmt)
 {
     if (!fmt) return null_arg_fault(0);
     if (!tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
-    /* media time is the only format; TIME_FORMAT_NONE selects the default (media time), in any state (Windows) */
-    if (*fmt == TIME_FORMAT_MEDIA_TIME || *fmt == GUID_NULL_ /* TIME_FORMAT_NONE */) return S_OK;
+    const GUID target = (*fmt == GUID_NULL_) ? TIME_FORMAT_MEDIA_TIME : *fmt;
+    if (target == TIME_FORMAT_MEDIA_TIME) {
+        std::vector<IMediaSeeking_ *> s = g->seekers();
+        for (auto *x : s) x->SetTimeFormat(&TIME_FORMAT_MEDIA_TIME);
+        for (auto *x : s) x->Release();
+        tt::ScopedLock l(g->lock_);
+        g->time_format_ = TIME_FORMAT_MEDIA_TIME;
+        return S_OK;
+    }
+    {
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ != State_Stopped) return VFW_E_WRONG_STATE;
+    }
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
+    size_t winner = s.size();
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i]->SetTimeFormat(&target) == S_OK) { winner = i; break; }
+    }
+    if (winner == s.size()) {
+        for (auto *x : s) x->Release();
+        return E_FAIL;
+    }
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i != winner) s[i]->SetTimeFormat(&TIME_FORMAT_MEDIA_TIME);
+    }
+    for (auto *x : s) x->Release();
     tt::ScopedLock l(g->lock_);
-    return g->state_ != State_Stopped ? VFW_E_WRONG_STATE : E_NOTIMPL;
+    g->time_format_ = target;
+    return S_OK;
 }
 /* GetDuration/GetStopPosition: the longest of the renderers'; E_NOTIMPL from one is skipped, any other failure
  * is the result (Windows) */
@@ -2181,7 +2513,14 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     LONGLONG stop = 0;
     bool complete;
     { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
-    if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
+    if (GetStopPosition(&stop) >= 0 && stop > 0) {
+        tt::ScopedLock l(g->lock_);
+        g->cached_stop_ = stop;
+    } else {
+        tt::ScopedLock l(g->lock_);
+        stop = g->cached_stop_;
+    }
+    if (stop > 0 && (pos > stop || complete)) pos = stop;
     if (pos < 0) pos = 0;
     *cur = pos;
     return S_OK;
@@ -2642,6 +2981,7 @@ static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, voi
     Graph *g = new (std::nothrow) Graph();
     if (!g) { *out = nullptr; return E_OUTOFMEMORY; }
     g->mta_.emplace();
+    g->threaded_ = true;
     return tt::finish_agg(g, outer, iid, out);
 }
 HRESULT create_filter_graph(const GUID &iid, void **out)

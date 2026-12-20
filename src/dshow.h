@@ -694,6 +694,7 @@ public:
     HRESULT query_extra(const GUID &iid, void **out) override;
     virtual bool uses_memory() { return true; }   /* exposes IMemInputPin */
     virtual HRESULT allocator_requirements(ALLOCATOR_PROPERTIES *props) { (void)props; return E_NOTIMPL; }
+    virtual HRESULT create_pin_allocator(IMemAllocator_ **out);
     virtual HRESULT notify_allocator(IMemAllocator_ *alloc, BOOL readonly);
     virtual HRESULT receive_can_block() { return S_OK; }
 };
@@ -817,11 +818,13 @@ public:
 };
 
 /* IMediaSeeking that forwards to the pin connected to `pin` (renderers, transforms) */
+class Renderer;
 class PassThruSeeking final : public IMediaSeeking_ {
 public:
     tt::IUnknown *outer_;
     BasePin *pin_;      /* the input pin whose upstream peer does the seeking */
-    PassThruSeeking(tt::IUnknown *outer, BasePin *in) : outer_(outer), pin_(in) {}
+    Renderer *renderer_ = nullptr;
+    PassThruSeeking(tt::IUnknown *outer, BasePin *in, Renderer *r = nullptr) : outer_(outer), pin_(in), renderer_(r) {}
     DS_DELEGATE_UNKNOWN(outer_)
     IMediaSeeking_ *up();
 #define DS_FWD(call) { IMediaSeeking_ *s = up(); if (!s) return E_NOTIMPL; HRESULT hr = s->call; s->Release(); return hr; }
@@ -834,7 +837,7 @@ public:
     HRESULT WINAPI SetTimeFormat(const GUID *f) override DS_FWD(SetTimeFormat(f))
     HRESULT WINAPI GetDuration(LONGLONG *d) override DS_FWD(GetDuration(d))
     HRESULT WINAPI GetStopPosition(LONGLONG *s_) override DS_FWD(GetStopPosition(s_))
-    HRESULT WINAPI GetCurrentPosition(LONGLONG *c) override DS_FWD(GetCurrentPosition(c))
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *c) override;
     HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf) override DS_FWD(ConvertTimeFormat(t, tf, src, sf))
     HRESULT WINAPI SetPositions(LONGLONG *c, DWORD cf, LONGLONG *st, DWORD sf) override DS_FWD(SetPositions(c, cf, st, sf))
     HRESULT WINAPI GetPositions(LONGLONG *c, LONGLONG *st) override DS_FWD(GetPositions(c, st))
@@ -879,6 +882,8 @@ public:
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
     void on_disconnect() override;
+    HRESULT create_pin_allocator(IMemAllocator_ **out) override;
+    HRESULT notify_allocator(IMemAllocator_ *alloc, BOOL readonly) override;
     HRESULT query_extra(const GUID &iid, void **out) override;
 };
 class MiscFlags final : public IAMFilterMiscFlags_ {
@@ -908,6 +913,8 @@ public:
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
     bool rendering_ = false;     /* a Receive is between its wait and its render */
     REFERENCE_TIME last_end_ = 0;  /* stream time of the end of the last sample */
+    bool have_cur_time_ = false;
+    REFERENCE_TIME cur_sample_start_ = 0;
     unsigned eos_gen_ = 0;
     HANDLE eos_thread_ = nullptr;
     explicit Renderer(const GUID &clsid, const WCHAR *pin_name = DSW("In"), const WCHAR *pin_id = nullptr);
@@ -944,6 +951,9 @@ public:
     virtual void abort_render() {}                           /* lock_ held: make a render in progress return soon */
     virtual bool drop_late() { return false; }               /* skip samples that are more than a frame late */
     virtual HRESULT pin_query_extra(const GUID &iid, void **out) { (void)iid; *out = nullptr; return E_NOINTERFACE; }
+    virtual HRESULT create_allocator(IMemAllocator_ **out);
+    virtual HRESULT notify_allocator(IMemAllocator_ *alloc, BOOL readonly);
+    virtual bool track_current_position() const { return false; }
     virtual bool block_in_pause() const { return true; }
     virtual bool decommit_on_stop() const { return true; }
     virtual HRESULT stopped_receive_hr() const { return E_FAIL; }
@@ -971,5 +981,7 @@ HRESULT create_sample_grabber(const GUID &iid, void **out);
 
 /* open a file through the File Source (Async) */
 HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file);
+void dshow_set_threaded_graph(bool on);
+bool dshow_in_threaded_graph();
 
 } // namespace ds

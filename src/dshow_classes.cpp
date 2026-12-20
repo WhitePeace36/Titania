@@ -6300,6 +6300,9 @@ struct IDD7_VMR : tt::IUnknown {
     virtual HRESULT WINAPI RestoreDisplayMode() = 0;
     virtual HRESULT WINAPI SetCooperativeLevel(HWND, DWORD) = 0;
 };
+struct IDDSurf1_VMR : tt::IUnknown {
+    virtual HRESULT WINAPI AddAttachedSurface(void *s) = 0;
+};
 struct IVMRWindowlessControl_ap : tt::IUnknown {
     virtual HRESULT WINAPI GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh) = 0;
     virtual HRESULT WINAPI GetMinIdealVideoSize(LONG *w, LONG *h) = 0;
@@ -6436,14 +6439,10 @@ public:
 
         DDSD2_VMR desc{};
         desc.dwSize = sizeof(desc);
+        if (info.dwMaxBuffers > 64) return E_INVALIDARG;
         DWORD back = (info.dwMaxBuffers > 1) ? info.dwMaxBuffers : 0;
         desc.dwFlags = 0x1 /* DDSD_CAPS */ | 0x2 /* DDSD_HEIGHT */ | 0x4 /* DDSD_WIDTH */ | 0x1000 /* DDSD_PIXELFORMAT */;
         desc.caps.dwCaps = 0x40 /* DDSCAPS_OFFSCREENPLAIN */;
-        if (back) {
-            desc.dwFlags |= 0x20 /* DDSD_BACKBUFFERCOUNT */;
-            desc.dwBackBufferCount = back;
-            desc.caps.dwCaps |= 0x10 /* DDSCAPS_FLIP */ | 0x8 /* DDSCAPS_COMPLEX */;
-        }
         desc.dwWidth = (DWORD)bih.biWidth;
         desc.dwHeight = (DWORD)(bih.biHeight < 0 ? -bih.biHeight : bih.biHeight);
         desc.pf.dwSize = sizeof(desc.pf);
@@ -6459,7 +6458,37 @@ public:
         }
 
         void *raw_surf = nullptr;
-        HRESULT hr = dd->CreateSurface(&desc, &raw_surf, nullptr);
+        HRESULT hr = E_FAIL;
+        if (back) {
+            /* Win11 AllocPresenter builds a manual flip chain of standalone offscreenplain surfaces (no DDSCAPS_COMPLEX, no DDSD_BACKBUFFERCOUNT). */
+            static const GUID kIID_IDirectDraw1 = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
+            static const GUID kIID_IDirectDrawSurface7 = { 0x06675a80, 0x3b9b, 0x11d2, { 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b } };
+            IDD7_VMR *dd1 = nullptr;
+            hr = dd->QueryInterface(kIID_IDirectDraw1, (void **)&dd1);
+            if (hr >= 0 && dd1) {
+                desc.dwSize = TT_64 ? 120u : 108u; /* sizeof(DDSURFACEDESC) */
+                std::vector<IDDSurf1_VMR *> chain;
+                chain.reserve(back + 1);
+                for (DWORD i = 0; i <= back; ++i) {
+                    desc.caps.dwCaps = 0x40u /* DDSCAPS_OFFSCREENPLAIN */ |
+                                       (i == 0 ? 0x20u /* DDSCAPS_FRONTBUFFER */ : (i == 1 ? 0x4u /* DDSCAPS_BACKBUFFER */ : 0u));
+                    void *s1 = nullptr;
+                    hr = dd1->CreateSurface(&desc, &s1, nullptr);
+                    if (hr < 0 || !s1) { if (hr >= 0) hr = E_FAIL; break; }
+                    chain.push_back(static_cast<IDDSurf1_VMR *>(s1));
+                    if (i > 0) {
+                        hr = chain[i - 1]->AddAttachedSurface(chain[i]);
+                        if (hr < 0) break;
+                    }
+                }
+                if (hr >= 0 && !chain.empty())
+                    hr = chain[0]->QueryInterface(kIID_IDirectDrawSurface7, &raw_surf);
+                for (size_t i = chain.size(); i > 0; --i) chain[i - 1]->Release();
+                dd1->Release();
+            }
+        } else {
+            hr = dd->CreateSurface(&desc, &raw_surf, nullptr);
+        }
         if (hr == (HRESULT)0x88760091 /* DDERR_INVALIDPIXELFORMAT */)
             return (HRESULT)0x80040273 /* VFW_E_DDRAW_CAPS_NOT_SUITABLE */;
         if (hr < 0 || !raw_surf) return hr < 0 ? hr : E_FAIL;
@@ -7413,7 +7442,7 @@ public:
     {
         GUID g{};
         if (!probe_qi_args(iid, out, &g)) return E_POINTER;
-        if ((!outer() && g == IID_IUnknown) || g == IID_IMemoryData_ || g == IID_IAudioData_) {
+        if ((!outer() && g == IID_IUnknown) || g == IID_IAudioData_) {
             AddRef();
             *out = static_cast<IAudioData_ *>(this);
             return S_OK;
@@ -7501,6 +7530,9 @@ struct AMQueuedSample {
     STREAM_TIME_ start_ = 0, end_ = 0;
     BYTE *buf_ = nullptr;   /* audio: the buffer being filled */
     DWORD len_ = 0, pos_ = 0;
+    bool checked_out_ = false;
+    bool mt_sent_ = false;
+    bool preroll_ = false;
     explicit AMQueuedSample(AMStreamPin *p) : qpin_(p) {}
     /* no lock: the buffer Update fills (audio) */
     virtual HRESULT update_buffer(BYTE **buf, DWORD *len) { *buf = nullptr; *len = 0; return S_OK; }
@@ -7644,14 +7676,22 @@ public:
     pthread_mutex_t *lock_;
     IMediaStreamFilter_ **flt_;
     GUID major_;
+    PIN_DIRECTION dir_ = PINDIR_INPUT;
     WCHAR name_[64] = {};
     std::shared_ptr<IPin_> peer_;
     std::shared_ptr<IMemAllocator_> alloc_;
     IMemAllocator_ *stream_alloc_ = nullptr;
     AM_MEDIA_TYPE mt_{};
     WAVEFORMATEX_DS *audio_fmt_ = nullptr;
+    bool *audio_has_fmt_ = nullptr;
     bool has_ddraw_ = false;
+    bool using_stream_alloc_ = false;
+    bool has_pf_constraint_ = false;
+    bool has_dim_constraint_ = false;
+    GUID pf_constraint_sub_ = GUID_NULL_;
+    LONG dim_constraint_w_ = 0, dim_constraint_h_ = 0;
     LONG pref_w_ = 100, pref_h_ = 100;
+    STREAM_TIME_ *frame_time_ = nullptr;
     AMStreamMemInput mem_in_{ this };
     /* the sample path, under *lock_: Update queues stream samples, Receive fills them */
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
@@ -7663,8 +7703,8 @@ public:
     std::vector<Recv> recvs_;                 /* audio: received data no sample has taken yet */
 
     AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm,
-                WAVEFORMATEX_DS *afmt = nullptr, IMemAllocator_ *salloc = nullptr)
-        : owner_(o), lock_(lk), flt_(flt), major_(major), stream_alloc_(salloc), audio_fmt_(afmt) { ds::wcopy(name_, 64, nm); }
+                WAVEFORMATEX_DS *afmt = nullptr, IMemAllocator_ *salloc = nullptr, bool *ahas_fmt = nullptr, STREAM_TIME_ *ft = nullptr)
+        : owner_(o), lock_(lk), flt_(flt), major_(major), stream_alloc_(salloc), audio_fmt_(afmt), audio_has_fmt_(ahas_fmt), frame_time_(ft) { ds::wcopy(name_, 64, nm); }
     HRESULT get_backing_alloc(IMemAllocator_ **out)
     {
         if (!out) return E_POINTER;
@@ -7792,8 +7832,11 @@ public:
     {
         pthread_mutex_lock(lock_);
         if (s->pending_) {
-            if (flags & 5u /* COMPSTAT_NOUPDATEOK | COMPSTAT_ABORT */) {
+            if (flags & 4u /* COMPSTAT_ABORT */) {
                 complete_locked(s, MS_S_NOUPDATE_);
+            } else if (flags & 1u /* COMPSTAT_NOUPDATEOK */) {
+                if (!s->checked_out_)
+                    complete_locked(s, s->continuous_ ? s->update_hr_ : (s->mt_sent_ ? S_OK : MS_S_NOUPDATE_));
             } else if (flags & 2u /* COMPSTAT_WAIT */) {
                 s->continuous_ = false;
                 REFERENCE_TIME start = ds::now_100ns();
@@ -7850,10 +7893,21 @@ public:
             return VFW_E_TYPE_NOT_ACCEPTED;
         const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
         if (!for_connect && vih->bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        LONG w = vih->bmiHeader.biWidth;
+        LONG h = vih->bmiHeader.biHeight < 0 ? (vih->bmiHeader.biHeight == INT32_MIN ? 0 : -vih->bmiHeader.biHeight) : vih->bmiHeader.biHeight;
         pthread_mutex_lock(lock_);
         bool conn = (bool)peer_;
         bool has_dd = has_ddraw_;
+        bool has_pf = has_pf_constraint_;
+        GUID pf_sub = pf_constraint_sub_;
+        bool has_dim = has_dim_constraint_;
+        LONG dw = dim_constraint_w_, dh = dim_constraint_h_;
         pthread_mutex_unlock(lock_);
+        if (has_dim && (w != dw || h != dh)) return VFW_E_TYPE_NOT_ACCEPTED;
+        if (has_pf) {
+            if (pf_sub == GUID_NULL_) return VFW_E_TYPE_NOT_ACCEPTED;
+            return (mt->subtype == pf_sub) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        }
         if (has_dd)
             return (mt->subtype == MEDIASUBTYPE_RGB32) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
         if (conn)
@@ -7908,12 +7962,102 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
-    HRESULT WINAPI Connect(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
+    HRESULT WINAPI Connect(IPin_ *recv, const AM_MEDIA_TYPE *pmt) override
+    {
+        if (dir_ != PINDIR_OUTPUT) return E_UNEXPECTED;
+        if (!recv || !tt_probe_com_iface(recv)) return E_POINTER;
+        if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+        pthread_mutex_lock(lock_);
+        bool already = (bool)peer_;
+        LONG pw = pref_w_ > 0 ? pref_w_ : 100;
+        LONG ph = pref_h_ > 0 ? pref_h_ : 100;
+        pthread_mutex_unlock(lock_);
+        if (already) return VFW_E_ALREADY_CONNECTED;
+        AM_MEDIA_TYPE mt{};
+        if (pmt && pmt->majortype != GUID_NULL_) {
+            HRESULT chr = safe_mt_copy(&mt, pmt);
+            if (chr < 0) return chr;
+        } else if (major_ == MEDIATYPE_Video) {
+            if (pw <= 0 || ph <= 0 || (uint64_t)pw * (uint64_t)ph > (uint64_t)INT32_MAX / 4u)
+                return E_OUTOFMEMORY;
+            VIDEOINFOHEADER_ *vih = (VIDEOINFOHEADER_ *)ds::co_alloc(sizeof(VIDEOINFOHEADER_));
+            if (!vih) return E_OUTOFMEMORY;
+            memset(vih, 0, sizeof(*vih));
+            vih->rcSource = { 0, 0, pw, ph };
+            vih->rcTarget = { 0, 0, pw, ph };
+            vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
+            vih->bmiHeader.biWidth = pw;
+            vih->bmiHeader.biHeight = ph;
+            vih->bmiHeader.biPlanes = 1;
+            vih->bmiHeader.biBitCount = 32;
+            vih->bmiHeader.biSizeImage = (DWORD)((uint64_t)pw * (uint64_t)ph * 4u);
+            mt.majortype = MEDIATYPE_Video;
+            mt.subtype = MEDIASUBTYPE_RGB32;
+            mt.bFixedSizeSamples = TRUE;
+            mt.lSampleSize = vih->bmiHeader.biSizeImage;
+            mt.formattype = FORMAT_VideoInfo;
+            mt.cbFormat = sizeof(VIDEOINFOHEADER_);
+            mt.pbFormat = (BYTE *)vih;
+        } else {
+            HRESULT chr = build_preferred_mt(&mt);
+            if (chr < 0) return chr;
+        }
+        HRESULT hr = recv->ReceiveConnection(this, &mt);
+        if (hr < 0) {
+            ds::mt_free(&mt);
+            return hr;
+        }
+        IMemInputPin_ *mip = nullptr;
+        if (recv->QueryInterface(IID_IMemInputPin, (void **)&mip) >= 0 && mip) {
+            IMemAllocator_ *a = nullptr;
+            if (mip->GetAllocator(&a) < 0 || !a) ds::create_mem_allocator(&a);
+            if (a) {
+                ALLOCATOR_PROPERTIES req{ 1, (LONG)(mt.lSampleSize ? mt.lSampleSize : 4096), 1, 0 }, act{};
+                a->SetProperties(&req, &act);
+                mip->NotifyAllocator(a, FALSE);
+                a->Release();
+            }
+            mip->Release();
+        }
+        std::shared_ptr<IPin_> next_peer = make_com_shared(recv);
+        pthread_mutex_lock(lock_);
+        if (peer_) {
+            pthread_mutex_unlock(lock_);
+            recv->Disconnect();
+            ds::mt_free(&mt);
+            return VFW_E_ALREADY_CONNECTED;
+        }
+        peer_.swap(next_peer);
+        mt_ = mt;
+        pthread_mutex_unlock(lock_);
+        return S_OK;
+    }
     HRESULT WINAPI ReceiveConnection(IPin_ *conn, const AM_MEDIA_TYPE *mt) override
     {
         if (!conn || !mt || !tt_probe_com_iface(conn) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (dir_ != PINDIR_INPUT) return E_UNEXPECTED;
         if (major_ == MEDIATYPE_Video) {
             if (check_video_mt(mt, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+        } else if (major_ == MEDIATYPE_Audio) {
+            if (mt->majortype != MEDIATYPE_Audio || mt->formattype != kFORMAT_WaveFormatEx ||
+                !mt->pbFormat || mt->cbFormat < sizeof(WAVEFORMATEX_DS) ||
+                !tt_mem_readable(mt->pbFormat, sizeof(WAVEFORMATEX_DS)))
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            const WAVEFORMATEX_DS *wfx = (const WAVEFORMATEX_DS *)mt->pbFormat;
+            if (wfx->wFormatTag != 1 || wfx->nChannels == 0 || wfx->nSamplesPerSec == 0 ||
+                (wfx->wBitsPerSample != 8 && wfx->wBitsPerSample != 16))
+                return E_INVALIDARG;
+            pthread_mutex_lock(lock_);
+            bool mismatch = audio_has_fmt_ && *audio_has_fmt_ && audio_fmt_ &&
+                (wfx->wFormatTag != audio_fmt_->wFormatTag ||
+                 wfx->nChannels != audio_fmt_->nChannels ||
+                 wfx->nSamplesPerSec != audio_fmt_->nSamplesPerSec ||
+                 wfx->nAvgBytesPerSec != audio_fmt_->nAvgBytesPerSec ||
+                 wfx->nBlockAlign != audio_fmt_->nBlockAlign ||
+                 wfx->wBitsPerSample != audio_fmt_->wBitsPerSample ||
+                 wfx->cbSize != audio_fmt_->cbSize);
+            pthread_mutex_unlock(lock_);
+            if (mismatch) return E_INVALIDARG;
         } else if (mt->majortype != major_) {
             return VFW_E_TYPE_NOT_ACCEPTED;
         }
@@ -7921,6 +8065,9 @@ public:
         HRESULT chr = safe_mt_copy(&copy, mt);
         if (chr < 0) return chr;
         LONG new_w = 0, new_h = 0;
+        bool bottom_up_video = false;
+        STREAM_TIME_ new_ft = 0;
+        bool has_new_ft = false;
         if (major_ == MEDIATYPE_Video && mt->formattype == FORMAT_VideoInfo &&
             mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_) && tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
             const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
@@ -7928,6 +8075,9 @@ public:
                 new_w = vih->bmiHeader.biWidth;
                 new_h = vih->bmiHeader.biHeight < 0 ? -vih->bmiHeader.biHeight : vih->bmiHeader.biHeight;
             }
+            bottom_up_video = vih->bmiHeader.biHeight > 0;
+            new_ft = vih->AvgTimePerFrame;
+            has_new_ft = true;
         }
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
         pthread_mutex_lock(lock_);
@@ -7938,8 +8088,16 @@ public:
         }
         peer_.swap(next_peer);
         mt_ = copy;
+        if (major_ == MEDIATYPE_Audio && audio_fmt_ && copy.pbFormat && copy.cbFormat >= sizeof(WAVEFORMATEX_DS)) {
+            *audio_fmt_ = *(const WAVEFORMATEX_DS *)copy.pbFormat;
+        }
         if (new_w > 0 && new_h > 0) { pref_w_ = new_w; pref_h_ = new_h; }
+        if (has_new_ft && frame_time_) *frame_time_ = new_ft;
         pthread_mutex_unlock(lock_);
+        if (bottom_up_video) {
+            HRESULT qhr = conn->QueryAccept(mt);
+            if (qhr != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+        }
         return S_OK;
     }
     HRESULT WINAPI Disconnect() override
@@ -7950,6 +8108,8 @@ public:
         old_peer.swap(peer_);
         old_mt = mt_;
         memset(&mt_, 0, sizeof(mt_));
+        using_stream_alloc_ = false;
+        if (audio_has_fmt_) *audio_has_fmt_ = false;
         pthread_mutex_unlock(lock_);
         ds::mt_free(&old_mt);
         if (!old_peer) return S_FALSE;
@@ -7982,17 +8142,20 @@ public:
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
         pthread_mutex_lock(lock_);
         IBaseFilter_ *f = flt_ ? *flt_ : nullptr;
+        PIN_DIRECTION d = dir_;
         pthread_mutex_unlock(lock_);
         if (f) f->AddRef();
         info->pFilter = f;
-        info->dir = PINDIR_INPUT;
+        info->dir = d;
         ds::wcopy(info->achName, 128, name_);
         return S_OK;
     }
     HRESULT WINAPI QueryDirection(PIN_DIRECTION *d) override
     {
         if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
-        *d = PINDIR_INPUT;
+        pthread_mutex_lock(lock_);
+        *d = dir_;
+        pthread_mutex_unlock(lock_);
         return S_OK;
     }
     HRESULT WINAPI QueryId(WCHAR **id) override
@@ -8098,10 +8261,54 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
     return hr;
 }
 
+/* Internal tag GUID to detect DDAllocatorSample in AMStreamPin::receive_video */
+TT_GUID(IID_DDAllocatorSample_Internal, 0x7a4e1c91, 0x3b2d, 0x4f0a, 0x9c, 0x11, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99);
+struct IDDAllocSampleInternal_ : tt::IUnknown {
+    virtual void WINAPI mark_received() = 0;
+};
+
 HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
 {
     REFERENCE_TIME st = 0, en = 0;
     HRESULT thr = ms->GetTime(&st, &en);
+    IDDAllocSampleInternal_ *ddas = nullptr;
+    if (ms->QueryInterface(IID_DDAllocatorSample_Internal, (void **)&ddas) >= 0 && ddas) {
+        pthread_mutex_lock(lock_);
+        bool stopped = state_ == State_Stopped;
+        bool flushing = flushing_;
+        pthread_mutex_unlock(lock_);
+        if (stopped) { ddas->Release(); return S_OK; }
+        if (flushing) { ddas->Release(); return S_FALSE; }
+        IMediaStreamFilter_ *f = filter();
+        if (f && thr >= 0) {
+            REFERENCE_TIME now = 0;
+            if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
+                f->WaitUntil(st);
+        }
+        ddas->mark_received();
+        ddas->Release();
+        if (f && thr >= 0) {
+            std::shared_ptr<IPin_> peer_snap;
+            pthread_mutex_lock(lock_);
+            peer_snap = peer_;
+            pthread_mutex_unlock(lock_);
+            REFERENCE_TIME now = 0;
+            if (peer_snap && f->GetCurrentStreamTime(&now) == S_OK) {
+                IQualityControl_ *qc = nullptr;
+                if (peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc) >= 0 && qc) {
+                    Quality_ q{};
+                    q.Type = 0;
+                    q.Proportion = 1000;
+                    q.Late = now - st;
+                    q.TimeStamp = st;
+                    { tt::AppCall ac; qc->Notify(static_cast<IBaseFilter_ *>(f), q); }
+                    qc->Release();
+                }
+            }
+        }
+        if (f) f->Release();
+        return S_OK;
+    }
     BYTE *p = nullptr;
     if (ms->GetPointer(&p) < 0 || !p) return E_POINTER;
     LONG avail = ms->GetActualDataLength();
@@ -8111,7 +8318,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     bool stopped = state_ == State_Stopped;
     bool flushing = flushing_;
     pthread_mutex_unlock(lock_);
-    if (stopped) return VFW_E_WRONG_STATE;
+    if (stopped) return S_OK;
     if (flushing) return S_FALSE;
     IMediaStreamFilter_ *f = filter();
     /* presented at its time on the filter's clock, as a renderer: outside lock_, the filter locks itself */
@@ -8120,8 +8327,9 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
             f->WaitUntil(st);
     }
-    if (f) f->Release();
     HRESULT hr = S_OK;
+    bool delivered = false;
+    std::shared_ptr<IPin_> peer_snap;
     pthread_mutex_lock(lock_);
     const BITMAPINFOHEADER_ *bih = ds::mt_bih(&mt_);
     LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
@@ -8130,11 +8338,14 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     int64_t stride = (((int64_t)w * bpp + 31) & ~31) / 8;
     if (stride > 0 && (int64_t)h * stride > avail) h = (LONG)(avail / stride);   /* never read past the buffer */
     for (;;) {
-        if (state_ == State_Stopped) { hr = VFW_E_WRONG_STATE; break; }
+        if (state_ == State_Stopped) { hr = S_OK; break; }
         if (flushing_) { hr = S_FALSE; break; }
-        if (updates_.empty()) { pthread_cond_wait(&cv_, lock_); continue; }
-        AMQueuedSample *s = updates_.front();
-        HRESULT chr = E_FAIL;
+        AMQueuedSample *s = nullptr;
+        for (auto *cand : updates_) {
+            if (!cand->checked_out_) { s = cand; break; }
+        }
+        if (!s) { pthread_cond_wait(&cv_, lock_); continue; }
+        HRESULT chr = S_OK;
         if (w > 0 && h > 0 && stride > 0) {
             const BYTE *src = top_down ? p : p + (h - 1) * stride;
             chr = s->copy_frame(src, (LONG)(top_down ? stride : -stride), w, h, bpp);
@@ -8142,9 +8353,11 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         if (chr >= 0) {
             s->start_ = st + seg_start_;
             s->end_ = en + seg_start_;
+            delivered = true;
+            peer_snap = peer_;
         }
         if (s->continuous_ && chr >= 0) {
-            updates_.erase(updates_.begin());
+            updates_.erase(std::remove(updates_.begin(), updates_.end(), s), updates_.end());
             updates_.push_back(s);
             s->update_hr_ = chr;
         } else {
@@ -8153,6 +8366,22 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         break;
     }
     pthread_mutex_unlock(lock_);
+    if (delivered && f && thr >= 0 && peer_snap) {
+        REFERENCE_TIME now = 0;
+        if (f->GetCurrentStreamTime(&now) == S_OK) {
+            IQualityControl_ *qc = nullptr;
+            if (peer_snap->QueryInterface(IID_IQualityControl, (void **)&qc) >= 0 && qc) {
+                Quality_ q{};
+                q.Type = 0; /* Famine */
+                q.Proportion = 1000;
+                q.Late = now - st;
+                q.TimeStamp = st;
+                { tt::AppCall ac; qc->Notify(static_cast<IBaseFilter_ *>(f), q); }
+                qc->Release();
+            }
+        }
+    }
+    if (f) f->Release();
     return hr;
 }
 
@@ -8200,9 +8429,11 @@ HRESULT WINAPI AMStreamMemInput::GetAllocator(IMemAllocator_ **out)
 HRESULT WINAPI AMStreamMemInput::NotifyAllocator(IMemAllocator_ *a, BOOL)
 {
     if (!a || !tt_probe_com_iface(a)) return E_POINTER;
-    std::shared_ptr<IMemAllocator_> next = (a == pin_->stream_alloc_) ? std::shared_ptr<IMemAllocator_>() : make_com_shared(a);
+    bool is_ours = (a == pin_->stream_alloc_);
+    std::shared_ptr<IMemAllocator_> next = is_ours ? std::shared_ptr<IMemAllocator_>() : make_com_shared(a);
     std::shared_ptr<IMemAllocator_> old;
     pthread_mutex_lock(pin_->lock_);
+    pin_->using_stream_alloc_ = is_ours;
     old.swap(pin_->alloc_);
     pin_->alloc_.swap(next);
     pthread_mutex_unlock(pin_->lock_);
@@ -8228,10 +8459,11 @@ static HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_
     if (en && !tt_mem_writable(en, sizeof(*en))) return E_POINTER;
     if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
     if (cur) {
-        *cur = 0;
         if (IMediaStreamFilter_ *f = q->qpin_->filter()) {
             f->GetCurrentStreamTime(cur);
             f->Release();
+        } else {
+            *cur = 0;
         }
     }
     pthread_mutex_lock(q->qpin_->lock_);
@@ -8264,8 +8496,9 @@ public:
     IMediaStreamFilter_ *parent_flt_ = nullptr;
     IFilterGraph_ *parent_fg_ = nullptr;
     WAVEFORMATEX_DS fmt_{};
+    bool has_fmt_ = false;
     AMAudioStreamAMS ams_{ this };
-    AMStreamPin pin_{ static_cast<IAudioMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Audio, DSW("I{A35FF56B-9FDA-11D0-8FDF-00C04FD9189D}"), &fmt_ };
+    AMStreamPin pin_{ static_cast<IAudioMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Audio, DSW("I{A35FF56B-9FDA-11D0-8FDF-00C04FD9189D}"), &fmt_, nullptr, &has_fmt_ };
 
     AMAudioStreamImpl()
     {
@@ -8312,7 +8545,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (mm) mm->AddRef();
         *pp = mm;
-        return mm ? S_OK : MS_E_NOSTREAM_;
+        return S_OK;
     }
     HRESULT WINAPI GetInformation(GUID *pPurposeId, STREAM_TYPE_ *pType) override
     {
@@ -8352,16 +8585,35 @@ public:
     {
         if (!pWaveFormatCurrent || !tt_mem_writable(pWaveFormatCurrent, sizeof(WAVEFORMATEX_DS))) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        *pWaveFormatCurrent = fmt_;
+        bool conn = (bool)pin_.peer_;
+        WAVEFORMATEX_DS f = fmt_;
         pthread_mutex_unlock(&lock_);
+        if (!conn) return MS_E_NOSTREAM_;
+        *pWaveFormatCurrent = f;
         return S_OK;
     }
     HRESULT WINAPI SetFormat(const WAVEFORMATEX_DS *lpWaveFormat) override
     {
         if (!lpWaveFormat || !tt_mem_readable(lpWaveFormat, sizeof(WAVEFORMATEX_DS))) return E_POINTER;
-        if (lpWaveFormat->wFormatTag != 1) return E_INVALIDARG;
+        if (lpWaveFormat->wFormatTag != 1 || (lpWaveFormat->nChannels != 1 && lpWaveFormat->nChannels != 2) ||
+            lpWaveFormat->nSamplesPerSec == 0 ||
+            (lpWaveFormat->wBitsPerSample != 8 && lpWaveFormat->wBitsPerSample != 16) ||
+            lpWaveFormat->cbSize != 0)
+            return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
+        if (pin_.peer_ || has_fmt_) {
+            bool same = (lpWaveFormat->wFormatTag == fmt_.wFormatTag &&
+                         lpWaveFormat->nChannels == fmt_.nChannels &&
+                         lpWaveFormat->nSamplesPerSec == fmt_.nSamplesPerSec &&
+                         lpWaveFormat->nAvgBytesPerSec == fmt_.nAvgBytesPerSec &&
+                         lpWaveFormat->nBlockAlign == fmt_.nBlockAlign &&
+                         lpWaveFormat->wBitsPerSample == fmt_.wBitsPerSample &&
+                         lpWaveFormat->cbSize == fmt_.cbSize);
+            pthread_mutex_unlock(&lock_);
+            return same ? S_OK : E_INVALIDARG;
+        }
         fmt_ = *lpWaveFormat;
+        has_fmt_ = true;
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -8371,7 +8623,7 @@ public:
         if (!ppSample || !tt_mem_writable(ppSample, sizeof(*ppSample))) return E_POINTER;
         *ppSample = nullptr;
         if (!tt_probe_com_iface(pAudioData)) return E_POINTER;
-        auto *s = new (std::nothrow) AudioStreamSampleImpl(this, &pin_, pAudioData);
+        auto *s = new (std::nothrow) AudioStreamSampleImpl(static_cast<IMediaStream_ *>(&ams_), &pin_, pAudioData);
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
         return S_OK;
@@ -8393,6 +8645,10 @@ HRESULT WINAPI AMAudioStreamAMS::Initialize(tt::IUnknown *, DWORD, const GUID &p
     pthread_mutex_lock(&owner_->lock_);
     owner_->purpose_ = purpose;
     owner_->type_ = type;
+    if (type == STREAMTYPE_WRITE_) {
+        owner_->pin_.dir_ = PINDIR_OUTPUT;
+        owner_->pin_.name_[0] = (WCHAR)'O';
+    }
     pthread_mutex_unlock(&owner_->lock_);
     return S_OK;
 }
@@ -8443,6 +8699,163 @@ struct IDDSurf_AMS : tt::IUnknown {
 TT_GUID(IID_IDirectDrawSurface_AMS, 0x6c14db81, 0xa733, 0x11ce, 0xa5, 0x21, 0x00, 0x20, 0xaf, 0x0b, 0xe5, 0x60);
 constexpr DWORD kDdsdV1Size = TT_64 ? 120 : 108;   /* sizeof(DDSURFACEDESC) */
 
+struct IDDPal_AMS : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(DWORD *) = 0;
+    virtual HRESULT WINAPI GetEntries(DWORD flags, DWORD base, DWORD count, DWORD *entries) = 0;
+};
+TT_GUID(IID_IDirectDrawPalette_AMS, 0x6c14db84, 0xa733, 0x11ce, 0xa5, 0x21, 0x00, 0x20, 0xaf, 0x0b, 0xe5, 0x60);
+
+struct VIDEOINFO_DS {
+    VIDEOINFOHEADER_ hdr;
+    union {
+        DWORD bmiColors[256];
+        DWORD dwBitMasks[3];
+        struct { DWORD dwBitMasks[3]; DWORD bmiColors[256]; } TrueColorInfo;
+    };
+};
+static_assert(sizeof(VIDEOINFO_DS) == 1128, "VIDEOINFO_DS layout");
+
+static HRESULT ddpf_validate_and_subtype(const DDPF_VMR &pf, GUID *out_sub)
+{
+    if (out_sub) *out_sub = GUID_NULL_;
+    if (pf.dwSize != sizeof(DDPF_VMR)) return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
+    if (pf.dwFlags & 0x4u /* DDPF_FOURCC */) {
+        if (pf.dwRGBBitCount == 0) return E_INVALIDARG; /* dwYUVBitCount union */
+        return S_OK;
+    }
+    if (!(pf.dwFlags & 0x40u /* DDPF_RGB */)) return (HRESULT)0x88760250u;
+    if (pf.dwFlags & (0x200u /* DDPF_YUV */ | 0x800u /* PAL1 */ | 0x1000u /* PAL2 */ | 0x8u /* PAL4 */ | 0x10u /* PALTO8 */))
+        return (HRESULT)0x88760250u;
+    if (pf.dwRGBBitCount == 8) {
+        if (!(pf.dwFlags & 0x20u /* DDPF_PALETTEINDEXED8 */)) return (HRESULT)0x88760250u;
+        if (out_sub) *out_sub = MEDIASUBTYPE_RGB8;
+        return S_OK;
+    }
+    if (pf.dwFlags & 0x20u /* DDPF_PALETTEINDEXED8 */) return (HRESULT)0x88760250u;
+    if (pf.dwRGBBitCount == 16) {
+        if (pf.dwRBitMask == 0x7c00u && pf.dwGBitMask == 0x03e0u && pf.dwBBitMask == 0x001fu) {
+            if (out_sub) *out_sub = MEDIASUBTYPE_RGB555;
+            return S_OK;
+        }
+        if (pf.dwRBitMask == 0xf800u && pf.dwGBitMask == 0x07e0u && pf.dwBBitMask == 0x001fu) {
+            if (out_sub) *out_sub = MEDIASUBTYPE_RGB565;
+            return S_OK;
+        }
+        return (HRESULT)0x88760250u;
+    }
+    if (pf.dwRGBBitCount == 24) {
+        if (pf.dwRBitMask == 0xff0000u && pf.dwGBitMask == 0x00ff00u && pf.dwBBitMask == 0x0000ffu) {
+            if (out_sub) *out_sub = MEDIASUBTYPE_RGB24;
+            return S_OK;
+        }
+        return (HRESULT)0x88760250u;
+    }
+    if (pf.dwRGBBitCount == 32) {
+        if (pf.dwRBitMask == 0xff0000u && pf.dwGBitMask == 0x00ff00u && pf.dwBBitMask == 0x0000ffu) {
+            if (out_sub) *out_sub = MEDIASUBTYPE_RGB32;
+            return S_OK;
+        }
+        return (HRESULT)0x88760250u;
+    }
+    return (HRESULT)0x88760250u;
+}
+
+static bool subtype_to_ddpf(const GUID &sub, DDPF_VMR *pf)
+{
+    memset(pf, 0, sizeof(*pf));
+    pf->dwSize = sizeof(DDPF_VMR);
+    if (sub == MEDIASUBTYPE_RGB8) {
+        pf->dwFlags = 0x40u | 0x20u; /* DDPF_RGB | DDPF_PALETTEINDEXED8 */
+        pf->dwRGBBitCount = 8;
+        return true;
+    }
+    if (sub == MEDIASUBTYPE_RGB555) {
+        pf->dwFlags = 0x40u;
+        pf->dwRGBBitCount = 16;
+        pf->dwRBitMask = 0x7c00u; pf->dwGBitMask = 0x03e0u; pf->dwBBitMask = 0x001fu;
+        return true;
+    }
+    if (sub == MEDIASUBTYPE_RGB565) {
+        pf->dwFlags = 0x40u;
+        pf->dwRGBBitCount = 16;
+        pf->dwRBitMask = 0xf800u; pf->dwGBitMask = 0x07e0u; pf->dwBBitMask = 0x001fu;
+        return true;
+    }
+    if (sub == MEDIASUBTYPE_RGB24) {
+        pf->dwFlags = 0x40u;
+        pf->dwRGBBitCount = 24;
+        pf->dwRBitMask = 0xff0000u; pf->dwGBitMask = 0x00ff00u; pf->dwBBitMask = 0x0000ffu;
+        return true;
+    }
+    if (sub == MEDIASUBTYPE_RGB32) {
+        pf->dwFlags = 0x40u;
+        pf->dwRGBBitCount = 32;
+        pf->dwRBitMask = 0xff0000u; pf->dwGBitMask = 0x00ff00u; pf->dwBBitMask = 0x0000ffu;
+        return true;
+    }
+    return false;
+}
+
+static HRESULT build_ddraw_videoinfo_mt(AM_MEDIA_TYPE *mt, const GUID &sub, LONG bi_w, LONG bi_h,
+                                        const RECT &rc_src, const RECT &rc_dst, tt::IUnknown *pal)
+{
+    memset(mt, 0, sizeof(*mt));
+    auto *vi = (VIDEOINFO_DS *)ds::co_alloc(sizeof(VIDEOINFO_DS));
+    if (!vi) return E_OUTOFMEMORY;
+    memset(vi, 0, sizeof(*vi));
+    DWORD depth = 32;
+    if (sub == MEDIASUBTYPE_RGB24) {
+        depth = 24;
+    } else if (sub == MEDIASUBTYPE_RGB555) {
+        depth = 16;
+    } else if (sub == MEDIASUBTYPE_RGB565) {
+        depth = 16;
+        vi->hdr.bmiHeader.biCompression = 3 /* BI_BITFIELDS */;
+        vi->dwBitMasks[0] = 0xf800u;
+        vi->dwBitMasks[1] = 0x07e0u;
+        vi->dwBitMasks[2] = 0x001fu;
+    } else if (sub == MEDIASUBTYPE_RGB8) {
+        depth = 8;
+        vi->hdr.bmiHeader.biClrUsed = 256;
+        if (pal) {
+            IDDPal_AMS *ddp = nullptr;
+            if (pal->QueryInterface(IID_IDirectDrawPalette_AMS, (void **)&ddp) >= 0 && ddp) {
+                DWORD entries[256] = {};
+                if (ddp->GetEntries(0, 0, 256, entries) >= 0) {
+                    for (int i = 0; i < 256; ++i) {
+                        DWORD e = entries[i];
+                        DWORD r = e & 0xffu, g = (e >> 8) & 0xffu, b = (e >> 16) & 0xffu;
+                        vi->bmiColors[i] = (r << 16) | (g << 8) | b;
+                    }
+                }
+                ddp->Release();
+            }
+        }
+    }
+    if (bi_w < 0 || bi_h < 0 || (uint64_t)bi_w * (uint64_t)bi_h * (depth / 8u) > (uint64_t)INT32_MAX) {
+        tt_heap_free(vi);
+        return E_INVALIDARG;
+    }
+    vi->hdr.rcSource = rc_src;
+    vi->hdr.rcTarget = rc_dst;
+    vi->hdr.bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
+    vi->hdr.bmiHeader.biWidth = bi_w;
+    vi->hdr.bmiHeader.biHeight = -bi_h;
+    vi->hdr.bmiHeader.biPlanes = 1;
+    vi->hdr.bmiHeader.biBitCount = (WORD)depth;
+    vi->hdr.bmiHeader.biSizeImage = (DWORD)((uint64_t)bi_w * (uint64_t)bi_h * (depth / 8));
+    mt->majortype = MEDIATYPE_Video;
+    mt->subtype = sub;
+    mt->bFixedSizeSamples = TRUE;
+    mt->bTemporalCompression = FALSE;
+    mt->lSampleSize = vi->hdr.bmiHeader.biSizeImage;
+    mt->formattype = FORMAT_VideoInfo;
+    mt->cbFormat = sizeof(VIDEOINFO_DS);
+    mt->pbFormat = (BYTE *)vi;
+    return S_OK;
+}
+
+class AMDirectDrawStreamImpl;
 class DDStreamSampleImpl;
 class DDMediaSampleTearOff final : public IDirectDrawMediaSample_ {
 public:
@@ -8461,23 +8874,35 @@ public:
     IAMMultiMediaStream_ *mm_;
     IDDSurf_AMS *surf_;   /* IDirectDrawSurface */
     RECT rect_{ 0, 0, 0, 0 };
+    int *active_counter_ = nullptr;
     DDMediaSampleTearOff ddms_{ this };
 
-    DDStreamSampleImpl(IMediaStream_ *s, AMStreamPin *pin, IAMMultiMediaStream_ *mm, IDDSurf_AMS *surf, const RECT *r)
-        : AMQueuedSample(pin), stream_(s), mm_(mm), surf_(surf)
+    DDStreamSampleImpl(IMediaStream_ *s, AMStreamPin *pin, IAMMultiMediaStream_ *mm, IDDSurf_AMS *surf, const RECT *r, int *active_cnt = nullptr)
+        : AMQueuedSample(pin), stream_(s), mm_(mm), surf_(surf), active_counter_(active_cnt)
     {
         if (stream_) stream_->AddRef();
         if (mm_) mm_->AddRef();
         if (surf_) surf_->AddRef();
         if (r) rect_ = *r;
+        if (active_counter_) {
+            pthread_mutex_lock(qpin_->lock_);
+            ++(*active_counter_);
+            pthread_mutex_unlock(qpin_->lock_);
+        }
     }
     ~DDStreamSampleImpl()
     {
         qpin_->forget(this);
+        if (active_counter_) {
+            pthread_mutex_lock(qpin_->lock_);
+            --(*active_counter_);
+            pthread_mutex_unlock(qpin_->lock_);
+        }
         if (surf_) surf_->Release();
         if (mm_) mm_->Release();
         if (stream_) stream_->Release();
     }
+    void ref_internal() { tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -8541,6 +8966,149 @@ public:
     }
 };
 
+/* Direct-to-surface IMediaSample returned by AMDirectDrawStreamImpl::AllocTearOff::GetBuffer */
+class DDAllocatorSample final : public tt::Com<DDAllocatorSample, IMediaSample_>, public IDDAllocSampleInternal_ {
+public:
+    DDStreamSampleImpl *ds_;
+    BYTE *ptr_ = nullptr;
+    LONG size_ = 0;
+    AM_MEDIA_TYPE mt_{};
+    bool has_mt_ = false;
+    bool sync_point_ = true;
+    bool discontinuity_ = false;
+    bool received_ = false;
+
+    DDAllocatorSample(DDStreamSampleImpl *ds, BYTE *ptr, LONG sz, const AM_MEDIA_TYPE *mt, bool expose_mt)
+        : ds_(ds), ptr_(ptr), size_(sz), has_mt_(expose_mt)
+    {
+        if (mt) safe_mt_copy(&mt_, mt);
+    }
+    ~DDAllocatorSample()
+    {
+        ds::mt_free(&mt_);
+        if (ds_) {
+            if (ds_->surf_ && ptr_) ds_->surf_->Unlock(ptr_);
+            pthread_mutex_lock(ds_->qpin_->lock_);
+            ds_->checked_out_ = false;
+            ds_->mt_sent_ = true;
+            if (received_ && ds_->pending_) {
+                if (ds_->continuous_) {
+                    auto &u = ds_->qpin_->updates_;
+                    u.erase(std::remove(u.begin(), u.end(), static_cast<AMQueuedSample *>(ds_)), u.end());
+                    u.push_back(ds_);
+                    ds_->update_hr_ = S_OK;
+                } else {
+                    ds_->qpin_->complete_locked(ds_, S_OK);
+                }
+            }
+            pthread_cond_broadcast(&ds_->qpin_->cv_);
+            pthread_mutex_unlock(ds_->qpin_->lock_);
+            ds_->Release();
+        }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!probe_qi_args(iid, out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IMediaSample) {
+            AddRef();
+            *out = static_cast<IMediaSample_ *>(this);
+            return S_OK;
+        }
+        if (g == IID_DDAllocatorSample_Internal) {
+            AddRef();
+            *out = static_cast<IDDAllocSampleInternal_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return tt::Com<DDAllocatorSample, IMediaSample_>::AddRef(); }
+    ULONG WINAPI Release() override { return tt::Com<DDAllocatorSample, IMediaSample_>::Release(); }
+    void WINAPI mark_received() override
+    {
+        pthread_mutex_lock(ds_->qpin_->lock_);
+        received_ = true;
+        pthread_mutex_unlock(ds_->qpin_->lock_);
+    }
+    HRESULT WINAPI GetPointer(BYTE **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+        *p = ptr_;
+        return S_OK;
+    }
+    LONG WINAPI GetSize() override { return size_; }
+    HRESULT WINAPI GetTime(REFERENCE_TIME *st, REFERENCE_TIME *en) override
+    {
+        if (!st || !en || !tt_mem_writable(st, sizeof(*st)) || !tt_mem_writable(en, sizeof(*en))) return E_POINTER;
+        pthread_mutex_lock(ds_->qpin_->lock_);
+        *st = ds_->start_;
+        *en = ds_->end_;
+        pthread_mutex_unlock(ds_->qpin_->lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetTime(REFERENCE_TIME *st, REFERENCE_TIME *en) override
+    {
+        if (st && !tt_mem_readable(st, sizeof(*st))) return E_POINTER;
+        if (en && !tt_mem_readable(en, sizeof(*en))) return E_POINTER;
+        pthread_mutex_lock(ds_->qpin_->lock_);
+        if (st) ds_->start_ = *st;
+        if (en) ds_->end_ = *en;
+        pthread_mutex_unlock(ds_->qpin_->lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI IsSyncPoint() override { return sync_point_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetSyncPoint(BOOL v) override { sync_point_ = v != 0; return S_OK; }
+    HRESULT WINAPI IsPreroll() override
+    {
+        pthread_mutex_lock(ds_->qpin_->lock_);
+        bool p = ds_->preroll_;
+        pthread_mutex_unlock(ds_->qpin_->lock_);
+        return p ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI SetPreroll(BOOL v) override
+    {
+        pthread_mutex_lock(ds_->qpin_->lock_);
+        ds_->preroll_ = v != 0;
+        pthread_mutex_unlock(ds_->qpin_->lock_);
+        return S_OK;
+    }
+    LONG WINAPI GetActualDataLength() override { return size_; }
+    HRESULT WINAPI SetActualDataLength(LONG len) override { return len == size_ ? S_OK : E_FAIL; }
+    HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        if (!has_mt_) return S_FALSE;
+        auto *out = (AM_MEDIA_TYPE *)ds::co_alloc(sizeof(AM_MEDIA_TYPE));
+        if (!out) return E_OUTOFMEMORY;
+        memset(out, 0, sizeof(*out));
+        HRESULT hr = safe_mt_copy(out, &mt_);
+        if (hr < 0) { tt_heap_free(out); return hr; }
+        *pp = out;
+        return S_OK;
+    }
+    HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *pmt) override
+    {
+        if (!pmt) return S_OK;
+        if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+        if (pmt->majortype != mt_.majortype || pmt->subtype != mt_.subtype ||
+            pmt->formattype != FORMAT_VideoInfo || !pmt->pbFormat || pmt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
+            !tt_mem_readable(pmt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        const auto *nv = (const VIDEOINFOHEADER_ *)pmt->pbFormat;
+        const auto *ov = (const VIDEOINFOHEADER_ *)mt_.pbFormat;
+        if (!ov || nv->bmiHeader.biWidth != ov->bmiHeader.biWidth ||
+            nv->bmiHeader.biHeight != ov->bmiHeader.biHeight ||
+            nv->bmiHeader.biBitCount != ov->bmiHeader.biBitCount)
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDiscontinuity() override { return discontinuity_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetDiscontinuity(BOOL v) override { discontinuity_ = v != 0; return S_OK; }
+    HRESULT WINAPI GetMediaTime(LONGLONG *, LONGLONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetMediaTime(LONGLONG *, LONGLONG *) override { return E_NOTIMPL; }
+};
+
 HRESULT WINAPI DDMediaSampleTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI DDMediaSampleTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI DDMediaSampleTearOff::Release() { return owner_->Release(); }
@@ -8548,7 +9116,6 @@ HRESULT WINAPI DDMediaSampleTearOff::GetSurfaceAndReleaseLock(tt::IUnknown **ppS
 {
     return owner_->GetSurface(ppSurf, pRect);
 }
-class AMDirectDrawStreamImpl;
 class AMDDStreamAMS final : public IAMMediaStream_ {
 public:
     AMDirectDrawStreamImpl *owner_;
@@ -8581,50 +9148,68 @@ public:
     std::shared_ptr<tt::IUnknown> palette_;
     DDSD2_VMR fmt_{};
     bool has_fmt_ = false;
+    bool has_explicit_pf_ = false;
+    int active_samples_ = 0;
     STREAM_TIME_ frame_time_ = 333333; /* ~30 fps */
     AMDDStreamAMS ams_{ this };
+
+    /* lock_ held */
+    void current_format_locked(DWORD *out_w, DWORD *out_h, DDPF_VMR *out_pf, GUID *out_sub) const
+    {
+        DWORD w = (has_fmt_ && (fmt_.dwFlags & (0x4u | 0x2u)) && fmt_.dwWidth)
+                      ? fmt_.dwWidth : (pin_.pref_w_ > 0 ? (DWORD)pin_.pref_w_ : 100u);
+        DWORD h = (has_fmt_ && (fmt_.dwFlags & (0x4u | 0x2u)) && fmt_.dwHeight)
+                      ? fmt_.dwHeight : (pin_.pref_h_ > 0 ? (DWORD)pin_.pref_h_ : 100u);
+        DDPF_VMR pf{};
+        GUID sub = GUID_NULL_;
+        if (has_fmt_ && (fmt_.dwFlags & 0x1000u) && fmt_.pf.dwFlags) {
+            pf = fmt_.pf;
+            ddpf_validate_and_subtype(pf, &sub);
+        } else if (pin_.peer_) {
+            sub = pin_.mt_.subtype;
+            subtype_to_ddpf(sub, &pf);
+        } else if (pin_.has_ddraw_) {
+            sub = MEDIASUBTYPE_RGB32;
+            subtype_to_ddpf(sub, &pf);
+        } else {
+            sub = MEDIASUBTYPE_RGB8;
+            subtype_to_ddpf(sub, &pf);
+        }
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        if (out_pf) *out_pf = pf;
+        if (out_sub) *out_sub = sub;
+    }
+
     struct AllocTearOff final : IMemAllocator_ {
         AMDirectDrawStreamImpl *owner_;
-        std::shared_ptr<IMemAllocator_> backing_;
         ALLOCATOR_PROPERTIES props_{ 1, 10000, 1, 0 };
         bool committed_ = false;
         explicit AllocTearOff(AMDirectDrawStreamImpl *o) : owner_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT get_a(IMemAllocator_ **a)
+        LONG calc_buf_size_locked() const
         {
-            if (!a) return E_POINTER;
-            *a = nullptr;
-            std::shared_ptr<IMemAllocator_> cur;
-            pthread_mutex_lock(&owner_->lock_);
-            cur = backing_;
-            pthread_mutex_unlock(&owner_->lock_);
-            if (!cur) {
-                IMemAllocator_ *raw = nullptr;
-                HRESULT hr = ds::create_mem_allocator(&raw);
-                if (hr < 0 || !raw) return hr < 0 ? hr : E_OUTOFMEMORY;
-                std::shared_ptr<IMemAllocator_> created = make_com_shared(raw, false);
-                pthread_mutex_lock(&owner_->lock_);
-                if (!backing_) backing_ = created;
-                cur = backing_;
-                pthread_mutex_unlock(&owner_->lock_);
-            }
-            *a = cur.get();
-            if (cur) cur->AddRef();
-            return S_OK;
+            DWORD w = 100, h = 100;
+            DDPF_VMR pf{};
+            owner_->current_format_locked(&w, &h, &pf, nullptr);
+            DWORD bpp = pf.dwRGBBitCount ? pf.dwRGBBitCount / 8 : 1;
+            if (!bpp) bpp = 1;
+            uint64_t bytes = (uint64_t)w * (uint64_t)h * bpp;
+            if (bytes > (uint64_t)INT32_MAX) bytes = (uint64_t)INT32_MAX;
+            return (LONG)bytes;
         }
         HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
         {
             if (!req || !actual || !tt_mem_readable(req, sizeof(*req)) || !tt_mem_writable(actual, sizeof(*actual)))
                 return E_POINTER;
-            if (req->cBuffers <= 0 || req->cbBuffer < 0 || req->cbAlign <= 0 || req->cbPrefix < 0)
-                return E_INVALIDARG;
+            if (req->cbAlign <= 0) return (HRESULT)0x8004020Eu; /* VFW_E_BADALIGN */
             ALLOCATOR_PROPERTIES p{};
             pthread_mutex_lock(&owner_->lock_);
-            if (committed_) { pthread_mutex_unlock(&owner_->lock_); return (HRESULT)0x80040210u /* VFW_E_ALREADY_COMMITTED */; }
-            props_.cBuffers = req->cBuffers;
-            props_.cbBuffer = req->cbBuffer > 0 ? req->cbBuffer : 10000;
+            if (committed_) { pthread_mutex_unlock(&owner_->lock_); return (HRESULT)0x8004020Fu /* VFW_E_ALREADY_COMMITTED */; }
+            props_.cBuffers = req->cBuffers > 0 ? req->cBuffers : 1;
+            props_.cbBuffer = calc_buf_size_locked();
             props_.cbAlign = 1;
             props_.cbPrefix = 0;
             p = props_;
@@ -8636,66 +9221,101 @@ public:
         {
             if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
             pthread_mutex_lock(&owner_->lock_);
+            props_.cbBuffer = calc_buf_size_locked();
             *props = props_;
             pthread_mutex_unlock(&owner_->lock_);
             return S_OK;
         }
         HRESULT WINAPI Commit() override
         {
-            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
-            ALLOCATOR_PROPERTIES bp{}, act{};
             pthread_mutex_lock(&owner_->lock_);
-            bp = props_;
+            committed_ = true;
+            pthread_cond_broadcast(&owner_->pin_.cv_);
             pthread_mutex_unlock(&owner_->lock_);
-            if (bp.cBuffers < 8) bp.cBuffers = 8;
-            if (bp.cbBuffer < 10000) bp.cbBuffer = 10000;
-            a->SetProperties(&bp, &act);
-            hr = a->Commit();
-            a->Release();
-            if (hr >= 0) {
-                pthread_mutex_lock(&owner_->lock_);
-                committed_ = true;
-                pthread_mutex_unlock(&owner_->lock_);
-            }
-            return hr;
+            return S_OK;
         }
         HRESULT WINAPI Decommit() override
         {
             pthread_mutex_lock(&owner_->lock_);
             committed_ = false;
+            pthread_cond_broadcast(&owner_->pin_.cv_);
             pthread_mutex_unlock(&owner_->lock_);
-            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
-            hr = a->Decommit(); a->Release(); return hr;
+            return S_OK;
         }
-        HRESULT WINAPI GetBuffer(IMediaSample_ **s, REFERENCE_TIME *st, REFERENCE_TIME *en, DWORD f) override
+        HRESULT WINAPI GetBuffer(IMediaSample_ **out, REFERENCE_TIME *, REFERENCE_TIME *, DWORD) override
         {
-            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
-            hr = a->GetBuffer(s, st, en, f); a->Release();
-            if (hr >= 0 && s && *s) {
-                AM_MEDIA_TYPE *cur = nullptr;
-                if ((*s)->GetMediaType(&cur) == S_OK && cur) {
-                    ds::mt_free(cur); tt_heap_free(cur);
-                } else {
-                    AM_MEDIA_TYPE copy{};
-                    bool has_mt = false;
-                    pthread_mutex_lock(&owner_->lock_);
-                    if (owner_->pin_.peer_) has_mt = safe_mt_copy(&copy, &owner_->pin_.mt_) >= 0;
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            DDStreamSampleImpl *ds = nullptr;
+            bool expose_mt = false;
+            std::shared_ptr<tt::IUnknown> pal;
+            pthread_mutex_lock(&owner_->lock_);
+            for (;;) {
+                if (!committed_ || owner_->pin_.flushing_) {
                     pthread_mutex_unlock(&owner_->lock_);
-                    if (has_mt) {
-                        (*s)->SetMediaType(&copy);
-                        ds::mt_free(&copy);
+                    return (HRESULT)0x80040211u; /* VFW_E_NOT_COMMITTED */
+                }
+                for (auto *cand : owner_->pin_.updates_) {
+                    if (!cand->checked_out_) {
+                        ds = static_cast<DDStreamSampleImpl *>(cand);
+                        ds->checked_out_ = true;
+                        expose_mt = !ds->mt_sent_;
+                        ds->ref_internal();
+                        pal = owner_->palette_;
+                        break;
                     }
                 }
+                if (ds) break;
+                pthread_cond_wait(&owner_->pin_.cv_, &owner_->lock_);
             }
-            return hr;
+            pthread_mutex_unlock(&owner_->lock_);
+            DDSD2_VMR ddsd{};
+            ddsd.dwSize = kDdsdV1Size;
+            HRESULT lhr = ds->surf_->Lock(nullptr, &ddsd, 1 /* DDLOCK_WAIT */, nullptr);
+            if (lhr < 0 || !ddsd.lpSurface) {
+                pthread_mutex_lock(&owner_->lock_);
+                ds->checked_out_ = false;
+                pthread_cond_broadcast(&owner_->pin_.cv_);
+                pthread_mutex_unlock(&owner_->lock_);
+                ds->Release();
+                return lhr < 0 ? lhr : E_FAIL;
+            }
+            GUID sub = MEDIASUBTYPE_RGB32;
+            ddpf_validate_and_subtype(ddsd.pf, &sub);
+            LONG bpp = ddsd.pf.dwRGBBitCount ? (LONG)(ddsd.pf.dwRGBBitCount / 8) : 4;
+            if (!bpp) bpp = 1;
+            uint64_t pitch64 = ddsd.lPitch > 0 ? (uint64_t)ddsd.lPitch : ((uint64_t)ddsd.dwWidth * (uint64_t)bpp);
+            uint64_t h64 = (uint64_t)ddsd.dwHeight;
+            uint64_t sz64 = pitch64 * h64;
+            auto abort_lock = [&](HRESULT err) -> HRESULT {
+                ds->surf_->Unlock(ddsd.lpSurface);
+                pthread_mutex_lock(&owner_->lock_);
+                ds->checked_out_ = false;
+                pthread_cond_broadcast(&owner_->pin_.cv_);
+                pthread_mutex_unlock(&owner_->lock_);
+                ds->Release();
+                return err;
+            };
+            if (!pitch64 || !h64 || pitch64 > (uint64_t)INT32_MAX || h64 > (uint64_t)INT32_MAX || sz64 > (uint64_t)INT32_MAX)
+                return abort_lock(E_OUTOFMEMORY);
+            LONG pitch = (LONG)pitch64;
+            LONG bi_w = pitch / bpp;
+            LONG bi_h = (LONG)h64;
+            LONG sz = (LONG)sz64;
+            RECT rc_dst = ds->rect_;
+            RECT rc_src = { 0, 0, rc_dst.right - rc_dst.left, rc_dst.bottom - rc_dst.top };
+            AM_MEDIA_TYPE mt{};
+            HRESULT mhr = build_ddraw_videoinfo_mt(&mt, sub, bi_w, bi_h, rc_src, rc_dst, pal.get());
+            if (mhr < 0) return abort_lock(mhr);
+            auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
+            ds::mt_free(&mt);
+            if (!ms) return abort_lock(E_OUTOFMEMORY);
+            *out = ms;
+            return S_OK;
         }
-        HRESULT WINAPI ReleaseBuffer(IMediaSample_ *s) override
-        {
-            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
-            hr = a->ReleaseBuffer(s); a->Release(); return hr;
-        }
+        HRESULT WINAPI ReleaseBuffer(IMediaSample_ *) override { return S_OK; }
     } alloc_to_{ this };
-    AMStreamPin pin_{ static_cast<IDirectDrawMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Video, DSW("I{A35FF56A-9FDA-11D0-8FDF-00C04FD9189D}"), nullptr, &alloc_to_ };
+    AMStreamPin pin_{ static_cast<IDirectDrawMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Video, DSW("I{A35FF56A-9FDA-11D0-8FDF-00C04FD9189D}"), nullptr, &alloc_to_, nullptr, &frame_time_ };
 
     ~AMDirectDrawStreamImpl()
     {
@@ -8744,7 +9364,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (mm) mm->AddRef();
         *pp = mm;
-        return mm ? S_OK : MS_E_NOSTREAM_;
+        return S_OK;
     }
     HRESULT WINAPI GetInformation(GUID *pPurposeId, STREAM_TYPE_ *pType) override
     {
@@ -8777,14 +9397,32 @@ public:
     {
         if (ppPal && !tt_mem_writable(ppPal, sizeof(*ppPal))) return E_POINTER;
         if (pdwFlags && !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
-        if (pCur && !tt_mem_writable(pCur, 4)) return E_POINTER;
-        if (pDes && !tt_mem_writable(pDes, 4)) return E_POINTER;
-        if (!pin_.connected()) return MS_E_NOSTREAM_;
-        if (ppPal) {
-            std::shared_ptr<tt::IUnknown> pal;
-            pthread_mutex_lock(&lock_);
-            pal = palette_;
+        if (pCur && !tt_mem_writable(pCur, kDdsdV1Size)) return E_POINTER;
+        if (pDes && !tt_mem_writable(pDes, kDdsdV1Size)) return E_POINTER;
+        DWORD w = 0, h = 0;
+        DDPF_VMR pf{};
+        bool explicit_pf = false;
+        std::shared_ptr<tt::IUnknown> pal;
+        pthread_mutex_lock(&lock_);
+        if (!pin_.peer_) {
             pthread_mutex_unlock(&lock_);
+            return MS_E_NOSTREAM_;
+        }
+        current_format_locked(&w, &h, &pf, nullptr);
+        explicit_pf = has_explicit_pf_;
+        pal = palette_;
+        pthread_mutex_unlock(&lock_);
+        auto fill_desc = [&](void *dst, DWORD flags) {
+            auto *d = reinterpret_cast<DDSD2_VMR *>(dst);
+            d->dwFlags = flags;
+            d->dwWidth = w;
+            d->dwHeight = h;
+            d->pf = pf;
+            d->caps.dwCaps = 0x40u /* DDSCAPS_OFFSCREENPLAIN */ | 0x800u /* DDSCAPS_SYSTEMMEMORY */;
+        };
+        if (pCur) fill_desc(pCur, 0x1u | 0x2u | 0x4u | (explicit_pf ? 0x1000u : 0u));
+        if (pDes) fill_desc(pDes, 0x2u | 0x4u);
+        if (ppPal) {
             *ppPal = pal.get();
             if (pal) pal->AddRef();
         }
@@ -8797,39 +9435,196 @@ public:
         if (pPal && !tt_probe_com_iface(pPal)) return E_POINTER;
         DWORD dsz = 0;
         memcpy(&dsz, pDesc, sizeof(DWORD));
-        constexpr DWORD kMinDdsd = (TT_64 ? 120u : 108u);
-        if (dsz < kMinDdsd) return E_INVALIDARG;
+        if (dsz != kDdsdV1Size) return E_INVALIDARG;
+        if (!tt_mem_readable(pDesc, kDdsdV1Size)) return E_INVALIDARG;
         DDSD2_VMR next_fmt{};
-        size_t copy_sz = dsz < sizeof(next_fmt) ? dsz : sizeof(next_fmt);
-        if (!tt_mem_readable(pDesc, copy_sz)) return E_INVALIDARG;
-        memcpy(&next_fmt, pDesc, copy_sz);
-        std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal), old;
+        memcpy(&next_fmt, pDesc, kDdsdV1Size);
+        GUID new_sub = GUID_NULL_;
+        if (next_fmt.dwFlags & 0x1000u /* DDSD_PIXELFORMAT */) {
+            HRESULT vhr = ddpf_validate_and_subtype(next_fmt.pf, &new_sub);
+            if (vhr < 0) return vhr;
+        }
+        std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal);
+        std::shared_ptr<tt::IUnknown> old_pal;
+        std::shared_ptr<IPin_> peer_snap;
+        bool using_ours = false;
+        bool need_change = false;
+        DWORD cur_w = 0, cur_h = 0;
+        DDPF_VMR cur_pf{};
+        GUID cur_sub = GUID_NULL_;
+        bool same_fmt = true;
+
         pthread_mutex_lock(&lock_);
-        if (!has_fmt_) {
-            fmt_ = next_fmt;
-            has_fmt_ = true;
-        } else if (next_fmt.dwFlags) {
-            if (next_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) {
-                if (next_fmt.dwWidth) fmt_.dwWidth = next_fmt.dwWidth;
-                fmt_.dwFlags |= 0x4u;
+        current_format_locked(&cur_w, &cur_h, &cur_pf, &cur_sub);
+        if (next_fmt.dwFlags & (0x4u | 0x2u)) {
+            if (next_fmt.dwWidth != cur_w || next_fmt.dwHeight != cur_h) same_fmt = false;
+        }
+        if (next_fmt.dwFlags & 0x1000u) {
+            if (memcmp(&next_fmt.pf, &cur_pf, sizeof(DDPF_VMR)) != 0) same_fmt = false;
+        }
+        if (active_samples_ > 0 && next_fmt.dwFlags != 0 && !same_fmt) {
+            pthread_mutex_unlock(&lock_);
+            return (HRESULT)0x80040401u; /* MS_E_SAMPLEALLOC */
+        }
+        peer_snap = pin_.peer_;
+        using_ours = pin_.using_stream_alloc_;
+        need_change = (peer_snap && next_fmt.dwFlags != 0 && !same_fmt);
+        if (!need_change) {
+            if (next_fmt.dwFlags == 0) {
+                pin_.has_pf_constraint_ = false;
+                pin_.has_dim_constraint_ = false;
+                has_explicit_pf_ = false;
+            } else {
+                if (next_fmt.dwFlags & (0x4u | 0x2u)) {
+                    fmt_.dwWidth = next_fmt.dwWidth;
+                    fmt_.dwHeight = next_fmt.dwHeight;
+                    fmt_.dwFlags |= (0x4u | 0x2u);
+                    if (next_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) {
+                        pin_.has_dim_constraint_ = true;
+                        pin_.dim_constraint_w_ = (LONG)next_fmt.dwWidth;
+                        pin_.dim_constraint_h_ = (LONG)next_fmt.dwHeight;
+                    } else {
+                        pin_.has_dim_constraint_ = false;
+                    }
+                } else {
+                    pin_.has_dim_constraint_ = false;
+                }
+                if (next_fmt.dwFlags & 0x1000u) {
+                    fmt_.pf = next_fmt.pf;
+                    fmt_.dwFlags |= 0x1000u;
+                    has_explicit_pf_ = true;
+                    pin_.has_pf_constraint_ = true;
+                    pin_.pf_constraint_sub_ = new_sub;
+                } else {
+                    has_explicit_pf_ = false;
+                    pin_.has_pf_constraint_ = false;
+                }
+                if (next_fmt.dwFlags & 0x1u) {
+                    fmt_.caps = next_fmt.caps;
+                    fmt_.dwFlags |= 0x1u;
+                }
+                has_fmt_ = true;
             }
-            if (next_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) {
-                if (next_fmt.dwHeight) fmt_.dwHeight = next_fmt.dwHeight;
-                fmt_.dwFlags |= 0x2u;
+            old_pal.swap(palette_);
+            palette_.swap(np);
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        pthread_mutex_unlock(&lock_);
+
+        /* Connected and format actually changed. */
+        if (using_ours) {
+            GUID qa_sub = (next_fmt.dwFlags & 0x1000u) ? new_sub : cur_sub;
+            LONG qa_w = (LONG)next_fmt.dwWidth;
+            LONG qa_h = (LONG)next_fmt.dwHeight;
+            RECT rc = { 0, 0, qa_w, qa_h };
+            AM_MEDIA_TYPE qa_mt{};
+            HRESULT bhr = build_ddraw_videoinfo_mt(&qa_mt, qa_sub, qa_w, qa_h, rc, rc, np.get());
+            if (bhr < 0) return bhr;
+            HRESULT qhr = peer_snap->QueryAccept(&qa_mt);
+            ds::mt_free(&qa_mt);
+            if (qhr != S_OK) return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
+            pthread_mutex_lock(&lock_);
+            if (next_fmt.dwFlags & (0x4u | 0x2u)) {
+                fmt_.dwWidth = next_fmt.dwWidth;
+                fmt_.dwHeight = next_fmt.dwHeight;
+                fmt_.dwFlags |= (0x4u | 0x2u);
+                if (next_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) {
+                    pin_.has_dim_constraint_ = true;
+                    pin_.dim_constraint_w_ = (LONG)next_fmt.dwWidth;
+                    pin_.dim_constraint_h_ = (LONG)next_fmt.dwHeight;
+                } else {
+                    pin_.has_dim_constraint_ = false;
+                }
+            } else {
+                pin_.has_dim_constraint_ = false;
             }
-            if (next_fmt.dwFlags & 0x1000u /* DDSD_PIXELFORMAT */) {
+            if (next_fmt.dwFlags & 0x1000u) {
                 fmt_.pf = next_fmt.pf;
                 fmt_.dwFlags |= 0x1000u;
+                has_explicit_pf_ = true;
+                pin_.has_pf_constraint_ = true;
+                pin_.pf_constraint_sub_ = new_sub;
+            } else {
+                has_explicit_pf_ = false;
+                pin_.has_pf_constraint_ = false;
             }
-            if (next_fmt.dwFlags & 0x1u /* DDSD_CAPS */) {
-                fmt_.caps = next_fmt.caps;
-                fmt_.dwFlags |= 0x1u;
-            }
+            has_fmt_ = true;
+            old_pal.swap(palette_);
+            palette_.swap(np);
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
         }
-        old.swap(palette_);
-        palette_.swap(np);
+
+        /* Not using our allocator: reconnect upstream with NULL media type so peer enumerates. */
+        DDSD2_VMR saved_fmt{};
+        bool saved_has_fmt = false, saved_explicit_pf = false;
+        bool saved_has_pf_c = false, saved_has_dim_c = false;
+        GUID saved_pf_c = GUID_NULL_;
+        LONG saved_dw = 0, saved_dh = 0;
+        AM_MEDIA_TYPE old_mt{};
+        pthread_mutex_lock(&lock_);
+        saved_fmt = fmt_;
+        saved_has_fmt = has_fmt_;
+        saved_explicit_pf = has_explicit_pf_;
+        saved_has_pf_c = pin_.has_pf_constraint_;
+        saved_pf_c = pin_.pf_constraint_sub_;
+        saved_has_dim_c = pin_.has_dim_constraint_;
+        saved_dw = pin_.dim_constraint_w_;
+        saved_dh = pin_.dim_constraint_h_;
+        safe_mt_copy(&old_mt, &pin_.mt_);
+        if (next_fmt.dwFlags & (0x4u | 0x2u)) {
+            pin_.has_dim_constraint_ = true;
+            pin_.dim_constraint_w_ = (LONG)next_fmt.dwWidth;
+            pin_.dim_constraint_h_ = (LONG)next_fmt.dwHeight;
+        } else {
+            pin_.has_dim_constraint_ = false;
+        }
+        if (next_fmt.dwFlags & 0x1000u) {
+            pin_.has_pf_constraint_ = true;
+            pin_.pf_constraint_sub_ = new_sub;
+        } else {
+            pin_.has_pf_constraint_ = false;
+        }
         pthread_mutex_unlock(&lock_);
-        return S_OK;
+
+        peer_snap->Disconnect();
+        pin_.Disconnect();
+        HRESULT chr = peer_snap->Connect(&pin_, nullptr);
+        if (chr >= 0) {
+            ds::mt_free(&old_mt);
+            pthread_mutex_lock(&lock_);
+            if (next_fmt.dwFlags & (0x4u | 0x2u)) {
+                fmt_.dwWidth = next_fmt.dwWidth;
+                fmt_.dwHeight = next_fmt.dwHeight;
+                fmt_.dwFlags |= (0x4u | 0x2u);
+            }
+            if (next_fmt.dwFlags & 0x1000u) {
+                fmt_.pf = next_fmt.pf;
+                fmt_.dwFlags |= 0x1000u;
+                has_explicit_pf_ = true;
+            }
+            has_fmt_ = true;
+            old_pal.swap(palette_);
+            palette_.swap(np);
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+
+        /* Reconnect failed: restore previous constraints and reconnect with old_mt. */
+        pthread_mutex_lock(&lock_);
+        fmt_ = saved_fmt;
+        has_fmt_ = saved_has_fmt;
+        has_explicit_pf_ = saved_explicit_pf;
+        pin_.has_pf_constraint_ = saved_has_pf_c;
+        pin_.pf_constraint_sub_ = saved_pf_c;
+        pin_.has_dim_constraint_ = saved_has_dim_c;
+        pin_.dim_constraint_w_ = saved_dw;
+        pin_.dim_constraint_h_ = saved_dh;
+        pthread_mutex_unlock(&lock_);
+        peer_snap->Connect(&pin_, &old_mt);
+        ds::mt_free(&old_mt);
+        return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
     }
     HRESULT WINAPI GetDirectDraw(tt::IUnknown **ppDD) override
     {
@@ -8854,6 +9649,14 @@ public:
         }
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&lock_);
+        if (active_samples_ > 0) {
+            if (ddraw_.get() == next.get()) {
+                pthread_mutex_unlock(&lock_);
+                return S_OK;
+            }
+            pthread_mutex_unlock(&lock_);
+            return (HRESULT)0x80040401u; /* MS_E_SAMPLEALLOC */
+        }
         old.swap(ddraw_);
         ddraw_.swap(next);
         pthread_mutex_unlock(&lock_);
@@ -8900,13 +9703,13 @@ public:
                     }
                 }
             }
-            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) && cur_fmt.dwWidth)
+            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & (0x4u | 0x2u)) && cur_fmt.dwWidth)
                           ? cur_fmt.dwWidth : (pin_w > 0 ? (DWORD)pin_w : 100u);
-            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) && cur_fmt.dwHeight)
+            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & (0x4u | 0x2u)) && cur_fmt.dwHeight)
                           ? cur_fmt.dwHeight : (pin_h > 0 ? (DWORD)pin_h : 100u);
             if (dd) {
                 DDSD2_VMR desc{};
-                desc.dwSize = (TT_64 ? 120 : 108); /* sizeof(DDSURFACEDESC) */
+                desc.dwSize = kDdsdV1Size;
                 desc.dwFlags = 0x1u /* DDSD_CAPS */ | 0x2u /* DDSD_HEIGHT */ | 0x4u /* DDSD_WIDTH */ | 0x1000u /* DDSD_PIXELFORMAT */;
                 desc.dwWidth = w;
                 desc.dwHeight = h;
@@ -8937,36 +9740,33 @@ public:
             /* frames are copied through IDirectDrawSurface, whichever version the caller passed */
             HRESULT qhr = pSurface->QueryInterface(IID_IDirectDrawSurface_AMS, (void **)&surf);
             if (qhr < 0 || !surf) return qhr < 0 ? qhr : E_NOINTERFACE;
-            /* Query surface description for pixel format validation, default rect, and stream format inference. */
             DDSD2_VMR desc{};
             desc.dwSize = kDdsdV1Size;
             if (reinterpret_cast<IDDSurf_AMS *>(surf)->GetSurfaceDesc(&desc) >= 0) {
-                if ((desc.pf.dwFlags & 0x08u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4) {
-                    surf->Release();
-                    return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
-                }
                 if (!has_rc && desc.dwWidth > 0 && desc.dwHeight > 0) {
                     rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
                     has_rc = true;
                 }
-                DDSD2_VMR inferred{};
-                inferred.dwSize = (TT_64 ? 120 : 108);
-                inferred.dwFlags = 0x1u | 0x2u | 0x4u | 0x1000u;
-                inferred.dwWidth = (has_rc && rc.right > rc.left) ? (DWORD)(rc.right - rc.left) : desc.dwWidth;
-                inferred.dwHeight = (has_rc && rc.bottom > rc.top) ? (DWORD)(rc.bottom - rc.top) : desc.dwHeight;
-                inferred.pf = desc.pf;
-                inferred.pf.dwSize = sizeof(DDPF_VMR);
-                pthread_mutex_lock(&lock_);
-                fmt_ = inferred;
-                has_fmt_ = true;
-                pthread_mutex_unlock(&lock_);
+                DDSD2_VMR req{};
+                req.dwSize = kDdsdV1Size;
+                req.dwFlags = 0x1u | 0x2u | 0x4u | 0x1000u;
+                req.dwWidth = (has_rc && rc.right > rc.left) ? (DWORD)(rc.right - rc.left) : desc.dwWidth;
+                req.dwHeight = (has_rc && rc.bottom > rc.top) ? (DWORD)(rc.bottom - rc.top) : desc.dwHeight;
+                req.pf = desc.pf;
+                req.pf.dwSize = sizeof(DDPF_VMR);
+                req.caps = desc.caps;
+                HRESULT sfhr = SetFormat(&req, nullptr);
+                if (sfhr < 0) {
+                    surf->Release();
+                    return sfhr;
+                }
             }
         }
         IAMMultiMediaStream_ *mm = nullptr;
         pthread_mutex_lock(&lock_);
         mm = parent_mm_;
         pthread_mutex_unlock(&lock_);
-        auto *s = new (std::nothrow) DDStreamSampleImpl(this, &pin_, mm, reinterpret_cast<IDDSurf_AMS *>(surf), has_rc ? &rc : nullptr);
+        auto *s = new (std::nothrow) DDStreamSampleImpl(static_cast<IMediaStream_ *>(&ams_), &pin_, mm, reinterpret_cast<IDDSurf_AMS *>(surf), has_rc ? &rc : nullptr, &active_samples_);
         surf->Release();
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
@@ -8975,7 +9775,12 @@ public:
     HRESULT WINAPI GetTimePerFrame(STREAM_TIME_ *pFrameTime) override
     {
         if (!pFrameTime || !tt_mem_writable(pFrameTime, sizeof(*pFrameTime))) return E_POINTER;
-        *pFrameTime = frame_time_;
+        pthread_mutex_lock(&lock_);
+        bool conn = (bool)pin_.peer_;
+        STREAM_TIME_ ft = frame_time_;
+        pthread_mutex_unlock(&lock_);
+        if (!conn) return MS_E_NOSTREAM_;
+        *pFrameTime = ft;
         return S_OK;
     }
 };
@@ -9017,6 +9822,10 @@ HRESULT WINAPI AMDDStreamAMS::Initialize(tt::IUnknown *src, DWORD, const GUID &p
     pthread_mutex_lock(&owner_->lock_);
     owner_->purpose_ = purpose;
     owner_->type_ = type;
+    if (type == STREAMTYPE_WRITE_) {
+        owner_->pin_.dir_ = PINDIR_OUTPUT;
+        owner_->pin_.name_[0] = (WCHAR)'O';
+    }
     pthread_mutex_unlock(&owner_->lock_);
     return S_OK;
 }
@@ -9059,23 +9868,23 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     IMediaSeeking_ *upstream();
-    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCapabilities(c); u->Release(); return hr; } *c = 0; return S_OK; }
+    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCapabilities(c); u->Release(); return hr; } return E_NOTIMPL; }
     HRESULT WINAPI CheckCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->CheckCapabilities(c); u->Release(); return hr; } return E_NOTIMPL; }
-    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsFormatSupported(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->QueryPreferredFormat(f); u->Release(); return hr; } *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetTimeFormat(f); u->Release(); return hr; } *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsUsingTimeFormat(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->SetTimeFormat(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetDuration(LONGLONG *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetDuration(d); u->Release(); return hr; } *d = 0; return S_OK; }
-    HRESULT WINAPI GetStopPosition(LONGLONG *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetStopPosition(s); u->Release(); return hr; } *s = 0; return S_OK; }
-    HRESULT WINAPI GetCurrentPosition(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCurrentPosition(p); u->Release(); return hr; } *p = 0; return S_OK; }
-    HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG s, const GUID *sf) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->ConvertTimeFormat(t, tf, s, sf); u->Release(); return hr; } *t = s; return S_OK; }
-    HRESULT WINAPI SetPositions(LONGLONG *c, DWORD cf, LONGLONG *s, DWORD sf) override { if (auto *u = upstream()) { HRESULT hr = u->SetPositions(c, cf, s, sf); u->Release(); return hr; } return S_OK; }
-    HRESULT WINAPI GetPositions(LONGLONG *c, LONGLONG *s) override { if (auto *u = upstream()) { HRESULT hr = u->GetPositions(c, s); u->Release(); return hr; } if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; if (s && tt_mem_writable(s, sizeof(*s))) *s = 0; return S_OK; }
-    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override { if (auto *u = upstream()) { HRESULT hr = u->GetAvailable(e, l); u->Release(); return hr; } if (e && tt_mem_writable(e, sizeof(*e))) *e = 0; if (l && tt_mem_writable(l, sizeof(*l))) *l = 0; return S_OK; }
-    HRESULT WINAPI SetRate(double r) override { if (auto *u = upstream()) { HRESULT hr = u->SetRate(r); u->Release(); return hr; } return r > 0.0 ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetRate(double *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetRate(r); u->Release(); return hr; } *r = 1.0; return S_OK; }
-    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetPreroll(p); u->Release(); return hr; } *p = 0; return S_OK; }
+    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsFormatSupported(f); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->QueryPreferredFormat(f); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetTimeFormat(f); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsUsingTimeFormat(f); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->SetTimeFormat(f); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetDuration(LONGLONG *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetDuration(d); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetStopPosition(LONGLONG *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetStopPosition(s); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCurrentPosition(p); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG s, const GUID *sf) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->ConvertTimeFormat(t, tf, s, sf); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI SetPositions(LONGLONG *c, DWORD cf, LONGLONG *s, DWORD sf) override { if (auto *u = upstream()) { HRESULT hr = u->SetPositions(c, cf, s, sf); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetPositions(LONGLONG *c, LONGLONG *s) override { if (auto *u = upstream()) { HRESULT hr = u->GetPositions(c, s); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override { if (auto *u = upstream()) { HRESULT hr = u->GetAvailable(e, l); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI SetRate(double r) override { if (auto *u = upstream()) { HRESULT hr = u->SetRate(r); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetRate(double *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetRate(r); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetPreroll(p); u->Release(); return hr; } return E_NOTIMPL; }
 };
 
 class MediaStreamFilterImpl final : public tt::AggCom<MediaStreamFilterImpl, IMediaStreamFilter_> {
@@ -9087,7 +9896,10 @@ public:
     IFilterGraph_ *graph_ = nullptr;
     IMediaEventSink_ *sink_ = nullptr;   /* weak, like graph_ (same pattern as ds::BaseFilter) */
     REFERENCE_TIME start_ = 0;
-    size_t eos_count_ = 0;   /* streams at their end */
+    int eos_count_ = 0;   /* streams at their end (signed: Flush(TRUE) can decrement below 0) */
+    bool seeking_enabled_ = false;
+    bool eos_notify_enabled_ = false;
+    IAMMediaStream_ *seeking_stream_ = nullptr;   /* non-owning pointer into streams_ */
     WCHAR name_[128] = {};
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     struct Waiter {
@@ -9129,25 +9941,6 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    bool has_connected_stream()
-    {
-        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
-        pthread_mutex_lock(&lock_);
-        snap = streams_;
-        pthread_mutex_unlock(&lock_);
-        for (auto &s : snap) {
-            IPin_ *pin = nullptr;
-            if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
-                IPin_ *peer = nullptr;
-                HRESULT chr = pin->ConnectedTo(&peer);
-                if (peer) peer->Release();
-                pin->Release();
-                if (chr >= 0 && peer) return true;
-            }
-        }
-        return false;
-    }
-
     HRESULT inner_qi(const GUID &iid, void **out)
     {
         GUID g{};
@@ -9162,10 +9955,15 @@ public:
             *out = static_cast<IAMFilterMiscFlags_ *>(&misc_);
             return S_OK;
         }
-        if (g == IID_IMediaSeeking && has_connected_stream()) {
-            AddRef();
-            *out = static_cast<IMediaSeeking_ *>(&seeking_);
-            return S_OK;
+        if (g == IID_IMediaSeeking) {
+            pthread_mutex_lock(&lock_);
+            bool en = seeking_enabled_;
+            pthread_mutex_unlock(&lock_);
+            if (en) {
+                AddRef();
+                *out = static_cast<IMediaSeeking_ *>(&seeking_);
+                return S_OK;
+            }
         }
         return E_NOINTERFACE;
     }
@@ -9174,15 +9972,6 @@ public:
         if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
         *clsid = CLSID_MediaStreamFilter;
         return S_OK;
-    }
-    /* lock_ held (order: filter, then stream) */
-    void set_state_locked(FILTER_STATE st)
-    {
-        if (state_ == st) return;
-        for (auto &s : streams_) s->SetState(st);
-        /* the pins forget their end-of-stream when leaving Stopped; an EOS that raced Stop must not count */
-        if (state_ == State_Stopped) eos_count_ = 0;
-        state_ = st;
     }
     /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
     void send_complete()
@@ -9193,29 +9982,45 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
+        std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
         std::vector<std::shared_ptr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
-        set_state_locked(State_Stopped);
+        if (state_ != State_Stopped) {
+            ssnap = streams_;
+            eos_count_ = 0;
+            state_ = State_Stopped;
+        }
         snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
+        for (auto &s : ssnap) s->SetState(State_Stopped);
         cancel_waiters_unlocked(snap);
         return S_OK;
     }
     HRESULT WINAPI Pause() override
     {
+        std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
         pthread_mutex_lock(&lock_);
-        set_state_locked(State_Paused);
+        if (state_ != State_Paused) {
+            ssnap = streams_;
+            state_ = State_Paused;
+        }
         pthread_mutex_unlock(&lock_);
+        for (auto &s : ssnap) s->SetState(State_Paused);
         return S_OK;
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
+        std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
         pthread_mutex_lock(&lock_);
         bool was_running = state_ == State_Running;
         start_ = start;
-        set_state_locked(State_Running);
-        bool complete = !was_running && !streams_.empty() && eos_count_ == streams_.size();
+        if (!was_running) {
+            ssnap = streams_;
+            state_ = State_Running;
+        }
+        bool complete = eos_notify_enabled_ && !was_running && !streams_.empty() && eos_count_ == (int)streams_.size();
         pthread_mutex_unlock(&lock_);
+        for (auto &s : ssnap) s->SetState(State_Running);
         if (complete) send_complete();
         return S_OK;
     }
@@ -9265,7 +10070,7 @@ public:
         {
             if (got) { if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER; *got = 0; }
             if (!out) return E_POINTER;
-            if (n > 1 && !got) return E_INVALIDARG;
+            if (n > 1 && !got) return E_POINTER;
             if (n > SIZE_MAX / sizeof(*out) || (n && !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
             ULONG k = 0;
             while (k < n && pos_ < pins_.size()) {
@@ -9279,9 +10084,12 @@ public:
         HRESULT WINAPI Skip(ULONG n) override
         {
             size_t rem = pins_.size() - pos_;
-            bool ok = (size_t)n <= rem;
-            pos_ += ok ? (size_t)n : rem;
-            return ok ? S_OK : S_FALSE;
+            if ((size_t)n < rem) {
+                pos_ += (size_t)n;
+                return S_OK;
+            }
+            pos_ = pins_.size();
+            return S_FALSE;
         }
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
@@ -9353,7 +10161,6 @@ public:
         sink_ = sink;
         pthread_mutex_unlock(&sink_lock_);
         name_[0] = 0;
-        if (n) ds::wcopy(name_, 128, (const WCHAR *)s.c_str());
         pthread_mutex_unlock(&lock_);
         if (sink) sink->Release();   /* weak, like graph_ */
         return S_OK;
@@ -9378,7 +10185,7 @@ public:
     {
         if (!ppMediaStream || !tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
         *ppMediaStream = nullptr;
-        if (!tt_mem_readable(&idPurpose, sizeof(GUID))) return E_POINTER;
+        if (!tt_mem_readable(&idPurpose, sizeof(GUID))) return MS_E_NOSTREAM_;
         GUID want{};
         memcpy(&want, &idPurpose, sizeof(GUID));
         std::vector<std::shared_ptr<IAMMediaStream_>> snap;
@@ -9411,13 +10218,60 @@ public:
         if (!ppMediaStream) return E_POINTER;
         return s->QueryInterface(IID_IMediaStream_, (void **)ppMediaStream);
     }
-    HRESULT WINAPI SupportSeeking(BOOL) override { return S_OK; }
+    HRESULT WINAPI SupportSeeking(BOOL) override
+    {
+        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        pthread_mutex_lock(&lock_);
+        if (seeking_enabled_) {
+            pthread_mutex_unlock(&lock_);
+            return (HRESULT)0x800704DFu; /* HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED) */
+        }
+        snap = streams_;
+        pthread_mutex_unlock(&lock_);
+        IAMMediaStream_ *found = nullptr;
+        for (auto &s : snap) {
+            IPin_ *pin = nullptr;
+            if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+                IPin_ *peer = nullptr;
+                HRESULT chr = pin->ConnectedTo(&peer);
+                pin->Release();
+                if (chr >= 0 && peer) {
+                    IMediaSeeking_ *ms = nullptr;
+                    HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+                    peer->Release();
+                    if (qhr >= 0 && ms) {
+                        LONGLONG dur = 0;
+                        HRESULT dhr = ms->GetDuration(&dur);
+                        ms->Release();
+                        if (dhr >= 0) {
+                            found = s.get();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) return E_NOINTERFACE;
+        pthread_mutex_lock(&lock_);
+        if (seeking_enabled_) {
+            pthread_mutex_unlock(&lock_);
+            return (HRESULT)0x800704DFu;
+        }
+        seeking_stream_ = found;
+        seeking_enabled_ = true;
+        eos_notify_enabled_ = true;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
     HRESULT WINAPI ReferenceTimeToStreamTime(REFERENCE_TIME *pTime) override
     {
-        if (!pTime || !tt_mem_writable(pTime, sizeof(*pTime))) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        *pTime -= start_;
+        bool has_clk = (bool)clock_;
+        REFERENCE_TIME st = start_;
         pthread_mutex_unlock(&lock_);
+        if (!has_clk) return S_FALSE;
+        if (!pTime || !tt_mem_writable(pTime, sizeof(*pTime))) return E_POINTER;
+        *pTime -= st;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentStreamTime(REFERENCE_TIME *pCurrentStreamTime) override
@@ -9431,10 +10285,8 @@ public:
         bool running = state_ == State_Running;
         pthread_mutex_unlock(&lock_);
         if (!c || !running) { *pCurrentStreamTime = 0; return S_FALSE; }
-        REFERENCE_TIME now = 0;
-        HRESULT hr;
-        { tt::AppCall ac; hr = c->GetTime(&now); }
-        *pCurrentStreamTime = hr >= 0 ? (now - st) : 0;
+        { tt::AppCall ac; c->GetTime(pCurrentStreamTime); }
+        *pCurrentStreamTime -= st;
         return S_OK;
     }
     HRESULT WINAPI WaitUntil(REFERENCE_TIME wait_time) override
@@ -9478,7 +10330,7 @@ public:
     {
         std::vector<std::shared_ptr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
-        if (cancel_eos && eos_count_) --eos_count_;
+        if (cancel_eos) --eos_count_;
         snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
         cancel_waiters_unlocked(snap);
@@ -9488,7 +10340,7 @@ public:
     {
         pthread_mutex_lock(&lock_);
         ++eos_count_;
-        bool complete = state_ == State_Running && eos_count_ == streams_.size();
+        bool complete = eos_notify_enabled_ && state_ == State_Running && eos_count_ == (int)streams_.size();
         pthread_mutex_unlock(&lock_);
         if (complete) send_complete();
         return S_OK;
@@ -9500,22 +10352,23 @@ ULONG WINAPI MediaStreamFilterSeeking::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI MediaStreamFilterSeeking::Release() { return owner_->Release(); }
 IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
 {
-    std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+    std::shared_ptr<IAMMediaStream_> s;
     pthread_mutex_lock(&owner_->lock_);
-    snap = owner_->streams_;
+    for (auto &cand : owner_->streams_) {
+        if (cand.get() == owner_->seeking_stream_) { s = cand; break; }
+    }
     pthread_mutex_unlock(&owner_->lock_);
-    for (auto &s : snap) {
-        IPin_ *pin = nullptr;
-        if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
-            IPin_ *peer = nullptr;
-            HRESULT chr = pin->ConnectedTo(&peer);
-            pin->Release();
-            if (chr >= 0 && peer) {
-                IMediaSeeking_ *ms = nullptr;
-                HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
-                peer->Release();
-                if (qhr >= 0 && ms) return ms;
-            }
+    if (!s) return nullptr;
+    IPin_ *pin = nullptr;
+    if (s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+        IPin_ *peer = nullptr;
+        HRESULT chr = pin->ConnectedTo(&peer);
+        pin->Release();
+        if (chr >= 0 && peer) {
+            IMediaSeeking_ *ms = nullptr;
+            HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+            peer->Release();
+            if (qhr >= 0 && ms) return ms;
         }
     }
     return nullptr;
@@ -9547,8 +10400,10 @@ public:
     DWORD flags_ = 0;
     bool initialized_ = false;
     std::shared_ptr<IGraphBuilder_> graph_;
+    std::shared_ptr<IMediaControl_> graph_mc_;
+    std::shared_ptr<IMediaEventEx_> graph_me_;
     std::shared_ptr<MediaStreamFilterImpl> filter_;
-    std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
+    std::shared_ptr<IBaseFilter_> filter_bf_;
     std::u16string filename_;
     DWORD video_state_ = 0, audio_state_ = 0;
     HANDLE eos_event_ = nullptr;   /* the graph's */
@@ -9556,14 +10411,22 @@ public:
 
     ~AMMultiMediaStreamImpl()
     {
-        for (auto &s : streams_) {
-            if (s) {
-                s->JoinAMMultiMediaStream(nullptr);
-                s->JoinFilterGraph(nullptr);
+        if (filter_) {
+            std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+            pthread_mutex_lock(&filter_->lock_);
+            snap = filter_->streams_;
+            pthread_mutex_unlock(&filter_->lock_);
+            for (auto &s : snap) {
+                if (s) {
+                    s->JoinAMMultiMediaStream(nullptr);
+                    s->JoinFilterGraph(nullptr);
+                }
             }
         }
-        streams_.clear();
+        filter_bf_.reset();
         filter_.reset();
+        graph_me_.reset();
+        graph_mc_.reset();
         graph_.reset();
         pthread_mutex_destroy(&lock_);
     }
@@ -9577,6 +10440,40 @@ public:
             me->Release();
         }
         return (HANDLE)h;
+    }
+    static void qi_graph_helpers(IGraphBuilder_ *g, std::shared_ptr<IMediaControl_> *out_mc,
+                                 std::shared_ptr<IMediaEventEx_> *out_me)
+    {
+        IMediaControl_ *mc = nullptr;
+        if (g->QueryInterface(IID_IMediaControl, (void **)&mc) >= 0 && mc)
+            *out_mc = make_com_shared(mc, false);
+        IMediaEventEx_ *me = nullptr;
+        if (g->QueryInterface(IID_IMediaEventEx, (void **)&me) >= 0 && me)
+            *out_me = make_com_shared(me, false);
+    }
+    HRESULT ensure_filter(std::shared_ptr<MediaStreamFilterImpl> *out_f)
+    {
+        std::shared_ptr<MediaStreamFilterImpl> f;
+        pthread_mutex_lock(&lock_);
+        f = filter_;
+        pthread_mutex_unlock(&lock_);
+        if (!f) {
+            MediaStreamFilterImpl *raw_flt = new (std::nothrow) MediaStreamFilterImpl();
+            if (!raw_flt) return E_OUTOFMEMORY;
+            std::shared_ptr<MediaStreamFilterImpl> created = make_com_shared(raw_flt, false);
+            IBaseFilter_ *bf = nullptr;
+            raw_flt->QueryInterface(IID_IBaseFilter, (void **)&bf);
+            std::shared_ptr<IBaseFilter_> created_bf = make_com_shared(bf, false);
+            pthread_mutex_lock(&lock_);
+            if (!filter_) {
+                filter_ = created;
+                filter_bf_ = created_bf;
+            }
+            f = filter_;
+            pthread_mutex_unlock(&lock_);
+        }
+        if (out_f) *out_f = std::move(f);
+        return S_OK;
     }
 
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -9612,20 +10509,12 @@ public:
     {
         if (!ppMediaStream || !tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
         *ppMediaStream = nullptr;
-        if (!tt_mem_readable(&idPurpose, sizeof(GUID))) return E_POINTER;
-        GUID want{};
-        memcpy(&want, &idPurpose, sizeof(GUID));
-        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        std::shared_ptr<MediaStreamFilterImpl> f;
         pthread_mutex_lock(&lock_);
-        snap = streams_;
+        f = filter_;
         pthread_mutex_unlock(&lock_);
-        for (auto &s : snap) {
-            GUID p{};
-            if (s->GetInformation(&p, nullptr) >= 0 && p == want) {
-                return s->QueryInterface(IID_IMediaStream_, (void **)ppMediaStream);
-            }
-        }
-        return MS_E_NOSTREAM_;
+        if (!f) return MS_E_NOSTREAM_;
+        return f->GetMediaStream(idPurpose, ppMediaStream);
     }
     HRESULT WINAPI EnumMediaStreams(LONG Index, IMediaStream_ **ppMediaStream) override
     {
@@ -9634,16 +10523,12 @@ public:
             *ppMediaStream = nullptr;
         }
         if (Index < 0) return E_INVALIDARG;
-        std::shared_ptr<IAMMediaStream_> s;
+        std::shared_ptr<MediaStreamFilterImpl> f;
         pthread_mutex_lock(&lock_);
-        if ((size_t)Index >= streams_.size()) {
-            pthread_mutex_unlock(&lock_);
-            return S_FALSE;
-        }
-        s = streams_[(size_t)Index];
+        f = filter_;
         pthread_mutex_unlock(&lock_);
-        if (!ppMediaStream) return E_POINTER;
-        return s->QueryInterface(IID_IMediaStream_, (void **)ppMediaStream);
+        if (!f) return S_FALSE;
+        return f->EnumMediaStreams(Index, ppMediaStream);
     }
     HRESULT WINAPI GetState(STREAM_STATE_ *pCurrentState) override
     {
@@ -9658,52 +10543,61 @@ public:
         if (NewState != STREAMSTATE_STOP_ && NewState != STREAMSTATE_RUN_) return E_INVALIDARG;
         std::shared_ptr<IGraphBuilder_> g;
         pthread_mutex_lock(&lock_);
-        state_ = NewState;
         g = graph_;
+        if (!g) {
+            state_ = NewState;
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
         pthread_mutex_unlock(&lock_);
-        if (g) {
-            IMediaControl_ *mc = nullptr;
-            if (g->QueryInterface(IID_IMediaControl, (void **)&mc) >= 0 && mc) {
-                if (NewState == STREAMSTATE_RUN_) mc->Run();
-                else mc->Stop();
-                mc->Release();
+        IMediaControl_ *mc = nullptr;
+        HRESULT hr = g->QueryInterface(IID_IMediaControl, (void **)&mc);
+        if (hr < 0 || !mc) return hr < 0 ? hr : E_NOINTERFACE;
+        if (NewState == STREAMSTATE_RUN_) {
+            hr = mc->Run();
+            if (hr >= 0) {
+                OAFilterState fs = 0;
+                mc->GetState(0xFFFFFFFFu, &fs);
+                pthread_mutex_lock(&lock_);
+                state_ = STREAMSTATE_RUN_;
+                pthread_mutex_unlock(&lock_);
+                hr = S_OK;
+            }
+        } else {
+            hr = mc->Stop();
+            if (hr == S_OK) {
+                pthread_mutex_lock(&lock_);
+                state_ = STREAMSTATE_STOP_;
+                pthread_mutex_unlock(&lock_);
             }
         }
-        return S_OK;
+        mc->Release();
+        return hr;
     }
     HRESULT WINAPI GetTime(STREAM_TIME_ *pCurrentTime) override
     {
         if (!pCurrentTime || !tt_mem_writable(pCurrentTime, sizeof(*pCurrentTime))) return E_POINTER;
-        *pCurrentTime = 0;
-        std::shared_ptr<IGraphBuilder_> g;
+        std::shared_ptr<MediaStreamFilterImpl> f;
         pthread_mutex_lock(&lock_);
-        g = graph_;
+        f = filter_;
         pthread_mutex_unlock(&lock_);
-        if (g) {
-            IMediaSeeking_ *ms = nullptr;
-            if (g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
-                ms->GetCurrentPosition(pCurrentTime);
-                ms->Release();
-            }
-        }
-        return S_OK;
+        if (!f) { *pCurrentTime = 0; return S_FALSE; }
+        return f->GetCurrentStreamTime(pCurrentTime);
     }
     HRESULT WINAPI GetDuration(STREAM_TIME_ *pDuration) override
     {
         if (!pDuration || !tt_mem_writable(pDuration, sizeof(*pDuration))) return E_POINTER;
-        *pDuration = 0;
         std::shared_ptr<IGraphBuilder_> g;
         pthread_mutex_lock(&lock_);
         g = graph_;
         pthread_mutex_unlock(&lock_);
-        if (g) {
-            IMediaSeeking_ *ms = nullptr;
-            if (g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
-                HRESULT hr = ms->GetDuration(pDuration);
-                ms->Release();
-                return hr >= 0 ? S_OK : S_FALSE;
-            }
-        }
+        if (!g) return E_NOINTERFACE;
+        IMediaSeeking_ *ms = nullptr;
+        HRESULT hr = g->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+        if (hr < 0 || !ms) return E_NOINTERFACE;
+        hr = ms->GetDuration(pDuration);
+        ms->Release();
+        if (hr < 0) { *pDuration = 0; return S_FALSE; }
         return S_OK;
     }
     HRESULT WINAPI Seek(STREAM_TIME_ SeekTime) override
@@ -9738,34 +10632,40 @@ public:
         if (StreamType != STREAMTYPE_READ_ && StreamType != STREAMTYPE_WRITE_ && StreamType != STREAMTYPE_TRANSFORM_)
             return E_INVALIDARG;
         if (pFilterGraph && !tt_probe_com_iface(pFilterGraph)) return E_POINTER;
-        std::shared_ptr<IGraphBuilder_> g;
-        if (pFilterGraph) {
-            g = make_com_shared(pFilterGraph);
-        } else {
-            IGraphBuilder_ *raw = nullptr;
-            HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw);
-            if (hr < 0) return hr;
-            g = make_com_shared(raw, false);
-        }
-        std::shared_ptr<MediaStreamFilterImpl> flt;
         pthread_mutex_lock(&lock_);
-        flt = filter_;
-        pthread_mutex_unlock(&lock_);
-        if (!flt) {
-            MediaStreamFilterImpl *raw_flt = new (std::nothrow) MediaStreamFilterImpl();
-            if (!raw_flt) return E_OUTOFMEMORY;
-            flt = make_com_shared(raw_flt, false);
+        if (initialized_) {
+            if (StreamType != type_ || (pFilterGraph && graph_)) {
+                pthread_mutex_unlock(&lock_);
+                return E_INVALIDARG;
+            }
         }
+        if (!pFilterGraph) {
+            type_ = StreamType;
+            flags_ = dwFlags;
+            initialized_ = true;
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        if (graph_) {
+            pthread_mutex_unlock(&lock_);
+            return E_INVALIDARG;
+        }
+        pthread_mutex_unlock(&lock_);
+
+        std::shared_ptr<MediaStreamFilterImpl> flt;
+        HRESULT ehr = ensure_filter(&flt);
+        if (ehr < 0) return ehr;
+        std::shared_ptr<IGraphBuilder_> g = make_com_shared(pFilterGraph);
+        std::shared_ptr<IMediaControl_> mc;
+        std::shared_ptr<IMediaEventEx_> me;
+        qi_graph_helpers(g.get(), &mc, &me);
         g->AddFilter(flt.get(), DSW("MediaStreamFilter"));
         HANDLE ev = graph_eos_event(g.get());
 
-        std::shared_ptr<IGraphBuilder_> old_g;
-        std::shared_ptr<MediaStreamFilterImpl> old_f;
         pthread_mutex_lock(&lock_);
-        old_g.swap(graph_);
-        old_f.swap(filter_);
         graph_.swap(g);
-        filter_.swap(flt);
+        graph_mc_.swap(mc);
+        graph_me_.swap(me);
         eos_event_ = ev;
         type_ = StreamType;
         flags_ = dwFlags;
@@ -9789,25 +10689,20 @@ public:
         if (!ppFilter || !tt_mem_writable(ppFilter, sizeof(*ppFilter))) return E_POINTER;
         *ppFilter = nullptr;
         std::shared_ptr<MediaStreamFilterImpl> f;
-        pthread_mutex_lock(&lock_);
-        if (!filter_) {
-            MediaStreamFilterImpl *raw_flt = new (std::nothrow) MediaStreamFilterImpl();
-            if (!raw_flt) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
-            filter_ = make_com_shared(raw_flt, false);
-        }
-        f = filter_;
-        pthread_mutex_unlock(&lock_);
+        HRESULT hr = ensure_filter(&f);
+        if (hr < 0) return hr;
         *ppFilter = f.get();
         if (f) f->AddRef();
         return S_OK;
     }
     HRESULT ensure_graph_and_filter(std::shared_ptr<IGraphBuilder_> *out_g, std::shared_ptr<MediaStreamFilterImpl> *out_f)
     {
-        std::shared_ptr<IGraphBuilder_> g;
         std::shared_ptr<MediaStreamFilterImpl> f;
+        HRESULT ehr = ensure_filter(&f);
+        if (ehr < 0) return ehr;
+        std::shared_ptr<IGraphBuilder_> g;
         pthread_mutex_lock(&lock_);
         g = graph_;
-        f = filter_;
         pthread_mutex_unlock(&lock_);
         bool added_to_graph = false;
         if (!g) {
@@ -9815,19 +10710,19 @@ public:
             HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw);
             if (hr < 0) return hr;
             std::shared_ptr<IGraphBuilder_> created = make_com_shared(raw, false);
+            std::shared_ptr<IMediaControl_> mc;
+            std::shared_ptr<IMediaEventEx_> me;
+            qi_graph_helpers(raw, &mc, &me);
             HANDLE ev = graph_eos_event(raw);
             pthread_mutex_lock(&lock_);
-            if (!graph_) { graph_ = created; eos_event_ = ev; added_to_graph = true; }
+            if (!graph_) {
+                graph_ = created;
+                graph_mc_ = mc;
+                graph_me_ = me;
+                eos_event_ = ev;
+                added_to_graph = true;
+            }
             g = graph_;
-            pthread_mutex_unlock(&lock_);
-        }
-        if (!f) {
-            MediaStreamFilterImpl *raw_flt = new (std::nothrow) MediaStreamFilterImpl();
-            if (!raw_flt) return E_OUTOFMEMORY;
-            std::shared_ptr<MediaStreamFilterImpl> created = make_com_shared(raw_flt, false);
-            pthread_mutex_lock(&lock_);
-            if (!filter_) { filter_ = created; added_to_graph = true; }
-            f = filter_;
             pthread_mutex_unlock(&lock_);
         }
         if (added_to_graph && g && f) {
@@ -9852,33 +10747,50 @@ public:
         if (!PurposeId || !tt_mem_readable(PurposeId, sizeof(GUID))) return E_POINTER;
         GUID purpose{};
         memcpy(&purpose, PurposeId, sizeof(GUID));
-        if ((dwFlags & 1u /* AMMSF_ADDDEFAULTRENDERER */) && purpose == MSPID_PrimaryVideo)
-            return E_INVALIDARG;
+        if (dwFlags & 1u /* AMMSF_ADDDEFAULTRENDERER */) {
+            if (ppNewStream) return E_INVALIDARG;
+            if (purpose != MSPID_PrimaryAudio) return MS_E_PURPOSEID_;
+            std::shared_ptr<IGraphBuilder_> g;
+            std::shared_ptr<MediaStreamFilterImpl> flt;
+            HRESULT ehr = ensure_graph_and_filter(&g, &flt);
+            if (ehr < 0) return ehr;
+            IBaseFilter_ *dsr = nullptr;
+            HRESULT chr = co_create_helper(CLSID_DSoundRender, IID_IBaseFilter, (void **)&dsr);
+            if (chr < 0 || !dsr) return chr < 0 ? chr : E_FAIL;
+            HRESULT ahr = g->AddFilter(dsr, nullptr);
+            dsr->Release();
+            return ahr;
+        }
 
         /* Reject duplicate purpose IDs (MS_E_PURPOSEID). */
         {
-            std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+            std::shared_ptr<MediaStreamFilterImpl> cur_f;
             pthread_mutex_lock(&lock_);
-            snap = streams_;
+            cur_f = filter_;
             pthread_mutex_unlock(&lock_);
-            for (auto &s : snap) {
-                GUID existing{};
-                if (s && s->GetInformation(&existing, nullptr) >= 0 && existing == purpose)
+            if (cur_f) {
+                IMediaStream_ *dup = nullptr;
+                if (cur_f->GetMediaStream(purpose, &dup) >= 0 && dup) {
+                    dup->Release();
                     return MS_E_PURPOSEID_;
+                }
             }
         }
 
         IAMMediaStream_ *raw_ams = nullptr;
+        bool created_by_us = false;
         if (purpose == MSPID_PrimaryVideo) {
             auto *s = new (std::nothrow) AMDirectDrawStreamImpl();
             if (!s) return E_OUTOFMEMORY;
             s->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
+            created_by_us = true;
         } else if (purpose == MSPID_PrimaryAudio) {
             auto *s = new (std::nothrow) AMAudioStreamImpl();
             if (!s) return E_OUTOFMEMORY;
             s->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
+            created_by_us = true;
         } else if (pStreamObject) {
             if (pStreamObject->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams) < 0 || !raw_ams)
                 return MS_E_PURPOSEID_;
@@ -9901,15 +10813,40 @@ public:
         STREAM_TYPE_ cur_type;
         pthread_mutex_lock(&lock_);
         cur_type = type_;
-        streams_.push_back(ams);
         pthread_mutex_unlock(&lock_);
 
-        ams->Initialize(pStreamObject, dwFlags, purpose, cur_type);
+        if (created_by_us) ams->Initialize(pStreamObject, dwFlags, purpose, cur_type);
         ams->JoinAMMultiMediaStream(this);
         if (flt) flt->AddMediaStream(ams.get());
         if (g) ams->JoinFilterGraph(g.get());
         if (ppNewStream) return ams->QueryInterface(IID_IMediaStream_, (void **)ppNewStream);
         return S_OK;
+    }
+    static bool graph_has_unconnected_input(IGraphBuilder_ *g)
+    {
+        IEnumFilters_ *ef = nullptr;
+        if (g->EnumFilters(&ef) < 0 || !ef) return false;
+        bool found = false;
+        IBaseFilter_ *f = nullptr;
+        while (!found && ef->Next(1, &f, nullptr) == S_OK && f) {
+            IEnumPins_ *ep = nullptr;
+            if (f->EnumPins(&ep) >= 0 && ep) {
+                IPin_ *p = nullptr;
+                while (!found && ep->Next(1, &p, nullptr) == S_OK && p) {
+                    PIN_DIRECTION dir = PINDIR_OUTPUT;
+                    if (p->QueryDirection(&dir) >= 0 && dir == PINDIR_INPUT) {
+                        IPin_ *peer = nullptr;
+                        if (p->ConnectedTo(&peer) < 0 || !peer) found = true;
+                        if (peer) peer->Release();
+                    }
+                    p->Release();
+                }
+                ep->Release();
+            }
+            f->Release();
+        }
+        ef->Release();
+        return found;
     }
     HRESULT WINAPI OpenFile(const WCHAR *pszFileName, DWORD dwFlags) override
     {
@@ -9917,36 +10854,47 @@ public:
         std::u16string path;
         if (!safe_read_wstr(pszFileName, 4096, &path)) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        bool init = initialized_;
         filename_ = path;
         pthread_mutex_unlock(&lock_);
         std::shared_ptr<IGraphBuilder_> g;
-        if (!init) {
-            HRESULT hr = ensure_graph_and_filter(&g, nullptr);
-            if (hr < 0) return hr;
-            pthread_mutex_lock(&lock_);
-            if (!initialized_) {
-                type_ = STREAMTYPE_READ_;
-                flags_ = 0;
-                initialized_ = true;
-            }
-            g = graph_;
-            pthread_mutex_unlock(&lock_);
-        } else {
-            pthread_mutex_lock(&lock_);
-            g = graph_;
-            pthread_mutex_unlock(&lock_);
+        std::shared_ptr<MediaStreamFilterImpl> flt;
+        HRESULT ehr = ensure_graph_and_filter(&g, &flt);
+        if (ehr < 0) return ehr;
+        pthread_mutex_lock(&lock_);
+        if (!initialized_) {
+            type_ = STREAMTYPE_READ_;
+            flags_ = 0;
+            initialized_ = true;
         }
+        pthread_mutex_unlock(&lock_);
         if (!g) return E_FAIL;
+        if (dwFlags & 4u /* AMMSF_NOCLOCK */) {
+            IMediaFilter_ *mf = nullptr;
+            if (g->QueryInterface(IID_IMediaFilter, (void **)&mf) >= 0 && mf) {
+                mf->SetSyncSource(nullptr);
+                mf->Release();
+            }
+        }
         HRESULT hr = S_OK;
-        if ((dwFlags & 3) != 2 /* AMMSF_NORENDER */) {
-            hr = g->RenderFile((const WCHAR *)path.c_str(), nullptr);
-        } else {
+        DWORD mode = dwFlags & 3u;
+        if (mode == 2u /* AMMSF_NORENDER */) {
             IBaseFilter_ *src = nullptr;
             hr = g->AddSourceFilter((const WCHAR *)path.c_str(), (const WCHAR *)path.c_str(), &src);
             if (src) src->Release();
+        } else if (mode == 0u /* AMMSF_RENDERTOEXISTING */) {
+            if (!graph_has_unconnected_input(g.get())) {
+                IBaseFilter_ *src = nullptr;
+                hr = g->AddSourceFilter((const WCHAR *)path.c_str(), (const WCHAR *)path.c_str(), &src);
+                if (src) src->Release();
+                if (hr >= 0) hr = (HRESULT)0x80040217u; /* VFW_E_CANNOT_CONNECT */
+            } else {
+                hr = g->RenderFile((const WCHAR *)path.c_str(), nullptr);
+            }
+        } else {
+            hr = g->RenderFile((const WCHAR *)path.c_str(), nullptr);
         }
-        if (hr >= 0 && (dwFlags & 8 /* AMMSF_RUN */)) SetState(STREAMSTATE_RUN_);
+        if (hr >= 0 && flt) flt->SupportSeeking(TRUE);
+        if (hr >= 0 && (dwFlags & 8u /* AMMSF_RUN */)) SetState(STREAMSTATE_RUN_);
         return hr;
     }
     HRESULT WINAPI OpenMoniker(ttcom::IBindCtx *, ttcom::IMoniker *pMoniker, DWORD) override
@@ -9957,15 +10905,43 @@ public:
     HRESULT WINAPI Render(DWORD dwFlags) override
     {
         STREAM_TYPE_ st;
-        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        std::shared_ptr<IGraphBuilder_> g;
+        std::shared_ptr<MediaStreamFilterImpl> flt;
         pthread_mutex_lock(&lock_);
         st = type_;
-        snap = streams_;
+        g = graph_;
+        flt = filter_;
         pthread_mutex_unlock(&lock_);
+        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        if (flt) {
+            pthread_mutex_lock(&flt->lock_);
+            snap = flt->streams_;
+            pthread_mutex_unlock(&flt->lock_);
+        }
         if (st == STREAMTYPE_WRITE_) {
             if (dwFlags & 1u /* AMMSF_RENDERALLSTREAMS */) return E_INVALIDARG;
             if (snap.empty()) return S_OK;
-            return (HRESULT)0x80040217u /* VFW_E_CANNOT_CONNECT */;
+            if (!g) {
+                HRESULT ehr = ensure_graph_and_filter(&g, &flt);
+                if (ehr < 0) return ehr;
+            }
+            if (dwFlags & 4u /* AMMSF_NOCLOCK */) {
+                IMediaFilter_ *mf = nullptr;
+                if (g->QueryInterface(IID_IMediaFilter, (void **)&mf) >= 0 && mf) {
+                    mf->SetSyncSource(nullptr);
+                    mf->Release();
+                }
+            }
+            bool rendered = false;
+            for (auto &s : snap) {
+                IPin_ *pin = nullptr;
+                if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+                    HRESULT rhr = g->Render(pin);
+                    pin->Release();
+                    if (rhr >= 0) rendered = true;
+                }
+            }
+            return rendered ? S_OK : (HRESULT)0x80040217u /* VFW_E_CANNOT_CONNECT */;
         }
         if (st == STREAMTYPE_TRANSFORM_) {
             return snap.empty() ? S_OK : (HRESULT)0x80040208u /* VFW_E_INVALID_DIRECTION */;
