@@ -49,8 +49,13 @@ void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
     {
         tt::ScopedLock l(d->lock);
         FT_Face f = d->face;
-        out.glyphBoxLeft = (INT16)f->bbox.xMin; out.glyphBoxTop = (INT16)f->bbox.yMax;
-        out.glyphBoxRight = (INT16)f->bbox.xMax; out.glyphBoxBottom = (INT16)f->bbox.yMin;
+        if (const TT_Header *hdr = (const TT_Header *)FT_Get_Sfnt_Table(f, FT_SFNT_HEAD)) {
+            out.glyphBoxLeft = hdr->xMin; out.glyphBoxTop = hdr->yMax;
+            out.glyphBoxRight = hdr->xMax; out.glyphBoxBottom = hdr->yMin;
+        } else {
+            out.glyphBoxLeft = (INT16)f->bbox.xMin; out.glyphBoxTop = (INT16)f->bbox.yMax;
+            out.glyphBoxRight = (INT16)f->bbox.xMax; out.glyphBoxBottom = (INT16)f->bbox.yMin;
+        }
         const TT_OS2 *o = os2_of(f);
         static const TT_OS2 none = {};
         if (!o) o = &none;
@@ -679,17 +684,49 @@ DWRITE_GLYPH_IMAGE_FORMATS_ dwrite_face_image_formats(FaceData *d)
 {
     int fmt = DWRITE_GLYPH_IMAGE_FORMATS_NONE_;
     tt::ScopedLock l(d->lock);
-    const char *ff = FT_Get_Font_Format(d->face);
-    if (ff && !strcmp(ff, "CFF")) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_CFF_;
-    else fmt |= DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_;
+    auto has_tbl = [&](FT_ULong tag, FT_ULong *out_len = nullptr) {
+        FT_ULong len = 0;
+        bool ok = !FT_Load_Sfnt_Table(d->face, tag, 0, nullptr, &len) && len > 0;
+        if (out_len) *out_len = ok ? len : 0;
+        return ok;
+    };
+    if (has_tbl(0x676C7966 /* 'glyf' */)) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE_;
+    if (has_tbl(0x43464620 /* 'CFF ' */) || has_tbl(0x43464632 /* 'CFF2' */)) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_CFF_;
     FT_ULong len = 0;
-    if (palettes_locked(d).num_palettes && !FT_Load_Sfnt_Table(d->face, 0x434F4C52 /* COLR */, 0, nullptr, &len) && len)
-        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_ | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_;
-    if (!FT_Load_Sfnt_Table(d->face, 0x53564720 /* 'SVG ' */, 0, nullptr, &len) && len)
-        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
-    if ((!FT_Load_Sfnt_Table(d->face, 0x43424454 /* 'CBDT' */, 0, nullptr, &len) && len) ||
-        (!FT_Load_Sfnt_Table(d->face, 0x73626978 /* 'sbix' */, 0, nullptr, &len) && len))
-        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+    if (has_tbl(0x434F4C52 /* 'COLR' */, &len)) {
+        fmt |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_;
+        if (len >= 2) {
+            uint8_t ver[2] = {};
+            FT_ULong vlen = 2;
+            if (!FT_Load_Sfnt_Table(d->face, 0x434F4C52, 0, ver, &vlen) && (((uint16_t)ver[0] << 8) | ver[1]) == 1)
+                fmt |= DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE_;
+        }
+    }
+    if (has_tbl(0x53564720 /* 'SVG ' */)) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
+    if (has_tbl(0x73626978 /* 'sbix' */)) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+    if (has_tbl(0x43424C43 /* 'CBLC' */, &len) && len >= 8) {
+        uint8_t hdr[8] = {};
+        FT_ULong hlen = 8;
+        if (!FT_Load_Sfnt_Table(d->face, 0x43424C43, 0, hdr, &hlen) && hlen == 8) {
+            uint32_t nsizes = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 8) | hdr[7];
+            uint32_t max_sizes = (uint32_t)std::min<uint64_t>(nsizes, (len - 8u) / 48u);
+            uint64_t need = 8u + (uint64_t)max_sizes * 48u;
+            if (max_sizes && need <= 16u * 1024u * 1024u) {
+                uint8_t *cblc = (uint8_t *)malloc((size_t)need);
+                if (cblc) {
+                    FT_ULong rlen = (FT_ULong)need;
+                    if (!FT_Load_Sfnt_Table(d->face, 0x43424C43, 0, cblc, &rlen) && rlen >= 8) {
+                        for (uint32_t i = 0; i < max_sizes && 8u + ((uint64_t)i + 1u) * 48u <= rlen; i++) {
+                            uint8_t bpp = cblc[8u + (size_t)i * 48u + 46u];
+                            if (bpp == 1 || bpp == 2 || bpp == 4 || bpp == 8) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_PNG_;
+                            else if (bpp == 32) fmt |= DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_;
+                        }
+                    }
+                    free(cblc);
+                }
+            }
+        }
+    }
     return (DWRITE_GLYPH_IMAGE_FORMATS_)fmt;
 }
 

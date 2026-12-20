@@ -631,8 +631,9 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"en-us", FALSE, &ns) == S_OK && ns);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"dummy", FALSE, &ns2) == S_OK && ns2);
     if (ns2) IDWriteNumberSubstitution_Release(ns2);
-    /* Win11 26100 takes an unknown locale for every method (Sweep 69 dwrite_ana) */
-    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"dummy", FALSE, &ns2) == S_OK && ns2);
+    /* Win11 26100 rejects non-BCP-47 locales like "dummy" for non-NONE methods, accepts valid BCP-47 unknown tags */
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"dummy", FALSE, &ns2) == E_INVALIDARG && !ns2);
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"xx-XX", FALSE, &ns2) == S_OK && ns2);
     if (ns2) { IDWriteNumberSubstitution_Release(ns2); ns2 = NULL; }
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL + 1, L"en-us", FALSE, &ns2) == E_INVALIDARG);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, NULL, FALSE, &ns2) == E_INVALIDARG);
@@ -1151,7 +1152,7 @@ static void test_text_layout(IDWriteFactory *f)
     /* ---- the ellipsis sign */
     CHECK(IDWriteFactory_CreateEllipsisTrimmingSign(f, fmt, &sign) == S_OK && sign);
     DWRITE_INLINE_OBJECT_METRICS im = { 0 };
-    CHECK(sign && IDWriteInlineObject_GetMetrics(sign, &im) == S_OK && im.width > 2 && im.width < 32 && im.height > 10 && im.baseline > 0);
+    CHECK(sign && IDWriteInlineObject_GetMetrics(sign, &im) == S_OK && im.width > 2 && im.width < 32 && im.height == 0 && im.baseline == 0);
     IDWriteInlineObject *sign2 = (IDWriteInlineObject *)(INT_PTR)1;
     CHECK(IDWriteFactory_CreateEllipsisTrimmingSign(f, NULL, &sign2) == E_INVALIDARG && !sign2);
 
@@ -1239,7 +1240,7 @@ static void test_text_layout(IDWriteFactory *f)
     l = layout(f, fmt, L"a\r\nb\n", 1000, 100);
     lines_of(l);
     CHECK(nlm == 3 && lm[0].length == 3 && lm[0].newlineLength == 2 && lm[0].trailingWhitespaceLength == 2 && lm[1].length == 2 && lm[1].newlineLength == 1 && lm[2].length == 0 && lm[2].height > 0);
-    clusters_of(l); CHECK(ncm == 4 && cm[1].isNewline && cm[1].length == 2 && cm[1].width == 0);
+    clusters_of(l); CHECK(ncm == 5 && !cm[1].isNewline && cm[1].length == 1 && cm[1].width == 0 && cm[2].isNewline && cm[2].length == 1 && cm[2].width == 0);
     IDWriteTextLayout_Release(l);
     /* no text: one line of the format's height */
     l = layout(f, fmt, L"", 1000, 100);

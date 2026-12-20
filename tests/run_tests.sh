@@ -2956,6 +2956,11 @@ run "wave_1325_track2_pass3_winstation_cursor (Wave 1325: Track 2 Pass-3 P0/P1 a
 run "wave_1321_om_pipe_sync_conformance (Wave 1321: Win11 10.0.26100 kernel32:sync/pipe + ntdll:om/pipe/path conformance burndown + P2-U4)" "WAVE_1321_OM_PIPE_SYNC_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1321_om_pipe_sync_conformance.exe
 run "wave_1328_amstream_quartz_conformance (Wave 1328: amstream 300->0 BUGs + quartz 69 Track 4 BUGs Win11 26100 burn-down)" "WAVE_1328_AMSTREAM_QUARTZ_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1328_amstream_quartz_conformance.exe
 run "wave_1326_track1_pass3_audit (Wave 1326: Track 1 Pass-3 P0/P1/P2 audit fixes, 30 KiB TLS recovery, 0-XMM msvcrt, Win11 AC parity, 0-BUG ntdll:om + user32:winstation + user32:cursoricon)" "WAVE_1326_TRACK1_PASS3_AUDIT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1326_track1_pass3_audit.exe
+if have_dll d3d11.dll && have_dll dxgi.dll; then
+    run "wave_1329_d2d1_dwrite_conformance (Wave 1329: Win11 10.0.26100 d2d1 + dwrite analyzer/font/layout conformance burn-down)" "WAVE_1329_D2D1_DWRITE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1329_d2d1_dwrite_conformance.exe
+else
+    run "wave_1329_d2d1_dwrite_conformance (Wave 1329: Win11 10.0.26100 d2d1 + dwrite conformance burn-down without a GPU)" "WAVE_1329_D2D1_DWRITE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1329_d2d1_dwrite_conformance.exe nogpu
+fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

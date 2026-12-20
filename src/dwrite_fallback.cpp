@@ -109,7 +109,12 @@ TT_GUID(IID_TitaniaFontFallback, 0x7469746e, 0x6662, 0x6163, 0x6b, 0x00, 0x64, 0
 std::atomic<const void *> fallback_vtable{ nullptr };
 struct FontFallback final : tt::Com<FontFallback, IDWriteFontFallback1> {
     const Mappings maps;   /* never changes: no lock */
-    explicit FontFallback(Mappings m) : maps(std::move(m)) { fallback_vtable.store(*(void *const *)static_cast<IDWriteFontFallback *>(this), std::memory_order_relaxed); }
+    tt::ComPtr<tt::IUnknown> owner_factory;
+    explicit FontFallback(Mappings m, tt::IUnknown *owner = nullptr) : maps(std::move(m))
+    {
+        if (owner) { owner->AddRef(); owner_factory = tt::ComPtr<tt::IUnknown>(owner); }
+        fallback_vtable.store(*(void *const *)static_cast<IDWriteFontFallback *>(this), std::memory_order_relaxed);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDWriteFontFallback, &IID_IDWriteFontFallback1, &IID_TitaniaFontFallback });
@@ -253,7 +258,12 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
 
 struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuilder> {
     Mappings maps;
+    tt::ComPtr<tt::IUnknown> owner_factory;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    explicit FallbackBuilder(tt::IUnknown *owner = nullptr)
+    {
+        if (owner) { owner->AddRef(); owner_factory = tt::ComPtr<tt::IUnknown>(owner); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFallbackBuilder }); }
     HRESULT WINAPI AddMapping(const DWRITE_UNICODE_RANGE_ *ranges, UINT32 range_count, const WCHAR **families, UINT32 family_count,
         IDWriteFontCollection *coll, const WCHAR *locale, const WCHAR *base_family, FLOAT scale) override
@@ -288,7 +298,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     {
         if (!fallback) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        *fallback = new (std::nothrow) FontFallback(maps);
+        *fallback = new (std::nothrow) FontFallback(maps, owner_factory.get());
         return *fallback ? S_OK : E_OUTOFMEMORY;
     }
     ~FallbackBuilder() { pthread_mutex_destroy(&lock); }
@@ -303,9 +313,9 @@ HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
     *out = system;
     return S_OK;
 }
-HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out)
+HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out, tt::IUnknown *owner_factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder();
+    *out = new (std::nothrow) tt_dwrite_fallback::FallbackBuilder(owner_factory);
     return *out ? S_OK : E_OUTOFMEMORY;
 }

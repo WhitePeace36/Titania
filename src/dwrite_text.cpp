@@ -303,6 +303,7 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     hb.buffer_set_flags(b, (hb_buffer_flags_t)(HB_BUFFER_FLAG_BOT | HB_BUFFER_FLAG_EOT | HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES));
     hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     if (int tag = ot_script_of(a.script)) hb.buffer_set_script(b, hb.script_from_iso15924_tag((hb_tag_t)tag));
+    else if (a.script < 0 || a.script >= USCRIPT_CODE_LIMIT) hb.buffer_set_script(b, HB_SCRIPT_UNKNOWN);
     if (!a.lang.empty()) hb.buffer_set_language(b, hb.language_from_string(a.lang.c_str(), -1));
     hb.buffer_guess_segment_properties(b);
     std::vector<hb_feature_t> feats;
@@ -684,6 +685,16 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
         }
         ubrk_close(bi);
+        /* Win11 DirectWrite uses pre-Unicode-13 LB30: (AL | HL | NU) x OP including East Asian OP (e.g. U+300C). */
+        for (UINT32 i = 0; i + 1 < n; i++) {
+            if (bp[i].breakConditionAfter != DWRITE_BREAK_CAN) continue;
+            int lb0 = u_getIntPropertyValue((UChar32)t[i], UCHAR_LINE_BREAK);
+            int lb1 = u_getIntPropertyValue((UChar32)t[i + 1], UCHAR_LINE_BREAK);
+            if ((lb0 == U_LB_ALPHABETIC || lb0 == U_LB_HEBREW_LETTER || lb0 == U_LB_NUMERIC) && lb1 == U_LB_OPEN_PUNCTUATION) {
+                bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+                bp[i + 1].breakConditionBefore = DWRITE_BREAK_MAY_NOT;
+            }
+        }
         /* Windows: an edge of the range with more text beyond it has no condition of its own */
         if (pos) bp[0].breakConditionBefore = DWRITE_BREAK_NEUTRAL;
         const WCHAR *more = NULL; UINT32 more_n = 0;
@@ -709,7 +720,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         Shaped &s = *sp;
         std::shared_ptr<FaceData> d;
         HRESULT hr;
-        if (sa->shapes & 1 /* NO_VISUAL */) {
+        if ((sa->shapes & 1 /* NO_VISUAL */) || sa->script >= USCRIPT_CODE_LIMIT) {
             hr = simple_shape(face, a, s);
         } else {
             hr = shape(face, a, s, &d);
@@ -892,8 +903,14 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     *out = NULL;
     if (method < 0 || method > 4) return E_INVALIDARG;
     /* NONE ignores the locale (NULL and unknown tags are valid on Windows) */
-    if (method != 2 /* NONE */ && !locale) return E_INVALIDARG;
-    /* Win11 accepts any other locale name, "" and unknown tags too (they get no native digits) */
+    if (method != 2 /* NONE */) {
+        if (!locale) return E_INVALIDARG;
+        if (locale[0]) {
+            typedef BOOL (WINAPI *ivln_t)(const WCHAR *);
+            auto ivln = (ivln_t)tt_builtin_lookup("kernel32", "IsValidLocaleName");
+            if (ivln && !ivln(locale)) return E_INVALIDARG;
+        }
+    }
     std::string tag = locale ? utf8(locale) : std::string();
     auto *s = new NumberSubst();
     s->method = method; s->locale = tag; s->ignore = ignore;

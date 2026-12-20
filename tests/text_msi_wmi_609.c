@@ -63,8 +63,10 @@ static void test_dwrite(void)
     subst = (void *)0xdeadbeef;
     hr = IDWriteFactory_CreateNumberSubstitution(factory, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL, NULL, FALSE, &subst);
     CHECK(hr == E_INVALIDARG && subst == NULL);
-    /* Win11 26100 takes an unknown locale for every method (Sweep 69 dwrite_ana: TRADITIONAL "xx-invalid-locale") */
+    /* Win11 26100 rejects invalid BCP-47 "dummy" for TRADITIONAL, accepts valid BCP-47 "xx-XX" */
     hr = IDWriteFactory_CreateNumberSubstitution(factory, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL, L"dummy", FALSE, &subst);
+    CHECK(hr == E_INVALIDARG && subst == NULL);
+    hr = IDWriteFactory_CreateNumberSubstitution(factory, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL, L"xx-XX", FALSE, &subst);
     CHECK(hr == S_OK && subst != NULL);
     if (hr == S_OK && subst) IDWriteNumberSubstitution_Release(subst);
     subst = (void *)0xdeadbeef;

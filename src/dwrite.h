@@ -898,6 +898,18 @@ struct FaceData {
     bool have_ranges = false, have_vertical = false;
     std::vector<DWRITE_UNICODE_RANGE_> ranges;
     std::unordered_map<UINT16, UINT16> vertical;
+    struct TableBuf {
+        uint8_t *data = nullptr;
+        UINT32 size = 0;
+        TableBuf() = default;
+        TableBuf(uint8_t *d, UINT32 s) : data(d), size(s) {}
+        TableBuf(TableBuf &&o) noexcept : data(o.data), size(o.size) { o.data = nullptr; o.size = 0; }
+        TableBuf &operator=(TableBuf &&o) noexcept { if (this != &o) { free(data); data = o.data; size = o.size; o.data = nullptr; o.size = 0; } return *this; }
+        TableBuf(const TableBuf &) = delete;
+        TableBuf &operator=(const TableBuf &) = delete;
+        ~TableBuf() { free(data); }
+    };
+    std::unordered_map<UINT32, TableBuf> tables;
     ~FaceData();
 };
 
@@ -1067,6 +1079,7 @@ HRESULT dwrite_create_face_from_file(IDWriteFontFile *file, const std::string &u
 HRESULT dwrite_create_face_from_file_axes(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
     const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFace5 **out, std::shared_ptr<FaceData> d = nullptr);
 IDWriteFontFile *dwrite_local_file(const std::string &unix_path);
+IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string &unix_path);
 std::string dwrite_font_file_unix_path(IDWriteFontFile *file);
 bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b);
 bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims);
@@ -1081,11 +1094,14 @@ HANDLE dwrite_create_event(BOOL manual_reset, BOOL initial_state);
 void dwrite_close_event(HANDLE h);
 
 /* src/dwrite_fontset.cpp */
-HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out);
+HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out, tt::IUnknown *owner_factory = nullptr);
 HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
-    const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFaceReference1 **out);
+    const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFaceReference1 **out, tt::IUnknown *owner_factory = nullptr);
 HRESULT dwrite_create_font_set_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet **out);
 HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet1 **out);
+void dwrite_prime_system_font_set(void);
+HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnknown *owner = nullptr, void (*detach)(void *, IDWriteFontSet2 *) = nullptr, void *detach_ctx = nullptr);
+bool dwrite_font_set_try_addref(IDWriteFontSet2 *fs);
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out);
 HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out);
 HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out);
@@ -1098,7 +1114,7 @@ HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out);
 
 /* src/dwrite_fallback.cpp */
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out);
-HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out);
+HRESULT dwrite_create_fallback_builder(IDWriteFontFallbackBuilder **out, tt::IUnknown *owner_factory = nullptr);
 /* a copy of the program's text, false (E_OUTOFMEMORY) when it cannot be allocated (review 139 L1: with
  * -fno-exceptions a failed std::u16string allocation is abort()) */
 inline bool dwrite_copy_text(std::u16string &t, const WCHAR *p, size_t n)

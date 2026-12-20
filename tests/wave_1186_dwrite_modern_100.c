@@ -164,10 +164,17 @@ static void test_factory_chain_and_origins(IDWriteFactory8 *f8)
     memset(pts, 0, sizeof pts);
     CHECK(IDWriteFactory4_ComputeGlyphOrigins(f4, &run, DWRITE_MEASURING_MODE_NATURAL, origin, NULL, pts) == S_OK);
     CHECK(fabsf(pts[0].x - 101.0f) < 0.01f && fabsf(pts[2].x - 121.0f) < 0.01f);
-    /* RTL */
+    /* RTL: Win11 shifts the first glyph left by its design advance when fontFace != NULL */
     run.bidiLevel = 1;
     CHECK(IDWriteFactory4_ComputeGlyphOrigins_(f4, &run, origin, pts) == S_OK);
-    CHECK(fabsf(pts[0].x - 89.0f) < 0.01f);
+    {
+        DWRITE_FONT_METRICS fm0 = {};
+        DWRITE_GLYPH_METRICS gm0 = {};
+        IDWriteFontFace_GetMetrics(face, &fm0);
+        CHECK(IDWriteFontFace_GetDesignGlyphMetrics(face, glyphs, 1, &gm0, FALSE) == S_OK);
+        FLOAT exp_x = origin.x - (16.0f * (FLOAT)gm0.advanceWidth / (FLOAT)fm0.designUnitsPerEm) - offs[0].advanceOffset;
+        CHECK(fabsf(pts[0].x - exp_x) < 0.01f);
+    }
     /* Error paths */
     CHECK(IDWriteFactory4_ComputeGlyphOrigins_(f4, NULL, origin, pts) == E_INVALIDARG);
     CHECK(IDWriteFactory4_ComputeGlyphOrigins_(f4, &run, origin, NULL) == E_INVALIDARG);
@@ -805,7 +812,9 @@ static void test_bitmap_render_target_fallback_and_layout4(IDWriteFactory8 *f8)
     CHECK(IDWriteTextFormat3_GetAutomaticFontAxes(tf3) == DWRITE_AUTOMATIC_FONT_AXES_NONE);
     CHECK(IDWriteTextFormat3_SetAutomaticFontAxes(tf3, DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE) == S_OK);
     CHECK(IDWriteTextFormat3_GetAutomaticFontAxes(tf3) == DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE);
-    CHECK(IDWriteTextFormat3_SetAutomaticFontAxes(tf3, (DWRITE_AUTOMATIC_FONT_AXES)99) == E_INVALIDARG);
+    /* Win11 26100: TextFormat3 allows arbitrary automatic axes; TextLayout4 validates flags */
+    CHECK(IDWriteTextFormat3_SetAutomaticFontAxes(tf3, (DWRITE_AUTOMATIC_FONT_AXES)99) == S_OK);
+    CHECK(IDWriteTextFormat3_SetAutomaticFontAxes(tf3, DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE) == S_OK);
 
     IDWriteTextLayout *tl0 = NULL;
     CHECK(IDWriteFactory_CreateTextLayout(f0, L"Hello World", 11, (IDWriteTextFormat *)tf3, 400.0f, 100.0f, &tl0) == S_OK && tl0 != NULL);

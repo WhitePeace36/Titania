@@ -198,10 +198,10 @@ static void test_collection1_family1_list1_font3_face3(IDWriteFactory3 *f, WCHAR
             CHECK(IDWriteFontList1_GetFontLocality(ml1, 0) == DWRITE_LOCALITY_LOCAL);
             CHECK(IDWriteFontList1_GetFontLocality(ml1, nfonts) == DWRITE_LOCALITY_REMOTE);
             IDWriteFont3 *mf3 = BAD;
-            CHECK(IDWriteFontList1_GetFont(ml1, nfonts, &mf3) == E_INVALIDARG && !mf3);
+            CHECK(IDWriteFontList1_GetFont(ml1, nfonts, &mf3) == E_FAIL && !mf3);
             CHECK(IDWriteFontList1_GetFont(ml1, 0, &mf3) == S_OK && mf3);
             IDWriteFontFaceReference *mref = BAD;
-            CHECK(IDWriteFontList1_GetFontFaceReference(ml1, nfonts, &mref) == E_INVALIDARG && !mref);
+            CHECK(IDWriteFontList1_GetFontFaceReference(ml1, nfonts, &mref) == E_FAIL && !mref);
             CHECK(IDWriteFontList1_GetFontFaceReference(ml1, 0, &mref) == S_OK && mref);
             if (mf3) IDWriteFont3_Release(mf3);
             if (mref) IDWriteFontFaceReference_Release(mref);
@@ -712,7 +712,7 @@ int main(void)
     test_abi_layouts();
 
     IDWriteFactory3 *f = BAD;
-    CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory3, (IUnknown **)&f) == S_OK && f);
+    CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, &IID_IDWriteFactory3, (IUnknown **)&f) == S_OK && f);
     if (!f) { printf("DWRITE3 FAIL\n"); return 1; }
 
     IDWriteFactory *f0 = NULL; IDWriteFactory2 *f2 = NULL; IUnknown *f4 = BAD;

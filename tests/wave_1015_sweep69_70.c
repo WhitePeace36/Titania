@@ -104,8 +104,8 @@ static void test_dwrite(void)
     IDWriteNumberSubstitution *ns = NULL;
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"", FALSE, &ns) == S_OK && ns, "CONTEXTUAL \"\"");
     if (ns) { IDWriteNumberSubstitution_Release(ns); ns = NULL; }
-    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL, L"xx-invalid-locale", TRUE, &ns) == S_OK && ns,
-          "TRADITIONAL unknown locale");
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL, L"xx-XX", TRUE, &ns) == S_OK && ns,
+          "TRADITIONAL unknown BCP-47 locale");
     if (ns) { IDWriteNumberSubstitution_Release(ns); ns = NULL; }
     ns = (IDWriteNumberSubstitution *)(INT_PTR)1;
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, NULL, FALSE, &ns) == E_INVALIDARG && !ns, "NULL locale");

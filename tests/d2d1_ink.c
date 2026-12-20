@@ -126,13 +126,10 @@ static void test_sprite_api(void)
     ok(f == factory, "GetFactory");
     if (f) ID2D1Factory_Release(f);
 
-    /* no destination rectangles: Windows 11 grows the batch by default sprites before it faults on NULL
-     * (sweep79 fuzz.d2d_ink_sp.012/.093); Titania keeps them, with empty destinations and no fault */
+    /* Win11 10.0.26100: AddSprites with NULL destination rectangles succeeds and adds 0 sprites */
     D2D1_RECT_F gd[4]; D2D1_RECT_U gs[4]; D2D1_COLOR_F gc[4]; D2D1_MATRIX_3X2_F gx[4];
     D2D1_COLOR_F blue = { 0, 0, 1, 1 };
-    ok(ADD_SPRITES(b, 2, NULL, NULL, &blue, NULL, 0, 0, 0, 0) == S_OK && SPRITE_COUNT(b) == 2, "AddSprites without rectangles");
-    ok(GET_SPRITES(b, 0, 2, gd, NULL, gc, gx) == S_OK && same_rect(&gd[1], 0, 0, 0, 0) && gc[1].b == 1 && gc[1].r == 0
-       && !memcmp(&gx[1], &identity, sizeof identity), "sprites without rectangles");
+    ok(ADD_SPRITES(b, 2, NULL, NULL, &blue, NULL, 0, 0, 0, 0) == S_OK && SPRITE_COUNT(b) == 0, "AddSprites without rectangles");
     CLEAR_SPRITES(b);
     D2D1_RECT_F d[2] = { { 0, 0, 4, 4 }, { 5, 5, 9, 9 } };
     ok(ADD_SPRITES(b, 2, d, NULL, NULL, NULL, sizeof *d, 0, 0, 0) == S_OK && SPRITE_COUNT(b) == 2, "AddSprites");

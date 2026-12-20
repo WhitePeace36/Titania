@@ -124,7 +124,7 @@ void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
 }
 
 /* ---- flattening ---- */
-static void flatten_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
 {
     Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
     float dd = fmaxf(len(d1), len(d2));
@@ -132,26 +132,33 @@ static void flatten_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, flo
     /* at least two pieces: a tiny quarter ellipse as one chord loses a third of its area (a
      * 0.25 px circle: coverage 0.125 instead of 0.196) */
     int n = nf >= 2 && nf <= 500 ? (int)nf : nf > 500 ? 500 : 2;
+    if (smooth && smooth->size() < out.size()) smooth->resize(out.size(), 0);
     for (int i = 1; i <= n; i++) {
         float t = (float)i / n, u = 1 - t;
         float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
         out.push_back({ a * p0.x + b * p1.x + c * p2.x + d * p3.x, a * p0.y + b * p1.y + c * p2.y + d * p3.y });
+        if (smooth) smooth->push_back(i < n ? 1 : 0);
     }
     out.back() = p3;
 }
-/* power-of-2 adaptive subdivision for ID2D1Geometry::Simplify (matches Direct2D's de Casteljau counts) */
-static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+/* adaptive de Casteljau subdivision for ID2D1Geometry::Simplify / ComputeArea (matches Direct2D Linf flatness) */
+static void simplify_bezier_rec(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol, int depth)
 {
     Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
-    float dd = fmaxf(len(d1), len(d2));
-    int n = 1;
-    while (n < 512 && dd > tol) { n <<= 1; dd *= 0.25f; }
-    for (int i = 1; i <= n; i++) {
-        float t = (float)i / n, u = 1 - t;
-        float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
-        out.push_back({ a * p0.x + b * p1.x + c * p2.x + d * p3.x, a * p0.y + b * p1.y + c * p2.y + d * p3.y });
+    float dd = fmaxf(fmaxf(fabsf(d1.x), fabsf(d1.y)), fmaxf(fabsf(d2.x), fabsf(d2.y)));
+    if (dd <= tol || depth >= 9) {
+        out.push_back(p3);
+        return;
     }
-    out.back() = p3;
+    Pt q0 = (p0 + p1) * 0.5f, q1 = (p1 + p2) * 0.5f, q2 = (p2 + p3) * 0.5f;
+    Pt r0 = (q0 + q1) * 0.5f, r1 = (q1 + q2) * 0.5f;
+    Pt m = (r0 + r1) * 0.5f;
+    simplify_bezier_rec(out, p0, q0, r0, m, tol, depth + 1);
+    simplify_bezier_rec(out, m, r1, q2, p3, tol, depth + 1);
+}
+static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+{
+    simplify_bezier_rec(out, p0, p1, p2, p3, tol, 0);
 }
 void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2)
 {
@@ -176,18 +183,19 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 end = apply(m, f.pts[i + 2]);
                 if (unstroked) {}
                 else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol);
-                else flatten_bezier(cur.p, last, a, b, end, tol);
+                else flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol);
                 i += 3;
             } else {
                 if (i >= f.pts.size()) break;
                 end = apply(m, f.pts[i]);
-                if (!unstroked) cur.p.push_back(end);
+                if (!unstroked) { cur.p.push_back(end); if (!cur.smooth.empty()) cur.smooth.push_back(0); }
                 i++;
             }
             if (unstroked) {
                 /* the stroke breaks here: what came before is an open piece */
                 if (cur.p.size() > 1) { cur.closed = false; out.push_back(cur); }
                 cur.p.clear();
+                cur.smooth.clear();
                 cur.p.push_back(end);
                 split = true;
             }
@@ -234,13 +242,19 @@ static void add_cap(std::vector<Pt> &out, Pt p, Pt d, float hw, UINT32 cap, floa
     out.push_back(p + n);
 }
 /* the outer side of a bend at v, from the end of one segment's edge to the start of the next one's */
-static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, float tol)
+static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, float tol, bool allow_180_miter = true)
 {
     float cr = cross(d0, d1), dt = dot(d0, d1), sg = cr > 0 ? -1.f : 1.f;
     Pt a = v + perp(d0) * (hw * sg), b = v + perp(d1) * (hw * sg);
     out.push_back(a);
     if (s.join == D2D1_LINE_JOIN_ROUND) add_arc(out, v, a - v, -sg * atan2f(fabsf(cr), dt), tol);   /* straight back, cr is 0 of either sign: the side decides */
-    else if (s.join != D2D1_LINE_JOIN_BEVEL && dt >= -0.9999f) {
+    else if (s.join == D2D1_LINE_JOIN_MITER && dt < -0.9999f) {
+        if (allow_180_miter) {
+            float limit = fmaxf(s.miter_limit, 1) * hw;
+            out.push_back(a + d0 * limit);
+            out.push_back(b + d0 * limit);
+        }
+    } else if (s.join != D2D1_LINE_JOIN_BEVEL && dt >= -0.9999f) {
         Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt)), m = v + mo;
         float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw, da = dot(a - v, mo) / ml;
         if (!isfinite(ml) || !isfinite(m.x) || !isfinite(m.y)) {}   /* absurdly wide: no miter, or the outline would stay open */
@@ -256,24 +270,47 @@ static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const S
 /* one polyline (no dashes): a single outline (closed: one per side). Polygons per segment and join would overlap on
  * the inner side of every bend, and the rasterizer, which adds up areas, would count the pixels at the edge twice */
 static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool closed, float hw, const StrokeProps &s,
-                        UINT32 cap0, UINT32 cap1, float tol)
+                        UINT32 cap0, UINT32 cap1, float tol, const std::vector<uint8_t> *smooth_in = nullptr)
 {
     auto add = [&](std::vector<Pt> &&p) { Poly q; q.p = std::move(p); q.closed = true; out.push_back(std::move(q)); };
     /* drop repeated points, and those that are not finite: their neighbours are joined */
     std::vector<Pt> p;
-    for (Pt q : pts) if (isfinite(q.x) && isfinite(q.y) && (p.empty() || q.x != p.back().x || q.y != p.back().y)) p.push_back(q);
-    if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) p.pop_back();
+    std::vector<uint8_t> sm;
+    for (size_t idx = 0; idx < pts.size(); idx++) {
+        Pt q = pts[idx];
+        uint8_t is_sm = smooth_in && idx < smooth_in->size() ? (*smooth_in)[idx] : 0;
+        if (isfinite(q.x) && isfinite(q.y) && (p.empty() || q.x != p.back().x || q.y != p.back().y)) {
+            p.push_back(q);
+            sm.push_back(is_sm);
+        }
+    }
+    if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) { p.pop_back(); sm.pop_back(); }
     if (p.empty()) return;
     std::vector<Pt> side[2];   /* right (-perp) and left (+perp) edge, both along the line */
     if (p.size() == 1) {
-        /* zero length: only square, round and triangle caps draw (a dot) */
-        if (closed || (cap0 == D2D1_CAP_STYLE_FLAT && cap1 == D2D1_CAP_STYLE_FLAT)) return;
+        if (closed) {
+            if (pts.size() < 2) return;   /* empty BeginFigure/EndFigure(CLOSED) draws nothing */
+            Pt c = p[0];
+            side[0] = { { c.x - hw, c.y - hw }, { c.x + hw, c.y - hw }, { c.x + hw, c.y + hw }, { c.x - hw, c.y + hw } };
+            add(std::move(side[0]));
+            return;
+        }
+        /* zero length open: only square, round and triangle caps draw (a dot) */
+        if (cap0 == D2D1_CAP_STYLE_FLAT && cap1 == D2D1_CAP_STYLE_FLAT) return;
         add_cap(side[0], p[0], { 1, 0 }, hw, cap1, tol);
         add_cap(side[0], p[0], { -1, 0 }, hw, cap0, tol);
         add(std::move(side[0]));
         return;
     }
-    if (p.size() < 3) closed = false;
+    if (p.size() == 2 && closed) {
+        double dx = (double)p[1].x - p[0].x, dy = (double)p[1].y - p[0].y, L = sqrt(dx * dx + dy * dy);
+        if (!(L > 0) || !isfinite(L)) return;
+        Pt d = { (float)(dx / L), (float)(dy / L) };
+        add_join(side[0], p[0], d * -1, d, hw, s, tol);
+        add_join(side[0], p[1], d, d * -1, hw, s, tol);
+        add(std::move(side[0]));
+        return;
+    }
     size_t n = p.size(), segs = closed ? n : n - 1;
     struct Seg { Pt d; float len, used[2]; };   /* used: how much of each edge the inner corners at its ends cut off */
     std::vector<Seg> seg(segs);
@@ -289,7 +326,7 @@ static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool
         float cr = cross(a.d, b.d), dt = dot(a.d, b.d);
         if (fabsf(cr) < 1e-6f && dt > 0) { side[0].push_back(v - o); side[1].push_back(v + o); continue; }   /* straight on */
         int in = cr > 0;
-        add_join(side[!in], v, a.d, b.d, hw, s, tol);
+        add_join(side[!in], v, a.d, b.d, hw, s, tol, !sm[i]);
         /* inner side: where the two edges meet, if both are long enough (also for the corner that is cut off).
          * Otherwise through v: that covers the same area, only with an overlap */
         float cut = hw * fabsf(cr) / (1 + dt), need = fmaxf(cut, hw * fabsf(cr));
@@ -416,11 +453,11 @@ void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, floa
     double period = pat.size() & 1 ? 2 * total : total;   /* an odd pattern swaps on and off every time round */
     size_t steps = 0, start = out.size();
     for (const Poly &poly : in) {
-        if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol); continue; }
+        if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol, poly.smooth.empty() ? nullptr : &poly.smooth); continue; }
         if (!dash_line(out, poly, pat, period, hw, s, tol, vis, steps)) {
             TT_FIXME("d2d1: more than %u dash transitions: drawn as a solid stroke\n", (unsigned)MAX_DASH_STEPS);
             out.resize(start);
-            for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol);
+            for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol, p.smooth.empty() ? nullptr : &p.smooth);
             return;
         }
     }

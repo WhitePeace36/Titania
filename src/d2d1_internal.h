@@ -822,7 +822,8 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     bool opacity_pipeline();
     UINT composite_blend(UINT32 mode);   /* the index in blend[] */
     int replay_depth = 0;                /* command lists being drawn from inside each other */
-    std::vector<GUID> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
+    struct LoadedShader { GUID id; UINT16 stage; void *ps; };
+    std::vector<LoadedShader> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
     std::vector<std::pair<GUID, tt::IUnknown *>> resource_textures; /* cached by resourceId */
     std::vector<std::pair<GUID, tt::IUnknown *>> vertex_buffers;    /* cached by resourceId */
     void submit();
@@ -894,6 +895,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     ~Device()
     {
         if (factory->idev == this) factory->idev = nullptr;
+        for (auto &s : loaded_shaders) d3d::release(s.ps);
         for (auto &kv : resource_textures) if (kv.second) kv.second->Release();
         for (auto &kv : vertex_buffers) if (kv.second) kv.second->Release();
         for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
@@ -999,8 +1001,15 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     bool mapped = false;
     bool wic_target = false;
     ColorContext *color = nullptr;
+    tt::IUnknown *shared_lock = nullptr;
     explicit Bitmap(Device *d) : dev(d) { dev->AddRef(); }
-    ~Bitmap() { if (color) color->Release(); d3d::release(rtv); d3d::release(srv); d3d::release(tex); dev->Release(); }
+    ~Bitmap()
+    {
+        if (shared_lock) { tt::AppCall ac; shared_lock->Release(); }
+        if (color) color->Release();
+        d3d::release(rtv); d3d::release(srv); d3d::release(tex);
+        dev->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;

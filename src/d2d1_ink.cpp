@@ -349,9 +349,7 @@ struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
                               UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
         FLock l(dev->factory);
-        if (!n) return S_OK;
-        /* NULL dst: Windows grows the batch by n default sprites before it reads them (and then faults on NULL);
-         * here they keep an empty destination */
+        if (!n || !dst) return S_OK;
         if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
         if (n > MAX_ITEMS - sprites.size()) return E_OUTOFMEMORY;
         size_t at = sprites.size();

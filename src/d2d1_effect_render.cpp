@@ -789,6 +789,7 @@ struct Renderer {
             return;
         case FX_SATURATION: case FX_HUE: case FX_LUMINANCE: case FX_GRAYSCALE:
             color_rows(e, fx);
+            if (e.desc.kind == FX_GRAYSCALE) fx.flags |= F_STRAIGHT;
             if (!h.linear) fx.flags |= F_CLAMP;   /* like the 8 bits per channel Windows uses there */
             simple(o, fx, OP_MATRIX, a);
             return;
@@ -821,7 +822,7 @@ struct Renderer {
             if (!b->srv) { hr = D2DERR_INVALID_CALL; return; }
             double kx = h.pixels ? 1 : b->dpix / h.dpix, ky = h.pixels ? 1 : b->dpiy / h.dpiy;
             bool own = fmt_linear(b->pf.format);
-            if (b->pf.alphaMode != D2D1_ALPHA_MODE_IGNORE && (n.raw || b->pf.format == DXGI_FORMAT_A8_UNORM_ || own == h.linear)) {
+            if (n.raw || b->pf.format == DXGI_FORMAT_A8_UNORM_ || own == h.linear) {
                 o.b = b;   /* as it is */
                 o.kx = kx; o.ky = ky;
                 return;

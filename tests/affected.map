@@ -5394,3 +5394,21 @@ src/kuser.cpp             ^wave_1326_track1_pass3_audit\b
 src/devenum.cpp           ^wave_1326_track1_pass3_audit\b
 src/sync.cpp              ^wave_1326_track1_pass3_audit\b
 src/user32_misc.cpp       ^wave_1326_track1_pass3_audit\b
+
+# wave_1329: Win11 10.0.26100 d2d1 + dwrite conformance burn-down
+tests/wave_1329_d2d1_dwrite_conformance.c ^wave_1329_d2d1_dwrite_conformance\b
+src/d2d1.h                ^(wave_1329_d2d1_dwrite_conformance|d2d1|d2d1_geom|d2d1_ink|d2d1_effect)\b
+src/d2d1_internal.h       ^(wave_1329_d2d1_dwrite_conformance|d2d1|d2d1_geom|d2d1_ink|d2d1_effect)\b
+src/d2d1_effect.h         ^(wave_1329_d2d1_dwrite_conformance|d2d1_effect)\b
+src/d2d1_effect.cpp       ^(wave_1329_d2d1_dwrite_conformance|d2d1_effect)\b
+src/d2d1_effect_render.cpp ^(wave_1329_d2d1_dwrite_conformance|d2d1_effect)\b
+src/d2d1_geom.cpp         ^(wave_1329_d2d1_dwrite_conformance|d2d1_geom|d2d1)\b
+src/d2d1_ink.cpp          ^(wave_1329_d2d1_dwrite_conformance|d2d1_ink)\b
+src/d2d1_target.cpp       ^(wave_1329_d2d1_dwrite_conformance|d2d1|d2d1_ink|d2d1_effect)\b
+src/dwrite.h              ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
+src/dwrite.cpp            ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
+src/dwrite_tables.cpp     ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
+src/dwrite_text.cpp       ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3|text_msi_wmi_609)\b
+src/dwrite_fontset.cpp    ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite3)\b
+src/dwrite_fallback.cpp   ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
+src/dwrite_layout.cpp     ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b

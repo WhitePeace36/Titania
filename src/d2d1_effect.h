@@ -124,9 +124,13 @@ struct Effect final : PropsT<ID2D1Effect> {
     void WINAPI GetOutput(ID2D1Image **img) override { if (!img) return; AddRef(); *img = &output; }
 };
 /* the effect whose interface (or whose output) this is, or NULL */
+struct VertexBufferCache {
+    std::vector<std::pair<GUID, tt::IUnknown *>> buffers;
+    ~VertexBufferCache() { for (auto &kv : buffers) if (kv.second) kv.second->Release(); }
+};
 Effect *effect_of(tt::IUnknown *o);
 bool is_custom_effect(tt::IUnknown *o);
-HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out);
+HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache = {});
 /* a frozen copy of the effect and all effects below it, for a command list on `dev`; *depth: of the lists in it */
 HRESULT effect_snapshot(Effect *e, Device *dev, Effect **out, int *depth);
 

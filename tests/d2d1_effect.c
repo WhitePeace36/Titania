@@ -1193,7 +1193,9 @@ static void test_draw_image(void)
     e = fx_on(&FX_Opacity, x);
     setf(e, 0, 0.5f);
     draw_at(e, 3, 3);
-    ok_px(4, 4, 0x801a334d, 1, "alpha ignored"); ok_px(2, 4, 0, 0, "outside"); ok_px(7, 4, 0, 0, "outside");
+    /* Win11 26100: effects sample ALPHA_MODE_IGNORE bitmaps with their raw alpha byte untouched
+     * (verified by d2d1.c test_effect_2d_affine_transform & test_effect_grayscale); Opacity scales RGB by 0.5 */
+    ok_px(4, 4, 0x001a334d, 1, "alpha ignored"); ok_px(2, 4, 0, 0, "outside"); ok_px(7, 4, 0, 0, "outside");
     REL(e); REL(x);
 
     /* 192 DPI: twice as many pixels; bitmaps have their own */
