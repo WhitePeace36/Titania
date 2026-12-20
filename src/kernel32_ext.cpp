@@ -1795,6 +1795,9 @@ DWORD tt_thread_rights(DWORD a)
 static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
     extern tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max);
+    extern bool tt_privilege_enabled(DWORD luid);
     tt_object *obj = tt_thread_object_by_id(tid);
     if (!obj) {
         /* a thread of another Titania process (a debugger, a crash reporter's dump, an injector): the process its id
@@ -1802,13 +1805,36 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
         pid_t owner;
         tt_scope scope = tt_thread_scope(tid, &owner);
         if (scope == TT_SCOPE_HOST) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
-        HANDLE h = scope != TT_SCOPE_NONE && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
+        if (scope == TT_SCOPE_NONE || owner == getpid()) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
+        if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
+            return NULL;
+        }
+        if (!access || (access & 0x0CE00000u)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
+        DWORD rights = tt_thread_rights(access);
+        if (tt_access_limited() && !tt_open_thread_mic(owner, &rights, (access & 0x02000000u) != 0)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000022);
+            return NULL;
+        }
+        HANDLE h = tt_rthread_open((DWORD)owner, tid);
         if (!h) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
         if (inherit) tt_handle_set_flags(h, 1, 1);
-        tt_handle_set_access(h, tt_thread_rights(access));
+        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+        tt_handle_set_access(h, rights);
         return h;
     }
-    HANDLE h = tt_handle_alloc_access(obj, tt_thread_rights(access));
+    if (!access) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(obj, access, false, &granted_sd)) {
+        tt_object_release(obj);
+        tt_set_last_nt_error(se == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
+        return NULL;
+    }
+    DWORD rights = (access & 0x02000000u) && granted_sd
+        ? (granted_sd == 0x001FFFFFu ? 0 : (granted_sd | TT_PROCESS_ACCESS_TRACKED))
+        : tt_thread_rights(access);
+    if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+    HANDLE h = tt_handle_alloc_access(obj, rights);
     if (!h) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* the handle table is full (bug: the reference leaked) */
     if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;

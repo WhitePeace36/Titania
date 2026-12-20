@@ -213,7 +213,7 @@ struct imc_ref {
     {
         if (!c) return;
         imc *del = nullptr;
-        if (!c->is_default) {
+        {
             tt::ScopedLock l(imm_lock);
             if (--c->refs == 0) del = c;
         }
@@ -236,7 +236,10 @@ imc_ref ctx_of(void *h)
         return imc_ref(c);
     }
     for (auto &kv : thread_default_imcs) {
-        if (kv.second == c) return imc_ref(c);
+        if (kv.second == c) {
+            c->refs++;
+            return imc_ref(c);
+        }
     }
     tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
     return {};
@@ -262,10 +265,12 @@ imc_ref window_ctx(HWND h)
     auto it = assoc.find(h);
     if (it != assoc.end()) {
         imc *c = it->second;
-        if (c && !c->is_default) c->refs++;
+        if (c) c->refs++;
         return imc_ref(c);
     }
-    return imc_ref(default_imc_for_locked(wtid));
+    imc *def = default_imc_for_locked(wtid);
+    if (def) def->refs++;
+    return imc_ref(def);
 }
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, m, w, l); }
 void send_notify(HWND h, UINT m, WPARAM w, LPARAM l) { api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendNotifyMessageW")(h, m, w, l); }
@@ -599,6 +604,9 @@ void tt_imm_window_active(tt_window *w)
 {
     if (!tt_com_imm_entered() && w->thread == tt_ensure_thread() && !thread_disabled(current_tid())) tt_com_imm_enter();
 }
+extern "C" {
+void tt_imm_thread_exit(DWORD tid);
+}
 /* user32: one of the thread's windows is gone */
 void tt_imm_window_destroyed(bool on_thread_exit)
 {
@@ -613,6 +621,7 @@ void tt_imm_window_destroyed(bool on_thread_exit)
             destroy_thread_ime_wnd(tid);
         }
     }
+    if (on_thread_exit) tt_imm_thread_exit(tid);
     if (tt_com_imm_entered() && !tt_imm_thread_has_window()) tt_com_imm_leave();
 }
 static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag);
@@ -787,7 +796,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         imc *p = (imc *)himc;
         if (!is_live_imc_locked(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 2; }
         if (p->tid != cur_tid || wtid != cur_tid) return 2;
-        if (!p->is_default) p->refs++;
+        p->refs++;
         target_ref = imc_ref(p);
         target_c = p;
     }
@@ -2024,12 +2033,12 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     {
         tt::ScopedLock l(imm_lock);
         if (target_tid == (DWORD)-1) {
-            if (imc *d = default_imc_for_locked(current_tid())) snap.push_back(d);
+            if (imc *d = default_imc_for_locked(current_tid())) { d->refs++; snap.push_back(d); }
             for (auto &kv : thread_default_imcs) {
-                if (kv.first != current_tid() && kv.second) snap.push_back(kv.second);
+                if (kv.first != current_tid() && kv.second) { kv.second->refs++; snap.push_back(kv.second); }
             }
         } else {
-            if (imc *d = default_imc_for_locked(target_tid)) snap.push_back(d);
+            if (imc *d = default_imc_for_locked(target_tid)) { d->refs++; snap.push_back(d); }
         }
         for (imc *c : live_imcs) {
             if (target_tid == (DWORD)-1 || c->tid == 0 || c->tid == target_tid) {
@@ -2043,7 +2052,6 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
         if (!lpfn(snap[i], lParam)) { ret = FALSE; break; }
     }
     for (imc *c : snap) {
-        if (c->is_default) continue;
         imc_ref drop(c);
     }
     return ret;
@@ -2871,13 +2879,13 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
     std::vector<imc *> snap;
     {
         tt::ScopedLock l(imm_lock);
-        if (imc *def = default_imc_for_locked(tid)) snap.push_back(def);
+        if (imc *def = default_imc_for_locked(tid)) { def->refs++; snap.push_back(def); }
         for (imc *c : live_imcs) {
             if (c->tid == tid) { c->refs++; snap.push_back(c); }
         }
     }
     auto release_snap = [&]() {
-        for (imc *c : snap) if (!c->is_default) imc_ref drop(c);
+        for (imc *c : snap) imc_ref drop(c);
     };
 
     /* 1. Deactivate old installed IME if any */
@@ -3629,6 +3637,45 @@ static std::unordered_map<void *, IMEDPI_ *> g_ime_dpis;
 static std::unordered_set<HINSTANCE> g_imm_clients;
 static std::unordered_map<HWND, BOOL> g_console_ime_active;
 static void *g_ctf_remote_hkl = nullptr;
+
+extern "C" {
+void tt_imm_hwnd_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock l(imm_lock);
+    assoc.erase(h);
+    g_winnls_enabled.erase(h);
+    g_console_ime_active.erase(h);
+    if (ti_wanted_top == h) ti_wanted_top = nullptr;
+}
+void tt_imm_thread_exit(DWORD tid)
+{
+    if (!tid) return;
+    imc *del = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = thread_default_imcs.find(tid);
+        if (it != thread_default_imcs.end()) {
+            imc *c = it->second;
+            thread_default_imcs.erase(it);
+            for (auto ait = assoc.begin(); ait != assoc.end(); ) {
+                if (ait->second == c) ait = assoc.erase(ait);
+                else ++ait;
+            }
+            if (c && --c->refs == 0) del = c;
+        }
+        tsf_disabled_threads.erase(tid);
+        ime_windows.erase(tid);
+        active_ime_layouts.erase(tid);
+        creating_ime_tids.erase(tid);
+        for (size_t i = 0; i < disabled_threads.size(); ) {
+            if (disabled_threads[i] == tid) disabled_threads.erase(disabled_threads.begin() + (long)i);
+            else i++;
+        }
+    }
+    if (del) delete_imc(del);
+}
+}
 
 static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode)
 {

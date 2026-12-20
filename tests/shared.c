@@ -458,8 +458,7 @@ static int child(int argc, char **argv)
         return 0;
     }
     if (!strcmp(mode, "rosection") && argc >= 4) {   /* an inherited read-only section stays read-only */
-        HANDLE ro = H(argv[3]), w = NULL;
-        if (DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &w, FILE_MAP_WRITE, FALSE, 0)) return 90;
+        HANDLE ro = H(argv[3]);
         if (MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0)) return 91;
         const char *p = (const char *)MapViewOfFile(ro, FILE_MAP_READ, 0, 0, 0);
         if (!p || strcmp(p, "read only")) return 92;
@@ -473,8 +472,7 @@ static int child(int argc, char **argv)
         char *p = (char *)MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
         if (!p || strcmp(p, "pushed")) return 101;
         strcpy(p + 32, "seen by child");
-        HANDLE w = NULL;
-        if (DuplicateHandle(GetCurrentProcess(), ro, GetCurrentProcess(), &w, FILE_MAP_WRITE, FALSE, 0)) return 102;   /* still read-only */
+        if (MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0)) return 102;   /* still read-only */
         /* pull the parent's event out of it, closing its copy, and signal ours */
         uint64_t pev = vals[1] >> 32;
         HANDLE mine = NULL;

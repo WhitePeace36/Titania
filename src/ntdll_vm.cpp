@@ -879,6 +879,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         HANDLE h = tt_create_section_mapping(file, &isa, kprot | sec_flags, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
         if (!h) {
             DWORD e = tt_get_last_error();
+            if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             char mz[2] = {};
             size_t got = 0;
@@ -890,21 +891,26 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             }
             return finish(got == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
         }
-        if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
-            /* a MaximumSize past the image's pages: STATUS_SECTION_TOO_BIG (Windows) */
-            uint64_t img_aligned = (__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF;
-            if (max_val > (int64_t)img_aligned) {
-                mo = tt::Ref();
-                tt_handle_close(h);
-                return finish(ST_SECTION_TOO_BIG);
+        bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
+        if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return finish(ST_OBJECT_NAME_COLLISION); }
+        if (existed && !access) { tt_handle_close(h); return finish(ST_ACCESS_DENIED); }
+        if (!existed) {
+            if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
+                /* a MaximumSize past the image's pages: STATUS_SECTION_TOO_BIG (Windows) */
+                uint64_t img_aligned = (__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF;
+                if (max_val > (int64_t)img_aligned) {
+                    mo = tt::Ref();
+                    tt_handle_close(h);
+                    return finish(ST_SECTION_TOO_BIG);
+                }
+                if (max && max_val > 0 && (uint64_t)max_val < img_aligned)
+                    __atomic_store_n(&mo->u.mapping.size, (uint64_t)max_val, __ATOMIC_RELEASE);
+                forget_known_sec(mo.get());
+                if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
             }
-            if (max && max_val > 0 && (uint64_t)max_val < img_aligned)
-                __atomic_store_n(&mo->u.mapping.size, (uint64_t)max_val, __ATOMIC_RELEASE);
-            forget_known_sec(mo.get());
-            if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
         }
         memcpy(out, &h, sizeof h);
-        return finish(ST_SUCCESS);
+        return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
     }
     /* PAGE_EXECUTE: the loader's image sections only (bug, review 240 L1: kernel32 refused it, STATUS_INVALID_PARAMETER) */
     if (prot == 0x10) return finish(ST_INVALID_PAGE_PROTECTION);
@@ -1048,9 +1054,11 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     /* KnownDlls sections are read/execute only on Windows; reject ACCESS_SYSTEM_SECURITY, reserved bits,
      * and any explicit disallowed rights even when combined with MAXIMUM_ALLOWED. */
     if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
-    if (access & 0x0C000000u) return ST_ACCESS_DENIED;
+    if (access & 0x0CE00000u) return ST_ACCESS_DENIED;
     const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
+    if ((access & 0x001FFFFFu) & ~0x001F001Fu) return ST_ACCESS_DENIED;
     DWORD explicit_req = tt_section_access(access & ~0x02000000u);
+    if (!explicit_req && !(access & 0x02000000u)) return ST_ACCESS_DENIED;
     if (explicit_req & ~allowed) return ST_ACCESS_DENIED;
     DWORD granted = ((access & 0x02000000u) ? allowed : explicit_req) | 0x00800000u /* TT_ACCESS_TRACKED */;
 
@@ -1955,13 +1963,13 @@ constexpr DWORD PART_ALL_ACCESS    = 0x000F0003u;
 
 DWORD map_part_access(DWORD access)
 {
-    DWORD r = access & 0x01FFFFFFu;
+    DWORD r = access & PART_ALL_ACCESS;
     if (access & 0x10000000u /* GENERIC_ALL */)     r |= PART_ALL_ACCESS;
     if (access & 0x80000000u /* GENERIC_READ */)    r |= 0x00020000u | PART_QUERY_ACCESS;
     if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00020000u | PART_MODIFY_ACCESS;
     if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= 0x00020000u;
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= PART_ALL_ACCESS;
-    return r ? r : 0x80000000u; /* tracked zero-rights handle */
+    return r ? r : 0x00800000u; /* tracked zero-rights handle */
 }
 
 struct mem_partition_obj {

@@ -4512,8 +4512,8 @@ pthread_mutex_t g_w32_ext26_lock = PTHREAD_MUTEX_INITIALIZER;
 void *g_abi_client_worker[16] = {};
 const WCHAR g_abi_tooltip_strings[2] = { 0, 0 };
 uint32_t g_w32_dispatch_table_values[256] = {};
-std::unordered_map<HANDLE, DWORD> g_w32_job_ui_limits;
-std::unordered_map<HANDLE, DWORD> g_w32_job_ui_exceptions;
+std::unordered_map<const void *, DWORD> g_w32_job_ui_limits;
+std::unordered_map<const void *, DWORD> g_w32_job_ui_exceptions;
 std::unordered_map<DWORD, DWORD> g_w32_power_throttle_procs;
 std::unordered_map<DWORD, HWND> g_w32_shell_special_hwnds;
 DWORD g_w32_process_caps = 0;
@@ -4622,14 +4622,61 @@ static WINAPI BOOL tt_NtUserGetPointerIdForPromotion(HWND hwnd, uint32_t *pPoint
     return FALSE;
 }
 
+static const void *w32_job_key(HANDLE hJob, tt::Ref &pin)
+{
+    if (!hJob || hJob == (HANDLE)(LONG_PTR)-1) return nullptr;
+    pin = tt::handle(hJob, TT_OBJ_CUSTOM);
+    if (pin && pin->u.custom.kind == 'J' && pin->u.custom.data) return pin->u.custom.data;
+    pin = tt::Ref();
+    return (const void *)hJob;
+}
+
+extern "C" {
+void tt_win32u_window_destroyed(HWND h)
+{
+    if (!h) return;
+    uintptr_t k = (uintptr_t)h;
+    {
+        tt::ScopedLock lk(w32_state_lock);
+        w32_hwnd_imc.erase(k);
+        w32_hwnd_fnid.erase(k);
+        w32_hwnd_dlginfo.erase(k);
+        w32_hwnd_mdiinfo.erase(k);
+        w32_hwnd_priv.erase(k);
+    }
+    {
+        tt::ScopedLock lk(g_w32_ext26_lock);
+        for (auto it = g_w32_shell_special_hwnds.begin(); it != g_w32_shell_special_hwnds.end(); ) {
+            if (it->second == h) it = g_w32_shell_special_hwnds.erase(it);
+            else ++it;
+        }
+    }
+}
+void tt_win32u_gdi_obj_erase(HGDIOBJ h)
+{
+    if (!h) return;
+    tt::ScopedLock lk(w32_state_lock);
+    w32_dib_brushes.erase((uintptr_t)h);
+}
+void tt_win32u_job_destroyed(const void *job_data)
+{
+    if (!job_data) return;
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_job_ui_limits.erase(job_data);
+    g_w32_job_ui_exceptions.erase(job_data);
+}
+}
+
 static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD flags)
 {
-    if (!hJob || hJob == (HANDLE)(LONG_PTR)-1) {
+    tt::Ref pin;
+    const void *key = w32_job_key(hJob, pin);
+    if (!key) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     tt::ScopedLock lk(g_w32_ext26_lock);
-    g_w32_job_ui_exceptions[hJob] |= flags;
+    g_w32_job_ui_exceptions[key] |= flags;
     return TRUE;
 }
 
@@ -4697,12 +4744,14 @@ static WINAPI BOOL tt_NtUserSetAdditionalPowerThrottlingProcess(DWORD pid, DWORD
 
 static WINAPI BOOL tt_NtUserSetJobUILimits(HANDLE hJob, DWORD limits)
 {
-    if (!hJob || hJob == (HANDLE)(LONG_PTR)-1) {
+    tt::Ref pin;
+    const void *key = w32_job_key(hJob, pin);
+    if (!key) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     tt::ScopedLock lk(g_w32_ext26_lock);
-    g_w32_job_ui_limits[hJob] = limits;
+    g_w32_job_ui_limits[key] = limits;
     return TRUE;
 }
 

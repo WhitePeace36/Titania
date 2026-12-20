@@ -488,23 +488,23 @@ DWORD tt_handle_access(HANDLE h)
     if (v / 4 >= MAX_HANDLES) return 0;
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;   /* WriteFile checks it */
 }
-/* section rights: generic rights mapped, SECTION_ALL_ACCESS for "everything" */
+/* section rights: generic rights mapped, masked to Section ValidAccessMask (0x001F001F) */
 DWORD tt_section_access(DWORD a)
 {
-    DWORD r = a & 0x00FFFFFF;
-    if (a & 0x80000000) r |= 0x20005;   /* GENERIC_READ: query, map read */
-    if (a & 0x40000000) r |= 0x20002;   /* GENERIC_WRITE: map write */
-    if (a & 0x20000000) r |= 0x20008;   /* GENERIC_EXECUTE: map execute */
-    if (a & (0x10000000 | 0x02000000)) r |= 0xF001F;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
+    DWORD r = a & 0x001F001Fu;
+    if (a & 0x80000000u) r |= 0x20005u;   /* GENERIC_READ: query, map read */
+    if (a & 0x40000000u) r |= 0x20002u;   /* GENERIC_WRITE: map write */
+    if (a & 0x20000000u) r |= 0x20008u;   /* GENERIC_EXECUTE: map execute */
+    if (a & (0x10000000u | 0x02000000u)) r |= 0xF001Fu;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r;
 }
-extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);
-extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err);
+extern uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD *err);
+extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
 extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
 /* file rights: generic rights mapped (FILE_GENERIC_READ/WRITE/EXECUTE, FILE_ALL_ACCESS) */
 DWORD tt_file_access(DWORD a)
 {
-    DWORD r = a & 0x001FFFFFu;
+    DWORD r = a & 0x001F01FFu;
     if (a & 0x80000000u) r |= 0x00120089u;
     if (a & 0x40000000u) r |= 0x00120116u;
     if (a & 0x20000000u) r |= 0x001200A0u;
@@ -514,7 +514,7 @@ DWORD tt_file_access(DWORD a)
 static constexpr DWORD TT_ACCESS_TRACKED_ = 0x00800000u;   /* matches handle_granted_access() in ntdll.cpp */
 static DWORD map_sync_access(DWORD a, DWORD gr, DWORD gw, DWORD gx, DWORD ga)
 {
-    DWORD r = a & 0x001FFFFFu;
+    DWORD r = a & ga;
     if (a & 0x80000000u) r |= gr;
     if (a & 0x40000000u) r |= gw;
     if (a & 0x20000000u) r |= gx;
@@ -527,7 +527,7 @@ static DWORD mutex_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00
 static DWORD sem_rights(DWORD a)   { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
 static DWORD timer_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
 static DWORD iocp_rights(DWORD a)  { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
-static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x0002000Bu, 0x00120000u, 0x001F001Fu); }
+static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x0002000Bu, 0x00120000u, 0x001F003Fu); }
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
@@ -542,12 +542,18 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         extern bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want);
         return tt_key_dup_access(own_src, granted, access, opts, want);
     }
-    if (o->type == TT_OBJ_FILE && !o->u.file.sock && (o->u.file.fd >= 0 || o->u.file.pipe || o->u.file.is_dir)) {
-        if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
-        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001F01FFu;
+    if (o->type == TT_OBJ_FILE) {
+        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
+        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : (o->u.file.access ? (o->u.file.access & ~TT_ACCESS_TRACKED_) : 0x001F01FFu);
+        if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+            DWORD explicit_req = tt_file_access(access & ~0x02000000u);
+            if (explicit_req & ~have) return false;
+            *want = have | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+            return true;
+        }
         DWORD req = tt_file_access(access);
         if (req & ~have) return false;
-        *want = req | TT_ACCESS_TRACKED_;
+        *want = req | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
         return true;
     }
     if (o->type == TT_OBJ_CUSTOM) {
@@ -556,11 +562,32 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             /* bug: a token duplicated with an explicit mask (Chromium's AccessToken::FromToken asks TOKEN_QUERY |
              * TOKEN_ALL_ACCESS) went through the keyed-event mapping, lost TOKEN_QUERY and every query failed */
             if (opts & 2) *want = granted;
-            else { DWORD r = tt_token_rights(access); *want = r ? r : 0x80000000u; }
+            else { DWORD r = tt_token_rights(access) | (access & 0x01000000u); *want = r ? r : 0x80000000u; }
             return true;
         }
         if (o->u.custom.kind == 'J') {
-            *want = (opts & 2) ? granted : job_rights(access);
+            *want = (opts & 2) ? granted : (job_rights(access) | (access & 0x01000000u));
+            return true;
+        }
+        {
+            extern bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out); /* ntdll_ktm_syscalls.cpp */
+            DWORD mapped = 0;
+            if (tt_ktm_map_rights(o, access, &mapped)) {
+                *want = (opts & 2) ? granted : mapped;
+                return true;
+            }
+        }
+        if (o->u.custom.kind == 0x50534348 /* KIND_PROC_STATE_CHANGE */ ||
+            o->u.custom.kind == 0x54534348 /* KIND_THR_STATE_CHANGE */ ||
+            o->u.custom.kind == 0x43505550 /* KIND_CPU_PARTITION */ ||
+            o->u.custom.kind == 0x494F5247 /* KIND_IORING */) {
+            extern DWORD tt_sysadmin_rw_rights(DWORD access); /* ntdll_sysadmin_syscalls.cpp */
+            *want = (opts & 2) ? granted : tt_sysadmin_rw_rights(access);
+            return true;
+        }
+        if (o->u.custom.kind == 0x4B4D5453 /* TT_KMT_NT_KIND */) {
+            extern DWORD tt_kmt_nt_rights(DWORD access); /* d3dkmt.cpp */
+            *want = (opts & 2) ? granted : tt_kmt_nt_rights(access);
             return true;
         }
         if (granted) {
@@ -569,7 +596,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
                 *want = (opts & 2) ? granted : tt_keyed_rights(access);
                 return true;
             }
-            if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */) {
+            if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x504E53 /* PNS_KIND */) {
                 extern DWORD tt_dir_rights(DWORD access);     /* ntdll_obj.cpp */
                 *want = (opts & 2) ? granted : tt_dir_rights(access);
                 return true;
@@ -637,36 +664,48 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         return true;
     }
     if (o->type == TT_OBJ_EVENT || o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_SEMAPHORE || o->type == TT_OBJ_TIMER || o->type == TT_OBJ_IOCP) {
-        DWORD m = o->type == TT_OBJ_EVENT ? event_rights(access)
-                : o->type == TT_OBJ_MUTEX ? mutex_rights(access)
-                : o->type == TT_OBJ_SEMAPHORE ? sem_rights(access)
-                : o->type == TT_OBJ_TIMER ? timer_rights(access) : iocp_rights(access);
+        auto sync_fn = o->type == TT_OBJ_EVENT ? event_rights
+                     : o->type == TT_OBJ_MUTEX ? mutex_rights
+                     : o->type == TT_OBJ_SEMAPHORE ? sem_rights
+                     : o->type == TT_OBJ_TIMER ? timer_rights : iocp_rights;
+        DWORD m = sync_fn(access);
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
         DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001FFFFFu;
         extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+            DWORD explicit_req = sync_fn(access & ~0x02000000u) & ~TT_ACCESS_TRACKED_;
             DWORD granted_sd = 0;
-            if (!tt_object_access_check(o, access, thread_only, &granted_sd))
-                *want = (granted_sd ? (granted_sd | have) : (m & ~TT_ACCESS_TRACKED_)) | TT_ACCESS_TRACKED_;
-            else if (have)
-                *want = have | TT_ACCESS_TRACKED_;
+            if (!tt_object_access_check(o, explicit_req | 0x02000000u | (access & 0x01000000u), thread_only, &granted_sd))
+                *want = (granted_sd ? (granted_sd | have) : (m & ~TT_ACCESS_TRACKED_)) | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+            else if (!(explicit_req & ~have) && have)
+                *want = have | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
             else
                 return false;
             return true;
         }
         DWORD req = m & ~TT_ACCESS_TRACKED_;
-        if ((req & ~have) && tt_object_access_check(o, req, thread_only, nullptr)) return false;
-        *want = m;
+        if ((req & ~have) && tt_object_access_check(o, req | (access & 0x01000000u), thread_only, nullptr)) return false;
+        *want = m | (access & 0x01000000u);
         return true;
     }
     if (o->type != TT_OBJ_MAPPING) return true;
+    if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
     DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0xF001Fu;
-    if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+        DWORD explicit_req = tt_section_access(access & ~0x02000000u);
+        DWORD granted_sd = 0;
+        if (!tt_object_access_check(o, explicit_req | 0x02000000u | (access & 0x01000000u), thread_only, &granted_sd))
+            *want = ((granted_sd ? (granted_sd | have) : (0xF001Fu | explicit_req | have)) & 0x011F001Fu) | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+        else if (!(explicit_req & ~have) && have)
+            *want = have | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+        else
+            return false;
+        return true;
+    }
     DWORD req = tt_section_access(access);
-    DWORD prot_page = o->u.mapping.prot & 0xFFu;
-    DWORD cap = have | (((have & 0x2u) && (prot_page == 0x04u || prot_page == 0x40u)) ? 0x10u : 0u);
-    if (req & 0xFFFFu & ~cap) return false;
-    *want = req | TT_ACCESS_TRACKED_;
+    if ((req & ~have) && tt_object_access_check(o, req | (access & 0x01000000u), thread_only, nullptr)) return false;
+    *want = req | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
     return true;
 }
 /* Handles of other Titania processes go through the handle broker (hbroker.cpp): pushed into
@@ -687,22 +726,39 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
      * write through dst below is guarded (the pseudo-handle branch wrote through NULL) */
     HANDLE zero_h = NULL;
     if (dst) memcpy(dst, &zero_h, sizeof zero_h);
-    /* pseudo handles (current process/thread: -1, -2) name the caller's own objects;
+    /* S1: source process PROCESS_DUP_HANDLE & rundown protection checked BEFORE any DUPLICATE_CLOSE_SOURCE
+     * (Win11 ObDuplicateObject references SourceProcess first; without PROCESS_DUP_HANDLE or on a terminated
+     * source process, nothing is closed). */
+    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
+        tt_spawn_sync_exited(sp, false);
+        tt_hb_peer_dead = true;
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    /* pseudo handles (current process/thread: -1, -2) name the caller's own objects ONLY when sp is self;
      * token pseudo-handles (-4/-5/-6) are NOT duplicatable in Windows ObDuplicateObject (STATUS_INVALID_HANDLE). */
     LONG_PTR src_v = (LONG_PTR)src;
-    bool is_pseudo = (src_v == -1 || src_v == -2);
-    if (is_pseudo) {
-        spid = me;
-        if (opts & 4) inherit = FALSE;   /* DUPLICATE_SAME_ATTRIBUTES: pseudo handles have none (Win11) */
-    }
+    bool is_pseudo = (spid == me) && (src_v == -1 || src_v == -2);
+    if (is_pseudo && (opts & 4)) inherit = FALSE;   /* DUPLICATE_SAME_ATTRIBUTES: pseudo handles have none (Win11) */
     bool close_src = opts & 1;
     DWORD err = 0;
     tt::Ref src_hold;
-    /* DUPLICATE_CLOSE_SOURCE closes a handle of ours even when the duplication fails (Windows) */
+    /* DUPLICATE_CLOSE_SOURCE closes the source handle (local or remote) even when the duplication fails (Windows) */
     auto fail = [&](DWORD e) -> bool {
-        if (close_src && spid == me && !is_pseudo) {
-            if (src_hold) tt_handle_close_if(src, src_hold.get());
-            else tt_handle_close(src);
+        if (close_src && !is_pseudo) {
+            if (spid == me) {
+                if (src_hold) tt_handle_close_if(src, src_hold.get());
+                else tt_handle_close(src);
+            } else {
+                bool saved_dead = tt_hb_peer_dead;
+                DWORD cerr = 0;
+                tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &cerr);
+                tt_hb_peer_dead = saved_dead;
+            }
         }
         tt_set_last_error(e);
         return false;
@@ -710,26 +766,17 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     /* no target process: only closing, with no target handle (a NULL one: the close-only form). A NULL target
      * process otherwise is ERROR_INVALID_PARAMETER (NtDuplicateObject's STATUS_INVALID_PARAMETER, Win11 26100) */
     if (!tpid && (tp || dst || !close_src)) return fail(tp ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
-    /* S1: both process handles need PROCESS_DUP_HANDLE (Windows; the pseudo handle has every right). Without it on the
-     * source nothing happens; without it on the target the source handle is still closed (Wine's server: "close the
-     * handle no matter what happened"). This is Windows' check, not a boundary: the other process's broker serves any
-     * request sent by a Titania process and trusts the runtime to have made it (hbroker.cpp); same-user code can open
-     * any same-user process with PROCESS_DUP_HANDLE, as on Windows. */
-    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
     if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40)) return fail(ERROR_ACCESS_DENIED);
-    /* Windows ObDuplicateObject acquires rundown protection on SourceProcess before resolving SourceHandle:
-     * a terminated/exited source process fails with STATUS_PROCESS_IS_TERMINATING -> ERROR_ACCESS_DENIED
-     * (and never contacts a reused PID). */
-    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
-        tt_spawn_sync_exited(sp, false);
-        tt_hb_peer_dead = true;
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return false;
+    if (tpid && !(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (access & 0x0CE00000u) return fail(ERROR_ACCESS_DENIED);
+        if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+            return fail(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
     }
 
     /* the object: ours, or pulled out of the source process */
-    tt_object *o = NULL; DWORD granted = 0;
-    bool pseudo_self = src_v == -1;
+    tt_object *o = NULL; DWORD granted = 0; uint8_t src_flags = 0;
+    bool pseudo_self = is_pseudo && src_v == -1;
     if (spid == me) {
         if (pseudo_self) {   /* the current-process pseudo handle duplicates into a real handle */
             /* nothing to make for ourselves, and a pseudo handle is never closed */
@@ -746,7 +793,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return false;
             }
-            uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
+            uint32_t v = tt_hbroker_put_flags(tpid, self, want, inherit ? 1 : 0, &err);
             tt_handle_close(self);
             if (!v) {
                 if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
@@ -768,6 +815,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             src_hold = tt::Ref(o);
         }
         granted = tt_handle_access(src);
+        src_flags = is_pseudo ? 0 : (uint8_t)(tt_handle_flags(src) & 3);
     } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
@@ -776,7 +824,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         return true;
     } else {
-        o = tt_hbroker_get(spid, (uint32_t)(uintptr_t)src, close_src, &granted, &err);
+        o = tt_hbroker_get(spid, (uint32_t)(uintptr_t)src, close_src, &granted, &err, &src_flags);
         if (!o) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
             tt_set_last_error(err);
@@ -787,10 +835,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     DWORD want;
     if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL, tpid != me)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
 
+    /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
+    uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
-        /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags */
-        uint8_t flags = (opts & 4) && spid == me ? (uint8_t)(tt_handle_flags(src) & 3) : inherit ? 1 : 0;
         HANDLE nh = nullptr;
         /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
         if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
@@ -808,7 +856,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         tt::Ref hold(o);   /* keep o alive across tt_hbroker_put even if tmp is closed concurrently (e.g. WSACleanup) */
         HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
+        uint32_t v = tt_hbroker_put_flags(tpid, tmp, want, flags, &err);
         if (v && o->type == TT_OBJ_FILE && o->u.file.sock) {
             extern void tt_sock_mark_shared(tt_object *o);
             tt_sock_mark_shared(o);
@@ -830,6 +878,7 @@ NTSTATUS tt_dup_error_status(DWORD err)
 {
     extern __thread bool tt_hb_peer_dead;
     if (err == ERROR_ACCESS_DENIED) return tt_hb_peer_dead ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : (NTSTATUS)0xC0000022;
+    if (err == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (err == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017;     /* STATUS_NO_MEMORY */
     if (err == ERROR_TOO_MANY_OPEN_FILES) return (NTSTATUS)0xC000011F;   /* STATUS_TOO_MANY_OPENED_FILES */
     if (err == 1008 /* ERROR_NO_TOKEN */) return (NTSTATUS)0xC000007C;    /* STATUS_NO_TOKEN */
@@ -1236,7 +1285,7 @@ struct tt_wait_q {
     tt_thread *thread;
     pid_t tid;                /* mutex owner id */
     int signaled;             /* Q_PENDING until one outcome claims it (CAS) */
-    bool all;
+    uint8_t all;              /* 0: any, 1: all, 2: MWMO_WAITALL (all + extra) */
     DWORD count;
     tt_object **objs;
     tt_wait_entry *ents;      /* its entries: ents[0 .. nlinked-1] were queued */
@@ -1325,7 +1374,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
     case TT_OBJ_FILE: {
         uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE);
-        if (o->u.file.pipe && (pf & 2u)) return false;
+        if (pf & 2u) return false;
         return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE) && (!o->u.file.pipe || !tt_pipe_busy(o)));
     }
     case TT_OBJ_CUSTOM: return o->u.custom.kind == 'J' ? tt_job_signaled(o->u.custom.data) : obj_custom_signaled(o);
@@ -1358,7 +1407,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     case TT_OBJ_FILE: {
         uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_RELAXED);
-        if (o->u.file.pipe && (pf & 2u)) return false;
+        if (pf & 2u) return false;
         return (pf & 0x20u) || (!__atomic_load_n(&o->nt_busy, __ATOMIC_RELAXED) && (!o->u.file.pipe || !tt_pipe_busy(o)));
     }
     case TT_OBJ_CUSTOM: return obj_custom_signaled(o);
@@ -1470,7 +1519,8 @@ static WINAPI void wake_locked(tt_object *o)
         }
         tt_wait_q *q = e->q;
         if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
-        if (q->all) wake_all_try(q, o);
+        if (q->all == 2) wake_deferred(q->thread);
+        else if (q->all) wake_all_try(q, o);
         else if (obj_signaled(o, q->tid) && q_claim(q, Q_CLAIMING)) {
             int v = e->index | (obj_abandoned(o) ? Q_ABANDONED : 0);
             tt_thread *th = q->thread;   /* q is the waiter's: not touched after the store (see wake_all_try) */
@@ -1808,7 +1858,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     bool immediate = has_timeout && !timeout_rel->tv_sec && !timeout_rel->tv_nsec;
     tt_thread *me = tt_current();
     tt_wait_q q;
-    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
+    q.thread = me; q.tid = me->tid; q.signaled = Q_PENDING; q.all = all ? (extra && count ? 2 : 1) : 0; q.count = count; q.objs = objs; q.ents = NULL; q.nlinked = 0; q.outer = NULL;
     all_locks al;
     bool poll = false;   /* a shared mutex: its owner may die in another process without telling us */
     for (DWORD i = 0; i < count; i++) if (objs[i]->sh && objs[i]->type == TT_OBJ_MUTEX) poll = true;
@@ -1832,14 +1882,14 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     if (!sig && !skip_try) {
         /* Windows: a queued user APC ends an alertable wait before a signaled object is taken (it stays signaled) */
         if (alertable && apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
-        if (all) { if (count) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
+        if (all) { if (count && (!extra || ms_call_extra(extra))) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
         else for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) if (obj_maybe_signaled(objs[i], q.tid)) any_try(&q, i);
         if (q.signaled != Q_PENDING) goto done;
         if (alertable) {
             if (alert_take(me)) { q.signaled = Q_USER_ALERTED; goto done; }
             if (apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
         }
-        if (extra && ms_call_extra(extra)) { q.signaled = Q_EXTRA; goto done; }
+        if (extra && (!all || !count) && ms_call_extra(extra)) { q.signaled = Q_EXTRA; goto done; }
         if (immediate) { q.signaled = Q_TIMEOUT; goto done; }
     }
     {
@@ -1930,7 +1980,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
-            if (all && count) {
+            if (all && count && (!extra || ms_call_extra(extra))) {
                 all_lock(&al); all_try_locked(&q); all_unlock(&al);
                 if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
             }
@@ -1939,7 +1989,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (alert_pending(me) && q_claim(&q, Q_USER_ALERTED)) { alert_take(me); continue; }
                 if (apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }
             }
-            if (extra && ms_call_extra(extra)) { q_claim(&q, Q_EXTRA); continue; }
+            if (extra && (!all || !count) && ms_call_extra(extra)) { q_claim(&q, Q_EXTRA); continue; }
             if (immediate || timed_out) { q_claim(&q, Q_TIMEOUT); continue; }
             if (!spun && count) {
                 spun = true;
@@ -2112,9 +2162,19 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
 {
     if (count == 0 && !extra) return ms_wait_fail_nt((NTSTATUS)0xC00000EF /* STATUS_INVALID_PARAMETER_1 */);
     if (count > 64) return ms_wait_fail_nt((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+    if (count) {
+        uintptr_t a = (uintptr_t)hs, bytes = (uintptr_t)count * sizeof(HANDLE);
+        if (__builtin_expect(!a || a > tt_probe_user_max() || bytes > tt_probe_user_max() - a, 0))
+            return ms_wait_fail_nt((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
+    }
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
-        HANDLE h = kernel32 ? std_translate(hs[i]) : hs[i];
+        void *hv = NULL;
+        if (__builtin_expect(!tt_peek_ptr(&hs[i], &hv), 0)) {
+            drop_all(objs, i);
+            return ms_wait_fail_nt((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
+        }
+        HANDLE h = kernel32 ? std_translate((HANDLE)hv) : (HANDLE)hv;
         objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); return ms_wait_fail_nt((NTSTATUS)0xC0000008); }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); return ms_wait_fail_nt((NTSTATUS)0xC0000022); }
@@ -2809,15 +2869,15 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
         return NULL;
     }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
-    DWORD check_mask = (raw_access & 0x02000000u) ? raw_access : (req | (raw_access & 0x0DE00000u));
     DWORD granted_sd = 0;
-    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+    if (DWORD se = tt_object_access_check(o, raw_access, false, &granted_sd)) {
         if (reserved) handle_count_drop(o);
         tt_object_release(o);
         tt_set_last_nt_error(sync_named_nt(se));
         return NULL;
     }
     if ((raw_access & 0x02000000u) && granted_sd) tracked_access = granted_sd | TT_ACCESS_TRACKED_;
+    else if (raw_access & 0x01000000u) tracked_access |= 0x01000000u;
     return sync_handle(o, inherit ? 1 : 0, tracked_access, reserved);
 }
 
@@ -5516,13 +5576,18 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
 }
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
-    TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!i || i >= FLS_MAX || !d, 0)) {
+    if (__builtin_expect(!i || i >= FLS_MAX, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
     unsigned in_c = 0;
     unsigned c = fls_chunk_of(i, &in_c);
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (__builtin_expect(!d, 0)) {
+        FLS_INFO_CHUNK_ *ch = __atomic_load_n(&g_fls_data.fls_callback_chunks[c], __ATOMIC_ACQUIRE);
+        tt_set_last_error((ch && __atomic_load_n(&ch->callbacks[in_c].callback, __ATOMIC_ACQUIRE)) ? 0 : ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     void **dc = d->fls_data_chunks[c];
     tt_set_last_error(0);
     return dc ? dc[in_c + 1] : NULL;

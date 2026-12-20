@@ -178,6 +178,9 @@ extern "C" void tt_gdi_ddi_local_dc_erase(HDC h);
 extern "C" void tt_gdi_ddi_local_obj_erase(HGDIOBJ h);
 extern "C" void tt_dci_dc_erase(HDC h);
 extern "C" void tt_gl_dc_erase(HDC h);
+extern "C" {
+void tt_win32u_gdi_obj_erase(HGDIOBJ h);
+}
 void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
@@ -188,7 +191,7 @@ void tt_gdi::destroy(gdi_obj *o)
          * until reuse); clear PEB->GdiSharedHandleTable immediately for all other GDI object types. */
         if (gdi_shared_entries && i < GDI_MAX_HANDLES && o->type != G_REGION) gdi_shared_entries[i] = {};
     }
-    if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); }
+    if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); tt_win32u_gdi_obj_erase(o->handle); }
     if (type_matches(G_DC, o->type)) {
         HDC hdc = (HDC)o->handle;
         tt_gdi_icm_mode_erase(hdc);

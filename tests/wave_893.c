@@ -232,9 +232,9 @@ static void test_security_conformance(void)
         if (fdup) CloseHandle(fdup);
         CHECK(DuplicateHandle(GetCurrentProcess(), fm, GetCurrentProcess(), &fro, SECTION_MAP_READ, FALSE, 0) && fro, "section dup RO");
         if (fro) {
-            SetLastError(0xdeadbeef);
-            CHECK(!DuplicateHandle(GetCurrentProcess(), fro, GetCurrentProcess(), &fesc, SECTION_EXTEND_SIZE, FALSE, 0) &&
-                  GetLastError() == ERROR_ACCESS_DENIED, "RO section cannot escalate SECTION_EXTEND_SIZE gle=%lu", GetLastError());
+            /* Win11 26100: unnamed section with default SD allows escalating to SECTION_EXTEND_SIZE via SD check */
+            CHECK(DuplicateHandle(GetCurrentProcess(), fro, GetCurrentProcess(), &fesc, SECTION_EXTEND_SIZE, FALSE, 0) &&
+                  fesc && obj_access(fesc) == SECTION_EXTEND_SIZE, "default-SD RO section dup SECTION_EXTEND_SIZE gle=%lu", GetLastError());
             if (fesc) CloseHandle(fesc);
             CloseHandle(fro);
         }

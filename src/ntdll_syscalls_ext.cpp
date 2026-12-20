@@ -30,6 +30,7 @@
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "nt_internal.h"
+#include "nt_io.h"
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
 #include "ktm_internal.h"
@@ -1325,14 +1326,20 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
     if (create && oa && oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
     if (!bd) return ST_INVALID_PARAMETER;
+    if (!create && (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     bool inherit = (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0;
     struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
         (DWORD)sizeof sa, oa_copy.SecurityDescriptor, inherit ? TRUE : FALSE };
     std::vector<WCHAR> wname(name.size() + 1, 0);
     if (!name.empty()) memcpy(wname.data(), name.data(), name.size() * 2);
     HANDLE h = NULL;
-    DWORD granted = tt_dir_rights(access);
+    DWORD granted = tt_dir_rights(access) | (access & 0x01000000u);
     if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, granted, inherit, &h))) return st;
+    if (!create && (!access || (access & 0x0CE00000u) || ((access & 0x001FFFFFu) & ~0x000F000Fu))) {
+        tt_handle_close(h);
+        return ST_ACCESS_DENIED;
+    }
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
@@ -1685,13 +1692,16 @@ ULONG tt_ea_size_for_path(const char *path, const struct stat &st)
     return total ? (ULONG)(4u + total) : 0;
 }
 
+extern void tt_ov_wake_if_needed(void *ovp);
+extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+
 namespace {
 union FILE_SEG_ELEM_ { uint64_t Buffer; uint64_t Alignment; };
 
 NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx, IOSB_ *iosb,
                            const FILE_SEG_ELEM_ *segs, ULONG len, const int64_t *offset, const ULONG *key, bool is_write)
 {
-    (void)apc; (void)apc_ctx; (void)key;
+    (void)key;
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(file_h, 0);
     if (!f) return ST_INVALID_HANDLE;
@@ -1702,6 +1712,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     NTSTATUS st = 0;
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (!f->u.file.unbuffered || !f->u.file.overlapped) return ST_INVALID_PARAMETER;
+    if (apc && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;
     if (is_write && (len & 4095u)) return ST_INVALID_PARAMETER;
 
     int64_t off_val = -2;
@@ -1709,9 +1720,10 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         if (!tt_probe_read_i64((const LONGLONG *)offset, &off_val, &st)) return st;
         if (off_val < -2) return ST_INVALID_PARAMETER;
     }
+    tt::Ref ev;
     if (event) {
         if (is_pseudo_handle(event)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref ev = tt::handle(event, 0);
+        ev = tt::handle(event, 0);
         if (!ev) return ST_INVALID_HANDLE;
         if (ev->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
         DWORD er = tt_handle_access(event);
@@ -1749,6 +1761,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     else if (off_val == -2) at = lseek(fd, 0, SEEK_CUR);
     else return ST_INVALID_PARAMETER;
     if (at < 0) return ST_INVALID_PARAMETER;
+    if (ev) tt_event_reset(ev.get());
 
     size_t done_iov = 0, skip = 0;
     int64_t total = 0;   /* len reaches 4 GiB - 1: a 32-bit ssize_t (i386) would go negative past 2 GiB */
@@ -1785,11 +1798,18 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         return (!last_err || last_err == ENOSPC || last_err == EAGAIN) ? ST_DISK_FULL : ST_UNSUCCESSFUL;
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
-    IOSB_ io = { { done_st }, (ULONG_PTR)total };
-    if (!tt_probe_write_val(iosb, io, &st)) return st;
-    if (event) {
-        tt::Ref ev = tt::handle(event, TT_OBJ_EVENT);
+    tt_object *port = (!apc && apc_ctx) ? __atomic_load_n(&f->port, __ATOMIC_ACQUIRE) : nullptr;
+    ULONG_PTR port_key = port ? f->port_key : 0;
+    uint8_t pf = port ? __atomic_load_n(&f->port_flags, __ATOMIC_ACQUIRE) : 0;
+    tt_ov_store(iosb, (DWORD)done_st, done_st == ST_OK ? (ULONG_PTR)total : 0);
+    tt_ov_wake_if_needed(iosb);
+    if (done_st == ST_OK) {
         if (ev) tt_event_set(ev.get());
+        if (apc) {
+            tt_nt_queue_apc(tt_current(), apc, apc_ctx, iosb);
+        } else if (port && !(pf & 1u /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */)) {
+            tt_iocp_post(port, port_key, apc_ctx, (DWORD)done_st, (ULONG_PTR)total);
+        }
     }
     return done_st;
 }

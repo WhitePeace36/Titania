@@ -18,6 +18,8 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+#include "nt_io.h"
+extern void tt_ov_wake_if_needed(void *ovp);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"
@@ -1748,6 +1750,14 @@ struct mailslot_pending {
     void *iosb;
     tt_object *ev;
     tt_object *slot_obj;
+    uint64_t issuer;
+    bool is_win32;
+    bool track_busy;
+};
+
+struct mailslot_sync_wait {
+    uint64_t issuer;
+    bool cancelled;
 };
 
 struct mailslot_core {
@@ -1764,6 +1774,7 @@ struct mailslot_core {
     bool cv_init = false;
     std::deque<std::vector<BYTE>> msgs;
     std::deque<mailslot_pending> pending_reads;
+    std::vector<mailslot_sync_wait *> sync_waits;
 
     mailslot_core()
     {
@@ -1849,11 +1860,130 @@ static mailslot_handle *mailslot_lookup(tt_object *o, mailslot_core **core_out)
     return it->second;
 }
 
+static void mailslot_complete_pending(mailslot_pending &pr, NTSTATUS st, ULONG_PTR info)
+{
+    if (pr.is_win32) {
+        tt_overlapped_complete(pr.slot_obj, pr.iosb, (DWORD)st, (DWORD)info, false);
+        if (pr.track_busy && pr.slot_obj) {
+            tt_obj_lock(pr.slot_obj);
+            if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
+                tt_obj_wake_locked(pr.slot_obj);
+            tt_obj_unlock(pr.slot_obj);
+        }
+        if (pr.slot_obj) tt_object_release(pr.slot_obj);
+        return;
+    }
+    if (pr.iosb) {
+        tt_ov_store(pr.iosb, (DWORD)st, info);
+        tt_ov_wake_if_needed(pr.iosb);
+    }
+    if (pr.slot_obj) {
+        if (pr.track_busy) {
+            tt_obj_lock(pr.slot_obj);
+            if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
+                tt_obj_wake_locked(pr.slot_obj);
+            tt_obj_unlock(pr.slot_obj);
+        }
+        tt_object_release(pr.slot_obj);
+    }
+    if (pr.ev) { tt_event_set(pr.ev); tt_object_release(pr.ev); }
+}
+
 } // namespace
 
 bool tt_mailslot_any(void)
 {
     return __atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return false;
+    if (!mh->is_server) { mailslot_core_release(c); return false; }
+    std::vector<mailslot_pending> hit;
+    bool any = false;
+    pthread_mutex_lock(&c->mu);
+    for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
+        if ((!ov || it->iosb == ov) && (!only || it->issuer == only->serial)) {
+            hit.push_back(*it);
+            it = c->pending_reads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!ov) {
+        for (mailslot_sync_wait *sw : c->sync_waits) {
+            if (!sw->cancelled && (!only || sw->issuer == only->serial)) {
+                sw->cancelled = true;
+                any = true;
+            }
+        }
+        if (any) pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    for (auto &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+    mailslot_core_release(c);
+    return any || !hit.empty();
+}
+
+void tt_mailslot_last_close(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
+    mailslot_core *c = nullptr;
+    bool is_srv = false;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        auto it = g_mailslot_objs.find(o);
+        if (it == g_mailslot_objs.end()) return;
+        is_srv = it->second->is_server;
+        c = it->second->core;
+        if (c) mailslot_core_ref(c);
+        if (is_srv && c) {
+            auto nit = g_mailslots.find(c->key);
+            if (nit != g_mailslots.end() && nit->second == c) g_mailslots.erase(nit);
+        }
+    }
+    if (is_srv && c) {
+        std::deque<mailslot_pending> cancelled;
+        pthread_mutex_lock(&c->mu);
+        c->server_alive = false;
+        cancelled.swap(c->pending_reads);
+        for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+        for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+    }
+    mailslot_core_release(c);
+}
+
+bool tt_mailslot_cancel_sync(uint64_t serial)
+{
+    if (!serial || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return false;
+    std::vector<mailslot_core *> cores;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        cores.reserve(g_mailslot_objs.size());
+        for (const auto &kv : g_mailslot_objs) {
+            if (kv.second && kv.second->is_server && kv.second->core) {
+                mailslot_core_ref(kv.second->core);
+                cores.push_back(kv.second->core);
+            }
+        }
+    }
+    bool any = false;
+    for (mailslot_core *c : cores) {
+        pthread_mutex_lock(&c->mu);
+        bool hit = false;
+        for (mailslot_sync_wait *sw : c->sync_waits) {
+            if (sw->issuer == serial && !sw->cancelled) { sw->cancelled = true; hit = true; }
+        }
+        if (hit) { pthread_cond_broadcast(&c->cv); any = true; }
+        pthread_mutex_unlock(&c->mu);
+        mailslot_core_release(c);
+    }
+    return any;
 }
 
 void tt_mailslot_destroy_obj(tt_object *o)
@@ -1878,23 +2008,10 @@ void tt_mailslot_destroy_obj(tt_object *o)
         pthread_mutex_lock(&c->mu);
         c->server_alive = false;
         cancelled.swap(c->pending_reads);
+        for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
         pthread_cond_broadcast(&c->cv);
         pthread_mutex_unlock(&c->mu);
-        for (auto &pr : cancelled) {
-            if (pr.iosb && tt_mem_writable(pr.iosb, sizeof(mailslot_iosb))) {
-                mailslot_iosb pio = {};
-                pio.Status = (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
-                pio.Information = 0;
-                memcpy(pr.iosb, &pio, sizeof pio);
-            }
-            if (pr.slot_obj) {
-                tt_obj_lock(pr.slot_obj);
-                if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
-                    tt_obj_wake_locked(pr.slot_obj);
-                tt_obj_unlock(pr.slot_obj);
-            }
-            if (pr.ev) { tt_event_set(pr.ev); tt_object_release(pr.ev); }
-        }
+        for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
     }
     mailslot_core_release(mh->core);
     delete mh;
@@ -1952,14 +2069,16 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         return INVALID_HANDLE_VALUE;
     }
 
-    HANDLE h = access ? tt_handle_alloc_access(o, access) : tt_handle_alloc_sa(o, sa);
+    DWORD mapped = access ? tt_file_access(access) : 0x00120089u /* FILE_GENERIC_READ */;
+    o->u.file.access = mapped;
+    HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
         else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    if (oa_attrs & 2u) tt_handle_set_flags(h, 1, 1);
+    if ((oa_attrs & 2u) || (sa && tt_sa_inherit(sa))) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 
@@ -2019,12 +2138,14 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         }
         o->u.file.fd = -1;
         o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
+        DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
+        o->u.file.access = mapped;
         {
             tt::ScopedLock lk(g_mailslot_lock);
             g_mailslot_objs[o] = mh;
             __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
         }
-        HANDLE h = tt_handle_alloc_access(o, acc ? acc : 0x00120116u);
+        HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         tt_set_last_error(0);
         return h;
@@ -2050,8 +2171,9 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         tt_set_last_error(32u /* ERROR_SHARING_VIOLATION */);
         return INVALID_HANDLE_VALUE;
     }
+    DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (acc & 0x92000001u) != 0 };
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (mapped & 1u /* FILE_READ_DATA */) != 0 };
     if (!o || !mh) {
         delete mh;
         if (o) tt_object_release(o);
@@ -2060,12 +2182,14 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         return INVALID_HANDLE_VALUE;
     }
     o->u.file.fd = -1;
+    o->u.file.overlapped = (flags & 0x40000000u /* FILE_FLAG_OVERLAPPED */) != 0;
+    o->u.file.access = mapped;
     {
         tt::ScopedLock lk(g_mailslot_lock);
         g_mailslot_objs[o] = mh;
         __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }
-    HANDLE h = tt_handle_alloc_access(o, acc ? acc : 0x00120116u);
+    HANDLE h = tt_handle_alloc_access(o, mapped | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -2078,44 +2202,69 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
 namespace {
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
-                                   DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
+                                   DWORD *done, bool nt, void *iosb_ptr, tt_object *ev, void *win32_ov = nullptr)
 {
     /* a client is never read; Windows' access check comes first: a write-only client is ACCESS_DENIED (Win11) */
     if (!mh->is_server) return mh->can_read ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : (NTSTATUS)0xC0000022;
     if (nt && ev) tt_event_reset(ev);
     pthread_mutex_lock(&c->mu);
     if (c->msgs.empty()) {
-        if (nt && c->async_server) {
+        bool async_pend = (nt && c->async_server) || (!nt && win32_ov && o->u.file.overlapped);
+        if (async_pend && c->server_alive) {
+            void *ov_target = nt ? iosb_ptr : win32_ov;
+            bool track_busy = nt ? (ev == nullptr) : true;
+            if (!nt && win32_ov) {
+                ULONG_PTR *w = (ULONG_PTR *)win32_ov;
+                if (!tt_poke(w + 1, (ULONG_PTR)0) || !tt_poke<true>(w, (ULONG_PTR)0x00000103u /* STATUS_PENDING */)) {
+                    pthread_mutex_unlock(&c->mu);
+                    return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+                }
+                void *hev = nullptr;
+                tt_peek_ptr((const char *)win32_ov + (TT_64 ? 24 : 16), &hev);
+                track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
+            }
             if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
-            __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
-            c->pending_reads.push_back({ buf, len, iosb_ptr, ev, o });
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            if (track_busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+            c->pending_reads.push_back({ buf, len, ov_target, ev, o, tt_issuer(), !nt, track_busy });
             pthread_mutex_unlock(&c->mu);
             return (NTSTATUS)0x00000103; /* STATUS_PENDING */
         }
         int64_t to = c->read_timeout;
-        if (to == -1 || to == INT64_MIN) {
-            while (c->msgs.empty() && c->server_alive)
-                pthread_cond_wait(&c->cv, &c->mu);
-        } else if (to != 0) {
-            uint64_t mag_100ns = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
-            uint64_t add_sec = mag_100ns / 10000000ull;
-            uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
-            struct timespec dl;
-            clock_gettime(CLOCK_MONOTONIC, &dl);
-            uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
-            add_sec += total_ns / 1000000000ull;
-            uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
-            if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
-                while (c->msgs.empty() && c->server_alive)
+        mailslot_sync_wait sw = { tt_issuer(), false };
+        if (to != 0 && c->server_alive) {
+            c->sync_waits.push_back(&sw);
+            if (to == -1 || to == INT64_MIN) {
+                while (c->msgs.empty() && c->server_alive && !sw.cancelled)
                     pthread_cond_wait(&c->cv, &c->mu);
             } else {
-                dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
-                dl.tv_nsec = (long)(total_ns % 1000000000ull);
-                while (c->msgs.empty() && c->server_alive) {
-                    int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
-                    if (rc != 0 && rc != EINTR) break;
+                uint64_t mag_100ns = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
+                uint64_t add_sec = mag_100ns / 10000000ull;
+                uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
+                struct timespec dl;
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+                uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
+                add_sec += total_ns / 1000000000ull;
+                uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
+                if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
+                    while (c->msgs.empty() && c->server_alive && !sw.cancelled)
+                        pthread_cond_wait(&c->cv, &c->mu);
+                } else {
+                    dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
+                    dl.tv_nsec = (long)(total_ns % 1000000000ull);
+                    while (c->msgs.empty() && c->server_alive && !sw.cancelled) {
+                        int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
+                        if (rc != 0 && rc != EINTR) break;
+                    }
                 }
             }
+            for (size_t i = 0; i < c->sync_waits.size(); i++) {
+                if (c->sync_waits[i] == &sw) { c->sync_waits.erase(c->sync_waits.begin() + (long)i); break; }
+            }
+        }
+        if (sw.cancelled || !c->server_alive) {
+            pthread_mutex_unlock(&c->mu);
+            return (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
         }
     }
     if (c->msgs.empty()) {
@@ -2132,10 +2281,8 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
     if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
     if (done) *done = (DWORD)msg.size();
     if (nt && iosb_ptr) {
-        mailslot_iosb io = {};
-        io.Status = 0;
-        io.Information = (ULONG_PTR)msg.size();
-        memcpy(iosb_ptr, &io, sizeof io);
+        tt_ov_store(iosb_ptr, 0, (ULONG_PTR)msg.size());
+        tt_ov_wake_if_needed(iosb_ptr);
         if (ev) tt_event_set(ev);
     }
     return 0;
@@ -2163,7 +2310,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         if (!buf || !tt_mem_readable(buf, len)) return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
         payload.assign((const BYTE *)buf, (const BYTE *)buf + len);
     }
-    struct done_read { mailslot_pending pr; bool delivered; bool pinned_slot; };
+    struct done_read { mailslot_pending pr; bool delivered; };
     std::vector<done_read> completed;
     bool delivered = false;
     pthread_mutex_lock(&c->mu);
@@ -2175,13 +2322,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         mailslot_pending pr = c->pending_reads.front();
         c->pending_reads.pop_front();
         bool fit = len <= pr.len;
-        bool pinned = false;
-        if (pr.slot_obj) {
-            int r = __atomic_load_n(&pr.slot_obj->refs, __ATOMIC_RELAXED);
-            while (r > 0 && !__atomic_compare_exchange_n(&pr.slot_obj->refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-            pinned = (r > 0);
-        }
-        completed.push_back({ pr, fit, pinned });
+        completed.push_back({ pr, fit });
         if (fit) { delivered = true; break; }
     }
     if (!delivered) {
@@ -2192,29 +2333,16 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
     for (auto &dr : completed) {
         NTSTATUS pst = dr.delivered ? 0 : (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */;
         ULONG_PTR pinfo = dr.delivered ? len : 0;
-        if (dr.delivered && len && dr.pr.buf && tt_mem_writable(dr.pr.buf, len))
-            memcpy(dr.pr.buf, payload.data(), len);
-        if (dr.pr.iosb && tt_mem_writable(dr.pr.iosb, sizeof(mailslot_iosb))) {
-            mailslot_iosb pio = {};
-            pio.Status = pst;
-            pio.Information = pinfo;
-            memcpy(dr.pr.iosb, &pio, sizeof pio);
+        if (dr.delivered && len && (!dr.pr.buf || !tt_poke_copy(dr.pr.buf, payload.data(), len))) {
+            pst = (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+            pinfo = 0;
         }
-        if (dr.pinned_slot) {
-            tt_obj_lock(dr.pr.slot_obj);
-            if (__atomic_sub_fetch(&dr.pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
-                tt_obj_wake_locked(dr.pr.slot_obj);
-            tt_obj_unlock(dr.pr.slot_obj);
-            tt_object_release(dr.pr.slot_obj);
-        }
-        if (dr.pr.ev) { tt_event_set(dr.pr.ev); tt_object_release(dr.pr.ev); }
+        mailslot_complete_pending(dr.pr, pst, pinfo);
     }
     if (done) *done = len;
     if (nt && iosb_ptr) {
-        mailslot_iosb io = {};
-        io.Status = 0;
-        io.Information = (ULONG_PTR)len;
-        memcpy(iosb_ptr, &io, sizeof io);
+        tt_ov_store(iosb_ptr, 0, (ULONG_PTR)len);
+        tt_ov_wake_if_needed(iosb_ptr);
         if (ev) tt_event_set(ev);
     }
     return 0;
@@ -2230,6 +2358,8 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
     case 0xC0000011u: return 38; /* ERROR_HANDLE_EOF */
     case 0xC00000E8u: return 1784; /* ERROR_INVALID_USER_BUFFER */
+    case 0xC0000120u: return 995; /* ERROR_OPERATION_ABORTED */
+    case 0xC0000005u: return 998; /* ERROR_NOACCESS */
     default: return ERROR_INVALID_FUNCTION;
     }
 }
@@ -2243,10 +2373,20 @@ bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void
     if (!mh) return false;
     if (ov) tt_overlapped_start(ov);
     DWORD got = 0;
-    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, &got, false, nullptr, nullptr);
+    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, &got, false, nullptr, nullptr, ov);
     mailslot_core_release(c);
-    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, st == 0 ? got : 0, st == 0);
-    if (st == 0) { if (nread) *nread = got; *ok_out = TRUE; return true; }
+    if (st == (NTSTATUS)0x00000103) {
+        if (nread) *nread = 0;
+        tt_set_last_error(997 /* ERROR_IO_PENDING */);
+        *ok_out = FALSE;
+        return true;
+    }
+    if (st == 0) {
+        if (ov) tt_overlapped_complete(o, ov, 0, got, true);
+        if (nread) *nread = got;
+        *ok_out = TRUE;
+        return true;
+    }
     if (nread) *nread = 0;
     tt_set_last_error(mailslot_nt_to_win32(st));
     *ok_out = FALSE;
@@ -2262,8 +2402,12 @@ bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *writ
     DWORD sent = 0;
     NTSTATUS st = mailslot_write_core(mh, c, buf, n, &sent, false, nullptr, nullptr);
     mailslot_core_release(c);
-    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, st == 0 ? sent : 0, st == 0);
-    if (st == 0) { if (written) *written = sent; *ok_out = TRUE; return true; }
+    if (st == 0) {
+        if (ov) tt_overlapped_complete(o, ov, 0, sent, true);
+        if (written) *written = sent;
+        *ok_out = TRUE;
+        return true;
+    }
     if (written) *written = 0;
     tt_set_last_error(mailslot_nt_to_win32(st));
     *ok_out = FALSE;

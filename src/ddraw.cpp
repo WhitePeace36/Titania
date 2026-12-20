@@ -1133,11 +1133,13 @@ std::vector<Mode> mode_list()
  * object sees it; user32 reports it, colour depth included, to this process only) */
 struct { bool set; DWORD w, h, bpp, rate; } g_mode;
 ULONG g_disp_uniq = 0;
+int g_applying_mode = 0;
 extern std::vector<DirectDraw *> g_ddraws;
 void lose_all_surfaces();
 /* detect an external ChangeDisplaySettings (via GdiEntry13 display uniqueness); returns true if mode changed */
 bool sync_display_mode_locked()
 {
+    if (g_applying_mode > 0) return false;
     w32_load();
     ULONG u = w32.GdiEntry13 ? w32.GdiEntry13() : 0;
     if (!u) return false;
@@ -1163,14 +1165,20 @@ void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
     *w = (DWORD)w32.GetSystemMetrics(0 /* SM_CXSCREEN */); *h = (DWORD)w32.GetSystemMetrics(1 /* SM_CYSCREEN */);
     *bpp = 32;
 }
-bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: the native mode) */
+bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: the native mode); call OUTSIDE g_lock */
 {
     DEVMODEW_ dm = {};
     dm.dmSize = sizeof dm;
     dm.dmFields = 0x40000 | 0x80000 | 0x100000;   /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
     dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmBitsPerPel = bpp;
+    { Guard g; g_applying_mode++; }
     bool ok = w32.ChangeDisplaySettingsExW(nullptr, w ? &dm : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;
-    if (ok && w32.GdiEntry13) g_disp_uniq = w32.GdiEntry13();
+    {
+        ULONG u = (ok && w32.GdiEntry13) ? w32.GdiEntry13() : 0;
+        Guard g;
+        if (ok && u) g_disp_uniq = u;
+        g_applying_mode--;
+    }
     return ok;
 }
 /* drain a queued WM_DISPLAYCHANGE on h (optionally delivering it synchronously) -- call OUTSIDE g_lock */
@@ -1184,24 +1192,6 @@ void deliver_or_drain_display_change(HWND h, bool send_sync, DWORD w, DWORD h_px
     }
     if (send_sync && w32.SendMessageW)
         w32.SendMessageW(h, 0x7E /* WM_DISPLAYCHANGE */, (WPARAM)bpp, (LPARAM)((h_px << 16) | (w & 0xFFFF)));
-}
-/* back to the desktop's mode, if d set the mode; returns true if mode actually changed */
-bool restore_mode(DirectDraw *d, DWORD *out_w = nullptr, DWORD *out_h = nullptr, DWORD *out_bpp = nullptr)
-{
-    if (!d->mode_set) return false;
-    d->mode_set = false;
-    d->mode_suspended = false;
-    DWORD ow, oh, obpp, nw, nh, nbpp;
-    current_mode(d, &ow, &oh, &obpp);
-    g_mode.set = false;
-    apply_mode(0, 0, 0);
-    current_mode(d, &nw, &nh, &nbpp);
-    if (out_w) *out_w = nw;
-    if (out_h) *out_h = nh;
-    if (out_bpp) *out_bpp = nbpp;
-    bool changed = (ow != nw || oh != nh || obpp != nbpp);
-    if (changed) lose_all_surfaces();   /* only a real change (the native mode set: none) */
-    return changed;
 }
 
 /* exclusive mode window subclassing & sizing (Windows 11 parity):
@@ -1301,13 +1291,13 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         if (dd->mode_set && !dd->mode_suspended) {
                             dd->mode_suspended = true;
                             g_mode.set = false;
-                            apply_mode(0, 0, 0);
-                            current_mode(dd, &dw, &dh, &dbpp);
+                            dw = native_w(); dh = native_h(); dbpp = 32;
                             restore_now = true;
                         }
                     }
                 }
                 if (restore_now) {
+                    apply_mode(0, 0, 0);
                     if (w32.SetWindowPos) w32.SetWindowPos(h, nullptr, 0, 0, (int)dw, (int)dh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
                     deliver_or_drain_display_change(h, true, dw, dh, dbpp);
                 }
@@ -1388,7 +1378,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             } else {
                 /* Focus gained: resize to fullscreen (and re-apply suspended mode if any) without forcing topmost */
                 bool do_act = false, reapply = false;
-                DWORD sw = 0, sh = 0, sbpp = 32;
+                DWORD sw = 0, sh = 0, sbpp = 32, srate = 0, apply_w = 0, apply_h = 0, apply_bpp = 0;
                 {
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) {
@@ -1399,9 +1389,10 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             if (dd->mode_set && (dd->mode_suspended || !g_mode.set)) {
                                 dd->mode_suspended = false;
                                 bool native = dd->saved_w == native_w() && dd->saved_h == native_h() && dd->saved_bpp == 32;
-                                apply_mode(native ? 0 : dd->saved_w, native ? 0 : dd->saved_h, dd->saved_bpp);
-                                g_mode = { true, dd->saved_w, dd->saved_h, dd->saved_bpp, dd->saved_rate };
-                                sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp;
+                                apply_w = native ? 0 : dd->saved_w;
+                                apply_h = native ? 0 : dd->saved_h;
+                                apply_bpp = dd->saved_bpp;
+                                sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp; srate = dd->saved_rate;
                                 reapply = true;
                             } else {
                                 current_mode(dd, &sw, &sh, &sbpp);
@@ -1410,9 +1401,16 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
                 if (do_act) {
+                    bool applied = false;
+                    if (reapply) {
+                        applied = apply_mode(apply_w, apply_h, apply_bpp);
+                        Guard g;
+                        if (applied) g_mode = { true, sw, sh, sbpp, srate };
+                        else if (SubclassEntry *e = find_subclass_locked(h)) if (e->dd) e->dd->mode_suspended = true;
+                    }
                     if (w32.SetWindowPos && sw && sh)
                         w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
-                    if (reapply) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
+                    if (applied) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
                 }
@@ -1434,7 +1432,7 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                   ((wp_copy.flags & SWP_SHOWWINDOW_) != 0);
                 if (is_restore) {
                     bool reapply = false;
-                    DWORD sw = 0, sh = 0, sbpp = 32;
+                    DWORD sw = 0, sh = 0, sbpp = 32, srate = 0, apply_w = 0, apply_h = 0, apply_bpp = 0;
                     {
                         Guard g;
                         SubclassEntry *e = find_subclass_locked(h);
@@ -1444,16 +1442,23 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             e->in_focus_change = true;
                             dd->mode_suspended = false;
                             bool native = dd->saved_w == native_w() && dd->saved_h == native_h() && dd->saved_bpp == 32;
-                            apply_mode(native ? 0 : dd->saved_w, native ? 0 : dd->saved_h, dd->saved_bpp);
-                            g_mode = { true, dd->saved_w, dd->saved_h, dd->saved_bpp, dd->saved_rate };
-                            sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp;
+                            apply_w = native ? 0 : dd->saved_w;
+                            apply_h = native ? 0 : dd->saved_h;
+                            apply_bpp = dd->saved_bpp;
+                            sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp; srate = dd->saved_rate;
                             reapply = true;
                         }
                     }
                     if (reapply) {
+                        bool applied = apply_mode(apply_w, apply_h, apply_bpp);
+                        {
+                            Guard g;
+                            if (applied) g_mode = { true, sw, sh, sbpp, srate };
+                            else if (SubclassEntry *e = find_subclass_locked(h)) if (e->dd) e->dd->mode_suspended = true;
+                        }
                         if (w32.SetWindowPos)
                             w32.SetWindowPos(h, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, 0, 0, (int)sw, (int)sh, SWP_NOACTIVATE_);
-                        deliver_or_drain_display_change(h, true, sw, sh, sbpp);
+                        if (applied) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
                         call_orig(0x1C /* WM_ACTIVATEAPP */, 1, 0);
                         if (tt_mem_writable(wp_s, sizeof(*wp_s))) {
                             wp_s->x = 0; wp_s->y = 0; wp_s->cx = (int)sw; wp_s->cy = (int)sh;
@@ -1537,7 +1542,7 @@ static void subclass_remove(DirectDraw *d, HWND h, bool destroying_dd)
 /* A window change decided under g_lock and made after it: SetWindowPos/SendMessage send messages to the window's
  * thread, which may re-enter DirectDraw (a deadlock with g_lock held). */
 struct WinOp {
-    enum Kind { NONE, COVER, UNCOVER, RESIZE_ONLY, DISPLAY_CHANGE } kind = NONE;
+    enum Kind { NONE, COVER, UNCOVER, RESIZE_ONLY, DISPLAY_CHANGE, APPLY_MODE } kind = NONE;
     DirectDraw *dd = nullptr;
     HWND h = nullptr;
     RECT r = {};
@@ -1550,6 +1555,10 @@ struct WinOp {
     void run() const
     {
         if (kind == NONE) return;
+        if (kind == APPLY_MODE) {
+            apply_mode(disp_w, disp_h, disp_bpp);
+            return;
+        }
         if (sub_install && h) subclass_install(dd, h);
         if (kind == COVER && h && w32.IsWindow && w32.IsWindow(h)) {
             if (!no_win_changes) {
@@ -1600,10 +1609,32 @@ struct WinOp {
     }
 };
 struct WinOps {
-    WinOp op[3]; int n = 0;
-    void add(const WinOp &o) { if (o.kind != WinOp::NONE && n < 3) op[n++] = o; }
+    WinOp op[4]; int n = 0;
+    void add(const WinOp &o) { if (o.kind != WinOp::NONE && n < 4) op[n++] = o; }
     void run() const { for (int i = 0; i < n; i++) op[i].run(); }   /* called without g_lock */
 };
+/* back to the desktop's mode, if d set the mode; defers ChangeDisplaySettingsExW outside g_lock via ops */
+bool restore_mode(DirectDraw *d, WinOps *ops, DWORD *out_w = nullptr, DWORD *out_h = nullptr, DWORD *out_bpp = nullptr)
+{
+    if (!d->mode_set) return false;
+    d->mode_set = false;
+    d->mode_suspended = false;
+    DWORD ow, oh, obpp;
+    current_mode(d, &ow, &oh, &obpp);
+    g_mode.set = false;
+    if (ops) {
+        WinOp mo;
+        mo.kind = WinOp::APPLY_MODE;
+        ops->add(mo);
+    }
+    DWORD nw = native_w(), nh = native_h(), nbpp = 32;
+    if (out_w) *out_w = nw;
+    if (out_h) *out_h = nh;
+    if (out_bpp) *out_bpp = nbpp;
+    bool changed = (ow != nw || oh != nh || obpp != nbpp);
+    if (changed) lose_all_surfaces();   /* only a real change (the native mode set: none) */
+    return changed;
+}
 WinOp cover_screen(DirectDraw *d, bool check_activateapp = false)
 {
     WinOp op;
@@ -1869,7 +1900,7 @@ void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
     HDC dev_dc = nullptr;
     {
         Guard g;
-        if (!g_exclusive || g_exclusive == d) restore_mode(d);
+        if (!g_exclusive || g_exclusive == d) restore_mode(d, &ops);
         ops.add(uncover_screen(d, (d->coop & DDSCL_NOWINDOWCHANGES) != 0, true));
         for (auto &e : g_subclasses) if (e.dd == d) e.active = false;
         dev_h = d->device_hwnd; d->device_hwnd = nullptr;
@@ -4275,7 +4306,7 @@ template <class B> HRESULT DDImpl<B>::RestoreDisplayMode()
         prune_dead_exclusive();
         if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
         DWORD nw = 0, nh = 0, nbpp = 32;
-        if (restore_mode(d, &nw, &nh, &nbpp)) {
+        if (restore_mode(d, &ops, &nw, &nh, &nbpp)) {
             if (d->coop & DDSCL_EXCLUSIVE) ops.add(resize_screen(d, d->hwnd, true, nw, nh, nbpp, true));
             else ops.add(notify_display_change(d->hwnd, nw, nh, nbpp));
         }
@@ -4414,7 +4445,7 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
     d->coop = flags;
     if (was_excl && !excl && !d->ddraw1_coop && d->mode_set) {
         DWORD nw = 0, nh = 0, nbpp = 32;
-        if (restore_mode(d, &nw, &nh, &nbpp)) {
+        if (restore_mode(d, &ops, &nw, &nh, &nbpp)) {
             HWND target = h ? h : old_hwnd;
             if (target && !(flags & DDSCL_NOWINDOWCHANGES))
                 ops.add(resize_screen(d, target, true, nw, nh, nbpp, false));
@@ -4425,43 +4456,46 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
     if (excl) { g_exclusive = d; ops.add(cover_screen(d, !was_excl)); }
     return DD_OK;
 }
-HRESULT set_mode_locked(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags, WinOps &ops);
 HRESULT set_display_mode(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags)
 {
     DdPin pin(d);
     WinOps ops;
-    HRESULT hr = set_mode_locked(d, w, h, bpp, rate, flags, ops);
-    ops.run();
-    return hr;
-}
-HRESULT set_mode_locked(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags, WinOps &ops)
-{
-    Guard g;
-    if (!d->initialized) return DDERR_NOTINITIALIZED;
-    if (flags & ~1u /* DDSDM_STANDARDVGAMODE */) return DDERR_INVALIDPARAMS;
-    if (!w || !h || !bpp) return DDERR_INVALIDPARAMS;
-    prune_dead_exclusive();
-    if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
-    if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return DDERR_INVALIDMODE;
-    /* any refresh rate: the mode is emulated, the output keeps its own (a 60 Hz request on a 144 Hz monitor) */
-    bool known = false;
-    for (const Mode &m : mode_list()) known |= m.w == w && m.h == h;
-    if (!known) return DDERR_INVALIDMODE;
-    bool native = w == native_w() && h == native_h() && bpp == 32;
-    DWORD ow, oh, obpp;
-    current_mode(d, &ow, &oh, &obpp);
-    if (!apply_mode(native ? 0 : w, native ? 0 : h, bpp)) return DDERR_INVALIDMODE;
-    g_mode = { true, w, h, bpp, rate };
-    d->mode_set = true;
-    d->mode_suspended = false;
-    d->saved_w = w; d->saved_h = h; d->saved_bpp = bpp; d->saved_rate = rate;
-    if (ow != w || oh != h || obpp != bpp) {
-        lose_all_surfaces();
-        if (d->coop & DDSCL_EXCLUSIVE) ops.add(resize_screen(d, d->hwnd, true, w, h, bpp, true));
-        else ops.add(notify_display_change(d->hwnd, w, h, bpp));
-    } else if (d->coop & DDSCL_EXCLUSIVE) {
-        ops.add(resize_screen(d, d->hwnd, false, w, h, bpp, true));
+    bool native = false;
+    DWORD ow = 0, oh = 0, obpp = 0;
+    {
+        Guard g;
+        if (!d->initialized) return DDERR_NOTINITIALIZED;
+        if (flags & ~1u /* DDSDM_STANDARDVGAMODE */) return DDERR_INVALIDPARAMS;
+        if (!w || !h || !bpp) return DDERR_INVALIDPARAMS;
+        prune_dead_exclusive();
+        if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
+        if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return DDERR_INVALIDMODE;
+        /* any refresh rate: the mode is emulated, the output keeps its own (a 60 Hz request on a 144 Hz monitor) */
+        bool known = false;
+        for (const Mode &m : mode_list()) known |= m.w == w && m.h == h;
+        if (!known) return DDERR_INVALIDMODE;
+        native = w == native_w() && h == native_h() && bpp == 32;
+        current_mode(d, &ow, &oh, &obpp);
     }
+    if (!apply_mode(native ? 0 : w, native ? 0 : h, bpp)) return DDERR_INVALIDMODE;
+    {
+        Guard g;
+        if (!d->initialized) return DDERR_NOTINITIALIZED;
+        prune_dead_exclusive();
+        if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
+        g_mode = { true, w, h, bpp, rate };
+        d->mode_set = true;
+        d->mode_suspended = false;
+        d->saved_w = w; d->saved_h = h; d->saved_bpp = bpp; d->saved_rate = rate;
+        if (ow != w || oh != h || obpp != bpp) {
+            lose_all_surfaces();
+            if (d->coop & DDSCL_EXCLUSIVE) ops.add(resize_screen(d, d->hwnd, true, w, h, bpp, true));
+            else ops.add(notify_display_change(d->hwnd, w, h, bpp));
+        } else if (d->coop & DDSCL_EXCLUSIVE) {
+            ops.add(resize_screen(d, d->hwnd, false, w, h, bpp, true));
+        }
+    }
+    ops.run();
     return DD_OK;
 }
 HRESULT DD1Iface::SetDisplayMode(DWORD w, DWORD h, DWORD bpp) { return set_display_mode(d, w, h, bpp, 0, 0); }

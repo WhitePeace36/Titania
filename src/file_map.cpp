@@ -392,6 +392,14 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (req_sz > img_aligned) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         int ifd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+        if (name && *name) {
+            DWORD err = 0;
+            char *pn = tt_pns_translate(name, &err);
+            if (err) { close(ifd); tt_set_last_error(err); return NULL; }
+            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : l.image_size, prot, sa, access, from_cfm);
+            close(ifd);
+            return h;
+        }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         if (!o) { close(ifd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         o->u.mapping.fd = ifd; o->u.mapping.size = req_sz ? req_sz : l.image_size; o->u.mapping.prot = prot;
@@ -495,34 +503,40 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
 {
     return create_file_mapping_u8(file, sa, prot, hi, lo, name, prot_to_section_access(prot), true);
 }
-static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
+static HANDLE open_section_u8(DWORD raw_access, bool inherit, LPCSTR name)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD err = 0;
     char *pn = tt_pns_translate(name, &err);
     if (err) { tt_set_last_error(err); return NULL; }
     const char *nm = pn ? pn : name;
-    HANDLE h;
-    if (tt_object *ex = tt_named_lookup(nm)) {   /* ours: the same object (another type: ERROR_INVALID_HANDLE) */
+    tt_object *o = tt_named_lookup(nm);
+    if (o) {
         free(pn);
-        if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        h = tt_handle_alloc_access(ex, tracked_access);   /* (takes the reference; no access=0 publish window) */
-        if (!h) tt_object_release(ex);
+        if (o->type != TT_OBJ_MAPPING) { tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     } else {
         tt_named_sec s;
         if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
-        tt_object *o = section_object(s, s.prot, pn ? pn : strdup(name));
-        h = o ? tt_handle_alloc_access(o, tracked_access) : NULL;
-        if (!h && o) tt_object_release(o);
+        o = section_object(s, s.prot, pn ? pn : strdup(name));
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     }
-    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!raw_access) { tt_object_release(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, raw_access, false, &granted_sd)) {
+        tt_object_release(o);
+        tt_set_last_error(se);
+        return NULL;
+    }
+    DWORD tracked = ((raw_access & 0x02000000u) && granted_sd ? granted_sd : (tt_section_access(raw_access) | (raw_access & 0x01000000u))) | TT_ACCESS_TRACKED_;
+    HANDLE h = tt_handle_alloc_access(o, tracked);   /* (takes the reference; no access=0 publish window) */
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
 {
-    DWORD tracked = tt_section_access(file_map_to_section_access(access)) | TT_ACCESS_TRACKED_;
-    return open_section_u8(tracked, inherit != 0, name);
+    return open_section_u8(file_map_to_section_access(access), inherit != 0, name);
 }
 /* Internal section creation/open with atomic tracked access rights (ntdll_vm.cpp: NtCreateSection{,Ex},
  * NtOpenSection, CreateFileMapping2). Sets tracked access before handle table publication (B7). */
@@ -538,8 +552,7 @@ HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DW
 HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
 {
     char *u = name ? tt_w2u(name, -1) : NULL;
-    DWORD tracked = tt_section_access(access) | TT_ACCESS_TRACKED_;
-    HANDLE h = open_section_u8(tracked, inherit, u);
+    HANDLE h = open_section_u8(access, inherit, u);
     free(u);
     return h;
 }

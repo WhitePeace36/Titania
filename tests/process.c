@@ -3685,12 +3685,11 @@ static void test_dup_null_target(void)
     CHECK(ev && !DuplicateHandle(self_p, ev, (HANDLE)0xdead0, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);
     CHECK(!GetHandleInformation(ev, &info) && GetLastError() == ERROR_INVALID_HANDLE);
-    HANDLE rw = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL), ro = NULL, w2 = (HANDLE)0x1234;
-    CHECK(rw && DuplicateHandle(self_p, rw, self_p, &ro, FILE_MAP_READ, FALSE, 0));
+    HANDLE ro = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL), w2 = (HANDLE)0x1234;
+    CHECK(ro != INVALID_HANDLE_VALUE);
     SetLastError(0);
-    CHECK(!DuplicateHandle(self_p, ro, self_p, &w2, FILE_MAP_WRITE, FALSE, DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_ACCESS_DENIED && !w2);
+    CHECK(!DuplicateHandle(self_p, ro, self_p, &w2, GENERIC_WRITE, FALSE, DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_ACCESS_DENIED && !w2);
     CHECK(!GetHandleInformation(ro, &info));
-    CloseHandle(rw);
     /* an invalid source still fails */
     SetLastError(0);
     CHECK(!DuplicateHandle(self_p, (HANDLE)0xdead0, self_p, NULL, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_INVALID_HANDLE);
@@ -5507,20 +5506,18 @@ int wmain(int argc, wchar_t **argv)
         CloseHandle(job);
     }
 
-    /* bug: pulling a pseudo handle (GetCurrentThread(), GetCurrentProcess()) out of another process
-     * made that process's handle broker look it up on its own native listener thread, which has no
-     * TEB: the 32-bit child crashed (the 64-bit one saw a plain invalid value). Pseudo handles name the
-     * caller's own thread and process whatever the source process is (Windows, Wine's server) */
+    /* Win11 ObDuplicateObject: pseudo handles (-1, -2) are not valid in another process's handle table
+     * (no remote pseudo-handle hijack), and the remote broker rejects them cleanly without crashing. */
     {
         CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
-        HANDLE h = NULL;
-        CHECK(DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-2, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
-        CHECK(h && GetThreadId(h) == GetCurrentThreadId());
-        if (h) CloseHandle(h);
-        h = NULL;
-        CHECK(DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-1, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
-        CHECK(h && GetProcessId(h) == GetCurrentProcessId());
-        if (h) CloseHandle(h);
+        HANDLE h = (HANDLE)0x1234;
+        SetLastError(0);
+        CHECK(!DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-2, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+              GetLastError() == ERROR_INVALID_HANDLE && !h);
+        h = (HANDLE)0x1234;
+        SetLastError(0);
+        CHECK(!DuplicateHandle(pi.hProcess, (HANDLE)(LONG_PTR)-1, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+              GetLastError() == ERROR_INVALID_HANDLE && !h);
         CHECK(WaitForSingleObject(pi.hProcess, 300) == WAIT_TIMEOUT);   /* still running */
         CHECK(TerminateProcess(pi.hProcess, 1));
         WaitForSingleObject(pi.hProcess, 20000);

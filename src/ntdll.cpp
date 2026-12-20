@@ -888,6 +888,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (!oac.RootDirectory && istarts(oac.name, "\\Device\\Afd") && (oac.name.size() == 11 || oac.name[11] == u'\\')) {
             HANDLE h = tt_afd_open((oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
             if (!h) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+            if (tt::Ref ao = tt::handle(h, TT_OBJ_FILE)) {
+                ao->u.file.overlapped = (opts & 0x30u) == 0;
+                if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) tt_file_set_mode_extra(ao.get(), 0x10u);
+            }
             memcpy(out, &h, sizeof h);
             io->Information = 0;
             return io->Status = ST_SUCCESS;
@@ -5993,8 +5997,6 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     } else if (dst || !(opts & 1 /* DUPLICATE_CLOSE_SOURCE */)) {
         return ST_INVALID_PARAMETER;
     }
-    if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */) && (access & 0x0DE00000u))
-        return ST_ACCESS_DENIED;
     DWORD saved = tt_get_last_error();
     HANDLE tmp = NULL;
     bool ok = tt_duplicate_handle_internal(sp, src, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts);

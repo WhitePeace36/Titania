@@ -412,28 +412,31 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
         if (!tk) return 0;
         token_unref(tk);
     }
+    const GENERIC_MAPPING_ *m = object_mapping(o);
+    DWORD valid = m->GenericAll;
+    if (o->type == TT_OBJ_MAPPING || o->type == TT_OBJ_KEY ||
+        (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K'))
+        valid |= 0x00100000u;   /* SYNCHRONIZE is in Win11 ValidAccessMask */
+    if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
+    DWORD eff = desired & 0x001FFFFFu;
+    if (desired & 0x80000000u) eff |= m->GenericRead;
+    if (desired & 0x40000000u) eff |= m->GenericWrite;
+    if (desired & 0x20000000u) eff |= m->GenericExecute;
+    if (desired & 0x10000000u) eff |= m->GenericAll;
+    if (eff & ~valid) return ERROR_ACCESS_DENIED;
     std::vector<BYTE> st = kobj_read_sd(o);
     if (st.empty()) {
-        const GENERIC_MAPPING_ *m = object_mapping(o);
-        if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
-        DWORD eff = desired & 0x001FFFFFu;
-        if (desired & 0x80000000u) eff |= m->GenericRead;
-        if (desired & 0x40000000u) eff |= m->GenericWrite;
-        if (desired & 0x20000000u) eff |= m->GenericExecute;
-        if (desired & 0x10000000u) eff |= m->GenericAll;
         if (desired & 0x02000000u) {
-            if (eff & ~m->GenericAll) return ERROR_ACCESS_DENIED;
-            if (granted_out) *granted_out = m->GenericAll;
+            if (granted_out) *granted_out = m->GenericAll | eff | (desired & 0x01000000u);
             return 0;
         }
-        if (eff & ~m->GenericAll) return ERROR_ACCESS_DENIED;
-        if (granted_out) *granted_out = eff;
+        if (granted_out) *granted_out = eff | (desired & 0x01000000u);
         return 0;
     }
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return 0;
     DWORD granted = 0;
-    DWORD e = object_access((const SD_ *)st.data(), desired, object_mapping(o), &granted);
+    DWORD e = object_access((const SD_ *)st.data(), desired, m, &granted);
     if (!e && granted_out) *granted_out = granted;
     return e;
 }

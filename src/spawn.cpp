@@ -257,6 +257,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     switch (o->type) {
     case TT_OBJ_FILE: {
         e->flags = (o->u.file.overlapped ? 1 : 0) | (o->u.file.append ? 2 : 0);
+        e->a = o->u.file.access;
         extern bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags);
         if (o->u.file.pipe) {   /* named pipe end: a waiting server instance passes its listening socket */
             uint32_t pflags = 0;
@@ -267,6 +268,10 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         }
         src = o->u.file.fd;
         e->flags |= (uint32_t)o->u.file.link << 16;   /* the receiver's deletes and renames act on the link too */
+        if (o->u.file.is_dir) e->flags |= (1u << 18);
+        if (o->u.file.unbuffered) e->flags |= (1u << 19);
+        if (o->u.file.delete_on_close) e->flags |= (1u << 20);
+        if (o->u.file.posix_delete) e->flags |= (1u << 21);
         { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
@@ -460,13 +465,19 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (e->flags & 16) {   /* named pipe end */
             extern tt_object *tt_pipe_inherited(int fd, const char *path, uint32_t flags, bool overlapped);
             o = tt_pipe_inherited(fd, path, e->flags, e->flags & 1);
+            if (o) o->u.file.access = (DWORD)e->a ? (DWORD)e->a : (e->pad & ~0x00800000u);
             break;
         }
         o = tt_object_new(TT_OBJ_FILE);
         if (!o) break;   /* (the fd closes below) */
         o->u.file.fd = fd;
+        o->u.file.access = (DWORD)e->a ? (DWORD)e->a : (e->pad & ~0x00800000u);
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
+        o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
+        o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
+        o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;
+        o->u.file.posix_delete = (e->flags & (1u << 21)) != 0;
         if (path) o->u.file.path = strdup(path);
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
         break;
@@ -509,7 +520,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             break;
         }
         if (e->flags & 1u) {
-            /* Already-exited process handle: preserve signaled state, exit code, ppid, and WOW64 bit */
+            /* Already-exited process handle: preserve signaled state, exit code, ppid, host, image, and WOW64 bit */
             o = process_object(pid);
             if (!o) break;
             o->u.process.ppid = ppid;
@@ -517,6 +528,8 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.status = status;
             o->u.process.exited = true;
             o->u.process.wow64 = wow64;
+            o->u.process.host = (e->flags & 8u) != 0;
+            if (path && *path) o->u.process.image = strdup(path);
             process_object_list(o);
             break;
         }
@@ -2798,7 +2811,10 @@ uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 enum { JOB_MSG_ACTIVE_PROCESS_LIMIT = 3, JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
 void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)pid, 0, msg); }
-extern "C" void tt_job_iorate_destroy(const void *job_data);
+extern "C" {
+void tt_job_iorate_destroy(const void *job_data);
+void tt_win32u_job_destroyed(const void *job_data);
+}
 void job_destroy(void *p)
 {
     job *j = (job *)p;
@@ -2815,6 +2831,7 @@ void job_destroy(void *p)
         tt_object_release(o);
     }
     tt_job_iorate_destroy(j);
+    tt_win32u_job_destroyed(j);
     delete j;
 }
 }
@@ -2867,6 +2884,7 @@ static void jobs_process_exited(tt_object *o, DWORD code)
 /* The job calls work on NTSTATUS (ntdll's Nt*JobObject); kernel32's are thin wrappers. Named jobs
  * live in this process's namespace index (tt_named_register): CreateJobObject/OpenJobObject of a
  * name find them in this process, not in other processes. */
+extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
 namespace {
 constexpr NTSTATUS J_SUCCESS = 0, J_MORE_ENTRIES = 0x105, J_PROCESS_NOT_IN_JOB = 0x123, J_PROCESS_IN_JOB = 0x124,
     J_OBJECT_NAME_EXISTS = 0x40000000, J_GUARD_PAGE_VIOLATION = (NTSTATUS)0x80000001,
@@ -2881,7 +2899,7 @@ constexpr DWORD JOB_ACCESS_ASSIGN_PROCESS = 0x0001u,
     JOB_ACCESS_QUERY = 0x0004u,
     JOB_ACCESS_TERMINATE = 0x0008u,
     JOB_ACCESS_SET_SECURITY_ATTRIBUTES = 0x0010u,
-    JOB_ACCESS_ALL = 0x001F001Fu,
+    JOB_ACCESS_ALL = 0x001F003Fu,
     JOB_ACCESS_TRACKED = 0x00800000u;
 struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
@@ -3026,16 +3044,32 @@ NTSTATUS job_ref(HANDLE h, tt::Ref &ref, job **j)
     *j = (job *)ref->u.custom.data;
     return J_SUCCESS;
 }
-HANDLE job_handle(tt_object *o, bool inherit, DWORD access)
+NTSTATUS job_sec_err_nt(DWORD e)
 {
-    HANDLE h = tt_handle_alloc_access(o, map_job_access(access));
+    switch (e) {
+    case ERROR_ACCESS_DENIED: return J_ACCESS_DENIED;
+    case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061u;
+    case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079u;
+    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077u;
+    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058u;
+    case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005Au;
+    case ERROR_NOT_ENOUGH_MEMORY: return J_NO_MEMORY;
+    default: return J_INVALID_PARAMETER;
+    }
+}
+HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_override = 0)
+{
+    HANDLE h = tt_handle_alloc_access(o, tracked_override ? tracked_override : (map_job_access(access) | (access & 0x01000000u)));
     if (h && inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 /* name: UTF-8, NULL for an unnamed job; openif: an existing job of that name is opened
  * (OBJECT_NAME_EXISTS), else that is a collision */
-NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif, DWORD access)
+NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit, bool openif, DWORD access)
 {
+    if (sa) {
+        if (DWORD se = tt_sa_check(sa)) return job_sec_err_nt(se);
+    }
     if (name && !*name) name = NULL;
     DWORD err = 0;
     char *cn = name ? tt_pns_translate(name, &err) : NULL;   /* the key every named object has ("Local\\x" is "x") */
@@ -3046,6 +3080,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif, DW
     job *j = new job();
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
+    tt_object_created(o, sa);
     if (name) {
         o->name = cn ? cn : strdup(name);
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
@@ -3054,7 +3089,13 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif, DW
             if (!openif) { tt_object_release(ex); return J_OBJECT_NAME_COLLISION; }
             DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
             if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(ex); return J_ACCESS_DENIED; }
-            HANDLE h = job_handle(ex, inherit, access);
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(ex, access, false, &granted_sd)) {
+                tt_object_release(ex);
+                return job_sec_err_nt(se);
+            }
+            DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | JOB_ACCESS_TRACKED) : 0;
+            HANDLE h = job_handle(ex, inherit, access, tracked);
             if (!h) { tt_object_release(ex); return J_NO_MEMORY; }
             *out = h;
             return J_OBJECT_NAME_EXISTS;
@@ -3076,7 +3117,13 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     if (!is_job(o)) { tt_object_release(o); return J_OBJECT_TYPE_MISMATCH; }
     DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
     if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(o); return J_ACCESS_DENIED; }
-    HANDLE h = job_handle(o, inherit, access);
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, access, false, &granted_sd)) {
+        tt_object_release(o);
+        return job_sec_err_nt(se);
+    }
+    DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | JOB_ACCESS_TRACKED) : 0;
+    HANDLE h = job_handle(o, inherit, access, tracked);
     if (!h) { tt_object_release(o); return J_NO_MEMORY; }
     *out = h;
     return J_SUCCESS;
@@ -3639,6 +3686,10 @@ DWORD job_error(NTSTATUS st)
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
     case (NTSTATUS)0xC00000BBu /* STATUS_NOT_SUPPORTED */: return 50;   /* ERROR_NOT_SUPPORTED */
     case (NTSTATUS)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */: return 1314;   /* ERROR_PRIVILEGE_NOT_HELD */
+    case (NTSTATUS)0xC0000079u /* STATUS_INVALID_SECURITY_DESCR */: return 1338;
+    case (NTSTATUS)0xC0000077u /* STATUS_INVALID_ACL */: return 1336;
+    case (NTSTATUS)0xC0000058u /* STATUS_UNKNOWN_REVISION */: return 1305;
+    case (NTSTATUS)0xC000005Au /* STATUS_INVALID_OWNER */: return 1307;
     default: return ERROR_INVALID_PARAMETER;
     }
 }
@@ -3663,7 +3714,7 @@ static HANDLE create_job(void *sa, const WCHAR *name)
 {
     tt::U8 n(name);
     HANDLE h = NULL;
-    NTSTATUS st = job_create(&h, n, tt_sa_inherit(sa), true, JOB_ACCESS_ALL);
+    NTSTATUS st = job_create(&h, n, sa, tt_sa_inherit(sa), true, JOB_ACCESS_ALL);
     if (st == J_OBJECT_NAME_EXISTS) { tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
     if (st) { tt_set_last_error(job_error(st)); return NULL; }
     tt_set_last_error(0);
@@ -3876,8 +3927,10 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
         if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, false)) return st;
     }
     tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
+    bool inherit = poa.present && (poa.local_oa.Attributes & J_OBJ_INHERIT);
+    struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, poa.present ? poa.local_oa.SecurityDescriptor : NULL, inherit ? TRUE : FALSE };
     HANDLE h = NULL;
-    NTSTATUS st = job_create(&h, name, poa.present && (poa.local_oa.Attributes & J_OBJ_INHERIT),
+    NTSTATUS st = job_create(&h, name, sa.sd ? &sa : NULL, inherit,
                              poa.present && (poa.local_oa.Attributes & J_OBJ_OPENIF), access);
     if (st == J_SUCCESS || st == J_OBJECT_NAME_EXISTS) memcpy(out, &h, sizeof h);
     return st;

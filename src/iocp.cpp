@@ -809,11 +809,16 @@ static WINAPI TT_NOSP BOOL tt_PostQueuedCompletionStatus(HANDLE h, DWORD bytes, 
 }
 static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 {
+    extern void tt_pipe_transfer_pends(tt_object *o);
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
-    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    __atomic_or_fetch(&o->port_flags, flags, __ATOMIC_RELEASE);
+    if (flags) __atomic_or_fetch(&o->port_flags, flags, __ATOMIC_RELEASE);
+    if (flags & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) {
+        __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+        if (o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_pends(o.get());
+    }
     return TRUE;
 }
 
@@ -1101,8 +1106,10 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 if (apc) complete_pending(&probe, status, bytes);
                 else tt_overlapped_complete(o, ov, status, bytes, false);
                 transfer_done(o, skip_pipe_done);
+                /* ReadFileEx/WriteFileEx: completion APC was queued above, so return TRUE (1) to avoid caller UAF */
+                if (apc) return 1;
                 /* Win11: on a handle bound to a port the warning is the packet's alone, the call says ERROR_IO_PENDING */
-                if (!apc && o->port) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
+                if (o->port) { set_err(997 /* ERROR_IO_PENDING */); return -1; }
                 set_err(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
@@ -1286,6 +1293,10 @@ extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
 extern bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only);   /* comm.cpp */
 extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file_lock.cpp: waiting LockFileEx */
 extern bool tt_pipe_cancel_conn(tt_object *o, void *ov, tt_thread *only, DWORD status);   /* pipe.cpp */
+extern bool tt_mailslot_any(void);                                       /* kernel32_p3_ext.cpp */
+extern bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only);
+extern void tt_mailslot_last_close(tt_object *o);
+extern bool tt_mailslot_cancel_sync(uint64_t serial);
 /* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
 static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
 {
@@ -1342,6 +1353,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->u.file.hid && tt_hid_cancel(o, ov, only, true)) any = true;   /* (as xusb) */
     if (o->u.file.xusb && tt_xusb_cancel(o, ov, only, true)) any = true;   /* CancelIoEx(h, NULL) ends synchronous waits too */
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
+    if (o->u.file.fd < 0 && tt_mailslot_any() && tt_mailslot_cancel(o, ov, only)) any = true;
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
 }
@@ -1374,6 +1386,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
     if (o->u.file.xusb) tt_xusb_cancel(o, NULL);
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
+    if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_last_close(o);
     tt_flocks_cancel(o, NULL, NULL);
 }
 static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
@@ -1391,7 +1404,7 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
     static void *s_ntcioex;
     if (void *fn = tt_ntdll_hooked(&s_ntcioex, "NtCancelIoFileEx")) return cancel_io_via_nt(fn, h, ov, true);
     tt::Ref o = tt::handle(h, 0);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool any = false;
     if (ov) {
         tt_nt_req *pins[32];
@@ -1417,7 +1430,7 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     static void *s_ntcio;
     if (void *fn = tt_ntdll_hooked(&s_ntcio, "NtCancelIoFile")) return cancel_io_via_nt(fn, h, nullptr, false);
     tt::Ref o = tt::handle(h, 0);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
 }
@@ -1634,6 +1647,7 @@ static NTSTATUS cancel_sync(HANDLE th, void *iosb)
     if (!iosb) {
         extern bool tt_dirwatch_cancel_sync(uint64_t serial);   /* dirwatch.cpp: synchronous ReadDirectoryChangesW */
         any |= tt_xusb_cancel_sync(serial); any |= tt_hid_cancel_sync(serial); any |= tt_dirwatch_cancel_sync(serial);
+        if (tt_mailslot_any()) any |= tt_mailslot_cancel_sync(serial);
     }
     return any ? 0 : (NTSTATUS)0xC0000225;
 }
@@ -1720,6 +1734,7 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
         qpc_target = q0 + (uint64_t)ms * 10000ull;
         have_qpc = qpc_target >= q0;
     }
+    if (tt_wait_single((HANDLE)(LONG_PTR)-2 /* this thread */, 0, true) == WAIT_IO_COMPLETION) return true;
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (tt_wait_single((HANDLE)(LONG_PTR)-2 /* this thread */, 0, true) == WAIT_IO_COMPLETION) return true;
@@ -2011,41 +2026,72 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = iocp_norm_name(name_u16, ci);
+        tt::Ref existing;
+        {
+            tt::ScopedLock l(iocp_name_lock);
+            auto &v = named_iocps();
+            for (const auto &e : v) {
+                if (iocp_norm_name(e.name, ci) == key) {
+                    if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
+                    if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
+                        return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+                    if (!tt_object_try_ref(e.obj)) continue;
+                    existing = tt::Ref(e.obj);
+                    break;
+                }
+            }
+        }
+        if (existing) {
+            if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+            extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
+                return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
+            DWORD tracked = ((access & 0x02000000u) && granted_sd ? granted_sd : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
+            HANDLE h = tt_handle_alloc_access(existing.get(), tracked);
+            if (!h) return (LONG)0xC0000017;
+            existing.release();
+            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+            memcpy(out, &h, sizeof h);
+            return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
+        }
+        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
+        if (sa.sd) {
+            if (DWORD se = tt_sa_check(&sa))
+                return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+        }
         tt::ScopedLock l(iocp_name_lock);
         auto &v = named_iocps();
         for (const auto &e : v) {
-            if (iocp_norm_name(e.name, ci) == key) {
-                if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
-                if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
-                    return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
-                if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
-                if (!tt_object_try_ref(e.obj)) continue;
-                HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
-                if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
-                if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-                memcpy(out, &h, sizeof h);
-                return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
-            }
+            if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0)
+                return (LONG)0xC0000035;
         }
         tt_object *o = tt_object_new(TT_OBJ_IOCP);
         if (!o) return (LONG)0xC0000017;
         o->u.iocp.port = new (std::nothrow) port();
         if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
         ((port *)o->u.iocp.port)->obj = o;
+        if (sa.sd) tt_object_created(o, &sa);
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
-        HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
+        HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
         if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
         v.push_back({ std::move(name_u16), o });
         if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
         return 0;
     }
+    struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
+    if (sa.sd) {
+        if (DWORD se = tt_sa_check(&sa))
+            return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+    }
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000017;
     o->u.iocp.port = new (std::nothrow) port();
     if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
     ((port *)o->u.iocp.port)->obj = o;
-    HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
+    if (sa.sd) tt_object_created(o, &sa);
+    HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
@@ -2077,20 +2123,31 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     if (!has_name) return (LONG)0xC000003B;
     bool ci = (oa_copy.Attributes & 0x40) != 0;
     std::u16string key = iocp_norm_name(name_u16, ci);
-    tt::ScopedLock l(iocp_name_lock);
-    for (const auto &e : named_iocps()) {
-        if (iocp_norm_name(e.name, ci) == key) {
-            if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
-            if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
-            if (!tt_object_try_ref(e.obj)) continue;
-            HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
-            if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
-            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-            memcpy(out, &h, sizeof h);
-            return 0;
+    tt::Ref found;
+    {
+        tt::ScopedLock l(iocp_name_lock);
+        for (const auto &e : named_iocps()) {
+            if (iocp_norm_name(e.name, ci) == key) {
+                if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
+                if (!tt_object_try_ref(e.obj)) continue;
+                found = tt::Ref(e.obj);
+                break;
+            }
         }
     }
-    return (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    if (!found) return (LONG)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(found.get(), access, false, &granted_sd))
+        return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
+    DWORD tracked = ((access & 0x02000000u) && granted_sd ? granted_sd : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
+    HANDLE h = tt_handle_alloc_access(found.get(), tracked);
+    if (!h) return (LONG)0xC0000017;
+    found.release();
+    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return 0;
 }
 
 static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)

@@ -1449,7 +1449,7 @@ struct tt_hidh {
     pthread_cond_t c;
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
-    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; };
+    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; };
     std::vector<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
@@ -1468,6 +1468,15 @@ static struct {
 
 static bool has_id(const uint8_t *set, unsigned id) { return set[id / 8] & (1 << (id % 8)); }
 
+static void hid_finish_pend(tt_object *o, const tt_hidh::pend &p, DWORD st, DWORD len)
+{
+    tt_overlapped_complete(o, p.ov, st, len, false);
+    if (p.busy) {
+        tt_obj_lock(o);
+        if (__atomic_sub_fetch(&o->nt_busy, 1, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(o);
+        tt_obj_unlock(o);
+    }
+}
 /* the reader thread (native: no TEB, no Windows calls besides overlapped completion) */
 static void *reader(void *arg)
 {
@@ -1493,9 +1502,9 @@ static void *reader(void *arg)
             h->pending.erase(h->pending.begin());
             pthread_mutex_unlock(&h->m);
             if (tt_poke_copy(p.buf, buf.data(), L))
-                tt_overlapped_complete(h->obj, p.ov, 0, L, false);
+                hid_finish_pend(h->obj, p, 0, L);
             else
-                tt_overlapped_complete(h->obj, p.ov, (DWORD)STATUS_ACCESS_VIOLATION, 0, false);
+                hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
             continue;
         }
         if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
@@ -1511,7 +1520,7 @@ static void *reader(void *arg)
     bool stopping = h->stop;
     pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
-    for (auto &p : left) tt_overlapped_complete(h->obj, p.ov, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0, false);
+    for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
     return NULL;
 }
 
@@ -1647,7 +1656,9 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
-        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer() });
+        bool busy = !tt_is_nt_req(ov) && (((uintptr_t)ov->hEvent & ~(uintptr_t)1) == 0);
+        if (busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer(), busy });
         pthread_mutex_unlock(&h->m);
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
@@ -1660,13 +1671,11 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == &me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
     if (me.cancelled) {
         pthread_mutex_unlock(&h->m);
-        if (ov) tt_overlapped_complete(o, ov, ST_CANCELLED, 0, false);
         tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
         return FALSE;
     }
     if (!h->count) {
         pthread_mutex_unlock(&h->m);
-        if (ov) tt_overlapped_complete(o, ov, ST_NOT_CONNECTED, 0, false);
         tt_set_last_error(1167 /* ERROR_DEVICE_NOT_CONNECTED */);
         return FALSE;
     }
@@ -1695,7 +1704,7 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     if (any) pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
-    for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    for (auto &p : hit) hid_finish_pend(o, p, ST_CANCELLED, 0);
     return any || !hit.empty();
 }
 
@@ -1738,7 +1747,7 @@ void tt_hid_thread_gone(uint64_t thread)
             pthread_mutex_unlock(&h->m);
         }
     }
-    for (auto &p : hit) { tt_overlapped_complete(p.first, p.second.ov, ST_CANCELLED, 0, false); tt_object_release(p.first); }
+    for (auto &p : hit) { hid_finish_pend(p.first, p.second, ST_CANCELLED, 0); tt_object_release(p.first); }
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */

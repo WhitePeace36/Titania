@@ -455,6 +455,18 @@ int64_t advance_tm_vclock_locked(const tt_ktm::KtmGuid &tm_id, bool has_tm, bool
 
 } // namespace
 
+bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM) return false;
+    int k = o->u.custom.kind;
+    void (*d)(void *) = o->u.custom.destroy;
+    if (k == tt_ktm::KIND_TM && d == tt_ktm::tm_destroy) { *out = map_tm_access(access); return true; }
+    if ((k == tt_ktm::KIND_TX && d == tt_ktm::tx_destroy) || (k == tt_ktm::KIND_REGTX && d == tt_ktm::regtx_destroy)) { *out = map_tx_access(access); return true; }
+    if (k == tt_ktm::KIND_RM && d == tt_ktm::rm_destroy) { *out = map_rm_access(access); return true; }
+    if (k == tt_ktm::KIND_EN && d == tt_ktm::enlist_destroy) { *out = map_en_access(access); return true; }
+    return false;
+}
+
 /* ================================================================== tt_ktm shared core */
 
 namespace tt_ktm {

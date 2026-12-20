@@ -5415,9 +5415,11 @@ static void test_topic350_parity(void)
         CHECK(pNtOpenThread(&hnt, THREAD_QUERY_INFORMATION, NULL, (void *)(ULONG_PTR)0x100) == ST_AV);
         CHECK(pNtOpenThread(&hnt, THREAD_QUERY_INFORMATION, (OA *)(ULONG_PTR)0x100, &self_cid) == ST_AV);
 
-        /* 2c. OpenThread(0) & OpenThread(..., TRUE) inherit flag */
-        HANDLE h0 = OpenThread(0, FALSE, mytid);
-        CHECK(h0 != NULL);
+        /* 2c. OpenThread(0) denied (Win11 26100); zero-rights thread handle via DuplicateHandle(..., 0) + inherit flag */
+        SetLastError(0);
+        CHECK(OpenThread(0, FALSE, mytid) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        HANDLE h0 = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h0, 0, FALSE, 0) && h0 != NULL);
         if (h0) {
             memset(obi, 0xFF, sizeof obi);
             CHECK(pNtQueryObject(h0, 0, obi, sizeof obi, NULL) == 0 && obi[1] == 0);

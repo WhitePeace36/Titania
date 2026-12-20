@@ -451,9 +451,10 @@ bool serve(int c, bool need_pidfd)
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
         fd = -1;
         if (!o) { r.status = ERROR_INVALID_HANDLE; break; }
+        if (o->type == TT_OBJ_FILE && m.access) o->u.file.access = m.access & ~0x00800000u;
         HANDLE h = tt_handle_alloc_access(o, m.access);
         if (!h) { tt_object_release(o); r.status = ERROR_NOT_ENOUGH_MEMORY; break; }
-        if (m.flags & 1) tt_handle_set_flags(h, 1, 1);
+        if (m.flags & 3) tt_handle_set_flags(h, 3, (uint8_t)(m.flags & 3));
         r.handle = (uint32_t)(uintptr_t)h;
         break;
     }
@@ -471,6 +472,7 @@ bool serve(int c, bool need_pidfd)
         tt::Ref exp_ref(exp_raw);
         if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock)
             ::tt_sock_mark_shared(exp_ref.get());
+        r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) tt_handle_close_if((HANDLE)(uintptr_t)m.handle, exp_ref.get());
         break;
@@ -1122,7 +1124,7 @@ void tt_hbroker_stop(void)
  * STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
 __thread bool tt_hb_peer_dead;
 /* one of our handles into another process; the new value there, or 0 with *err */
-uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err)
+uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD *err)
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; int fd; std::string path;
@@ -1135,7 +1137,7 @@ uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *
         }
         return 0;
     }
-    m.op = HB_PUT; m.flags = inherit ? 1 : 0; m.access = access ? access : m.e.pad;
+    m.op = HB_PUT; m.flags = hflags & 3u; m.access = access ? access : m.e.pad;
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
     hb_msg r; int rfd; bool dead = false;
     *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &dead);
@@ -1150,8 +1152,12 @@ uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *
     }
     return *err ? 0 : r.handle;
 }
-/* another process's handle as a new object here (with its granted access), or NULL with *err */
-tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err)
+uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err)
+{
+    return tt_hbroker_put_flags(pid, h, access, inherit ? 1u : 0u, err);
+}
+/* another process's handle as a new object here (with its granted access & flags), or NULL with *err */
+tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags)
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_GET; m.handle = handle; m.flags = close_source ? 2 : 0;
@@ -1169,6 +1175,7 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
         return NULL;
     }
     *access = r.e.pad;
+    if (hflags) *hflags = (uint8_t)(r.flags & 3u);
     tt_object *o = tt_object_import(&r.e, fd, r.path[0] ? r.path : NULL);
     if (!o) {
         *err = ERROR_INVALID_HANDLE;

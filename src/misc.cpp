@@ -2291,7 +2291,7 @@ static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { return set_
  * (tt_mic_denied, as access_check in security_access.cpp; mapping: Wine server/process.c, Windows' PsProcessType),
  * so it keeps TERMINATE, QUERY/SET_LIMITED_INFORMATION, SYNCHRONIZE, READ_CONTROL and the standard rights. The target's level is the one we started it with (a child of ours), else what its broker says of
  * itself; asked only when the caller is not the full administrator (tt_access_limited). */
-bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
+static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD gw, DWORD gx)
 {
     if (!tt_access_limited() || pid == getpid()) return true;
     DWORD me = tt_caller_il(), target = 0;
@@ -2301,9 +2301,17 @@ bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
         target = tt_hbroker_vm(pid, TT_VM_IL, 0, 0, 0, 0, 0, &il, NULL) ? 8192u : (DWORD)il;
     }
     if (target <= me) return true;
-    const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE);
+    const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, gr, gw, gx);
     if (max) { *rights = low_ok | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
     return *rights && !(*rights & ~(low_ok | TT_PROCESS_ACCESS_TRACKED));
+}
+bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
+{
+    return open_mic_common(pid, rights, max, TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE);
+}
+bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max)
+{
+    return open_mic_common(pid, rights, max, 0x00020048u, 0x00020437u, 0x00121800u);
 }
 static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
 {

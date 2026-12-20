@@ -1311,6 +1311,16 @@ struct IORING_CAPS_ {
 
 } // namespace
 
+DWORD tt_sysadmin_rw_rights(DWORD a)
+{
+    DWORD g = a & 0x001F0003u;
+    if (a & 0x80000000u) g |= 0x20001u;
+    if (a & 0x40000000u) g |= 0x20002u;
+    if (a & 0x20000000u) g |= 0x20001u;
+    if (a & 0x12000000u) g |= 0x001F0003u;
+    return g ? g : 0x00800000u;
+}
+
 static WINAPI NTSTATUS tt_NtAlertThreadByThreadIdEx(HANDLE tid, void *lock)
 {
     NTSTATUS st = 0;

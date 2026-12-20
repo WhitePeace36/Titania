@@ -341,15 +341,25 @@ void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's refer
 }
 
 void token_destroy(void *p) { token_unref((token *)p); }
-/* token rights: generic ones mapped (TOKEN_READ, TOKEN_WRITE, TOKEN_EXECUTE, TOKEN_ALL_ACCESS) */
+/* token rights: generic ones mapped (Win11 Token GenericMapping & ValidAccessMask 0x001F01FF) */
 DWORD token_access(DWORD a)
 {
-    if (a & 0x02000000 /* MAXIMUM_ALLOWED */) a |= 0xF01FF;
-    if (a & 0x80000000) a |= 0x20008;
-    if (a & 0x40000000) a |= 0x200E0;
-    if (a & 0x20000000) a |= 0x20000;
-    if (a & 0x10000000) a |= 0xF01FF;
-    return a & 0x00FFFFFF & ~0x02000000u;
+    DWORD r = a & 0x001F01FFu;
+    if (a & 0x02000000u /* MAXIMUM_ALLOWED */) r |= 0x000F01FFu;
+    if (a & 0x80000000u) r |= 0x0002001Au;
+    if (a & 0x40000000u) r |= 0x000201E0u;
+    if (a & 0x20000000u) r |= 0x00020005u;
+    if (a & 0x10000000u) r |= 0x000F01FFu;
+    return r;
+}
+DWORD token_open_check(DWORD access)
+{
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;
+    if ((access & 0x001FFFFFu) & ~0x001F01FFu) return ERROR_ACCESS_DENIED;
+    if (!token_access(access) && !(access & 0x01000000u)) return ERROR_ACCESS_DENIED;
+    return 0;
 }
 } // namespace
 DWORD tt_token_rights(DWORD access) { return token_access(access); }   /* DuplicateHandle (sync.cpp) */
@@ -361,7 +371,7 @@ HANDLE token_handle(token *t, DWORD access)
     if (!o) return NULL;   /* out of memory: as a full handle table */
     token_ref(t);
     o->u.custom.kind = 'K'; o->u.custom.destroy = token_destroy; o->u.custom.data = t;
-    DWORD a = token_access(access);
+    DWORD a = token_access(access) | (access & 0x01000000u);
     HANDLE h = tt_handle_alloc_access(o, a ? a : 0x80000000u /* nothing granted (0 would read as unrestricted) */);
     if (!h) tt_object_release(o);
     return h;
@@ -546,8 +556,8 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
          * launcher service checks the token's session before CreateProcessAsUser) */
         if (!owned && tt_process_session(pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; owned = true; }
     }
-    /* no access asked: the token open is refused (Win11 26100), after the process handle checks */
-    if (!access) { if (owned) token_unref(tk); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
+    if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
     *t = token_handle(tk, access);
     if (owned) token_unref(tk);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -588,7 +598,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     } else k = thread_token(thr);
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
-    if (!access) { token_unref(k); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* as OpenProcessToken */
+    if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
     *t = token_handle(k, access);
     token_unref(k);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */

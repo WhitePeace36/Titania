@@ -2687,6 +2687,7 @@ static DWORD map_kmt_nt_access(DWORD a)
     if (a & 0x02000000u) g |= 0x001F0003u; /* MAXIMUM_ALLOWED */
     return g ? g : 0x00800000u;            /* non-zero sentinel only when no rights granted */
 }
+DWORD tt_kmt_nt_rights(DWORD access) { return map_kmt_nt_access(access); }
 
 static bool kmt_prefix_ci(const WCHAR *s, size_t n, const char *lit, size_t *out_len)
 {
