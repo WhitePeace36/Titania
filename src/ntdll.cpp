@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
 #include "util/ascii.h"
@@ -2915,15 +2916,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             return ST_INFO_LENGTH_MISMATCH;
         }
         int64_t tod[6] = {};
-        struct timespec now, up; clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &up);
-        int64_t cur = to_ft(now), boot = cur - (up.tv_sec * 10000000LL + up.tv_nsec / 100);
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+        int64_t cur = to_ft(now), boot = (int64_t)tt_boot_filetime_100ns();
+        if (boot > cur) boot = cur;
         time_t sec = now.tv_sec; struct tm lt; localtime_r(&sec, &lt);
-        int64_t sbias = tt_suspend_bias_ns();
         tod[0] = boot;
         tod[1] = cur;
         tod[2] = -(int64_t)lt.tm_gmtoff * 10000000LL;   /* TimeZoneBias */
         tod[3] = (int64_t)(lt.tm_isdst > 0 ? 2u : 1u);  /* TimeZoneId: DAYLIGHT / STANDARD */
-        tod[5] = sbias > 0 ? sbias / 100 : 0;            /* SleepTimeBias */
+        tod[5] = (int64_t)tt_suspend_bias_100ns();      /* SleepTimeBias */
         if (len) memcpy(b, tod, len);
         if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
@@ -3469,14 +3470,21 @@ ULONG tt_mitigation_flags(int policy)
 /* DEP (0) and the options mask (5) are not policies with flags of their own (ProcessExecuteFlags; kernel32) */
 static bool mitigation_policy_ok(int p) { return p >= 1 && p <= 18 && p != 5; }
 static int64_t proc_start_ft;
-static uint64_t proc_start_boot_100ns, proc_start_mono_100ns;
+static uint64_t proc_start_intr_100ns, proc_start_unb_100ns;
+void tt_ntdll_record_proc_start(void)
+{
+    tt_clock_sample s = tt_clock_sample_now();
+    proc_start_intr_100ns = s.intr;
+    proc_start_unb_100ns = s.unbiased;
+    proc_start_ft = (int64_t)(tt_boot_filetime_100ns() + s.qpc);
+}
 static __attribute__((constructor)) void ntdll_record_proc_start(void)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    proc_start_ft = to_ft(now);
-    proc_start_boot_100ns = tt_boottime_100ns();
-    proc_start_mono_100ns = tt_monotonic_100ns();
+    /* Early fallback before tt_kuser_init() configures suspend/tick test knobs; avoid touching qpc_thread_floor/suspend_bias. */
+    uint64_t b = tt_boottime_100ns();
+    proc_start_intr_100ns = b;
+    proc_start_unb_100ns = b;
+    proc_start_ft = (int64_t)tt_now_ft100();
 }
 /* fields 14 (utime), 15 (stime), 22 (starttime) of /proc/<pid>/stat in 100 ns units; false if gone */
 static bool read_proc_stat_times(DWORD pid, uint64_t *utime, uint64_t *stime, uint64_t *start_boot)
@@ -4117,17 +4125,15 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         uint64_t ut = 0, kt = 0, start_boot = 0, create_ft = 0, exit_ft = 0;
         if (is_self) {
-            if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
-                struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-                uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
-                create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
-            } else {
-                create_ft = (uint64_t)proc_start_ft;
-            }
+            extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+            create_ft = tt_proclist_create_time_ft(pid);
+            if (!create_ft) create_ft = (uint64_t)proc_start_ft;
             struct rusage r;
             if (!getrusage(RUSAGE_SELF, &r)) {
                 ut = (uint64_t)r.ru_utime.tv_sec * 10000000ull + (uint64_t)r.ru_utime.tv_usec * 10ull;
                 kt = (uint64_t)r.ru_stime.tv_sec * 10000000ull + (uint64_t)r.ru_stime.tv_usec * 10ull;
+            } else {
+                read_proc_stat_times(pid, &ut, &kt, nullptr);
             }
         } else {
             tt::Ref po = tt::handle(h, TT_OBJ_PROCESS);
@@ -4136,9 +4142,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (po && tt_spawn_get_times(po.get(), &create_ft, &exit_ft, &kt, &ut)) {
                 /* Process exited: persisted create/exit/cpu times populated above. */
             } else if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
-                struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-                uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
-                create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
+                extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+                create_ft = tt_proclist_create_time_ft(pid);
+                if (!create_ft) create_ft = tt_boot_filetime_100ns() + start_boot;
                 if (po) tt_spawn_note_times(po.get(), create_ft, kt, ut);
             }
         }
@@ -4297,21 +4303,21 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         o.ProcessId = pid;
         o.ProcessStartKey = (1ULL << 48) | (uint64_t)pid;
         if (is_self) {
+            uint64_t boot_ft = tt_boot_filetime_100ns();
             o.CreateTime = (uint64_t)proc_start_ft;
-            o.CreateInterruptTime = proc_start_boot_100ns + tt_tick_offset_100ns;
-            o.CreateUnbiasedInterruptTime = proc_start_mono_100ns + tt_tick_offset_100ns;
-            o.SessionCreateTime = (uint64_t)proc_start_ft > proc_start_boot_100ns ? (uint64_t)proc_start_ft - proc_start_boot_100ns : (uint64_t)proc_start_ft;
+            o.CreateInterruptTime = proc_start_intr_100ns;
+            o.CreateUnbiasedInterruptTime = proc_start_unb_100ns;
+            o.SessionCreateTime = boot_ft <= o.CreateTime ? boot_ft : o.CreateTime;
         } else {
-            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-            uint64_t now_ft = (uint64_t)to_ft(now), now_boot = tt_boottime_100ns(), now_mono = tt_monotonic_100ns();
-            uint64_t boot_ft = now_ft >= now_boot ? now_ft - now_boot : 0;
+            uint64_t boot_ft = tt_boot_filetime_100ns();
             uint64_t start_boot = 0;
             if (read_proc_stat_times(pid, nullptr, nullptr, &start_boot)) {
-                uint64_t susp = now_boot >= now_mono ? now_boot - now_mono : 0;
-                uint64_t start_mono = start_boot >= susp ? start_boot - susp : 0;
+                uint64_t susp = tt_suspend_bias_100ns();
+                uint64_t start_intr = start_boot + tt_tick_offset_100ns;
+                uint64_t start_unb = start_intr >= susp ? start_intr - susp : 0;
                 o.CreateTime = boot_ft + start_boot;
-                o.CreateInterruptTime = start_boot + tt_tick_offset_100ns;
-                o.CreateUnbiasedInterruptTime = start_mono + tt_tick_offset_100ns;
+                o.CreateInterruptTime = start_intr;
+                o.CreateUnbiasedInterruptTime = start_unb;
             }
             o.SessionCreateTime = boot_ft;
         }
@@ -4343,28 +4349,26 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
         bool is_self = self_process(h);
         if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
-        uint64_t now_boot = tt_boottime_100ns(), now_mono = tt_monotonic_100ns();
-        uint64_t now_intr = now_boot + tt_tick_offset_100ns, now_unb = now_mono + tt_tick_offset_100ns;
+        tt_clock_sample s = tt_clock_sample_now();
+        uint64_t now_intr = s.intr, now_unb = s.unbiased;
         PUI o = {};
         o.QueryInterruptTime = now_intr;
         o.QueryUnbiasedTime = now_unb;
         if (is_self) {
-            uint64_t start_intr = proc_start_boot_100ns + tt_tick_offset_100ns;
-            uint64_t start_unb = proc_start_mono_100ns + tt_tick_offset_100ns;
-            o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
-            o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
+            o.TimeSinceCreation = now_intr >= proc_start_intr_100ns ? now_intr - proc_start_intr_100ns : 0;
+            o.Uptime = now_unb >= proc_start_unb_100ns ? now_unb - proc_start_unb_100ns : 0;
         } else {
             uint64_t start_boot = 0;
             if (read_proc_stat_times(pid, nullptr, nullptr, &start_boot)) {
-                uint64_t susp = now_boot >= now_mono ? now_boot - now_mono : 0;
-                uint64_t start_mono = start_boot >= susp ? start_boot - susp : 0;
+                uint64_t susp = s.bias_100ns;
                 uint64_t start_intr = start_boot + tt_tick_offset_100ns;
-                uint64_t start_unb = start_mono + tt_tick_offset_100ns;
+                uint64_t start_unb = start_intr >= susp ? start_intr - susp : 0;
                 o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
                 o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
             }
         }
-        o.SuspendedTime = o.TimeSinceCreation >= o.Uptime ? o.TimeSinceCreation - o.Uptime : 0;
+        if (o.Uptime > o.TimeSinceCreation) o.Uptime = o.TimeSinceCreation;
+        o.SuspendedTime = o.TimeSinceCreation - o.Uptime;
         if (status != 0x103 /* STATUS_PENDING */) {
             o.EndInterruptTime = now_intr;
             o.Flags = 1u << 9;   /* Terminated */

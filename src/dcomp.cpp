@@ -2632,7 +2632,8 @@ int clock_monitor()
 HRESULT core_stats(FrameStats *s)
 {
     if (!s) return E_INVALIDARG;
-    int64_t mono = tt_vblank_now(), now = (int64_t)tt_qpc_100ns();
+    int64_t mono = tt_vblank_now(), bias = tt_suspend_bias_ns_at(mono);
+    int64_t now = (mono + bias) / 100;
     s->freq = 10000000; s->now = now;
     s->num = 60; s->den = 1;
     s->last = now - now % 166667; s->next = s->last + 166667;
@@ -2642,7 +2643,7 @@ HRESULT core_stats(FrameStats *s)
         tt_vblank_query(mon, mono, &vi);
         if (vi.period_ns > 0 && vi.refresh_mhz > 0) {
             s->num = (UINT)vi.refresh_mhz; s->den = 1000;
-            s->last = (vi.last_ns + tt_suspend_bias_ns()) / 100;   /* (the same number for the whole frame: animations begin at one) */
+            s->last = (vi.last_ns + bias) / 100;   /* (the same number for the whole frame: animations begin at one) */
             s->next = s->last + vi.period_ns / 100;
         }
     }

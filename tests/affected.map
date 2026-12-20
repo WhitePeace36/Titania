@@ -5998,3 +5998,16 @@ src/kernel32_vm.cpp            ^wave_1366_loader_seh_ctx_sibs\b
 src/kernel32_heap.cpp          ^wave_1366_loader_seh_ctx_sibs\b
 src/process.cpp                ^wave_1366_loader_seh_ctx_sibs\b
 src/process_suspend.cpp        ^(syscall|wave_1366_loader_seh_ctx_sibs)\b
+src/util/clock_sync.h          ^wave_1369_arc_dual_clock\b
+src/ntdll.cpp                  ^wave_1369_arc_dual_clock\b
+src/ntdll_nls_ext.cpp          ^wave_1369_arc_dual_clock\b
+src/session.cpp                ^wave_1369_arc_dual_clock\b
+src/kernel32.cpp               ^wave_1369_arc_dual_clock\b
+src/rtl_sync.cpp               ^wave_1369_arc_dual_clock\b
+src/powrprof.cpp               ^wave_1369_arc_dual_clock\b
+src/dcomp.cpp                  ^wave_1369_arc_dual_clock\b
+src/kernel32_sysinfo.cpp       ^wave_1369_arc_dual_clock\b
+src/rstrtmgr.cpp               ^wave_1369_arc_dual_clock\b
+src/netapi32.cpp               ^wave_1369_arc_dual_clock\b
+src/kuser.cpp                  ^wave_1369_arc_dual_clock\b
+src/process.cpp                ^wave_1369_arc_dual_clock\b

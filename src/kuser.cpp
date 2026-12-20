@@ -45,6 +45,7 @@
 #include "titania.h"
 #include "util/secureboot.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "fingerprint.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -244,9 +245,9 @@ static void ks_store(volatile uint32_t *k, uint64_t v)
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
 static uint64_t filetime_now(void) { return tt_now_ft100(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return tt_tick_100ns(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return tt_interrupt_time_precise_100ns(); }
 WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return filetime_now(); }
-WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return tt_unbiased_100ns(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
 static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -428,6 +429,7 @@ void tt_kuser_init(void)
         char *end; errno = 0; unsigned long long v = strtoull(e, &end, 10);
         if (*e >= '0' && *e <= '9' && !*end && !errno && v <= UINT64_MAX / 10000 / 2) tt_tick_offset_100ns = v * 10000 - tt_boottime_100ns();
     }
+    { extern void tt_ntdll_record_proc_start(void); tt_ntdll_record_proc_start(); }
     extern bool tt_kuser_reserved;   /* kernel32.cpp: tt_address_space_init keeps the address free for us */
     const bool reserved = tt_kuser_reserved;
     if (reserved) tt_vm_hide_range((void *)(KUSER + 4096), 0xF000);   /* hide the 60 KiB PROT_NONE tail [0x7FFE1000, 0x7FFF0000) */

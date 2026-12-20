@@ -5,6 +5,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "util/dos_wild.h"
 #include "util/sid.h"
 #include "nt_internal.h"
@@ -1272,20 +1273,41 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
 
 static WINAPI ULONG64 tt_RtlGetInterruptTimePrecise(ULONG64 *perf_counter)
 {
-    ULONG64 t = tt_monotonic_100ns();
-    if (perf_counter) *perf_counter = t;
-    return t;
+    uint64_t qpc = tt_qpc_fast_100ns();
+    if (perf_counter) {
+        NTSTATUS st = 0;
+        (void)tt_probe_write_val(perf_counter, (ULONG64)qpc, &st);
+    }
+    return qpc + tt_tick_offset_100ns;
 }
 
 static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, ULONG *ret_types)
 {
     if (!ret_buf) return ST_INVALID_PARAMETER;
-    ULONG64 t = tt_monotonic_100ns();
-    ULONG idx = 0, out = 0;
-    for (ULONG b = 0; b < 4; b++) {
-        if (types & (1u << b)) { ret_buf[idx++] = t; out |= (1u << b); }
+    ULONG out = types & 7u;
+    ULONG cnt = ((out & 1u) ? 1u : 0u) + ((out & 2u) ? 1u : 0u) + ((out & 4u) ? 1u : 0u);
+    NTSTATUS st = 0;
+    if (cnt && !tt_probe_write_range(ret_buf, (size_t)cnt * sizeof(ULONG64), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (ret_types && !tt_probe_write_range(ret_types, sizeof(ULONG), &st))
+        return st ? st : ST_ACCESS_VIOLATION;
+    uint64_t qpc, intr, unb;
+    if (out & 4u) {
+        tt_clock_sample s = tt_clock_sample_now();
+        qpc = s.qpc; intr = s.intr; unb = s.unbiased;
+    } else {
+        qpc = tt_qpc_fast_100ns();
+        intr = qpc + tt_tick_offset_100ns;
+        unb = intr;
     }
-    if (ret_types) *ret_types = out;
+    const ULONG64 vals[3] = { intr, qpc, unb };
+    ULONG64 tmp[3];
+    ULONG idx = 0;
+    for (ULONG b = 0; b < 3; b++) {
+        if (out & (1u << b)) tmp[idx++] = vals[b];
+    }
+    if (cnt) memcpy(ret_buf, tmp, (size_t)cnt * sizeof(ULONG64));
+    if (ret_types) memcpy(ret_types, &out, sizeof(out));
     return ST_SUCCESS;
 }
 

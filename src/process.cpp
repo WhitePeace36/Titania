@@ -175,12 +175,20 @@ static int64_t suspend_bias_measure(void)
 static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen)
 {
     int64_t bias = suspend_bias_measure();
-    /* no resume, the caller's readings were only far apart: the cached value stays, to the ns */
-    if (seen != INT64_MIN && bias - seen > -500000 && bias - seen < 500000) return seen;
-    /* several threads may notice a resume at once: the first to store wins, so all convert alike */
-    if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return bias;
-    int64_t d = seen - bias;
-    return d > -500000 && d < 500000 ? seen : bias;   /* seen: what the other thread stored (unless there was another resume) */
+    for (;;) {
+        /* no resume, the caller's readings were only far apart: the cached value stays, to the ns */
+        if (seen != INT64_MIN && bias - seen > -500000 && bias - seen < 500000) return seen;
+        /* never regress a previously published suspend bias (e.g. concurrent thread already stored a newer resume) */
+        if (seen != INT64_MIN && seen > bias) return seen;
+        int64_t expected = seen;
+        if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            /* Invalidate TSC QPC cache on resume so callers never pair post-resume bias with stale pre-suspend TSC boot0_ns. */
+            if (expected != INT64_MIN)
+                __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
+            return bias;
+        }
+        /* CAS failed: seen now holds the current suspend_bias; re-check against it. */
+    }
 }
 int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
 {

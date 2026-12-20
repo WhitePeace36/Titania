@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "nt_due.h"
 #include <errno.h>
 #include <sys/syscall.h>
@@ -402,8 +403,7 @@ static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlD
 
 /* ================================================================== clocks */
 
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: shared leaf invariant-TSC QPC & per-thread monotonic floor */
-static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_100ns(); }
+static WINAPI __attribute__((noinline, cold)) ULONGLONG ms_unbiased_100ns_rtl(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_realtime_100ns_rtl(void) { return realtime_100ns(); }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)tt_qpc_fast_100ns(); return TRUE; }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }

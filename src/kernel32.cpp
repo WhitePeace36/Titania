@@ -8,6 +8,7 @@
 #include "kernel32_internal.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "proclist.h"
@@ -120,8 +121,8 @@ static uint64_t now_filetime(void) { return tt_now_ft100(); }
 #define TT_K32_AI inline __attribute__((always_inline))
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_tick_100ns(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_interrupt_time_precise_100ns(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. */

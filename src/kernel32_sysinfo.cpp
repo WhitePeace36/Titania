@@ -1,6 +1,7 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/secureboot.h"
 #include "nt_hook_call.h"
@@ -694,11 +695,7 @@ static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, 
 /* a start time in ticks since boot as a FILETIME */
 static uint64_t boot_to_filetime(uint64_t since_boot)
 {
-    struct timespec now, boot;
-    clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &boot);
-    uint64_t real = tt_unix_timespec_to_ft100(now);
-    uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
-    return real - up + since_boot;
+    return tt_boot_filetime_100ns() + since_boot;
 }
 static pthread_mutex_t thread_exit_ft_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, uint64_t> thread_exit_ft_map;

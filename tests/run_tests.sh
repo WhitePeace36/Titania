@@ -3029,6 +3029,20 @@ run "wave_1363_net_http_tls_reg_sibs (Wave 1363: Network, HTTP, TLS, Crypto, Reg
 run "wave_1367_abi_probes_io_sibs (Wave 1367: i386 stdcall/cdecl arity parity, probes/overflows/TOCTOU & HID/XUSB/COMM async completion barriers)" "WAVE_1367_ABI_PROBES_IO_SIBS OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I ../../tests/fake_hid.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE HID READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.1; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT="$D" python3 -I ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com8" ../titania wave_1367_abi_probes_io_sibs.exe --comm --hid; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 run "wave_1364_ui_wsi_disp_sibs (Wave 1364: W3-C Vulkan/WSI/Display/Input/OpenGL/XEmbed, W2-B xwindow, W2-C menu/comctl32/win32u, W2-D EINTR/timeout/mutex, W2-A msctf/EditWndProc, SIB-SD-16 WinSta/Desktop SD)" "WAVE_1364_UI_WSI_DISP_SIBS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1364_ui_wsi_disp_sibs.exe
 run "wave_1366_loader_seh_ctx_sibs (Wave 1366: Loader/DLL/TLS/SxS, SEH/Unwind/Context/Debug, Fiber float/EH, live PEB/TEB)" "WAVE_1366_LOADER_SEH_CTX_SIBS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1366_loader_seh_ctx_sibs.exe
+run "wave_1369_arc_dual_clock (Wave 1369: ARC Raiders ARAV2010 dual-clock jitter, cls=88/64/4/3, RtlGetInterruptTimePrecise/RtlGetMultiTimePrecise, NtPowerInformation 14/15, KUSER no-updater fallback, NetStatisticsGet/NetRemoteTOD)" "WAVE_1369_ALL OK" sh -c '
+    ok=1
+    o0=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1369_arc_dual_clock.exe)
+    printf "%s\n" "$o0" | grep -q "WAVE_1369_ARC_DUAL_CLOCK OK" || ok=0
+    o1=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=5000 ../titania wave_1369_arc_dual_clock.exe --suspend)
+    printf "%s\n" "$o1" | grep -q "WAVE_1369_SUSPEND OK" || ok=0
+    o2=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_NO_TICK_UPDATER=1 ../titania wave_1369_arc_dual_clock.exe --no-updater)
+    printf "%s\n" "$o2" | grep -q "WAVE_1369_NO_UPDATER OK" || ok=0
+    o3=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=2000@150 ../titania wave_1369_arc_dual_clock.exe --live-suspend)
+    printf "%s\n" "$o3" | grep -q "WAVE_1369_LIVE_SUSPEND OK" || ok=0
+    o4=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 ../titania wave_1369_arc_dual_clock.exe --behind)
+    printf "%s\n" "$o4" | grep -q "WAVE_1369_BEHIND OK" || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1369_ALL OK"; else printf "o0:\n%s\no1:\n%s\no2:\n%s\no3:\n%s\no4:\n%s\n" "$o0" "$o1" "$o2" "$o3" "$o4"; fi
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

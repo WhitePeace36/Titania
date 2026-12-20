@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "proclist.h"
@@ -266,14 +267,8 @@ static RM_FILETIME_ ticks_to_filetime(uint64_t start_ticks)
 {
     long hz = sysconf(_SC_CLK_TCK);
     if (hz <= 0) hz = 100;
-    uint64_t since_boot = start_ticks * 10000000ull / (uint64_t)hz;
-    struct timespec now = {}, boot = {};
-    clock_gettime(CLOCK_REALTIME, &now);
-    clock_gettime(CLOCK_BOOTTIME, &boot);
-    uint64_t real = tt_unix_timespec_to_ft100(now);
-    uint64_t up = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100;
-    uint64_t ft = (real >= up) ? (real - up + since_boot) : since_boot;
-    return u64_to_ft(ft);
+    uint64_t since_boot = (start_ticks / (uint64_t)hz) * 10000000ull + (start_ticks % (uint64_t)hz) * 10000000ull / (uint64_t)hz;
+    return u64_to_ft(tt_boot_filetime_100ns() + since_boot);
 }
 
 static bool start_time_matches(RM_FILETIME_ expected, RM_FILETIME_ actual)

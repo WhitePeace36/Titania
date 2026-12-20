@@ -17,6 +17,7 @@
  *  - CallNtPowerInformation (and ntdll!NtPowerInformation / ZwPowerInformation).
  */
 #include "titania.h"
+#include "util/clock_sync.h"
 #include "com.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -596,8 +597,23 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
     }
     case 14: case 15: { /* LastWakeTime, LastSleepTime */
         if (!out || outl < 8) return (LONG)0xC0000023u;
-        ULONGLONG zero = 0;
-        memcpy(out, &zero, sizeof zero);
+        tt_clock_sample s = tt_clock_sample_now();
+        static pthread_mutex_t sleep_lock = PTHREAD_MUTEX_INITIALIZER;
+        static uint64_t seen_bias_100ns = 0, last_sleep_it = 0, last_wake_it = 0;
+        ULONGLONG val = 0;
+        {
+            tt::ScopedLock lk(sleep_lock);
+            if (s.bias_100ns > 0) {
+                if (s.bias_100ns > seen_bias_100ns) {
+                    uint64_t delta = s.bias_100ns - seen_bias_100ns;
+                    last_wake_it = s.intr;
+                    last_sleep_it = s.intr > delta ? s.intr - delta : 0;
+                    seen_bias_100ns = s.bias_100ns;
+                }
+                val = (level == 14) ? last_wake_it : last_sleep_it;
+            }
+        }
+        memcpy(out, &val, sizeof val);
         return 0;
     }
     case 16: { /* SystemExecutionState */

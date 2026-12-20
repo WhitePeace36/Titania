@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/clock_sync.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -1954,7 +1955,7 @@ static WINAPI DWORD tt_NetRemoteTOD(LPCWSTR servername, LPBYTE *bufptr)
     auto *tod = (TIME_OF_DAY_INFO_ *)tt_heap_alloc(sizeof(TIME_OF_DAY_INFO_), true);
     if (!tod) return ERROR_NOT_ENOUGH_MEMORY;
     tod->tod_elapsedt  = (DWORD)ts.tv_sec;
-    tod->tod_msecs     = (DWORD)(tt_monotonic_100ns() / 10000ull);
+    tod->tod_msecs     = (DWORD)tt_tick_ms();
     tod->tod_hours     = (DWORD)utc.tm_hour;
     tod->tod_mins      = (DWORD)utc.tm_min;
     tod->tod_secs      = (DWORD)utc.tm_sec;
@@ -2472,16 +2473,15 @@ static WINAPI DWORD tt_NetStatisticsGet(LPCWSTR server, LPCWSTR service, DWORD l
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
 
-    struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t up_sec = tt_boottime_100ns() / 10000000ull;
-    uint64_t boot_unix = (uint64_t)ts.tv_sec > up_sec ? (uint64_t)ts.tv_sec - up_sec : 0;
+    uint64_t boot_ft = tt_boot_filetime_100ns();
+    int64_t boot_unix = tt_ft100_to_unix_sec(boot_ft);
+    if (boot_unix < 0) boot_unix = 0;
 
     if (is_wksta) {
         auto *st = (STAT_WORKSTATION_0_ *)tt_heap_alloc(sizeof(STAT_WORKSTATION_0_), true);
         if (!st) return ERROR_NOT_ENOUGH_MEMORY;
         /* Windows FILETIME = 100ns intervals since 1601-01-01 */
-        st->StatisticsStartTime = static_cast<LONGLONG>(tt_unix_sec_to_ft100(static_cast<int64_t>(boot_unix)));
+        st->StatisticsStartTime = static_cast<LONGLONG>(boot_ft);
         *bufptr = (BYTE *)st;
         return NERR_Success_;
     }
