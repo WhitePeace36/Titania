@@ -253,6 +253,21 @@ static std::vector<BYTE> user_obj_query_sd(const std::vector<BYTE> &stored, bool
     }
     return finish_sd(v, what & 0x1F, nullptr);
 }
+static std::vector<BYTE> user_obj_merge_sacl_part(const ACL_ *stored_sacl, const ACL_ *given_sacl, bool replace_labels)
+{
+    std::vector<BYTE> aces;
+    WORD n = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const ACL_ *a = pass ? stored_sacl : given_sacl;
+        if (!a) continue;
+        const BYTE *p = (const BYTE *)(a + 1);
+        for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) {
+            bool is_label = p[0] == 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */;
+            if ((is_label == replace_labels) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
+        }
+    }
+    return make_acl(aces, n, given_sacl ? acl_rev(given_sacl) : stored_sacl ? acl_rev(stored_sacl) : 2);
+}
 static DWORD user_obj_merge_sd_blob(std::vector<BYTE> &stored, bool desktop, DWORD what, const std::vector<BYTE> &in_blob)
 {
     sd_view in = {};
@@ -262,11 +277,29 @@ static DWORD user_obj_merge_sd_blob(std::vector<BYTE> &stored, bool desktop, DWO
     std::vector<BYTE> base = user_obj_query_sd(stored, desktop, 0xF);
     sd_view v = {};
     if (!view_sd((const SD_ *)base.data(), base.size(), v)) return ERROR_INVALID_SECURITY_DESCR;
-    std::vector<BYTE> mapped_dacl;
+    std::vector<BYTE> mapped_dacl, merged_sacl;
     if (what & 1) { v.part[0] = in.part[0]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[0]) | (in.ctrl & part_ctrl[0])); }
     if (what & 2) { v.part[1] = in.part[1]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[1]) | (in.ctrl & part_ctrl[1])); }
-    if (what & 0x18) {
+    if ((what & 0x18) == 0x18) {
         v.part[2] = (in.ctrl & 0x10) ? in.part[2] : NULL;
+        v.ctrl = (WORD)((v.ctrl & ~part_ctrl[2]) | (in.ctrl & part_ctrl[2]) | 0x10);
+    } else if (what & 0x10) {
+        /* LABEL_SECURITY_INFORMATION only: replace mandatory label ACEs while keeping audit ACEs. */
+        acl_overflow = false;
+        merged_sacl = user_obj_merge_sacl_part((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL,
+                                               (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL, true);
+        if (acl_overflow) return ERROR_INVALID_ACL;
+        v.part[2] = merged_sacl.data();
+        v.ctrl |= 0x10;
+    } else if (what & 0x08) {
+        /* SACL_SECURITY_INFORMATION only: replace audit ACEs while preserving mandatory label ACEs. */
+        acl_overflow = false;
+        const ACL_ *old_sacl = (v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL;
+        const ACL_ *new_sacl = (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL;
+        merged_sacl = user_obj_merge_sacl_part(old_sacl, new_sacl, false);
+        if (acl_overflow) return ERROR_INVALID_ACL;
+        const ACL_ *res_acl = (const ACL_ *)merged_sacl.data();
+        v.part[2] = (!new_sacl && (!res_acl || res_acl->AceCount == 0)) ? NULL : merged_sacl.data();
         v.ctrl = (WORD)((v.ctrl & ~part_ctrl[2]) | (in.ctrl & part_ctrl[2]) | 0x10);
     }
     if (what & 4) {
@@ -876,14 +909,24 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
     auto fail = [&](DWORD err) -> bool {
-        if (close_src) release_user_handle_locked(src, uh, true);
+        if (close_src && release_user_handle_locked(src, uh, true) == 2) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
+            return false;
+        }
         tt_set_last_error(err);
         return false;
     };
     if (!has_target) {
-        if (close_src && release_user_handle_locked(src, uh, true) != 0) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return false;
+        if (close_src) {
+            int r = release_user_handle_locked(src, uh, true);
+            if (r == 2) {
+                tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
+                return false;
+            }
+            if (r != 0) {
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return false;
+            }
         }
         return true;
     }
@@ -926,14 +969,18 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
         if (!nh) return fail(ERROR_NOT_ENOUGH_MEMORY);
         memcpy(dst, &nh, sizeof nh);
     }
-    if (close_src && release_user_handle_locked(src, uh, true) != 0) {
-        if (nh) {
-            if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
-            HANDLE zero = NULL;
-            memcpy(dst, &zero, sizeof zero);
+    if (close_src) {
+        int r = release_user_handle_locked(src, uh, true);
+        if (r != 0) {
+            if (nh) {
+                if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
+                HANDLE zero = NULL;
+                memcpy(dst, &zero, sizeof zero);
+            }
+            if (r == 2) tt_set_last_nt_error((NTSTATUS)0xC0000235 /* STATUS_HANDLE_NOT_CLOSABLE */);
+            else tt_set_last_error(ERROR_INVALID_HANDLE);
+            return false;
         }
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return false;
     }
     return true;
 }

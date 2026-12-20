@@ -104,6 +104,10 @@ static WINAPI LPARAM tt_PackDDElParam(UINT m, UINT_PTR lo, UINT_PTR hi)
 }
 static WINAPI BOOL tt_UnpackDDElParam(UINT m, LPARAM l, UINT_PTR *lo, UINT_PTR *hi)
 {
+    if ((lo && !tt_mem_writable(lo, sizeof(*lo))) || (hi && !tt_mem_writable(hi, sizeof(*hi)))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (m == WM_DDE_EXECUTE_) {
         if (lo) *lo = 0;
         if (hi) *hi = (UINT_PTR)l;
@@ -115,6 +119,8 @@ static WINAPI BOOL tt_UnpackDDElParam(UINT m, LPARAM l, UINT_PTR *lo, UINT_PTR *
         return TRUE;
     }
     if (!l) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
+    SIZE_T sz = api<SIZE_T (WINAPI *)(void *)>("kernel32", "GlobalSize")((void *)l);
+    if (sz < 2 * sizeof(UINT_PTR)) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
     UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")((void *)l);
     if (!p) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
     if (lo) *lo = p[0];
@@ -130,8 +136,11 @@ static WINAPI BOOL tt_FreeDDElParam(UINT m, LPARAM l)
 static WINAPI LPARAM tt_ReuseDDElParam(LPARAM l, UINT in, UINT out, UINT_PTR lo, UINT_PTR hi)
 {
     if (dde_packed(in) && dde_packed(out) && l) {   /* the same handle, new contents */
-        UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")((void *)l);
-        if (p) { p[0] = lo; p[1] = hi; api<BOOL (WINAPI *)(void *)>("kernel32", "GlobalUnlock")((void *)l); return l; }
+        SIZE_T sz = api<SIZE_T (WINAPI *)(void *)>("kernel32", "GlobalSize")((void *)l);
+        if (sz >= 2 * sizeof(UINT_PTR)) {
+            UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")((void *)l);
+            if (p) { p[0] = lo; p[1] = hi; api<BOOL (WINAPI *)(void *)>("kernel32", "GlobalUnlock")((void *)l); return l; }
+        }
     }
     tt_FreeDDElParam(in, l);
     return tt_PackDDElParam(out, lo, hi);

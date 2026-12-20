@@ -28,6 +28,7 @@ void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message b
 void tt_log_stack_callers(const char *what);   /* src/loader.cpp */
 void tt_diag_dump_open_files(const char *reason);   /* src/file.cpp */
 void tt_wine_dbg_flush(void);   /* unixlib.cpp: the thread's unfinished __wine_dbg_output line */
+extern uint8_t *tt_current_peb(void);
 
 /* the button texts by ID - 1 (IDOK .. IDCONTINUE): the dialog's, MB_GetString's and user32's string bundle 51 */
 const char16_t *const tt_mb_button_text[11] = { u"OK", u"Cancel", u"&Abort", u"&Retry", u"&Ignore", u"&Yes", u"&No", u"&Close",
@@ -344,9 +345,13 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
         if (getenv("TITANIA_RELAY")) tt_relay_dump(300);   /* the calls that led to the message */
     }
     if (tt_msgbox_auto()) return auto_answer(p->dwStyle);
-    if (tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp) __atomic_and_fetch(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL);   /* STARTF_USESHOWWINDOW: MessageBox consumes it even if creation is cancelled */
+    if (uint8_t *peb = tt_current_peb()) {
+        void *pp_raw = nullptr;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw) {
+            RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+            if (tt_mem_writable(&pp->WindowFlags, sizeof(pp->WindowFlags)))
+                __atomic_and_fetch(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL);   /* STARTF_USESHOWWINDOW: MessageBox consumes it even if creation is cancelled */
+        }
     }
 
     DWORD type = p->dwStyle;

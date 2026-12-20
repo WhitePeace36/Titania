@@ -1220,7 +1220,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
             int one = 1;
             if (!s->use_udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-            if (rc < 0 && errno == EINPROGRESS) {
+            if (rc < 0 && (errno == EINPROGRESS || errno == EINTR)) {
                 int pr = poll_deadline(fd, POLLOUT, overall_deadline);
                 int soerr = 0;
                 socklen_t slen = sizeof(soerr);

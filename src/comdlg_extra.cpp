@@ -5,6 +5,7 @@
  *   ChooseFontA/W (modal font face/style/size/effects picker dialog).
  */
 #include "titania.h"
+#include "controls_ref.h"
 #include "ui.h"
 #include <mutex>
 #include <stdio.h>
@@ -279,7 +280,7 @@ struct dlg_tpl {
 
 /* ================================================================== FindText / ReplaceText */
 
-struct fr_state {
+struct fr_state : tt::ctl_base {
     FINDREPLACE_ *fr = nullptr;
     bool wide = true;
     bool replace = false;
@@ -290,23 +291,49 @@ struct fr_init_arg {
     bool attached;
 };
 
+tt::CtlRef<fr_state> pin_fr_state(HWND d)
+{
+    tt::ScopedLock g(dlg_state_mu());
+    auto &mp = dlg_state_map();
+    auto it = mp.find(d);
+    if (it == mp.end() || !it->second) return {};
+    return tt::CtlRef<fr_state>((fr_state *)it->second);
+}
+
 void fr_sync_to_caller(HWND d, fr_state *s, DWORD action_flag)
 {
-    FINDREPLACE_ *fr = s ? s->fr : nullptr;
+    if (!s || s->dead) return;
+    tt::CtlRef<fr_state> pin(s);
+    FINDREPLACE_ *fr = s->fr;
     if (!fr) return;
     NTSTATUS st = 0;
     if (!tt_probe_write_range(fr, sizeof(FINDREPLACE_), &st)) return;
-    size_t csz = s->wide ? sizeof(WCHAR) : 1;
-    if (fr->lpstrFindWhat && fr->wFindWhatLen && tt_probe_write_range(fr->lpstrFindWhat, (size_t)fr->wFindWhatLen * csz, &st))
-        write_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, get_item_text(d, edt1), s->wide);
-    if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen &&
-        tt_probe_write_range(fr->lpstrReplaceWith, (size_t)fr->wReplaceWithLen * csz, &st))
-        write_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, get_item_text(d, edt2), s->wide);
+    bool wide = s->wide, replace = s->replace;
+    size_t csz = wide ? sizeof(WCHAR) : 1;
+    if (fr->lpstrFindWhat && fr->wFindWhatLen) {
+        cd_wstr txt = get_item_text(d, edt1);
+        if (!pin.alive() || !tt_probe_write_range(fr, sizeof(FINDREPLACE_), &st)) return;
+        if (fr->lpstrFindWhat && fr->wFindWhatLen && tt_probe_write_range(fr->lpstrFindWhat, (size_t)fr->wFindWhatLen * csz, &st))
+            write_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, txt, wide);
+    }
+    if (replace && fr->lpstrReplaceWith && fr->wReplaceWithLen) {
+        cd_wstr txt = get_item_text(d, edt2);
+        if (!pin.alive() || !tt_probe_write_range(fr, sizeof(FINDREPLACE_), &st)) return;
+        if (fr->lpstrReplaceWith && fr->wReplaceWithLen &&
+            tt_probe_write_range(fr->lpstrReplaceWith, (size_t)fr->wReplaceWithLen * csz, &st))
+            write_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, txt, wide);
+    }
+    bool c1 = is_checked(d, chx1);
+    if (!pin.alive()) return;
+    bool c2 = is_checked(d, chx2);
+    if (!pin.alive()) return;
+    bool r2 = !replace && is_checked(d, rad2);
+    if (!pin.alive() || !tt_probe_write_range(fr, sizeof(FINDREPLACE_), &st)) return;
     fr->Flags &= ~(DWORD)(FR_FINDNEXT_ | FR_REPLACE_ | FR_REPLACEALL_ | FR_DIALOGTERM_ | FR_DOWN_ | FR_WHOLEWORD_ | FR_MATCHCASE_);
     fr->Flags |= action_flag;
-    if (is_checked(d, chx1)) fr->Flags |= FR_WHOLEWORD_;
-    if (is_checked(d, chx2)) fr->Flags |= FR_MATCHCASE_;
-    if (!s->replace && is_checked(d, rad2)) fr->Flags |= FR_DOWN_;
+    if (c1) fr->Flags |= FR_WHOLEWORD_;
+    if (c2) fr->Flags |= FR_MATCHCASE_;
+    if (r2) fr->Flags |= FR_DOWN_;
 }
 
 INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
@@ -314,24 +341,32 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0110 /* WM_INITDIALOG */) {
         fr_init_arg *arg = (fr_init_arg *)lp;
         if (!arg || !arg->s) return FALSE;
-        fr_state *s = arg->s;
+        tt::CtlRef<fr_state> pin(arg->s);
+        fr_state *s = pin.get();
         arg->attached = true;
         set_dlg_state(d, s);
         FINDREPLACE_ *fr = s->fr;
         set_item_text(d, edt1, read_buf_str(fr->lpstrFindWhat, fr->wFindWhatLen, s->wide));
-        if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen)
+        if (!pin.alive()) return FALSE;
+        if (s->replace && fr->lpstrReplaceWith && fr->wReplaceWithLen) {
             set_item_text(d, edt2, read_buf_str(fr->lpstrReplaceWith, fr->wReplaceWithLen, s->wide));
+            if (!pin.alive()) return FALSE;
+        }
         set_check(d, chx1, (fr->Flags & FR_WHOLEWORD_) != 0);
+        if (!pin.alive()) return FALSE;
         set_check(d, chx2, (fr->Flags & FR_MATCHCASE_) != 0);
-        if (fr->Flags & FR_NOWHOLEWORD_) enable_item(d, chx1, false);
-        if (fr->Flags & FR_NOMATCHCASE_) enable_item(d, chx2, false);
-        if (fr->Flags & FR_HIDEWHOLEWORD_) show_item(d, chx1, false);
-        if (fr->Flags & FR_HIDEMATCHCASE_) show_item(d, chx2, false);
+        if (!pin.alive()) return FALSE;
+        if (fr->Flags & FR_NOWHOLEWORD_) { enable_item(d, chx1, false); if (!pin.alive()) return FALSE; }
+        if (fr->Flags & FR_NOMATCHCASE_) { enable_item(d, chx2, false); if (!pin.alive()) return FALSE; }
+        if (fr->Flags & FR_HIDEWHOLEWORD_) { show_item(d, chx1, false); if (!pin.alive()) return FALSE; }
+        if (fr->Flags & FR_HIDEMATCHCASE_) { show_item(d, chx2, false); if (!pin.alive()) return FALSE; }
         if (!s->replace) {
             set_check(d, rad1, (fr->Flags & FR_DOWN_) == 0);
+            if (!pin.alive()) return FALSE;
             set_check(d, rad2, (fr->Flags & FR_DOWN_) != 0);
-            if (fr->Flags & FR_NOUPDOWN_) { enable_item(d, rad1, false); enable_item(d, rad2, false); }
-            if (fr->Flags & FR_HIDEUPDOWN_) { show_item(d, rad1, false); show_item(d, rad2, false); }
+            if (!pin.alive()) return FALSE;
+            if (fr->Flags & FR_NOUPDOWN_) { enable_item(d, rad1, false); if (!pin.alive()) return FALSE; enable_item(d, rad2, false); if (!pin.alive()) return FALSE; }
+            if (fr->Flags & FR_HIDEUPDOWN_) { show_item(d, rad1, false); if (!pin.alive()) return FALSE; show_item(d, rad2, false); if (!pin.alive()) return FALSE; }
         }
         if ((fr->Flags & FR_ENABLEHOOK_) && fr->lpfnHook) {
             return (INT_PTR)((hook_proc_t)fr->lpfnHook)(d, msg, wp, (LPARAM)fr);
@@ -341,56 +376,61 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == 0x0082 /* WM_NCDESTROY */) {
         fr_state *s = (fr_state *)take_dlg_state(d);
         if (s) {
+            s->dead = true;
             hook_proc_t hook = (s->fr && (s->fr->Flags & FR_ENABLEHOOK_)) ? (hook_proc_t)s->fr->lpfnHook : nullptr;
-            delete s;
+            tt::ctl_release(s);
             if (hook) hook(d, msg, wp, lp);
         }
         return FALSE;
     }
-    fr_state *s = (fr_state *)get_dlg_state(d);
-    if (s && s->fr && (s->fr->Flags & FR_ENABLEHOOK_) && s->fr->lpfnHook) {
+    tt::CtlRef<fr_state> pin = pin_fr_state(d);
+    fr_state *s = pin.get();
+    if (pin.alive() && s->fr && (s->fr->Flags & FR_ENABLEHOOK_) && s->fr->lpfnHook) {
         UINT_PTR hr = ((hook_proc_t)s->fr->lpfnHook)(d, msg, wp, lp);
         if (hr) return (INT_PTR)hr;
-        /* Hook may have destroyed `d`, freeing `s` in WM_NCDESTROY: re-fetch */
-        s = (fr_state *)get_dlg_state(d);
     }
-    if (!s) return FALSE;
+    if (!pin.alive()) return FALSE;
     if (msg == 0x0111 /* WM_COMMAND */) {
         WORD id = (WORD)wp;
         UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         if (id == IDOK_) {
             fr_sync_to_caller(d, s, FR_FINDNEXT_);
+            if (!pin.alive()) return TRUE;
             HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
             if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
             return TRUE;
         }
         if (s->replace && id == psh1) {
             fr_sync_to_caller(d, s, FR_REPLACE_);
+            if (!pin.alive()) return TRUE;
             HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
             if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
             return TRUE;
         }
         if (s->replace && id == psh2) {
             fr_sync_to_caller(d, s, FR_REPLACEALL_);
+            if (!pin.alive()) return TRUE;
             HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
             if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
             return TRUE;
         }
         if (id == IDCANCEL_) {
             fr_sync_to_caller(d, s, FR_DIALOGTERM_);
+            if (!pin.alive()) return TRUE;
             HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
             if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
-            if (DestroyWindow_) DestroyWindow_(d);
+            if (pin.alive() && DestroyWindow_) DestroyWindow_(d);
             return TRUE;
         }
     } else if (msg == 0x0010 /* WM_CLOSE */) {
         UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
         UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
         fr_sync_to_caller(d, s, FR_DIALOGTERM_);
+        if (!pin.alive()) return TRUE;
         HWND owner = s->fr->hwndOwner; UINT fm = s->find_msg; FINDREPLACE_ *fr = s->fr;
         if (SendMessageW_ && owner) SendMessageW_(owner, fm, 0, (LPARAM)fr);
-        if (DestroyWindow_) DestroyWindow_(d);
+        if (pin.alive() && DestroyWindow_) DestroyWindow_(d);
         return TRUE;
     }
     return FALSE;
@@ -472,7 +512,7 @@ HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
     fr_init_arg init_arg = { s, false };
     HWND hdlg = CreateDialogIndirectParamW_(nullptr, t.t.data(), fr->hwndOwner, (void *)fr_dlg_proc, (LPARAM)&init_arg);
     if (!hdlg) {
-        if (!init_arg.attached) delete s;
+        if (!init_arg.attached) tt::ctl_release(s);
         tt_comdlg_set_error(CDERR_DIALOGFAILURE_);
     }
     return hdlg;

@@ -3612,7 +3612,9 @@ static WINAPI BOOL tt_STROBJ_bEnumPositionsOnly(void *pstro, ULONG *pc, void **p
 static WINAPI BOOL tt_STROBJ_bGetAdvanceWidths(void *pstro, ULONG iFirst, ULONG c, void *pptqD)
 {
     (void)pstro; (void)iFirst;
-    if (pptqD && c && tt_mem_writable(pptqD, (size_t)c * 16u)) memset(pptqD, 0, (size_t)c * 16u);
+    size_t bytes = 0;
+    if (pptqD && c && tt::checked_mul((size_t)c, (size_t)16u, &bytes) && tt_mem_writable(pptqD, bytes))
+        memset(pptqD, 0, bytes);
     return FALSE;
 }
 static WINAPI DWORD tt_STROBJ_dwGetCodePage(void *pstro)

@@ -6266,3 +6266,19 @@ src/console_output.cpp         ^wave_1374a_core_io_clocks\b
 src/comm.cpp                   ^wave_1374a_core_io_clocks\b
 src/ws2_32.cpp                 ^wave_1374a_core_io_clocks\b
 src/seh32.cpp                  ^wave_1374a_core_io_clocks\b
+# Wave 1382 (Pass-4 UI Controls, IMM, DDE, Clipboard, Win32u, GDI & WLDAP32 Siblings)
+src/combobox.cpp               ^(combobox|wave_1382_p4_ui_imm_dde)\b
+src/comdlg_extra.cpp           ^(filedlg|wave_1382_p4_ui_imm_dde)\b
+src/ansi_compat.cpp            ^(ansicompat|wave_1382_p4_ui_imm_dde)\b
+src/imm.cpp                    ^(ime|wave_1382_p4_ui_imm_dde)\b
+src/stdctrls.cpp               ^(clipboard|window|wave_1382_p4_ui_imm_dde)\b
+src/win32u_ext.cpp             ^(user32_hooks|wave_1382_p4_ui_imm_dde)\b
+src/user32_hooks.cpp           ^(user32_hooks|wave_1382_p4_ui_imm_dde)\b
+src/user32_misc.cpp            ^(user32ext|window|wave_1382_p4_ui_imm_dde)\b
+src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1382_p4_ui_imm_dde)\b
+src/scrollbar.cpp              ^(window|wave_1382_p4_ui_imm_dde)\b
+src/msgbox.cpp                 ^(window|wave_1382_p4_ui_imm_dde)\b
+src/wayland_clipboard.cpp      ^(clipboard|wave_1382_p4_ui_imm_dde)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1382_p4_ui_imm_dde)\b
+src/gdi_ddi_local_ext.cpp      ^(gdi_ddi_local_561|wave_1382_p4_ui_imm_dde)\b
+src/wldap32.cpp                ^(wldap32|wave_1382_p4_ui_imm_dde)\b

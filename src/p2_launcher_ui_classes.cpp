@@ -39,6 +39,7 @@
 #include "winrt.h"
 #include "oleauto.h"
 #include "fingerprint.h"
+extern uint8_t *tt_current_peb(void);
 
 #include <pthread.h>
 #include <time.h>
@@ -12929,10 +12930,12 @@ public:
     {
         uint32_t maj = 10, min = 0, revision = 0;
         uint16_t build = TT_WIN_BUILD;
-        if (tt_peb) {
-            memcpy(&maj, tt_peb + PEB_OSMajorVersion, sizeof(maj));
-            memcpy(&min, tt_peb + PEB_OSMinorVersion, sizeof(min));
-            memcpy(&build, tt_peb + PEB_OSBuildNumber, sizeof(build));
+        if (uint8_t *peb = tt_current_peb()) {
+            uint32_t p_maj = 0, p_min = 0;
+            uint16_t p_build = 0;
+            if (tt_peek_u32(peb + PEB_OSMajorVersion, &p_maj)) maj = p_maj;
+            if (tt_peek_u32(peb + PEB_OSMinorVersion, &p_min)) min = p_min;
+            if (tt_peek_u16(peb + PEB_OSBuildNumber, &p_build)) build = p_build;
         }
         auto reg_gv = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
         if (reg_gv) {

@@ -554,19 +554,25 @@ static WINAPI BOOL tt_SetShellChangeNotifyWindow(HWND hwnd)
     return TRUE;
 }
 
+static bool valid_non_pseudo_kobj(HANDLE h)
+{
+    /* Reject process/thread/token pseudo-handles before untyped tt_handle_get(h, 0) (which accepts -2). */
+    LONG_PTR v = (LONG_PTR)h;
+    if (!h || v < 0) return false;
+    tt_object *o = tt_handle_get(h, 0);
+    if (!o) return false;
+    tt_object_release(o);
+    return true;
+}
+
 static WINAPI BOOL tt_SetForegroundRedirectionForActivationObject(HANDLE hActivationObject, DWORD dwTargetPid)
 {
     if (!hActivationObject || (intptr_t)hActivationObject < 0) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
     }
-    bool valid_obj = false;
-    if (valid_wnd_or_foreign((HWND)hActivationObject, nullptr, nullptr)) {
-        valid_obj = true;
-    } else if (tt_object *o = tt_handle_get(hActivationObject, 0)) {
-        tt_object_release(o);
-        valid_obj = true;
-    }
+    bool valid_obj = valid_wnd_or_foreign((HWND)hActivationObject, nullptr, nullptr) ||
+                     valid_non_pseudo_kobj(hActivationObject);
     if (!valid_obj) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
@@ -652,8 +658,7 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
         return TRUE;
     }
 
-    if (tt_object *o = tt_handle_get(hObject, 0)) {
-        tt_object_release(o);
+    if (valid_non_pseudo_kobj(hObject)) {
         pthread_mutex_lock(&g_u32_sh_lock);
         if (bEnable) {
             if (g_other_obj_caps.size() >= MAX_TRACKED_ENTRIES_ &&

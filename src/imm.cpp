@@ -3725,19 +3725,22 @@ static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode
         if (is_win && !is_win(hWnd)) return 0;
     }
     if (!lParam) return 0;
+    auto gsize = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
     auto glock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
     auto gunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    if (!glock || !gunlock) return 0;
-    void *p = glock((HANDLE)(uintptr_t)lParam);
-    if (!p) return 0;
+    if (!gsize || !glock || !gunlock) return 0;
     struct IMESTRUCT_HDR_ { UINT fnc; WPARAM wParam; };
+    HANDLE hmem = (HANDLE)(uintptr_t)lParam;
+    if (gsize(hmem) < sizeof(IMESTRUCT_HDR_)) return 0;
+    void *p = glock(hmem);
+    if (!p) return 0;
     if (tt_mem_writable(p, sizeof(IMESTRUCT_HDR_))) {
         IMESTRUCT_HDR_ hdr = {};
         memcpy(&hdr, p, sizeof(hdr));
         hdr.wParam = 1u; /* IME_RS_ERROR: legacy Win3.1 IME subfunction unsupported */
         memcpy(p, &hdr, sizeof(hdr));
     }
-    gunlock((HANDLE)(uintptr_t)lParam);
+    gunlock(hmem);
     return 0;
 }
 

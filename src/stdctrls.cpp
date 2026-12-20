@@ -1410,10 +1410,20 @@ void clipboard_set(HWND h, const std::u16string &s)
     FN("kernel32", HANDLE (WINAPI *)(UINT, SIZE_T), GlobalAlloc);
     FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
     FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
+    FN("kernel32", HANDLE (WINAPI *)(HANDLE), GlobalFree);
     if (!OpenClipboard_(h)) return;
     EmptyClipboard_();
-    HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, (s.size() + 1) * 2);
-    if (g) { memcpy(GlobalLock_(g), s.c_str(), (s.size() + 1) * 2); GlobalUnlock_(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
+    size_t bytes = (s.size() + 1) * sizeof(char16_t);
+    HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, bytes);
+    if (g) {
+        if (void *p = GlobalLock_(g)) {
+            memcpy(p, s.c_str(), bytes);
+            GlobalUnlock_(g);
+            if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) GlobalFree_(g);
+        } else {
+            GlobalFree_(g);
+        }
+    }
     CloseClipboard_();
 }
 std::u16string clipboard_get(HWND h)
@@ -1421,11 +1431,22 @@ std::u16string clipboard_get(HWND h)
     FN("user32", BOOL (WINAPI *)(HWND), OpenClipboard);
     FN("user32", HANDLE (WINAPI *)(UINT), GetClipboardData);
     FN("user32", BOOL (WINAPI *)(void), CloseClipboard);
+    FN("kernel32", SIZE_T (WINAPI *)(HANDLE), GlobalSize);
     FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
     FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
     std::u16string s;
     if (!OpenClipboard_(h)) return s;
-    if (HANDLE g = GetClipboardData_(13)) { if (const char16_t *p = (const char16_t *)GlobalLock_(g)) { s = p; GlobalUnlock_(g); } }
+    if (HANDLE g = GetClipboardData_(13)) {
+        SIZE_T bytes = GlobalSize_(g);
+        if (bytes >= sizeof(char16_t)) {
+            if (const char16_t *p = (const char16_t *)GlobalLock_(g)) {
+                size_t max_chars = bytes / sizeof(char16_t), len = 0;
+                while (len < max_chars && p[len] != 0) len++;
+                s.assign(p, len);
+                GlobalUnlock_(g);
+            }
+        }
+    }
     CloseClipboard_();
     return s;
 }

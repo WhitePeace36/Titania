@@ -277,8 +277,9 @@ static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0
     out.clear();
     for (;;) {
         int64_t left = (end - mono_ns()) / 1000000;
+        int poll_ms = left > INT_MAX ? INT_MAX : (int)left;
         struct pollfd pf = { fd, POLLIN, 0 };
-        int r = left > 0 ? poll(&pf, 1, (int)left) : 0;
+        int r = left > 0 ? poll(&pf, 1, poll_ms) : 0;
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;   /* the owner does not answer in time */
         ssize_t n = read(fd, buf.data(), buf.size());

@@ -450,23 +450,29 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
     if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     if (h == GetDesktopWindow_()) return FALSE;
-    if (!tt_window_get(h)) {
-        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!tt_mem_readable(si, sizeof(DWORD) * 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (bar < 0 || bar > 1 || (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-        }
-        SCROLLINFO_ got = {};
-        if (!tt_xproc_scroll_query(h, 1, (uint32_t)bar, si->fMask, &got, sizeof got)) return FALSE;
-        if (si->fMask & SIF_RANGE) { si->nMin = got.nMin; si->nMax = got.nMax; }
-        if (si->fMask & SIF_PAGE) si->nPage = got.nPage;
-        if (si->fMask & SIF_POS) si->nPos = got.nPos;
-        if ((si->fMask & SIF_TRACKPOS) && si->cbSize == sizeof *si) si->nTrackPos = got.nTrackPos;
-        return (si->fMask & SIF_ALL) != 0;
-    }
+    bool local = tt_window_get(h) != nullptr;
+    if (!local && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!tt_mem_readable(si, sizeof(DWORD) * 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) {
+    DWORD hdr[2];
+    memcpy(hdr, si, sizeof hdr);
+    UINT cb = hdr[0], mask = hdr[1];
+    if ((!local && (bar < 0 || bar > 1)) || (mask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t need_write = 0;
+    if ((mask & SIF_TRACKPOS) && cb == sizeof *si) need_write = sizeof *si;
+    else if (mask & SIF_POS) need_write = offsetof(SCROLLINFO_, nPos) + sizeof(si->nPos);
+    else if (mask & SIF_PAGE) need_write = offsetof(SCROLLINFO_, nPage) + sizeof(si->nPage);
+    else if (mask & SIF_RANGE) need_write = offsetof(SCROLLINFO_, nMax) + sizeof(si->nMax);
+    if (need_write && !tt_mem_writable(si, need_write)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!local) {
+        SCROLLINFO_ got = {};
+        if (!tt_xproc_scroll_query(h, 1, (uint32_t)bar, mask, &got, sizeof got)) return FALSE;
+        if (mask & SIF_RANGE) { si->nMin = got.nMin; si->nMax = got.nMax; }
+        if (mask & SIF_PAGE) si->nPage = got.nPage;
+        if (mask & SIF_POS) si->nPos = got.nPos;
+        if ((mask & SIF_TRACKPOS) && cb == sizeof *si) si->nTrackPos = got.nTrackPos;
+        return (mask & SIF_ALL) != 0;
     }
     sb_info now, *s = &now;
     int track_pos;
@@ -477,11 +483,11 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
         now = *i;
         track_pos = track.hwnd == h && track.bar == bar && track.hit == HIT_THUMB ? track.val : now.pos;
     }
-    if (si->fMask & SIF_RANGE) { si->nMin = s->min; si->nMax = s->max; }
-    if (si->fMask & SIF_PAGE) si->nPage = (UINT)s->page;
-    if (si->fMask & SIF_POS) si->nPos = s->pos;
-    if ((si->fMask & SIF_TRACKPOS) && si->cbSize == sizeof *si) si->nTrackPos = track_pos;
-    return (si->fMask & SIF_ALL) != 0;
+    if (mask & SIF_RANGE) { si->nMin = s->min; si->nMax = s->max; }
+    if (mask & SIF_PAGE) si->nPage = (UINT)s->page;
+    if (mask & SIF_POS) si->nPos = s->pos;
+    if ((mask & SIF_TRACKPOS) && cb == sizeof *si) si->nTrackPos = track_pos;
+    return (mask & SIF_ALL) != 0;
 }
 static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
 {

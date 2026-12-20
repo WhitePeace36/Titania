@@ -3063,6 +3063,7 @@ run "wave_1374a_core_io_clocks (Wave 1374A: clocks/TSC micro-suspend, uring/dirw
     printf "%s\n" "$o1" | grep -q "WAVE_1374A_MICRO_SUSPEND OK" || ok=0
     if [ "$ok" = 1 ]; then echo "WAVE_1374A_ALL OK"; else printf "o0:\n%s\no1:\n%s\n" "$o0" "$o1"; fi
 '
+run "wave_1382_p4_ui_imm_dde (Wave 1382: Pass-4 UI Controls, IMM, DDE, Clipboard, Win32u, GDI & WLDAP32 Siblings)" "WAVE_1382_P4_UI_IMM_DDE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1382_p4_ui_imm_dde.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

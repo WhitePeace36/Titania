@@ -24,7 +24,8 @@ extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code);
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
 extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c);
 extern int tt_user_atom_lookup(UINT atom, WCHAR *buf, int n);
-namespace tt_user32 { tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy); extern uint32_t hook_mask; }
+extern uint8_t *tt_current_peb(void);
+namespace tt_user32 { tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy); bool thread_sent_hooked_for(HWND hwnd); }
 
 namespace {
 using HGDIOBJ = HANDLE;
@@ -3149,10 +3150,9 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     };
 
     if (msg == 0x002Bu /* WM_DRAWITEM */) return 0;
-    /* When WH_CALLWNDPROC/WH_CALLWNDPROCRET hooks are installed, user32_msg.cpp shares
-     * one lParam across hooks and wndproc; do not pass a mutable copy that hooks could
-     * poison before wndproc runs. */
-    if (__atomic_load_n(&tt_user32::hook_mask, __ATOMIC_RELAXED) & ((1u << 5) | (1u << 13)))
+    /* When WH_CALLWNDPROC/WH_CALLWNDPROCRET hooks target hwnd's thread, user32_hooks.cpp
+     * marshals and isolates lParam across hooks and wndproc; unhooked threads still marshal here. */
+    if (tt_user32::thread_sent_hooked_for(hwnd))
         return send_fn(hwnd, msg, wparam, lparam);
 
     alignas(16) uint8_t sbuf[2560];
@@ -3441,14 +3441,17 @@ static WINAPI BOOL tt_NtUserModifyUserStartupInfoFlags(DWORD mask, DWORD flags)
 {
     pthread_mutex_lock(&w32_state_lock);
     w32_startup_flags = (w32_startup_flags & ~mask) | (flags & mask);
-    if (tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp) {
-            DWORD cur = __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE);
-            while (!__atomic_compare_exchange_n(&pp->WindowFlags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    pthread_mutex_unlock(&w32_state_lock);
+    if (uint8_t *peb = tt_current_peb()) {
+        void *pp_raw = nullptr;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw) {
+            RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+            if (tt_mem_writable(&pp->WindowFlags, sizeof(pp->WindowFlags))) {
+                DWORD cur = __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE);
+                while (!__atomic_compare_exchange_n(&pp->WindowFlags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            }
         }
     }
-    pthread_mutex_unlock(&w32_state_lock);
     return TRUE;
 }
 

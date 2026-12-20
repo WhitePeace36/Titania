@@ -220,9 +220,9 @@ void sync_text(Combo *c)
     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
     if (!buf) return;
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
-    send(c->edit, 0x000C, 0, (LPARAM)buf);
+    if (!c->dead) send(c->edit, 0x000C, 0, (LPARAM)buf);
     free(buf);
-    if (c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, -1);
+    if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, -1);
 }
 
 void drop(Combo *c, bool on)
@@ -264,7 +264,7 @@ void drop(Combo *c, bool on)
             layout(c);
             restore_vscroll();
             notify(c, CBN_CLOSEUP);
-            invalidate(c->hwnd);
+            if (!c->dead) invalidate(c->hwnd);
             return;
         }
         FN("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
@@ -280,12 +280,13 @@ void drop(Combo *c, bool on)
         if (c->parent) { MapWindowPoints_(nullptr, c->parent, (POINT *)&big, 2); InvalidateRect_(c->parent, &big, TRUE); }
         notify(c, CBN_CLOSEUP);
     }
-    invalidate(c->hwnd);
+    if (!c->dead) invalidate(c->hwnd);
 }
 void close_up(Combo *c, bool ok)
 {
     if (!c->dropped) return;
     notify(c, ok ? CBN_SELENDOK : CBN_SELENDCANCEL);
+    if (c->dead) return;
     drop(c, false);
 }
 
@@ -321,8 +322,8 @@ bool key(Combo *c, UINT vk, bool alt)
     case 0x0D: if (c->dropped) { close_up(c, true); return true; } return false;   /* VK_RETURN */
     case 0x1B:   /* VK_ESCAPE: back to the selection before the drop */
         if (!c->dropped) return false;
-        if (cur(c) != c->sel_at_drop) { send(c->list, LB_SETCURSEL, (WPARAM)c->sel_at_drop, 0); sync_text(c); }
-        close_up(c, false);
+        if (cur(c) != c->sel_at_drop) { send(c->list, LB_SETCURSEL, (WPARAM)c->sel_at_drop, 0); if (!c->dead) sync_text(c); }
+        if (!c->dead) close_up(c, false);
         return true;
     }
     if (has_edit(c)) return false;   /* the edit handles the rest */
@@ -343,13 +344,16 @@ void focus_change(Combo *c, bool gained, HWND other)
     c->focused = gained;
     if (gained) {
         if (c->edit) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
+        if (c->dead) return;
         notify(c, CBN_SETFOCUS);
     } else {
         close_up(c, false);
+        if (c->dead) return;
         if (c->edit) send(c->edit, 0x00B1, 0, 0);
+        if (c->dead) return;
         notify(c, CBN_KILLFOCUS);
     }
-    invalidate(c->hwnd);
+    if (!c->dead) invalidate(c->hwnd);
 }
 
 /* the list: a click outside the popup list (the compositor ends its grab) closes it */
@@ -379,26 +383,36 @@ LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
-    Combo *c = get(GetParent_(h));
+    tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(GetParent_(h));
+    Combo *c = pin.get();
     if (!c || !c->edit_old) return 0;
+    WNDPROC old = (WNDPROC)c->edit_old;
     switch (m) {
     case 0x0100:   /* WM_KEYDOWN */
         if (key(c, (UINT)wp, false)) return 0;
+        if (!pin.alive()) return 0;
         break;
     case 0x0104:   /* WM_SYSKEYDOWN */
         if ((wp == 0x26 || wp == 0x28) && key(c, (UINT)wp, true)) return 0;
+        if (!pin.alive()) return 0;
         break;
     case 0x0102:   /* WM_CHAR: Enter/Esc while dropped were handled as keys */
         if (c->dropped && (wp == '\r' || wp == 0x1B)) return 0;
         break;
     case 0x0087: {   /* WM_GETDLGCODE: Enter/Esc belong to an open list */
-        LRESULT r = tt_call_proc_raw((WNDPROC)c->edit_old, h, m, wp, lp);
-        return c->dropped ? r | 0x4 /* DLGC_WANTALLKEYS */ : r;
+        LRESULT r = tt_call_proc_raw(old, h, m, wp, lp);
+        return (pin.alive() && c->dropped) ? r | 0x4 /* DLGC_WANTALLKEYS */ : r;
     }
-    case 0x0007: focus_change(c, true, (HWND)wp); break;    /* WM_SETFOCUS */
-    case 0x0008: focus_change(c, false, (HWND)wp); break;   /* WM_KILLFOCUS */
+    case 0x0007:   /* WM_SETFOCUS */
+        focus_change(c, true, (HWND)wp);
+        if (!pin.alive()) return 0;
+        break;
+    case 0x0008:   /* WM_KILLFOCUS */
+        focus_change(c, false, (HWND)wp);
+        if (!pin.alive()) return 0;
+        break;
     }
-    return tt_call_proc_raw((WNDPROC)c->edit_old, h, m, wp, lp);
+    return tt_call_proc_raw(old, h, m, wp, lp);
 }
 /* as a program reads it from the combo box's list and edit windows (GWLP_WNDPROC): a thunk in user32's image (include/titania.h) */
 TT_IMAGE_PROCS("user32", wndproc_combo_subs, (void *)list_sub, (void *)edit_sub)
