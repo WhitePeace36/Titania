@@ -914,7 +914,7 @@ static WINAPI void *wt_alloc(DWORD cb) { return tt_heap_alloc(cb ? cb : 1, true)
 static WINAPI void wt_free(void *p) { if (p) tt_heap_free(p); }
 static WINAPI BOOL wt_add_store(PROV_DATA *pd, void *store)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd) || !safe_store_is(store)) return fail(ERROR_INVALID_PARAMETER);
+    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !safe_store_is(store)) return fail(ERROR_INVALID_PARAMETER);
     if (pd->chStores >= 0x100000) return fail(ERROR_NOT_ENOUGH_MEMORY);
     void *dup = store_dup(store);
     if (!dup) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -926,7 +926,7 @@ static WINAPI BOOL wt_add_store(PROV_DATA *pd, void *store)
 }
 static WINAPI BOOL wt_add_sgnr(PROV_DATA *pd, BOOL counter, DWORD idx, PROV_SGNR *sgnr)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd) || !sgnr || !tt_mem_readable(sgnr, sizeof(DWORD)))
+    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !sgnr || !tt_mem_readable(sgnr, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
     DWORD cb = sgnr->cbStruct;
     if (cb > sizeof(PROV_SGNR)) return fail(ERROR_INVALID_PARAMETER);
@@ -975,7 +975,7 @@ static WINAPI BOOL wt_add_cert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cid
 }
 static WINAPI BOOL wt_add_privdata(PROV_DATA *pd, PROV_PRIVDATA *priv)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd) || !priv || !tt_mem_readable(priv, sizeof *priv))
+    if (!pd || !tt_mem_writable(pd, sizeof *pd) || !priv || !tt_mem_readable(priv, sizeof *priv))
         return fail(ERROR_INVALID_PARAMETER);
     if (pd->csProvPrivData >= 0x100000) return fail(ERROR_NOT_ENOUGH_MEMORY);
     PROV_PRIVDATA *n = (PROV_PRIVDATA *)realloc(pd->pasProvPrivData, (size_t)(pd->csProvPrivData + 1) * sizeof(PROV_PRIVDATA));

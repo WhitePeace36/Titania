@@ -433,7 +433,7 @@ void clear_outs(Call &c)
         void *ptr = *(void **)(c.frame + p.off);
         if (!ptr) continue;
         uint32_t n;
-        if (p.attr & P_BASE) n = base_mem_size(p.fc);
+        if (p.attr & P_BASE) n = p.fc == FC_RANGE ? base_mem_size(p.type[1] & 0x0F) : base_mem_size(p.fc);
         else if ((p.attr & P_SIMPLEREF) || is_ref_array_or_str(p)) { if (*p.type == FC_BIND_CONTEXT) continue; n = e.memsize(p.type); }
         else if (*p.type >= FC_RP && *p.type <= FC_FP) {
             const uint8_t *t = p.type;

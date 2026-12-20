@@ -148,12 +148,20 @@ static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
     return 0;
 }
 
-/* TCP and UDP carry no disconnect data: these are shutdown() */
-static WINAPI int tt_WSASendDisconnect(SOCKET h, WSABUF *data) { (void)data; sref r; if (!r.get(h)) return SOCKET_ERROR; return shutdown(r.fd, SHUT_WR) ? fail() : 0; }
+/* TCP and UDP carry no disconnect data: these forward to tt_shutdown() */
+static WINAPI int tt_WSASendDisconnect(SOCKET h, WSABUF *data)
+{
+    (void)data;
+    typedef int (WINAPI *shutdown_fn)(SOCKET, int);
+    static shutdown_fn fn = (shutdown_fn)tt_builtin_lookup("ws2_32", "shutdown");
+    return fn ? fn(h, 1 /* SD_SEND */) : SOCKET_ERROR;
+}
 static WINAPI int tt_WSARecvDisconnect(SOCKET h, WSABUF *data)
 {
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (shutdown(r.fd, SHUT_RD)) return fail();
+    if (data && !user_writable(data, sizeof *data)) return fault();
+    typedef int (WINAPI *shutdown_fn)(SOCKET, int);
+    static shutdown_fn fn = (shutdown_fn)tt_builtin_lookup("ws2_32", "shutdown");
+    if (!fn || fn(h, 0 /* SD_RECEIVE */)) return SOCKET_ERROR;
     if (data) data->len = 0;
     return 0;
 }

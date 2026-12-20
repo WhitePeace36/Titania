@@ -43,6 +43,17 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 using namespace ndr;
 
 namespace {
+bool fill_random(void *p, size_t n)
+{
+    uint8_t *b = (uint8_t *)p;
+    while (n) {
+        ssize_t r = getrandom(b, n, 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        b += r; n -= (size_t)r;
+    }
+    return true;
+}
 
 typedef HANDLE (WINAPI *ct_t)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 template <class F> F fn(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
@@ -605,7 +616,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
             if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
             for (const Endpoint &e : *endpoints) if (e.ps == ps) return 0;
         }
-        uint8_t r[8]; if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) return RPC_S_CANT_CREATE_ENDPOINT;
+        uint8_t r[8]; if (!fill_random(r, sizeof r)) return RPC_S_CANT_CREATE_ENDPOINT;
         char b[40];
         if (ps == PS_TCP) snprintf(b, sizeof b, "%u", 49152u + ((r[0] | r[1] << 8) & 0x3FFF));   /* Windows' dynamic ports */
         else snprintf(b, sizeof b, "%sLRPC-%02x%02x%02x%02x%02x%02x%02x%02x", ps == PS_NP ? "\\pipe\\" : "", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
@@ -988,7 +999,7 @@ DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
     if (!b) return RPC_S_OUT_OF_MEMORY;
     b->protseq = PROTSEQ_NAME[ps];
     b->endpoint = ep;
-    getrandom(&b->assoc, sizeof b->assoc, 0);
+    fill_random(&b->assoc, sizeof b->assoc);
     *out = binding_publish(b);
     return 0;
 }
@@ -1081,7 +1092,7 @@ static LONG from_string(const std::string &sb, void **out)
     if (!b) return RPC_S_OUT_OF_MEMORY;
     b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
     if (!o.empty()) parse_guid(o, &b->object);
-    getrandom(&b->assoc, sizeof b->assoc, 0);
+    fill_random(&b->assoc, sizeof b->assoc);
     *out = binding_publish(b);
     return 0;
 }
@@ -1712,7 +1723,7 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
         c->object = b->object;
         c->server = false;
     }
-    getrandom(&c->assoc, sizeof c->assoc, 0);
+    fill_random(&c->assoc, sizeof c->assoc);
     *server_out = binding_publish(c);
     return 0;
 }

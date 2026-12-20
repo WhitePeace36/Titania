@@ -155,7 +155,7 @@ static WINAPI BOOL tt_FormatVerisignExtension(DWORD dwCertEncodingType, DWORD dw
 {
     (void)dwCertEncodingType; (void)dwFormatType; (void)pFormatStruct; (void)lpszStructType;
     if (!pbEncoded || !cbEncoded || !pcbFormat || !tt_mem_readable(pbEncoded, cbEncoded) ||
-        !tt_mem_readable(pcbFormat, sizeof *pcbFormat))
+        !tt_mem_writable(pcbFormat, sizeof *pcbFormat))
         return fail(E_INVALIDARG_);
 
     DWORD err = 0;
@@ -188,10 +188,12 @@ static WINAPI BOOL tt_FormatVerisignExtension(DWORD dwCertEncodingType, DWORD dw
         *pcbFormat = need;
         return TRUE;
     }
-    if (*pcbFormat < need) {
+    DWORD cap = *pcbFormat;
+    if (cap < need) {
         *pcbFormat = need;
         return fail(ERROR_MORE_DATA);
     }
+    if (!tt_mem_writable(pbFormat, need)) return fail(E_INVALIDARG_);
     memcpy(pbFormat, w.data(), need);
     *pcbFormat = need;
     return TRUE;

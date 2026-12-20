@@ -1504,12 +1504,20 @@ static BOOL put_wstring(const std::string &s, void *buf, DWORD *len)
 }
 static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *name, void *buf, DWORD *len, DWORD *index)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!len || !tt_mem_writable(len, sizeof *len) || (index && !tt_mem_writable(index, sizeof *index))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     /* the request's own method needs no response (Windows answers it before WinHttpSendRequest) */
     bool reqh = (level & 0x80000000u) || (level & 0xFFFF) == 45 /* WINHTTP_QUERY_REQUEST_METHOD */;
     if (!reqh && !have_response(h.get())) return FALSE;
+    std::string custom;
+    if ((level & 0xFFFF) == 0xFFFF && name) {
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 8192, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        custom = u8(name);
+    }
     tt_http_req tmp, *q = h->req;
     if (reqh) {
         tmp.method = h->verb; tmp.url = h->url;
@@ -1518,21 +1526,25 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
         pthread_mutex_unlock(&h->mu);
         q = &tmp;
     }
-    std::string custom = (level & 0xFFFF) == 0xFFFF ? u8(name) : "";
     DWORD idx = index ? *index : 0;
     std::string v;
     int rc = tt_http_query(q, level, custom.c_str(), &idx, v);
     if (rc) { tt_set_last_error(rc == 2 ? ERROR_WINHTTP_INVALID_QUERY_REQUEST : ERROR_WINHTTP_HEADER_NOT_FOUND); return FALSE; }
     BOOL ok;
     if (level & 0x20000000u) {   /* FLAG_NUMBER */
-        if (!buf || !len || *len < 4) { if (len) *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         *(DWORD *)buf = (DWORD)strtoul(v.c_str(), nullptr, 10); *len = 4; ok = TRUE;
     } else if (level & 0x08000000u) {   /* FLAG_NUMBER64 */
-        if (!buf || !len || *len < 8) { if (len) *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!buf || *len < 8) { *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint64_t n = strtoull(v.c_str(), nullptr, 10); memcpy(buf, &n, 8); *len = 8; ok = TRUE;
     } else if (level & 0x40000000u) {   /* FLAG_SYSTEMTIME */
-        if (!buf || !len || *len < sizeof(tt_systemtime)) { if (len) *len = sizeof(tt_systemtime); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_http_parse_date(v.c_str(), (tt_systemtime *)buf)) { tt_set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND); return FALSE; }
+        if (!buf || *len < sizeof(tt_systemtime)) { *len = sizeof(tt_systemtime); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, sizeof(tt_systemtime))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_systemtime st{};
+        if (!tt_http_parse_date(v.c_str(), &st)) { tt_set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND); return FALSE; }
+        memcpy(buf, &st, sizeof st);
         *len = sizeof(tt_systemtime); ok = TRUE;
     } else ok = put_wstring(v, buf, len);
     if (ok && index) *index = idx;

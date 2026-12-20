@@ -787,8 +787,9 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
                                  bool allow_file_scheme, bool *from_cache_out = nullptr)
 {
     if (from_cache_out) *from_cache_out = false;
-    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
-    if (!pszUrl || !*pszUrl || !ppvObject || !tt_mem_readable(ppvObject, sizeof *ppvObject))
+    if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
+    size_t url_len = 0;
+    if (!pszUrl || !tt_safe_cwcsnlen(pszUrl, 32768, &url_len) || !url_len || !ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject))
         return fail(ERROR_INVALID_PARAMETER);
 
     if (is_cancelled()) return fail(ERROR_CANCELLED_);
@@ -799,20 +800,21 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     FT *last_sync_ptr = nullptr;
     DWORD *http_status_ptr = nullptr;
     if (pAuxInfo && tt_mem_readable(pAuxInfo, sizeof(DWORD))) {
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *) &&
+        DWORD aux_cb = pAuxInfo->cbSize;
+        if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *)) &&
             pAuxInfo->pLastSyncTime && tt_mem_writable(pAuxInfo->pLastSyncTime, sizeof(FT)))
             last_sync_ptr = pAuxInfo->pLastSyncTime;
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
+        if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
             pAuxInfo->dwMaxUrlRetrievalByteCount)
             max_bytes = std::min<size_t>(pAuxInfo->dwMaxUrlRetrievalByteCount, MAX_RETRIEVAL_BYTES);
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
+        if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *)) &&
             pAuxInfo->pftCacheResync && tt_mem_readable(pAuxInfo->pftCacheResync, sizeof(FT)))
             resync = pAuxInfo->pftCacheResync;
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD)))
+        if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD) &&
+            tt_mem_writable(&pAuxInfo->dwHttpStatusCode, sizeof(DWORD)))
             http_status_ptr = &pAuxInfo->dwHttpStatusCode;
     }
 
@@ -982,8 +984,9 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
                                                 DWORD dwTimeout, void **ppvObject, HANDLE hAsyncRetrieve,
                                                 void *pCredentials, void *pvVerify, CRYPT_RETRIEVE_AUX_INFO_ *pAuxInfo)
 {
-    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
-    if (!pszUrl || !*pszUrl) return fail(ERROR_INVALID_PARAMETER);
+    if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
+    size_t url_len = 0;
+    if (!pszUrl || !tt_safe_cstrnlen(pszUrl, 32768, &url_len) || !url_len) return fail(ERROR_INVALID_PARAMETER);
     WCHAR *w = tt_acp2w(pszUrl, -1);
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
     BOOL r = tt_CryptRetrieveObjectByUrlW(w, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pvVerify, pAuxInfo);
@@ -1021,8 +1024,8 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
                                               void *pCredentials, void *pExtraInfo)
 {
     (void)pIssuer; (void)pExtraInfo;
-    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
-    if (!pvPara || !ppvObject || !tt_mem_readable(ppvObject, sizeof *ppvObject))
+    if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
+    if (!pvPara || !ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject))
         return fail(ERROR_INVALID_PARAMETER);
 
     uint64_t when = (pftValidFor && tt_mem_readable(pftValidFor, sizeof *pftValidFor)) ? ft64(*pftValidFor) : now_ft();

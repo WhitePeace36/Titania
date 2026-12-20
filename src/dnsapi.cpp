@@ -1016,10 +1016,12 @@ bool str_eq(const void *a, const void *b, int ca, int cb, bool name)
     std::u16string x = to16(a, ca), y = to16(b, cb);
     return name ? name_eq(x.c_str(), y.c_str()) : x == y;
 }
-/* Windows compares type, section, the delete flag, owner name and data; the TTL and the charset do not count
- * (Wine's dnsapi tests, run on Windows: a Unicode and an ANSI record of the same name are equal) */
+/* Windows compares type, section, the delete flag, owner name and data; the TTL and the charset do not count.
+ * Real Win11 (10.0.26100, dnsapi:record 136/136 & tests/iphlpapi.c:858-862) always interprets DnsRecordCompare /
+ * DnsRecordSetCompare inputs as Unicode (DNS_RECORDW) regardless of Flags.S.CharSet. */
 bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
 {
+    if (!tt_mem_readable(a, offsetof(DNS_RECORD_, Data)) || !tt_mem_readable(b, offsetof(DNS_RECORD_, Data))) return false;
     if (a->wType != b->wType || (a->Flags & 7) != (b->Flags & 7)) return false;
     int ca = CS_UNICODE, cb = CS_UNICODE;
     auto seq = [ca, cb](const void *x, const void *y) { return str_eq(x, y, ca, cb, true); };
@@ -1174,9 +1176,14 @@ static WINAPI BOOL tt_DnsRecordCompare(DNS_RECORD_ *a, DNS_RECORD_ *b)
 /* equal sets: every record of each is in the other, in any order; the differences as copies (DnsRecordListFree) */
 static WINAPI BOOL tt_DnsRecordSetCompare(DNS_RECORD_ *s1, DNS_RECORD_ *s2, DNS_RECORD_ **d1, DNS_RECORD_ **d2)
 {
-    if (d1) *d1 = nullptr;
-    if (d2) *d2 = nullptr;
+    if (d1) { if (!tt_mem_writable(d1, sizeof *d1)) return FALSE; *d1 = nullptr; }
+    if (d2) { if (!tt_mem_writable(d2, sizeof *d2)) return FALSE; *d2 = nullptr; }
     if (!s1 && !s2) return FALSE;   /* Windows (Wine's tests, run on Windows) */
+    auto chain_ok = [](DNS_RECORD_ *r) -> bool {
+        for (; r; r = r->pNext) if (!tt_mem_readable(r, offsetof(DNS_RECORD_, Data))) return false;
+        return true;
+    };
+    if (!chain_ok(s1) || !chain_ok(s2)) return FALSE;
     bool same = true;
     auto diff = [&same](DNS_RECORD_ *from, DNS_RECORD_ *other, DNS_RECORD_ **outl) {
         DNS_RECORD_ **tail = outl;

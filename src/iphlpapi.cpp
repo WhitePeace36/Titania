@@ -2921,12 +2921,17 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     echo_job *j = (echo_job *)p;
     echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout, j->icmp ? j->icmp->cancel_fd : -1);
     if (!e.cancelled) {
-        DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
-        (void)n;
-        j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
-        size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
-        size_t dcap = j->size > hdr ? j->size - hdr : 0;
-        j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
+        if (tt_mem_writable(j->reply, j->size)) {
+            DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
+            (void)n;
+            j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
+            size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
+            size_t dcap = j->size > hdr ? j->size - hdr : 0;
+            j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
+        } else {
+            j->iosb.status = 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+            j->iosb.info = 0;
+        }
     } else {
         j->iosb.status = 0xC0000120u /* STATUS_CANCELLED */;
         j->iosb.info = 0;
@@ -3028,6 +3033,14 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         ~IcmpGuard() { icmp_release(h); }
     } ih_guard{ ih };
     if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+    if ((reqlen && !tt_mem_readable(req, reqlen)) ||
+        (opt && !tt_mem_readable(opt, sizeof *opt)) ||
+        !tt_mem_writable(reply, size)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0;
+    }
+    IP_OPTION_INFO_ opt_snap{};
+    if (opt) opt_snap = *opt;
+    const IP_OPTION_INFO_ *opt_use = opt ? &opt_snap : nullptr;
     /* an unspecified destination, or a source that is no address of this host: ERROR_INVALID_NETNAME (both families) */
     static const uint8_t zero16[16] = {};
     bool dst_zero = fam == AF_INET ? !((const sockaddr_in *)&dst)->sin_addr.s_addr : !memcmp(&((const sockaddr_in6 *)&dst)->sin6_addr, zero16, 16);
@@ -3070,7 +3083,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
             }
         }
         j->fam = fam; j->src = src ? *src : sockaddr_storage(); j->dst = dst; j->req.assign((const uint8_t *)req, (const uint8_t *)req + reqlen);
-        j->has_opt = opt; if (opt) j->opt = *opt;
+        j->has_opt = opt_use != nullptr; if (opt_use) j->opt = *opt_use;
         j->reply = reply; j->size = size; j->timeout = timeout;
         j->event = ev_obj;
         j->apc = event ? nullptr : apc; j->apc_ctx = apc_ctx;
@@ -3094,7 +3107,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         tt::ScopedLock l(ih->mu);
         if (ih->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     }
-    echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout, ih->cancel_fd);
+    echo_result e = do_echo(fam, src, dst, req, reqlen, opt_use, timeout, ih->cancel_fd);
     DWORD n = e.cancelled ? 0 : (fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size));
     icmp_release(ih);
     ih_guard.h = nullptr;
@@ -3112,7 +3125,9 @@ static WINAPI DWORD tt_IcmpSendEcho2Ex(HANDLE h, HANDLE ev, void *apc, void *ctx
 static sockaddr_storage v6addr(const void *wa) { sockaddr_storage s = {}; if (wa) memcpy(&s, wa, sizeof(sockaddr_in6)); s.ss_family = AF_INET6; return s; }
 static WINAPI DWORD tt_Icmp6SendEcho2(HANDLE h, HANDLE ev, void *apc, void *ctx, const void *src, const void *dst, void *req, WORD reqlen, IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
 {
-    if (!dst) { tt_set_last_error(ERR_INVALID_PARAMETER); return 0; }
+    if (!dst || !tt_mem_readable(dst, sizeof(sockaddr_in6)) || (src && !tt_mem_readable(src, sizeof(sockaddr_in6)))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER); return 0;
+    }
     sockaddr_storage s = v6addr(src), d = v6addr(dst);
     static const uint8_t zero[16] = {};
     bool has_src = src && memcmp(&((sockaddr_in6 *)&s)->sin6_addr, zero, 16);

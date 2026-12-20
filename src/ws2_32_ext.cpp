@@ -173,7 +173,9 @@ static BOOL xmit_sync(sref &r, sock_op *op)
     for (;;) {
         DWORD st = 0;
         pthread_mutex_lock(&r.s->m);
-        int a = attempt_xmit(r.s, op, &st);
+        if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
+        bool wq_busy = !r.s->wq.empty();
+        int a = wq_busy ? 0 : attempt_xmit(r.s, op, &st);
         pthread_mutex_unlock(&r.s->m);
         if (a) {
             delete op;
@@ -181,6 +183,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             set_wsa(0);
             return TRUE;
         }
+        if (wq_busy) { usleep(1000); continue; }
         if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
     }
 }
@@ -310,12 +313,35 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
-    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
+    pthread_mutex_lock(&r.s->m);
+    if (r.s->closed) { pthread_mutex_unlock(&r.s->m); set_wsa(WSAENOTSOCK); return FALSE; }
+    if (r.s->snd_buf || !r.s->wq.empty()) {
+        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
+        if (ov) {
+            sock_op *op = new_op(r.o.get(), ov, nullptr);
+            op->kind = OP_XMIT;
+            op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
+            tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            r.s->wq.push_back(op);
+            op_mark_busy(op);
+            __atomic_store_n(&r.s->wq_len, (uint32_t)r.s->wq.size(), __ATOMIC_RELEASE);
+            return queued_unlock(r.s) == 0;
+        }
+        pthread_mutex_unlock(&r.s->m);
+        sock_op *op = new (std::nothrow) sock_op();
+        if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        op->kind = OP_XMIT;
+        op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
+        return xmit_sync(r, op);
+    }
+    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { pthread_mutex_unlock(&r.s->m); fail(); return FALSE; }
     __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
     if (flags & TF_REUSE_SOCKET) {
-        tt::ScopedLock lk(r.s->m);
-        if (!reuse_locked(r.s)) { fail(); return FALSE; }
+        if (!reuse_locked(r.s)) { pthread_mutex_unlock(&r.s->m); fail(); return FALSE; }
     }
+    pthread_mutex_unlock(&r.s->m);
     if (ov) {
         ov->InternalHigh = 0;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);

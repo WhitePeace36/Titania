@@ -613,18 +613,36 @@ ctx_ref get_ctx(SecHandle *h)
     return ctx_ref(ctx_table.get(copy));
 }
 ULONG btype(const SecBuffer &b) { return b.BufferType & 0x0FFFFFFF; }
+struct SecBufSnap {
+    SecBuffer *guest = nullptr;
+    ULONG count = 0;
+    SecBuffer bufs[64];
+};
+bool snap_bufdesc(SecBufferDesc *d, SecBufSnap &s, bool need_write)
+{
+    s = {};
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return false;
+    SecBufferDesc hd = *d;
+    if (!hd.cBuffers || hd.cBuffers > 64 || !hd.pBuffers) return false;
+    size_t bytes = (size_t)hd.cBuffers * sizeof(SecBuffer);
+    if (need_write ? !tt_mem_writable(hd.pBuffers, bytes) : !tt_mem_readable(hd.pBuffers, bytes)) return false;
+    memcpy(s.bufs, hd.pBuffers, bytes);
+    s.guest = hd.pBuffers;
+    s.count = hd.cBuffers;
+    return true;
+}
+int snap_find(const SecBufSnap &s, ULONG type)
+{
+    for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == type) return (int)i;
+    return -1;
+}
 SecBuffer *find(SecBufferDesc *d, ULONG type)
 {
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return nullptr;
-    if (!d->cBuffers || d->cBuffers > 64 || !d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer))) return nullptr;
-    for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == type) return &d->pBuffers[i];
+    SecBufferDesc hd = *d;
+    if (!hd.cBuffers || hd.cBuffers > 64 || !hd.pBuffers || !tt_mem_readable(hd.pBuffers, (size_t)hd.cBuffers * sizeof(SecBuffer))) return nullptr;
+    for (ULONG i = 0; i < hd.cBuffers; i++) if (btype(hd.pBuffers[i]) == type) return &hd.pBuffers[i];
     return nullptr;
-}
-SecBuffer *slot1_writable(SecBufferDesc *d)
-{
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return nullptr;
-    if (d->cBuffers <= 1 || d->cBuffers > 64 || !d->pBuffers || !tt_mem_writable(&d->pBuffers[1], sizeof(SecBuffer))) return nullptr;
-    return &d->pBuffers[1];
 }
 bool is_schannel(const std::string &n)
 {
@@ -1599,19 +1617,23 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
 static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ctx, SecBufferDesc *in, ULONG req, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
 {
     bool is_new = !c;
-    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
+    SecBufSnap in_s;
+    bool has_in = snap_bufdesc(in, in_s, false);
+    int tin_i = has_in ? snap_find(in_s, SECBUFFER_TOKEN) : -1;
+    const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
     if (is_new) {
         if (!cr || !cr->ssl_ctx) return SEC_E_INVALID_HANDLE;
         if (!(cr->cred_use & 1u /* SECPKG_CRED_INBOUND */)) return SEC_E_NO_CREDENTIALS;
-        if (newctx && !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
+        if (!newctx) return SEC_E_INVALID_HANDLE;
+        if (!tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
         if (!tin || !tin->cbBuffer) return SEC_E_INCOMPLETE_MESSAGE;
         if (!tin->pvBuffer || tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
             return SEC_E_INVALID_TOKEN;
         if (!cr->is_dtls) {
             size_t need = 0;
             if (!complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need)) {
-                if (SecBuffer *s1 = slot1_writable(in); s1 && btype(*s1) == SECBUFFER_EMPTY) {
-                    s1->BufferType = SECBUFFER_MISSING; s1->cbBuffer = (ULONG)need;
+                if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
+                    in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
                 }
                 return SEC_E_INCOMPLETE_MESSAGE;
             }
@@ -1644,11 +1666,9 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
             SSL_set_verify(nc->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
         if (ssl_ex_idx >= 0) SSL_set_ex_data(nc->ssl, ssl_ex_idx, nc);
         extract_alpn_list(in, &nc->alpn_protos);
-        if (newctx) {
-            SecHandle nh{};
-            if (!ctx_table.insert(nc, &nh, 2)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
-            *newctx = nh;
-        }
+        SecHandle nh{};
+        if (!ctx_table.insert(nc, &nh, 2)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
+        *newctx = nh;
         c = ctx_ref(nc);
     } else if (newctx && newctx != ctx) {
         if (!tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
@@ -1671,8 +1691,8 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
                 size_t need = 0;
                 used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
                 if (!used) {
-                    if (SecBuffer *s1 = slot1_writable(in); s1 && btype(*s1) == SECBUFFER_EMPTY) {
-                        s1->BufferType = SECBUFFER_MISSING; s1->cbBuffer = (ULONG)need;
+                    if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
+                        in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
                     }
                     return SEC_E_INCOMPLETE_MESSAGE;
                 }
@@ -1701,33 +1721,43 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         }
     }
     size_t pending = BIO_ctrl_pending(c->wb);
-    SecBuffer *tout = find(out, SECBUFFER_TOKEN);
-    if (!tout && (tout = find(out, SECBUFFER_EMPTY)) && tt_mem_writable(tout, sizeof *tout)) tout->BufferType = SECBUFFER_TOKEN;
-    if (tout) {
-        if (!tt_mem_writable(tout, sizeof *tout)) {
+    SecBufSnap out_s;
+    bool has_out = snap_bufdesc(out, out_s, false);
+    int tout_i = has_out ? snap_find(out_s, SECBUFFER_TOKEN) : -1;
+    bool tout_was_empty = false;
+    if (tout_i < 0 && has_out) {
+        tout_i = snap_find(out_s, SECBUFFER_EMPTY);
+        tout_was_empty = tout_i >= 0;
+    }
+    if (tout_i >= 0) {
+        SecBuffer *gtout = &out_s.guest[tout_i];
+        if (!tt_mem_writable(gtout, sizeof *gtout)) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         }
+        if (tout_was_empty) gtout->BufferType = SECBUFFER_TOKEN;
+        const SecBuffer st_out = out_s.bufs[tout_i];
         if (req & ISC_REQ_ALLOCATE_MEMORY) {
             if (pending) {
-                tout->pvBuffer = out_alloc(pending);
-                if (!tout->pvBuffer) {
+                void *apv = out_alloc(pending);
+                if (!apv) {
                     c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
                     return SEC_E_INSUFFICIENT_MEMORY;
                 }
-                int n = BIO_read(c->wb, tout->pvBuffer, (int)pending);
-                tout->cbBuffer = n > 0 ? (ULONG)n : 0;
-            } else { tout->pvBuffer = nullptr; tout->cbBuffer = 0; }
-        } else if (pending > tout->cbBuffer) {
+                int n = BIO_read(c->wb, apv, (int)pending);
+                gtout->pvBuffer = apv;
+                gtout->cbBuffer = n > 0 ? (ULONG)n : 0;
+            } else { gtout->pvBuffer = nullptr; gtout->cbBuffer = 0; }
+        } else if (pending > st_out.cbBuffer) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
-            tout->cbBuffer = (ULONG)pending;
+            gtout->cbBuffer = (ULONG)pending;
             return SEC_E_INSUFFICIENT_MEMORY;
-        } else if (pending && (!tout->pvBuffer || !tt_mem_writable(tout->pvBuffer, pending))) {
+        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending))) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         } else {
-            int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0;
-            tout->cbBuffer = n > 0 ? (ULONG)n : 0;
+            int n = pending ? BIO_read(c->wb, st_out.pvBuffer, (int)pending) : 0;
+            gtout->cbBuffer = n > 0 ? (ULONG)n : 0;
         }
     }
     if (BIO_ctrl_pending(c->wb) == 0) {
@@ -1735,11 +1765,9 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra) {
-        if (SecBuffer *s1 = slot1_writable(in)) {
-            s1->BufferType = SECBUFFER_EXTRA;
-            s1->cbBuffer = (ULONG)extra;
-        }
+    if (extra && in_s.count > 1 && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
+        in_s.guest[1].BufferType = SECBUFFER_EXTRA;
+        in_s.guest[1].cbBuffer = (ULONG)extra;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
         *attr = (req & 0x0009C5FFu) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u);
@@ -1919,16 +1947,21 @@ static bool ntlm_compute_cipher_mac(const uint8_t key[32], uint32_t counter, ULO
 SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
     if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;
-    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
-    if (!tok || !tok->pvBuffer || (tok->BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
-    if (tok->cbBuffer < NTLM_TRAILER_SIZE) return SEC_E_BUFFER_TOO_SMALL;
-    if (!tt_mem_writable(tok, sizeof *tok) || !tt_mem_writable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
-    if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false)) return SEC_E_INVALID_TOKEN;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    if (ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer tok = s.bufs[ti];
+    if (!tok.pvBuffer || (tok.BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
+    if (tok.cbBuffer < NTLM_TRAILER_SIZE) return SEC_E_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(&s.guest[ti], sizeof(SecBuffer)) || !tt_mem_writable(tok.pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
+    SecBufferDesc sd{ 0, s.count, s.bufs };
+    if (!validate_ntlm_data_bufs(&sd, nullptr)) return SEC_E_INVALID_TOKEN;
     (void)qop;
     if (c->ntlm_remote) {   /* sealed when SEAL was negotiated, else only signed */
         uint8_t sig[16];
-        SECURITY_STATUS st = nlmp_sign(c, d, (c->ntlm_flags & 0x20u) != 0, sig);
-        if (st == SEC_E_OK) { memcpy(tok->pvBuffer, sig, sizeof sig); tok->cbBuffer = NTLM_TRAILER_SIZE; }
+        SECURITY_STATUS st = nlmp_sign(c, &sd, (c->ntlm_flags & 0x20u) != 0, sig);
+        if (st == SEC_E_OK) { memcpy(tok.pvBuffer, sig, sizeof sig); s.guest[ti].cbBuffer = NTLM_TRAILER_SIZE; }
         return st;
     }
     uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
@@ -1942,22 +1975,22 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     int outl = 0;
     bool ok = EVP_EncryptInit_ex(ec, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
     explicit_bzero(iv_full, sizeof iv_full);
-    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
-        SecBuffer &b = d->pBuffers[i];
+    for (ULONG i = 0; ok && i < s.count; i++) {
+        SecBuffer &b = s.bufs[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
         ok = EVP_EncryptUpdate(ec, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
     }
     if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1;
     EVP_CIPHER_CTX_free(ec);
     uint8_t mac[32] = {};
-    if (ok) ok = ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, d, mac);
+    if (ok) ok = ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac);
     if (!ok) { explicit_bzero(mac, sizeof mac); return SEC_E_INVALID_TOKEN; }
-    uint8_t *dst = (uint8_t *)tok->pvBuffer;
+    uint8_t *dst = (uint8_t *)tok.pvBuffer;
     wr_le32(dst, 1u /* NTLMSSP_MESSAGE_SIGNATURE Version = 1 */);
     memcpy(dst + 4, mac, 8);
     wr_le32(dst + 12, counter);
     explicit_bzero(mac, sizeof mac);
-    tok->cbBuffer = NTLM_TRAILER_SIZE;
+    s.guest[ti].cbBuffer = NTLM_TRAILER_SIZE;
     return SEC_E_OK;
 }
 
@@ -1965,18 +1998,24 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
 {
     (void)pfQOP;
     if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;
-    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
-    if (!tok || !tok->pvBuffer) return SEC_E_INVALID_TOKEN;
-    if (tok->cbBuffer != NTLM_TRAILER_SIZE) return SEC_E_MESSAGE_ALTERED;
-    if (!tt_mem_readable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
-    const uint8_t *src = (const uint8_t *)tok->pvBuffer;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false)) return SEC_E_INVALID_TOKEN;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    if (ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer tok = s.bufs[ti];
+    if (!tok.pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (tok.cbBuffer != NTLM_TRAILER_SIZE) return SEC_E_MESSAGE_ALTERED;
+    if (!tt_mem_readable(tok.pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
+    uint8_t src[NTLM_TRAILER_SIZE];
+    memcpy(src, tok.pvBuffer, sizeof src);
     if (rd_le32(src) != 1u) return SEC_E_MESSAGE_ALTERED;
     uint32_t counter = rd_le32(src + 12);
-    if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
-    if (c->ntlm_remote) return nlmp_verify(c, d, (c->ntlm_flags & 0x20u) != 0, src);
+    SecBufferDesc sd{ 0, s.count, s.bufs };
+    if (!validate_ntlm_data_bufs(&sd, nullptr)) return SEC_E_INVALID_TOKEN;
+    if (c->ntlm_remote) return nlmp_verify(c, &sd, (c->ntlm_flags & 0x20u) != 0, src);
     const char *dir = c->ntlm_server ? "C" : "S";
     uint8_t mac[32] = {};
-    if (!ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, d, mac)) {
+    if (!ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac)) {
         explicit_bzero(mac, sizeof mac);
         return SEC_E_INVALID_TOKEN;
     }
@@ -1992,8 +2031,8 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     int outl = 0;
     bool ok = EVP_DecryptInit_ex(dc, EVP_aes_256_ctr(), nullptr, c->sign_key, iv_full) == 1;
     explicit_bzero(iv_full, sizeof iv_full);
-    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
-        SecBuffer &b = d->pBuffers[i];
+    for (ULONG i = 0; ok && i < s.count; i++) {
+        SecBuffer &b = s.bufs[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
         ok = EVP_DecryptUpdate(dc, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
     }
@@ -2103,14 +2142,19 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     }
     tt::ScopedLock l(c->lock);
 
-    SecBuffer *alert_out = find(out, SECBUFFER_ALERT);
-    if (alert_out && !(req & ISC_REQ_ALLOCATE_MEMORY) && alert_out->cbBuffer == 0) {
+    SecBufSnap out_s;
+    bool has_out = snap_bufdesc(out, out_s, false);
+    int alert_i = has_out ? snap_find(out_s, SECBUFFER_ALERT) : -1;
+    if (alert_i >= 0 && !(req & ISC_REQ_ALLOCATE_MEMORY) && out_s.bufs[alert_i].cbBuffer == 0) {
         if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = (req & (0x10 | 8 | 4));
         if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0;
         return SEC_E_INSUFFICIENT_MEMORY;
     }
 
-    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
+    SecBufSnap in_s;
+    bool has_in = snap_bufdesc(in, in_s, false);
+    int tin_i = has_in ? snap_find(in_s, SECBUFFER_TOKEN) : -1;
+    const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
     size_t extra = 0;
     SECURITY_STATUS st = SEC_E_OK;
     if (c->pending_out) {
@@ -2138,7 +2182,9 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                     size_t need;
                     used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
                     if (!used) {
-                        if (SecBuffer *s1 = slot1_writable(in); s1 && btype(*s1) == SECBUFFER_EMPTY) { s1->BufferType = SECBUFFER_MISSING; s1->cbBuffer = (ULONG)need; }
+                        if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
+                            in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
+                        }
                         return SEC_E_INCOMPLETE_MESSAGE;
                     }
                     BIO_write(c->rb, tin->pvBuffer, (int)used);
@@ -2193,58 +2239,70 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     }
     /* output token: what OpenSSL wants to send (also an alert after a failure) */
     size_t pending = BIO_ctrl_pending(c->wb);
-    SecBuffer *tout = find(out, SECBUFFER_TOKEN);
-    if (!tout && (tout = find(out, SECBUFFER_EMPTY)) && tt_mem_writable(tout, sizeof *tout)) tout->BufferType = SECBUFFER_TOKEN;   /* Schannel accepts an EMPTY buffer for the token */
-    if (tout) {
-        if (!tt_mem_writable(tout, sizeof *tout)) {
+    int tout_i = has_out ? snap_find(out_s, SECBUFFER_TOKEN) : -1;
+    bool tout_was_empty = false;
+    if (tout_i < 0 && has_out) {
+        tout_i = snap_find(out_s, SECBUFFER_EMPTY);   /* Schannel accepts an EMPTY buffer for the token */
+        tout_was_empty = tout_i >= 0;
+    }
+    if (tout_i >= 0) {
+        SecBuffer *gtout = &out_s.guest[tout_i];
+        if (!tt_mem_writable(gtout, sizeof *gtout)) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         }
-        if ((req & ISC_REQ_ALLOCATE_MEMORY) || (is_new && !tout->pvBuffer && tout->cbBuffer >= pending)) {
+        if (tout_was_empty) gtout->BufferType = SECBUFFER_TOKEN;
+        const SecBuffer st_out = out_s.bufs[tout_i];
+        void *written_pv = nullptr;
+        ULONG written_cb = 0;
+        if ((req & ISC_REQ_ALLOCATE_MEMORY) || (is_new && !st_out.pvBuffer && st_out.cbBuffer >= pending)) {
             if (pending) {
-                tout->pvBuffer = out_alloc(pending);
-                if (!tout->pvBuffer) {
+                void *apv = out_alloc(pending);
+                if (!apv) {
                     c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
                     return SEC_E_INSUFFICIENT_MEMORY;
                 }
-                int n = BIO_read(c->wb, tout->pvBuffer, (int)pending);
-                tout->cbBuffer = n > 0 ? (ULONG)n : 0;
+                int n = BIO_read(c->wb, apv, (int)pending);
+                written_pv = apv;
+                written_cb = n > 0 ? (ULONG)n : 0;
+                gtout->pvBuffer = written_pv;
+                gtout->cbBuffer = written_cb;
             } else {
-                tout->pvBuffer = nullptr;
-                tout->cbBuffer = 0;
+                gtout->pvBuffer = nullptr;
+                gtout->cbBuffer = 0;
             }
-        } else if (pending > tout->cbBuffer) {
-            bool zero_cap = (tout->cbBuffer == 0);
+        } else if (pending > st_out.cbBuffer) {
+            bool zero_cap = (st_out.cbBuffer == 0);
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
-            tout->cbBuffer = (ULONG)pending;
+            gtout->cbBuffer = (ULONG)pending;
             return zero_cap ? SEC_E_INSUFFICIENT_MEMORY : SEC_E_BUFFER_TOO_SMALL;
-        } else if (pending && (!tout->pvBuffer || !tt_mem_writable(tout->pvBuffer, pending))) {
+        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending))) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         } else {
-            int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0;
-            tout->cbBuffer = n > 0 ? (ULONG)n : 0;
+            int n = pending ? BIO_read(c->wb, st_out.pvBuffer, (int)pending) : 0;
+            written_pv = st_out.pvBuffer;
+            written_cb = n > 0 ? (ULONG)n : 0;
+            gtout->cbBuffer = written_cb;
         }
-        if (c->is_dtls && !c->dtls_started && tout->cbBuffer > 0 && tout->pvBuffer) {
-            c->dtls_hello.assign((const uint8_t *)tout->pvBuffer, (const uint8_t *)tout->pvBuffer + tout->cbBuffer);
+        if (c->is_dtls && !c->dtls_started && written_cb > 0 && written_pv) {
+            c->dtls_hello.assign((const uint8_t *)written_pv, (const uint8_t *)written_pv + written_cb);
             c->dtls_retrans_seq = c->dtls_hello.size() > 10 ? c->dtls_hello[10] : 0;
             c->dtls_started = true;
         }
     }
-    if (alert_out && tt_mem_writable(alert_out, sizeof *alert_out)) {
-        alert_out->cbBuffer = 0;
-        if (req & ISC_REQ_ALLOCATE_MEMORY) alert_out->pvBuffer = nullptr;
+    if (alert_i >= 0 && tt_mem_writable(&out_s.guest[alert_i], sizeof(SecBuffer))) {
+        out_s.guest[alert_i].cbBuffer = 0;
+        if (req & ISC_REQ_ALLOCATE_MEMORY) out_s.guest[alert_i].pvBuffer = nullptr;
     }
     if (BIO_ctrl_pending(c->wb) == 0) {
         c->pending_out = false; c->pending_st = SEC_E_OK; c->pending_extra = 0;
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra) {   /* bytes past the handshake: the program passes them to DecryptMessage */
-        if (SecBuffer *s1 = slot1_writable(in)) {
-            s1->BufferType = SECBUFFER_EXTRA;
-            s1->cbBuffer = (ULONG)extra;
-        }
+    if (extra && in_s.count > 1 && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {   /* bytes past the handshake: the program passes them to DecryptMessage */
+        in_s.guest[1].BufferType = SECBUFFER_EXTRA;
+        in_s.guest[1].cbBuffer = (ULONG)extra;
     }
     /* the ISC_RET_* bits mirror the ISC_REQ_* bits Schannel honours (clients compare them) */
     if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = (req & 0x0009C5FFu) | 0x8000u /* STREAM */ | (c->is_dtls ? ISC_REQ_DATAGRAM : 0u);
@@ -2265,23 +2323,27 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (!c->done) return SEC_E_INVALID_HANDLE;
     if (c->ntlm) return ntlm_encrypt(c.get(), qop, d, seq);
     if (c->manual) accept_peer(c.get());
-    SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
-    if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
-    if (!tt_mem_writable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
-    if (!hb->pvBuffer || !tb->pvBuffer || (db->cbBuffer && !db->pvBuffer)) return SEC_E_INVALID_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, true)) return SEC_E_INVALID_TOKEN;
+    int hi = snap_find(s, SECBUFFER_STREAM_HEADER);
+    int di = snap_find(s, SECBUFFER_DATA);
+    int ti = snap_find(s, SECBUFFER_STREAM_TRAILER);
+    if (hi < 0 || di < 0 || ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer hb = s.bufs[hi], db = s.bufs[di], tb = s.bufs[ti];
+    if (!hb.pvBuffer || !tb.pvBuffer || (db.cbBuffer && !db.pvBuffer)) return SEC_E_INVALID_TOKEN;
     ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
-    if (db->cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
-    if (hb->cbBuffer < hdr || tb->cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
-    if (db->cbBuffer == 0) {
-        hb->cbBuffer = 0;
-        tb->cbBuffer = 0;
+    if (db.cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
+    if (hb.cbBuffer < hdr || tb.cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
+    if (db.cbBuffer == 0) {
+        s.guest[hi].cbBuffer = 0;
+        s.guest[ti].cbBuffer = 0;
         return SEC_E_OK;
     }
-    if (!tt_mem_writable(hb->pvBuffer, hdr) || !tt_mem_writable(tb->pvBuffer, trl) ||
-        !tt_mem_writable(db->pvBuffer, db->cbBuffer))
+    if (!tt_mem_writable(hb.pvBuffer, hdr) || !tt_mem_writable(tb.pvBuffer, trl) ||
+        !tt_mem_writable(db.pvBuffer, db.cbBuffer))
         return SEC_E_INVALID_TOKEN;
     ERR_clear_error();
-    int r = SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer);
+    int r = SSL_write(c->ssl, db.pvBuffer, (int)db.cbBuffer);
     if (r <= 0) {
         int e = SSL_get_error(c->ssl, r);
         char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
@@ -2289,20 +2351,20 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
         return SEC_E_INTERNAL_ERROR;
     }
     size_t n = BIO_ctrl_pending(c->wb);
-    if (n < (size_t)hdr + db->cbBuffer || n - hdr - db->cbBuffer > tb->cbBuffer) {
+    if (n < (size_t)hdr + db.cbBuffer || n - hdr - db.cbBuffer > tb.cbBuffer) {
         BIO_reset(c->wb);
-        tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db->cbBuffer, tb->cbBuffer);
+        tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
         return SEC_E_INTERNAL_ERROR;
     }
-    ULONG actual_trl = (ULONG)(n - hdr - db->cbBuffer);
-    if (actual_trl > trl && !tt_mem_writable(tb->pvBuffer, actual_trl)) {
+    ULONG actual_trl = (ULONG)(n - hdr - db.cbBuffer);
+    if (actual_trl > trl && !tt_mem_writable(tb.pvBuffer, actual_trl)) {
         BIO_reset(c->wb);
         return SEC_E_INVALID_TOKEN;
     }
-    BIO_read(c->wb, hb->pvBuffer, (int)hdr); hb->cbBuffer = hdr;
-    if (db->cbBuffer) BIO_read(c->wb, db->pvBuffer, (int)db->cbBuffer);
-    if (actual_trl) BIO_read(c->wb, tb->pvBuffer, (int)actual_trl);
-    tb->cbBuffer = actual_trl;
+    BIO_read(c->wb, hb.pvBuffer, (int)hdr); s.guest[hi].cbBuffer = hdr;
+    if (db.cbBuffer) BIO_read(c->wb, db.pvBuffer, (int)db.cbBuffer);
+    if (actual_trl) BIO_read(c->wb, tb.pvBuffer, (int)actual_trl);
+    s.guest[ti].cbBuffer = actual_trl;
     return SEC_E_OK;
 }
 
@@ -2315,18 +2377,19 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
         if (!c->done) return SEC_E_INVALID_HANDLE;
         return ntlm_decrypt(c.get(), d, seq, qop);
     }
-    SecBuffer *db = find(d, SECBUFFER_DATA);
-    if (!db || !db->pvBuffer) return SEC_E_INVALID_TOKEN;
-    if (!tt_mem_writable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
-    uint8_t *p = (uint8_t *)db->pvBuffer;
-    size_t total = db->cbBuffer, need;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, true)) return SEC_E_INVALID_TOKEN;
+    int di = snap_find(s, SECBUFFER_DATA);
+    if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;
+    uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
+    size_t total = s.bufs[di].cbBuffer, need;
     if (total > 64u * 1024u * 1024u || (total && !tt_mem_readable(p, total))) return SEC_E_INVALID_TOKEN;
     size_t len = first_record(p, total, &need, c->is_dtls);
     if (!len) {
-        for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == SECBUFFER_EMPTY) { d->pBuffers[i].BufferType = SECBUFFER_MISSING; d->pBuffers[i].cbBuffer = (ULONG)need; break; }
+        for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == SECBUFFER_EMPTY) { s.guest[i].BufferType = SECBUFFER_MISSING; s.guest[i].cbBuffer = (ULONG)need; break; }
         return SEC_E_INCOMPLETE_MESSAGE;
     }
-    if (d->cBuffers < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
+    if (s.count < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
     if (!tt_mem_writable(p, len)) return SEC_E_INVALID_TOKEN;
     if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
     BIO_write(c->rb, p, (int)len);
@@ -2355,9 +2418,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
     ULONG hdr = c->is_dtls ? 13u : 5u;
     if (got > len - hdr) got = len - hdr;
     memmove(p + hdr, plain, got);
-    SecBuffer *b = d->pBuffers;
-    ULONG nb = d->cBuffers;
-    if (nb < 4) return SEC_E_INVALID_TOKEN;
+    SecBuffer *b = s.guest;
     b[0].BufferType = SECBUFFER_STREAM_HEADER; b[0].pvBuffer = p; b[0].cbBuffer = hdr;
     b[1].BufferType = SECBUFFER_DATA; b[1].pvBuffer = p + hdr; b[1].cbBuffer = (ULONG)got;
     b[2].BufferType = SECBUFFER_STREAM_TRAILER; b[2].pvBuffer = p + hdr + got; b[2].cbBuffer = (ULONG)(len - hdr - got);

@@ -878,7 +878,7 @@ again:
         if (!disabled_ok(rr.disabled_ft, path, below, when, flags)) not_anchor = true;
     }
     /* basic constraints and key usage of the CA certificates, with the path length limits */
-    int max_path = -1;
+    int64_t max_path = -1;
     size_t max_path_owner = 0;
     for (size_t k = n; k-- > 1;) {
         const CERT_CONTEXT *c = path[k];
@@ -897,7 +897,7 @@ again:
         else if (!ca) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
         if (max_path == 0 && !is_root) { errs[k] |= T_INVALID_BASIC_CONSTRAINTS; errs[max_path_owner] |= T_INVALID_BASIC_CONSTRAINTS; }
         if (max_path > 0 && !(self_issued(c) && !is_root)) max_path--;
-        if (bc && bc->fPathLenConstraint && (max_path < 0 || (int)bc->dwPathLenConstraint < max_path)) { max_path = (int)bc->dwPathLenConstraint; max_path_owner = k; }
+        if (bc && bc->fPathLenConstraint && (max_path < 0 || (int64_t)bc->dwPathLenConstraint < max_path)) { max_path = (int64_t)bc->dwPathLenConstraint; max_path_owner = k; }
         if (bc) tt_heap_free(bc);
         if (BITBLOB *ku = decode_ext<BITBLOB>(find_ext(c->pCertInfo, "2.5.29.15"), 14)) {
             if (ku->cbData && !(ku->pbData[0] & 0x04 /* keyCertSign */)) errs[k] |= T_NOT_VALID_FOR_USAGE;
@@ -1423,12 +1423,21 @@ bool is_ms_root(const CERT_CONTEXT *c)
 {
     return is_ms_policy_root(c, false) || is_ms_policy_root(c, true);
 }
-bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out)
+bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out, bool *bad_ptr = nullptr)
 {
+    if (bad_ptr) *bad_ptr = false;
     if (!para || !para->pvExtraPolicyPara) return false;
+    if (!tt_mem_readable(para->pvExtraPolicyPara, sizeof(DWORD))) {
+        if (bad_ptr) *bad_ptr = true;
+        return false;
+    }
     DWORD cb = 0;
     memcpy(&cb, para->pvExtraPolicyPara, sizeof cb);
     if (cb < sizeof(SSL_EXTRA)) return false;
+    if (!tt_mem_readable(para->pvExtraPolicyPara, sizeof(SSL_EXTRA))) {
+        if (bad_ptr) *bad_ptr = true;
+        return false;
+    }
     memcpy(out, para->pvExtraPolicyPara, sizeof(SSL_EXTRA));
     return true;
 }
@@ -1450,8 +1459,17 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         return fail(ERROR_FILE_NOT_FOUND);
     }
     if (id < 1 || id > 9) { TT_TRACE("CertVerifyCertificateChainPolicy: unknown policy %lu\n", (unsigned long)id); return fail(ERROR_FILE_NOT_FOUND); }
-    if (!c || !st) return fail(E_INVALIDARG_);
-    DWORD flags = para ? para->dwFlags : 0;
+    if (!c || !st || !tt_mem_readable(c, sizeof *c) || !tt_mem_writable(st, sizeof *st)) return fail(E_INVALIDARG_);
+    POLICY_PARA para_snap{};
+    const POLICY_PARA *para_use = nullptr;
+    if (para) {
+        if (!tt_mem_readable(para, sizeof *para)) return fail(E_INVALIDARG_);
+        para_snap = *para;
+        para_use = &para_snap;
+    }
+    DWORD flags = para_use ? para_use->dwFlags : 0;
+    SSL_EXTRA ssl_x = {};
+    bool have_ssl_x = false;
     switch (id) {
     case 1: /* BASE */ base_policy(c, flags, st); break;
     case 2: case 3: {   /* AUTHENTICODE, AUTHENTICODE_TS */
@@ -1466,9 +1484,10 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         break;
     }
     case 4: case 9: {   /* SSL (and SSL_F12) */
-        SSL_EXTRA x = {};
-        bool have_x = read_ssl_extra(para, &x);
-        DWORD checks = have_x ? x.fdwChecks : 0;
+        bool bad_extra = false;
+        have_ssl_x = read_ssl_extra(para_use, &ssl_x, &bad_extra);
+        if (bad_extra) return fail(E_INVALIDARG_);
+        DWORD checks = have_ssl_x ? ssl_x.fdwChecks : 0;
         DWORD bflags = flags | F_IGNORE_CA_REV | F_IGNORE_ROOT_REV;   /* SSL: an unknown revocation status counts on the end certificate only */
         if (checks & 0x100 /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */) bflags |= F_ALLOW_UNKNOWN_CA;
         if (checks & 0x2000 /* IGNORE_CERT_DATE_INVALID */) bflags |= F_IGNORE_TIME;
@@ -1478,9 +1497,11 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         if (st->dwError == CERT_E_CHAINING_ && (c->TrustStatus.dwErrorStatus & T_CYCLIC)) st->dwError = CERT_E_UNTRUSTEDROOT_;
         if ((checks & 0x80) && (st->dwError == E_REVOKED || st->dwError == E_REVOCATION_OFFLINE)) { st->dwError = 0; st->lChainIndex = st->lElementIndex = -1; }
         if (st->dwError == E_REVOKED) st->dwError = E_REVOKED;
-        if (!st->dwError && have_x && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName &&
+        if (!st->dwError && have_ssl_x && ssl_x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && ssl_x.pwszServerName &&
             !(checks & 0x1000 /* IGNORE_CERT_CN_INVALID */) && c->cChain && c->rgpChain[0]->cElement) {
-            if (!name_matches(c->rgpChain[0]->rgpElement[0]->pCertContext, w2u(x.pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
+            size_t sn = 0;
+            if (!tt_safe_cwcsnlen(ssl_x.pwszServerName, 4096, &sn)) return fail(E_INVALIDARG_);
+            if (!name_matches(c->rgpChain[0]->rgpElement[0]->pCertContext, w2u(ssl_x.pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
         }
         break;
     }
@@ -1509,19 +1530,22 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         break;
     }
     case 8: {   /* EV: a trusted chain whose end certificate carries the CA/B Forum EV policy */
-        base_policy(c, flags, st);
+        void *ev_ptr = st->pvExtraPolicyStatus;
         EV_STATUS es = {};
         bool have_es = false;
-        if (st->pvExtraPolicyStatus) {
+        if (ev_ptr) {
+            if (!tt_mem_readable(ev_ptr, sizeof(DWORD))) return fail(E_INVALIDARG_);
             DWORD cb = 0;
-            memcpy(&cb, st->pvExtraPolicyStatus, sizeof cb);
+            memcpy(&cb, ev_ptr, sizeof cb);
             if (cb >= sizeof(EV_STATUS)) {
-                memcpy(&es, st->pvExtraPolicyStatus, sizeof es);
+                if (!tt_mem_writable(ev_ptr, sizeof(EV_STATUS))) return fail(E_INVALIDARG_);
+                memcpy(&es, ev_ptr, sizeof es);
                 es.dwQualifiers = 0;
                 es.dwIssuanceUsageIndex = 0;
                 have_es = true;
             }
         }
+        base_policy(c, flags, st);
         if (!st->dwError) {
             bool ev = false;
             if (POLICIES *p = decode_ext<POLICIES>(find_ext(c->rgpChain[0]->rgpElement[0]->pCertContext->pCertInfo, "2.5.29.32"), 16)) {
@@ -1531,15 +1555,14 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
             if (!ev) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = 0; }
             else if (have_es) es.dwQualifiers = 0x1 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
         }
-        if (have_es) memcpy(st->pvExtraPolicyStatus, &es, sizeof es);
+        if (have_es) memcpy(ev_ptr, &es, sizeof es);
         break;
     }
     }
     if (__builtin_expect(tt_debug, 0) && st->dwError) {
         char host[256] = "";
-        SSL_EXTRA x = {};
-        if ((id == 4 || id == 9) && read_ssl_extra(para, &x) && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName)
-            tt_seh_safe_wstr((uintptr_t)x.pwszServerName, host, sizeof host);
+        if ((id == 4 || id == 9) && have_ssl_x && ssl_x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && ssl_x.pwszServerName)
+            tt_seh_safe_wstr((uintptr_t)ssl_x.pwszServerName, host, sizeof host);
         tt_log("CertVerifyCertificateChainPolicy(policy=%lu%s%s): error %#x at chain %ld elem %ld (chain err=%#x)\n",
                (unsigned long)id, host[0] ? " host=" : "", host,
                (unsigned)st->dwError, (long)st->lChainIndex, (long)st->lElementIndex,
@@ -1645,24 +1668,64 @@ struct REV_STATUS { DWORD cbSize, dwIndex, dwError, dwReason; BOOL fHasFreshness
 }
 static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void **contexts, DWORD flags, REV_PARA *para, REV_STATUS *st)
 {
-    if (!st || st->cbSize < offsetof(REV_STATUS, fHasFreshnessTime)) return fail(E_INVALIDARG_);
+    if (!st || !tt_mem_readable(st, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    DWORD st_cb = st->cbSize;
+    if (st_cb < offsetof(REV_STATUS, fHasFreshnessTime) || !tt_mem_writable(st, offsetof(REV_STATUS, fHasFreshnessTime)))
+        return fail(E_INVALIDARG_);
     st->dwIndex = 0; st->dwError = 0; st->dwReason = 0;
     if (!n) return TRUE;
     if ((enc & 0xFFFF) != 1 || type != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) { st->dwError = E_NO_REVOCATION_DLL; return fail(E_NO_REVOCATION_DLL); }
-    uint64_t when = para && para->cbSize >= offsetof(REV_PARA, pftTimeToUse) + sizeof(void *) && para->pftTimeToUse ? ft64(*para->pftTimeToUse) : now_ft();
+    size_t ctx_bytes = 0;
+    if (!contexts || !tt::checked_mul<size_t>(n, sizeof(void *), &ctx_bytes) || !tt_mem_readable(contexts, ctx_bytes))
+        return fail(E_INVALIDARG_);
+    std::vector<const CERT_CONTEXT *> ctxs;
+    ctxs.reserve(std::min<DWORD>(n, 64));
+    for (DWORD i = 0; i < n; i++) {
+        const CERT_CONTEXT *c = (const CERT_CONTEXT *)contexts[i];
+        if (!c || !tt_mem_readable(c, sizeof *c)) return fail(E_INVALIDARG_);
+        ctxs.push_back(c);
+    }
+    REV_PARA psnap{};
+    DWORD para_cb = 0;
+    if (para) {
+        if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_INVALIDARG_);
+        para_cb = para->cbSize;
+        size_t copy_cb = std::min<size_t>(para_cb, sizeof(REV_PARA));
+        if (copy_cb && !tt_mem_readable(para, copy_cb)) return fail(E_INVALIDARG_);
+        if (copy_cb) memcpy(&psnap, para, copy_cb);
+    }
+    uint64_t when = now_ft();
+    if (para_cb >= offsetof(REV_PARA, pftTimeToUse) + sizeof(void *) && psnap.pftTimeToUse) {
+        if (!tt_mem_readable(psnap.pftTimeToUse, sizeof(FT))) return fail(E_INVALIDARG_);
+        FT ft_snap = *psnap.pftTimeToUse;
+        when = ft64(ft_snap);
+    }
+    const CERT_CONTEXT *para_issuer = nullptr;
+    if (para_cb >= offsetof(REV_PARA, pIssuerCert) + sizeof(void *) && psnap.pIssuerCert) {
+        if (!tt_mem_readable(psnap.pIssuerCert, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
+        para_issuer = psnap.pIssuerCert;
+    }
     std::vector<void *> stores;
-    if (para && para->cbSize >= offsetof(REV_PARA, hCrlStore) + sizeof(void *) && para->hCrlStore) stores.push_back(para->hCrlStore);
-    if (para && para->cbSize >= offsetof(REV_PARA, rgCertStore) + sizeof(void *)) for (DWORD i = 0; i < para->cCertStore; i++) stores.push_back(para->rgCertStore[i]);
+    if (para_cb >= offsetof(REV_PARA, hCrlStore) + sizeof(void *) && psnap.hCrlStore) stores.push_back(psnap.hCrlStore);
+    if (para_cb >= offsetof(REV_PARA, rgCertStore) + sizeof(void *) && psnap.cCertStore) {
+        size_t st_bytes = 0;
+        if (!psnap.rgCertStore || !tt::checked_mul<size_t>(psnap.cCertStore, sizeof(void *), &st_bytes) ||
+            !tt_mem_readable(psnap.rgCertStore, st_bytes))
+            return fail(E_INVALIDARG_);
+        for (DWORD i = 0; i < psnap.cCertStore; i++) stores.push_back(psnap.rgCertStore[i]);
+    }
+    DWORD fetch_ms = (para_cb >= offsetof(REV_PARA, dwUrlRetrievalTimeout) + sizeof(DWORD) && psnap.dwUrlRetrievalTimeout)
+        ? psnap.dwUrlRetrievalTimeout : 15000;
     void *ca = system_store_open("CA"), *root = system_store_open("Root");
     stores.push_back(ca); stores.push_back(root);
     BOOL ok = TRUE;
     for (DWORD i = 0; i < n && ok; i++) {
-        const CERT_CONTEXT *c = (const CERT_CONTEXT *)contexts[i];
+        const CERT_CONTEXT *c = ctxs[i];
         if (c->hCertStore && store_is(c->hCertStore)) stores.push_back(c->hCertStore);
         const CERT_CONTEXT *issuer = nullptr;
         bool own = false;
-        if ((flags & 1 /* CERT_VERIFY_REV_CHAIN_FLAG */) && i + 1 < n) issuer = (const CERT_CONTEXT *)contexts[i + 1];
-        else if (para && para->cbSize >= offsetof(REV_PARA, pIssuerCert) + sizeof(void *) && para->pIssuerCert && i == 0) issuer = para->pIssuerCert;
+        if ((flags & 1 /* CERT_VERIFY_REV_CHAIN_FLAG */) && i + 1 < n) issuer = ctxs[i + 1];
+        else if (para_issuer && i == 0) issuer = para_issuer;
         else {
             for (void *s : stores) {
                 std::vector<const CERT_CONTEXT *> cands = candidates(c, { s });
@@ -1670,7 +1733,6 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
                 if (issuer) break;
             }
         }
-        DWORD fetch_ms = para && para->cbSize >= offsetof(REV_PARA, dwUrlRetrievalTimeout) + sizeof(DWORD) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : 15000;
         rev_result r = check_revocation(c, issuer, stores, when, fetch_ms, flags & 2 /* CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION */);
         if (own) cert_free(issuer);
         if (r.error) { st->dwIndex = i; st->dwError = r.error; st->dwReason = r.reason; ok = FALSE; tt_set_last_error(r.error); }

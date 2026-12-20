@@ -622,8 +622,9 @@ void registry_delete(const std::string &name)
 }
 
 /* ---- handles ---- */
-struct svc_handle { std::string name; int builtin; DWORD access; DWORD last_notify_state = 0; };   /* access: the rights granted at open (service_grant) */
+struct svc_handle { std::string name; int builtin; DWORD access; DWORD last_notify_state = 0; int firing = 0; };   /* access: the rights granted at open (service_grant) */
 pthread_mutex_t g_svc_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_svc_fire_cv = PTHREAD_COND_INITIALIZER;
 std::map<std::string, int> g_open_refs;
 std::set<std::string> g_marked_delete;
 void cancel_svc_watches_locked(svc_handle *sh);
@@ -642,6 +643,8 @@ void destroy_svc(void *p)
     {
         tt::ScopedLock lk(g_svc_lock);
         cancel_svc_watches_locked(sh);
+        while (sh->firing > 0)
+            pthread_cond_wait(&g_svc_fire_cv, &g_svc_lock);
         if (sh->builtin < 0) {
             std::string key = lower(sh->name);
             auto it = g_open_refs.find(key);
@@ -2558,6 +2561,7 @@ struct SvcWatch {
     DWORD mask;
     DWORD last_state;
     SERVICE_NOTIFY_2W_ *notify;
+    void *callback;
     tt_object *th_obj;
 };
 std::vector<SvcWatch> g_svc_watches;
@@ -2598,8 +2602,10 @@ void *svc_watch_thread(void *)
         usleep(10000);
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return nullptr;
         struct FiredWatch {
+            svc_handle *sh;
             tt_object *th_obj;
             SERVICE_NOTIFY_2W_ *notify;
+            void *callback;
             DWORD status[9];
             DWORD bit;
         };
@@ -2612,7 +2618,8 @@ void *svc_watch_thread(void *)
             }
             for (size_t i = 0; i < g_svc_watches.size();) {
                 SvcWatch &w = g_svc_watches[i];
-                if (!w.th_obj || !w.th_obj->u.thread.t || w.th_obj->u.thread.t->finished) {
+                if (!w.th_obj || !w.th_obj->u.thread.t ||
+                    __atomic_load_n(&w.th_obj->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
                     tt_object_release(w.th_obj);
                     g_svc_watches.erase(g_svc_watches.begin() + (long)i);
                     continue;
@@ -2627,9 +2634,12 @@ void *svc_watch_thread(void *)
                 DWORD bit = svc_state_bit(v.st.state);
                 if (v.st.state != w.last_state && (w.mask & bit)) {
                     w.sh->last_notify_state = v.st.state;
+                    w.sh->firing++;
                     FiredWatch fw{};
+                    fw.sh = w.sh;
                     fw.th_obj = w.th_obj;
                     fw.notify = w.notify;
+                    fw.callback = w.callback;
                     fill_status(v.st, fw.status);
                     fw.status[7] = status_pid(v);
                     fw.status[8] = 0;
@@ -2641,19 +2651,25 @@ void *svc_watch_thread(void *)
                 }
             }
         }
-        for (auto &f : fire) {
-            if (!__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
-                f.th_obj->u.thread.t && !f.th_obj->u.thread.t->finished &&
-                tt_mem_writable(f.notify, sizeof(*f.notify))) {
-                f.notify->dwNotificationStatus = 0;
-                memcpy(f.notify->ServiceStatus, f.status, sizeof(f.status));
-                f.notify->dwNotificationTriggered = f.bit;
-                f.notify->pszServiceNames = nullptr;
-                tt_queue_apc(f.th_obj->u.thread.t,
-                             (void (WINAPI *)(ULONG_PTR))(void *)f.notify->pfnNotifyCallback,
-                             (ULONG_PTR)f.notify);
+        if (!fire.empty()) {
+            for (auto &f : fire) {
+                if (!__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
+                    f.th_obj->u.thread.t &&
+                    !__atomic_load_n(&f.th_obj->u.thread.t->finished, __ATOMIC_ACQUIRE) &&
+                    tt_mem_writable(f.notify, sizeof(*f.notify))) {
+                    f.notify->dwNotificationStatus = 0;
+                    memcpy(f.notify->ServiceStatus, f.status, sizeof(f.status));
+                    f.notify->dwNotificationTriggered = f.bit;
+                    f.notify->pszServiceNames = nullptr;
+                    tt_queue_apc(f.th_obj->u.thread.t,
+                                 (void (WINAPI *)(ULONG_PTR))f.callback,
+                                 (ULONG_PTR)f.notify);
+                }
+                tt_object_release(f.th_obj);
             }
-            tt_object_release(f.th_obj);
+            tt::ScopedLock lk(g_svc_lock);
+            for (auto &f : fire) f.sh->firing--;
+            pthread_cond_broadcast(&g_svc_fire_cv);
         }
     }
 }
@@ -2663,7 +2679,9 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
 {
     if (!mask || (mask & ~0x3FFu)) return ERROR_INVALID_PARAMETER;
     if (!notify || !tt_mem_writable(notify, sizeof(*notify))) return ERROR_INVALID_PARAMETER;
-    if (notify->dwVersion != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !notify->pfnNotifyCallback) return ERROR_INVALID_PARAMETER;
+    DWORD ver = notify->dwVersion;
+    void *cb = (void *)notify->pfnNotifyCallback;
+    if (ver != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !cb) return ERROR_INVALID_PARAMETER;
     bool scm = is_scm(h);
     tt::Ref hobj = scm ? tt::Ref() : tt::handle(h, TT_OBJ_CUSTOM);
     if (!scm && (!hobj || hobj->u.custom.kind != 'V')) return ERROR_INVALID_HANDLE;
@@ -2699,7 +2717,7 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
                 if (rc != 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
                 g_svc_watcher_running = true;
             }
-            g_svc_watches.push_back({ sh, sh->name, sh->builtin, mask, sh->last_notify_state, notify, th.release() });
+            g_svc_watches.push_back({ sh, sh->name, sh->builtin, mask, sh->last_notify_state, notify, cb, th.release() });
         }
     }
     if (fire_now) {
@@ -2709,7 +2727,7 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
         notify->ServiceStatus[8] = 0;
         notify->dwNotificationTriggered = state_bit;
         notify->pszServiceNames = nullptr;
-        tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))(void *)notify->pfnNotifyCallback, (ULONG_PTR)notify);
+        tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))cb, (ULONG_PTR)notify);
     }
     return 0 /* ERROR_SUCCESS */;
 }

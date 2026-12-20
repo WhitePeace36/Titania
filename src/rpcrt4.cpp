@@ -14,7 +14,12 @@ constexpr LONG RPC_S_OK = 0, RPC_S_INVALID_STRING_UUID = 1705, RPC_S_UUID_LOCAL_
 void random_bytes(void *p, size_t n)
 {
     uint8_t *b = (uint8_t *)p;
-    while (n) { ssize_t r = getrandom(b, n, 0); if (r <= 0) break; b += r; n -= (size_t)r; }
+    while (n) {
+        ssize_t r = getrandom(b, n, 0);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        b += r; n -= (size_t)r;
+    }
 }
 int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 characters, no braces) */

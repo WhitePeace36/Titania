@@ -1299,11 +1299,13 @@ static WINAPI int tt_WSAAddressToStringW(const void *sa, DWORD len, void *info, 
 {
     if (not_started()) return SOCKET_ERROR;
     (void)info;
-    if (!sa || !outlen) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!sa || !outlen || !user_writable(outlen, sizeof *outlen)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     char buf[64];
     if (int e = address_text(sa, len, buf)) { set_wsa(e); return SOCKET_ERROR; }
     DWORD need = (DWORD)strlen(buf) + 1;
-    if (!out || *outlen < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD cap = *outlen;
+    if (!out || cap < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_writable(out, (size_t)need * sizeof(WCHAR))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     for (DWORD i = 0; i < need; i++) out[i] = (WCHAR)(unsigned char)buf[i];
     *outlen = need;
     return 0;
@@ -1312,11 +1314,13 @@ static WINAPI int tt_WSAAddressToStringA(const void *sa, DWORD len, void *info, 
 {
     if (not_started()) return SOCKET_ERROR;
     (void)info;
-    if (!sa || !outlen) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!sa || !outlen || !user_writable(outlen, sizeof *outlen)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     char buf[64];
     if (int e = address_text(sa, len, buf)) { set_wsa(e); return SOCKET_ERROR; }
     DWORD need = (DWORD)strlen(buf) + 1;
-    if (!out || *outlen < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD cap = *outlen;
+    if (!out || cap < need) { *outlen = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     memcpy(out, buf, need);
     *outlen = need;
     return 0;

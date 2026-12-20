@@ -1716,8 +1716,17 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         return put_string<C>("", buf, len);
     }
     if (!reqh && !received) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
+    if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     std::string custom;
-    if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
+    if ((level & 0xFFFF) == 0xFFFF && buf) {
+        size_t slen = 0;
+        bool ok_s = sizeof(C) == 1 ? tt_safe_cstrnlen((const char *)buf, 8192, &slen)
+                                   : tt_safe_cwcsnlen((const WCHAR *)buf, 8192, &slen);
+        if (!ok_s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
+    }
     tt_http_req tmp;
     tt_http_req *q = h->req;
     if (reqh) {
@@ -1734,13 +1743,18 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     BOOL ok;
     if (level & 0x20000000u) {   /* FLAG_NUMBER */
         if (!buf || !len || *len < 4) { if (len) *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         *(DWORD *)buf = (DWORD)strtoul(v.c_str(), nullptr, 10); *len = 4; ok = TRUE;
     } else if (level & 0x08000000u) {   /* FLAG_NUMBER64 */
         if (!buf || !len || *len < 8) { if (len) *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint64_t n = strtoull(v.c_str(), nullptr, 10); memcpy(buf, &n, 8); *len = 8; ok = TRUE;
     } else if (level & 0x40000000u) {   /* FLAG_SYSTEMTIME */
         if (!buf || !len || *len < sizeof(tt_systemtime)) { if (len) *len = sizeof(tt_systemtime); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_http_parse_date(v.c_str(), (tt_systemtime *)buf)) { tt_set_last_error(ERROR_HTTP_INVALID_QUERY_REQUEST); return FALSE; }
+        if (!tt_mem_writable(buf, sizeof(tt_systemtime))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_systemtime st{};
+        if (!tt_http_parse_date(v.c_str(), &st)) { tt_set_last_error(ERROR_HTTP_INVALID_QUERY_REQUEST); return FALSE; }
+        memcpy(buf, &st, sizeof st);
         *len = sizeof(tt_systemtime); ok = TRUE;
     } else ok = put_string<C>(v, buf, len);
     if (ok && index) *index = idx;

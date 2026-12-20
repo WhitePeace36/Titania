@@ -27,6 +27,9 @@
 #include <unordered_set>
 
 extern tt_thread *tt_ensure_thread(void);
+bool tt_tls_has_disallowed(void);                                    /* src/crypt32.cpp */
+bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
+void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/crypt32.cpp */
 
 namespace ws {
 
@@ -1997,6 +2000,24 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
     return hr;
 }
 
+static int ws_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
+{
+    if (!ok) return 0;
+    if (!tt_tls_has_disallowed()) return 1;
+    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    if (cert) {
+        unsigned char *der = nullptr;
+        int n = i2d_X509(cert, &der);
+        bool bad = n > 0 && tt_tls_is_disallowed_der(der, (size_t)n);
+        OPENSSL_free(der);
+        if (bad) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
     pthread_mutex_lock(&ch->lock);
     bool ok = fd < 0 || !ch->aborted;
@@ -2034,8 +2055,11 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         ERR_clear_error();
         ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) { ERR_clear_error(); cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE; }
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        if (X509_STORE *store = (X509_STORE *)tt_tls_get_x509_store(nullptr))
+            SSL_CTX_set_cert_store(ctx, store);
+        else
+            SSL_CTX_set_default_verify_paths(ctx);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
         ERR_clear_error();
         ssl = SSL_new(ctx);
         if (!ssl) { ERR_clear_error(); cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE; }

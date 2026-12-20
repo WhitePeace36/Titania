@@ -28,11 +28,16 @@
 #include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+bool tt_tls_has_disallowed(void);                                    /* src/crypt32.cpp */
+bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len); /* src/crypt32.cpp */
+void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/crypt32.cpp */
 
 #include <algorithm>
 #include <atomic>
@@ -1057,23 +1062,119 @@ static int poll_deadline(int fd, short events, int64_t deadline)
     }
 }
 
+struct LdapTlsVerifyCtx {
+    LdapSession *s;
+    int cb_result; /* -1 = not called, 0 = rejected, 1 = accepted */
+};
+
+static pthread_once_t g_ldap_ssl_ex_once = PTHREAD_ONCE_INIT;
+static int g_ldap_ssl_ex_idx = -1;
+static void init_ldap_ssl_ex() { g_ldap_ssl_ex_idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr); }
+
+static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
+{
+    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    if (cert && tt_tls_has_disallowed()) {
+        unsigned char *der = nullptr;
+        int n = i2d_X509(cert, &der);
+        bool bad = n > 0 && tt_tls_is_disallowed_der(der, (size_t)n);
+        OPENSSL_free(der);
+        if (bad) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+    }
+    SSL *ssl = (SSL *)X509_STORE_CTX_get_ex_data(xctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    auto *vctx = (ssl && g_ldap_ssl_ex_idx >= 0)
+        ? (LdapTlsVerifyCtx *)SSL_get_ex_data(ssl, g_ldap_ssl_ex_idx)
+        : nullptr;
+    if (vctx && vctx->s && vctx->s->server_cert_cb) {
+        if (X509_STORE_CTX_get_error_depth(xctx) > 0) return 1;
+        if (vctx->cb_result < 0) {
+            typedef void *(WINAPI *create_cert_fn)(DWORD, const BYTE *, DWORD);
+            static create_cert_fn create_cert = (create_cert_fn)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
+            void *cert_ctx = nullptr;
+            if (cert && create_cert) {
+                unsigned char *der = nullptr;
+                int n = i2d_X509(cert, &der);
+                if (n > 0) cert_ctx = create_cert(1 /* X509_ASN_ENCODING */, der, (DWORD)n);
+                OPENSSL_free(der);
+            }
+            /* Per WinLDAP VERIFYSERVERCERT contract, ownership of *ppServerCert transfers to the callback. */
+            typedef BOOLEAN (CDECL *verify_server_cert_fn)(LDAP_ *, void **);
+            BOOLEAN accepted = ((verify_server_cert_fn)vctx->s->server_cert_cb)(&vctx->s->pub, &cert_ctx);
+            vctx->cb_result = accepted ? 1 : 0;
+        }
+        if (!vctx->cb_result) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+        X509_STORE_CTX_set_error(xctx, X509_V_OK);
+        return 1;
+    }
+    return ok;
+}
+
 static ULONG session_upgrade_tls_locked(LdapSession *s, const std::string &sni_host, int timeout_ms)
 {
     if (s->ssl) return LDAP_SUCCESS;
+    pthread_once(&g_ldap_ssl_ex_once, init_ldap_ssl_ex);
     set_sock_timeout(s->sock, SO_RCVTIMEO, timeout_ms);
     set_sock_timeout(s->sock, SO_SNDTIMEO, timeout_ms);
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return LDAP_LOCAL_ERROR;
-    SSL_CTX_set_default_verify_paths(ctx);
+    if (X509_STORE *store = (X509_STORE *)tt_tls_get_x509_store(nullptr))
+        SSL_CTX_set_cert_store(ctx, store);
+    else
+        SSL_CTX_set_default_verify_paths(ctx);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ldap_tls_verify_cb);
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return LDAP_LOCAL_ERROR; }
     SSL_set_fd(ssl, s->sock);
-    if (!sni_host.empty()) SSL_set_tlsext_host_name(ssl, sni_host.c_str());
-    int rc = SSL_connect(ssl);
+    std::string host = sni_host;
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);
+    if (!host.empty()) {
+        unsigned char ip_buf[16];
+        bool is_ip = (inet_pton(AF_INET, host.c_str(), ip_buf) == 1 ||
+                      inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
+        int ok;
+        if (is_ip) {
+            ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str());
+        } else {
+            SSL_set_tlsext_host_name(ssl, host.c_str());
+            ok = X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host.c_str(), host.size());
+        }
+        if (ok != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            return LDAP_LOCAL_ERROR;
+        }
+    }
+    LdapTlsVerifyCtx vctx{ s, -1 };
+    if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, &vctx);
+    int64_t deadline = now_ms() + std::max(timeout_ms, 1000);
+    int rc = 0;
+    for (;;) {
+        ERR_clear_error();
+        rc = SSL_connect(ssl);
+        if (rc == 1) break;
+        int saved = errno;
+        int se = SSL_get_error(ssl, rc);
+        if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+        if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
+            int pr = poll_deadline(s->sock, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
+            if (pr > 0) continue;
+        }
+        break;
+    }
+    if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, nullptr);
     if (rc != 1) {
+        long vr = SSL_get_verify_result(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        return LDAP_SERVER_DOWN;
+        return (vr != X509_V_OK) ? LDAP_CONNECT_ERROR : LDAP_SERVER_DOWN;
     }
     s->ssl_ctx = ctx;
     s->ssl = ssl;
@@ -1174,16 +1275,44 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
         }
         return LDAP_SUCCESS;
     }
+    int64_t send_deadline = now_ms() + send_ms;
     size_t off = 0;
     while (off < len) {
         ssize_t n;
-        if (s->ssl) n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
-        else n = send(s->sock, buf + off, len - off, MSG_NOSIGNAL);
+        if (s->ssl) {
+            ERR_clear_error();
+            n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
+        } else {
+            n = send(s->sock, buf + off, len - off, MSG_NOSIGNAL);
+        }
         if (n <= 0) {
-            if (!s->ssl && errno == EINTR) continue;
-            if (!s->ssl && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (off) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
-                return LDAP_TIMEOUT;
+            if (s->ssl) {
+                int saved = errno;
+                int se = SSL_get_error(s->ssl, (int)n);
+                if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
+                    if ((saved == EAGAIN || saved == EWOULDBLOCK) && now_ms() >= send_deadline) {
+                        session_close_transport_locked(s);
+                        return LDAP_TIMEOUT;
+                    }
+                    int pr = poll_deadline(s->sock, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, send_deadline);
+                    if (pr > 0) continue;
+                    if (pr == 0) {
+                        session_close_transport_locked(s);
+                        return LDAP_TIMEOUT;
+                    }
+                } else if (se == SSL_ERROR_SYSCALL) {
+                    if (saved == EINTR) continue;
+                    if (saved == EAGAIN || saved == EWOULDBLOCK) {
+                        session_close_transport_locked(s);
+                        return LDAP_TIMEOUT;
+                    }
+                }
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (off) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
+                    return LDAP_TIMEOUT;
+                }
             }
             session_close_transport_locked(s);
             return LDAP_SERVER_DOWN;
@@ -1211,11 +1340,32 @@ static ULONG session_recv_exact_deadline_locked(LdapSession *s, uint8_t *buf, si
         }
         set_sock_timeout(s->sock, SO_RCVTIMEO, (int)std::min<int64_t>(rem, 300000));
         ssize_t n;
-        if (s->ssl) n = SSL_read(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
-        else n = recv(s->sock, buf + off, len - off, 0);
+        if (s->ssl) {
+            ERR_clear_error();
+            n = SSL_read(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
+        } else {
+            n = recv(s->sock, buf + off, len - off, 0);
+        }
         if (n <= 0) {
-            if (!s->ssl && errno == EINTR) continue;
-            if (!s->ssl && (errno == EAGAIN || errno == EWOULDBLOCK)) return LDAP_TIMEOUT;
+            if (s->ssl) {
+                int saved = errno;
+                int se = SSL_get_error(s->ssl, (int)n);
+                if (se == SSL_ERROR_WANT_READ) {
+                    if ((saved == EAGAIN || saved == EWOULDBLOCK) && now_ms() >= deadline) return LDAP_TIMEOUT;
+                    continue;
+                }
+                if (se == SSL_ERROR_WANT_WRITE) {
+                    int pr = poll_deadline(s->sock, POLLOUT, deadline);
+                    if (pr > 0) continue;
+                    if (pr == 0) return LDAP_TIMEOUT;
+                } else if (se == SSL_ERROR_SYSCALL) {
+                    if (saved == EINTR) continue;
+                    if (saved == EAGAIN || saved == EWOULDBLOCK) return LDAP_TIMEOUT;
+                }
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return LDAP_TIMEOUT;
+            }
             session_close_transport_locked(s);
             return LDAP_SERVER_DOWN;
         }

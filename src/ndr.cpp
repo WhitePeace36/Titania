@@ -352,6 +352,7 @@ uint32_t Eng::memsize(const uint8_t *f)
 uint32_t Eng::elem_memsize(const uint8_t *el)
 {
     if (*el == FC_EMBEDDED_COMPLEX) return memsize(rel(el + 2));
+    if (*el == FC_RANGE) return base_mem_size(el[1] & 0x0F);
     if ((*el >= FC_RP && *el <= FC_FP) || *el == FC_IP) return sizeof(void *);
     return base_mem_size(*el);
 }

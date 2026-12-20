@@ -142,8 +142,14 @@ void fill_random(BYTE *dst, size_t n)
 {
     if (!n) return;
     if (RAND_bytes(dst, (int)n) == 1) return;
-    ssize_t r = getrandom(dst, n, 0);
-    if (r == (ssize_t)n) return;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = getrandom(dst + got, n - got, 0);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    if (got == n) return;
     uint64_t seed = tt_qpc_100ns() ^ (uint64_t)(uintptr_t)dst;
     for (size_t i = 0; i < n; i++) {
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;
@@ -658,7 +664,6 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
     if (h->recv_in_flight || h->recv_queue.empty()) return WS_S_OK;
     if (h->rx_close_received || h->rx_close_delivered) {
         h->recv_queue.clear();
-        *buf_count = 0;
         return WS_S_OK;
     }
     if (h->rx_proto_err != WS_S_OK) return h->rx_proto_err;
@@ -903,9 +908,54 @@ HRESULT emit_recv_action(WsHandle *h, bool allow_send_fallback,
 
 /* ---- 13 exported APIs ---- */
 
+static bool snap_ws_headers(const WEB_SOCKET_HTTP_HEADER *hdrs, ULONG count,
+                            std::vector<std::pair<std::string, std::string>> &out, bool &bad_content)
+{
+    bad_content = false;
+    out.clear();
+    if (!count) return true;
+    size_t bytes = 0;
+    if (!hdrs || !tt::checked_mul<size_t>(count, sizeof *hdrs, &bytes) || !tt_mem_readable(hdrs, bytes))
+        return false;
+    out.reserve(std::min<ULONG>(count, 64));
+    for (ULONG i = 0; i < count; i++) {
+        WEB_SOCKET_HTTP_HEADER h = hdrs[i];
+        if (!h.pcName || h.ulNameLength == 0 || (h.ulValueLength > 0 && !h.pcValue)) {
+            bad_content = true;
+            return true;
+        }
+        if (h.ulNameLength > (1u << 20) || h.ulValueLength > (1u << 20) ||
+            !tt_mem_readable(h.pcName, h.ulNameLength) ||
+            (h.ulValueLength > 0 && !tt_mem_readable(h.pcValue, h.ulValueLength)))
+            return false;
+        out.emplace_back(std::string(h.pcName, h.ulNameLength),
+                         h.ulValueLength ? std::string(h.pcValue, h.ulValueLength) : std::string());
+    }
+    return true;
+}
+
+static bool snap_ws_cstrs(const char **arr, ULONG count, std::vector<std::string> &out, bool &bad_content)
+{
+    bad_content = false;
+    out.clear();
+    if (!count) return true;
+    size_t bytes = 0;
+    if (!arr || !tt::checked_mul<size_t>(count, sizeof *arr, &bytes) || !tt_mem_readable(arr, bytes))
+        return false;
+    out.reserve(std::min<ULONG>(count, 32));
+    for (ULONG i = 0; i < count; i++) {
+        const char *s = arr[i];
+        if (!s) { bad_content = true; return true; }
+        size_t n = 0;
+        if (!tt_safe_cstrnlen(s, 4096, &n)) return false;
+        out.emplace_back(s, n);
+    }
+    return true;
+}
+
 static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eType, PVOID pvValue, ULONG *pulSize)
 {
-    if (!pvValue || !pulSize) return WS_E_INVALIDARG;
+    if (!pvValue || !pulSize || !tt_mem_writable(pulSize, sizeof *pulSize)) return WS_E_INVALIDARG;
     ULONG val = 0;
     if (eType == WEB_SOCKET_SUPPORTED_VERSIONS_PROPERTY_TYPE) {
         val = WS_PROTOCOL_VERSION;
@@ -918,6 +968,7 @@ static WINAPI HRESULT tt_WebSocketGetGlobalProperty(WEB_SOCKET_PROPERTY_TYPE eTy
         *pulSize = sizeof(ULONG);
         return WS_E_INSUFFICIENT_BUFFER;
     }
+    if (!tt_mem_writable(pvValue, sizeof(ULONG))) return WS_E_INVALIDARG;
     memcpy(pvValue, &val, sizeof(ULONG));
     *pulSize = sizeof(ULONG);
     return WS_S_OK;
@@ -994,7 +1045,10 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
     const WEB_SOCKET_HTTP_HEADER *pInitialHeaders, ULONG ulInitialHeaderCount,
     WEB_SOCKET_HTTP_HEADER **pAdditionalHeaders, ULONG *pulAdditionalHeaderCount)
 {
-    if (!pAdditionalHeaders || !pulAdditionalHeaderCount) return WS_E_INVALIDARG;
+    if (!pAdditionalHeaders || !pulAdditionalHeaderCount ||
+        !tt_mem_writable(pAdditionalHeaders, sizeof *pAdditionalHeaders) ||
+        !tt_mem_writable(pulAdditionalHeaderCount, sizeof *pulAdditionalHeaderCount))
+        return WS_E_INVALIDARG;
     *pAdditionalHeaders = nullptr;
     *pulAdditionalHeaderCount = 0;
     if ((ulSubprotocolCount && !pszSubprotocols) ||
@@ -1002,55 +1056,41 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
         (ulInitialHeaderCount && !pInitialHeaders))
         return WS_E_INVALIDARG;
 
+    std::vector<std::pair<std::string, std::string>> init_hdrs;
+    std::vector<std::string> subprotos, exts;
+    bool bad_hdr = false, bad_sub = false, bad_ext = false;
+    if (!snap_ws_headers(pInitialHeaders, ulInitialHeaderCount, init_hdrs, bad_hdr) ||
+        !snap_ws_cstrs(pszSubprotocols, ulSubprotocolCount, subprotos, bad_sub) ||
+        !snap_ws_cstrs(pszExtensions, ulExtensionCount, exts, bad_ext))
+        return WS_E_INVALIDARG;
+
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (!h->is_client || h->aborted || h->state != WS_CREATED) {
-        pthread_mutex_unlock(&h->mu);
+    tt::ScopedLock lk(h->mu);
+    if (!h->is_client || h->aborted || h->state != WS_CREATED)
         return WS_E_ILLEGAL_METHOD_CALL;
-    }
+    if (bad_hdr || bad_sub || bad_ext) return WS_E_INVALIDARG;
 
-    for (ULONG i = 0; i < ulInitialHeaderCount; i++) {
-        if (!pInitialHeaders[i].pcName || pInitialHeaders[i].ulNameLength == 0 ||
-            (pInitialHeaders[i].ulValueLength > 0 && !pInitialHeaders[i].pcValue)) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
-    }
-
-    std::vector<std::string> subprotos;
     std::string subproto_hdr;
-    for (ULONG i = 0; i < ulSubprotocolCount; i++) {
-        if (!pszSubprotocols[i] || !valid_token_str(pszSubprotocols[i])) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
+    for (const auto &sp : subprotos) {
+        if (!valid_token_str(sp.c_str())) return WS_E_INVALIDARG;
         if (!subproto_hdr.empty()) subproto_hdr += ", ";
-        subproto_hdr += pszSubprotocols[i];
-        subprotos.emplace_back(pszSubprotocols[i]);
+        subproto_hdr += sp;
     }
 
-    std::vector<std::string> exts;
     std::string ext_hdr;
-    for (ULONG i = 0; i < ulExtensionCount; i++) {
-        if (!pszExtensions[i] || !*pszExtensions[i]) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
+    for (const auto &ex : exts) {
+        if (ex.empty()) return WS_E_INVALIDARG;
         if (!ext_hdr.empty()) ext_hdr += ", ";
-        ext_hdr += pszExtensions[i];
-        exts.emplace_back(pszExtensions[i]);
+        ext_hdr += ex;
     }
 
     BYTE rnd[16];
     fill_random(rnd, sizeof rnd);
     std::string key = base64_encode(rnd, sizeof rnd);
     std::string accept = compute_accept(key);
-    if (key.empty() || accept.empty()) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_FAIL;
-    }
+    if (key.empty() || accept.empty()) return WS_E_FAIL;
 
     std::vector<std::pair<std::string, std::string>> hdrs;
     hdrs.emplace_back("Connection", "Upgrade");
@@ -1068,7 +1108,6 @@ static WINAPI HRESULT tt_WebSocketBeginClientHandshake(
 
     *pAdditionalHeaders = h->hdr_array.data();
     *pulAdditionalHeaderCount = (ULONG)h->hdr_array.size();
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1079,38 +1118,45 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
     ULONG *pulSelectedSubprotocol)
 {
     if (ulResponseHeaderCount > 0 && !pResponseHeaders) return WS_E_INVALIDARG;
+    if ((pulSelectedExtensionCount && !tt_mem_writable(pulSelectedExtensionCount, sizeof *pulSelectedExtensionCount)) ||
+        (pulSelectedSubprotocol && !tt_mem_writable(pulSelectedSubprotocol, sizeof *pulSelectedSubprotocol)))
+        return WS_E_INVALIDARG;
+    ULONG ext_cap = pulSelectedExtensionCount ? *pulSelectedExtensionCount : 0;
+    if (pulSelectedExtensionCount && pulSelectedExtensions && ext_cap > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul<size_t>(ext_cap, sizeof(ULONG), &bytes) || !tt_mem_writable(pulSelectedExtensions, bytes))
+            return WS_E_INVALIDARG;
+    }
+
+    std::vector<std::pair<std::string, std::string>> resp_hdrs;
+    bool bad_hdr = false;
+    if (!snap_ws_headers(pResponseHeaders, ulResponseHeaderCount, resp_hdrs, bad_hdr))
+        return WS_E_INVALIDARG;
+
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (!h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED) {
-        pthread_mutex_unlock(&h->mu);
+    tt::ScopedLock lk(h->mu);
+    if (!h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED)
         return WS_E_ILLEGAL_METHOD_CALL;
-    }
+    if (bad_hdr) return WS_E_INVALIDARG;
 
     std::vector<std::string> upgrade_vals, conn_vals, accept_vals, proto_vals, ext_vals;
-    for (ULONG i = 0; i < ulResponseHeaderCount; i++) {
-        const auto &hdr = pResponseHeaders[i];
-        if (!hdr.pcName || hdr.ulNameLength == 0 || (hdr.ulValueLength > 0 && !hdr.pcValue)) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
-        std::string nm(hdr.pcName, hdr.ulNameLength);
-        std::string vl = hdr.ulValueLength ? std::string(hdr.pcValue, hdr.ulValueLength) : std::string();
-        if (iequals(nm, "Upgrade")) upgrade_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Connection")) conn_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Accept")) accept_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Protocol")) proto_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Extensions")) ext_vals.push_back(std::move(vl));
+    for (const auto &hdr : resp_hdrs) {
+        const std::string &nm = hdr.first;
+        const std::string &vl = hdr.second;
+        if (iequals(nm, "Upgrade")) upgrade_vals.push_back(vl);
+        else if (iequals(nm, "Connection")) conn_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Accept")) accept_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Protocol")) proto_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Extensions")) ext_vals.push_back(vl);
     }
 
     if (!header_has_token_ci(upgrade_vals, "websocket") ||
         !header_has_token_ci(conn_vals, "Upgrade") ||
         accept_vals.size() != 1 ||
-        trim_ows(accept_vals[0]) != h->expected_accept) {
-        pthread_mutex_unlock(&h->mu);
+        trim_ows(accept_vals[0]) != h->expected_accept)
         return WS_E_INVALID_PROTOCOL_FORMAT;
-    }
 
     ULONG sel_proto = (ULONG)-1;
     if (!proto_vals.empty()) {
@@ -1119,10 +1165,7 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
             auto t = split_comma_tokens(v);
             toks.insert(toks.end(), t.begin(), t.end());
         }
-        if (toks.size() != 1) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALID_PROTOCOL_FORMAT;
-        }
+        if (toks.size() != 1) return WS_E_INVALID_PROTOCOL_FORMAT;
         bool found = false;
         for (size_t i = 0; i < h->client_subprotocols.size(); i++) {
             if (h->client_subprotocols[i] == toks[0]) {
@@ -1131,10 +1174,7 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
                 break;
             }
         }
-        if (!found) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_SUBPROTOCOL_NOT_SUPPORTED;
-        }
+        if (!found) return WS_E_SUBPROTOCOL_NOT_SUPPORTED;
     }
 
     std::vector<ULONG> sel_exts;
@@ -1150,19 +1190,15 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
                         break;
                     }
                 }
-                if (!found) {
-                    pthread_mutex_unlock(&h->mu);
-                    return WS_E_PROTOCOL_EXTENSIONS_NOT_SUPP;
-                }
+                if (!found) return WS_E_PROTOCOL_EXTENSIONS_NOT_SUPP;
             }
         }
     }
 
     if (pulSelectedExtensionCount) {
         if (!sel_exts.empty()) {
-            if (!pulSelectedExtensions || *pulSelectedExtensionCount < (ULONG)sel_exts.size()) {
+            if (!pulSelectedExtensions || ext_cap < (ULONG)sel_exts.size()) {
                 *pulSelectedExtensionCount = (ULONG)sel_exts.size();
-                pthread_mutex_unlock(&h->mu);
                 return WS_E_INSUFFICIENT_BUFFER;
             }
             memcpy(pulSelectedExtensions, sel_exts.data(), sel_exts.size() * sizeof(ULONG));
@@ -1174,7 +1210,6 @@ static WINAPI HRESULT tt_WebSocketEndClientHandshake(
     h->hdr_array.clear();
     h->hdr_strings.clear();
     h->state = WS_OPEN;
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1185,89 +1220,78 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
     const WEB_SOCKET_HTTP_HEADER *pRequestHeaders, ULONG ulRequestHeaderCount,
     WEB_SOCKET_HTTP_HEADER **pResponseHeaders, ULONG *pulResponseHeaderCount)
 {
-    if (!pResponseHeaders || !pulResponseHeaderCount) return WS_E_INVALIDARG;
+    if (!pResponseHeaders || !pulResponseHeaderCount ||
+        !tt_mem_writable(pResponseHeaders, sizeof *pResponseHeaders) ||
+        !tt_mem_writable(pulResponseHeaderCount, sizeof *pulResponseHeaderCount))
+        return WS_E_INVALIDARG;
     *pResponseHeaders = nullptr;
     *pulResponseHeaderCount = 0;
     if (!pRequestHeaders || ulRequestHeaderCount == 0) return WS_E_INVALIDARG;
     if (ulExtensionSelectedCount > 0 && !pszExtensionSelected) return WS_E_INVALIDARG;
 
+    std::string subproto_sel;
+    if (pszSubprotocolSelected) {
+        size_t n = 0;
+        if (!tt_safe_cstrnlen(pszSubprotocolSelected, 4096, &n)) return WS_E_INVALIDARG;
+        subproto_sel.assign(pszSubprotocolSelected, n);
+    }
+    std::vector<std::pair<std::string, std::string>> req_hdrs;
+    std::vector<std::string> ext_sels;
+    bool bad_hdr = false, bad_ext = false;
+    if (!snap_ws_headers(pRequestHeaders, ulRequestHeaderCount, req_hdrs, bad_hdr) ||
+        !snap_ws_cstrs(pszExtensionSelected, ulExtensionSelectedCount, ext_sels, bad_ext))
+        return WS_E_INVALIDARG;
+
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (h->is_client || h->aborted || h->state != WS_CREATED) {
-        pthread_mutex_unlock(&h->mu);
+    tt::ScopedLock lk(h->mu);
+    if (h->is_client || h->aborted || h->state != WS_CREATED)
         return WS_E_ILLEGAL_METHOD_CALL;
-    }
+    if (bad_hdr || bad_ext) return WS_E_INVALIDARG;
 
     std::vector<std::string> upgrade_vals, conn_vals, key_vals, ver_vals, proto_vals, ext_vals, host_vals;
-    for (ULONG i = 0; i < ulRequestHeaderCount; i++) {
-        const auto &hdr = pRequestHeaders[i];
-        if (!hdr.pcName || hdr.ulNameLength == 0 || (hdr.ulValueLength > 0 && !hdr.pcValue)) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
-        std::string nm(hdr.pcName, hdr.ulNameLength);
-        std::string vl = hdr.ulValueLength ? std::string(hdr.pcValue, hdr.ulValueLength) : std::string();
-        if (iequals(nm, "Upgrade")) upgrade_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Connection")) conn_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Key")) key_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Version")) ver_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Protocol")) proto_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Sec-WebSocket-Extensions")) ext_vals.push_back(std::move(vl));
-        else if (iequals(nm, "Host")) host_vals.push_back(std::move(vl));
+    for (const auto &hdr : req_hdrs) {
+        const std::string &nm = hdr.first;
+        const std::string &vl = hdr.second;
+        if (iequals(nm, "Upgrade")) upgrade_vals.push_back(vl);
+        else if (iequals(nm, "Connection")) conn_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Key")) key_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Version")) ver_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Protocol")) proto_vals.push_back(vl);
+        else if (iequals(nm, "Sec-WebSocket-Extensions")) ext_vals.push_back(vl);
+        else if (iequals(nm, "Host")) host_vals.push_back(vl);
     }
 
     if (!header_has_token_ci(upgrade_vals, "websocket") ||
-        !header_has_token_ci(conn_vals, "Upgrade")) {
-        pthread_mutex_unlock(&h->mu);
+        !header_has_token_ci(conn_vals, "Upgrade"))
         return WS_E_INVALID_PROTOCOL_FORMAT;
-    }
 
-    if (ver_vals.empty()) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_INVALID_PROTOCOL_FORMAT;
-    }
-    if (ver_vals.size() != 1 || trim_ows(ver_vals[0]) != "13") {
-        pthread_mutex_unlock(&h->mu);
+    if (ver_vals.empty()) return WS_E_INVALID_PROTOCOL_FORMAT;
+    if (ver_vals.size() != 1 || trim_ows(ver_vals[0]) != "13")
         return WS_E_PROTOCOL_VERSION_NOT_SUPP;
-    }
 
-    if (key_vals.size() != 1 || host_vals.size() != 1 || trim_ows(host_vals[0]).empty()) {
-        pthread_mutex_unlock(&h->mu);
+    if (key_vals.size() != 1 || host_vals.size() != 1 || trim_ows(host_vals[0]).empty())
         return WS_E_INVALID_PROTOCOL_FORMAT;
-    }
 
     std::string key = trim_ows(key_vals[0]);
-    if (!base64_decode_exact16(key)) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_INVALID_PROTOCOL_FORMAT;
-    }
+    if (!base64_decode_exact16(key)) return WS_E_INVALID_PROTOCOL_FORMAT;
 
-    if (pszSubprotocolSelected && *pszSubprotocolSelected) {
-        if (!valid_token_str(pszSubprotocolSelected)) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
+    if (!subproto_sel.empty()) {
+        if (!valid_token_str(subproto_sel.c_str())) return WS_E_INVALIDARG;
         bool offered = false;
         for (const auto &v : proto_vals) {
             for (const auto &tok : split_comma_tokens(v))
-                if (tok == pszSubprotocolSelected) { offered = true; break; }
+                if (tok == subproto_sel) { offered = true; break; }
             if (offered) break;
         }
-        if (!offered) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_SUBPROTOCOL_NOT_SUPPORTED;
-        }
+        if (!offered) return WS_E_SUBPROTOCOL_NOT_SUPPORTED;
     }
 
     std::string ext_resp;
-    for (ULONG i = 0; i < ulExtensionSelectedCount; i++) {
-        if (!pszExtensionSelected[i] || !*pszExtensionSelected[i]) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
-        std::string want_ext = ext_base_name(pszExtensionSelected[i]);
+    for (const auto &es : ext_sels) {
+        if (es.empty()) return WS_E_INVALIDARG;
+        std::string want_ext = ext_base_name(es);
         bool offered = false;
         for (const auto &v : ext_vals) {
             for (const auto &entry : split_comma_tokens(v)) {
@@ -1275,26 +1299,20 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
             }
             if (offered) break;
         }
-        if (!offered) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_PROTOCOL_EXTENSIONS_NOT_SUPP;
-        }
+        if (!offered) return WS_E_PROTOCOL_EXTENSIONS_NOT_SUPP;
         if (!ext_resp.empty()) ext_resp += ", ";
-        ext_resp += pszExtensionSelected[i];
+        ext_resp += es;
     }
 
     std::string accept = compute_accept(key);
-    if (accept.empty()) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_FAIL;
-    }
+    if (accept.empty()) return WS_E_FAIL;
 
     std::vector<std::pair<std::string, std::string>> resp;
     resp.emplace_back("Upgrade", "websocket");
     resp.emplace_back("Connection", "Upgrade");
     resp.emplace_back("Sec-WebSocket-Accept", accept);
-    if (pszSubprotocolSelected && *pszSubprotocolSelected)
-        resp.emplace_back("Sec-WebSocket-Protocol", pszSubprotocolSelected);
+    if (!subproto_sel.empty())
+        resp.emplace_back("Sec-WebSocket-Protocol", subproto_sel);
     if (!ext_resp.empty())
         resp.emplace_back("Sec-WebSocket-Extensions", ext_resp);
 
@@ -1303,7 +1321,6 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
 
     *pResponseHeaders = h->hdr_array.data();
     *pulResponseHeaderCount = (ULONG)h->hdr_array.size();
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1312,15 +1329,12 @@ static WINAPI HRESULT tt_WebSocketEndServerHandshake(WEB_SOCKET_HANDLE hWebSocke
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED) {
-        pthread_mutex_unlock(&h->mu);
+    tt::ScopedLock lk(h->mu);
+    if (h->is_client || h->aborted || h->state != WS_HANDSHAKE_STARTED)
         return WS_E_ILLEGAL_METHOD_CALL;
-    }
     h->hdr_array.clear();
     h->hdr_strings.clear();
     h->state = WS_OPEN;
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1332,19 +1346,40 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (h->state != WS_OPEN || h->aborted) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_ILLEGAL_METHOD_CALL;
+    WEB_SOCKET_BUFFER bsnap{};
+    bool has_buf = false;
+    std::vector<BYTE> payload_copy;
+    if (pBuffer &&
+        BufferType != WEB_SOCKET_PING_PONG_BUFFER_TYPE &&
+        BufferType != WEB_SOCKET_UNSOLICITED_PONG_BUFFER_TYPE) {
+        if (!tt_mem_readable(pBuffer, sizeof *pBuffer)) return WS_E_INVALIDARG;
+        bsnap = *pBuffer;
+        has_buf = true;
+        if (BufferType == WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
+            BufferType == WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
+            BufferType == WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE ||
+            BufferType == WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
+            if (bsnap.Data.ulBufferLength > 0 && bsnap.Data.pbBuffer &&
+                (size_t)bsnap.Data.ulBufferLength <= WS_MAX_FRAME_PAYLOAD &&
+                (size_t)bsnap.Data.ulBufferLength <= SIZE_MAX - 14) {
+                if (!tt_mem_readable(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
+                    return WS_E_INVALIDARG;
+                payload_copy.assign(bsnap.Data.pbBuffer, bsnap.Data.pbBuffer + bsnap.Data.ulBufferLength);
+            }
+        } else if (BufferType == WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+            if (bsnap.CloseStatus.ulReasonLength > 0 && bsnap.CloseStatus.ulReasonLength <= 123 &&
+                bsnap.CloseStatus.pbReason) {
+                if (!tt_mem_readable(bsnap.CloseStatus.pbReason, bsnap.CloseStatus.ulReasonLength))
+                    return WS_E_INVALIDARG;
+                payload_copy.assign(bsnap.CloseStatus.pbReason, bsnap.CloseStatus.pbReason + bsnap.CloseStatus.ulReasonLength);
+            }
+        }
     }
-    if (h->close_sent) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_INVALID_PROTOCOL_OPERATION;
-    }
-    if (h->send_queue.size() >= WS_MAX_QUEUE_DEPTH) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_OUTOFMEMORY;
-    }
+
+    tt::ScopedLock lk(h->mu);
+    if (h->state != WS_OPEN || h->aborted) return WS_E_ILLEGAL_METHOD_CALL;
+    if (h->close_sent) return WS_E_INVALID_PROTOCOL_OPERATION;
+    if (h->send_queue.size() >= WS_MAX_QUEUE_DEPTH) return WS_E_OUTOFMEMORY;
 
     int wire_op = 0;
     bool fin = true;
@@ -1365,29 +1400,21 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
         fin = (BufferType == WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
                BufferType == WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE);
         int msg_op = is_utf8 ? OP_TEXT : OP_BINARY;
-        if (h->tx_frag_op != 0 && h->tx_frag_op != msg_op) {
-            pthread_mutex_unlock(&h->mu);
+        if (h->tx_frag_op != 0 && h->tx_frag_op != msg_op)
             return WS_E_INVALID_PROTOCOL_FORMAT;
-        }
-        if (pBuffer) {
-            if (pBuffer->Data.ulBufferLength > 0 && !pBuffer->Data.pbBuffer) {
-                pthread_mutex_unlock(&h->mu);
+        if (has_buf) {
+            if (bsnap.Data.ulBufferLength > 0 && !bsnap.Data.pbBuffer)
                 return WS_E_INVALIDARG;
-            }
-            if ((size_t)pBuffer->Data.ulBufferLength > WS_MAX_FRAME_PAYLOAD ||
-                (size_t)pBuffer->Data.ulBufferLength > SIZE_MAX - 14) {
-                pthread_mutex_unlock(&h->mu);
+            if ((size_t)bsnap.Data.ulBufferLength > WS_MAX_FRAME_PAYLOAD ||
+                (size_t)bsnap.Data.ulBufferLength > SIZE_MAX - 14)
                 return WS_E_OUTOFMEMORY;
-            }
-            payload = pBuffer->Data.pbBuffer;
-            plen = pBuffer->Data.ulBufferLength;
+            payload = payload_copy.data();
+            plen = payload_copy.size();
         }
         if (is_utf8 && !h->disable_utf8) {
             if (h->tx_frag_op == 0) next_utf8.reset();
-            if ((plen && !next_utf8.feed(payload, plen)) || (fin && !next_utf8.finish())) {
-                pthread_mutex_unlock(&h->mu);
+            if ((plen && !next_utf8.feed(payload, plen)) || (fin && !next_utf8.finish()))
                 return WS_E_INVALID_PROTOCOL_FORMAT;
-            }
         }
         wire_op = (h->tx_frag_op != 0) ? OP_CONT : msg_op;
         next_frag = fin ? 0 : msg_op;
@@ -1397,32 +1424,22 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
         wire_op = OP_CLOSE;
         fin = true;
         mark_close = true;
-        if (pBuffer) {
-            USHORT st = pBuffer->CloseStatus.usStatus;
-            ULONG rlen = pBuffer->CloseStatus.ulReasonLength;
-            const BYTE *rptr = pBuffer->CloseStatus.pbReason;
-            if (rlen > 123 || (rlen > 0 && !rptr) || (st == 0 && rlen > 0)) {
-                pthread_mutex_unlock(&h->mu);
+        if (has_buf) {
+            USHORT st = bsnap.CloseStatus.usStatus;
+            ULONG rlen = bsnap.CloseStatus.ulReasonLength;
+            const BYTE *rptr = bsnap.CloseStatus.pbReason;
+            if (rlen > 123 || (rlen > 0 && !rptr) || (st == 0 && rlen > 0))
                 return WS_E_INVALIDARG;
-            }
             if (st == WEB_SOCKET_EMPTY_CLOSE_STATUS) {
-                if (rlen > 0) {
-                    pthread_mutex_unlock(&h->mu);
-                    return WS_E_INVALIDARG;
-                }
+                if (rlen > 0) return WS_E_INVALIDARG;
                 plen = 0;
             } else if (st != 0) {
-                if (!valid_wire_close_code(st)) {
-                    pthread_mutex_unlock(&h->mu);
-                    return WS_E_INVALIDARG;
-                }
-                if (rlen && !h->disable_utf8 && !valid_utf8_complete(rptr, rlen)) {
-                    pthread_mutex_unlock(&h->mu);
+                if (!valid_wire_close_code(st)) return WS_E_INVALIDARG;
+                if (rlen && !h->disable_utf8 && !valid_utf8_complete(payload_copy.data(), rlen))
                     return WS_E_INVALID_PROTOCOL_FORMAT;
-                }
                 close_buf[0] = (BYTE)(st >> 8);
                 close_buf[1] = (BYTE)(st & 0xFFu);
-                if (rlen) memcpy(close_buf + 2, rptr, rlen);
+                if (rlen) memcpy(close_buf + 2, payload_copy.data(), rlen);
                 payload = close_buf;
                 plen = 2 + rlen;
             }
@@ -1431,16 +1448,12 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     }
     case WEB_SOCKET_PING_PONG_BUFFER_TYPE:
     case WEB_SOCKET_UNSOLICITED_PONG_BUFFER_TYPE: {
-        if (pBuffer) {
-            pthread_mutex_unlock(&h->mu);
-            return WS_E_INVALIDARG;
-        }
+        if (pBuffer) return WS_E_INVALIDARG;
         wire_op = (BufferType == WEB_SOCKET_PING_PONG_BUFFER_TYPE) ? OP_PING : OP_PONG;
         fin = true;
         break;
     }
     default:
-        pthread_mutex_unlock(&h->mu);
         return WS_E_INVALIDARG;
     }
 
@@ -1454,8 +1467,6 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     h->tx_utf8 = next_utf8;
     if (mark_close) h->close_sent = true;
     h->send_queue.push_back(std::move(item));
-
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1466,33 +1477,31 @@ static WINAPI HRESULT tt_WebSocketReceive(WEB_SOCKET_HANDLE hWebSocket,
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
-    if (h->state != WS_OPEN || h->aborted) {
-        pthread_mutex_unlock(&h->mu);
-        return WS_E_ILLEGAL_METHOD_CALL;
+    WEB_SOCKET_BUFFER bsnap{};
+    if (pBuffer) {
+        if (!tt_mem_readable(pBuffer, sizeof *pBuffer)) return WS_E_INVALIDARG;
+        bsnap = *pBuffer;
+        if (bsnap.Data.pbBuffer && bsnap.Data.ulBufferLength >= 256 &&
+            !tt_mem_writable(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
+            return WS_E_INVALIDARG;
     }
-    if (pBuffer && (!pBuffer->Data.pbBuffer || pBuffer->Data.ulBufferLength < 256)) {
-        pthread_mutex_unlock(&h->mu);
+
+    tt::ScopedLock lk(h->mu);
+    if (h->state != WS_OPEN || h->aborted) return WS_E_ILLEGAL_METHOD_CALL;
+    if (pBuffer && (!bsnap.Data.pbBuffer || bsnap.Data.ulBufferLength < 256))
         return WS_E_INVALIDARG;
-    }
-    if (h->rx_close_received || h->rx_close_delivered) {
-        pthread_mutex_unlock(&h->mu);
+    if (h->rx_close_received || h->rx_close_delivered)
         return WS_E_INVALID_PROTOCOL_OPERATION;
-    }
-    if (h->recv_queue.size() >= WS_MAX_QUEUE_DEPTH) {
-        pthread_mutex_unlock(&h->mu);
+    if (h->recv_queue.size() >= WS_MAX_QUEUE_DEPTH)
         return WS_E_OUTOFMEMORY;
-    }
 
     RecvReq req;
     if (pBuffer) {
-        req.caller_buf = pBuffer->Data.pbBuffer;
-        req.caller_len = pBuffer->Data.ulBufferLength;
+        req.caller_buf = bsnap.Data.pbBuffer;
+        req.caller_len = bsnap.Data.ulBufferLength;
     }
     req.app_ctx = Context;
     h->recv_queue.push_back(req);
-
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
@@ -1506,7 +1515,19 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
                                             PVOID *pvActionContext)
 {
     if (!pulDataBufferCount || !pAction || !pvActionContext) return WS_E_INVALIDARG;
-    if (*pulDataBufferCount > 0 && !pDataBuffers) return WS_E_INVALIDARG;
+    if (!tt_mem_writable(pulDataBufferCount, sizeof *pulDataBufferCount) ||
+        !tt_mem_writable(pAction, sizeof *pAction) ||
+        !tt_mem_writable(pvActionContext, sizeof *pvActionContext) ||
+        (pBufferType && !tt_mem_writable(pBufferType, sizeof *pBufferType)) ||
+        (pvApplicationContext && !tt_mem_writable(pvApplicationContext, sizeof *pvApplicationContext)))
+        return WS_E_INVALIDARG;
+    ULONG buf_cap = *pulDataBufferCount;
+    if (buf_cap > 0) {
+        size_t bytes = 0;
+        if (!pDataBuffers || !tt::checked_mul<size_t>(buf_cap, sizeof *pDataBuffers, &bytes) ||
+            !tt_mem_writable(pDataBuffers, bytes))
+            return WS_E_INVALIDARG;
+    }
     if (eActionQueue != WEB_SOCKET_SEND_ACTION_QUEUE &&
         eActionQueue != WEB_SOCKET_RECEIVE_ACTION_QUEUE &&
         eActionQueue != WEB_SOCKET_ALL_ACTION_QUEUE)
@@ -1519,49 +1540,58 @@ static WINAPI HRESULT tt_WebSocketGetAction(WEB_SOCKET_HANDLE hWebSocket,
     WsRef h = ws_get(hWebSocket);
     if (!h) return WS_E_INVALIDARG;
 
-    pthread_mutex_lock(&h->mu);
+    tt::ScopedLock lk(h->mu);
     if (h->state != WS_OPEN) {
         *pulDataBufferCount = 0;
-        pthread_mutex_unlock(&h->mu);
         return WS_E_ILLEGAL_METHOD_CALL;
     }
     if (h->aborted) {
         *pulDataBufferCount = 0;
-        pthread_mutex_unlock(&h->mu);
         return WS_S_OK;
     }
 
     HRESULT hr = WS_S_OK;
+    ULONG out_count = buf_cap;
+    WEB_SOCKET_ACTION out_act = WEB_SOCKET_NO_ACTION;
+    WEB_SOCKET_BUFFER_TYPE out_type = WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
+    PVOID out_app = nullptr;
+    PVOID out_ctx = nullptr;
     bool want_send = (eActionQueue & WEB_SOCKET_SEND_ACTION_QUEUE) != 0;
     bool want_recv = (eActionQueue & WEB_SOCKET_RECEIVE_ACTION_QUEUE) != 0;
 
     if (want_recv && !h->recv_in_flight && !h->recv_queue.empty()) {
-        if (*pulDataBufferCount < 1) {
+        if (out_count < 1) {
             *pulDataBufferCount = 1;
-            pthread_mutex_unlock(&h->mu);
             return WS_E_INSUFFICIENT_BUFFER;
         }
-        hr = emit_recv_action(h.get(), want_send, pDataBuffers, pulDataBufferCount, pAction,
-                              pBufferType, pvApplicationContext, pvActionContext);
-        if (hr != WS_S_OK || *pAction != WEB_SOCKET_NO_ACTION) {
-            if (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) *pulDataBufferCount = 0;
-            pthread_mutex_unlock(&h->mu);
+        hr = emit_recv_action(h.get(), want_send, pDataBuffers, &out_count, &out_act,
+                              pBufferType ? &out_type : nullptr,
+                              pvApplicationContext ? &out_app : nullptr, &out_ctx);
+        if (hr != WS_S_OK || out_act != WEB_SOCKET_NO_ACTION) {
+            *pulDataBufferCount = (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) ? 0 : out_count;
+            *pAction = out_act;
+            if (pBufferType && hr == WS_S_OK && out_act != WEB_SOCKET_NO_ACTION) *pBufferType = out_type;
+            if (pvApplicationContext) *pvApplicationContext = out_app;
+            *pvActionContext = out_ctx;
             return hr;
         }
     }
 
     if (want_send && !h->send_in_flight && (h->has_pending_pong || !h->send_queue.empty())) {
-        hr = emit_send_action(h.get(), pDataBuffers, pulDataBufferCount, pAction,
-                              pBufferType, pvApplicationContext, pvActionContext);
-        if (hr != WS_S_OK || *pAction != WEB_SOCKET_NO_ACTION) {
-            if (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) *pulDataBufferCount = 0;
-            pthread_mutex_unlock(&h->mu);
+        hr = emit_send_action(h.get(), pDataBuffers, &out_count, &out_act,
+                              pBufferType ? &out_type : nullptr,
+                              pvApplicationContext ? &out_app : nullptr, &out_ctx);
+        if (hr != WS_S_OK || out_act != WEB_SOCKET_NO_ACTION) {
+            *pulDataBufferCount = (hr != WS_S_OK && hr != WS_E_INSUFFICIENT_BUFFER) ? 0 : out_count;
+            *pAction = out_act;
+            if (pBufferType && hr == WS_S_OK && out_act != WEB_SOCKET_NO_ACTION) *pBufferType = out_type;
+            if (pvApplicationContext) *pvApplicationContext = out_app;
+            *pvActionContext = out_ctx;
             return hr;
         }
     }
 
     *pulDataBufferCount = 0;
-    pthread_mutex_unlock(&h->mu);
     return WS_S_OK;
 }
 
