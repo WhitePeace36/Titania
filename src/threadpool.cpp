@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "nt_due.h"
+#include "nt_io.h"
 #include <sys/random.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
@@ -1604,7 +1605,8 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     io_binding b = it->second;
     if (b.legacy_fn) {
         pthread_mutex_unlock(&io_lock);
-        submit(&legacy_io_owner, new legacy_io_packet{ { ov, status, bytes }, b.legacy_fn });
+        if (auto *pkt = new (std::nothrow) legacy_io_packet{ { ov, status, bytes }, b.legacy_fn })
+            submit(&legacy_io_owner, pkt);
         return;
     }
     /* the TP_IO lives while io_lock is held: its destroy takes it off the map first */
@@ -1629,7 +1631,10 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
         if (io->destroyed && io->pending_ops == 0) io_bindings->erase(it);
     }
     pthread_mutex_unlock(&io_lock);
-    if (run) submit(o, new io_packet{ ov, status, bytes }, nullptr, true);
+    if (run) {
+        if (auto *pkt = new (std::nothrow) io_packet{ ov, status, bytes }) submit(o, pkt, nullptr, true);
+        else owner_done(o, DONE_QUEUED);
+    }
     if (drop_op_ref) owner_unref(o);
 }
 /* a bound file object was destroyed (its last reference went). A BindIoCompletionCallback binding has no object to close, so it goes
@@ -1896,17 +1901,23 @@ static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
 static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, const SIZE_T *info)
 {
     if (!tp_valid(p, TP_KIND_POOL) || !info || !tt_mem_readable(info, 2 * sizeof(SIZE_T))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    SIZE_T vals[2];
+    memcpy(vals, info, sizeof vals);   /* stage guest buffer off-lock (may be unaligned) */
     pthread_mutex_lock(&p->lock);
-    memcpy(&p->stack_reserve, &info[0], sizeof(SIZE_T)); memcpy(&p->stack_commit, &info[1], sizeof(SIZE_T));   /* caller buffer: unaligned */
+    p->stack_reserve = vals[0];
+    p->stack_commit = vals[1];
     pthread_mutex_unlock(&p->lock);
     return TRUE;
 }
 static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
 {
     if (!tp_valid(p, TP_KIND_POOL) || !info || !tt_mem_writable(info, 2 * sizeof(SIZE_T))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    SIZE_T vals[2];
     pthread_mutex_lock(&p->lock);
-    memcpy(&info[0], &p->stack_reserve, sizeof(SIZE_T)); memcpy(&info[1], &p->stack_commit, sizeof(SIZE_T));
+    vals[0] = p->stack_reserve;
+    vals[1] = p->stack_commit;
     pthread_mutex_unlock(&p->lock);
+    memcpy(info, vals, sizeof vals);
     return TRUE;
 }
 /* CloseThreadpoolCleanupGroupMembers takes its member while g->lock is still held (o->lock inside g->lock; nothing
@@ -2250,7 +2261,16 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
      * caller's variable must find it there (bug: it read the previous timer's freed handle, a use-after-free).
      * memcpy: the caller's HANDLE may sit unaligned in a packed struct. Armed under q->lock (order q->lock ->
      * t_lock, never the reverse): a DeleteTimerQueueEx in between would free l before the arm */
-    HANDLE h = (HANDLE)l; memcpy(out, &h, sizeof h);
+    HANDLE h = (HANDLE)l;
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tp_unreg(l, TP_KIND_LTIMER);
+        q->timers.pop_back();
+        l->tp->owner.legacy = nullptr;
+        l->tp->owner.free_legacy = nullptr;
+        pthread_mutex_unlock(&q->lock);
+        close_async(&l->tp->owner); delete l; tq_unref(q);
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
     pthread_mutex_unlock(&q->lock);

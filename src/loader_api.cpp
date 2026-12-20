@@ -1636,21 +1636,47 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     return p;
 }
 
+extern uint8_t *tt_current_peb(void);
 static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100: zero buffer length fails with ERROR_INSUFFICIENT_BUFFER before validating hModule */
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    /* Win11: hModule == NULL resolves via live PEB->ImageBaseAddress; module paths come from live LDR FullDllName */
+    void *target = (void *)h;
+    bool from_peb = false;
+    if (!target) {
+        uint8_t *peb = tt_current_peb();
+        void *img_base = nullptr;
+        if (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img_base) && img_base) {
+            target = img_base;
+            from_peb = true;
+        }
+    }
     /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
      * the caller's buffer is written outside it (a fault there raises an exception) */
     WCHAR *path = NULL;
     auto copy_win_path = [&](tt_module *m) {
-        if (m && (!h || m->base == (uint8_t *)h) && m->win_path && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) {
+        if (!m || (target && m->base != (uint8_t *)target) || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))
+            return;
+        if (m->ldr && tt_mem_readable(&m->ldr->FullDllName, sizeof(UNICODE_STRING))) {
+            UNICODE_STRING fdn = {};
+            memcpy(&fdn, &m->ldr->FullDllName, sizeof fdn);
+            size_t chars = fdn.Length / sizeof(WCHAR);
+            if (chars > 0 && fdn.Buffer && tt_mem_readable(fdn.Buffer, chars * sizeof(WCHAR))) {
+                if ((path = (WCHAR *)malloc((chars + 1) * sizeof(WCHAR)))) {
+                    memcpy(path, fdn.Buffer, chars * sizeof(WCHAR));
+                    path[chars] = 0;
+                    return;
+                }
+            }
+        }
+        if (m->win_path) {
             size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
             if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
         }
     };
-    if (h) tt::with_module_by_addr(h, copy_win_path);
-    else copy_win_path(tt_main_module);
+    if (target) tt::with_module_by_addr(target, copy_win_path);
+    else if (!from_peb) copy_win_path(tt_main_module);
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
@@ -1768,12 +1794,13 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
 }
 static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 {
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     WCHAR w[MAX_PATH * 4];
     DWORD n = tt_GetModuleFileNameW(h, w, MAX_PATH * 4);
     if (!n) return 0;
     char *s = tt_w2acp(w, -1);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     size_t l = strlen(s);
-    if (!size) { free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
     memcpy(buf, s, l + 1); free(s);

@@ -305,7 +305,9 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
 static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 {
     if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (n > 0x10000000u || !tt_mem_writable(list, sizeof(DWORD))) return set_error_ret(ERROR_NOACCESS, 0);
+    size_t bytes = 0;
+    if (n > 0x10000000u || !tt::checked_mul((size_t)n, sizeof(DWORD), &bytes) || !tt_mem_writable(list, bytes))
+        return set_error_ret(ERROR_NOACCESS, 0);
     return tt_console_sess_get_pids(list, n);
 }
 

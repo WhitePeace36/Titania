@@ -92,12 +92,48 @@ static inline WCHAR upcase_w(WCHAR c)
     return tt_upcase16(c);
 }
 
-static bool probe_acl_write(ACL_ *acl, NTSTATUS *st)
+static bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS *st)
 {
     if (!acl) { *st = ST_INVALID_ACL; return false; }
-    if (!tt_probe_write_range(acl, sizeof(ACL_), st)) return false;
-    if (acl->AclSize < sizeof(ACL_)) { *st = ST_INVALID_ACL; return false; }
-    if (!tt_probe_write_range(acl, acl->AclSize, st)) return false;
+    if (write ? !tt_probe_write_range((void *)acl, sizeof(ACL_), st)
+              : !tt_probe_read_range(acl, sizeof(ACL_), st))
+        return false;
+    ACL_ hdr = {};
+    memcpy(&hdr, acl, sizeof hdr);
+    if (hdr.AclSize < sizeof(ACL_)) { *st = ST_INVALID_ACL; return false; }
+    if (write ? !tt_probe_write_range((void *)acl, hdr.AclSize, st)
+              : !tt_probe_read_range(acl, hdr.AclSize, st))
+        return false;
+    *hdr_out = hdr;
+    return true;
+}
+
+static BYTE *acl_end_snap(ACL_ *acl, const ACL_ &hdr)
+{
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_)) return nullptr;
+    BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + hdr.AclSize;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return nullptr;
+        WORD sz = 0;
+        memcpy(&sz, p + 2, 2);
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return nullptr;
+        p += sz;
+    }
+    return p;
+}
+
+static bool snap_sid_read(const void *sid, BYTE out[68], DWORD *len_out, NTSTATUS *st)
+{
+    if (!sid) { *st = ST_INVALID_SID; return false; }
+    if (!tt_probe_read_range(sid, 8, st)) return false;
+    BYTE hdr[2] = {};
+    memcpy(hdr, sid, 2);
+    if (hdr[0] != 1 || hdr[1] > 15) { *st = ST_INVALID_SID; return false; }
+    DWORD slen = 8u + (DWORD)hdr[1] * 4u;
+    if (!tt_probe_read_range(sid, slen, st)) return false;
+    memcpy(out, sid, slen);
+    if (out[0] != 1 || out[1] != hdr[1]) { *st = ST_INVALID_SID; return false; }
+    *len_out = slen;
     return true;
 }
 
@@ -105,27 +141,27 @@ static bool probe_acl_write(ACL_ *acl, NTSTATUS *st)
 static NTSTATUS rtl_add_std_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, const void *sid, BYTE type)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sid) return ST_INVALID_SID;
-    if (!probe_sid_read(sid, &st)) return st;
-    if (!sid_valid(sid)) return ST_INVALID_SID;
-    if (!probe_acl_write(acl, &st)) return st;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || rev < 2 || rev > 4) return ST_REVISION_MISMATCH;
+    BYTE sid_local[68];
+    DWORD slen = 0;
+    if (!snap_sid_read(sid, sid_local, &slen, &st)) return st;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4) return ST_REVISION_MISMATCH;
     if (flags & ~0xDFu) return ST_INVALID_PARAMETER;
-    BYTE *e = acl_end(acl);
+    BYTE *e = acl_end_snap(acl, hdr);
     if (!e) return ST_INVALID_ACL;
-    if (acl->AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
-    DWORD slen = sid_len(sid);
+    if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD ace_len = 8u + slen;
     size_t used = (size_t)(e - (BYTE *)acl);
-    if (ace_len > (size_t)acl->AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
+    if (ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
     e[0] = type;
     e[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
     memcpy(e + 2, &wl, 2);
     memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, sid, slen);
-    if (rev > acl->AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount++;
+    memcpy(e + 8, sid_local, slen);
+    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
+    acl->AceCount = (WORD)(hdr.AceCount + 1);
     return ST_SUCCESS;
 }
 
@@ -135,18 +171,19 @@ static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
                                 const void *sid, BYTE type)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sid) return ST_INVALID_SID;
-    if (!probe_sid_read(sid, &st)) return st;
-    if (!sid_valid(sid)) return ST_INVALID_SID;
-    if (obj_type && !tt_probe_read_range(obj_type, sizeof(GUID), &st)) return st;
-    if (inh_type && !tt_probe_read_range(inh_type, sizeof(GUID), &st)) return st;
-    if (!probe_acl_write(acl, &st)) return st;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || rev < 4 || rev > 4) return ST_REVISION_MISMATCH;
+    BYTE sid_local[68];
+    DWORD slen = 0;
+    if (!snap_sid_read(sid, sid_local, &slen, &st)) return st;
+    GUID ot_local = {}, it_local = {};
+    if (obj_type && !tt_probe_read_val(obj_type, &ot_local, &st)) return st;
+    if (inh_type && !tt_probe_read_val(inh_type, &it_local, &st)) return st;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 4 || rev > 4) return ST_REVISION_MISMATCH;
     if (flags & ~0xDFu) return ST_INVALID_PARAMETER;
-    BYTE *e = acl_end(acl);
+    BYTE *e = acl_end_snap(acl, hdr);
     if (!e) return ST_INVALID_ACL;
-    if (acl->AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
-    DWORD slen = sid_len(sid);
+    if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD obj_flags = 0;
     DWORD extra = 0;
     if (obj_type) { obj_flags |= 1u; extra += sizeof(GUID); }
@@ -154,11 +191,11 @@ static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
     /* If neither GUID is present, Windows stores a regular non-object ACE (type - 5) */
     if (!obj_flags) {
         BYTE plain_type = (type == 5) ? 0 : (type == 6) ? 1 : 2;
-        return rtl_add_std_ace(acl, rev, flags, mask, sid, plain_type);
+        return rtl_add_std_ace(acl, rev, flags, mask, sid_local, plain_type);
     }
     DWORD ace_len = 12u + extra + slen;
     size_t used = (size_t)(e - (BYTE *)acl);
-    if (ace_len > (size_t)acl->AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
+    if (ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
     e[0] = type;
     e[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
@@ -166,11 +203,11 @@ static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
     memcpy(e + 4, &mask, 4);
     memcpy(e + 8, &obj_flags, 4);
     BYTE *p = e + 12;
-    if (obj_type) { memcpy(p, obj_type, sizeof(GUID)); p += sizeof(GUID); }
-    if (inh_type) { memcpy(p, inh_type, sizeof(GUID)); p += sizeof(GUID); }
-    memcpy(p, sid, slen);
-    if (rev > acl->AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount++;
+    if (obj_type) { memcpy(p, &ot_local, sizeof(GUID)); p += sizeof(GUID); }
+    if (inh_type) { memcpy(p, &it_local, sizeof(GUID)); p += sizeof(GUID); }
+    memcpy(p, sid_local, slen);
+    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
+    acl->AceCount = (WORD)(hdr.AceCount + 1);
     return ST_SUCCESS;
 }
 
@@ -551,15 +588,17 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
     NTSTATUS st = ST_SUCCESS;
     if (!ace || !tt_probe_write_val(ace, (void *)nullptr, &st)) return FALSE;
     if (!acl || !tt_probe_read_range(acl, sizeof(ACL_), &st)) return FALSE;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4) return FALSE;
-    if (acl->AclSize < sizeof(ACL_)) return acl->AceCount == 0 ? TRUE : FALSE;
-    if (!tt_probe_read_range(acl, acl->AclSize, &st)) return FALSE;
-    BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + acl->AclSize;
-    for (WORD i = 0; i < acl->AceCount; i++) {
+    ACL_ hdr = {};
+    memcpy(&hdr, acl, sizeof hdr);
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4) return FALSE;
+    if (hdr.AclSize < sizeof(ACL_)) return hdr.AceCount == 0 ? TRUE : FALSE;
+    if (!tt_probe_read_range(acl, hdr.AclSize, &st)) return FALSE;
+    BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + hdr.AclSize;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return FALSE;
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
-        if ((size_t)(lim - p) < sz) return FALSE;
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return FALSE;
         p += sz;
     }
     *ace = (p <= lim) ? (void *)p : nullptr;
@@ -569,13 +608,20 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
 static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const void *list, DWORD list_len)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!probe_acl_write(acl, &st)) return st;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || rev < 2 || rev > 4) return ST_REVISION_MISMATCH;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4) return ST_REVISION_MISMATCH;
     if (!list && list_len) return ST_INVALID_PARAMETER;
     if (list_len && !tt_probe_read_range(list, list_len, &st)) return st;
-    /* Validate source ACE list and count entries */
+    if (list_len > hdr.AclSize) return ST_BUFFER_TOO_SMALL;
+    /* Snapshot source ACE list so guest cannot TOCTOU sizes between validation and copy */
+    std::vector<BYTE> src_copy;
+    if (list_len) {
+        src_copy.resize(list_len);
+        memcpy(src_copy.data(), list, list_len);
+    }
     DWORD off = 0, add_cnt = 0;
-    const BYTE *src = (const BYTE *)list;
+    const BYTE *src = src_copy.data();
     while (off < list_len) {
         if (list_len - off < sizeof(ACE_HDR_)) return ST_INVALID_PARAMETER;
         WORD sz = 0;
@@ -584,49 +630,50 @@ static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const voi
         off += sz;
         add_cnt++;
     }
-    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + acl->AclSize;
+    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
     BYTE *ins = nullptr;
-    for (WORD i = 0; i < acl->AceCount; i++) {
+    for (WORD i = 0; i < hdr.AceCount; i++) {
         if (i == start) ins = p;
-        if (p + sizeof(ACE_HDR_) > lim) return ST_INVALID_ACL;
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_ACL;
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
-        if (sz < sizeof(ACE_HDR_) || p + sz > lim) return ST_INVALID_ACL;
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_ACL;
         p += sz;
     }
     if (!ins) ins = p;
-    if (list_len > acl->AclSize || (size_t)(p - base) > (size_t)acl->AclSize - list_len) return ST_BUFFER_TOO_SMALL;
-    if ((DWORD)acl->AceCount + add_cnt > 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
+    if ((size_t)(p - base) > (size_t)hdr.AclSize - list_len) return ST_BUFFER_TOO_SMALL;
+    if ((DWORD)hdr.AceCount + add_cnt > 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     if (list_len) {
         memmove(ins + list_len, ins, (size_t)(p - ins));
         memcpy(ins, src, list_len);
     }
-    acl->AceCount = (WORD)(acl->AceCount + add_cnt);
-    if (rev > acl->AclRevision) acl->AclRevision = (BYTE)rev;
+    acl->AceCount = (WORD)(hdr.AceCount + add_cnt);
+    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlDeleteAce(ACL_ *acl, DWORD idx)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!probe_acl_write(acl, &st)) return st;
-    if (!acl_ok(acl)) return ST_INVALID_ACL;
-    if (idx >= acl->AceCount) return ST_INVALID_PARAMETER;
-    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + acl->AclSize;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4) return ST_INVALID_ACL;
+    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
     BYTE *target = nullptr;
     WORD target_sz = 0;
-    for (WORD i = 0; i < acl->AceCount; i++) {
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_ACL;
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_ACL;
         if (i == idx) { target = p; target_sz = sz; }
         p += sz;
-        if (p > lim) return ST_INVALID_ACL;
     }
-    if (!target) return ST_INVALID_PARAMETER;
+    if (idx >= hdr.AceCount || !target) return ST_INVALID_PARAMETER;
     size_t tail = (size_t)(p - (target + target_sz));
     if (tail) memmove(target, target + target_sz, tail);
     memset(p - target_sz, 0, target_sz);
-    acl->AceCount--;
+    acl->AceCount = (WORD)(hdr.AceCount - 1);
     return ST_SUCCESS;
 }
 
@@ -635,15 +682,22 @@ static WINAPI NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
     NTSTATUS st = ST_SUCCESS;
     if (!ace) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_val(ace, (void *)nullptr, &st)) return st;
-    if (!acl || !probe_acl_read(acl, &st)) return st ? st : ST_INVALID_PARAMETER;
-    if (!acl_ok(acl) || idx >= acl->AceCount) return ST_INVALID_PARAMETER;
-    BYTE *p = (BYTE *)acl + sizeof(ACL_);
-    for (DWORD i = 0; i < idx; i++) {
+    ACL_ hdr = {};
+    if (!acl || !probe_acl_snap(acl, false, &hdr, &st))
+        return (st && st != ST_INVALID_ACL) ? st : ST_INVALID_PARAMETER;
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4) return ST_INVALID_PARAMETER;
+    BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + hdr.AclSize;
+    BYTE *target = nullptr;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_PARAMETER;
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_PARAMETER;
+        if (i == idx) target = p;
         p += sz;
     }
-    *ace = p;
+    if (!target) return ST_INVALID_PARAMETER;
+    *ace = target;
     return ST_SUCCESS;
 }
 
@@ -651,22 +705,22 @@ static WINAPI NTSTATUS tt_RtlQueryInformationAcl(ACL_ *acl, void *info, DWORD le
 {
     NTSTATUS st = ST_SUCCESS;
     if (!acl || !info) return ST_INVALID_PARAMETER;
-    if (!probe_acl_read(acl, &st)) return st;
-    if (!acl_ok(acl)) return ST_INVALID_ACL;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, false, &hdr, &st)) return st;
+    BYTE *e = acl_end_snap(acl, hdr);
+    if (!e) return ST_INVALID_ACL;
     if (cls == 1 /* AclRevisionInformation */) {
         if (len < sizeof(DWORD)) return ST_BUFFER_TOO_SMALL;
-        DWORD rev = acl->AclRevision;
+        DWORD rev = hdr.AclRevision;
         if (!tt_probe_write_val((DWORD *)info, rev, &st)) return st;
         return ST_SUCCESS;
     }
     if (cls == 2 /* AclSizeInformation */) {
         if (len < 3 * sizeof(DWORD)) return ST_BUFFER_TOO_SMALL;
-        BYTE *e = acl_end(acl);
-        if (!e) return ST_INVALID_ACL;
         DWORD out[3];
-        out[0] = acl->AceCount;
+        out[0] = hdr.AceCount;
         out[1] = (DWORD)(e - (BYTE *)acl);
-        out[2] = acl->AclSize >= out[1] ? acl->AclSize - out[1] : 0;
+        out[2] = hdr.AclSize >= out[1] ? hdr.AclSize - out[1] : 0;
         if (!tt_probe_write_range(info, sizeof(out), &st)) return st;
         memcpy(info, out, sizeof(out));
         return ST_SUCCESS;
@@ -1137,21 +1191,20 @@ static WINAPI NTSTATUS tt_RtlAddCompoundAce(ACL_ *acl, ULONG ace_rev, UCHAR comp
     DWORD mask, const void *server_sid, const void *client_sid)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!server_sid || !client_sid) return ST_INVALID_SID;
-    if (!probe_sid_read(server_sid, &st)) return st;
-    if (!sid_valid(server_sid)) return ST_INVALID_SID;
-    if (!probe_sid_read(client_sid, &st)) return st;
-    if (!sid_valid(client_sid)) return ST_INVALID_SID;
-    if (!probe_acl_write(acl, &st)) return st;
+    BYTE s1_local[68], s2_local[68];
+    DWORD s1 = 0, s2 = 0;
+    if (!snap_sid_read(server_sid, s1_local, &s1, &st)) return st;
+    if (!snap_sid_read(client_sid, s2_local, &s2, &st)) return st;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
     if (compound_type != 1 /* COMPOUND_ACE_IMPERSONATION */) return ST_INVALID_PARAMETER;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || ace_rev < 3 || ace_rev > 4) return ST_REVISION_MISMATCH;
-    BYTE *e = acl_end(acl);
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || ace_rev < 3 || ace_rev > 4) return ST_REVISION_MISMATCH;
+    BYTE *e = acl_end_snap(acl, hdr);
     if (!e) return ST_INVALID_ACL;
-    if (acl->AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
-    DWORD s1 = sid_len(server_sid), s2 = sid_len(client_sid);
+    if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD ace_len = 12u + s1 + s2;
     size_t used = (size_t)(e - (BYTE *)acl);
-    if (ace_len > 0xFFFFu || ace_len > (size_t)acl->AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
+    if (ace_len > 0xFFFFu || ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
     e[0] = 4; /* ACCESS_ALLOWED_COMPOUND_ACE_TYPE */
     e[1] = 0;
     WORD wl = (WORD)ace_len;
@@ -1161,10 +1214,10 @@ static WINAPI NTSTATUS tt_RtlAddCompoundAce(ACL_ *acl, ULONG ace_rev, UCHAR comp
     memcpy(e + 4, &mask, 4);
     memcpy(e + 8, &ct, 2);
     memcpy(e + 10, &rz, 2);
-    memcpy(e + 12, server_sid, s1);
-    memcpy(e + 12 + s1, client_sid, s2);
-    if (ace_rev > acl->AclRevision) acl->AclRevision = (BYTE)ace_rev;
-    acl->AceCount++;
+    memcpy(e + 12, s1_local, s1);
+    memcpy(e + 12 + s1, s2_local, s2);
+    if (ace_rev > hdr.AclRevision) acl->AclRevision = (BYTE)ace_rev;
+    acl->AceCount = (WORD)(hdr.AceCount + 1);
     return ST_SUCCESS;
 }
 
@@ -1630,14 +1683,15 @@ static WINAPI NTSTATUS tt_RtlSetAttributesSecurityDescriptor(SD_ *sd, WORD contr
 static WINAPI NTSTATUS tt_RtlSetInformationAcl(ACL_ *acl, const void *info, ULONG len, ULONG cls)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!probe_acl_write(acl, &st)) return st;
-    if (!acl_ok(acl)) return ST_INVALID_ACL;
+    ACL_ hdr = {};
+    if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
+    if (!acl_end_snap(acl, hdr)) return ST_INVALID_ACL;
     if (cls != 1 /* AclRevisionInformation */) return ST_INVALID_INFO_CLASS;
     if (len < sizeof(ULONG)) return ST_BUFFER_TOO_SMALL;
     if (!info) return ST_INVALID_PARAMETER;
     ULONG new_rev = 0;
     if (!tt_probe_read_val((const ULONG *)info, &new_rev, &st)) return st;
-    if (new_rev < 2 || new_rev > 4 || new_rev < acl->AclRevision) return ST_REVISION_MISMATCH;
+    if (new_rev < 2 || new_rev > 4 || new_rev < hdr.AclRevision) return ST_REVISION_MISMATCH;
     acl->AclRevision = (BYTE)new_rev;
     return ST_SUCCESS;
 }

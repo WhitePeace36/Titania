@@ -1727,7 +1727,8 @@ static WINAPI NTSTATUS_S tt_NtSetInformationToken(HANDLE token_h, int cls, void 
         if (sid_p && !probe_sid_read(sid_p, &pst)) return (NTSTATUS_S)pst;
     }
     DWORD err;
-    token *k = token_of(token_h, 0x80 /* TOKEN_ADJUST_DEFAULT */, &err);
+    DWORD need_acc = (cls == 12 /* TokenSessionId */) ? 0x100u /* TOKEN_ADJUST_SESSIONID */ : 0x80u /* TOKEN_ADJUST_DEFAULT */;
+    token *k = token_of(token_h, need_acc, &err);
     if (!k) return token_err_to_nt(token_h, err);
     token_unref(k);
     typedef BOOL (WINAPI *sti_t)(HANDLE, int, void *, DWORD);

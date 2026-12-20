@@ -130,10 +130,18 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePres
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
+extern uint8_t *tt_current_peb(void);
 static uint8_t *live_peb(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t *peb = tt_current_peb();
     return (peb && tt_mem_readable(peb + PEB_OSMajorVersion, 16)) ? peb : nullptr;
+}
+static WORD live_suite_mask(void)
+{
+    extern bool tt_kuser_page(void);
+    uint32_t v = 0x100u /* VER_SUITE_SINGLEUSERTS */;
+    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return (WORD)v;
+    return 0x100u;
 }
 /* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
  * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there).
@@ -152,28 +160,34 @@ template <class V> static void fill_version(V *v, DWORD sz, DWORD base, bool fro
             USHORT csd = *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */);
             v->wSP[0] = (WORD)(csd >> 8);
             v->wSP[1] = (WORD)(csd & 0xFFu);
-            v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */;
+            v->wSuiteMask = live_suite_mask();
             v->wProductType = 1;
         }
     } else {
         v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-        if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+        if (sz >= sizeof *v) { v->wSuiteMask = live_suite_mask(); v->wProductType = 1; }
     }
 }
 /* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
 static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
 {
     if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXA, wSP);
+    DWORD sz = 0;
+    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD base = offsetof(OSVERSIONINFOEXA, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     fill_version(v, sz, base, true);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 {
     if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
+    DWORD sz = 0;
+    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     fill_version(v, sz, base, true);
     return TRUE;
 }
@@ -183,8 +197,12 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
 {
     if (!v) return (NTSTATUS)0xC000000D;
-    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
-    fill_version(v, sz == sizeof *v ? sz : base, base, false);
+    DWORD sz = 0;
+    if (!tt_peek_u32(&v->dwOSVersionInfoSize, &sz)) return (NTSTATUS)0xC0000005;
+    DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
+    DWORD fill_sz = sz == sizeof *v ? sz : base;
+    if (!tt_mem_writable(v, fill_sz)) return (NTSTATUS)0xC0000005;
+    fill_version(v, fill_sz, base, false);
     v->dwOSVersionInfoSize = sz;
     return 0;
 }
@@ -221,8 +239,19 @@ static bool ver_cmp(uint64_t have, uint64_t want, int cond)
 static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
 {
     if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
+    if (!tt_mem_readable(v, sizeof *v)) return (NTSTATUS)0xC0000005;
+    OSVERSIONINFOEXW_ lv = {};
+    memcpy(&lv, v, sizeof lv);
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
-    const uint64_t have_major = TT_WIN_MAJOR, have_minor = TT_WIN_MINOR, have_build = TT_WIN_BUILD, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
+    uint8_t *peb = live_peb();
+    const uint64_t have_major = peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (uint64_t)TT_WIN_MAJOR;
+    const uint64_t have_minor = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (uint64_t)TT_WIN_MINOR;
+    const uint64_t have_build = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (uint64_t)TT_WIN_BUILD;
+    const uint64_t have_platform = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
+    const USHORT have_csd = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */) : 0u;
+    const uint64_t have_sp_major = (have_csd >> 8) & 0xFFu;
+    const uint64_t have_sp_minor = have_csd & 0xFFu;
+    const uint64_t have_product = 1 /* VER_NT_WORKSTATION */;
     bool ok = true;
     /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR).
      * While fields match under VER_EQUAL, advance to the next named field's own condition;
@@ -240,8 +269,8 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
         }
         int c = op ? op : cond(bit);
         if (c < 1 || c > 5) { ok = false; break; }
-        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0;
-        uint64_t wv = k == 0 ? v->major : k == 1 ? v->minor : k == 2 ? v->sp_major : v->sp_minor;
+        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : k == 2 ? have_sp_major : have_sp_minor;
+        uint64_t wv = k == 0 ? lv.major : k == 1 ? lv.minor : k == 2 ? lv.sp_major : lv.sp_minor;
         if (c == 1) {
             if (hv != wv) ok = false;
         } else {
@@ -250,14 +279,14 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
         }
     }
     if (ok && !decided && (op == 2 || op == 4)) ok = false;
-    if (types & 0x4) ok &= ver_cmp(have_build, v->build, cond(2));
-    if (types & 0x8) ok &= ver_cmp(have_platform, v->platform, cond(3));
-    if (types & 0x80) ok &= ver_cmp(have_product, v->product, cond(7));
+    if (types & 0x4) ok &= ver_cmp(have_build, lv.build, cond(2));
+    if (types & 0x8) ok &= ver_cmp(have_platform, lv.platform, cond(3));
+    if (types & 0x80) ok &= ver_cmp(have_product, lv.product, cond(7));
     if (types & 0x40) {   /* suite: VER_AND = all named bits present, VER_OR = any (none named: passes); others invalid */
-        const WORD have_suite = 0x100 /* VER_SUITE_SINGLEUSERTS, what GetVersionEx reports */;
+        const WORD have_suite = live_suite_mask();
         int c = cond(6);
         if (c != 6 && c != 7) return (NTSTATUS)0xC000000D;
-        ok &= c == 7 ? (!v->suite || (have_suite & v->suite) != 0) : (have_suite & v->suite) == v->suite;
+        ok &= c == 7 ? (!lv.suite || (have_suite & lv.suite) != 0) : (have_suite & lv.suite) == lv.suite;
     }
     return ok ? 0 : (NTSTATUS)0xC0000059;
 }
@@ -265,7 +294,12 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
 {
     if (v && types && !mask) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
     NTSTATUS st = verify_version(v, types, mask);
-    if (st) { tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */ : 160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    if (st) {
+        tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */
+                        : st == (NTSTATUS)0xC0000005 ? ERROR_NOACCESS
+                        : 160 /* ERROR_BAD_ARGUMENTS */);
+        return FALSE;
+    }
     return TRUE;
 }
 /* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing

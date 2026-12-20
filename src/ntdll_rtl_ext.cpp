@@ -2129,12 +2129,15 @@ struct INITIAL_TEB_ {
     void *DeallocationStack;
 };
 
+extern uint8_t *tt_current_peb(void);
 static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
 {
     *def_reserve = 0x100000;
     *def_commit  = 0x1000;
-    if (!tt_peb) return;
-    const uint8_t *img = *(const uint8_t *const *)(tt_peb + PEB_ImageBaseAddress);
+    uint8_t *peb = tt_current_peb();
+    void *img_raw = nullptr;
+    if (!peb || !tt_peek_ptr(peb + PEB_ImageBaseAddress, &img_raw) || !img_raw) return;
+    const uint8_t *img = (const uint8_t *)img_raw;
     const uint8_t *nt = tt_pe_probe_nt(img);
     if (!nt || !tt_mem_readable(nt, 24u + 88u)) return;
     const uint8_t *opt = nt + 24;
@@ -2320,9 +2323,9 @@ static WINAPI BOOLEAN tt_RtlGetProductInfo(DWORD maj, DWORD min, DWORD sp_maj, D
 
 static WINAPI ULONG tt_RtlGetNtGlobalFlags(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    if (!peb || !tt_mem_readable(peb + PEB_NtGlobalFlag, sizeof(ULONG))) return 0;
-    return *(const volatile ULONG *)(peb + PEB_NtGlobalFlag);
+    uint8_t *peb = tt_current_peb();
+    uint32_t v = 0;
+    return (peb && tt_peek_u32(peb + PEB_NtGlobalFlag, &v)) ? v : 0;
 }
 
 static WINAPI void tt_RtlAssert(void *failed_assertion, void *file_name, ULONG line_number, const char *message)

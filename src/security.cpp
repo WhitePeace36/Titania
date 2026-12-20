@@ -1140,7 +1140,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    TokRef tk(t, 0x80 /* TOKEN_ADJUST_DEFAULT */);
+    TokRef tk(t, cls == 12 /* TokenSessionId */ ? 0x100u /* TOKEN_ADJUST_SESSIONID */ : 0x80u /* TOKEN_ADJUST_DEFAULT */);
     if (tk.fail()) return FALSE;
     switch (cls) {
     case 4: case 5: case 6: {   /* TokenOwner, TokenPrimaryGroup, TokenDefaultDacl: { PSID / PACL } */
@@ -1989,26 +1989,37 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     if (sid_hdr[0] != 1 || sid_hdr[1] > 15) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     DWORD slen = 8u + (DWORD)sid_hdr[1] * 4u;
     if (!tt_probe_read_range(sid, slen, &pst)) return (NTSTATUS_S)pst;
+    BYTE sid_local[68];
+    memcpy(sid_local, sid, slen);
+    if (sid_local[0] != 1 || sid_local[1] != sid_hdr[1]) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (!acl) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
     if (!tt_probe_write_range(acl, sizeof(ACL_), &pst)) return (NTSTATUS_S)pst;
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || rev < 2 || rev > 4)
+    ACL_ hdr = {};
+    memcpy(&hdr, acl, sizeof hdr);
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4)
         return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
-    if (acl->AclSize < sizeof(ACL_)) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
-    if (!tt_probe_write_range(acl, acl->AclSize, &pst)) return (NTSTATUS_S)pst;
-    BYTE *e = acl_end(acl);
-    if (!e) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
-    if (acl->AceCount == 0xFFFFu) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
+    if (hdr.AclSize < sizeof(ACL_)) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
+    if (!tt_probe_write_range(acl, hdr.AclSize, &pst)) return (NTSTATUS_S)pst;
+    BYTE *base = (BYTE *)acl, *e = base + sizeof(ACL_), *lim = base + hdr.AclSize;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if ((size_t)(lim - e) < 4u) return (NTSTATUS_S)0xC0000077;
+        WORD sz = 0;
+        memcpy(&sz, e + 2, 2);
+        if (sz < 4u || (size_t)(lim - e) < sz) return (NTSTATUS_S)0xC0000077;
+        e += sz;
+    }
+    if (hdr.AceCount == 0xFFFFu) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
     DWORD ace_len = 8u + slen;
-    size_t used = (size_t)(e - (BYTE *)acl);
-    if (ace_len > (size_t)acl->AclSize - used) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
+    size_t used = (size_t)(e - base);
+    if (ace_len > (size_t)hdr.AclSize - used) return (NTSTATUS_S)0xC0000099; /* STATUS_ALLOTTED_SPACE_EXCEEDED */
     e[0] = (BYTE)type;
     e[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
     memcpy(e + 2, &wl, 2);
     memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, sid, slen);
-    if (rev > acl->AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount++;
+    memcpy(e + 8, sid_local, slen);
+    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
+    acl->AceCount = (WORD)(hdr.AceCount + 1);
     return 0;
 }
 

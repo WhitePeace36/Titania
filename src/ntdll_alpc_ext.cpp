@@ -636,6 +636,9 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
             tt::Ref r = tt::handle(acp.CompletionPort, 0);
             if (!r) return ST_INVALID_HANDLE;
             if (r->type != TT_OBJ_IOCP) return ST_OBJECT_TYPE_MISMATCH;
+            DWORD iocp_acc = tt_handle_access(acp.CompletionPort);
+            if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */))
+                return ST_ACCESS_DENIED;
             new_iocp = r.get();
             __atomic_add_fetch(&new_iocp->refs, 1, __ATOMIC_ACQ_REL);
         }

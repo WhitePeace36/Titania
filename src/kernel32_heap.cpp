@@ -1623,7 +1623,10 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     if (maximum && maximum < initial) maximum = initial;   /* as Windows (RtlCreateHeap) */
     if (is_process || (!maximum && !ext_base)) flags |= HEAP_GROWABLE_;
     else if (maximum) flags &= ~HEAP_GROWABLE_;
-    bool dbg = tt_peb && (*(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) & 0x70u);
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint32_t gflags = 0;
+    bool dbg = peb && tt_peek_u32(peb + PEB_NtGlobalFlag, &gflags) && (gflags & 0x70u);
     DWORD dbg_flags = dbg ? HEAP_DEBUG_FLAGS_ : 0u;
     size_t first = maximum ? maximum : initial;
     if (first > tt_max_app_address() / 2) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -3017,7 +3020,10 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
     if (!h) return nullptr;
     if (is_process_heap_handle(h)) return h;
     if (!tt_HeapDestroy(h)) {
-        if (tt_peb && *(volatile BYTE *)(tt_peb + PEB_BeingDebugged)) {
+        extern uint8_t *tt_current_peb(void);
+        uint8_t *peb = tt_current_peb();
+        uint8_t bd = 0;
+        if (peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd) {
             auto ods = (void (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "OutputDebugStringA");
             if (ods) ods("HEAP: Invalid heap handle\n");
             tt_DbgBreakPoint();

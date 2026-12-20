@@ -3050,6 +3050,7 @@ run "wave_1373_hunt2_perf_locks (Wave 1373: Hunt-2A PipeWire nosuspend, DmoWrapp
 run "wave_1372_peb_ac_toctou_backlog (Wave 1372: Wave-4 live PEB/TEB, Hunt-2B AC parity/probes/TOCTOU, Audit backlog L6/U11/U9/U4/P3-P9)" "WAVE_1372_PEB_AC_TOCTOU_BACKLOG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1372_peb_ac_toctou_backlog.exe
 run "wave_1370_conf_user32_ui (Wave 1370: Win11 26100 user32/win32u/comctl32 conformance burn-down + pointer dual-clock fix)" "WAVE_1370_CONF_USER32_UI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1370_conf_user32_ui.exe
 run "wave_1375_net_tls_rpc_svc (Wave 1375: Network, TLS, Crypto, RPC, NDR & Services Pass-3C + Pass-2B P0/P1/P2 fixes)" "WAVE_1375_NET_TLS_RPC_SVC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1375_net_tls_rpc_svc.exe
+run "wave_1374b_nt_k32_sec_dbg (Wave 1374B: Core NTDLL, Loader, Kernel32, DbgHelp, Security, Threadpool & Wave 1365/1368/1372 follow-ups)" "WAVE_1374B_NT_K32_SEC_DBG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1374b_nt_k32_sec_dbg.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

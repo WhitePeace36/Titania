@@ -83,12 +83,14 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     return ST_SUCCESS;
 }
 /* callback(entry, context, &stop) for each module in load order, the loader lock held (Windows) */
+extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI *cb)(LDR_DATA_TABLE_ENTRY *, void *, BOOLEAN *), void *ctx)
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(tt_loader_lock);
+    uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
-    if (!tt_peek_ptr(tt_peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
+    if (!peb || !tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) || !ldr_raw) return ST_SUCCESS;
     PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
     struct enum_item { LDR_DATA_TABLE_ENTRY *entry; tt_module *mod; };
@@ -131,8 +133,9 @@ static WINAPI NTSTATUS tt_LdrQueryProcessModuleInformation(void *info, ULONG siz
     std::vector<RTL_PROCESS_MODULE_INFORMATION_> mods;
     {
         tt::ScopedLock l(tt_loader_lock);
+        uint8_t *peb = tt_current_peb();
         void *ldr_raw = nullptr;
-        if (tt_peek_ptr(tt_peb + PEB_Ldr, &ldr_raw) && ldr_raw) {
+        if (peb && tt_peek_ptr(peb + PEB_Ldr, &ldr_raw) && ldr_raw) {
             PEB_LDR_DATA *ldr = (PEB_LDR_DATA *)ldr_raw;
             void *list_head = &ldr->InLoadOrderModuleList;
             void *cur = nullptr;
@@ -1965,7 +1968,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByName(const UNICODE_STRING *base_name,
     }
     if (!q) return ST_INVALID_PARAMETER;
     API(fn, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));
-    return fn ? fn(2 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
+    return fn ? fn(1 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
 }
 
 static WINAPI void *tt_LdrGetFailureData(void) { return &g_ldr_failure_data; }

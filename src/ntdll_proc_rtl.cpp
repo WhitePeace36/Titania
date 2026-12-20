@@ -148,13 +148,15 @@ static pthread_mutex_t g_tp_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_tp_start_func = nullptr;
 static void *g_tp_exit_func = nullptr;
 
+extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_RtlSetProcessIsCritical(BOOLEAN new_val, BOOLEAN *old_val, BOOLEAN check_flag)
 {
     NTSTATUS pst = 0;
     if (old_val && !tt_probe_write_range(old_val, sizeof(BOOLEAN), &pst)) return pst;
     if (check_flag) {
-        ULONG gflags = tt_peb ? *(const ULONG *)(tt_peb + PEB_NtGlobalFlag) : 0;
-        if (!(gflags & 0x00100000u /* FLG_ENABLE_SYSTEM_CRIT_BREAKS */)) {
+        uint8_t *peb = tt_current_peb();
+        uint32_t gflags = 0;
+        if (!peb || !tt_peek_u32(peb + PEB_NtGlobalFlag, &gflags) || !(gflags & 0x00100000u /* FLG_ENABLE_SYSTEM_CRIT_BREAKS */)) {
             if (old_val) *old_val = FALSE;
             return ST_UNSUCCESSFUL;
         }
@@ -178,8 +180,9 @@ static WINAPI NTSTATUS tt_RtlSetThreadIsCritical(BOOLEAN new_val, BOOLEAN *old_v
     NTSTATUS pst = 0;
     if (old_val && !tt_probe_write_range(old_val, sizeof(BOOLEAN), &pst)) return pst;
     if (need_breaks) {
-        ULONG gflags = tt_peb ? *(const ULONG *)(tt_peb + PEB_NtGlobalFlag) : 0;
-        if (!(gflags & 0x00100000u /* FLG_ENABLE_SYSTEM_CRIT_BREAKS */)) {
+        uint8_t *peb = tt_current_peb();
+        uint32_t gflags = 0;
+        if (!peb || !tt_peek_u32(peb + PEB_NtGlobalFlag, &gflags) || !(gflags & 0x00100000u /* FLG_ENABLE_SYSTEM_CRIT_BREAKS */)) {
             if (old_val) *old_val = FALSE;
             return ST_UNSUCCESSFUL;
         }
@@ -1615,14 +1618,30 @@ static WINAPI NTSTATUS tt_RtlRegisterAvailableCpusChangeNotification(HANDLE proc
 { (void)proc; (void)cb; (void)ctx; if (!reg) return ST_INVALID_PARAMETER; *reg = (void *)(uintptr_t)0xC0000002u; return ST_SUCCESS; }
 static WINAPI void tt_RtlUnregisterAvailableCpusChangeNotification(void *reg) { (void)reg; }
 
-static WINAPI ULONG tt_RtlGetActiveConsoleId(void) { return 1u; }
+extern bool tt_kuser_page(void);
+static WINAPI ULONG tt_RtlGetActiveConsoleId(void)
+{
+    uint32_t v = 1u;
+    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
+    return 1u;
+}
 static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return (ULONG)getpid(); }
 static WINAPI ULONG tt_RtlGetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0u : (ULONG)c; }
 static WINAPI ULONG tt_RtlGetCurrentServiceSessionId(void) { return 0u; }
-static WINAPI USHORT tt_RtlGetCurrentThreadPrimaryGroup(void) { return 0u; }
+static WINAPI USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
+{
+    if (!tt_thread_has_teb()) return 0u;
+    uint16_t grp = 0u;
+    return tt_peek_u16(tt_teb() + (TT_64 ? 0x1744u : 0x0F74u), &grp) ? grp : 0u;
+}
 static WINAPI NTSTATUS tt_RtlGetSessionProperties(ULONG flags, ULONG *props)
 { (void)flags; if (!props) return ST_INVALID_PARAMETER; *props = 0; return ST_SUCCESS; }
-static WINAPI ULONG tt_RtlGetSuiteMask(void) { return 0x00000100u; /* VER_SUITE_SINGLEUSERTS */ }
+static WINAPI ULONG tt_RtlGetSuiteMask(void)
+{
+    uint32_t v = 0x00000100u; /* VER_SUITE_SINGLEUSERTS */
+    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return v;
+    return 0x00000100u;
+}
 static WINAPI NTSTATUS tt_RtlGetSystemGlobalData(ULONG id, void *buf, ULONG size)
 { (void)id; if (!buf || !size) return ST_INVALID_PARAMETER; memset(buf, 0, size); return ST_SUCCESS; }
 

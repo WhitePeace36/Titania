@@ -775,7 +775,8 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *t = new tx_state();
+    auto *t = new (std::nothrow) tx_state();
+    if (!t) { tt_object_release(o); return ST_NO_MEMORY; }
     t->state = 0;
     t->id = id;
     if (tm_ref) { t->tm_id = tm_ref->id; t->has_tm = true; }

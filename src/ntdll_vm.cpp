@@ -860,12 +860,25 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (NTSTATUS st = ext_params(params, count, &req)) return finish(st);
     if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return finish(ST_INVALID_PARAMETER_6);
     if (!valid_section_prot(prot)) return finish(ST_INVALID_PAGE_PROTECTION);
+    extern __thread bool tt_nt_create_no_openif;
+    struct NoOpenIfGuard {
+        bool prev;
+        explicit NoOpenIfGuard(const OA *o) : prev(tt_nt_create_no_openif) { tt_nt_create_no_openif = !(o && (o->Attributes & OBJ_OPENIF)); }
+        ~NoOpenIfGuard() { tt_nt_create_no_openif = prev; }
+    };
     if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file_map.cpp) */
         if (!file) return finish(ST_INVALID_FILE_FOR_SECTION);
         if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref f = tt::handle(file, 0);
         if (!f) return finish(ST_INVALID_HANDLE);
         if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
+        DWORD facc = tt_handle_access(file);
+        if (!facc) facc = f->u.file.access;
+        bool no_exec = (attrs & 0x10000000u /* SEC_IMAGE_NO_EXECUTE */) != 0;
+        DWORD want_facc = 0x01u /* FILE_READ_DATA */;
+        if (!no_exec && prot >= 0x10u) want_facc |= 0x20u /* FILE_EXECUTE */;
+        if (prot == 0x04u || prot == 0x40u) want_facc |= 0x02u /* FILE_WRITE_DATA */;
+        if (facc && (facc & want_facc) != want_facc) return finish(ST_ACCESS_DENIED);
         struct stat ist;
         if (fstat(f->u.file.fd, &ist) == 0 && ist.st_size == 0) return finish(ST_INVALID_FILE_FOR_SECTION);
         if (max && max_val < 0) return finish(ST_SECTION_TOO_BIG);
@@ -876,9 +889,14 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
         ULONG kprot = prot == 0x10 ? 0x20 : prot;   /* (valid_section_prot refuses PAGE_NOACCESS) */
         ULONG sec_flags = SEC_IMAGE | (attrs & 0x10000000u /* SEC_IMAGE_NO_EXECUTE bit */);
-        HANDLE h = tt_create_section_mapping(file, &isa, kprot | sec_flags, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
+        HANDLE h;
+        {
+            NoOpenIfGuard ng(safe_oa);
+            h = tt_create_section_mapping(file, &isa, kprot | sec_flags, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
+        }
         if (!h) {
             DWORD e = tt_get_last_error();
+            if (e == ERROR_ALREADY_EXISTS) return finish(ST_OBJECT_NAME_COLLISION);
             if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             char mz[2] = {};
@@ -931,12 +949,20 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (NTSTATUS st = section_object_name(safe_oa, n, false)) return finish(st);
     KeepLastError keep;
     SA sa = { sizeof sa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
-    HANDLE h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE | 0x10000000u | 0x40000000u)),
-                                         (DWORD)(size >> 32), (DWORD)size, n.empty() ? NULL : (const WCHAR *)n.c_str(), access, false);
+    HANDLE h;
+    {
+        NoOpenIfGuard ng(safe_oa);
+        h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE | 0x10000000u | 0x40000000u)),
+                                      (DWORD)(size >> 32), (DWORD)size, n.empty() ? NULL : (const WCHAR *)n.c_str(), access, false);
+    }
     /* the name belongs to another type (kernel32's ERROR_INVALID_HANDLE; the file handle was checked above), as
      * ntdll_obj.cpp's created() maps it (review 244 L3: STATUS_INVALID_HANDLE) */
-    if (!h && !n.empty() && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
-    if (!h) return finish(from_error(tt_get_last_error()));
+    if (!h) {
+        DWORD e = tt_get_last_error();
+        if (e == ERROR_ALREADY_EXISTS) return finish(ST_OBJECT_NAME_COLLISION);
+        if (!n.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
+        return finish(from_error(e));
+    }
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return finish(ST_OBJECT_NAME_COLLISION); }
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
     if (existed && !access) { tt_handle_close(h); return finish(ST_ACCESS_DENIED); }
@@ -2025,7 +2051,8 @@ tt_object *get_system_partition()
     static tt_object *sys_part = []() -> tt_object * {
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return nullptr;
-        mem_partition_obj *mp = new mem_partition_obj();
+        mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
+        if (!mp) { tt_object_release(o); return nullptr; }
         mp->id = 0;
         mp->name = u"\\KernelObjects\\MemoryPartition0";
         o->u.custom.kind = PART_OBJ_KIND;

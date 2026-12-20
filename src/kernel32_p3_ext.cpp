@@ -579,7 +579,13 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, WCH
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.custom.kind = KIND_VOL_MOUNT_FIND;
-    o->u.custom.data = new VolMountFindCtx{ std::move(found), 1 };
+    auto *ctx = new (std::nothrow) VolMountFindCtx{ std::move(found), 1 };
+    if (!ctx) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    o->u.custom.data = ctx;
     o->u.custom.destroy = vol_mount_find_destroy;
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
@@ -1564,52 +1570,67 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
     }
 
     BOOL ok = TRUE;
+    DWORD done = 0;
+    DWORD fail_err = 0;
+    uint8_t *stage = nullptr;
     {
         tt::ScopedLock op_lk(ctx->op_lock);
-        if (ctx->total_file_size == 0) {
-            *bytes_read = 0;
-        } else {
-            DWORD done = 0;
-            if (ctx->header_pos < 20u && done < to_read) {
-                WIN32_STREAM_ID_HDR hdr{};
-                hdr.dwStreamId = 1u /* BACKUP_DATA */;
-                hdr.dwStreamAttributes = 0;
-                hdr.SizeLow = (DWORD)(ctx->total_file_size & 0xFFFFFFFFull);
-                hdr.SizeHigh = (DWORD)(ctx->total_file_size >> 32);
-                hdr.dwStreamNameSize = 0;
-                size_t avail = 20u - (size_t)ctx->header_pos;
-                size_t take = std::min<size_t>(avail, to_read - done);
-                memcpy(buf + done, ((const uint8_t *)&hdr) + ctx->header_pos, take);
-                ctx->header_pos += take;
-                done += (DWORD)take;
-            }
-            if (ctx->header_pos >= 20u && ctx->data_pos < ctx->total_file_size && done < to_read) {
-                uint64_t rem = ctx->total_file_size - ctx->data_pos;
-                size_t take = (size_t)std::min<uint64_t>(rem, (uint64_t)(to_read - done));
-                size_t got = 0;
-                while (got < take) {
-                    if (ctx->data_pos > (uint64_t)INT64_MAX) {
-                        tt_set_last_error(ERROR_READ_FAULT);
-                        ok = FALSE;
-                        break;
-                    }
-                    ssize_t r = pread(fo->u.file.fd, buf + done, take - got, (off_t)ctx->data_pos);
-                    if (r < 0) {
-                        if (errno == EINTR) continue;
-                        tt_set_last_error(ERROR_READ_FAULT);
-                        ok = FALSE;
-                        break;
-                    }
-                    if (r == 0) break;
-                    ctx->data_pos += (uint64_t)r;
-                    done += (DWORD)r;
-                    got += (size_t)r;
+        if (ctx->total_file_size != 0 && to_read > 0) {
+            uint64_t avail_hdr = ctx->header_pos < 20u ? (20u - ctx->header_pos) : 0;
+            uint64_t avail_data = ctx->data_pos < ctx->total_file_size ? (ctx->total_file_size - ctx->data_pos) : 0;
+            size_t want = (size_t)std::min<uint64_t>(to_read, avail_hdr + avail_data);
+            if (want) {
+                stage = (uint8_t *)malloc(want);
+                if (!stage) {
+                    fail_err = ERROR_NOT_ENOUGH_MEMORY;
+                    ok = FALSE;
                 }
             }
-            *bytes_read = done;
+            if (ok && stage) {
+                if (ctx->header_pos < 20u && done < want) {
+                    WIN32_STREAM_ID_HDR hdr{};
+                    hdr.dwStreamId = 1u /* BACKUP_DATA */;
+                    hdr.dwStreamAttributes = 0;
+                    hdr.SizeLow = (DWORD)(ctx->total_file_size & 0xFFFFFFFFull);
+                    hdr.SizeHigh = (DWORD)(ctx->total_file_size >> 32);
+                    hdr.dwStreamNameSize = 0;
+                    size_t avail = 20u - (size_t)ctx->header_pos;
+                    size_t take = std::min<size_t>(avail, want - done);
+                    memcpy(stage + done, ((const uint8_t *)&hdr) + ctx->header_pos, take);
+                    ctx->header_pos += take;
+                    done += (DWORD)take;
+                }
+                if (ctx->header_pos >= 20u && ctx->data_pos < ctx->total_file_size && done < want) {
+                    uint64_t rem = ctx->total_file_size - ctx->data_pos;
+                    size_t take = (size_t)std::min<uint64_t>(rem, (uint64_t)(want - done));
+                    size_t got = 0;
+                    while (got < take) {
+                        if (ctx->data_pos > (uint64_t)INT64_MAX) {
+                            fail_err = ERROR_READ_FAULT;
+                            ok = FALSE;
+                            break;
+                        }
+                        ssize_t r = pread(fo->u.file.fd, stage + done, take - got, (off_t)ctx->data_pos);
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            fail_err = ERROR_READ_FAULT;
+                            ok = FALSE;
+                            break;
+                        }
+                        if (r == 0) break;
+                        ctx->data_pos += (uint64_t)r;
+                        done += (DWORD)r;
+                        got += (size_t)r;
+                    }
+                }
+            }
         }
     }
     backup_ctx_release(ctx);
+    if (done && stage) memcpy(buf, stage, done);
+    free(stage);
+    *bytes_read = done;
+    if (!ok && fail_err) tt_set_last_error(fail_err);
     return ok;
 }
 
@@ -1636,20 +1657,23 @@ static WINAPI BOOL tt_BackupSeek(HANDLE hfile, DWORD low, DWORD high, DWORD *low
     }
 
     BOOL ok = TRUE;
+    uint64_t actual = 0;
+    bool short_seek = false;
     {
         tt::ScopedLock op_lk(ctx->op_lock);
         uint64_t want = ((uint64_t)high << 32) | (uint64_t)low;
         uint64_t rem = (ctx->data_pos < ctx->total_file_size) ? (ctx->total_file_size - ctx->data_pos) : 0;
-        uint64_t actual = std::min(want, rem);
+        actual = std::min(want, rem);
         ctx->data_pos += actual;
-        *low_seeked = (DWORD)(actual & 0xFFFFFFFFull);
-        *high_seeked = (DWORD)(actual >> 32);
-        if (actual < want) {
-            tt_set_last_error(ERROR_SEEK);
-            ok = FALSE;
-        }
+        short_seek = (actual < want);
     }
     backup_ctx_release(ctx);
+    *low_seeked = (DWORD)(actual & 0xFFFFFFFFull);
+    *high_seeked = (DWORD)(actual >> 32);
+    if (short_seek) {
+        tt_set_last_error(ERROR_SEEK);
+        ok = FALSE;
+    }
     return ok;
 }
 
@@ -1675,10 +1699,17 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     tt::Ref fo = tt::handle(hfile, TT_OBJ_FILE);
     if (!fo || fo->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
+    uint8_t *stage = nullptr;
+    if (to_write) {
+        stage = (uint8_t *)malloc(to_write);
+        if (!stage) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(stage, buf, to_write);
+    }
+
     BackupStreamCtx *ctx = nullptr;
     if (!*ctx_ptr) {
         ctx = new (std::nothrow) BackupStreamCtx{};
-        if (!ctx) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!ctx) { free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctx->writing = true;
         ctx->refs = 2; /* 1 for registry, 1 for this call */
         {
@@ -1689,15 +1720,16 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     } else {
         ctx = backup_ctx_acquire(*ctx_ptr, true);
         if (!ctx) {
+            free(stage);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
 
     BOOL ok = TRUE;
+    DWORD off = 0;
     {
         tt::ScopedLock op_lk(ctx->op_lock);
-        DWORD off = 0;
         while (off < to_write) {
             if (ctx->cur_name_rem > 0) {
                 size_t skip = (size_t)std::min<uint64_t>(ctx->cur_name_rem, to_write - off);
@@ -1708,11 +1740,9 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
                 if (ctx->cur_stream_id == 1u /* BACKUP_DATA */) {
                     ssize_t w;
                     do {
-                        w = write(fo->u.file.fd, buf + off, take);
+                        w = write(fo->u.file.fd, stage + off, take);
                     } while (w < 0 && errno == EINTR);
                     if (w <= 0) {
-                        *bytes_written = off;
-                        tt_set_last_error(ERROR_WRITE_FAULT);
                         ok = FALSE;
                         break;
                     }
@@ -1723,7 +1753,7 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
             } else {
                 size_t need = 20u - ctx->hdr_have;
                 size_t take = std::min<size_t>(need, to_write - off);
-                memcpy(ctx->hdr_buf + ctx->hdr_have, buf + off, take);
+                memcpy(ctx->hdr_buf + ctx->hdr_have, stage + off, take);
                 ctx->hdr_have += take;
                 off += (DWORD)take;
                 if (ctx->hdr_have == 20u) {
@@ -1736,9 +1766,11 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
                 }
             }
         }
-        if (ok) *bytes_written = off;
     }
     backup_ctx_release(ctx);
+    free(stage);
+    *bytes_written = off;
+    if (!ok) tt_set_last_error(ERROR_WRITE_FAULT);
     return ok;
 }
 
@@ -2448,6 +2480,7 @@ bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULO
     mailslot_core *c = nullptr;
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
+    if (ev) tt_event_reset(ev);
     *st_out = mailslot_read_core(o, mh, c, buf, len, nullptr, true, iosb, ev);
     mailslot_core_release(c);
     return true;

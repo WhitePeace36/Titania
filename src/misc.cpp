@@ -2114,11 +2114,6 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
     }
     return false;
 }
-/* Overload keeping existing 8-arg callers (ntdll.cpp) ABI-compatible. */
-bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out)
-{
-    return tt_file_fsctl(f, c, i, in, o, on, st_out, info_out, 0);
-}
 static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
 {
     struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
@@ -2162,9 +2157,12 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         tt_overlapped_start(ov);
     }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
-    if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     DWORD h_acc = tt_handle_access(h);
     DWORD eff_acc = h_acc ? h_acc : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
+    if (f->type == TT_OBJ_FILE && f->u.file.disk) {
+        extern BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
+        return tt_disk_ioctl_access(f.get(), eff_acc, c, i, in, o, on, r, ov);
+    }
     if (f->type == TT_OBJ_FILE && f->u.file.nsi) {
         extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
         NTSTATUS st = 0; DWORD werr = 0; ULONG info = 0;
@@ -2407,8 +2405,8 @@ static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD 
     }
     if (target <= me) return true;
     const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, gr, gw, gx);
-    if (max) { *rights = low_ok | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
-    return *rights && !(*rights & ~(low_ok | TT_PROCESS_ACCESS_TRACKED));
+    if (max) { *rights = low_ok | (*rights & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
+    return *rights && !(*rights & ~(low_ok | 0x01000000u | TT_PROCESS_ACCESS_TRACKED));
 }
 bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
 {
@@ -2431,7 +2429,13 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
         if (tt_debug >= 2) trace_open_fail(pid, a);
         return NULL;
     };
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((a & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return fail();
+    }
     DWORD rights = tt_process_rights(a);
+    if (a & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
     const bool max = (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0;
     if (rights == TT_PROCESS_ACCESS_TRACKED) {   /* no right asked for: refused, when there is such a process (one that has ended too, while a handle keeps it) */
         HANDLE h = tt_spawn_open_access(pid, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | TT_PROCESS_ACCESS_TRACKED);

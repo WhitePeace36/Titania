@@ -12,6 +12,7 @@
  * TT_EXPORTS("kernel32", ...).
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -2244,7 +2245,7 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
     bool overlaps = false;
     {
         tt::ScopedLock l(g_vbuf_lock);
-        if (!tt_probe_read_val(Buffer, &vb) || !tt_probe_write(Buffer, sizeof(vb))) {
+        if (!tt_poke_copy(&vb, Buffer, sizeof(vb))) {
             tt_set_last_error(ERR_NOACCESS_K2);
             return FALSE;
         }
@@ -2260,13 +2261,16 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
         /* Claim and clear Buffer BEFORE releasing vb.Base to prevent both double-free TOCTOU
          * and post-MEM_RELEASE SIGSEGV when Buffer resides inside [Base, ReserveLimit). */
         VIRTUAL_BUFFER_K2 cleared = {};
-        memcpy(Buffer, &cleared, sizeof(cleared));
+        if (!tt_poke_copy(Buffer, &cleared, sizeof(cleared))) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return FALSE;
+        }
     }
     NTSTATUS st = tt_virtual_free(vb.Base, 0, MEM_RELEASE_K2);
     if (st < 0) {
         if (!overlaps) {
             tt::ScopedLock l(g_vbuf_lock);
-            if (tt_probe_write(Buffer, sizeof(vb))) memcpy(Buffer, &vb, sizeof(vb));
+            tt_poke_copy(Buffer, &vb, sizeof(vb));
         }
         tt_set_last_error(ntstatus_to_win32(st));
         return FALSE;
@@ -2424,26 +2428,28 @@ static WINAPI WCHAR *tt_HeapQueryTagW(HANDLE hHeap, DWORD dwFlags, WORD wTagInde
         return nullptr;
     }
 
-    tt::ScopedLock l(g_heap_k2_lock);
-    auto it = g_heap_tags_k2.find(hHeap);
-    if (it == g_heap_tags_k2.end() || wTagIndex > it->second.tags.size()) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
-        return nullptr;
-    }
-    HeapTagEntry &e = it->second.tags[(size_t)wTagIndex - 1u];
-    if (lpTagInfo) {
-        RTL_HEAP_TAG_INFO_K2 info = {};
+    RTL_HEAP_TAG_INFO_K2 info = {};
+    WCHAR *guest_name = nullptr;
+    {
+        tt::ScopedLock l(g_heap_k2_lock);
+        auto it = g_heap_tags_k2.find(hHeap);
+        if (it == g_heap_tags_k2.end() || wTagIndex > it->second.tags.size()) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return nullptr;
+        }
+        HeapTagEntry &e = it->second.tags[(size_t)wTagIndex - 1u];
         info.NumberOfAllocations = e.allocs;
         info.NumberOfFrees       = e.frees;
         info.BytesAllocated      = e.bytes;
-        memcpy(lpTagInfo, &info, sizeof(info));
+        guest_name = e.guest_name;
+        if (bResetCounters) {
+            e.allocs = 0;
+            e.frees  = 0;
+            e.bytes  = 0;
+        }
     }
-    if (bResetCounters) {
-        e.allocs = 0;
-        e.frees  = 0;
-        e.bytes  = 0;
-    }
-    return e.guest_name;
+    if (lpTagInfo) memcpy(lpTagInfo, &info, sizeof(info));
+    return guest_name;
 }
 
 static WINAPI BOOL tt_HeapExtend(HANDLE hHeap, DWORD dwFlags, void *lpBase, SIZE_T dwBytes)

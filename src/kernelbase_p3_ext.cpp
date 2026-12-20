@@ -1636,7 +1636,8 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
-    auto *ctx = new ResUpdateCtx();
+    auto *ctx = new (std::nothrow) ResUpdateCtx();
+    if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     ctx->unix_path = path;
     ctx->pe_bytes.resize((size_t)st.st_size);
     size_t got = 0;
@@ -2057,7 +2058,8 @@ static const NLS_LOCALE_DESC_ *get_nls_desc(DWORD lcid)
     tt::ScopedLock lk(g_nls_desc_lock);
     auto it = g_nls_descs.find(lcid);
     if (it != g_nls_descs.end()) return it->second;
-    auto *d = new NLS_LOCALE_DESC_{ NLS_DESC_MAGIC, lcid };
+    auto *d = new (std::nothrow) NLS_LOCALE_DESC_{ NLS_DESC_MAGIC, lcid };
+    if (!d) return nullptr;
     g_nls_descs[lcid] = d;
     return d;
 }

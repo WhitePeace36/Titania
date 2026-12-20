@@ -457,8 +457,10 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
 {
     uint16_t *sf = tt_thread_has_teb() ? (uint16_t *)(tt_teb() + TEB_SameTebFlags) : nullptr;
     if (sf ? (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & TEB_STF_IN_DEBUG_PRINT) : in_dbgprint) return 0;
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    bool debugger = peb && tt_mem_readable(peb + PEB_BeingDebugged, 1) && *(const volatile uint8_t *)(peb + PEB_BeingDebugged);
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint8_t bd = 0;
+    bool debugger = peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd;
     /* DbgPrint (component == ~0u) filters on DPFLTR_DEFAULT_ID / DPFLTR_INFO_LEVEL unless a debugger is attached;
      * DbgPrintEx/vDbgPrintEx raise DBG_PRINTEXCEPTION_C whenever the filter passes, even with BeingDebugged == 0. */
     bool pass = component == ~0u ? (debugger || tt_NtQueryDebugFilterState(DPFLTR_DEFAULT_ID_, 3) == 1)
@@ -1138,15 +1140,30 @@ bool ctrl_start_locked(void)
 }
 } // namespace
 
-bool tt_ctrl_c_ignored(void) { return __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE) != 0; }
+bool tt_ctrl_c_ignored(void)
+{
+    extern uint8_t *tt_current_peb(void);
+    if (uint8_t *peb = tt_current_peb()) {
+        void *pp_raw = nullptr;
+        uint32_t cf = 0;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw &&
+            tt_peek_u32(&((RTL_USER_PROCESS_PARAMETERS *)pp_raw)->ConsoleFlags, &cf))
+            return (cf & 1u) != 0;
+    }
+    return __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE) != 0;
+}
 void tt_ctrl_c_set_ignored(bool on)
 {
+    extern uint8_t *tt_current_peb(void);
     __atomic_store_n(&ctrl_ignore_c, on ? 1 : 0, __ATOMIC_RELEASE);
-    if (tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp) {
-            if (on) pp->ConsoleFlags |= 1u;
-            else pp->ConsoleFlags &= ~1u;
+    if (uint8_t *peb = tt_current_peb()) {
+        void *pp_raw = nullptr;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw) {
+            RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+            if (tt_mem_writable(&pp->ConsoleFlags, sizeof(pp->ConsoleFlags))) {
+                if (on) pp->ConsoleFlags |= 1u;
+                else pp->ConsoleFlags &= ~1u;
+            }
         }
     }
 }

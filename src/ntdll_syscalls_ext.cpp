@@ -364,8 +364,10 @@ HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_att
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return nullptr;
+    auto *d = new (std::nothrow) PortHandleData{ std::move(ch) };
+    if (!d) { tt_object_release(o); return nullptr; }
     o->u.custom.kind = kind;
-    o->u.custom.data = new PortHandleData{ std::move(ch) };
+    o->u.custom.data = d;
     o->u.custom.destroy = port_handle_destroy;
     HANDLE h = tt_handle_alloc_access(o, PORT_ALL_ACCESS);
     if (!h) { tt_object_release(o); return nullptr; }

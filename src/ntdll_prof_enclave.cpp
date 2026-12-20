@@ -156,7 +156,8 @@ NTSTATUS create_profile_common(HANDLE *out, HANDLE proc, void *base, SIZE_T size
     if (__builtin_mul_overflow(buckets, sizeof(ULONG), &need_bytes)) return ST_INVALID_PARAMETER;
     if ((size_t)buf_size < need_bytes) return ST_BUFFER_TOO_SMALL;
 
-    auto *p = new ProfileObj();
+    auto *p = new (std::nothrow) ProfileObj();
+    if (!p) return ST_NO_MEMORY;
     p->profile_base = base;
     p->profile_size = size;
     p->bucket_shift = bucket_shift;

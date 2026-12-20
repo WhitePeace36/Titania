@@ -233,7 +233,10 @@ static WINAPI void tt_RtlApplicationVerifierStop(
                  s1, (unsigned long)p1, s2, (unsigned long)p2,
                  s3, (unsigned long)p3, s4, (unsigned long)p4);
     }
-    if (tt_peb && *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged)) {
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint8_t bd = 0;
+    if (peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd) {
         ULONG_PTR args[5] = { code, p1, p2, p3, p4 };
         tt_RaiseException(0xC0000421u /* STATUS_VERIFIER_STOP */, 0, 5, args);
     }

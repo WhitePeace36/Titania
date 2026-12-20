@@ -50,6 +50,7 @@
 #include <algorithm>
 #include <new>
 
+uint8_t *tt_current_peb(void);
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
@@ -573,7 +574,8 @@ extern std::string tt_pipe_get_name(const tt_object *o);
 extern void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_inst, void *ctx), void *ctx);
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
 extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
-                                  ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out = nullptr);
+                                  ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit, bool *existed_out = nullptr, void *sd = nullptr);
+static bool nt_probe_sd(const void *sd, NTSTATUS *st);
 extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
@@ -615,6 +617,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (!oa) return ST_INVALID_PARAMETER;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    if (oac.SecurityDescriptor && !nt_probe_sd(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
     int64_t tval = 0;
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
     /* Win11 26100 (ntdll:om:172,181): probe *out above but leave it untouched on failure */
@@ -640,7 +643,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (!access) return io->Status = ST_ACCESS_DENIED;
     HANDLE h = NULL;
     bool existed = false;
-    NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0, &existed);
+    NTSTATUS_ st = tt_pipe_nt_create(&h, access, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0, &existed, oac.SecurityDescriptor);
     if (!st) memcpy(out, &h, sizeof h);
     io->Status = st;
     io->Information = st ? 0 : (existed ? 1 /* FILE_OPENED */ : 2 /* FILE_CREATED */);
@@ -778,6 +781,11 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (!oac.RootDirectory || !oac.has_name || oac.name.size() * 2 != 8)
             return io->Status = ST_INVALID_PARAMETER;
         if (access == 0) return io->Status = ST_ACCESS_DENIED;
+        {
+            extern bool tt_privilege_enabled(DWORD luid);
+            if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+                return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
+        }
         typedef HANDLE (WINAPI *ofbi_t)(HANDLE, const void *, DWORD, DWORD, void *, DWORD);
         static ofbi_t ofbi = (ofbi_t)tt_builtin_lookup("kernel32", "OpenFileById");
         if (!ofbi) return io->Status = (NTSTATUS_)0xC00000BB;
@@ -798,7 +806,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             if ((opts & 0x40u) && fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close(h); return io->Status = ST_FILE_IS_A_DIRECTORY; }
             if ((opts & 0x1u) && !fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close(h); return io->Status = ST_NOT_A_DIRECTORY; }
             if (opts & 0x10u) tt_file_set_mode_extra(fobj.get(), 0x10u);
-            tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | 0x00800000u);
+            tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | (access & 0x01000000u) | 0x00800000u);
         }
         memcpy(out, &h, sizeof h);
         io->Information = 1;
@@ -830,6 +838,11 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     {
         std::string pipe; bool pdir, no_slash = false;
         if (nt_pipe_name_oa(oac, &pipe, &pdir, &no_slash)) {   /* the pipe directory, or the client end of a pipe */
+            {
+                extern bool tt_privilege_enabled(DWORD luid);
+                if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+                    return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
+            }
             HANDLE h;
             if (pdir) {
                 h = tt_pipe_nt_dir(access, !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */), (oac.Attributes & 2 /* OBJ_INHERIT */) != 0, no_slash);
@@ -856,7 +869,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 }
             }
             if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {
-                DWORD eff = tt_file_access(access);
+                DWORD eff = tt_file_access(access) | (access & 0x01000000u);
                 po->u.file.access = eff;
                 tt_handle_set_access(h, eff | 0x00800000u);
                 if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) tt_file_set_mode_extra(po.get(), 0x10u);
@@ -984,7 +997,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             tt_pipe_set_alertable(fobj->u.file.pipe, true);
         } else if (fobj && !fobj->u.file.pipe && !fobj->u.file.hid && !fobj->u.file.xusb &&
             !fobj->u.file.comm && !fobj->u.file.disk && fobj->u.file.fd > 2) {
-            DWORD nt_acc = tt_file_access(access | ((opts & 0x1000 /* FILE_DELETE_ON_CLOSE */) ? 0x00010000u : 0));
+            DWORD nt_acc = tt_file_access(access | ((opts & 0x1000 /* FILE_DELETE_ON_CLOSE */) ? 0x00010000u : 0)) | (access & 0x01000000u);
             tt_handle_set_access(h, nt_acc | 0x00800000u /* TT_ACCESS_TRACKED */);
         }
     }
@@ -2595,9 +2608,10 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         return nt_ioctl_complete_sync(nullptr, ev_ref.get(), apc, ctx, io, st, info);
     }
     if (o->type == TT_OBJ_FILE && !o->u.file.pipe && ((code >> 16) & 0xFFFFu) == 9u /* FILE_DEVICE_FILE_SYSTEM */) {
-        extern bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out);
+        extern bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out, DWORD handle_access);
         NTSTATUS fst = 0; ULONG fn = 0;
-        if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn))
+        DWORD h_acc = tt_handle_access(h);
+        if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn, h_acc ? h_acc : o->u.file.access))
             return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)fst, fn);
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
@@ -4241,10 +4255,12 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (!self_process(h)) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         std::u16string cl;
         if (pid == (DWORD)getpid()) {
-            const uint8_t *pp = nullptr;
+            void *pp_raw = nullptr;
             UNICODE_STRING us = {};
             NTSTATUS pst = 0;
-            if (tt_peb) memcpy(&pp, tt_peb + PEB_ProcessParameters, sizeof pp);
+            uint8_t *peb = tt_current_peb();
+            if (peb) tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw);
+            const uint8_t *pp = (const uint8_t *)pp_raw;
             const uint8_t *usp = pp ? pp + offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) : nullptr;
             if (!usp || !tt_probe_read_range(usp, sizeof us, &pst)) return ST_UNSUCCESSFUL;
             memcpy(&us, usp, sizeof us);
@@ -8588,7 +8604,11 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     static WCHAR empty_w[1] = { 0 };
     UNICODE_STRING empty_str = {}; empty_str.MaximumLength = sizeof(WCHAR); empty_str.Buffer = empty_w;
     UNICODE_STRING null_str = {};
-    const RTL_USER_PROCESS_PARAMETERS *cur_params = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : nullptr;
+    uint8_t *peb = tt_current_peb();
+    void *cur_params_raw = nullptr;
+    const RTL_USER_PROCESS_PARAMETERS *cur_params = (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &cur_params_raw) &&
+        cur_params_raw && tt_mem_readable(cur_params_raw, sizeof(RTL_USER_PROCESS_PARAMETERS)))
+        ? (const RTL_USER_PROCESS_PARAMETERS *)cur_params_raw : nullptr;
 
     WCHAR curdir_buf[MAX_PATH + 2];
     WCHAR *curdir_dyn = nullptr;
@@ -9404,10 +9424,21 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadPreferredUILanguages(DWORD flags, const W
     return ST_SUCCESS;
 }
 
+/* Live PEB read via current thread's TEB->ProcessEnvironmentBlock with tt_peb fallback. */
+uint8_t *tt_current_peb(void)
+{
+    if (tt_thread_has_teb()) {
+        void *p = nullptr;
+        if (tt_peek_ptr(tt_teb() + TEB_Peb, &p) && p && tt_mem_readable(p, sizeof(void *)))
+            return (uint8_t *)p;
+    }
+    return tt_peb;
+}
+
 /* RtlQueryProcessPlaceholderCompatibilityMode: live PEB.PlaceholderCompatibilityMode (+0x7B0 x64 / +0x468 x86) */
 static WINAPI signed char tt_RtlQueryProcessPlaceholderCompatibilityMode(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t *peb = tt_current_peb();
     uint8_t v = 0;
     return (peb && tt_peek_u8(peb + (TT_64 ? 0x7B0 : 0x468), &v)) ? (signed char)v : 0;
 }
@@ -9469,7 +9500,7 @@ static WINAPI HANDLE tt_CsrGetProcessId(void)
 /* RtlAreLongPathsEnabled (Win10 1607+): live PEB.BitField bit 7 (IsLongPathAwareProcess) */
 static WINAPI BOOLEAN tt_RtlAreLongPathsEnabled(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t *peb = tt_current_peb();
     uint8_t v = 0;
     return (peb && tt_peek_u8(peb + PEB_BitField, &v)) ? (BOOLEAN)((v >> 7) & 1u) : FALSE;
 }

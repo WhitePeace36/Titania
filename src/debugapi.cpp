@@ -1966,7 +1966,10 @@ static WINAPI NTSTATUS tt_DbgUiConvertStateChangeStructureEx(const DBGUI_WAIT_ST
 static WINAPI void tt_DbgUiRemoteBreakin(void *arg)
 {
     (void)arg;
-    if (*(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) && tt_dbg_on) report_breakpoint();
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint8_t bd = 0;
+    if (peb && tt_peek_u8(peb + PEB_BeingDebugged, &bd) && bd && tt_dbg_on) report_breakpoint();
     typedef void (WINAPI *et_t)(DWORD);
     static void *slot; et_t et = (et_t)tt_cached_builtin(&slot, "kernel32", "ExitThread");
     et(0);

@@ -370,6 +370,7 @@ const tt_net::ifc *find_adapter_by_name(const std::vector<tt_net::ifc> &list, co
     std::string raw_low = ascii_lower(name_utf8);
     for (const tt_net::ifc &i : list) {
         if (ascii_lower(i.name) == raw_low) return &i;
+        if (!i.alias.empty() && ascii_lower(i.alias) == raw_low) return &i;
         std::string g = normalize_adapter_key(tt_net::guid_str(tt_net::guid_of(i.name)));
         if (g == key) return &i;
     }

@@ -6457,9 +6457,12 @@ static WINAPI char *tt_SymGetHomeDirectory(DWORD type, char *dir, size_t size)
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    tt::ScopedLock l(sym_lock);
-    ensure_home_dir(global_home_dir_a, global_home_dir_w, nullptr);
-    std::string out(global_home_dir_a);
+    std::string out;
+    {
+        tt::ScopedLock l(sym_lock);
+        ensure_home_dir(global_home_dir_a, global_home_dir_w, nullptr);
+        out = global_home_dir_a;
+    }
     if (type == 1u /* hdSym */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "sym"; }
     else if (type == 2u /* hdSrc */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "src"; }
     if (out.size() + 1 > size) {
@@ -6775,88 +6778,110 @@ struct IMAGEHLP_GET_TYPE_INFO_PARAMS_ {
 
 static WINAPI BOOL tt_SymGetTypeInfoEx(HANDLE process, DWORD64 mod_base, IMAGEHLP_GET_TYPE_INFO_PARAMS_ *params)
 {
-    if (!params || !tt_mem_writable(params, sizeof(*params)) || params->SizeOfStruct != sizeof(*params)) {
+    if (!params || !tt_mem_writable(params, sizeof(*params))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (params->NumIds == 0 || !params->TypeIds || params->NumReqs == 0 || !params->ReqKinds || !params->ReqOffsets || !params->ReqSizes) {
+    IMAGEHLP_GET_TYPE_INFO_PARAMS_ p = {};
+    memcpy(&p, params, sizeof(p));
+    if (p.SizeOfStruct != sizeof(p) || p.NumIds == 0 || !p.TypeIds || p.NumReqs == 0 ||
+        !p.ReqKinds || !p.ReqOffsets || !p.ReqSizes) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
     size_t id_bytes = 0, req_bytes = 0, off_bytes = 0;
-    if (!tt::checked_mul((size_t)params->NumIds, sizeof(ULONG), &id_bytes) || !tt_mem_readable(params->TypeIds, id_bytes) ||
-        !tt::checked_mul((size_t)params->NumReqs, sizeof(DWORD), &req_bytes) || !tt_mem_readable(params->ReqKinds, req_bytes) ||
-        !tt::checked_mul((size_t)params->NumReqs, sizeof(ULONG_PTR), &off_bytes) || !tt_mem_readable(params->ReqOffsets, off_bytes) ||
-        !tt_mem_readable(params->ReqSizes, req_bytes)) {
+    if (!tt::checked_mul((size_t)p.NumIds, sizeof(ULONG), &id_bytes) || !tt_mem_readable(p.TypeIds, id_bytes) ||
+        !tt::checked_mul((size_t)p.NumReqs, sizeof(DWORD), &req_bytes) || !tt_mem_readable(p.ReqKinds, req_bytes) ||
+        !tt::checked_mul((size_t)p.NumReqs, sizeof(ULONG_PTR), &off_bytes) || !tt_mem_readable(p.ReqOffsets, off_bytes) ||
+        !tt_mem_readable(p.ReqSizes, req_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (params->Buffer && params->BufferSize > 0 && !tt_mem_writable(params->Buffer, params->BufferSize)) {
+    if (p.Buffer && p.BufferSize > 0 && !tt_mem_writable(p.Buffer, p.BufferSize)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    ULONG reqs_valid_cap = params->NumReqsValid;
-    if (params->ReqsValid && reqs_valid_cap > 0) {
+    ULONG reqs_valid_cap = p.NumReqsValid;
+    if (p.ReqsValid && reqs_valid_cap > 0) {
         size_t rv_bytes = 0;
         if (!tt::checked_mul((size_t)reqs_valid_cap, sizeof(ULONG64), &rv_bytes) ||
-            !tt_mem_writable(params->ReqsValid, rv_bytes)) {
+            !tt_mem_writable(p.ReqsValid, rv_bytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
     }
-    params->EntriesMatched = 0;
-    params->EntriesFilled = 0;
-    params->TagsFound = 0;
-    params->AllReqsValid = 0;
-    params->NumReqsValid = 0;
+    /* Snapshot guest input arrays once to prevent TOCTOU re-reads */
+    ULONG *type_ids = (ULONG *)malloc(id_bytes);
+    if (!type_ids) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    memcpy(type_ids, p.TypeIds, id_bytes);
+    ULONG nreqs = p.NumReqs < 64u ? p.NumReqs : 64u;
+    DWORD req_kinds[64];
+    ULONG_PTR req_offs[64];
+    ULONG req_sizes[64];
+    memcpy(req_kinds, p.ReqKinds, (size_t)nreqs * sizeof(DWORD));
+    memcpy(req_offs, p.ReqOffsets, (size_t)nreqs * sizeof(ULONG_PTR));
+    memcpy(req_sizes, p.ReqSizes, (size_t)nreqs * sizeof(ULONG));
+
+    ULONG entries_matched = 0;
     ULONG filled = 0;
-    for (ULONG i = 0; i < params->NumIds; i++) {
-        ULONG tid = params->TypeIds[i];
+    ULONG64 tags_found = 0;
+    ULONG64 all_reqs_valid = 0;
+    ULONG num_reqs_valid = 0;
+    auto ti_output_size = [](DWORD kind) -> size_t {
+        switch (kind) {
+        case 0: case 3: case 4: case 5: case 6: case 8: case 10:
+        case 12: case 13: case 14: case 20: case 24: case 26: case 31:
+            return sizeof(DWORD);
+        case 1:  return sizeof(WCHAR *);
+        case 2:  return sizeof(DWORD64);
+        case 11: return TT_64 ? 24u : 16u;
+        default: return 0u;
+        }
+    };
+    for (ULONG i = 0; i < p.NumIds; i++) {
+        ULONG tid = type_ids[i];
         DWORD tag = 0;
         if (!tt_SymGetTypeInfo(process, mod_base, tid, 0 /* TI_GET_SYMTAG */, &tag)) continue;
-        if (params->TagFilter && tag < 64 && !(params->TagFilter & (1ull << tag))) continue;
-        params->EntriesMatched++;
-        if (tag < 64) params->TagsFound |= (1ull << tag);
+        if (p.TagFilter && tag < 64 && !(p.TagFilter & (1ull << tag))) continue;
+        entries_matched++;
+        if (tag < 64) tags_found |= (1ull << tag);
         size_t row_end = 0;
-        if (!params->Buffer || !params->ReqStride ||
-            !tt::checked_mul((size_t)(filled + 1), (size_t)params->ReqStride, &row_end) ||
-            row_end > (size_t)params->BufferSize)
+        if (!p.Buffer || !p.ReqStride || filled == UINT32_MAX ||
+            !tt::checked_mul((size_t)filled + 1u, (size_t)p.ReqStride, &row_end) ||
+            row_end > (size_t)p.BufferSize)
             continue;
-        BYTE *row = (BYTE *)params->Buffer + (size_t)filled * (size_t)params->ReqStride;
+        BYTE *row = (BYTE *)p.Buffer + (size_t)filled * (size_t)p.ReqStride;
         ULONG64 mask = 0;
-        auto ti_output_size = [](DWORD kind) -> size_t {
-            switch (kind) {
-            case 0: case 3: case 4: case 5: case 6: case 8: case 10:
-            case 12: case 13: case 14: case 20: case 24: case 26: case 31:
-                return sizeof(DWORD);
-            case 1:  return sizeof(WCHAR *);
-            case 2:  return sizeof(DWORD64);
-            case 11: return TT_64 ? 24u : 16u;
-            default: return 0u;
-            }
-        };
-        for (ULONG r = 0; r < params->NumReqs && r < 64; r++) {
-            size_t needed_sz = ti_output_size(params->ReqKinds[r]);
-            size_t roff = (size_t)params->ReqOffsets[r];
-            size_t rsz = (size_t)params->ReqSizes[r];
+        for (ULONG r = 0; r < nreqs; r++) {
+            size_t needed_sz = ti_output_size(req_kinds[r]);
+            size_t roff = (size_t)req_offs[r];
+            size_t rsz = (size_t)req_sizes[r];
             size_t rend = 0;
             if (needed_sz == 0 || rsz < needed_sz ||
-                !tt::checked_add(roff, needed_sz, &rend) || rend > (size_t)params->ReqStride)
+                !tt::checked_add(roff, needed_sz, &rend) || rend > (size_t)p.ReqStride)
                 continue;
             alignas(8) BYTE scratch[32] = {};
-            if (tt_SymGetTypeInfo(process, mod_base, tid, params->ReqKinds[r], scratch)) {
+            if (tt_SymGetTypeInfo(process, mod_base, tid, req_kinds[r], scratch)) {
                 memcpy(row + roff, scratch, needed_sz);
                 mask |= (1ull << r);
             }
         }
-        if (params->ReqsValid && filled < reqs_valid_cap) {
-            params->ReqsValid[filled] = mask;
-            params->NumReqsValid = filled + 1;
+        if (p.ReqsValid && filled < reqs_valid_cap) {
+            p.ReqsValid[filled] = mask;
+            num_reqs_valid = filled + 1;
         }
-        params->AllReqsValid = (filled == 0) ? mask : (params->AllReqsValid & mask);
+        all_reqs_valid = (filled == 0) ? mask : (all_reqs_valid & mask);
         filled++;
     }
+    free(type_ids);
+    params->EntriesMatched = entries_matched;
     params->EntriesFilled = filled;
+    params->TagsFound = tags_found;
+    params->AllReqsValid = all_reqs_valid;
+    params->NumReqsValid = num_reqs_valid;
     return filled > 0 ? TRUE : FALSE;
 }
 

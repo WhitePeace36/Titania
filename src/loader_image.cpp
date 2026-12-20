@@ -118,11 +118,16 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
             return NULL;
         }
     auto rva_to_file = [&](DWORD rva) -> const uint8_t * {
-        for (int i = 0; i < fh->NumberOfSections; i++)
-            if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData)) {
-                size_t off = sec[i].PointerToRawData + (rva - sec[i].VirtualAddress);
-                return off + 72 <= fsize ? file + off : NULL;
+        for (int i = 0; i < fh->NumberOfSections; i++) {
+            size_t vsz = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
+            if ((size_t)rva >= sec[i].VirtualAddress && (size_t)rva - sec[i].VirtualAddress < vsz) {
+                size_t delta = (size_t)(rva - sec[i].VirtualAddress);
+                size_t off = 0;
+                if (delta >= sec[i].SizeOfRawData || !tt::checked_add((size_t)sec[i].PointerToRawData, delta, &off))
+                    return NULL;
+                return (off <= fsize && fsize - off >= 72) ? file + off : NULL;
             }
+        }
         return NULL;
     };
     const IMAGE_DATA_DIRECTORY &clr = oh->DataDirectory[14];
@@ -142,7 +147,8 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     for (int i = 0; i < fh->NumberOfSections; i++) {
         size_t raw_sz = sec[i].SizeOfRawData;
         if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
-        if (raw_sz && sec[i].PointerToRawData + raw_sz <= fsize && sec[i].VirtualAddress + raw_sz <= size)
+        if (raw_sz && (size_t)sec[i].PointerToRawData <= fsize && raw_sz <= fsize - (size_t)sec[i].PointerToRawData &&
+            (size_t)sec[i].VirtualAddress <= size && raw_sz <= size - (size_t)sec[i].VirtualAddress)
             memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw_sz);
     }
     IMAGE_NT_HEADERS_N *nt = (IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew);

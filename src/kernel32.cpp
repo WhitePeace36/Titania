@@ -1002,9 +1002,10 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
 }
 /* PEB.BeingDebugged, as Windows reads it: Win11 kernelbase!IsDebuggerPresent zero-extends the raw byte
  * (movzx eax, byte ptr [peb+2]) without booleanizing != 0 (BO4 canary check writes 0x1d and checks eax == 0x1d). */
+extern uint8_t *tt_current_peb(void);
 static WINAPI BOOL tt_IsDebuggerPresent(void)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    uint8_t *peb = tt_current_peb();
     uint8_t v = 0;
     return (peb && tt_peek_u8(peb + PEB_BeingDebugged, &v)) ? v : 0;
 }
@@ -1084,9 +1085,12 @@ static HANDLE console_owned_std[3];
 int tt_has_console;
 static void update_peb_console_handle(bool on)
 {
-    if (!tt_peb) return;
-    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-    if (pp) pp->ConsoleHandle = on ? (HANDLE)(uintptr_t)0x3u : NULL;
+    uint8_t *peb = tt_current_peb();
+    void *pp_raw = nullptr;
+    if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return;
+    RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+    if (tt_mem_writable(&pp->ConsoleHandle, sizeof(HANDLE)))
+        pp->ConsoleHandle = on ? (HANDLE)(uintptr_t)0x3u : NULL;
 }
 static void set_console_attached(bool on)
 {
@@ -1110,8 +1114,9 @@ static bool console_from_start(void)
     if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & (TT_SCON_OWN_CONSOLE | TT_SCON_INHERIT_CON | TT_SCON_PSEUDOCONSOLE)))
         return true;
     if (console_has_tty()) return true;
-    ULONG subsystem = 0;
-    if (tt_peb) memcpy(&subsystem, tt_peb + PEB_OSMajorVersion + 0x10 /* ImageSubsystem */, sizeof subsystem);
+    uint32_t subsystem = 0;
+    if (uint8_t *peb = tt_current_peb())
+        tt_peek_u32(peb + PEB_OSMajorVersion + 0x10 /* ImageSubsystem */, &subsystem);
     return subsystem == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
 }
 static void adopt_console_std_handles(bool force_all, bool replace_console_only, bool track_owned = false)
@@ -1130,15 +1135,20 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         return h;
     };
     bool use_std = false;
-    if (tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp && (pp->WindowFlags & 0x100u /* STARTF_USESTDHANDLES */)) use_std = true;
+    if (uint8_t *peb = tt_current_peb()) {
+        void *pp_raw = nullptr;
+        uint32_t wf = 0;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw &&
+            tt_peek_u32(&((RTL_USER_PROCESS_PARAMETERS *)pp_raw)->WindowFlags, &wf) &&
+            (wf & 0x100u /* STARTF_USESTDHANDLES */))
+            use_std = true;
     }
     auto sync_peb_std = [](int idx, HANDLE h) {
-        uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-        if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return;
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
-        if (!pp || !tt_mem_writable(&pp->StdInput, 3 * sizeof(HANDLE))) return;
+        uint8_t *peb = tt_current_peb();
+        void *pp_raw = nullptr;
+        if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return;
+        RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+        if (!tt_mem_writable(&pp->StdInput, 3 * sizeof(HANDLE))) return;
         if (idx == 0) pp->StdInput = h;
         else if (idx == 1) pp->StdOutput = h;
         else if (idx == 2) pp->StdError = h;
