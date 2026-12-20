@@ -2833,21 +2833,22 @@ extern "C" int munmap(void *addr, size_t len)
 {
     if (tt_debug) {
         uint8_t *a = (uint8_t *)addr, *e = a + len;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && teb && teb < e && teb + TEB_SIZE > a) {
-                pthread_mutex_unlock(&tt_threads_lock);
-                void *c0 = __builtin_return_address(0);
-                Dl_info di = {};
-                dladdr(c0, &di);
-                tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len, (int)t->tid, c0,
-                       di.dli_sname ? di.dli_sname : "titania", (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
-                errno = EINVAL;
-                return -1;
+        if (pthread_mutex_trylock(&tt_threads_lock) == 0) {
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && teb && teb < e && teb + TEB_SIZE > a) {
+                    pthread_mutex_unlock(&tt_threads_lock);
+                    void *c0 = __builtin_return_address(0);
+                    Dl_info di = {};
+                    dladdr(c0, &di);
+                    tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len, (int)t->tid, c0,
+                           di.dli_sname ? di.dli_sname : "titania", (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
+                    errno = EINVAL;
+                    return -1;
+                }
             }
+            pthread_mutex_unlock(&tt_threads_lock);
         }
-        pthread_mutex_unlock(&tt_threads_lock);
     }
     return (int)syscall(SYS_munmap, addr, len);
 }

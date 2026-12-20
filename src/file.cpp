@@ -1234,7 +1234,7 @@ tt::Ref tt_file::file_handle(HANDLE h)
  * FILE_FLAG_OVERLAPPED an OVERLAPPED only carries the offset and event: the call is synchronous. */
 /* uring.cpp: seekable files of overlapped handles; -2 when io_uring is unavailable */
 typedef void (WINAPI *io_completion_t)(DWORD, DWORD, void *);
-extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr);
+extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr, bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr);
 extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc);
 extern void tt_ov_wait_sync(void *ovp);
 /* Cached seekability in o->u.file.waits bits 3..4 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 5..6: iocp fd_kind). */
@@ -2058,12 +2058,20 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     BOOL ok = write ? file_write(h, buf, len, &done, (OVERLAPPED *)&q->ov, key) : file_read(h, buf, len, &done, (OVERLAPPED *)&q->ov, key);
     DWORD e = ok ? 0 : tt_get_last_error();
     NTSTATUS st = ok ? 0 : win_error_to_status(e);
+    /* Win11 (ARC Raiders): buffered regular-file NtReadFile/NtWriteFile with no Event, no APC, and no
+     * IOCP completion key (port && ctx) completes synchronously for success, while error completions
+     * like STATUS_END_OF_FILE still report STATUS_PENDING via IOSB (ntdll:file:5556-5572). */
+    if (!ok && e == 997 && reg && !o->u.file.unbuffered && !ev && !apc && !(o->port && ctx)) {
+        tt_ov_wait_sync(&q->ov);
+        NTSTATUS cst = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
+        if (cst == 0) { st = 0; ok = TRUE; e = 0; }
+    }
     if (!ok && o->u.file.sock) {
         NTSTATUS os = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
         if (os && os != (NTSTATUS)0x103) st = os;
     }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
-    if (ok && !q->completed) tt_nt_req_complete(o, q, 0, done, true);
+    if (ok && !__atomic_load_n(&q->completed, __ATOMIC_ACQUIRE)) tt_nt_req_complete(o, q, 0, done, true);
     st = tt_nt_req_end(q, ok, e, st);
     tt_set_last_error(saved);
     return st;
@@ -2183,7 +2191,8 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
     nt_sync_done(st, eobj.get());
-    if (apc && !fobj->port && ((ULONG)st >> 30) != 3) {
+    if (apc && !fobj->port && ((ULONG)st >> 30) != 3 &&
+        (fobj->u.file.pipe || fobj->u.file.sock || fobj->u.file.comm)) {
         extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
         tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
     }

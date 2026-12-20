@@ -7361,7 +7361,30 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 /* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
-static void tls_alloc_for_thread_locked(tt_thread *t);
+static uint8_t *tls_alloc_block(tt_module *m)
+{
+    IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
+    uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
+    uintptr_t start = m->tls_raw_start, end = m->tls_raw_end;
+    DWORD zero_fill = m->tls_zero_fill;
+    /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
+     * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
+    if (tls && tt_mem_readable(tls, sizeof *tls)) {
+        uintptr_t ls = (uintptr_t)tls->StartAddressOfRawData, le = (uintptr_t)tls->EndAddressOfRawData;
+        if (le >= ls && ((!ls && !le) || (ls >= lo && le <= hi))) {
+            start = ls;
+            end = le;
+            zero_fill = tls->SizeOfZeroFill;
+        }
+    }
+    size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
+    uint64_t want = (uint64_t)data + zero_fill + 16;
+    /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
+    uint8_t *b = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
+    if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); return NULL; }
+    if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
+    return b;
+}
 bool tt_loader::tls_register(tt_module *m)
 {
     const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
@@ -7386,47 +7409,85 @@ bool tt_loader::tls_register(tt_module *m)
     tls_modules[m->tls_index] = m;
     if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)m->tls_index, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
-    /* existing threads need a block for this module too (lock order: tt_loader_lock -> tls_lock -> tt_threads_lock) */
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) tls_alloc_for_thread_locked(t);
-    pthread_mutex_unlock(&tt_threads_lock);
+    /* Existing threads need a block for this module too. Never call tt_heap_alloc/tt_heap_free while
+     * holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
+    int nmods = tls_module_count;
+    for (;;) {
+        size_t need_arr = 0;
+        size_t need_slot[64] = {};
+        size_t total_need = 0;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (!t->tls_blocks) {
+                need_arr++;
+                total_need++;
+                for (int i = 0; i < nmods; i++) if (tls_modules[i]) { need_slot[i]++; total_need++; }
+            } else {
+                for (int i = 0; i < nmods; i++) if (tls_modules[i] && !t->tls_blocks[i]) { need_slot[i]++; total_need++; }
+            }
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        if (!total_need) break;
+        std::vector<void **> spare_arrs;
+        std::vector<void *> spare_blks[64];
+        bool oom = false;
+        spare_arrs.reserve(need_arr);
+        for (size_t k = 0; k < need_arr; k++) {
+            void **a = (void **)tt_heap_alloc(64 * sizeof(void *), true);
+            if (!a) { oom = true; break; }
+            spare_arrs.push_back(a);
+        }
+        for (int i = 0; i < nmods; i++) {
+            if (!need_slot[i] || !tls_modules[i]) continue;
+            spare_blks[i].reserve(need_slot[i]);
+            for (size_t k = 0; k < need_slot[i]; k++) {
+                uint8_t *b = tls_alloc_block(tls_modules[i]);
+                if (!b) { oom = true; break; }
+                spare_blks[i].push_back(b);
+            }
+        }
+        bool more = false;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (!t->tls_blocks) {
+                if (spare_arrs.empty()) { more = true; continue; }
+                t->tls_blocks = spare_arrs.back();
+                spare_arrs.pop_back();
+            }
+            for (int i = 0; i < nmods; i++) {
+                if (!tls_modules[i] || t->tls_blocks[i]) continue;
+                if (spare_blks[i].empty()) { more = true; continue; }
+                t->tls_blocks[i] = spare_blks[i].back();
+                spare_blks[i].pop_back();
+            }
+            t->tls_count = nmods;
+            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+            if (teb) *(void ***)(teb + TEB_ThreadLocalStoragePointer) = t->tls_blocks;
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        for (void **a : spare_arrs) tt_heap_free(a);
+        for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tt_heap_free(b);
+        if (!more || oom) break;
+    }
     pthread_mutex_unlock(&tls_lock);
     return true;
 }
 
-/* every registered module's block (slot 0 may be filled after later ones); tls_lock held */
+/* every registered module's block (slot 0 may be filled after later ones); tls_lock held, tt_threads_lock NOT held */
 static void tls_alloc_for_thread_locked(tt_thread *t)
 {
     void **blocks = t->tls_blocks ? t->tls_blocks : (void **)tt_heap_alloc(64 * sizeof(void *), true);
     if (!blocks) return;
     for (int i = 0; i < tls_module_count; i++) {
         if (blocks[i] || !tls_modules[i]) continue;
-        tt_module *m = tls_modules[i];
-        IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
-        uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
-        uintptr_t start = m->tls_raw_start, end = m->tls_raw_end;
-        DWORD zero_fill = m->tls_zero_fill;
-        /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
-         * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
-        if (tls && tt_mem_readable(tls, sizeof *tls)) {
-            uintptr_t ls = (uintptr_t)tls->StartAddressOfRawData, le = (uintptr_t)tls->EndAddressOfRawData;
-            if (le >= ls && ((!ls && !le) || (ls >= lo && le <= hi))) {
-                start = ls;
-                end = le;
-                zero_fill = tls->SizeOfZeroFill;
-            }
-        }
-        size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
-        uint64_t want = (uint64_t)data + zero_fill + 16;
-        /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
-        uint8_t *b = want <= SIZE_MAX ? (uint8_t *)tt_heap_alloc((size_t)want, true) : NULL;
-        if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); continue; }
-        if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
+        uint8_t *b = tls_alloc_block(tls_modules[i]);
+        if (!b) continue;
         blocks[i] = b;
     }
     t->tls_blocks = blocks;
     t->tls_count = tls_module_count;
-    *(void ***)(t->teb + TEB_ThreadLocalStoragePointer) = blocks;
+    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    if (teb) *(void ***)(teb + TEB_ThreadLocalStoragePointer) = blocks;
 }
 
 void tt_tls_alloc_for_thread(tt_thread *t)

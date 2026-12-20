@@ -494,15 +494,22 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
     if (m->tls_index > 0 && m->tls_index < 64) {
+        std::vector<void *> freed_tls;
+        freed_tls.reserve(64);
         pthread_mutex_lock(&tls_lock);
         if (tls_modules[m->tls_index] == m) {
             tls_modules[m->tls_index] = NULL;
             pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next)
-                if (t->tls_blocks) { tt_heap_free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (t->tls_blocks && t->tls_blocks[m->tls_index]) {
+                    freed_tls.push_back(t->tls_blocks[m->tls_index]);
+                    t->tls_blocks[m->tls_index] = NULL;
+                }
+            }
             pthread_mutex_unlock(&tt_threads_lock);
         }
         pthread_mutex_unlock(&tls_lock);
+        for (void *blk : freed_tls) tt_heap_free(blk);
     }
     tt_module c = *m;   /* the struct goes now; the rest works on a copy */
     module_free(m);

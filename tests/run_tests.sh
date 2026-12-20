@@ -2971,6 +2971,7 @@ run "wave_1335_track4_pass4_opengl32 (Wave 1335: Track 4 Pass-4 P0/P1/P2 audit f
 run "wave_1338_win32u_d3dkmt_closure (Wave 1338: Win11 10.0.26100 win32u:d3dkmt/win32u, W1332-W32U NtGdiMakeFontDir, Marlett metrics)" "WAVE_1338_WIN32U_D3DKMT_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1338_win32u_d3dkmt_closure.exe
 run "wave_1327_track3_pass3_jscript_closure (Wave 1327: Track 3 Pass-3 audit fixes + jscript Win11 26100 closure — 224 -> 0 Win11 BUGs)" "WAVE_1327 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1327_track3_pass3_jscript_closure.exe
 run "wave_1337_msado15_msxml3_closure (Wave 1337: Track 6 P4-S3/P4-U1 + Win11 26100 0-BUG closure of msado15:msado15 & msxml3:domdoc — 381->0 BUGs)" "WAVE_1337_MSADO15_MSXML3_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1337_msado15_msxml3_closure.exe
+run "wave_1339_livegame_regressions (Wave 1339: ARC Raiders NtReadFile, Aion 2 TLS/munmap deadlock, BDO xpw Dekker/FIFO, Battle.net tt_pipe_shared migration)" "WAVE_1339_LIVEGAME_REGRESSIONS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1339_livegame_regressions.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

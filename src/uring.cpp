@@ -489,7 +489,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
  * calls ready(), which transfers (non-blocking) and returns false if another reader got there
  * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. */
 bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
-                   bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx)
+                   bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
+                   uint64_t issuer_override = 0)
 {
     int st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
     if (st < 0) return false;
@@ -500,6 +501,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     op *x = new op{ o, ov, h, 0, false, apc, tt_current_or_null() };
     x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
+    if (issuer_override) x->issuer = issuer_override;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;

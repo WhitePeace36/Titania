@@ -122,10 +122,10 @@ void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR byte
     if (tt_poke((ULONG_PTR *)(io + sizeof(void *)), bytes)) tt_poke<true>((DWORD *)io, status);
     tt_ov_wake_if_needed(r->iosb);
     r->ov.InternalHigh = bytes;
+    req_clear_busy(r);
     __atomic_store_n(&r->completed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
     tt_ov_wake_if_needed(&r->ov);
-    req_clear_busy(r);
     if (!r->ev && o && o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_done(o);
     if (r->ev) tt_event_set(r->ev);
     if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);

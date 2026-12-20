@@ -5518,3 +5518,11 @@ src/webservices.cpp ^wave_1327_track3_pass3_jscript_closure\b
 src/oleaut32_typelib.cpp  ^wave_1337_msado15_msxml3_closure\b
 src/p4_com_classes.cpp    ^wave_1337_msado15_msxml3_closure\b
 src/msxml.cpp             ^wave_1337_msado15_msxml3_closure\b
+src/file.cpp              ^wave_1339_livegame_regressions\b
+src/loader.cpp            ^wave_1339_livegame_regressions\b
+src/loader_api.cpp        ^wave_1339_livegame_regressions\b
+src/process.cpp           ^wave_1339_livegame_regressions\b
+src/pipe.cpp              ^wave_1339_livegame_regressions\b
+src/iocp.cpp              ^wave_1339_livegame_regressions\b
+src/nt_io.cpp             ^wave_1339_livegame_regressions\b
+src/uring.cpp             ^wave_1339_livegame_regressions\b
