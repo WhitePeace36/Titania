@@ -1373,10 +1373,27 @@ static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
 static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_downcase16_hot(s[i]); return n; }
 static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_upcase16_hot(s[i]); return n; }
 static WINAPI LPWSTR tt_CharNextW(LPCWSTR s) { return (LPWSTR)(s && *s ? s + 1 : s); }
-static WINAPI BOOL tt_IsCharAlphaW(WCHAR c) { return (tt_ctype1(c) & 0x100 /* C1_ALPHA */) != 0; }
-static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return (tt_ctype1(c) & 0x104 /* C1_ALPHA | C1_DIGIT */) != 0; }
-static WINAPI BOOL tt_IsCharUpperW(WCHAR c) { return (tt_ctype1(c) & 1 /* C1_UPPER */) != 0; }
-static WINAPI BOOL tt_IsCharLowerW(WCHAR c) { return (tt_ctype1(c) & 2 /* C1_LOWER */) != 0; }
+static WINAPI __attribute__((noinline, cold)) WORD is_char_ctype1_slow(WCHAR c) { return tt_ctype1(c); }
+static WINAPI BOOL tt_IsCharAlphaW(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return (is_char_ctype1_slow(c) & 0x100 /* C1_ALPHA */) != 0;
+}
+static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    return (is_char_ctype1_slow(c) & 0x104 /* C1_ALPHA | C1_DIGIT */) != 0;
+}
+static WINAPI BOOL tt_IsCharUpperW(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'A' && c <= 'Z';
+    return (is_char_ctype1_slow(c) & 1 /* C1_UPPER */) != 0;
+}
+static WINAPI BOOL tt_IsCharLowerW(WCHAR c)
+{
+    if (__builtin_expect(c < 0x80, 1)) return c >= 'a' && c <= 'z';
+    return (is_char_ctype1_slow(c) & 2 /* C1_LOWER */) != 0;
+}
 
 /* ------------------------------------------------------------------ DeferWindowPos, thread info and small helpers */
 

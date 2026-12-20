@@ -49,7 +49,6 @@ static void invalidate(HWND h) { U32(BOOL (WINAPI *)(HWND, const RECT *, BOOL), 
 typedef struct { UINT cbSize, fMask; int nMin, nMax; UINT nPage; int nPos, nTrackPos; } SCROLLINFO_;
 static int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw) { U32(int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL), SetScrollInfo); return SetScrollInfo_(h, bar, si, redraw); }
 void tt_scroll_forget(HWND h);
-bool comctl_v6_active();
 
 /* ------------------------------------------------------------------ list box */
 

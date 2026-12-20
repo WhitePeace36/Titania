@@ -33,7 +33,6 @@
 
 using namespace tt_ui;
 
-bool comctl_v6_active();   /* comctl32.cpp */
 namespace {
 
 enum { BTNS_BUTTON = 0, BTNS_SEP = 1, BTNS_CHECK = 2, BTNS_GROUP = 4, BTNS_DROPDOWN = 8, BTNS_AUTOSIZE = 0x10, BTNS_NOPREFIX = 0x20,
@@ -1111,14 +1110,16 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t = tt::ctl_attach<toolbar>(h);
         if (!t) return FALSE;
         tr = tt::CtlRef<toolbar>(t);
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
-        t->hwnd = h; t->notify = cs->parent;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
+        DWORD st = has_cs ? (DWORD)cs.style : style_of(h);
+        t->hwnd = h; t->notify = has_cs ? cs.parent : parent_of(h);
         t->v6 = comctl_v6_active();
         DWORD add = 0;
-        if ((cs->style & TBSTYLE_FLAT) && !(cs->style & TBSTYLE_TRANSPARENT)) add |= TBSTYLE_TRANSPARENT;
-        if (!(cs->style & (CCS_TOP | CCS_NOMOVEY))) { add |= CCS_TOP; set_long(h, -16, (LONG)(cs->style | add)); }
-        t->style = cs->style | add;
-        t->top_margin = (cs->style & TBSTYLE_FLAT) ? 0 : TOP_BORDER;
+        if ((st & TBSTYLE_FLAT) && !(st & TBSTYLE_TRANSPARENT)) add |= TBSTYLE_TRANSPARENT;
+        if (!(st & (CCS_TOP | CCS_NOMOVEY))) { add |= CCS_TOP; set_long(h, -16, (LONG)(st | add)); }
+        t->style = st | add;
+        t->top_margin = (st & TBSTYLE_FLAT) ? 0 : TOP_BORDER;
         return defproc(h, m, wp, lp);
     }
     case 0x0001: t->unicode = parent_unicode(h); return 0;

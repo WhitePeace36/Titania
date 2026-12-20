@@ -183,11 +183,12 @@ struct tt_msgq {
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
-    alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
+    alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (100ns ticks, ~0: none), kept under lock, read without it */
     alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval timestamp (tt_qpc_fast_100ns, 100 ns ticks) */
     bool quit; int quit_code;
     tt_timer *timers;
     int timer_count;
+    HWND active_hwnd;          /* per-thread active window (GetActiveWindow / SetActiveWindow, distinct from global foreground) */
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
     int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
@@ -449,7 +450,7 @@ void set_active(tt_window *w);
 HWND set_capture(HWND h);
 void set_key_state(uint8_t vk, bool down);
 void set_title(tt_window *w, const WCHAR *t);
-LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size = sizeof(LONG_PTR));   /* size: 4 for SetWindowLong */
+WINAPI LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size = sizeof(LONG_PTR));   /* size: 4 for SetWindowLong */
 #ifndef ERROR_INVALID_INDEX
 #define ERROR_INVALID_INDEX 1413u
 #endif

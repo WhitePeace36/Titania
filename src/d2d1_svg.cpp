@@ -825,11 +825,17 @@ static std::string attr_format(const AttrBase *a)
     default: return fmt_path(static_cast<const PathData *>(a)->val);
     }
 }
-static AttrBase *attr_of(tt::IUnknown *u)   /* Titania's attribute object, or NULL */
+struct AttrPin {
+    AttrBase *p = nullptr;
+    explicit AttrPin(AttrBase *x) : p(x) {}
+    ~AttrPin() { if (p) p->self->Release(); }
+    AttrPin(const AttrPin &) = delete;
+    AttrPin &operator=(const AttrPin &) = delete;
+};
+static AttrBase *attr_of_ref(tt::IUnknown *u)   /* Titania's attribute object (AddRef'd), or NULL */
 {
     void *p = nullptr;
     if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgAttr, &p)) || !p) return nullptr;
-    static_cast<AttrBase *>(p)->self->Release();   /* the caller's reference keeps it */
     return static_cast<AttrBase *>(p);
 }
 
@@ -1016,9 +1022,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     {
         std::string n;
         if (!from_w(name, n)) return E_INVALIDARG;
-        FLock l(life->f);
-        AttrBase *o = attr_of(v);
+        AttrPin pin(attr_of_ref(v));
+        AttrBase *o = pin.p;
         if (!o || o->life != life || o->kind != kind_of(n) || !attr_on(tag, n)) return E_INVALIDARG;
+        FLock l(life->f);
         if (const Attr *cur = find(n); cur && cur->obj == o) return S_OK;
         if (o->elem) return E_INVALIDARG;   /* set on an element already (Clone makes a free one) */
         Attr &a = slot(n);
@@ -1106,12 +1113,17 @@ template <class D, class I> void WINAPI AttrT<D, I>::GetElement(ID2D1SvgElement 
     FLock l(life->f);
     Elem::give(elem, e);
 }
-static Elem *elem_of(ID2D1SvgElement *u)   /* Titania's element, or NULL */
+struct ElemPin {
+    Elem *p = nullptr;
+    explicit ElemPin(Elem *x) : p(x) {}
+    ~ElemPin() { if (p) p->Release(); }
+    ElemPin(const ElemPin &) = delete;
+    ElemPin &operator=(const ElemPin &) = delete;
+};
+static Elem *elem_of_ref(ID2D1SvgElement *u)   /* Titania's element (AddRef'd), or NULL */
 {
     void *p = nullptr;
     if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgElem, &p)) || !p) return nullptr;
-    /* the caller's reference keeps it; no Release (it locks): a foreign factory's lock must never nest in ours */
-    __atomic_sub_fetch(&static_cast<Elem *>(p)->refs, 1, __ATOMIC_ACQ_REL);
     return static_cast<Elem *>(p);
 }
 static size_t height_of(const Elem *e) { size_t h = 0; for (const Elem *k : e->kids) h = std::max(h, height_of(k)); return h + 1; }
@@ -1156,13 +1168,17 @@ struct Doc final : ID2D1SvgDocument {
     D2D1_SIZE_F *WINAPI GetViewportSize(D2D1_SIZE_F *ret) override { FLock l(life->f); *ret = vp; return ret; }
     HRESULT WINAPI SetRoot(ID2D1SvgElement *r) override
     {
-        FLock l(life->f);
-        Elem *e = elem_of(r);
-        if (!e || e->life != life || e->parent || e->tag != "svg") return E_INVALIDARG;
-        if (e == root) return S_OK;
-        e->AddRef();
-        Elem *old = root;
-        root = e;
+        ElemPin ep(elem_of_ref(r));
+        Elem *e = ep.p;
+        Elem *old = nullptr;
+        {
+            FLock l(life->f);
+            if (!e || e->life != life || e->parent || e->tag != "svg") return E_INVALIDARG;
+            if (e == root) return S_OK;
+            e->AddRef();
+            old = root;
+            root = e;
+        }
         if (old) old->Release();
         return S_OK;
     }
@@ -1255,8 +1271,9 @@ HRESULT Elem::can_adopt(Elem *c)
 }
 HRESULT WINAPI Elem::InsertChildBefore(ID2D1SvgElement *nc, ID2D1SvgElement *ref)
 {
+    ElemPin ep(elem_of_ref(nc));
+    Elem *c = ep.p;
     FLock l(life->f);
-    Elem *c = elem_of(nc);
     HRESULT hr = can_adopt(c);
     if (FAILED(hr)) return hr;
     if (ref && index_of(ref) == SIZE_MAX) return E_INVALIDARG;
@@ -1270,20 +1287,24 @@ HRESULT WINAPI Elem::InsertChildBefore(ID2D1SvgElement *nc, ID2D1SvgElement *ref
 }
 HRESULT WINAPI Elem::ReplaceChild(ID2D1SvgElement *nc, ID2D1SvgElement *old)
 {
-    FLock l(life->f);
-    Elem *c = elem_of(nc);
-    if (index_of(old) == SIZE_MAX) return E_INVALIDARG;
-    if (c == old) return c ? S_OK : E_INVALIDARG;
-    HRESULT hr = can_adopt(c);
-    if (FAILED(hr)) return hr;
-    c->AddRef();
-    if (c->parent) unlink(c);
-    size_t i = index_of(old);
-    Elem *o = kids[i];
-    kids[i] = c;
-    c->parent = this;
-    o->parent = nullptr;
-    o->Release();
+    ElemPin ep(elem_of_ref(nc));
+    Elem *c = ep.p;
+    Elem *drop_o = nullptr;
+    {
+        FLock l(life->f);
+        if (index_of(old) == SIZE_MAX) return E_INVALIDARG;
+        if (c == old) return c ? S_OK : E_INVALIDARG;
+        HRESULT hr = can_adopt(c);
+        if (FAILED(hr)) return hr;
+        c->AddRef();
+        if (c->parent) unlink(c);
+        size_t i = index_of(old);
+        drop_o = kids[i];
+        kids[i] = c;
+        c->parent = this;
+        drop_o->parent = nullptr;
+    }
+    if (drop_o) drop_o->Release();
     return S_OK;
 }
 HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
@@ -1395,10 +1416,11 @@ static void serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
 HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 {
     if (!stream || !safe_com_vtable(stream)) return E_INVALIDARG;
+    ElemPin ep(subtree ? elem_of_ref(subtree) : nullptr);
     std::string xml;
     {
         FLock l(life->f);
-        Elem *e = subtree ? elem_of(subtree) : root;
+        Elem *e = subtree ? ep.p : root;
         if (!e || e->life != life) return E_INVALIDARG;
         serialize(e, xml, true);
     }

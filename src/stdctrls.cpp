@@ -115,7 +115,6 @@ struct painter {
         else { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
     }
 };
-bool comctl_v6_active();
 /* EVENT_OBJECT_STATECHANGE / UIA_ToggleToggleStatePropertyId / EVENT_OBJECT_INVOKED for the control's client object */
 void win_event(HWND h, DWORD ev) { FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent); NotifyWinEvent_(ev, h, -4 /* OBJID_CLIENT */, 0); }
 void state_event(HWND h) { win_event(h, 0x800A); }
@@ -754,18 +753,6 @@ constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, S
 
 struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr, emf = nullptr; bool bitmap_owned = false, v6 = false; };
 
-bool comctl_v6_active()
-{
-    FN("kernel32", BOOL (WINAPI *)(DWORD, const void *, ULONG, LPCWSTR, void *), FindActCtxSectionStringW);
-    if (!FindActCtxSectionStringW_) return false;
-    struct { ULONG cbSize; DWORD pad[31]; } kd = {};
-    kd.cbSize = sizeof kd;
-    DWORD saved = tt_get_last_error();
-    BOOL ok = FindActCtxSectionStringW_(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd);
-    tt_set_last_error(saved);
-    return ok != 0;
-}
-
 /* comctl32 v6 Static SS_BITMAP: if a 32bpp bitmap has any non-zero alpha byte, create a
  * premultiplied 32bpp DIB section (bmBits != NULL, rounded (c * a + 127) / 255). Otherwise
  * (including user32 / comctl32 v5) keep the original HBITMAP directly. */
@@ -940,14 +927,21 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         s = attach<stat_>(h);
         if (s) s->v6 = comctl_v6_active();
         struct cs_ { void *param; HINSTANCE inst; void *menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name; const WCHAR *cls; DWORD ex; };
-        const cs_ *cs = (const cs_ *)lp;
-        if (s && cs && w && w->unicode) static_load_image(h, s, cs->inst, cs->name);
-        else if (s && cs && w && (ULONG_PTR)cs->name >> 16) {   /* an ANSI window (DialogBox*A): "\xFF" + id or a name */
-            const unsigned char *a = (const unsigned char *)cs->name;
+        cs_ cs = {};
+        bool has_cs = lp && tt_mem_readable((const void *)lp, sizeof cs);
+        if (has_cs) memcpy(&cs, (const void *)lp, sizeof cs);
+        if (s && has_cs && w && w->unicode) static_load_image(h, s, cs.inst, cs.name);
+        else if (s && has_cs && w && (ULONG_PTR)cs.name >> 16) {   /* an ANSI window (DialogBox*A): "\xFF" + id or a name */
+            const unsigned char *a = (const unsigned char *)cs.name;
             if (tt_mem_readable(a, 2) && a[0] == 0xFF) {
                 unsigned lo = a[1], hi = tt_mem_readable(a, 3) ? a[2] : 0;
-                if (lo || hi) { WCHAR ord[3] = { 0xFFFF, (WCHAR)(lo | (hi << 8)), 0 }; static_load_image(h, s, cs->inst, ord); }
-            } else if (WCHAR *n = tt_acp2w((const char *)a, -1)) { static_load_image(h, s, cs->inst, n); free(n); }
+                if (lo || hi) { WCHAR ord[3] = { 0xFFFF, (WCHAR)(lo | (hi << 8)), 0 }; static_load_image(h, s, cs.inst, ord); }
+            } else if (tt_mem_readable(a, 1)) {
+                size_t alen = 0;
+                while (alen < 4096 && tt_mem_readable(a + alen, 1) && a[alen]) alen++;
+                std::string astr((const char *)a, alen);
+                if (WCHAR *n = tt_acp2w(astr.c_str(), -1)) { static_load_image(h, s, cs.inst, n); free(n); }
+            }
         }
         /* Windows themed Static enables dialog texture on its parent at creation (ETDT_ENABLE) */
         if (w && w->parent) {
@@ -2060,7 +2054,7 @@ UINT blink_ms = 530;
 
 } // namespace
 
-extern void tt_imm_caret_changed(void);
+extern WINAPI void tt_imm_caret_changed(void);
 
 /* the calling thread's caret for GetGUIThreadInfo */
 bool tt_caret_info(HWND *h, RECT *r, bool *visible)

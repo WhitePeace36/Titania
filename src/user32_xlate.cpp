@@ -501,7 +501,7 @@ struct sent_frame {
 };
 static __thread sent_frame *active_sent_frame;
 
-DWORD tt_user_in_send_message_ex(void *reserved)
+WINAPI DWORD tt_user_in_send_message_ex(void *reserved)
 {
     if (reserved != NULL) return ISMEX_NOSEND_;
     return active_sent_frame ? active_sent_frame->flags : ISMEX_NOSEND_;
@@ -520,7 +520,7 @@ bool tt_user_query_active_sent(MSG *out)
     return true;
 }
 
-BOOL tt_user_reply_message(LRESULT r)
+WINAPI BOOL tt_user_reply_message(LRESULT r)
 {
     sent_frame *f = active_sent_frame;
     if (!f) return FALSE;

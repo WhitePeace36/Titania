@@ -36,7 +36,6 @@ template <class F> F g32(const char *name) { return (F)tt_builtin_lookup("gdi32"
 
 /* ================================================================== registration */
 
-bool comctl_v6_active();
 static const char *const class_names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
     "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
     "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
@@ -2009,10 +2008,12 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     auto pId = u32<gci_t>("GetDlgCtrlID");
     if (m == 0x0081 /* WM_NCCREATE */) {
         struct CS_ { void *p; HINSTANCE i; HMENU m; HWND par; int cy, cx, y, x; LONG st; const void *n, *c; DWORD ex; };
-        const CS_ *cs = (const CS_ *)lp;
+        CS_ cs = {};
+        bool has_cs = lp && tt_mem_readable((const void *)lp, sizeof cs);
+        if (has_cs) memcpy(&cs, (const void *)lp, sizeof cs);
         auto *ns = new (std::nothrow) comboex_state();
         if (!ns) return FALSE;
-        ns->hwnd = h; ns->parent = cs ? cs->par : nullptr; ns->style = cs ? (DWORD)cs->st : 0;
+        ns->hwnd = h; ns->parent = has_cs ? cs.par : nullptr; ns->style = has_cs ? (DWORD)cs.st : 0;
         pthread_mutex_lock(&comboex_lock); comboex_map[h] = ns; pthread_mutex_unlock(&comboex_lock);
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
@@ -2023,7 +2024,9 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case 0x0001 /* WM_CREATE */: {
         struct CS_ { void *p; HINSTANCE i; HMENU m; HWND par; int cy, cx, y, x; LONG st; const void *n, *c; DWORD ex; };
-        const CS_ *cs = (const CS_ *)lp;
+        CS_ cs = {};
+        bool has_cs = lp && tt_mem_readable((const void *)lp, sizeof cs);
+        if (has_cs) memcpy(&cs, (const void *)lp, sizeof cs);
         if (s->parent && pSm) {
             LRESULT nf = pSm(s->parent, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */);
             if (s->dead) return -1;
@@ -2034,16 +2037,17 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DWORD cstyle = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u /* WS_CLIPSIBLINGS */ | 0x02000000u /* WS_CLIPCHILDREN */
                      | 0x0010u /* CBS_OWNERDRAWFIXED */ | (cbs == 1u ? 1u : 3u /* CBS_DROPDOWNLIST */)
                      | (s->style & 0x00000CC0u /* CBS_AUTOHSCROLL | CBS_OEMCONVERT | CBS_NOINTEGRALHEIGHT | CBS_DISABLENOSCROLL */);
-        int cw = cs ? cs->cx : 100, ch = cs ? cs->cy : 100;
+        int cw = has_cs ? cs.cx : 100, ch = has_cs ? cs.cy : 100;
+        HINSTANCE cinst = has_cs ? cs.i : nullptr;
         if (pCw) {
-            s->combo = pCw(0, (const WCHAR *)u"ComboBox", nullptr, cstyle, 0, 0, cw, ch, h, (HMENU)1000, cs ? cs->i : nullptr, nullptr);
+            s->combo = pCw(0, (const WCHAR *)u"ComboBox", nullptr, cstyle, 0, 0, cw, ch, h, (HMENU)1000, cinst, nullptr);
             if (s->dead) return -1;
             if (cbs != 3u && s->combo) {
                 RECT rc = {}; if (pGcr) pGcr(s->combo, &rc);
                 int ew = (rc.right - rc.left) > 24 ? (rc.right - rc.left) - 22 : 10;
                 int eh = (rc.bottom - rc.top) > 6 ? (rc.bottom - rc.top) - 6 : 16;
                 s->edit = pCw(0, (const WCHAR *)u"Edit", nullptr, 0x40000000u | 0x10000000u | 0x80u /* ES_AUTOHSCROLL */,
-                              3, 3, ew, eh, s->combo, (HMENU)1001, cs ? cs->i : nullptr, nullptr);
+                              3, 3, ew, eh, s->combo, (HMENU)1001, cinst, nullptr);
                 if (s->dead) return -1;
             }
         }
@@ -2362,7 +2366,6 @@ bool tt_comctl32_register(const WCHAR *name)
     return false;
 }
 /* also used by tooltips.cpp (TTM_ADJUSTRECT margins differ by version) */
-bool comctl_v6_active();
 bool comctl_v6_active()
 {
     typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
@@ -2376,7 +2379,17 @@ bool comctl_v6_active()
     }
     return false;
 }
-static WINAPI void tt_InitCommonControls(void) { register_classes(); }
+static uint8_t icc_classes_ready;
+static WINAPI __attribute__((noinline, cold)) void init_common_controls_slow(void)
+{
+    register_classes();
+    __atomic_store_n(&icc_classes_ready, 1, __ATOMIC_RELEASE);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_InitCommonControls(void)
+{
+    if (__builtin_expect(__atomic_load_n(&icc_classes_ready, __ATOMIC_ACQUIRE), 1)) return;
+    init_common_controls_slow();
+}
 static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc)
 {
     if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE;

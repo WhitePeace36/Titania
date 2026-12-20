@@ -215,18 +215,20 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: {   /* WM_NCCREATE */
         s = ctl_attach<statusbar>(h);
         if (!s) return FALSE;
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
-        s->hwnd = h; s->notify = cs->parent;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
+        s->hwnd = h; s->notify = has_cs ? cs.parent : parent_of(h);
         s->parts.resize(1);
         s->min_height = metric(31 /* SM_CYSIZE */) & ~1;
         set_long(h, -16, (LONG)(style_of(h) & ~0x00800000u /* WS_BORDER */));
         return defproc(h, m, wp, lp);
     }
     case 0x0001: {   /* WM_CREATE */
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
         s->unicode = notify_target(h) ? parent_unicode(h) : false;
         tt_window *w = tt_window_get(h);
-        if (cs->name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
+        if (has_cs && cs.name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
         s->height = compute_height(s);
         layout(s);
         if (style_of(h) & SBT_TOOLTIPS) {

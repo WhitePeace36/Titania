@@ -30,8 +30,6 @@
 #include <unordered_set>
 #include <vector>
 
-bool comctl_v6_active();
-
 using namespace tt_ui;
 
 namespace {

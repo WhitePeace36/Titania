@@ -63,7 +63,6 @@ enum { SB_LINEUP, SB_LINEDOWN, SB_PAGEUP, SB_PAGEDOWN, SB_THUMBPOSITION, SB_THUM
 enum { HIT_NOWHERE, HIT_TOP_ARROW, HIT_TOP_RECT, HIT_THUMB, HIT_BOTTOM_RECT, HIT_BOTTOM_ARROW };
 
 extern "C" void tt_set_real_class(HWND, const char *);
-bool comctl_v6_active();
 extern "C" bool tt_xproc_scroll_query(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t out_cap);
 extern "C" bool tt_xproc_scroll_call(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1, LRESULT *res);
 namespace {
@@ -820,12 +819,13 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_window *win = tt_window_get(h);
         if (!win || win->wnd_extra < (int)sizeof(void *)) return FALSE;
         if (!comctl_v6_active()) tt_set_real_class(h, "ScrollBar");
-        CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
         {
             tt::ScopedLock l(sb_lock);
             sb_win &w = sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
-            if (cs && (cs->style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
+            if (has_cs && (cs.style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
         }
         return TRUE;
     }
@@ -835,20 +835,20 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
-        CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
-        if (!cs) return 0;
+        CREATESTRUCTW_ cs = {};
+        if (!read_createstruct(lp, &cs)) return 0;
         UI("user32", MoveWindow, BOOL (WINAPI *)(HWND, int, int, int, int, BOOL));
         int cx = metric(2 /* SM_CXVSCROLL */) + 1, cy = metric(3 /* SM_CYHSCROLL */) + 1;
-        LONG st = cs->style;
+        LONG st = cs.style;
         if (st & (SBS_SIZEBOX | SBS_SIZEGRIP)) {
-            if (st & SBS_TOPALIGN) MoveWindow_(h, cs->x, cs->y, cx, cy, FALSE);
-            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs->x + cs->cx - cx, cs->y + cs->cy - cy, cx, cy, FALSE);
+            if (st & SBS_TOPALIGN) MoveWindow_(h, cs.x, cs.y, cx, cy, FALSE);
+            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs.x + cs.cx - cx, cs.y + cs.cy - cy, cx, cy, FALSE);
         } else if (st & SBS_VERT) {
-            if (st & SBS_TOPALIGN) MoveWindow_(h, cs->x, cs->y, cx, cs->cy, FALSE);
-            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs->x + cs->cx - cx, cs->y, cx, cs->cy, FALSE);
+            if (st & SBS_TOPALIGN) MoveWindow_(h, cs.x, cs.y, cx, cs.cy, FALSE);
+            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs.x + cs.cx - cx, cs.y, cx, cs.cy, FALSE);
         } else {
-            if (st & SBS_TOPALIGN) MoveWindow_(h, cs->x, cs->y, cs->cx, cy, FALSE);
-            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs->x, cs->y + cs->cy - cy, cs->cx, cy, FALSE);
+            if (st & SBS_TOPALIGN) MoveWindow_(h, cs.x, cs.y, cs.cx, cy, FALSE);
+            else if (st & SBS_BOTTOMALIGN) MoveWindow_(h, cs.x, cs.y + cs.cy - cy, cs.cx, cy, FALSE);
         }
         return 0;
     }

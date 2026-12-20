@@ -386,8 +386,8 @@ void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp);
 bool tt_msg_filter(MSG *m, int code);
 /* SendMessage without A/W translation, for Titania's controls that speak their window's own kind */
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l);
-DWORD tt_user_in_send_message_ex(void *reserved);
-BOOL  tt_user_reply_message(LRESULT r);
+WINAPI DWORD tt_user_in_send_message_ex(void *reserved);
+WINAPI BOOL  tt_user_reply_message(LRESULT r);
 HANDLE tt_user_thread_hkl(void);
 bool tt_msg_char_atow(MSG *m);
 void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered state and window region to the surface */
@@ -408,3 +408,4 @@ HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name);               /* menu.cpp
 void tt_menu_window_attach(HWND h, HMENU menu);                      /* menu.cpp: locks window menu on creation */
 void tt_menu_window_destroyed(HWND h, HMENU menu);                   /* menu.cpp: frees h's window menu and its menu bar (or NULL) */
 int  tt_menu_bar_height(HWND h, int width);                     /* menu.cpp: height of h's menu bar laid out for width */
+bool comctl_v6_active(void);                                    /* comctl32.cpp: true when comctl32 v6 ActCtx is active */

@@ -833,17 +833,37 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         *fontset = NULL;
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
+        struct PathKey {
+            const std::string *path;
+            UINT32 index;
+            bool operator==(const PathKey &o) const { return index == o.index && *path == *o.path; }
+        };
+        struct PathKeyHash {
+            size_t operator()(const PathKey &k) const
+            {
+                return std::hash<std::string>{}(*k.path) ^ ((size_t)k.index * 0x9e3779b9u);
+            }
+        };
+        std::unordered_set<PathKey, PathKeyHash> seen_paths;
+        seen_paths.reserve(entries.size());
+        std::vector<const FontSetEntry *> mem_seen;
         for (const auto &e : entries) {
-            bool dup = false;
-            for (const auto &k : fs->entries) {
-                if (k->index == e->index &&
-                    ((!k->unix_path.empty() && k->unix_path == e->unix_path) ||
-                     (k->file && e->file && dwrite_font_files_equal(k->file.get(), e->file.get())))) {
-                    dup = true;
-                    break;
+            if (!e->unix_path.empty()) {
+                if (!seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
+                fs->entries.push_back(e);
+            } else {
+                bool dup = false;
+                for (const FontSetEntry *k : mem_seen) {
+                    if (k->index == e->index && k->file && e->file && dwrite_font_files_equal(k->file.get(), e->file.get())) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    if (e->file) mem_seen.push_back(e.get());
+                    fs->entries.push_back(e);
                 }
             }
-            if (!dup) fs->entries.push_back(e);
         }
         *fontset = fs;
         return S_OK;

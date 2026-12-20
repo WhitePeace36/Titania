@@ -15,9 +15,20 @@
 /* ------------------------------------------------------------------ handles */
 
 static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static thread_local int gdi_lock_depth = 0;
 __attribute__((constructor)) static void gdi_lock_region(void) { tt_mutex_region(&lock); }
-void gdi_lock(void) { pthread_mutex_lock(&lock); }
-void gdi_unlock(void) { pthread_mutex_unlock(&lock); }
+void gdi_lock(void) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
+void gdi_unlock(void) { if (gdi_lock_depth > 0) { gdi_lock_depth--; pthread_mutex_unlock(&lock); } }
+int gdi_unlock_all(void)
+{
+    int d = gdi_lock_depth;
+    for (int i = 0; i < d; i++) { gdi_lock_depth--; pthread_mutex_unlock(&lock); }
+    return d;
+}
+void gdi_relock_all(int depth)
+{
+    for (int i = 0; i < depth; i++) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
+}
 
 /* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]):
  * 24 bytes on x64 and WOW64 i386 (64-bit win32k shared table; native 32-bit Windows uses 16 bytes) */

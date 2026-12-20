@@ -675,21 +675,119 @@ static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repa
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
  * focus) and SetForegroundWindow flashes the task bar button (flash), once per focus loss. */
+static inline bool own_input_queue(const tt_window *w);
+static inline void set_thread_active(tt_window *w, HWND val)
+{
+    if (!w || !w->thread) return;
+    struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
+    if (tq && tq != &dead_queue) __atomic_store_n(&tq->active_hwnd, val, __ATOMIC_RELEASE);
+}
+/* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
+static void activate_change(tt_window *nw, bool click_active = false)
+{
+    HWND nh = nw ? nw->hwnd : NULL;
+    if (nw && nw->thread == tt_ensure_thread()) {
+        if (struct tt_msgq *mq = my_queue()) process_sent(mq);
+        nw = tt_window_get(nh);
+        if (!nw || nw->destroyed) return;
+    }
+    HWND prev = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (prev == nh) {
+        if (nw) set_thread_active(nw, nh);
+        return;
+    }
+    tt_window *pw = prev ? tt_window_get(prev) : nullptr;
+    bool same_thread = pw && nw && pw->thread == nw->thread;
+    DWORD prev_tid = (pw && pw->thread) ? (DWORD)pw->thread->tid : 0;
+    DWORD new_tid = (nw && nw->thread) ? (DWORD)nw->thread->tid : 0;
+
+    /* Win11 sends WM_NCACTIVATE(FALSE) + WM_ACTIVATE(WA_INACTIVE) while GetForegroundWindow()
+     * is still prev, then updates foreground to nw before WM_ACTIVATEAPP(FALSE) + WM_KILLFOCUS. */
+    bool had_prev = (pw && !pw->destroyed);
+    if (had_prev) {
+        set_thread_active(pw, NULL);
+        send_notify(prev, WM_NCACTIVATE, FALSE, same_thread ? (LPARAM)nh : 0);
+        pw = tt_window_get(prev);
+        if (pw && !pw->destroyed)
+            send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE */, same_thread ? (LPARAM)nh : 0);
+    }
+
+    /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here. */
+    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
+    if (nh) {
+        nw = tt_window_get(nh);
+        if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
+    }
+    set_active(nw);
+    if (nw) set_thread_active(nw, nh);
+
+    pw = prev ? tt_window_get(prev) : nullptr;
+    if (pw && !pw->destroyed && !same_thread) {
+        if (!nw) {
+            send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)new_tid);
+        }
+        HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (fh && (!nh || focus_within(prev))) {
+            if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                if (tt_window *fw = tt_window_get(fh); fw && !fw->destroyed) send_notify(fh, WM_KILLFOCUS, 0, 0);
+                tt_imm_focus_changed(fh, NULL);
+            }
+        }
+    }
+
+    if (!nw) {
+        HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (fh && __atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (tt_window *fw = tt_window_get(fh); fw && !fw->destroyed) send_notify(fh, WM_KILLFOCUS, 0, 0);
+            tt_imm_focus_changed(fh, NULL);
+        }
+        return;
+    }
+    nw = tt_window_get(nh);
+    if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+
+    if (!had_prev) {
+        send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)prev_tid);
+        nw = tt_window_get(nh);
+        if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+    }
+    send_notify(nh, WM_NCACTIVATE, TRUE, same_thread ? (LPARAM)prev : 0);
+    nw = tt_window_get(nh);
+    if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+    send_notify(nh, WM_ACTIVATE, (nw->minimized ? 0x10000u : 0u) | (click_active ? 2u : 1u), same_thread ? (LPARAM)prev : 0);
+    nw = tt_window_get(nh);
+    if (nw && !nw->destroyed && !nw->minimized && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == nh && !focus_within(nh)) {
+        if (own_input_queue(nw)) {
+            tt_SetFocus(nh);
+        } else {
+            HWND of = __atomic_exchange_n(&focus_hwnd, nh, __ATOMIC_ACQ_REL);
+            if (of != nh) {
+                if (of) {
+                    if (tt_window *ofw = tt_window_get(of); ofw && !ofw->destroyed)
+                        send_notify(of, WM_KILLFOCUS, (WPARAM)nh, 0);
+                }
+                if (tt_window *nfw = tt_window_get(nh); nfw && !nfw->destroyed)
+                    send_notify(nh, WM_SETFOCUS, (WPARAM)of, 0);
+                tt_imm_focus_changed(of, nh);
+            }
+        }
+    }
+}
 static bool foreground(tt_window *w, bool flash)
 {
     if (hooked(WH_CBT_) && active_hwnd != w->hwnd && (cbt_refuses_activation(w->hwnd, false) || w->destroyed)) return false;
-    if (!tt_wl_available()) { set_active(w); tt_wnf_foreground(true); return true; }   /* no compositor to decide: the process is the foreground one */
+    if (!tt_wl_available()) { activate_change(w); tt_wnf_foreground(true); return true; }   /* no compositor to decide: the process is the foreground one */
     if (w->wl ? !tt_wl_activate(w->wl) : !tt_wl_may_activate()) {   /* (a window never shown: whether the process may) */
         if (flash && w->wl) tt_wl_demand_attention(w->wl);
         return false;
     }
-    set_active(w);
+    activate_change(w);
     return true;
 }
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     if (h == tt_GetDesktopWindow()) {
-        set_active(nullptr);
+        activate_change(nullptr);
         return TRUE;
     }
     tt_window *w = tt_window_get(h);
@@ -763,24 +861,59 @@ static WINAPI HWND tt_GetForegroundWindow(void) { return __atomic_load_n(&active
 static WINAPI HWND tt_GetActiveWindow(void)
 {
     HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    return own_input_queue(tt_window_get(h)) ? h : NULL;
+    if (own_input_queue(tt_window_get(h))) return h;
+    struct tt_msgq *q = my_queue();
+    HWND th = q ? __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE) : NULL;
+    if (th) {
+        tt_window *tw = tt_window_get(th);
+        if (tw && !tw->destroyed && own_input_queue(tw)) return th;
+    }
+    return NULL;
 }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    HWND prev = own_input_queue(tt_window_get(o)) ? o : NULL;
+    tt_window *ow = o ? tt_window_get(o) : nullptr;
+    bool fg_mine = !ow || ow->destroyed || own_input_queue(ow);
+    HWND prev = tt_GetActiveWindow();
     if (!h) {
         if (!prev) return NULL;
-        HWND expected = prev;
-        __atomic_compare_exchange_n(&active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (fg_mine) {
+            activate_change(nullptr);
+        } else {
+            struct tt_msgq *q = my_queue();
+            if (q) __atomic_store_n(&q->active_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
+            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
+                send_notify(prev, WM_NCACTIVATE, FALSE, 0);
+                if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
+                    send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, 0);
+            }
+        }
         return prev;
     }
     if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     if (!own_input_queue(w)) return NULL;
-    if (hooked(WH_CBT_) && h != o && cbt_refuses_activation(h, false)) return NULL;
-    set_active(w);
+    if (hooked(WH_CBT_) && h != prev && cbt_refuses_activation(h, false)) return NULL;
+    if (!fg_mine) {
+        /* DD3: SetActiveWindow from a background thread updates only this thread's active window, never global foreground */
+        if (prev && prev != h) {
+            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
+                send_notify(prev, WM_NCACTIVATE, FALSE, (LPARAM)h);
+                if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
+                    send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, (LPARAM)h);
+            }
+        }
+        set_thread_active(w, h);
+        if (prev != h) {
+            send_notify(h, WM_NCACTIVATE, TRUE, (LPARAM)prev);
+            if (tt_window *nw2 = tt_window_get(h); nw2 && !nw2->destroyed)
+                send_notify(h, WM_ACTIVATE, (nw2->minimized ? 0x10000u : 0u) | 1u, (LPARAM)prev);
+        }
+        return prev;
+    }
+    activate_change(w);
     return prev;
 }
 static WINAPI HWND tt_GetFocus(void)
@@ -828,6 +961,12 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             top = p;
         }
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
+        bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
+        if (!fg_mine) {
+            /* Background thread cannot steal foreground activation or global focus from another thread (DD3). */
+            return NULL;
+        }
         if (top && top->hwnd != cur_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
             HWND orig_cur = cur;
             HWND top_h = top->hwnd;
@@ -1186,41 +1325,54 @@ void *tt_dlgproc_raw(HWND h)
     memcpy(&p, w->extra + sizeof(LRESULT), sizeof p);
     return p;
 }
-static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = true)
+static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_missing(HWND h, int idx, size_t size)
+{
+    tt_xwin_info xi;
+    if (foreign(h, &xi)) {
+        if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        switch (idx) {
+        case GWL_STYLE: return (DWORD)xi.style;
+        case GWL_EXSTYLE: return (DWORD)xi.exstyle;
+        case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
+        case GWL_ID: return (LONG_PTR)xi.id;
+        case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
+        case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
+        default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
+        }
+    }
+    bool desk = h == tt_GetDesktopWindow();
+    if (desk || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* the desktop and the message root: popups of no one, no procedure of ours */
+        if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        switch (idx) {
+        case GWL_STYLE: return (DWORD)(WS_POPUP | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x02000000 /* WS_CLIPCHILDREN */ | (desk ? WS_VISIBLE : 0));
+        case GWL_EXSTYLE: case GWLP_HWNDPARENT: case GWL_ID: case GWLP_USERDATA: case GWLP_HINSTANCE: return 0;
+        default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
+        }
+    }
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
+}
+static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_proc(tt_window *w, int idx, size_t size, bool unicode)
+{
+    if (idx == GWL_WNDPROC) return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+    if (idx == GWL_STYLE)
+        return (DWORD)(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);
+    if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+    LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
+    return v ? (LONG_PTR)proc_for((WNDPROC)v, w->dlgproc_unicode, unicode) : 0;
+}
+static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = true)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {   /* another process's window: what can be told without its memory */
-        tt_xwin_info xi;
-        if (foreign(h, &xi)) {
-            if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-            switch (idx) {
-            case GWL_STYLE: return (DWORD)xi.style;
-            case GWL_EXSTYLE: return (DWORD)xi.exstyle;
-            case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
-            case GWL_ID: return (LONG_PTR)xi.id;
-            case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
-            case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
-            default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
-            }
-        }
-        bool desk = h == tt_GetDesktopWindow();
-        if (desk || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* the desktop and the message root: popups of no one, no procedure of ours */
-            if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-            switch (idx) {
-            case GWL_STYLE: return (DWORD)(WS_POPUP | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x02000000 /* WS_CLIPCHILDREN */ | (desk ? WS_VISIBLE : 0));
-            case GWL_EXSTYLE: case GWLP_HWNDPARENT: case GWL_ID: case GWLP_USERDATA: case GWLP_HINSTANCE: return 0;
-            default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
-            }
-        }
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
-    }
+    if (__builtin_expect(!w, 0)) return get_window_long_missing(h, idx, size);
     if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
     switch (idx) {
-    case GWL_WNDPROC: return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+    case GWL_WNDPROC: return get_window_long_proc(w, idx, size, unicode);
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
     case GWL_ID: return w->id;
-    case GWL_STYLE: return (DWORD)(w->wl_popup && w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
+    case GWL_STYLE:
+        if (__builtin_expect(w->wl_popup != 0, 0)) return get_window_long_proc(w, idx, size, unicode);
+        return (DWORD)w->style;   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
     case GWL_EXSTYLE: return (DWORD)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
@@ -1230,10 +1382,7 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
             LONG_PTR v; memcpy(&v, w->extra, sizeof v); return v;
         }
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-        if (is_dlgproc_idx(w, idx, size)) {
-            LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
-            return v ? (LONG_PTR)proc_for((WNDPROC)v, w->dlgproc_unicode, unicode) : 0;
-        }
+        if (__builtin_expect(is_dlgproc_idx(w, idx, size), 0)) return get_window_long_proc(w, idx, size, unicode);
         if (size == sizeof(LONG)) { LONG v; memcpy(&v, w->extra + idx, sizeof v); return v; }
         LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
         return v;
@@ -1244,7 +1393,7 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx) { return get_window
  * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
  * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
  * bytes, an SetWindowLongPtrA subclass of a runtime-made one UTF-16 codes) */
-LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
+WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
 {
     tt_window *w = tt_window_get(h);
     if (!w && tt_xwin_owner(h, NULL)) {
@@ -1394,12 +1543,8 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { retur
 /* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind comes as a procedure handle that
  * CallWindowProc translates through (bug: the procedure itself, which CallWindowProcA then called with
  * ANSI parameters although it takes UTF-16, and the other way round) */
-static LONG_PTR get_window_long_a(HWND h, int idx, size_t size)
-{
-    return get_window_long(h, idx, size, false);
-}
-static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx) { return get_window_long_a(h, idx, sizeof(LONG_PTR)); }
-static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)get_window_long_a(h, idx, sizeof(LONG)); }
+static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx) { return get_window_long(h, idx, sizeof(LONG_PTR), false); }
+static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)get_window_long(h, idx, sizeof(LONG), false); }
 static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
 static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)get_window_long(h, i, sizeof(LONG)); }
 static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true, 4); }

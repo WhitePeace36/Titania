@@ -1121,9 +1121,11 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDCFromMemory(kmt_create_dc *desc)
 {
     const NTSTATUS bad = (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     struct fmt { UINT id, bpp; uint32_t r, g, b; };
-    static const fmt fmts[] = {   /* D3DDDIFMT_*: R8G8B8, A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, P8 */
+    static const fmt fmts[] = {   /* D3DDDIFMT_*: R8G8B8, A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, A2B10G10R10, A8B8G8R8, X8B8G8R8, A2R10G10B10, P8 */
         { 20, 24, 0, 0, 0 }, { 21, 32, 0, 0, 0 }, { 22, 32, 0, 0, 0 }, { 23, 16, 0xF800, 0x07E0, 0x001F }, { 24, 16, 0x7C00, 0x03E0, 0x001F },
-        { 25, 16, 0x7C00, 0x03E0, 0x001F }, { 26, 16, 0x0F00, 0x00F0, 0x000F }, { 30, 16, 0x0F00, 0x00F0, 0x000F }, { 41, 8, 0, 0, 0 } };
+        { 25, 16, 0x7C00, 0x03E0, 0x001F }, { 26, 16, 0x0F00, 0x00F0, 0x000F }, { 30, 16, 0x0F00, 0x00F0, 0x000F },
+        { 31, 32, 0x000003FFu, 0x000FFC00u, 0x3FF00000u }, { 32, 32, 0x000000FFu, 0x0000FF00u, 0x00FF0000u },
+        { 33, 32, 0x000000FFu, 0x0000FF00u, 0x00FF0000u }, { 35, 32, 0x3FF00000u, 0x000FFC00u, 0x000003FFu }, { 41, 8, 0, 0, 0 } };
     kmt_create_dc d;
     if (!desc || !tt_mem_writable(desc, sizeof d)) return bad;
     memcpy(&d, desc, sizeof d);

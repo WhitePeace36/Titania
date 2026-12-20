@@ -32,7 +32,6 @@
 using namespace tt_ui;
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-bool comctl_v6_active();   /* comctl32.cpp */
 
 namespace {
 
@@ -2261,14 +2260,15 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0001: {   /* WM_CREATE */
         v->created = true;
-        HWND par = parent_of(h);
+        HWND par = notify_target(h);
         LRESULT nf = par ? send(par, 0x0055 /* WM_NOTIFYFORMAT */, (WPARAM)h, 3 /* NF_QUERY */) : 0;
         if (v->dead) return -1;
         v->unicode_notify = (nf == 2 /* NFR_UNICODE */);
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
         DWORD st = lv_style(v);
-        if (cs && ((cs->style & LVS_TYPEMASK) != (st & LVS_TYPEMASK))) {
-            set_long(h, -16, (LONG)((st & ~(DWORD)LVS_TYPEMASK) | (cs->style & LVS_TYPEMASK)));
+        if (has_cs && ((cs.style & LVS_TYPEMASK) != (st & LVS_TYPEMASK))) {
+            set_long(h, -16, (LONG)((st & ~(DWORD)LVS_TYPEMASK) | (cs.style & LVS_TYPEMASK)));
             st = lv_style(v);
         }
         if (view(v) == LV_REPORT && (v->v6 || (st & 0x10000000 /* WS_VISIBLE */))) {

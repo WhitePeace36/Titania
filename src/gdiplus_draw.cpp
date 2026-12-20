@@ -11,6 +11,7 @@
  * from here): hatch/texture/path-gradient brushes, line caps and joins, metafiles, rotated text.
  */
 #include "gdiplus_draw.h"
+#include "util/endian.h"
 #include <new>
 
 using namespace gp;
@@ -2353,7 +2354,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
             if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && fabsf(u - floorf(u) - off) < 1e-5f && fabsf(v - floorf(v) - off) < 1e-5f)) {
                 INT ix = (INT)floorf(half ? u : u + 0.5f + 1e-5f), iy = (INT)floorf(half ? v : v + 0.5f + 1e-5f);
                 if (ix < lo_x || ix > hi_x || iy < lo_y || iy > hi_y) continue;
-                p = *(const uint32_t *)(src + (intptr_t)iy * ss + (size_t)ix * 4);
+                p = tt_rd32_le(src + (intptr_t)iy * ss + (size_t)ix * 4);
             } else {
                 REAL fu = half ? u - 0.5f : u, fv = half ? v - 0.5f : v;
                 INT ix = (INT)floorf(fu), iy = (INT)floorf(fv);
@@ -2363,7 +2364,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
                 auto tap = [&](INT px, INT py) -> uint32_t {
                     if (half) { px = std::clamp(px, lo_x, hi_x); py = std::clamp(py, lo_y, hi_y); }
                     else if (px < lo_x || px > hi_x || py < lo_y || py > hi_y) return 0u;
-                    return *(const uint32_t *)(src + (intptr_t)py * ss + (size_t)px * 4);
+                    return tt_rd32_le(src + (intptr_t)py * ss + (size_t)px * 4);
                 };
                 uint32_t p00 = tap(ix, iy), p10 = tap(ix + 1, iy), p01 = tap(ix, iy + 1), p11 = tap(ix + 1, iy + 1);
                 p = 0;
@@ -2375,7 +2376,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
                 }
             }
             if (!simple) p = color_matrix(p, *adj);
-            if (copy) *(uint32_t *)(row + (x - x0) * 4) = p;
+            if (copy) tt_wr32_le(row + (x - x0) * 4, p);
             else blend(row + (x - x0) * 4, p, 256, false);
         }
         });

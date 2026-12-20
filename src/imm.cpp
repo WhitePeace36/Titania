@@ -408,7 +408,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
     if (!new_focus || new_focus == focus_window()) sync_text_input(new_focus);
 }
 /* user32's CreateCaret/DestroyCaret/SetCaretPos/ShowCaret: sync text-input activation & cursor rect */
-void tt_imm_caret_changed(void)
+WINAPI void tt_imm_caret_changed(void)
 {
     HWND f = focus_window();
     if (!f) return;

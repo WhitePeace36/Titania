@@ -177,6 +177,15 @@ void tt_mf_dc_erase(HDC h);   /* per-DC SetMapperFlags state */
 bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
 void gdi_lock(void);
 void gdi_unlock(void);
+int  gdi_unlock_all(void);
+void gdi_relock_all(int depth);
+struct gdi_unlock_scope {
+    int depth = 0;
+    explicit gdi_unlock_scope(bool active = true) { if (active) depth = gdi_unlock_all(); }
+    ~gdi_unlock_scope() { if (depth > 0) gdi_relock_all(depth); }
+    gdi_unlock_scope(const gdi_unlock_scope &) = delete;
+    gdi_unlock_scope &operator=(const gdi_unlock_scope &) = delete;
+};
 struct gdi_lock_hold { gdi_lock_hold() { gdi_lock(); } ~gdi_lock_hold() { gdi_unlock(); } };
 /* Many GDI functions read and write program memory under the lock (points, text, bitmap bits), and a fault there
  * reaches the program's __try: the unwind that leaves the function gives the lock back */

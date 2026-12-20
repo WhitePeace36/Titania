@@ -422,6 +422,35 @@ static LRESULT CALLBACK owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static void test_notify_target_owned_popups(void)
 {
+    /* SysLink is ComCtl32 v6-only on Win11 26100; activate a temporary v6 manifest. */
+    static const char kV6Man[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+        "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" "
+        "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" "
+        "processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+        "</dependentAssembly></dependency></assembly>\r\n";
+    WCHAR tmp[MAX_PATH], mpath[MAX_PATH + 32];
+    HANDLE hctx = INVALID_HANDLE_VALUE;
+    ULONG_PTR act_cookie = 0;
+    BOOL act_on = FALSE;
+    mpath[0] = 0;
+    if (GetTempPathW(MAX_PATH, tmp)) {
+        swprintf(mpath, MAX_PATH + 32, L"%lsw1301_v6_%lu.manifest", tmp, (unsigned long)GetCurrentProcessId());
+        HANDLE fh = CreateFileW(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD nw = 0;
+            WriteFile(fh, kV6Man, (DWORD)(sizeof(kV6Man) - 1), &nw, NULL);
+            CloseHandle(fh);
+            ACTCTXW ac;
+            memset(&ac, 0, sizeof ac);
+            ac.cbSize = sizeof ac;
+            ac.lpSource = mpath;
+            hctx = CreateActCtxW(&ac);
+            if (hctx != INVALID_HANDLE_VALUE) act_on = ActivateActCtx(hctx, &act_cookie);
+        }
+    }
+
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_LINK_CLASS | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
     InitCommonControlsEx(&icc);
 
@@ -488,6 +517,9 @@ static void test_notify_target_owned_popups(void)
     }
 
     DestroyWindow(owner);
+    if (act_on) DeactivateActCtx(0, act_cookie);
+    if (hctx != INVALID_HANDLE_VALUE) ReleaseActCtx(hctx);
+    if (mpath[0]) DeleteFileW(mpath);
 }
 
 int main(void)

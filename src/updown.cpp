@@ -291,17 +291,21 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: {
         u = ctl_attach<updown>(h);
         if (!u) return FALSE;
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
-        u->hwnd = h; u->notify = cs->parent;
-        u->buddy_int = cs->style & UDS_SETBUDDYINT;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
+        u->hwnd = h; u->notify = has_cs ? cs.parent : parent_of(h);
+        u->buddy_int = (has_cs ? (DWORD)cs.style : style_of(h)) & UDS_SETBUDDYINT;
         set_long(h, -16, (LONG)(style_of(h) & ~0x00800000u /* WS_BORDER */));
         return defproc(h, m, wp, lp);
     }
     case 0x0001: {   /* WM_CREATE */
-        const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
         u->unicode = parent_unicode(h);
-        if (!(ud_style(u) & UDS_HORZ)) set_window_pos(h, nullptr, 0, 0, DEFAULT_WIDTH, cs->cy, 0x0200 | 0x0004 | 0x0002 /* SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOMOVE */);
-        else set_window_pos(h, nullptr, 0, 0, cs->cx, cs->cy <= 2 ? 0 : std::min(cs->cy, DEFAULT_WIDTH), 0x0200 | 0x0004 | 0x0002);
+        if (has_cs) {
+            if (!(ud_style(u) & UDS_HORZ)) set_window_pos(h, nullptr, 0, 0, DEFAULT_WIDTH, cs.cy, 0x0200 | 0x0004 | 0x0002 /* SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOMOVE */);
+            else set_window_pos(h, nullptr, 0, 0, cs.cx, cs.cy <= 2 ? 0 : std::min(cs.cy, DEFAULT_WIDTH), 0x0200 | 0x0004 | 0x0002);
+        }
         if (ud_style(u) & UDS_AUTOBUDDY) { UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT)); set_buddy(u, GetWindow_(h, 3 /* GW_HWNDPREV */)); }
         return 0;
     }

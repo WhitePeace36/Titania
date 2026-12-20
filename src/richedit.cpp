@@ -2163,7 +2163,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (!e) return FALSE;
         er = tt::CtlRef<re>(e);
         init(e, h, version);
-        if (lp) e->parent = ((const CREATESTRUCTW_ *)lp)->parent;
+        CREATESTRUCTW_ cs = {};
+        if (read_createstruct(lp, &cs)) e->parent = cs.parent;
         return r;
     }
     case 0x0001: {   /* WM_CREATE: the window name is the initial text */

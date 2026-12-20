@@ -462,7 +462,9 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: {
         t = ctl_attach<tabctl>(h);
         if (!t) return FALSE;
-        t->hwnd = h; t->notify = ((const CREATESTRUCTW_ *)lp)->parent;
+        CREATESTRUCTW_ cs = {};
+        bool has_cs = read_createstruct(lp, &cs);
+        t->hwnd = h; t->notify = has_cs ? cs.parent : parent_of(h);
         DWORD st = style_of(h) | 0x04000000 /* WS_CLIPSIBLINGS */;
         if (st & TCS_VERTICAL) st |= TCS_MULTILINE;
         set_long(h, -16, (LONG)st);

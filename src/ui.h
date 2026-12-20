@@ -28,6 +28,12 @@ struct TEXTMETRICW_ { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmE
                       BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; };
 struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
 struct CREATESTRUCTW_ { void *params; HINSTANCE inst; HMENU menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name, *cls; DWORD exstyle; };
+inline bool read_createstruct(LPARAM lp, CREATESTRUCTW_ *out)
+{
+    if (!lp || !tt_mem_readable((const void *)lp, sizeof *out)) return false;
+    memcpy(out, (const void *)lp, sizeof *out);
+    return true;
+}
 
 inline LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return SendMessageW_(h, m, w, l); }
 inline BOOL post(HWND h, UINT m, WPARAM w, LPARAM l) { UI("user32", PostMessageW, BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)); return PostMessageW_(h, m, w, l); }

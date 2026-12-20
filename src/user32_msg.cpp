@@ -325,8 +325,8 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
     tt_thread_wake_msg(q->owner);
 }
 
-/* Shared invariant-TSC/CLOCK_BOOTTIME ms clock (WINAPI/ms_abi -> zero XMM6-15 spills in hot PeekMessageW). */
-static uint64_t now_ms(void) { return (tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000; }
+/* Shared invariant-TSC/CLOCK_BOOTTIME 100ns clock (avoids 64-bit __udivdi3 on i386 hot loops). */
+static inline uint64_t now_100ns(void) { return tt_qpc_fast_100ns(); }
 
 static void timers_changed_locked(struct tt_msgq *q)
 {
@@ -456,7 +456,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     if (had_sent && qsmask) return false;   /* Windows: PeekMessage with PM_QS_* returns FALSE after dispatching sent messages */
     /* a timer is due: the lock is taken only then (games poll PeekMessage every frame, often with
      * a timer set that is not due) */
-    uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_ms() : 0;
+    uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_100ns() : 0;
     bool timer_due = due != ~0ull && tnow >= due;
     if ((mask & QS_TIMER_) && timer_due) { pthread_mutex_lock(&q->lock); q->timers_seen = tnow + 1; pthread_mutex_unlock(&q->lock); }   /* timers due now were looked at */
     int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
@@ -531,12 +531,12 @@ paint:
     /* timers last */
     if ((mask & QS_TIMER_) && timer_due && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
         pthread_mutex_lock(&q->lock);
-        uint64_t now = now_ms();
+        uint64_t now = now_100ns();
         for (tt_timer *t = q->timers; t; t = t->next) {
             UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
             if (t->due > now || !hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
             *out = (MSG){ t->hwnd, tmsg, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
-            if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
+            if (remove) { t->due = now + (uint64_t)(t->ms ? t->ms : 1) * 10000ull; timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;
         }
@@ -571,12 +571,12 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
     struct tt_msgq *q = my_queue();
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
     if (!range_matches(fmin, fmax, WM_TIMER) && !range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */)) return -1;
-    int64_t best = -1; uint64_t now = now_ms();
+    int64_t best = -1; uint64_t now = now_100ns();
     pthread_mutex_lock(&q->lock);
     for (tt_timer *t = q->timers; t; t = t->next) {
         UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
         if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
-        int64_t d = t->due > now ? (int64_t)(t->due - now) : 0;
+        int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
         if (best < 0 || d < best) best = d;
     }
     pthread_mutex_unlock(&q->lock);
@@ -600,7 +600,7 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
     if (q->quit) b |= QS_POSTED_;
     if (q->sent) b |= QS_SENDMESSAGE_;
     if (q->timers) {
-        uint64_t now = now_ms();
+        uint64_t now = now_100ns();
         bool fresh = false;
         for (tt_timer *t = q->timers; t; t = t->next)
             if (t->due <= now) { b |= QS_TIMER_; if (t->due >= q->timers_seen) fresh = true; }
@@ -615,11 +615,11 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
 static int64_t next_unseen_timer_ms(struct tt_msgq *q)
 {
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
-    int64_t best = -1; uint64_t now = now_ms();
+    int64_t best = -1; uint64_t now = now_100ns();
     pthread_mutex_lock(&q->lock);
     for (tt_timer *t = q->timers; t; t = t->next) {
         if (t->due < q->timers_seen) continue;
-        int64_t d = t->due > now ? (int64_t)(t->due - now) : 0;
+        int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
         if (best < 0 || d < best) best = d;
     }
     pthread_mutex_unlock(&q->lock);
@@ -974,7 +974,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) {
             uint64_t now100 = tt_qpc_fast_100ns();
-            if (due == ~0ull || now100 / 10000 < due) {
+            if (due == ~0ull || now100 < due) {
                 __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
                 return FALSE;
             }
@@ -1050,7 +1050,7 @@ static bool msgwait_ready_ex(bool internal)
     /* Lock-free fast path when no timer is due (queue_wake_bits has no timer side effects):
      * avoids q->lock + ring scan on every MsgWaitForMultipleObjectsEx probe/wakeup. */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
-    if (due == ~0ull || now_ms() < due) {
+    if (due == ~0ull || now_100ns() < due) {
         uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
         if (ch & mw_mask) return true;
         bool has_internal = internal && __atomic_load_n(&q->internal_pending, __ATOMIC_ACQUIRE) > 0;
@@ -1099,10 +1099,16 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
     bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
     if (mw_mask) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    uint64_t deadline = ms == INFINITE ? 0 : now_ms() + ms;
+    uint64_t deadline = (ms == INFINITE || ms == 0) ? 0 : now_100ns() + (uint64_t)ms * 10000ull;
     DWORD r;
     for (;;) {
-        DWORD wait = ms == INFINITE ? INFINITE : (DWORD)(deadline > now_ms() ? deadline - now_ms() : 0);
+        DWORD wait;
+        if (ms == INFINITE) wait = INFINITE;
+        else if (ms == 0) wait = 0;
+        else {
+            uint64_t cur = now_100ns();
+            wait = deadline > cur ? (DWORD)((deadline - cur + 9999ull) / 10000ull) : 0;
+        }
         int64_t t = wait ? next_unseen_timer_ms(q) : -1;
         bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
         if (timer_cut) wait = (DWORD)t;   /* a timer coming due is a new QS_TIMER */
@@ -1330,7 +1336,7 @@ UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bo
     } else {
         prev_due = t->due;
     }
-    uint64_t due = now_ms() + ms;
+    uint64_t due = now_100ns() + (uint64_t)ms * 10000ull;
     t->hwnd = h; t->id = id; t->ms = ms; t->due = due; t->proc = proc; t->sys = sys;
     uint64_t cur_earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED);
     if (due < cur_earliest) __atomic_store_n(&q->earliest_due, due, __ATOMIC_RELEASE);

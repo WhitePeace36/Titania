@@ -33,7 +33,6 @@
 
 void tt_combo_forget(HWND h);
 extern "C" void tt_set_real_class(HWND, const char *);
-bool comctl_v6_active();
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -484,8 +483,12 @@ LRESULT get_text(Combo *c, WPARAM size, void *buf, bool len_only)
     return (LRESULT)k;
 }
 
-LRESULT create(HWND h, CREATESTRUCT_ *cs)
+LRESULT create(HWND h, const CREATESTRUCT_ *cs_in)
 {
+    CREATESTRUCT_ cs_copy = {};
+    if (!cs_in || !tt_mem_readable(cs_in, sizeof cs_copy)) return -1;
+    memcpy(&cs_copy, cs_in, sizeof cs_copy);
+    const CREATESTRUCT_ *cs = &cs_copy;
     FN("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
     FN("user32", CreateWindowExA, HWND (WINAPI *)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
     FN("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));

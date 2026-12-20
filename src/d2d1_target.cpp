@@ -2913,37 +2913,46 @@ static UINT32 rt_gdi(const D2D1_RENDER_TARGET_PROPERTIES *p)
 
 HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
-    FLock l(this);
     if (!out) return E_POINTER;
     *out = nullptr;
     float dx, dy;
     if (!safe_com_vtable(surface) || !p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
     void *tex = nullptr;
     if (FAILED(d3d::qi(surface, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
-    void *dd = d3d::device_of(tex);
-    Device *dev = nullptr;
-    HRESULT hr = make_device(this, dd, false, &dev);
-    d3d::release(dd);
-    Bitmap *b = nullptr;
-    if (SUCCEEDED(hr)) hr = bitmap_wrap(dev, tex, p->pixelFormat, dx, dy, &b);
-    if (SUCCEEDED(hr) && (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE)) {
-        /* GDI-compatible use needs a GDI-compatible surface (D3D11_RESOURCE_MISC_GDI_COMPATIBLE) */
-        d3d::TEX2D_DESC td;
+    bool need_gdi = (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
+    if (need_gdi) {
+        d3d::TEX2D_DESC td = {};
         d3d::tex_desc(tex, &td);
-        if (td.MiscFlags & 0x200) b->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
-        else { b->Release(); b = nullptr; hr = E_INVALIDARG; }
+        if (!(td.MiscFlags & 0x200)) { d3d::release(tex); return E_INVALIDARG; }
     }
+    void *dd = d3d::device_of(tex);
+    HRESULT hr = S_OK;
+    Device *dev = nullptr;
+    Bitmap *b = nullptr;
+    PlainRTObj *o = nullptr;
+    {
+        FLock l(this);
+        hr = make_device(this, dd, false, &dev);
+        if (SUCCEEDED(hr)) hr = bitmap_wrap(dev, tex, p->pixelFormat, dx, dy, &b);
+        if (SUCCEEDED(hr) && need_gdi) b->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
+        if (SUCCEEDED(hr) && !b->rtv) { b->Release(); b = nullptr; hr = E_INVALIDARG; }
+        if (SUCCEEDED(hr)) {
+            o = new (std::nothrow) PlainRTObj();
+            if (!o) { b->Release(); b = nullptr; hr = E_OUTOFMEMORY; }
+            else {
+                rt_setup(o->core, this, dev, RT_DXGI, dx, dy);
+                o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+                o->core.usage = p->usage;
+                o->core.pf = b->pf;
+                o->core.set_target(b);
+                b->Release();
+                b = nullptr;
+            }
+        }
+    }
+    d3d::release(dd);
     d3d::release(tex);
-    if (SUCCEEDED(hr) && !b->rtv) { b->Release(); b = nullptr; hr = E_INVALIDARG; }
     if (FAILED(hr)) { if (dev) dev->Release(); return hr; }
-    auto *o = new (std::nothrow) PlainRTObj();
-    if (!o) { b->Release(); dev->Release(); return E_OUTOFMEMORY; }
-    rt_setup(o->core, this, dev, RT_DXGI, dx, dy);
-    o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-    o->core.usage = p->usage;
-    o->core.pf = b->pf;
-    o->core.set_target(b);
-    b->Release();
     *out = o;
     return S_OK;
 }
