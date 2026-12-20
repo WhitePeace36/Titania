@@ -574,12 +574,11 @@ static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_l
 bool tt_vk_window_has_wayland_surface(HWND h)
 {
     tt_window *w = h ? tt_window_get(h) : NULL;
-    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
     bool r = false;
     pthread_mutex_lock(&vk_lock);
     for (int i = 0; i < 256; i++)
         if (surfaces[i].surface && surfaces[i].wayland &&
-            (surfaces[i].hwnd == h || (ww && surfaces[i].ww == ww) ||
+            (surfaces[i].hwnd == h ||
              (w && surfaces[i].child && vk_top_level(tt_window_get(surfaces[i].hwnd)) == w))) {
             r = true;
             break;
@@ -3675,6 +3674,8 @@ static const VkSwapchainKHR WSI_PENDING = (VkSwapchainKHR)~0ull;
  * one relaxed load per frame. The slow path (wsi_presenting) runs under wsi_lock, and every change of a
  * window's content surfaces (a Vulkan surface or swapchain made or destroyed) clears it under wsi_lock. */
 static VkSwapchainKHR wsi_top_sc;
+static unsigned wsi_top_reparent_gen;
+extern unsigned tt_wl_child_reparent_gen;   /* wayland_popup.cpp: bumped on child owner change */
 static void wsi_top_changed(void) { tt::ScopedLock l(wsi_lock); __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED); }
 /* under wsi_lock: the live swapchain on `surface` other than `old` (NULL: none) */
 static wsi_chain *wsi_owner(VkSurfaceKHR surface, VkDevice dev, VkSwapchainKHR old)
@@ -3855,16 +3856,25 @@ static __attribute__((noinline)) void wsi_presenting(const VkPresentInfoKHR *pi)
     VkSwapchainKHR scs[64];
     memcpy(scs, info.pSwapchains, (size_t)n * sizeof(VkSwapchainKHR));
     tt::ScopedLock l(wsi_lock);   /* (rare: a presenter change; also orders the wsi_top_sc store after the raise) */
+    unsigned rgen = __atomic_load_n(&tt_wl_child_reparent_gen, __ATOMIC_ACQUIRE);
+    bool all_attached = true;
     for (uint32_t i = 0; i < n; i++) {
         HWND hwnd = NULL; void *wls = NULL; struct tt_wl_child *child = NULL;
         for (auto &c : wsi_chains) if (c.sc == scs[i]) { hwnd = c.hwnd; wls = c.wls; child = c.child; break; }
         tt_window *w = wls ? tt_window_get(hwnd) : NULL;
         tt_window *top = vk_top_level(w);
         tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
-        if (child) tt_wl_child_presented(child, ww);
-        else if (ww) tt_wl_vulkan_presented(ww, wls);
+        if (child) {
+            if (!ww) all_attached = false;
+            tt_wl_child_presented(child, ww);
+        } else if (ww) tt_wl_vulkan_presented(ww, wls);
     }
-    if (n == 1) __atomic_store_n(&wsi_top_sc, scs[0], __ATOMIC_RELAXED);
+    if (n == 1 && all_attached) {
+        __atomic_store_n(&wsi_top_reparent_gen, rgen, __ATOMIC_RELAXED);
+        __atomic_store_n(&wsi_top_sc, scs[0], __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
+    }
 }
 /* the present hot path: nothing unless some window has several Vulkan surfaces and this present is not
  * the last one's again */
@@ -3875,7 +3885,8 @@ static inline void wsi_present_check(const VkPresentInfoKHR *pi, const VkPresent
         VkSwapchainKHR sc0 = VK_NULL_HANDLE;
         if (!(pi_hdr.swapchainCount == 1 && pi_hdr.pSwapchains &&
               tt_probe_read_val(pi_hdr.pSwapchains, &sc0, &pst) &&
-              sc0 == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED)))
+              sc0 == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED) &&
+              __atomic_load_n(&tt_wl_child_reparent_gen, __ATOMIC_ACQUIRE) == __atomic_load_n(&wsi_top_reparent_gen, __ATOMIC_RELAXED)))
             wsi_presenting(pi);
     }
 }

@@ -1313,6 +1313,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
  * to them report VK_ERROR_SURFACE_LOST_KHR, as Windows drivers do for a destroyed HWND. Under the lock. */
 int tt_wl_wsi_dead;   /* kept surfaces in the process: vulkan.cpp's present path asks nothing while 0 */
 unsigned tt_wl_wsi_dead_gen;   /* bumped after each one is kept: vulkan.cpp's "found alive since" cache */
+unsigned tt_wl_child_reparent_gen;   /* bumped when a child subsurface changes owner: invalidates vulkan.cpp's wsi_top_sc */
 static std::vector<struct wl_surface *> wsi_dead;
 static void keep_dead_wsi(struct wl_surface *s)
 {
@@ -1646,11 +1647,11 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
     if (!c->sub) {
         c->sub = wl_subcompositor_get_subsurface(wl.subcompositor, c->s, ww->surface);
         wl_subsurface_set_desync(c->sub);
-        struct wl_surface *above = (ww->vk_surface || ww->vk_extras) ? top_content(ww) : NULL;
+        struct wl_surface *above = (ww->vk_surface || ww->vk_extras) ? top_content(ww) : ww->surface;
         uint32_t max_z = 0;
         for (auto *o = ww->gl_children; o; o = o->next)
             if (o != c && o->sub && o->z < c->z && o->z >= max_z) { max_z = o->z; above = o->s; }
-        if (above) wl_subsurface_place_above(c->sub, above);
+        wl_subsurface_place_above(c->sub, above);
         c->px = c->py = INT_MIN;
         parent_dirty = true;
     }
@@ -1738,6 +1739,7 @@ static bool gl_child_reparent_locked(struct tt_wl_child *c, struct tt_wl_window 
         }
     }
     c->owner = new_ww;
+    if (c->wsi) __atomic_add_fetch(&tt_wl_child_reparent_gen, 1, __ATOMIC_RELEASE);
     if (new_ww) {
         if (!new_ww->is_popup) create_surfaces(new_ww);
         wl_surface_set_user_data(c->s, new_ww);
@@ -1910,7 +1912,6 @@ void *tt_wl_child_detach(struct tt_wl_child *c)
     if (!wl.ok) {
         tt_wl_lock();
         if (c->owner) { unlink_gl_child_locked(c->owner, c); c->owner = NULL; }
-        if (c->wsi) __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
         delete c;
         tt_wl_unlock();
         return NULL;
@@ -1926,7 +1927,6 @@ void *tt_wl_child_detach(struct tt_wl_child *c)
     if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
     struct wl_surface *s = c->s;
     if (s) wl_surface_set_user_data(s, NULL);
-    if (c->wsi) __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
     delete c;
     tt_wl_unlock();
     if (s || had_sub) flush();

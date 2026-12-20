@@ -338,15 +338,72 @@ int main(int argc, char **argv)
     for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
     EXPECT(present_frames(&a, sc1, 2, 0.5f, 0.5f, 0.9f, &pid), "present after child re-show");
 
-    /* 7. Reparent child to a second toplevel (must not create wp_tearing_control_v1 on WSI child) */
+    /* 7. Reparent child to a second toplevel, through HWND_MESSAGE, and back (must not create
+     *    wp_tearing_control_v1 on WSI child, and wsi_top_sc must reattach after HWND_MESSAGE) */
     HWND top2 = make_top(L"EngineWindow2", 100, 100, 500, 320);
     EXPECT(SetParent(child, top2) == top, "SetParent(child, top2)");
     for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
     EXPECT(present_frames(&a, sc1, 3, 0.9f, 0.5f, 0.2f, &pid), "present after SetParent to top2");
-    EXPECT(SetParent(child, top) == top2, "SetParent(child, top)");
+    /* top2 -> HWND_MESSAGE -> top (without presenting while message-only, exercises reparent_gen) */
+    EXPECT(SetParent(child, HWND_MESSAGE) == top2, "SetParent(child, HWND_MESSAGE)");
+    for (int i = 0; i < 4; i++) { pump(); Sleep(10); }
+    EXPECT(SetParent(child, top) != NULL, "SetParent(child, top) from HWND_MESSAGE");
     for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
-    EXPECT(present_frames(&a, sc1, 2, 0.2f, 0.8f, 0.6f, &pid), "present after SetParent back to top");
+    EXPECT(present_frames(&a, sc1, 2, 0.2f, 0.8f, 0.6f, &pid), "present after HWND_MESSAGE -> top");
+    /* top -> HWND_MESSAGE -> present while detached -> top2 -> present (exercises all_attached=false) */
+    EXPECT(SetParent(child, HWND_MESSAGE) == top, "SetParent(child, HWND_MESSAGE) #2");
+    for (int i = 0; i < 4; i++) { pump(); Sleep(10); }
+    EXPECT(present_frames(&a, sc1, 1, 0.6f, 0.6f, 0.2f, &pid), "present while detached on HWND_MESSAGE");
+    EXPECT(SetParent(child, top2) != NULL, "SetParent(child, top2) from HWND_MESSAGE #2");
+    for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
+    EXPECT(present_frames(&a, sc1, 2, 0.4f, 0.9f, 0.4f, &pid), "present after detached -> top2");
+    EXPECT(SetParent(child, top) == top2, "SetParent(child, top) restore");
+    for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
+    EXPECT(present_frames(&a, sc1, 2, 0.2f, 0.8f, 0.6f, &pid), "present after restore to top");
     DestroyWindow(top2);
+
+    /* 7b. Lower-z child hide/show below higher-z sibling on a toplevel with no vk_surface,
+     *     plus reparenting child away from old parent and destroying old parent (stale ww check) */
+    {
+        HWND top_z = make_top(L"top_z", 110, 110, 320, 240);
+        HWND top_z2 = make_top(L"top_z2", 150, 150, 320, 240);
+        HWND ch_lo = make_child(top_z, 0, 0, 200, 160);
+        HWND ch_hi = make_child(top_z, 20, 20, 200, 160);
+        VkSurfaceKHR s_lo = make_surface(&a, ch_lo);
+        VkSurfaceKHR s_hi = make_surface(&a, ch_hi);
+        VkSwapchainKHR sc_lo = VK_NULL_HANDLE, sc_hi = VK_NULL_HANDLE;
+        VkResult r_lo = make_chain(&a, s_lo, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &sc_lo);
+        VkResult r_hi = make_chain(&a, s_hi, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &sc_hi);
+        EXPECT(r_lo == VK_SUCCESS && r_hi == VK_SUCCESS, "sibling child swapchains: %d %d", r_lo, r_hi);
+        if (r_lo == VK_SUCCESS && r_hi == VK_SUCCESS) {
+            EXPECT(present_frames(&a, sc_lo, 2, 0.9f, 0.1f, 0.1f, NULL), "frames on ch_lo");
+            EXPECT(present_frames(&a, sc_hi, 2, 0.1f, 0.9f, 0.1f, NULL), "frames on ch_hi");
+            /* Hide & show lower-z child on toplevel with no vk_surface */
+            ShowWindow(ch_lo, SW_HIDE);
+            for (int i = 0; i < 4; i++) { pump(); Sleep(10); }
+            ShowWindow(ch_lo, SW_SHOW);
+            for (int i = 0; i < 4; i++) { pump(); Sleep(10); }
+            EXPECT(present_frames(&a, sc_lo, 2, 0.8f, 0.2f, 0.2f, NULL), "frames on ch_lo after hide/show");
+            EXPECT(present_frames(&a, sc_hi, 2, 0.2f, 0.8f, 0.2f, NULL), "frames on ch_hi after ch_lo hide/show");
+            /* Reparent ch_hi to top_z2, destroy top_z (and ch_lo); ch_hi on top_z2 must stay alive! */
+            EXPECT(SetParent(ch_hi, top_z2) == top_z, "SetParent(ch_hi, top_z2)");
+            for (int i = 0; i < 4; i++) { pump(); Sleep(10); }
+            EXPECT(DestroyWindow(top_z), "DestroyWindow(top_z) after reparenting ch_hi away");
+            for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
+            EXPECT(present_frames(&a, sc_hi, 2, 0.2f, 0.4f, 0.9f, NULL), "ch_hi still presents on top_z2 after old parent destroyed");
+            a.DeviceWaitIdle(a.dev);
+            a.DestroySwapchainKHR(a.dev, sc_lo, NULL);
+            a.DestroySwapchainKHR(a.dev, sc_hi, NULL);
+        } else {
+            if (sc_lo) a.DestroySwapchainKHR(a.dev, sc_lo, NULL);
+            if (sc_hi) a.DestroySwapchainKHR(a.dev, sc_hi, NULL);
+            DestroyWindow(top_z);
+        }
+        a.DestroySurfaceKHR(a.inst, s_lo, NULL);
+        a.DestroySurfaceKHR(a.inst, s_hi, NULL);
+        DestroyWindow(top_z2);
+        for (int i = 0; i < 6; i++) { pump(); Sleep(10); }
+    }
 
     /* 8. DestroyWindow(child) BEFORE vkDestroySurfaceKHR (parent stays alive!) */
     {
