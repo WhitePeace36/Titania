@@ -1106,15 +1106,22 @@ public:
         }
         release_all(ins);
     }
+    bool has_filter_locked(IBaseFilter_ *f)
+    {
+        tt::ScopedLock l(lock_);
+        return find(f) != nullptr;
+    }
     bool connect_via_existing(IPin_ *out, IPin_ *in, IBaseFilter_ *fo, IBaseFilter_ *fi,
                               std::vector<IBaseFilter_ *> &used, int depth, HRESULT *out_hr)
     {
         if (depth > 4) return false;
-        std::vector<IBaseFilter_ *> existing;
-        existing.reserve(filters_.size());
-        for (size_t idx = filters_.size(); idx-- > 0; ) existing.push_back(filters_[idx].f);
-        for (auto *mid : existing) {
-            if (!mid || mid == fo || mid == fi || !find(mid)) continue;
+        std::vector<FilterBox *> existing;
+        LONG ver = 0;
+        snapshot_filter_boxes(existing, &ver);
+        struct Guard { std::vector<FilterBox *> &v; ~Guard() { for (auto *b : v) if (b) b->unpin(); } } eg{ existing };
+        for (auto *box : existing) {
+            IBaseFilter_ *mid = box ? box->f : nullptr;
+            if (!mid || mid == fo || mid == fi || !has_filter_locked(mid)) continue;
             bool seen = false;
             for (auto *u : used) if (u == mid) { seen = true; break; }
             if (seen) continue;
@@ -1155,45 +1162,42 @@ public:
         IBaseFilter_ *f = nullptr;
         IEnumMediaTypes_ *em = nullptr;
         HRESULT res = VFW_E_CANNOT_CONNECT;
-        {
-            tt::ScopedLock l(lock_);
-            do {
-                PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
-                if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0 || d1 == d2) { res = VFW_E_INVALID_DIRECTION; break; }
-                if (is_connected(out) || is_connected(in)) { res = VFW_E_ALREADY_CONNECTED; break; }
-                IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
-                if (fo && fi && fo == fi) {
-                    ULONG n = 0;
-                    if (in->QueryInternalConnections(nullptr, &n) != S_OK || n != 0) { res = VFW_E_CANNOT_CONNECT; break; }
+        do {
+            PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
+            if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0 || d1 == d2) { res = VFW_E_INVALID_DIRECTION; break; }
+            if (is_connected(out) || is_connected(in)) { res = VFW_E_ALREADY_CONNECTED; break; }
+            IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+            if (fo && fi && fo == fi) {
+                ULONG n = 0;
+                if (in->QueryInternalConnections(nullptr, &n) != S_OK || n != 0) { res = VFW_E_CANNOT_CONNECT; break; }
+            }
+            HRESULT dhr = out->Connect(in, nullptr);
+            if (dhr >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); res = dhr; break; }
+            if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
+            HRESULT ehr = out->EnumMediaTypes(&em);
+            if (ehr < 0) { res = ehr; break; }
+            /* try intermediate filters already in the graph (LIFO, multi-hop, cycle-free) before creating a splitter */
+            std::vector<IBaseFilter_ *> used;
+            collect_upstream(fo, used);
+            if (connect_via_existing(out, in, fo, fi, used, 0, &res)) break;
+            /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
+            if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
+                if (connect_to_filter(out, f, nullptr) >= 0) {
+                    std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                    for (auto *o : outs)
+                        if (o->Connect(in, nullptr) >= 0) { res = linked_hr(f); break; }
+                    release_all(outs);
                 }
-                HRESULT dhr = out->Connect(in, nullptr);
-                if (dhr >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); res = dhr; break; }
-                if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
-                HRESULT ehr = out->EnumMediaTypes(&em);
-                if (ehr < 0) { res = ehr; break; }
-                /* try intermediate filters already in the graph (LIFO, multi-hop, cycle-free) before creating a splitter */
-                std::vector<IBaseFilter_ *> used;
-                collect_upstream(fo, used);
-                if (connect_via_existing(out, in, fo, fi, used, 0, &res)) break;
-                /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
-                if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
-                    if (connect_to_filter(out, f, nullptr) >= 0) {
-                        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-                        for (auto *o : outs)
-                            if (o->Connect(in, nullptr) >= 0) { res = linked_hr(f); break; }
-                        release_all(outs);
-                    }
-                    if (res < 0) {
-                        disconnect_all(f);
-                        remove_new(f);
-                        f = nullptr;
-                    }
+                if (res < 0) {
+                    disconnect_all(f);
+                    remove_new(f);
+                    f = nullptr;
                 }
-                if (res >= 0) break;
-                for (auto &t : pin_types(out))
-                    if (try_mapper_connect(out, in, t.first, t.second, &res)) break;
-            } while (0);
-        }
+            }
+            if (res >= 0) break;
+            for (auto &t : pin_types(out))
+                if (try_mapper_connect(out, in, t.first, t.second, &res)) break;
+        } while (0);
         if (em) em->Release();
         if (f) f->Release();
         return res;
@@ -1268,28 +1272,41 @@ public:
 
     /* ---- state ---- */
     /* downstream filters first */
-    std::vector<IBaseFilter_ *> ordered()
+    struct BoxList {
+        std::vector<FilterBox *> v;
+        ~BoxList() { for (auto *b : v) if (b) b->unpin(); }
+    };
+    /* downstream first, pinned via FilterBox outside lock_ so guest COM calls never run under lock_ */
+    std::vector<FilterBox *> snapshot_ordered_boxes()
     {
-        std::vector<IBaseFilter_ *> out, seen;
+        std::vector<FilterBox *> all;
+        LONG ver = 0;
+        snapshot_filter_boxes(all, &ver);
+        for (size_t i = 0, j = all.size(); i + 1 < j; i++, j--) std::swap(all[i], all[j - 1]);
+        std::vector<FilterBox *> out;
+        std::vector<IBaseFilter_ *> seen;
         struct V {
-            static void visit(Graph *g, IBaseFilter_ *f, std::vector<IBaseFilter_ *> &seen, std::vector<IBaseFilter_ *> &out)
+            static void visit(FilterBox *b, std::vector<FilterBox *> &all,
+                              std::vector<IBaseFilter_ *> &seen, std::vector<FilterBox *> &out)
             {
-                for (auto *s : seen) if (s == f) return;
-                seen.push_back(f);
-                std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                for (auto *s : seen) if (s == b->f) return;
+                seen.push_back(b->f);
+                std::vector<IPin_ *> outs = filter_pins(b->f, PINDIR_OUTPUT);
                 for (auto *o : outs) {
                     IPin_ *peer = nullptr;
                     o->ConnectedTo(&peer);
                     if (!peer) continue;
                     IBaseFilter_ *d = pin_filter(peer);
                     peer->Release();
-                    if (d && g->find(d)) visit(g, d, seen, out);
+                    if (d) {
+                        for (auto *db : all) if (db->f == d) { visit(db, all, seen, out); break; }
+                    }
                 }
                 release_all(outs);
-                out.push_back(f);
+                out.push_back(b);
             }
         };
-        for (auto &e : filters_) V::visit(this, e.f, seen, out);
+        for (auto *b : all) V::visit(b, all, seen, out);
         return out;
     }
     /* the filter's IMediaSeeking, if it supports media time: queried when first needed, then kept (Windows) */
@@ -1338,16 +1355,46 @@ public:
         }
         return v;
     }
+    static bool is_renderer_filter(IBaseFilter_ *f)
+    {
+        IAMFilterMiscFlags_ *m = nullptr;
+        if (f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
+            ULONG fl = m->GetMiscFlags();
+            m->Release();
+            return (fl & 1) != 0;
+        }
+        IMediaSeeking_ *s = nullptr;
+        bool seeks = false;
+        if (f->QueryInterface(IID_IMediaSeeking, (void **)&s) >= 0 && s) {
+            seeks = s->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) == S_OK;
+            s->Release();
+        }
+        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+        bool has_out = !outs.empty();
+        release_all(outs);
+        if (has_out) return false;
+        if (seeks) return true;
+        IMediaPosition_ *mp = nullptr;
+        if (f->QueryInterface(IID_IMediaPosition, (void **)&mp) >= 0 && mp) {
+            mp->Release();
+            return true;
+        }
+        return false;
+    }
     void reset_completion()
     {
+        BoxList boxes;
+        LONG ver = 0;
+        snapshot_filter_boxes(boxes.v, &ver);
+        for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
+        std::vector<IBaseFilter_ *> rends;
+        for (auto *b : boxes.v) {
+            if (is_renderer_filter(b->f)) rends.push_back(b->f);
+        }
         tt::ScopedLock l(ev_lock_);
         completed_ = 0; complete_ = false; completion_ = 0;
-        renderers_ = 0;
-        pending_.clear();
-        for (auto &e : filters_) {
-            if (!is_renderer(e)) continue;
-            renderers_++; pending_.push_back(e.f);
-        }
+        renderers_ = (int)rends.size();
+        pending_ = std::move(rends);
     }
     /* entering the running state: Windows drops the EC_COMPLETE still queued from before, also with default
      * handling cancelled; with notification off the handle is reset */
@@ -1383,38 +1430,93 @@ public:
     }
     void prepare_from_stopped()
     {
-        if (!clock_ && !clock_chosen_) SetDefaultSyncSource();
+        bool need_default = false;
+        {
+            tt::ScopedLock l(lock_);
+            need_default = (!clock_ && !clock_chosen_);
+        }
+        if (need_default) SetDefaultSyncSource();
+        tt::ScopedLock l(lock_);
         if (resume_pos_ >= 0) { seg_start_ = resume_pos_; resume_pos_ = -1; }
         pause_stream_ = 0;
     }
     HRESULT pause()
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == State_Paused) return S_OK;
-        if (state_ == State_Stopped) prepare_from_stopped();
-        else pause_stream_ = stream_time();
-        cancel_run();
+        bool from_stopped = false;
+        ComBoxQ *clk = nullptr;
+        REFERENCE_TIME st = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Paused) return S_OK;
+            from_stopped = (state_ == State_Stopped);
+            if (!from_stopped && running_now() && clock_) {
+                clk = clock_;
+                clk->pin();
+                st = start_;
+            }
+            cancel_run();
+        }
+        if (clk) {
+            REFERENCE_TIME t = now_100ns();
+            static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
+            clk->unpin();
+            tt::ScopedLock l(lock_);
+            pause_stream_ = t - st;
+        }
+        if (from_stopped) prepare_from_stopped();
         reset_completion();
         HRESULT ret = S_OK;
-        for (auto *f : ordered()) {
-            HRESULT hr = f->Pause();
-            if (hr < 0) { stop_filters(); return hr; }
-            if (hr == S_FALSE) ret = S_FALSE;
+        {
+            BoxList fs{ snapshot_ordered_boxes() };
+            for (auto *b : fs.v) {
+                HRESULT hr = b->f->Pause();
+                if (hr < 0) { stop_filters(); return hr; }
+                if (hr == S_FALSE) ret = S_FALSE;
+            }
         }
+        tt::ScopedLock l(lock_);
         set_state(State_Paused);
         return ret;
     }
     /* IMediaControl::Run's start: 10 ms from now, after the stream time of a pause; no clock: just the delay */
-    REFERENCE_TIME default_start() { return (clock_ ? clock_now() : 0) + START_DELAY - pause_stream_; }
+    REFERENCE_TIME default_start()
+    {
+        ComBoxQ *clk = nullptr;
+        REFERENCE_TIME ps = 0;
+        {
+            tt::ScopedLock l(lock_);
+            clk = clock_;
+            if (clk) clk->pin();
+            ps = pause_stream_;
+        }
+        REFERENCE_TIME now = 0;
+        if (clk) {
+            now = now_100ns();
+            static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
+            clk->unpin();
+        }
+        return now + START_DELAY - ps;
+    }
     /* the filters run with stream time 0 at `start`, passed as given (IMediaFilter::Run(0) means 0) */
     HRESULT start_filters(REFERENCE_TIME start)
     {
-        start_ = start;
+        {
+            tt::ScopedLock l(lock_);
+            start_ = start;
+        }
         HRESULT ret = S_OK;
-        for (auto *f : ordered()) {
-            HRESULT hr = f->Run(start_);
-            if (hr < 0) { stop_filters(); set_state(State_Stopped); return hr; }
-            if (hr == S_FALSE) ret = S_FALSE;
+        {
+            BoxList fs{ snapshot_ordered_boxes() };
+            for (auto *b : fs.v) {
+                HRESULT hr = b->f->Run(start);
+                if (hr < 0) {
+                    stop_filters();
+                    tt::ScopedLock l(lock_);
+                    set_state(State_Stopped);
+                    return hr;
+                }
+                if (hr == S_FALSE) ret = S_FALSE;
+            }
         }
         return ret;
     }
@@ -1464,7 +1566,6 @@ public:
             bool cued = all_cued(fs, 10);
             for (auto *b : boxes) b->unpin();
             if (cued) {
-                tt::ScopedLock l(g->lock_);
                 bool start = false;
                 {
                     tt::ScopedLock al(g->async_lock_);
@@ -1487,8 +1588,13 @@ public:
     }
     HRESULT schedule_run()
     {
-        if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
-        if (!async_thread_) return start_filters(default_start());   /* no worker: run at once */
+        bool have_thread = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
+            have_thread = (async_thread_ != nullptr);
+        }
+        if (!have_thread) return start_filters(default_start());   /* no worker: run at once */
         {
             tt::ScopedLock al(async_lock_);
             run_pending_ = true;
@@ -1500,34 +1606,57 @@ public:
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
     HRESULT run()
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == State_Running) return is_run_pending() ? S_FALSE : S_OK;
+        bool was_stopped = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Running) return is_run_pending() ? S_FALSE : S_OK;
+            was_stopped = (state_ == State_Stopped);
+        }
         HRESULT ret = S_OK;
-        if (state_ == State_Stopped && (ret = pause()) < 0) return ret;
+        if (was_stopped && (ret = pause()) < 0) return ret;
         begin_running();
-        set_state(State_Running);
-        std::vector<IBaseFilter_ *> fs;
-        for (auto &e : filters_) fs.push_back(e.f);
-        if (!all_cued(fs, 0)) return schedule_run();
+        {
+            tt::ScopedLock l(lock_);
+            set_state(State_Running);
+        }
+        bool cued = false;
+        {
+            BoxList boxes;
+            LONG ver = 0;
+            snapshot_filter_boxes(boxes.v, &ver);
+            std::vector<IBaseFilter_ *> fs;
+            fs.reserve(boxes.v.size());
+            for (auto *b : boxes.v) fs.push_back(b->f);
+            cued = all_cued(fs, 0);
+        }
+        if (!cued) return schedule_run();
         HRESULT hr = start_filters(default_start());
         return hr == S_OK ? ret : hr;
     }
     /* IMediaFilter::Run: the filters run at once, from stopped without a pause (Windows) */
     HRESULT filter_run(REFERENCE_TIME start)
     {
-        tt::ScopedLock l(lock_);
-        if (running_now()) return S_OK;
-        cancel_run();   /* still cueing after IMediaControl::Run: start the filters now */
-        if (state_ == State_Stopped) prepare_from_stopped();
+        bool was_stopped = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (running_now()) return S_OK;
+            cancel_run();   /* still cueing after IMediaControl::Run: start the filters now */
+            was_stopped = (state_ == State_Stopped);
+        }
+        if (was_stopped) prepare_from_stopped();
         begin_running();
-        set_state(State_Running);
+        {
+            tt::ScopedLock l(lock_);
+            set_state(State_Running);
+        }
         return start_filters(start);
     }
     HRESULT stop_filters()
     {
         HRESULT res = S_OK;
-        for (auto *f : ordered()) {
-            HRESULT hr = f->Stop();
+        BoxList fs{ snapshot_ordered_boxes() };
+        for (auto *b : fs.v) {
+            HRESULT hr = b->f->Stop();
             if (hr < 0 && res >= 0) res = hr;
             else if (hr == S_FALSE && res == S_OK) res = S_FALSE;
         }
@@ -1536,20 +1665,33 @@ public:
     /* to stopped: running filters pause first, downstream first */
     HRESULT halt()
     {
-        if (running_now()) for (auto *f : ordered()) f->Pause();
+        bool was_running = false;
+        {
+            tt::ScopedLock l(lock_);
+            was_running = running_now();
+        }
+        if (was_running) {
+            BoxList fs{ snapshot_ordered_boxes() };
+            for (auto *b : fs.v) b->f->Pause();
+        }
         cancel_run();
         return stop_filters();
     }
     HRESULT stop()
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == State_Stopped) return S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped) return S_OK;
+        }
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
         HRESULT hr = halt();
-        set_state(State_Stopped);
-        resume_pos_ = pos;
-        pause_stream_ = 0;
+        {
+            tt::ScopedLock l(lock_);
+            set_state(State_Stopped);
+            resume_pos_ = pos;
+            pause_stream_ = 0;
+        }
         /* Windows seeks the renderers to where playback stopped; the position is then what they report */
         ms_.SetPositions(&pos, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
         return hr;
@@ -1568,18 +1710,25 @@ public:
                 cond_wait_ms(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
             }
         }
-        tt::ScopedLock l(lock_);
-        *st = state_;
+        FILTER_STATE cur_state;
+        BoxList boxes;
+        LONG ver = 0;
+        {
+            tt::ScopedLock l(lock_);
+            cur_state = state_;
+            snapshot_filter_boxes(boxes.v, &ver);
+        }
+        for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
+        *st = cur_state;
         HRESULT ret = S_OK;
-        /* by index: a filter's GetState may change the graph (filters_ reallocated) */
-        for (size_t i = 0; i < filters_.size(); i++) {
+        for (auto *b : boxes.v) {
             REFERENCE_TIME left = (deadline - now_100ns()) / 10000;
             FILTER_STATE fs;
-            HRESULT hr = filters_[i].f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
+            HRESULT hr = b->f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
             if (hr < 0) return hr;
             if (hr == VFW_S_CANT_CUE_) ret = hr;   /* wins over VFW_S_STATE_INTERMEDIATE (Windows) */
             else if (hr == VFW_S_STATE_INTERMEDIATE && ret == S_OK) ret = hr;
-            if (fs == state_) continue;
+            if (fs == cur_state) continue;
             if (fs != State_Paused) return E_FAIL;   /* running while paused or stopped, stopped while running or paused */
             if (ret == S_OK) ret = VFW_S_STATE_INTERMEDIATE;
         }
@@ -1641,21 +1790,22 @@ template <class I> I *find_iface(Graph *g, const GUID &iid)
 {
     I *found = nullptr;
     std::vector<I *> to_release;
-    {
-        tt::ScopedLock l(g->lock_);
-        I *first = nullptr;
-        for (auto &e : g->filters_) {
-            I *i = nullptr;
-            if (e.f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
-            std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
-            bool conn = false;
-            for (auto *p : ins) conn = conn || is_connected(p);
-            release_all(ins);
-            if (conn) { if (first) to_release.push_back(first); found = i; break; }
-            if (!first) first = i; else to_release.push_back(i);
-        }
-        if (!found) found = first;
+    Graph::BoxList boxes;
+    LONG ver = 0;
+    g->snapshot_filter_boxes(boxes.v, &ver);
+    for (size_t i = 0, j = boxes.v.size(); i + 1 < j; i++, j--) std::swap(boxes.v[i], boxes.v[j - 1]);
+    I *first = nullptr;
+    for (auto *b : boxes.v) {
+        I *i = nullptr;
+        if (b->f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
+        std::vector<IPin_ *> ins = filter_pins(b->f, PINDIR_INPUT);
+        bool conn = false;
+        for (auto *p : ins) conn = conn || is_connected(p);
+        release_all(ins);
+        if (conn) { if (first) to_release.push_back(first); found = i; break; }
+        if (!first) first = i; else to_release.push_back(i);
     }
+    if (!found) found = first;
     for (auto *x : to_release) x->Release();
     return found;
 }

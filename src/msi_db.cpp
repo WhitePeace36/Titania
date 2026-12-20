@@ -415,11 +415,19 @@ static ustr encode_row_key(const Row &r, const std::vector<size_t> &pk_cols)
     for (size_t c : pk_cols) encode_key_field(k, r.v[c]);
     return k;
 }
+const std::vector<size_t> &Table::ensure_pk_cols() const
+{
+    if (!pk_cols_built) {
+        pk_cols.clear();
+        for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) pk_cols.push_back(c);
+        pk_cols_built = true;
+    }
+    return pk_cols;
+}
 void Table::ensure_index() const
 {
     if (pk_built) return;
-    pk_cols.clear();
-    for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) pk_cols.push_back(c);
+    ensure_pk_cols();
     pk_index.clear();
     if (!pk_cols.empty()) {
         pk_index.reserve(rows.size() * 2 + 8);
@@ -448,8 +456,7 @@ static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const
 }
 static void table_sort_pk(Table &t, Database *db = nullptr)
 {
-    std::vector<size_t> keys;
-    for (size_t c = 0; c < t.cols.size(); c++) if (t.cols[c].type & T_KEY) keys.push_back(c);
+    const auto &keys = t.ensure_pk_cols();
     if (!keys.empty())
         std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
 }
@@ -458,36 +465,57 @@ static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> 
     for (size_t c = 0; c < t.cols.size() && c < r->v.size(); c++)
         if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
             db->intern(r->v[c].s);
-    std::vector<size_t> keys;
-    for (size_t c = 0; c < t.cols.size(); c++) if (t.cols[c].type & T_KEY) keys.push_back(c);
-    size_t pos = t.rows.size();
-    if (!keys.empty()) {
+    const auto &keys = t.ensure_pk_cols();
+    if (keys.empty() || t.rows.empty() || !table_pk_less(t, keys, r, t.rows.back(), db)) {
+        t.rows.push_back(r);
+    } else {
         auto it = std::upper_bound(t.rows.begin(), t.rows.end(), r,
             [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
-        pos = (size_t)(it - t.rows.begin());
+        t.rows.insert(it, r);
     }
-    t.rows.insert(t.rows.begin() + (ptrdiff_t)pos, r);
-    if (t.pk_built && !t.pk_cols.empty()) t.pk_index.emplace(encode_row_key(*r, t.pk_cols), r);
+    if (t.pk_built && !keys.empty()) t.pk_index.emplace(encode_row_key(*r, keys), r);
 }
 void Table::add_row(const std::shared_ptr<Row> &r)
 {
-    size_t pos = rows.size();
-    std::vector<size_t> keys;
-    for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) keys.push_back(c);
-    if (!keys.empty()) {
+    const auto &keys = ensure_pk_cols();
+    if (keys.empty()) {
+        rows.push_back(r);
+    } else {
         /* MSI keeps integer-keyed tables ordered by biased PK (NULL first, then ascending integer);
          * string-keyed tables keep string-pool insertion order except NULL key sorts first. */
         bool int_pk = !is_string(cols[keys[0]].type);
         if (int_pk) {
-            auto it = std::upper_bound(rows.begin(), rows.end(), r, [&](const auto &a, const auto &b) { return table_pk_less(*this, keys, a, b); });
-            pos = (size_t)(it - rows.begin());
+            if (rows.empty() || !table_pk_less(*this, keys, r, rows.back())) {
+                rows.push_back(r);
+            } else {
+                auto it = std::upper_bound(rows.begin(), rows.end(), r, [&](const auto &a, const auto &b) { return table_pk_less(*this, keys, a, b); });
+                rows.insert(it, r);
+            }
         } else if (r->v[keys[0]].null()) {
-            pos = 0;
+            size_t pos = 0;
             while (pos < rows.size() && rows[pos]->v[keys[0]].null()) pos++;
+            rows.insert(rows.begin() + (ptrdiff_t)pos, r);
+        } else {
+            rows.push_back(r);
         }
     }
-    rows.insert(rows.begin() + (ptrdiff_t)pos, r);
-    if (pk_built && !pk_cols.empty()) pk_index.emplace(encode_row_key(*r, pk_cols), r);
+    if (pk_built && !keys.empty()) pk_index.emplace(encode_row_key(*r, keys), r);
+}
+void Table::add_row_bulk(const std::shared_ptr<Row> &r)
+{
+    rows.push_back(r);
+    const auto &keys = ensure_pk_cols();
+    if (pk_built && !keys.empty()) pk_index.emplace(encode_row_key(*r, keys), r);
+}
+void Table::finish_bulk_rows()
+{
+    const auto &keys = ensure_pk_cols();
+    if (keys.empty() || rows.size() < 2) return;
+    if (!is_string(cols[keys[0]].type)) {
+        std::stable_sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(*this, keys, a, b); });
+    } else {
+        std::stable_partition(rows.begin(), rows.end(), [&](const auto &r) { return r->v[keys[0]].null(); });
+    }
 }
 void Table::unindex_row(const Row &r)
 {

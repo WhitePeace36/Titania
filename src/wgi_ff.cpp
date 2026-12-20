@@ -484,9 +484,14 @@ public:
     }
     ~Motor()
     {
-        tt::ScopedLock l(lock);
-        for (Effect *e : loaded) { unload(e); e->Release(); }
-        if (has_gain() && (paused || !enabled)) tt_joy_ff_set(joy, FF_GAIN, 0xFFFF);   /* the device gain outlives us */
+        std::vector<Effect *> drop;
+        {
+            tt::ScopedLock l(lock);
+            for (Effect *e : loaded) unload(e);
+            drop.swap(loaded);
+            if (has_gain() && (paused || !enabled)) tt_joy_ff_set(joy, FF_GAIN, 0xFFFF);   /* the device gain outlives us */
+        }
+        for (Effect *e : drop) e->Release();
     }
     void set_master(double v) { __atomic_store(&master, &v, __ATOMIC_RELAXED); }
     void set_paused(bool v) { __atomic_store_n(&paused, v, __ATOMIC_RELAXED); }

@@ -1366,11 +1366,15 @@ public:
     AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
     ~AudioRenderer()
     {
+        IAudioClient_ *cl = nullptr;
+        IAudioRenderClient_ *rc = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (client_) { client_->Stop(); client_->Release(); client_ = nullptr; }
-            if (render_) { render_->Release(); render_ = nullptr; }
+            cl = client_; client_ = nullptr;
+            rc = render_; render_ = nullptr;
         }
+        if (cl) { cl->Stop(); cl->Release(); }
+        if (rc) rc->Release();
         pthread_mutex_destroy(&lock_);
     }
     HRESULT open(IMFAttributes_ *attrs)

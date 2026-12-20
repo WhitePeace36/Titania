@@ -40,6 +40,7 @@
 #include "audio_be.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/guid.h"
 #include <initializer_list>
 #include <errno.h>
 #include <limits.h>
@@ -205,13 +206,7 @@ WAVEFORMATEXTENSIBLE *make_pcm16_format(unsigned rate, unsigned ch, DWORD mask)
 }
 bool parse_guid_str(const char *s, GUID *g)
 {
-    unsigned d1, d2, d3, b[8];
-    if (!s || sscanf(s, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
-                     &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
-        return false;
-    g->d1 = d1; g->d2 = (WORD)d2; g->d3 = (WORD)d3;
-    for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)b[i];
-    return true;
+    return tt_guid_parse_a(s, g, TT_GUID_BRACED_ONLY);
 }
 
 /* internal deadlines (CLOCK_MONOTONIC); QPC values for the application come from tt_qpc_100ns */
@@ -1660,7 +1655,7 @@ private:
                 written_ += n;
             }
             if (n && meter) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
-            if (tt_debug > 2) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
+            if (__builtin_expect(tt_debug > 2, 0)) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
                                      (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
         } else {
             if (n > held_) n = held_;

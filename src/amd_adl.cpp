@@ -116,12 +116,21 @@ static ADLContextImpl *build(adl_malloc_t alloc)
     tt_gpu_display d[16];
     int nd = tt_gpu_displays(d, 16, true);
     c->displays.assign(d, d + nd);
-    tt_display_adapter host;
-    tt_display_adapter_info(&host);
+    std::vector<tt_display_adapter> adapters;
+    tt_display_adapters(adapters);
     for (int i = 0; i < n; i++) {
         if (!tt_gpu_is_amd(g[i])) continue;
+        const tt_display_adapter *matched = nullptr;
+        for (const auto &a : adapters) {
+            if (!a.pci || a.ven != g[i].vendor || a.dev != g[i].device) continue;
+            if (a.pci_bus == (uint32_t)g[i].bus && a.pci_dev == (uint32_t)g[i].dev && a.pci_func == (uint32_t)g[i].func) {
+                matched = &a;
+                break;
+            }
+            if (!matched) matched = &a;
+        }
         char pnp[ADL_MAX_PATH];
-        if (host.pci && host.ven == g[i].vendor && host.dev == g[i].device) snprintf(pnp, sizeof pnp, "%s", tt_display_adapter_id(host).c_str());
+        if (matched) snprintf(pnp, sizeof pnp, "%s", tt_display_adapter_id(*matched).c_str());
         else snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&%08X&0&%02X", g[i].vendor, g[i].device,
                       g[i].subsys, g[i].revision, g[i].bus << 16 | g[i].dev << 8 | g[i].func, g[i].dev << 3 | g[i].func);
         int sources = i == 0 && nd ? nd : 1;   /* the monitors hang off the first GPU */

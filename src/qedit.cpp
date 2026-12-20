@@ -312,40 +312,40 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
-    HRESULT hr = VFW_E_NO_ACCEPTABLE_TYPES;
-    IEnumMediaTypes_ *e = nullptr;
-    IEnumMediaTypes_ *se = nullptr;
     {
         tt::ScopedLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-        PIN_DIRECTION d;
-        if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
-        if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_)) {
-            hr = try_connect(receiver, mt);
-        } else {
-            if (receiver->EnumMediaTypes(&e) >= 0 && e) {
-                AM_MEDIA_TYPE *t = nullptr;
-                ULONG got = 0;
-                while (e->Next(1, &t, &got) == S_OK && got == 1) {
-                    HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
-                    mt_delete(t);
-                    if (tr >= 0) { hr = tr; break; }
-                }
+    }
+    PIN_DIRECTION d;
+    if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+    HRESULT hr = VFW_E_NO_ACCEPTABLE_TYPES;
+    if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_)) {
+        hr = try_connect(receiver, mt);
+    } else {
+        IEnumMediaTypes_ *e = nullptr;
+        if (receiver->EnumMediaTypes(&e) >= 0 && e) {
+            AM_MEDIA_TYPE *t = nullptr;
+            ULONG got = 0;
+            while (e->Next(1, &t, &got) == S_OK && got == 1) {
+                HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                mt_delete(t);
+                if (tr >= 0) { hr = tr; break; }
             }
-            if (hr < 0 && EnumMediaTypes(&se) >= 0 && se) {
-                AM_MEDIA_TYPE *t = nullptr;
-                ULONG got = 0;
-                while (se->Next(1, &t, &got) == S_OK && got == 1) {
-                    HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
-                    mt_delete(t);
-                    if (tr >= 0) { hr = tr; break; }
-                }
+            e->Release();
+        }
+        IEnumMediaTypes_ *se = nullptr;
+        if (hr < 0 && EnumMediaTypes(&se) >= 0 && se) {
+            AM_MEDIA_TYPE *t = nullptr;
+            ULONG got = 0;
+            while (se->Next(1, &t, &got) == S_OK && got == 1) {
+                HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                mt_delete(t);
+                if (tr >= 0) { hr = tr; break; }
             }
+            se->Release();
         }
     }
-    if (e) e->Release();
-    if (se) se->Release();
     if (hr < 0) return hr;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {

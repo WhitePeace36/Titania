@@ -508,7 +508,8 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
     } else {
         tv->hold++;
     }
-    for (auto &r : emitted) tv->add_row(r);
+    for (auto &r : emitted) tv->add_row_bulk(r);
+    tv->finish_bulk_rows();
     return ERROR_SUCCESS;
 }
 

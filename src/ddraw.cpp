@@ -1180,30 +1180,59 @@ bool ensure_dib_synced(Surface *s)
     }
     return true;
 }
-/* show a rectangle (primary coordinates) of the primary's front buffer in its window */
-void present_now(DirectDraw *d, RECT r)
+void dd_internal_addref(DirectDraw *d);
+void dd_internal_release(DirectDraw *d);
+/* Prepared GDI present executed outside g_lock (avoids g_lock -> GDI_LOCK/WL_LOCK AB/BA & stalls). */
+struct PresentJob {
+    HWND w = nullptr;
+    RECT r = {}, client = {};
+    HDC src = nullptr;
+    Storage *st = nullptr;
+    DirectDraw *d = nullptr;
+    void run()
+    {
+        if (!w || !src) return;
+        HDC dst = w32.GetDC(w);
+        if (dst) {
+            w32.BitBlt(dst, r.left - client.left, r.top - client.top, r.right - r.left, r.bottom - r.top,
+                       src, r.left, r.top, 0x00CC0020 /* SRCCOPY */);
+            w32.ReleaseDC(w, dst);
+        }
+        {
+            Guard g;
+            storage_release(st);
+        }
+        dd_internal_release(d);
+        w = nullptr; src = nullptr; st = nullptr; d = nullptr;
+    }
+};
+/* prepare a rectangle (primary coordinates) of the primary's front buffer to blit after dropping g_lock */
+PresentJob prepare_present(DirectDraw *d, RECT r)
 {
+    PresentJob job;
     Surface *p = d->primary;
-    if (!p) { d->pending = {}; return; }
+    if (!p) { d->pending = {}; return job; }
     Surface *f = front_of(p);
     /* Never blit from the primary while it is CPU-locked or has a live GetDC; keep pending damage for Unlock/ReleaseDC. */
     if (f->locked || f->dc_out) {
         d->pending = rect_or(d->pending, r);
-        return;
+        return job;
     }
     d->pending = {};
     d->last_present = now_ns();
     RECT client;
     HWND w = present_window(d, &client);
-    if (!w || !ensure_dib_synced(f)) return;
+    if (!w || !ensure_dib_synced(f)) return job;
     r = rect_and(r, { 0, 0, (LONG)f->desc.dwWidth, (LONG)f->desc.dwHeight });
     r = rect_and(r, client);
-    if (rect_empty(r)) return;
+    if (rect_empty(r)) return job;
     sync_palette(f, f->st);
     HDC src = storage_dc(f->st);
-    HDC dst = w32.GetDC(w);
-    if (src && dst) w32.BitBlt(dst, r.left - client.left, r.top - client.top, r.right - r.left, r.bottom - r.top, src, r.left, r.top, 0x00CC0020 /* SRCCOPY */);
-    if (dst) w32.ReleaseDC(w, dst);
+    if (!src) return job;
+    f->st->refs++;
+    dd_internal_addref(d);
+    job.w = w; job.r = r; job.client = client; job.src = src; job.st = f->st; job.d = d;
+    return job;
 }
 
 /* deferred presents: a helper thread shows damage that came within 4 ms of the previous present */
@@ -1221,6 +1250,7 @@ DWORD WINAPI flusher(void *)
         w32.WaitForSingleObject(g_flush_ev, 0xFFFFFFFF);
         for (;;) {
             int64_t wait = -1;
+            std::vector<PresentJob> jobs;
             {
                 Guard g;
                 int64_t now = now_ns();
@@ -1231,10 +1261,13 @@ DWORD WINAPI flusher(void *)
                         if (f->locked || f->dc_out) continue;
                     }
                     int64_t due = d->last_present + MIN_PRESENT_NS;
-                    if (due <= now) present_now(d, d->pending);
-                    else if (wait < 0 || due - now < wait) wait = due - now;
+                    if (due <= now) {
+                        PresentJob j = prepare_present(d, d->pending);
+                        if (j.w) jobs.push_back(j);
+                    } else if (wait < 0 || due - now < wait) wait = due - now;
                 }
             }
+            for (auto &j : jobs) j.run();
             if (wait < 0) break;
             struct timespec ts = { 0, (long)wait };
             nanosleep(&ts, nullptr);
@@ -1242,20 +1275,21 @@ DWORD WINAPI flusher(void *)
     }
     return 0;
 }
-/* the primary changed in r (primary coordinates) */
-void primary_damage(Surface *s, const RECT &r)
+/* the primary changed in r (primary coordinates); returns a PresentJob to run after dropping g_lock */
+PresentJob primary_damage(Surface *s, const RECT &r)
 {
     DirectDraw *d = s->dd;
-    if (!is_primary_chain(s) || s != front_of(s)) return;
+    if (!is_primary_chain(s) || s != front_of(s)) return {};
     d->pending = rect_or(d->pending, r);
-    if (now_ns() - d->last_present >= MIN_PRESENT_NS) { present_now(d, d->pending); return; }
+    if (now_ns() - d->last_present >= MIN_PRESENT_NS) return prepare_present(d, d->pending);
     if (!g_flush_ev) {
         g_flush_ev = w32.CreateEventW(nullptr, FALSE, FALSE, nullptr);
         HANDLE t = g_flush_ev ? w32.CreateThread(nullptr, 0, flusher, nullptr, 0, nullptr) : nullptr;
         if (t) w32.CloseHandle(t);
-        else { present_now(d, d->pending); return; }
+        else return prepare_present(d, d->pending);
     }
     w32.SetEvent(g_flush_ev);
+    return {};
 }
 RECT full_rect(Surface *s) { return { 0, 0, (LONG)s->desc.dwWidth, (LONG)s->desc.dwHeight }; }
 
@@ -1820,7 +1854,7 @@ bool clip_list(Surface *s, std::vector<RECT> &out)
 }
 bool busy(Surface *s) { return s->locked || s->dc_out; }
 
-HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DDBLTFX *fx, int blt_ver = 7)
+HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DDBLTFX *fx, int blt_ver = 7, PresentJob *pj = nullptr)
 {
     if (dst->lost || (src && src->lost)) return DDERR_SURFACELOST;
     const DWORD fx_flags = DDBLT_DDFX | DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYDESTOVERRIDE | DDBLT_KEYSRCOVERRIDE;
@@ -1914,7 +1948,7 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits); }
     }
     dst->uniq++;
-    primary_damage(dst, dr);
+    if (pj) *pj = primary_damage(dst, dr);
     return DD_OK;
 }
 
@@ -2135,28 +2169,39 @@ HRESULT SurfIface::GetAttachedSurface(DDSCAPS2 *caps, void **out)
 
 HRESULT SurfIface::Blt(RECT *dr, void *srcp, RECT *sr, DWORD flags, DDBLTFX *fx)
 {
-    Guard g;
-    Surface *src = srcp ? to_surface(srcp) : nullptr;
-    if (srcp && !src) return DDERR_INVALIDPARAMS;
-    return do_blt(s, dr, src, sr, flags, fx, ver);
+    PresentJob pj;
+    HRESULT hr;
+    {
+        Guard g;
+        Surface *src = srcp ? to_surface(srcp) : nullptr;
+        if (srcp && !src) return DDERR_INVALIDPARAMS;
+        hr = do_blt(s, dr, src, sr, flags, fx, ver, &pj);
+    }
+    pj.run();
+    return hr;
 }
 HRESULT SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWORD flags)
 {
-    Guard g;
-    Surface *src = to_surface(srcp);
-    if (!src) return DDERR_INVALIDPARAMS;
-    if (flags & ~(DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY | DDBLTFAST_WAIT | DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
-    if ((flags & (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) == (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) return DDERR_INVALIDPARAMS;
-    if (s->clip) return DDERR_BLTFASTCANTCLIP;
-    RECT sr = psr ? *psr : full_rect(src);
-    if (sr.left < 0 || sr.top < 0 || sr.left >= sr.right || sr.top >= sr.bottom || sr.right > (LONG)src->desc.dwWidth || sr.bottom > (LONG)src->desc.dwHeight)
-        return DDERR_INVALIDRECT;
-    if ((int64_t)x + (sr.right - sr.left) > s->desc.dwWidth || (int64_t)y + (sr.bottom - sr.top) > s->desc.dwHeight) return DDERR_INVALIDRECT;
-    RECT dr = { (LONG)x, (LONG)y, (LONG)x + (sr.right - sr.left), (LONG)y + (sr.bottom - sr.top) };
-    DWORD bf = (flags & DDBLTFAST_SRCCOLORKEY ? (DWORD)DDBLT_KEYSRC : 0u) | (flags & DDBLTFAST_DESTCOLORKEY ? (DWORD)DDBLT_KEYDEST : 0u);
-    HRESULT hr = do_blt(s, &dr, src, &sr, bf, nullptr, ver);
-    /* BltFast with a key the surface does not have copies everything (DirectDraw ignores the flag) */
-    if (hr == DDERR_INVALIDPARAMS && bf) hr = do_blt(s, &dr, src, &sr, 0, nullptr, ver);
+    PresentJob pj;
+    HRESULT hr;
+    {
+        Guard g;
+        Surface *src = to_surface(srcp);
+        if (!src) return DDERR_INVALIDPARAMS;
+        if (flags & ~(DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY | DDBLTFAST_WAIT | DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
+        if ((flags & (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) == (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) return DDERR_INVALIDPARAMS;
+        if (s->clip) return DDERR_BLTFASTCANTCLIP;
+        RECT sr = psr ? *psr : full_rect(src);
+        if (sr.left < 0 || sr.top < 0 || sr.left >= sr.right || sr.top >= sr.bottom || sr.right > (LONG)src->desc.dwWidth || sr.bottom > (LONG)src->desc.dwHeight)
+            return DDERR_INVALIDRECT;
+        if ((int64_t)x + (sr.right - sr.left) > s->desc.dwWidth || (int64_t)y + (sr.bottom - sr.top) > s->desc.dwHeight) return DDERR_INVALIDRECT;
+        RECT dr = { (LONG)x, (LONG)y, (LONG)x + (sr.right - sr.left), (LONG)y + (sr.bottom - sr.top) };
+        DWORD bf = (flags & DDBLTFAST_SRCCOLORKEY ? (DWORD)DDBLT_KEYSRC : 0u) | (flags & DDBLTFAST_DESTCOLORKEY ? (DWORD)DDBLT_KEYDEST : 0u);
+        hr = do_blt(s, &dr, src, &sr, bf, nullptr, ver, &pj);
+        /* BltFast with a key the surface does not have copies everything (DirectDraw ignores the flag) */
+        if (hr == DDERR_INVALIDPARAMS && bf) hr = do_blt(s, &dr, src, &sr, 0, nullptr, ver, &pj);
+    }
+    pj.run();
     return hr;
 }
 
@@ -2218,6 +2263,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             if (intervals < 1) intervals = 1;
             wait_from = d->last_flip;
         }
+        PresentJob pj;
         if (wait_from) {
             int64_t due = wait_from;
             for (int i = 0; i < intervals; i++) due = tt_vblank_next(0, due);
@@ -2230,15 +2276,23 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
                 for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(0, i ? now_ns() : wait_from);
                 pthread_mutex_lock(&g_lock);
                 bool shown = d->primary == r && !s->lost;
-                if (shown) { d->last_flip = now_ns(); present_now(d, full_rect(s)); }
+                if (shown) { d->last_flip = now_ns(); pj = prepare_present(d, full_rect(s)); }
                 surf_release(s);   /* first: a surface's last release releases its DirectDraw */
                 dd_internal_release(d);
+                pthread_mutex_unlock(&g_lock);
+                pj.run();
+                pthread_mutex_lock(&g_lock);
                 return DD_OK;
             }
         }
         if (d->primary == r) {
             d->last_flip = now_ns();
-            present_now(d, full_rect(s));
+            pj = prepare_present(d, full_rect(s));
+        }
+        if (pj.w) {
+            pthread_mutex_unlock(&g_lock);
+            pj.run();
+            pthread_mutex_lock(&g_lock);
         }
     }
     return DD_OK;
@@ -2337,20 +2391,24 @@ HRESULT SurfIface::GetDC(HDC *out)
 }
 HRESULT SurfIface::ReleaseDC(HDC dc)
 {
-    Guard g;
-    if (!s->dc_out) {
-        if (is_dataexchange(s) && s->st->dc && dc == s->st->dc) return DD_OK;
-        return DDERR_NODC;
+    PresentJob pj;
+    {
+        Guard g;
+        if (!s->dc_out) {
+            if (is_dataexchange(s) && s->st->dc && dc == s->st->dc) return DD_OK;
+            return DDERR_NODC;
+        }
+        if (dc != s->st->dc) return DDERR_INVALIDPARAMS;
+        if (s->st->dib_bits) {
+            LONG row_bytes = std::min(s->st->pitch, s->st->dib_pitch);
+            for (DWORD y = 0; y < s->st->dib_h; y++)
+                memcpy(s->st->bits + (size_t)y * s->st->pitch, s->st->dib_bits + (size_t)y * s->st->dib_pitch, (size_t)row_bytes);
+        }
+        s->dc_out = false;
+        s->uniq++;
+        pj = primary_damage(s, full_rect(s));
     }
-    if (dc != s->st->dc) return DDERR_INVALIDPARAMS;
-    if (s->st->dib_bits) {
-        LONG row_bytes = std::min(s->st->pitch, s->st->dib_pitch);
-        for (DWORD y = 0; y < s->st->dib_h; y++)
-            memcpy(s->st->bits + (size_t)y * s->st->pitch, s->st->dib_bits + (size_t)y * s->st->dib_pitch, (size_t)row_bytes);
-    }
-    s->dc_out = false;
-    s->uniq++;
-    primary_damage(s, full_rect(s));
+    pj.run();
     return DD_OK;
 }
 HRESULT SurfIface::GetPalette(void **out)
@@ -2368,6 +2426,7 @@ HRESULT SurfIface::GetPalette(void **out)
 HRESULT SurfIface::SetPalette(void *pp)
 {
     Palette *old_pal = nullptr;
+    PresentJob pj;
     {
         Guard g;
         Palette *p = pp ? to_palette(pp) : nullptr;
@@ -2381,8 +2440,9 @@ HRESULT SurfIface::SetPalette(void *pp)
         s->pal = p;
         s->uniq++;
         s->st->pal_applied = 0;
-        if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; primary_damage(front_of(s), full_rect(s)); }
+        if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; pj = primary_damage(front_of(s), full_rect(s)); }
     }
+    pj.run();
     palette_release(old_pal);
     return DD_OK;
 }
@@ -2487,11 +2547,15 @@ HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
 }
 HRESULT SurfIface::Unlock(void *)
 {
-    Guard g;
-    if (!s->locked) return DDERR_NOTLOCKED;
-    s->locked = false;
-    if (!(s->lock_flags & DDLOCK_READONLY)) { s->uniq++; primary_damage(s, s->lock_rect); }
-    else if (is_primary_chain(s) && s == front_of(s) && !rect_empty(s->dd->pending)) primary_damage(s, s->dd->pending);
+    PresentJob pj;
+    {
+        Guard g;
+        if (!s->locked) return DDERR_NOTLOCKED;
+        s->locked = false;
+        if (!(s->lock_flags & DDLOCK_READONLY)) { s->uniq++; pj = primary_damage(s, s->lock_rect); }
+        else if (is_primary_chain(s) && s == front_of(s) && !rect_empty(s->dd->pending)) pj = primary_damage(s, s->dd->pending);
+    }
+    pj.run();
     return DD_OK;
 }
 HRESULT SurfIface::GetDDInterface(void **out)
@@ -2942,15 +3006,19 @@ HRESULT Palette::SetEntries(DWORD f, DWORD base, DWORD n, PALETTEENTRY *in)
     PALETTEENTRY tmp[256];
     if (flags & DDPCAPS_8BITENTRIES) for (DWORD i = 0; i < n; i++) tmp[i] = { ((BYTE *)in)[i], 0, 0, 0 };
     else if (n) memcpy(tmp, in, n * sizeof *in);
-    Guard g;
-    if (n) memcpy(e + base, tmp, n * sizeof tmp[0]);
-    if ((flags & DDPCAPS_8BIT) && !(flags & DDPCAPS_ALLOW256)) {
-        e[0] = { 0, 0, 0, 0 };
-        e[255] = { 255, 255, 255, 0 };
+    PresentJob pj;
+    {
+        Guard g;
+        if (n) memcpy(e + base, tmp, n * sizeof tmp[0]);
+        if ((flags & DDPCAPS_8BIT) && !(flags & DDPCAPS_ALLOW256)) {
+            e[0] = { 0, 0, 0, 0 };
+            e[255] = { 255, 255, 255, 0 };
+        }
+        version = next_pal_version();
+        /* the display palette: the primary shows the new colours at once */
+        if (dd && dd->primary && dd->primary->pal == this) pj = primary_damage(front_of(dd->primary), full_rect(dd->primary));
     }
-    version = next_pal_version();
-    /* the display palette: the primary shows the new colours at once */
-    if (dd && dd->primary && dd->primary->pal == this) primary_damage(front_of(dd->primary), full_rect(dd->primary));
+    pj.run();
     return DD_OK;
 }
 
@@ -3294,21 +3362,25 @@ template <class B> HRESULT DDImpl<B>::EnumSurfaces(DWORD flags, DDSD2 *filter, v
 }
 template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
 {
-    Guard g;
-    if (!d->primary) return DDERR_NOTFOUND;
-    if (!(d->primary->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
-    if (d->gdi_surface && d->gdi_surface != d->primary && !d->primary->chain.empty()) {
-        std::vector<Surface *> &ch = d->primary->chain;
-        auto it = std::find(ch.begin(), ch.end(), d->gdi_surface);
-        if (it != ch.end()) {
-            size_t shift = (size_t)(it - ch.begin());
-            std::vector<Storage *> orig(ch.size());
-            for (size_t i = 0; i < ch.size(); i++) orig[i] = ch[i]->st;
-            for (size_t i = 0; i < ch.size(); i++) { ch[i]->st = orig[(i + shift) % ch.size()]; ch[i]->uniq++; }
+    PresentJob pj;
+    {
+        Guard g;
+        if (!d->primary) return DDERR_NOTFOUND;
+        if (!(d->primary->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
+        if (d->gdi_surface && d->gdi_surface != d->primary && !d->primary->chain.empty()) {
+            std::vector<Surface *> &ch = d->primary->chain;
+            auto it = std::find(ch.begin(), ch.end(), d->gdi_surface);
+            if (it != ch.end()) {
+                size_t shift = (size_t)(it - ch.begin());
+                std::vector<Storage *> orig(ch.size());
+                for (size_t i = 0; i < ch.size(); i++) orig[i] = ch[i]->st;
+                for (size_t i = 0; i < ch.size(); i++) { ch[i]->st = orig[(i + shift) % ch.size()]; ch[i]->uniq++; }
+            }
+            d->gdi_surface = d->primary;
         }
-        d->gdi_surface = d->primary;
+        pj = prepare_present(d, full_rect(d->primary));
     }
-    present_now(d, full_rect(d->primary));
+    pj.run();
     return DD_OK;
 }
 size_t dd_used_vidmem(DirectDraw *d)
@@ -3663,7 +3735,8 @@ HRESULT DD7Iface::GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags)
     snprintf(o.szDriver, sizeof o.szDriver, "%s", a.ven == 0x10DE ? "nvd3dum.dll" : a.ven == 0x1002 ? (TT_64 ? "aticfx64.dll" : "aticfx32.dll") :
              a.ven == 0x8086 ? (TT_64 ? "igdumd64.dll" : "igdumd32.dll") : "vga.dll");
     snprintf(o.szDescription, sizeof o.szDescription, "%s", a.name[0] ? a.name : "Microsoft Basic Display Adapter");
-    o.liDriverVersion[0] = 0x00010000; o.liDriverVersion[1] = 0x0006000E;   /* 14.1.0.0 style, low/high */
+    o.liDriverVersion[0] = (DWORD)(TT_DISPLAY_DRIVER_VERSION & 0xFFFFFFFFu);
+    o.liDriverVersion[1] = (DWORD)(TT_DISPLAY_DRIVER_VERSION >> 32);
     o.dwVendorId = a.ven; o.dwDeviceId = a.dev; o.dwSubSysId = (DWORD)a.sdev << 16 | a.sven; o.dwRevision = a.rev;
     o.guidDeviceIdentifier = { 0xD7B71E3E, 0x4340, 0x11CF, { 0xA0, 0x5B, 0x5E, 0x84, (BYTE)(a.ven >> 8), (BYTE)a.ven, (BYTE)(a.dev >> 8), (BYTE)a.dev } };
     o.dwWHQLLevel = 1;

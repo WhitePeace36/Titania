@@ -184,28 +184,13 @@ ustr unsquash_guid(const ustr &s)
     return valid_guid(o) ? o : ustr();
 }
 
-static ustr compute_user_sid()
-{
-    HANDLE tok = nullptr;
-    ustr r = u"S-1-5-21-0-0-0-1000";
-    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
-    if (api<opt_t>("advapi32", "OpenProcessToken")((HANDLE)(intptr_t)-1, 8 /* TOKEN_QUERY */, &tok)) {
-        uint8_t buf[256]; DWORD n = 0;
-        if (api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation")(tok, 1 /* TokenUser */, buf, sizeof buf, &n)) {
-            WCHAR *s = nullptr;
-            if (api<BOOL (WINAPI *)(void *, WCHAR **)>("advapi32", "ConvertSidToStringSidW")(*(void **)buf, &s) && s) {
-                r = wz(s);
-                api<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(s);
-            }
-        }
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(tok);
-    }
-    return r;
-}
-/* computed once (a thread-safe static: racing first calls neither assign nor destroy it twice) */
+/* canonical user SID from fingerprint.cpp (shared across security/WTS/ntdll/MSI) */
 ustr user_sid()
 {
-    static const ustr cached = compute_user_sid();
+    static const ustr cached = []() {
+        std::string s = tt_fp::user_sid_string();
+        return ustr(s.begin(), s.end());
+    }();
     return cached;
 }
 

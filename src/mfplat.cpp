@@ -327,7 +327,8 @@ class Sample final : public Attributes<Sample, IMFSample_> {
     DWORD flags_ = 0;
     LONGLONG time_ = 0, duration_ = 0;
     bool has_time_ = false, has_duration_ = false;
-    std::vector<IMFMediaBuffer_ *> buffers_;
+    std::vector<tt_mfattr::UnkBox *> buffers_;
+    uint64_t buf_gen_ = 0;
 public:
     /* tracked samples: once only the async result's references are left (it holds the sample, and
      * the state when that is the sample), the allocator's callback runs with it on a work queue */
@@ -339,7 +340,7 @@ public:
     DesiredIface desired_iface_{ this };
     IMFAsyncResult_ *tracked_result_ = nullptr;
     ULONG tracked_refs_ = 0;
-    ~Sample() { for (auto *b : buffers_) b->Release(); }
+    ~Sample() { for (auto *b : buffers_) if (b) b->unpin(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (tracked_ && out && guid_eq(iid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
@@ -381,92 +382,203 @@ public:
     HRESULT WINAPI GetBufferByIndex(DWORD i, IMFMediaBuffer_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
         *out = nullptr;
-        if (i >= buffers_.size()) return E_INVALIDARG;
-        *out = buffers_[i]; (*out)->AddRef();
+        tt_mfattr::UnkBox *b = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= buffers_.size()) return E_INVALIDARG;
+            b = buffers_[i];
+            if (b) b->pin();
+        }
+        if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
+        auto *mb = static_cast<IMFMediaBuffer_ *>(b->p);
+        mb->AddRef();
+        *out = mb;
+        b->unpin();
         return S_OK;
     }
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
-        std::vector<IMFMediaBuffer_ *> drop;
-        HRESULT res = S_OK;
-        {
-            tt::ScopedLock l(lock_);
-            if (out) *out = nullptr;
-            if (buffers_.empty()) return E_UNEXPECTED_;
-            if (buffers_.size() > 1) {   /* one buffer with everything, replacing the others */
-                DWORD total = 0;
-                GetTotalLength(&total);
-                uint64_t need = (uint64_t)total + 16;
-                if (need > SIZE_MAX) return E_OUTOFMEMORY;
-                uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
-                if (!raw) return E_OUTOFMEMORY;
-                IMFMediaBuffer_ *b = new (std::nothrow) MemoryBuffer(raw, total, 15);
-                if (!b) { free(raw); return E_OUTOFMEMORY; }
-                HRESULT hr = CopyToBuffer(b);
-                if (hr < 0) { drop.push_back(b); res = hr; }
-                else {
-                    drop.swap(buffers_);
-                    buffers_.push_back(b);
+        if (out) *out = nullptr;
+        for (;;) {
+            std::vector<tt_mfattr::UnkBox *> snap;
+            uint64_t gen = 0;
+            {
+                tt::ScopedLock l(lock_);
+                if (buffers_.empty()) return E_UNEXPECTED_;
+                if (buffers_.size() == 1) {
+                    tt_mfattr::UnkBox *b = buffers_[0];
+                    if (b) b->pin();
+                    snap.push_back(b);
+                } else {
+                    gen = buf_gen_;
+                    snap.reserve(buffers_.size());
+                    for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
                 }
             }
-            if (res >= 0 && out) { *out = buffers_[0]; (*out)->AddRef(); }
+            struct UnpinVec { std::vector<tt_mfattr::UnkBox *> &v; ~UnpinVec() { for (auto *b : v) if (b) b->unpin(); } } sg{ snap };
+            if (snap.size() == 1) {
+                if (out && snap[0] && snap[0]->p) {
+                    auto *mb = static_cast<IMFMediaBuffer_ *>(snap[0]->p);
+                    mb->AddRef();
+                    *out = mb;
+                }
+                return S_OK;
+            }
+            /* Copy outside lock_ so guest IMFMediaBuffer::GetCurrentLength/Lock/Unlock never run under lock_. */
+            DWORD total = 0;
+            for (auto *b : snap) {
+                DWORD n = 0;
+                if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+                total += n;
+            }
+            uint64_t need = (uint64_t)total + 16;
+            if (need > SIZE_MAX) return E_OUTOFMEMORY;
+            uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
+            if (!raw) return E_OUTOFMEMORY;
+            IMFMediaBuffer_ *nb = new (std::nothrow) MemoryBuffer(raw, total, 15);
+            if (!nb) { free(raw); return E_OUTOFMEMORY; }
+            BYTE *dst_p = nullptr; DWORD dst_max = 0;
+            HRESULT hr = nb->Lock(&dst_p, &dst_max, nullptr);
+            if (hr >= 0) {
+                DWORD off = 0;
+                for (auto *b : snap) {
+                    if (!b || !b->p) continue;
+                    auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
+                    BYTE *p = nullptr; DWORD n = 0;
+                    hr = sb->Lock(&p, nullptr, &n);
+                    if (hr < 0) break;
+                    if (n > dst_max - off) { sb->Unlock(); hr = MF_E_BUFFERTOOSMALL; break; }
+                    if (n && (!p || !dst_p)) { sb->Unlock(); hr = E_UNEXPECTED_; break; }
+                    if (n) memcpy(dst_p + off, p, n);
+                    sb->Unlock();
+                    off += n;
+                }
+                nb->Unlock();
+                if (hr >= 0) hr = nb->SetCurrentLength(off);
+            }
+            if (hr < 0) { nb->Release(); return hr; }
+            tt_mfattr::UnkBox *nbox = tt_mfattr::UnkBox::adopt(nb);
+            if (!nbox) return E_OUTOFMEMORY;
+            std::vector<tt_mfattr::UnkBox *> drop;
+            tt_mfattr::UnkBox *ret_box = nullptr;
+            bool retry = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (buf_gen_ == gen) {
+                    drop.swap(buffers_);
+                    buffers_.push_back(nbox);
+                    buf_gen_++;
+                    ret_box = nbox;
+                    if (out) ret_box->pin();
+                } else {
+                    drop.push_back(nbox);
+                    if (buffers_.size() == 1) {
+                        ret_box = buffers_[0];
+                        if (out && ret_box) ret_box->pin();
+                    } else if (buffers_.empty()) {
+                        hr = E_UNEXPECTED_;
+                    } else {
+                        retry = true;
+                    }
+                }
+            }
+            for (auto *x : drop) if (x) x->unpin();
+            if (retry) continue;
+            if (hr >= 0 && out && ret_box && ret_box->p) {
+                auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
+                mb->AddRef();
+                *out = mb;
+            }
+            if (out && ret_box) ret_box->unpin();
+            return hr;
         }
-        for (auto *x : drop) x->Release();
-        return res;
     }
-    HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override { if (!b) return E_INVALIDARG; b->AddRef(); tt::ScopedLock l(lock_); buffers_.push_back(b); return S_OK; }
+    HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override
+    {
+        if (!b) return E_INVALIDARG;
+        b->AddRef();
+        tt_mfattr::UnkBox *box = tt_mfattr::UnkBox::adopt(b);
+        if (!box) return E_OUTOFMEMORY;
+        tt::ScopedLock l(lock_);
+        buffers_.push_back(box);
+        buf_gen_++;
+        return S_OK;
+    }
     HRESULT WINAPI RemoveBufferByIndex(DWORD i) override
     {
-        IMFMediaBuffer_ *drop = nullptr;
+        tt_mfattr::UnkBox *drop = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (i >= buffers_.size()) return E_INVALIDARG;
             drop = buffers_[i];
             buffers_.erase(buffers_.begin() + i);
+            buf_gen_++;
         }
-        drop->Release();
+        if (drop) drop->unpin();
         return S_OK;
     }
     HRESULT WINAPI RemoveAllBuffers() override
     {
-        std::vector<IMFMediaBuffer_ *> drop;
+        std::vector<tt_mfattr::UnkBox *> drop;
         {
             tt::ScopedLock l(lock_);
             drop.swap(buffers_);
+            buf_gen_++;
         }
-        for (auto *b : drop) b->Release();
+        for (auto *b : drop) if (b) b->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetTotalLength(DWORD *len) override
     {
         if (!len) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        std::vector<tt_mfattr::UnkBox *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap.reserve(buffers_.size());
+            for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
+        }
         DWORD t = 0;
-        for (auto *b : buffers_) { DWORD n = 0; b->GetCurrentLength(&n); t += n; }
+        for (auto *b : snap) {
+            DWORD n = 0;
+            if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            t += n;
+            if (b) b->unpin();
+        }
         *len = t;
         return S_OK;
     }
     HRESULT WINAPI CopyToBuffer(IMFMediaBuffer_ *dst) override
     {
         if (!dst) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        std::vector<tt_mfattr::UnkBox *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap.reserve(buffers_.size());
+            for (auto *b : buffers_) { if (b) b->pin(); snap.push_back(b); }
+        }
+        struct UnpinVec { std::vector<tt_mfattr::UnkBox *> &v; ~UnpinVec() { for (auto *b : v) if (b) b->unpin(); } } sg{ snap };
         DWORD total = 0, max = 0;
-        GetTotalLength(&total);
+        for (auto *b : snap) {
+            DWORD n = 0;
+            if (b && b->p) static_cast<IMFMediaBuffer_ *>(b->p)->GetCurrentLength(&n);
+            total += n;
+        }
         BYTE *out = nullptr;
         HRESULT hr = dst->Lock(&out, &max, nullptr);
         if (hr < 0) return hr;
         if (total > max) { dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
         DWORD off = 0;
-        for (auto *b : buffers_) {
+        for (auto *b : snap) {
+            if (!b || !b->p) continue;
+            auto *sb = static_cast<IMFMediaBuffer_ *>(b->p);
             BYTE *p = nullptr; DWORD n = 0;
-            hr = b->Lock(&p, nullptr, &n);
+            hr = sb->Lock(&p, nullptr, &n);
             if (hr < 0) { dst->Unlock(); return hr; }
-            if (n > max - off) { b->Unlock(); dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
-            if (n && (!p || !out)) { b->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
+            if (n > max - off) { sb->Unlock(); dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
+            if (n && (!p || !out)) { sb->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
             if (n) memcpy(out + off, p, n);
-            b->Unlock();
+            sb->Unlock();
             off += n;
         }
         dst->Unlock();
@@ -863,49 +975,79 @@ bool tt_mf_thread(void (*fn)(void *), void *ctx)
 namespace {
 class Collection final : public tt::Com<Collection, IMFCollection_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<tt::IUnknown *> items_;
+    std::vector<tt_mfattr::UnkBox *> items_;
 public:
-    ~Collection() { for (auto *u : items_) if (u) u->Release(); }
+    ~Collection() { for (auto *u : items_) if (u) u->unpin(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
     HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
     HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
         *out = nullptr;
-        if (i >= items_.size()) return E_INVALIDARG;
-        *out = items_[i];
-        if (!*out) return E_UNEXPECTED_;
-        (*out)->AddRef();
+        tt_mfattr::UnkBox *b = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= items_.size()) return E_INVALIDARG;
+            b = items_[i];
+            if (b) b->pin();
+        }
+        if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
+        b->p->AddRef();
+        *out = b->p;
+        b->unpin();
         return S_OK;
     }
-    HRESULT WINAPI AddElement(tt::IUnknown *e) override { if (e) e->AddRef(); tt::ScopedLock l(lock_); items_.push_back(e); return S_OK; }
+    HRESULT WINAPI AddElement(tt::IUnknown *e) override
+    {
+        tt_mfattr::UnkBox *box = nullptr;
+        if (e) {
+            e->AddRef();
+            box = tt_mfattr::UnkBox::adopt(e);
+            if (!box) return E_OUTOFMEMORY;
+        }
+        tt::ScopedLock l(lock_);
+        items_.push_back(box);
+        return S_OK;
+    }
     HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
         *out = nullptr;
-        if (i >= items_.size()) return E_INVALIDARG;
-        *out = items_[i];   /* the reference moves to the caller */
-        items_.erase(items_.begin() + i);
+        tt_mfattr::UnkBox *b = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= items_.size()) return E_INVALIDARG;
+            b = items_[i];
+            items_.erase(items_.begin() + i);
+        }
+        if (b && b->p) {
+            b->p->AddRef();
+            *out = b->p;
+        }
+        if (b) b->unpin();
         return S_OK;
     }
     HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) override
     {
-        if (e) e->AddRef();
+        tt_mfattr::UnkBox *box = nullptr;
+        if (e) {
+            e->AddRef();
+            box = tt_mfattr::UnkBox::adopt(e);
+            if (!box) return E_OUTOFMEMORY;
+        }
         tt::ScopedLock l(lock_);
         if (i > items_.size()) items_.resize(i, nullptr);   /* Windows pads the gap with empty slots */
-        items_.insert(items_.begin() + i, e);
+        items_.insert(items_.begin() + i, box);
         return S_OK;
     }
     HRESULT WINAPI RemoveAllElements() override
     {
-        std::vector<tt::IUnknown *> drop;
+        std::vector<tt_mfattr::UnkBox *> drop;
         {
             tt::ScopedLock l(lock_);
             drop.swap(items_);
         }
-        for (auto *u : drop) if (u) u->Release();
+        for (auto *u : drop) if (u) u->unpin();
         return S_OK;
     }
 };

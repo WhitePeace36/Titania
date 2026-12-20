@@ -3588,28 +3588,28 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
-static __attribute__((noinline)) void wsi_result_trace(const char *what, VkResult r)
+static __attribute__((noinline, cold)) void wsi_result_trace(const char *what, VkResult r)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 16) return;
     unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (k <= 16) tt_log("vulkan: %s -> %d%s\n", what, (int)r, k == 16 ? " (no more of these logged)" : "");
 }
-static __attribute__((noinline)) void wsi_timeout_trace(const char *what)
+static __attribute__((noinline, cold)) void wsi_timeout_trace(const char *what)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
     unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (k <= 4) tt_log("vulkan: %s -> VK_TIMEOUT%s\n", what, k == 4 ? " (no more of these logged)" : "");
 }
-static __attribute__((noinline)) void wsi_not_ready_trace(const char *what)
+static __attribute__((noinline, cold)) void wsi_not_ready_trace(const char *what)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
     unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (k <= 4) tt_log("vulkan: %s -> VK_NOT_READY%s\n", what, k == 4 ? " (no more of these logged)" : "");
 }
-static __attribute__((noinline)) void wsi_log_swapchain_images(VkSwapchainKHR s, VkResult r, bool query_only, uint32_t count)
+static __attribute__((noinline, cold)) void wsi_log_swapchain_images(VkSwapchainKHR s, VkResult r, bool query_only, uint32_t count)
 {
     static unsigned n;
     if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 8) return;
@@ -3629,7 +3629,7 @@ static inline VkResult wsi_wait_result(const char *what, VkResult r)
     if (__builtin_expect((r < 0 || r == VK_SUBOPTIMAL_KHR || r == VK_TIMEOUT) && tt_debug, 0)) wsi_result_trace(what, r);
     return r;
 }
-static __attribute__((noinline)) void wsi_present_results_trace(const VkPresentInfoKHR *pi, VkResult r)
+static __attribute__((noinline, cold)) void wsi_present_results_trace(const VkPresentInfoKHR *pi, VkResult r)
 {
     if (r < 0 || r == VK_SUBOPTIMAL_KHR) wsi_result_trace("vkQueuePresentKHR", r);
     NTSTATUS pst = 0;

@@ -529,14 +529,6 @@ static bool track_size(glsurf *s)
 }
 static EGLSurface egl_surf(glsurf *s) { return s ? s->surf : EGL_NO_SURFACE; }
 
-static bool bind_current(glctx *c, glsurf *draw, glsurf *read)
-{
-    h_eglBindAPI(c->api);
-    if (!h_eglMakeCurrent(dpy, egl_surf(draw), egl_surf(read), c->ctx)) return false;
-    if (draw && draw->wayland && !draw->interval_applied) { h_eglSwapInterval(dpy, 0); draw->interval_applied = true; }
-    return true;
-}
-
 /* drop the calling thread's current context and surfaces (gl_lock held) */
 static void release_current_locked()
 {
@@ -562,47 +554,94 @@ void tt_gl_thread_exit(void)
 static bool make_current(HDC draw_dc, HDC read_dc, void *h)
 {
     if (!h) {   /* release */
+        if (cur_ctx) h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         pthread_mutex_lock(&gl_lock);
-        release_current_locked();
+        if (cur_ctx) cur_ctx->owner = 0;
+        glsurf *od = cur_draw, *or_ = cur_read;
+        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+        glsurf_unref_locked(od);
+        glsurf_unref_locked(or_);
         pthread_mutex_unlock(&gl_lock);
         return true;
     }
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    /* Resolve HWNDs before acquiring gl_lock (avoids gl_lock -> GDI_LOCK inversion). */
+    HWND dw = tt_gdi_dc_window(draw_dc), rw = tt_gdi_dc_window(read_dc);
     pid_t me = (pid_t)syscall(SYS_gettid);
     pthread_mutex_lock(&gl_lock);
     auto cit = contexts.find(h);
     if (cit == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     glctx *c = cit->second;
     /* from here an error leaves no context current (MSDN wglMakeCurrent; bug: the previous one stayed) */
+    auto clear_cur_locked = [&]() {
+        if (cur_ctx) cur_ctx->owner = 0;
+        glsurf *od = cur_draw, *or_ = cur_read;
+        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+        glsurf_unref_locked(od);
+        glsurf_unref_locked(or_);
+    };
+    auto unbind_and_clear = [&]() {
+        /* Keep cur_ctx->owner == me and cur_draw/cur_read pinned across eglMakeCurrent. */
+        bool had = (cur_ctx != nullptr);
+        pthread_mutex_unlock(&gl_lock);
+        if (had) {
+            h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            pthread_mutex_lock(&gl_lock);
+            clear_cur_locked();
+            pthread_mutex_unlock(&gl_lock);
+        }
+    };
     DWORD err = ERROR_BUSY_;
-    if (c->owner && c->owner != me) { release_current_locked(); pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
+    if (c->owner && c->owner != me) {
+        unbind_and_clear();
+        tt_set_last_error(err);
+        return false;
+    }
     err = ERROR_INVALID_HANDLE;
-    HWND dw = tt_gdi_dc_window(draw_dc), rw = tt_gdi_dc_window(read_dc);
     glsurf *ds = dw ? surface_for(dw, &err) : nullptr, *rs = rw == dw ? ds : rw ? surface_for(rw, &err) : nullptr;
-    if (!ds || !rs) { release_current_locked(); pthread_mutex_unlock(&gl_lock); tt_set_last_error(err); return false; }
+    if (!ds || !rs) {
+        unbind_and_clear();
+        tt_set_last_error(err);
+        return false;
+    }
     track_size(ds);
     if (rs != ds) track_size(rs);
-    bool ok = bind_current(c, ds, rs);
+    /* Pin surfaces and reserve context ownership under gl_lock, then run eglMakeCurrent outside gl_lock. */
+    glsurf_ref_locked(ds);
+    glsurf_ref_locked(rs);
+    pid_t prev_owner = c->owner;
+    c->owner = me;
+    EGLenum api = c->api;
+    EGLContext ectx = c->ctx;
+    EGLSurface dsurf = egl_surf(ds), rsurf = egl_surf(rs);
+    bool need_interval = ds->wayland && !ds->interval_applied;
+    pthread_mutex_unlock(&gl_lock);
+
+    h_eglBindAPI(api);
+    bool ok = h_eglMakeCurrent(dpy, dsurf, rsurf, ectx) != 0;
+    if (ok && need_interval) h_eglSwapInterval(dpy, 0);
+    EGLint e = ok ? 0 : h_eglGetError();
+
+    pthread_mutex_lock(&gl_lock);
     if (ok) {
-        glsurf_ref_locked(ds);
-        glsurf_ref_locked(rs);
+        if (need_interval) ds->interval_applied = true;
         glsurf *od = cur_draw, *or_ = cur_read;
         if (cur_ctx && cur_ctx != c) cur_ctx->owner = 0;
-        c->owner = me; c->used = true;
+        c->used = true;
         cur_ctx = c; cur_dc = draw_dc; cur_rdc = read_dc; cur_draw = ds; cur_read = rs;
         glsurf_unref_locked(od);
         glsurf_unref_locked(or_);
-    } else {
-        EGLint e = h_eglGetError();
-        release_current_locked();
         pthread_mutex_unlock(&gl_lock);
-        static unsigned nlog;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", h, dw, rw, e);
-        tt_set_last_error(ERROR_INVALID_OPERATION_);
-        return false;
+        return true;
     }
-    pthread_mutex_unlock(&gl_lock);
-    return true;
+    if (cur_ctx != c) c->owner = prev_owner;
+    glsurf_unref_locked(ds);
+    glsurf_unref_locked(rs);
+    unbind_and_clear();
+    static unsigned nlog;
+    if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", h, dw, rw, e);
+    tt_set_last_error(ERROR_INVALID_OPERATION_);
+    return false;
 }
 
 static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
@@ -733,10 +772,23 @@ static BOOL swap_buffers(HDC dc)
         pthread_mutex_unlock(&gl_lock);
         if (p_glFlush && cur_ctx) p_glFlush();
         pthread_mutex_lock(&gl_lock);
-        bool rebind = !s->dead && track_size(s) && cur_draw == s;
-        if (rebind) bind_current(cur_ctx, cur_draw, cur_read);
+        bool rebind = !s->dead && track_size(s) && cur_draw == s && cur_ctx;
+        EGLenum api = rebind ? cur_ctx->api : 0;
+        EGLContext ectx = rebind ? cur_ctx->ctx : EGL_NO_CONTEXT;
+        EGLSurface dsurf = rebind ? egl_surf(cur_draw) : EGL_NO_SURFACE;
+        EGLSurface rsurf = rebind ? egl_surf(cur_read) : EGL_NO_SURFACE;
+        glsurf *cd = rebind ? cur_draw : nullptr, *cr = rebind ? cur_read : nullptr;
+        if (rebind) { glsurf_ref_locked(cd); glsurf_ref_locked(cr); }
         glsurf_unref_locked(s);
         pthread_mutex_unlock(&gl_lock);
+        if (rebind) {
+            h_eglBindAPI(api);
+            h_eglMakeCurrent(dpy, dsurf, rsurf, ectx);
+            pthread_mutex_lock(&gl_lock);
+            glsurf_unref_locked(cd);
+            glsurf_unref_locked(cr);
+            pthread_mutex_unlock(&gl_lock);
+        }
         return TRUE;
     }
     /* Hidden / unmapped window: skip frame waits and avoid committing to an unmapped wl_subsurface

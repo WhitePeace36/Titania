@@ -802,12 +802,22 @@ HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; r
 HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (check_type(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-    if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); return E_OUTOFMEMORY; }
     receiver->AddRef();
     auto pbox = slot_make(receiver);
-    if (!pbox) { receiver->Release(); mt_free(&mt_); memset(&mt_, 0, sizeof mt_); return E_OUTOFMEMORY; }
-    peer_ = receiver;
-    auto prev = slot_swap(&peer_, std::move(pbox));
+    if (!pbox) { receiver->Release(); return E_OUTOFMEMORY; }
+    DShowRef prev;
+    HRESULT pre_hr = S_OK;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (peer_) pre_hr = VFW_E_ALREADY_CONNECTED;
+        else if (filter_->state_ != State_Stopped) pre_hr = VFW_E_NOT_STOPPED;
+        else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); pre_hr = E_OUTOFMEMORY; }
+        else {
+            peer_ = receiver;
+            prev = slot_swap(&peer_, std::move(pbox));
+        }
+    }
+    if (pre_hr < 0) return pre_hr;
     prev.reset();
     HRESULT hr = receiver->ReceiveConnection(this, mt);
     if (hr >= 0) {
@@ -815,10 +825,16 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
         if (hr < 0) receiver->Disconnect();
     }
     if (hr < 0) {
-        peer_ = nullptr;
-        auto drop = slot_take(&peer_);
+        DShowRef drop;
+        {
+            tt::ScopedLock l(filter_->lock_);
+            if (peer_ == receiver) {
+                peer_ = nullptr;
+                drop = slot_take(&peer_);
+                mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+            }
+        }
         drop.reset();
-        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
         return hr;
     }
     return S_OK;
@@ -826,37 +842,37 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver) return E_POINTER;
-    IEnumMediaTypes_ *e = nullptr;
-    HRESULT res = VFW_E_NO_ACCEPTABLE_TYPES;
     {
         tt::ScopedLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-        PIN_DIRECTION d;
-        if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
-        /* CBasePin::Connect: only majortype==GUID_NULL or formattype==GUID_NULL is partial; subtype==GUID_NULL can be complete */
-        if (mt && !(mt->majortype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
-            return try_connect(receiver, mt);
-        if (receiver->EnumMediaTypes(&e) >= 0 && e) {
-            AM_MEDIA_TYPE *t;
-            ULONG got;
-            while (e->Next(1, &t, &got) == S_OK && got == 1) {
-                HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
-                mt_delete(t);
-                if (hr >= 0) { res = hr; break; }
-            }
+    }
+    PIN_DIRECTION d;
+    if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+    /* CBasePin::Connect: only majortype==GUID_NULL or formattype==GUID_NULL is partial; subtype==GUID_NULL can be complete */
+    if (mt && !(mt->majortype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
+        return try_connect(receiver, mt);
+    HRESULT res = VFW_E_NO_ACCEPTABLE_TYPES;
+    IEnumMediaTypes_ *e = nullptr;
+    if (receiver->EnumMediaTypes(&e) >= 0 && e) {
+        AM_MEDIA_TYPE *t;
+        ULONG got;
+        while (e->Next(1, &t, &got) == S_OK && got == 1) {
+            HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+            mt_delete(t);
+            if (hr >= 0) { res = hr; break; }
         }
-        if (res < 0) {
-            for (int i = 0;; i++) {
-                AM_MEDIA_TYPE t = {};
-                if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
-                HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
-                mt_free(&t);
-                if (hr >= 0) { res = hr; break; }
-            }
+        e->Release();
+    }
+    if (res < 0) {
+        for (int i = 0;; i++) {
+            AM_MEDIA_TYPE t = {};
+            if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
+            HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
+            mt_free(&t);
+            if (hr >= 0) { res = hr; break; }
         }
     }
-    if (e) e->Release();
     return res;
 }
 HRESULT OutputPin::on_connect(IPin_ *peer)

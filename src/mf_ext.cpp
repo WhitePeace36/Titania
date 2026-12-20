@@ -1011,28 +1011,40 @@ static WINAPI HRESULT tt_MFStreamDescriptorProtectMediaType(IMFStreamDescriptor_
 }
 
 /* error tracing (MFRecordError@4, MFTraceError@20, MFTraceFuncEnter@16): traced with TITANIA_DEBUG; the
- * error comes back unchanged */
-static WINAPI HRESULT tt_MFRecordError(HRESULT hr) { TT_TRACE("mfplat: MFRecordError %#x\n", (unsigned)hr); return hr; }
+ * error comes back unchanged (WINAPI cold helpers keep fast path at 0 XMM spills and 0 stack canary) */
+static WINAPI __attribute__((noinline, cold)) void mf_record_error_cold(HRESULT hr)
+{
+    tt_log("mfplat: MFRecordError %#x\n", (unsigned)hr);
+}
+static WINAPI HRESULT tt_MFRecordError(HRESULT hr)
+{
+    if (__builtin_expect(tt_debug >= 2, 0)) mf_record_error_cold(hr);
+    return hr;
+}
+static WINAPI __attribute__((noinline, cold)) void mf_trace_error_cold(HRESULT hr, const char *file, DWORD line, const char *func)
+{
+    size_t nf = 0, nfn = 0;
+    bool okf = file && tt_safe_strnlen(file, 1, 260, &nf);
+    bool okfn = func && tt_safe_strnlen(func, 1, 260, &nfn);
+    tt_log("mfplat: MFTraceError %#x at %.*s:%u (%.*s)\n", (unsigned)hr, okf ? (int)nf : 1, okf ? file : "?",
+           (unsigned)line, okfn ? (int)nfn : 1, okfn ? func : "?");
+}
 static WINAPI HRESULT tt_MFTraceError(HRESULT hr, const char *file, DWORD line, const char *func, DWORD flags)
 {
     (void)flags;
-    if (tt_debug) {
-        size_t nf = 0, nfn = 0;
-        bool okf = file && tt_safe_strnlen(file, 1, 260, &nf);
-        bool okfn = func && tt_safe_strnlen(func, 1, 260, &nfn);
-        tt_log("mfplat: MFTraceError %#x at %.*s:%u (%.*s)\n", (unsigned)hr, okf ? (int)nf : 1, okf ? file : "?",
-               (unsigned)line, okfn ? (int)nfn : 1, okfn ? func : "?");
-    }
+    if (__builtin_expect(tt_debug, 0)) mf_trace_error_cold(hr, file, line, func);
     return hr;
+}
+static WINAPI __attribute__((noinline, cold)) void mf_trace_func_enter_cold(const char *function)
+{
+    size_t n = 0;
+    bool ok = function && tt_safe_strnlen(function, 1, 260, &n);
+    tt_log("mfplat: MFTraceFuncEnter %.*s\n", ok ? (int)n : 1, ok ? function : "?");
 }
 static WINAPI void tt_MFTraceFuncEnter(const char *function, const void *obj, DWORD flags, DWORD reserved)
 {
     (void)obj; (void)flags; (void)reserved;
-    if (tt_debug) {
-        size_t n = 0;
-        bool ok = function && tt_safe_strnlen(function, 1, 260, &n);
-        tt_log("mfplat: MFTraceFuncEnter %.*s\n", ok ? (int)n : 1, ok ? function : "?");
-    }
+    if (__builtin_expect(tt_debug, 0)) mf_trace_func_enter_cold(function);
 }
 
 /* ================================================================== configuration (registry) */

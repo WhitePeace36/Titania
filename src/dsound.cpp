@@ -48,6 +48,7 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "dsound_internal.h"
+#include "util/guid.h"
 #include <sched.h>
 #include <new>
 namespace tt_ds {
@@ -85,20 +86,7 @@ HANDLE start_thread(DWORD (WINAPI *fn)(void *), void *arg)
 
 bool parse_guid(const WCHAR *s, GUID *g)
 {
-    if (!s || s[0] != '{') return false;
-    auto hex = [](WCHAR c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-    static const int len[] = { 8, 4, 4, 4, 12 };
-    uint64_t part[5];
-    const WCHAR *p = s + 1;
-    for (int i = 0; i < 5; i++) {
-        part[i] = 0;
-        for (int k = 0; k < len[i]; k++, p++) { int h = hex(*p); if (h < 0) return false; part[i] = part[i] << 4 | (unsigned)h; }
-        if (*p++ != (i < 4 ? '-' : '}')) return false;
-    }
-    g->d1 = (DWORD)part[0]; g->d2 = (WORD)part[1]; g->d3 = (WORD)part[2];
-    g->d4[0] = (BYTE)(part[3] >> 8); g->d4[1] = (BYTE)part[3];
-    for (int i = 0; i < 6; i++) g->d4[2 + i] = (BYTE)(part[4] >> (40 - 8 * i));
-    return true;
+    return tt_guid_parse_w(s, g, TT_GUID_BRACED_ONLY);
 }
 
 /* the endpoint's DirectSound GUID (PKEY_AudioEndpoint_GUID) and optionally its friendly name (CoTaskMemAlloc'd) */

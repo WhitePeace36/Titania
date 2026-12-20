@@ -30,6 +30,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "display.h"
+#include "user.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"
@@ -799,25 +800,8 @@ struct DxDiagNode {
 
 static std::string detect_cpu_brand()
 {
-    FILE *f = fopen("/proc/cpuinfo", "re");
-    if (f) {
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "model name", 10) == 0) {
-                char *colon = strchr(line, ':');
-                if (colon) {
-                    colon++;
-                    while (*colon == ' ' || *colon == '\t') colon++;
-                    size_t len = strlen(colon);
-                    while (len > 0 && (colon[len - 1] == '\n' || colon[len - 1] == '\r')) len--;
-                    fclose(f);
-                    return std::string(colon, len);
-                }
-            }
-        }
-        fclose(f);
-    }
-    return "x86_64 Processor";
+    std::string b = tt_fp::cpu_brand();
+    return b.empty() ? "x86_64 Processor" : b;
 }
 
 static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
@@ -885,9 +869,12 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     sys->add_str("szPageFileLocalized", "2048MB used, 4096MB available");
     sys->add_str("szWindowsDir", "C:\\Windows");
     sys->add_str("szDxDiagVersion", "10.00." TT_WIN_BUILD_STR ".0001");
-    sys->add_str("szSystemManufacturerEnglish", "System manufacturer");
-    sys->add_str("szSystemModelEnglish", "System Product Name");
-    sys->add_str("szBIOSEnglish", "Default System BIOS");
+    std::string dmi_mfg = tt_fp::dmi("sys_vendor");
+    std::string dmi_mod = tt_fp::dmi("product_name");
+    std::string dmi_bios = tt_fp::dmi("bios_version");
+    sys->add_str("szSystemManufacturerEnglish", dmi_mfg.empty() ? "System manufacturer" : dmi_mfg);
+    sys->add_str("szSystemModelEnglish", dmi_mod.empty() ? "System Product Name" : dmi_mod);
+    sys->add_str("szBIOSEnglish", dmi_bios.empty() ? "Default System BIOS" : dmi_bios);
     sys->add_str("szLanguageEnglish", "English");
     sys->add_str("szLanguagesEnglish", "English (Regional Setting: English)");
     sys->add_str("szLanguagesLocalized", "English (Regional Setting: English)");
@@ -902,56 +889,97 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
 
     /* DxDiag_DisplayDevices */
     auto disp = root->add_child("DxDiag_DisplayDevices");
-    auto gpu0 = disp->add_child("0");
-    gpu0->add_str("szDescription", "Microsoft Basic Display Adapter");
-    gpu0->add_str("szManufacturer", "(Standard display types)");
-    gpu0->add_str("szChipType", "Generic Display");
-    gpu0->add_str("szDACType", "Integrated RAMDAC");
-    gpu0->add_str("szDeviceName", "\\\\.\\DISPLAY1");
-    gpu0->add_str("szDisplayMemoryEnglish", "4096 MB");
-    gpu0->add_str("szDisplayMemoryLocalized", "4096 MB");
-    gpu0->add_ui4("dwWidth", 1920);
-    gpu0->add_ui4("dwHeight", 1080);
-    gpu0->add_ui4("dwBpp", 32);
-    gpu0->add_ui4("dwRefreshRate", 60);
-    gpu0->add_str("szDisplayModeEnglish", "1920 x 1080 (32 bit) (60Hz)");
-    gpu0->add_str("szDisplayModeLocalized", "1920 x 1080 (32 bit) (60Hz)");
-    gpu0->add_ui4("dwDDIVersion", 12);
-    gpu0->add_str("szDDIVersionEnglish", "12");
-    gpu0->add_str("szDDIVersionLocalized", "12");
-    gpu0->add_str("szVendorId", "0x1414");
-    gpu0->add_str("szDeviceId", "0x008C");
-    gpu0->add_str("szSubSysId", "0x00000000");
-    gpu0->add_str("szRevisionId", "0x0000");
-    gpu0->add_str("szKeyDeviceID", "Enum\\PCI\\VEN_1414&DEV_008C&SUBSYS_00000000&REV_00");
-    tt_display_adapter ad = {};
-    tt_display_adapter_info(&ad);
-    std::string vid_key = "System\\CurrentControlSet\\Control\\Video\\"
-        + tt_display_video_guid_str(ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev) + "\\0000";
-    gpu0->add_str("szKeyDeviceKey", vid_key.c_str());
-    gpu0->add_str("szDeviceIdentifier", "{D7B71E3E-58C0-11CF-0000-000000000000}");
-    gpu0->add_str("szDriverName", "BasicDisplay.sys");
-    gpu0->add_str("szDriverVersion", "10.00." TT_WIN_BUILD_STR ".0001");
-    gpu0->add_str("szDriverAttributes", "Final Retail");
-    gpu0->add_str("szDriverLanguageEnglish", "English");
-    gpu0->add_str("szDriverLanguageLocalized", "English");
-    gpu0->add_str("szDriverDateEnglish", "1/1/2026 00:00:00");
-    gpu0->add_str("szDriverDateLocalized", "1/1/2026 00:00:00");
-    gpu0->add_str("szMonitorName", "Generic PnP Monitor");
-    gpu0->add_str("szMonitorMaxRes", "1920,1080");
-    gpu0->add_ui4("iAdapter", 0);
-    gpu0->add_bool("b3DAccelerationExists", true);
-    gpu0->add_bool("b3DAccelerationEnabled", true);
-    gpu0->add_bool("bDDAccelerationEnabled", true);
-    gpu0->add_bool("bNoHardware", false);
-    gpu0->add_bool("bCanRenderWindow", true);
-    gpu0->add_bool("bDriverSigned", true);
-    gpu0->add_bool("bDriverSignedValid", true);
-    gpu0->add_bool("bDriverDebug", false);
-    gpu0->add_bool("bDriverBeta", false);
-    gpu0->add_bool("bAGPEnabled", true);
-    gpu0->add_bool("bAGPExists", true);
-    gpu0->add_bool("bAGPExistenceValid", true);
+    std::vector<tt_display_adapter> adapters;
+    tt_display_adapters(adapters);
+    if (adapters.empty()) {
+        tt_display_adapter fb = {};
+        tt_display_adapter_info(&fb);
+        adapters.push_back(fb);
+    }
+    int mon_w = 1920, mon_h = 1080, mon_hz = 60, mon_bpp = 32;
+    if (tt_wl_monitor_count() > 0) {
+        tt_monitor *m0 = tt_wl_monitor(0);
+        if (m0) {
+            int w = m0->emu_w ? m0->emu_w : (m0->native_w ? m0->native_w : m0->logical_w);
+            int h = m0->emu_h ? m0->emu_h : (m0->native_h ? m0->native_h : m0->logical_h);
+            if (w > 0 && h > 0) { mon_w = w; mon_h = h; }
+            if (m0->refresh_mhz > 0) mon_hz = (m0->refresh_mhz + 500) / 1000;
+            if (m0->emu_bpp > 0) mon_bpp = m0->emu_bpp;
+        }
+    }
+    tt_display_mon dmon = {};
+    tt_display_monitor(0, &dmon);
+    std::string mon_name = dmon.name[0] ? dmon.name : "Generic PnP Monitor";
+
+    for (size_t i = 0; i < adapters.size(); i++) {
+        const tt_display_adapter &ad = adapters[i];
+        tt_display_driver drv = tt_display_driver_of(ad);
+        char idx_s[16];
+        snprintf(idx_s, sizeof idx_s, "%zu", i);
+        auto gpu = disp->add_child(idx_s);
+        const char *desc = ad.name[0] ? ad.name : "Microsoft Basic Display Adapter";
+        gpu->add_str("szDescription", desc);
+        gpu->add_str("szManufacturer", !drv.mfg.empty() ? drv.mfg : (ad.vendor[0] ? ad.vendor : "(Standard display types)"));
+        gpu->add_str("szChipType", desc);
+        gpu->add_str("szDACType", "Integrated RAMDAC");
+        char dev_name[32];
+        snprintf(dev_name, sizeof dev_name, "\\\\.\\DISPLAY%zu", i + 1);
+        gpu->add_str("szDeviceName", dev_name);
+        uint64_t vram_mb = ad.vram_total / (1024ULL * 1024ULL);
+        snprintf(buf, sizeof buf, "%llu MB", (unsigned long long)(vram_mb ? vram_mb : 4096ULL));
+        gpu->add_str("szDisplayMemoryEnglish", buf);
+        gpu->add_str("szDisplayMemoryLocalized", buf);
+        gpu->add_ui4("dwWidth", (uint32_t)mon_w);
+        gpu->add_ui4("dwHeight", (uint32_t)mon_h);
+        gpu->add_ui4("dwBpp", (uint32_t)mon_bpp);
+        gpu->add_ui4("dwRefreshRate", (uint32_t)mon_hz);
+        snprintf(buf, sizeof buf, "%d x %d (%d bit) (%dHz)", mon_w, mon_h, mon_bpp, mon_hz);
+        gpu->add_str("szDisplayModeEnglish", buf);
+        gpu->add_str("szDisplayModeLocalized", buf);
+        gpu->add_ui4("dwDDIVersion", 12);
+        gpu->add_str("szDDIVersionEnglish", "12");
+        gpu->add_str("szDDIVersionLocalized", "12");
+        snprintf(buf, sizeof buf, "0x%04X", (unsigned)ad.ven);
+        gpu->add_str("szVendorId", buf);
+        snprintf(buf, sizeof buf, "0x%04X", (unsigned)ad.dev);
+        gpu->add_str("szDeviceId", buf);
+        DWORD subsys = ((DWORD)ad.sdev << 16) | ad.sven;
+        snprintf(buf, sizeof buf, "0x%08X", (unsigned)subsys);
+        gpu->add_str("szSubSysId", buf);
+        snprintf(buf, sizeof buf, "0x%04X", (unsigned)ad.rev);
+        gpu->add_str("szRevisionId", buf);
+        gpu->add_str("szKeyDeviceID", std::string("Enum\\") + tt_display_adapter_hwid(ad));
+        std::string vid_key = "System\\CurrentControlSet\\Control\\Video\\"
+            + tt_display_video_guid_str(ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev) + "\\0000";
+        gpu->add_str("szKeyDeviceKey", vid_key);
+        snprintf(buf, sizeof buf, "{D7B71E3E-4340-11CF-A05B-5E84%04X%04X}", (unsigned)ad.ven, (unsigned)ad.dev);
+        gpu->add_str("szDeviceIdentifier", buf);
+        const char *drv_sys = ad.ven == 0x10DE ? "nvlddmkm.sys" : ad.ven == 0x1002 ? "amdkmdag.sys" :
+                              ad.ven == 0x8086 ? "igdkmd64.sys" : "BasicDisplay.sys";
+        gpu->add_str("szDriverName", drv_sys);
+        gpu->add_str("szDriverVersion", !drv.version.empty() ? drv.version : "31.0.100.0");
+        gpu->add_str("szDriverAttributes", "Final Retail");
+        gpu->add_str("szDriverLanguageEnglish", "English");
+        gpu->add_str("szDriverLanguageLocalized", "English");
+        gpu->add_str("szDriverDateEnglish", !drv.date.empty() ? drv.date : "1/1/2026 00:00:00");
+        gpu->add_str("szDriverDateLocalized", !drv.date.empty() ? drv.date : "1/1/2026 00:00:00");
+        gpu->add_str("szMonitorName", mon_name);
+        snprintf(buf, sizeof buf, "%d,%d", mon_w, mon_h);
+        gpu->add_str("szMonitorMaxRes", buf);
+        gpu->add_ui4("iAdapter", (uint32_t)i);
+        gpu->add_bool("b3DAccelerationExists", true);
+        gpu->add_bool("b3DAccelerationEnabled", true);
+        gpu->add_bool("bDDAccelerationEnabled", true);
+        gpu->add_bool("bNoHardware", false);
+        gpu->add_bool("bCanRenderWindow", true);
+        gpu->add_bool("bDriverSigned", true);
+        gpu->add_bool("bDriverSignedValid", true);
+        gpu->add_bool("bDriverDebug", false);
+        gpu->add_bool("bDriverBeta", false);
+        gpu->add_bool("bAGPEnabled", true);
+        gpu->add_bool("bAGPExists", true);
+        gpu->add_bool("bAGPExistenceValid", true);
+    }
 
     /* DxDiag_DirectSound */
     auto dsound = root->add_child("DxDiag_DirectSound");

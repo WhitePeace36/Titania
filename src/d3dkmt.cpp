@@ -2083,7 +2083,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
     case 0: /* KMTQAITYPE_UMDRIVERPRIVATE */ {
         if (!d.PrivateDriverDataSize) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, d.PrivateDriverDataSize)) return KMT_STATUS_INVALID_PARAMETER;
-        if (tt_debug >= 2)
+        if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("d3dkmt: QueryAdapterInfo UMDRIVERPRIVATE size=%u -> NOT_SUPPORTED\n", d.PrivateDriverDataSize);
         return KMT_STATUS_NOT_SUPPORTED;
     }
@@ -2243,6 +2243,106 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         memcpy(d.pPrivateDriverData, wbuf, sizeof wbuf);
         return KMT_STATUS_SUCCESS;
     }
+    case 48: /* KMTQAITYPE_QUERYREGISTRY */ {
+        struct KMT_QUERYREGISTRY_INFO {
+            UINT      QueryType;            /* 0=SERVICEKEY, 1=ADAPTERKEY, 2=DRIVERSTOREPATH, 3=DRIVERIMAGEPATH */
+            UINT      QueryFlags;
+            WCHAR     ValueName[MAX_PATH];
+            ULONG     ValueType;
+            ULONG     PhysicalAdapterIndex;
+            ULONG     OutputValueSize;
+            UINT      Status;               /* 0=SUCCESS, 1=BUFFER_OVERFLOW, 2=FAIL */
+            ULONGLONG OutputQword;          /* union OutputDword/OutputQword/OutputString/OutputBinary */
+        };
+        static_assert(offsetof(KMT_QUERYREGISTRY_INFO, OutputQword) == 0x220 && sizeof(KMT_QUERYREGISTRY_INFO) == 0x228,
+                      "D3DDDI_QUERYREGISTRY_INFO ABI");
+        constexpr ULONG hdr_sz = (ULONG)offsetof(KMT_QUERYREGISTRY_INFO, OutputQword);
+        if (d.PrivateDriverDataSize < sizeof(KMT_QUERYREGISTRY_INFO)) return KMT_STATUS_INVALID_PARAMETER;
+        if (!tt_mem_writable(d.pPrivateDriverData, d.PrivateDriverDataSize)) return KMT_STATUS_INVALID_PARAMETER;
+        KMT_QUERYREGISTRY_INFO info = {};
+        memcpy(&info, d.pPrivateDriverData, hdr_sz);
+        if (info.PhysicalAdapterIndex != 0 || info.QueryType >= 4) return KMT_STATUS_INVALID_PARAMETER;
+        ULONG avail = d.PrivateDriverDataSize - hdr_sz;
+        auto finish_out = [&](ULONG vtype, const void *data, ULONG sz) -> NTSTATUS {
+            info.ValueType = vtype;
+            info.OutputValueSize = sz;
+            if (sz > avail) {
+                info.Status = 1; /* D3DDDI_QUERYREGISTRY_STATUS_BUFFER_OVERFLOW */
+                memcpy(d.pPrivateDriverData, &info, hdr_sz);
+                return KMT_STATUS_SUCCESS;
+            }
+            info.Status = 0; /* D3DDDI_QUERYREGISTRY_STATUS_SUCCESS */
+            memcpy(d.pPrivateDriverData, &info, hdr_sz);
+            if (sz && data) memcpy((BYTE *)d.pPrivateDriverData + hdr_sz, data, sz);
+            return KMT_STATUS_SUCCESS;
+        };
+        auto finish_wstr = [&](const char *utf8) -> NTSTATUS {
+            WCHAR tmp[MAX_PATH];
+            kmt_utf8_to_wbuf(tmp, MAX_PATH, utf8);
+            ULONG n = (ULONG)(tt_wcslen(tmp) + 1) * (ULONG)sizeof(WCHAR);
+            return finish_out(1 /* REG_SZ */, tmp, n);
+        };
+        const char *drv_sys = ad.ven == 0x10DE ? "nvlddmkm.sys" : ad.ven == 0x1002 ? "amdkmdag.sys" :
+                              ad.ven == 0x8086 ? "igdkmd64.sys" : "BasicDisplay.sys";
+        const char *drv_svc = ad.ven == 0x10DE ? "nvlddmkm" : ad.ven == 0x1002 ? "amdkmdag" :
+                              ad.ven == 0x8086 ? "igfx" : "BasicDisplay";
+        if (info.QueryType == 2 /* D3DDDI_QUERYREGISTRY_DRIVERSTOREPATH */) {
+            return finish_wstr(TT_64
+                ? "C:\\Windows\\System32\\DriverStore\\FileRepository\\display.inf_amd64_0000000000000000"
+                : "C:\\Windows\\System32\\DriverStore\\FileRepository\\display.inf_x86_0000000000000000");
+        }
+        if (info.QueryType == 3 /* D3DDDI_QUERYREGISTRY_DRIVERIMAGEPATH */) {
+            char path[MAX_PATH];
+            snprintf(path, sizeof path, "C:\\Windows\\System32\\drivers\\%s", drv_sys);
+            return finish_wstr(path);
+        }
+        /* ADAPTERKEY (1) / SERVICEKEY (0): read ValueName from the adapter's registry key. */
+        WCHAR vname[MAX_PATH + 1];
+        memcpy(vname, info.ValueName, sizeof info.ValueName);
+        vname[MAX_PATH] = 0;
+        typedef LONG (WINAPI *reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+        typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+        typedef LONG (WINAPI *reg_close_t)(HANDLE);
+        auto fn_open  = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+        auto fn_query = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+        auto fn_close = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        std::vector<std::string> subkeys;
+        if (info.QueryType == 1 /* D3DDDI_QUERYREGISTRY_ADAPTERKEY */) {
+            subkeys.push_back("SYSTEM\\CurrentControlSet\\Control\\Video\\"
+                + tt_display_video_guid_str(ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev) + "\\0000");
+            subkeys.push_back("SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000");
+        } else {
+            subkeys.push_back(std::string("SYSTEM\\CurrentControlSet\\Services\\") + drv_svc);
+        }
+        if (fn_open && fn_query && fn_close) {
+            for (const auto &sk : subkeys) {
+                WCHAR wsk[MAX_PATH];
+                kmt_utf8_to_wbuf(wsk, MAX_PATH, sk.c_str());
+                HANDLE hk = nullptr;
+                if (fn_open((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, wsk, 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk)
+                    continue;
+                DWORD rtype = 0, rsz = 0;
+                LONG rc = fn_query(hk, vname, nullptr, &rtype, nullptr, &rsz);
+                if (rc == 0) {
+                    if (rsz > avail) {
+                        fn_close(hk);
+                        return finish_out(rtype, nullptr, rsz);
+                    }
+                    std::vector<BYTE> rbuf(rsz ? rsz : 1);
+                    DWORD rsz2 = rsz;
+                    rc = fn_query(hk, vname, nullptr, &rtype, rbuf.data(), &rsz2);
+                    fn_close(hk);
+                    if (rc == 0) return finish_out(rtype, rbuf.data(), rsz2);
+                    continue;
+                }
+                fn_close(hk);
+            }
+        }
+        info.Status = 2; /* D3DDDI_QUERYREGISTRY_STATUS_FAIL */
+        info.OutputValueSize = 0;
+        memcpy(d.pPrivateDriverData, &info, hdr_sz);
+        return KMT_STATUS_SUCCESS;
+    }
     case 65: /* KMTQAITYPE_DRIVER_DESCRIPTION */
     case 66: /* KMTQAITYPE_DRIVER_DESCRIPTION_RENDER */ {
         if (d.PrivateDriverDataSize < 4096 * sizeof(WCHAR)) return KMT_STATUS_INVALID_PARAMETER;
@@ -2257,7 +2357,8 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
     case 70: /* KMTQAITYPE_WDDM_2_7_CAPS */
     case 75: /* KMTQAITYPE_WDDM_2_9_CAPS */
     case 77: /* KMTQAITYPE_WDDM_3_0_CAPS */
-    case 80: /* KMTQAITYPE_WDDM_3_1_CAPS */ {
+    case 80: /* KMTQAITYPE_WDDM_3_1_CAPS */
+    case 85: /* KMTQAITYPE_WDDM_3_2_CAPS */ {
         if (d.PrivateDriverDataSize < sizeof(UINT)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         UINT caps = 0;
@@ -2265,7 +2366,8 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         return KMT_STATUS_SUCCESS;
     }
     default:
-        TT_TRACE("d3dkmt: QueryAdapterInfo unhandled type %u\n", d.Type);
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("d3dkmt: QueryAdapterInfo unhandled type %u\n", d.Type);
         return KMT_STATUS_NOT_IMPLEMENTED;
     }
 }

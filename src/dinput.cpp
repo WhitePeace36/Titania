@@ -196,7 +196,8 @@ const struct { BYTE dik; const char *name; } dik_names[] = {
 #include "dinput_keys.inc"
 };
 
-DWORD now_ms() { return (DWORD)tt_tick_ms(); }   /* dwTimeStamp is on GetTickCount's clock */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+DWORD now_ms() { return (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000ULL); }   /* dwTimeStamp matches GetTickCount */
 void copy_name(WCHAR *d, const char *s, size_t n) { tt_utf8_to_utf16(s, -1, d, (int)n); }
 void copy_name(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); }
 } // namespace

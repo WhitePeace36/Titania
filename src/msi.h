@@ -190,12 +190,16 @@ struct Table {
     int hold = 0;
     mutable std::unordered_map<ustr, std::shared_ptr<Row>> pk_index;
     mutable std::vector<size_t> pk_cols;
+    mutable bool pk_cols_built = false;
     mutable bool pk_built = false;
     int col(const ustr &n) const { for (size_t i = 0; i < cols.size(); i++) if (cols[i].name == n) return (int)i; return -1; }
     int nkeys() const { int n = 0; for (auto &c : cols) if (c.type & T_KEY) n++; return n; }
-    void invalidate_index() { pk_index.clear(); pk_cols.clear(); pk_built = false; }
+    void invalidate_index() { pk_index.clear(); pk_cols.clear(); pk_cols_built = false; pk_built = false; }
+    const std::vector<size_t> &ensure_pk_cols() const;
     void ensure_index() const;
     void add_row(const std::shared_ptr<Row> &r);
+    void add_row_bulk(const std::shared_ptr<Row> &r);
+    void finish_bulk_rows();
     void unindex_row(const Row &r);
     void remove_row(const std::shared_ptr<Row> &r);
     /* the row with these primary key values (as in r's key fields), or null. Fewer keys than key columns

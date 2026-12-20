@@ -16,15 +16,64 @@ inline bool guid_eq(const GUID &a, const GUID &b) { return tt_guid_eq(a, b); }
 enum : DWORD { T_UINT32 = VT_UI4, T_UINT64 = VT_UI8, T_DOUBLE = VT_R8, T_GUID = VT_CLSID, T_STRING = VT_LPWSTR,
                T_BLOB = VT_VECTOR | VT_UI1, T_UNKNOWN = VT_UNKNOWN };
 
+/* Atomic-refcounted holder so copying/pinning a COM pointer under a lock never invokes guest AddRef/Release. */
+struct UnkBox {
+    LONG refs = 1;
+    tt::IUnknown *p;
+    explicit UnkBox(tt::IUnknown *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+    static UnkBox *adopt(tt::IUnknown *owned_ref)
+    {
+        if (!owned_ref) return nullptr;
+        auto *b = new (std::nothrow) UnkBox(owned_ref);
+        if (!b) owned_ref->Release();
+        return b;
+    }
+};
+
 struct Value {
     DWORD vt = 0;
-    union { UINT u32; ULONGLONG u64; double d; GUID g; tt::IUnknown *unk; };
+    union { UINT u32; ULONGLONG u64; double d; GUID g; UnkBox *unk_box; };
     std::vector<uint8_t> bytes;   /* strings (UTF-16 with NUL) and blobs */
     Value() : u64(0) {}
-    Value(const Value &o) : vt(o.vt), bytes(o.bytes) { memcpy(&g, &o.g, sizeof g); if (vt == T_UNKNOWN && unk) unk->AddRef(); }
-    Value &operator=(const Value &o) { if (this != &o) { clear(); vt = o.vt; bytes = o.bytes; memcpy(&g, &o.g, sizeof g); if (vt == T_UNKNOWN && unk) unk->AddRef(); } return *this; }
+    Value(const Value &o) : vt(o.vt), bytes(o.bytes)
+    {
+        memcpy(&g, &o.g, sizeof g);
+        if (vt == T_UNKNOWN && unk_box) unk_box->pin();
+    }
+    Value(Value &&o) noexcept : vt(o.vt), bytes(std::move(o.bytes))
+    {
+        memcpy(&g, &o.g, sizeof g);
+        o.vt = 0; o.u64 = 0;
+    }
+    Value &operator=(const Value &o)
+    {
+        if (this != &o) {
+            clear();
+            vt = o.vt; bytes = o.bytes; memcpy(&g, &o.g, sizeof g);
+            if (vt == T_UNKNOWN && unk_box) unk_box->pin();
+        }
+        return *this;
+    }
+    Value &operator=(Value &&o) noexcept
+    {
+        if (this != &o) {
+            clear();
+            vt = o.vt; bytes = std::move(o.bytes); memcpy(&g, &o.g, sizeof g);
+            o.vt = 0; o.u64 = 0;
+        }
+        return *this;
+    }
     ~Value() { clear(); }
-    void clear() { if (vt == T_UNKNOWN && unk) unk->Release(); vt = 0; bytes.clear(); }
+    tt::IUnknown *unk_ptr() const { return (vt == T_UNKNOWN && unk_box) ? unk_box->p : nullptr; }
+    void clear() { if (vt == T_UNKNOWN && unk_box) unk_box->unpin(); vt = 0; u64 = 0; bytes.clear(); }
     bool operator==(const Value &o) const
     {
         if (vt != o.vt) return false;
@@ -33,7 +82,7 @@ struct Value {
         case T_UINT64: return u64 == o.u64;
         case T_DOUBLE: return d == o.d;
         case T_GUID: return guid_eq(g, o.g);
-        case T_UNKNOWN: return unk == o.unk;
+        case T_UNKNOWN: return unk_ptr() == o.unk_ptr();
         default: return bytes == o.bytes;
         }
     }
@@ -54,7 +103,18 @@ inline bool from_prop(const PROPVARIANT &p, Value *v)
         return true;
     }
     case VT_VECTOR | VT_UI1: v->vt = T_BLOB; v->bytes.assign(p.blob.pBlobData, p.blob.pBlobData + p.blob.cbSize); return true;
-    case VT_UNKNOWN: v->vt = T_UNKNOWN; v->unk = (tt::IUnknown *)p.punkVal; if (v->unk) v->unk->AddRef(); return true;
+    case VT_UNKNOWN: {
+        tt::IUnknown *u = (tt::IUnknown *)p.punkVal;
+        if (u) {
+            u->AddRef();
+            UnkBox *b = UnkBox::adopt(u);
+            if (!b) return false;
+            v->vt = T_UNKNOWN; v->unk_box = b;
+        } else {
+            v->vt = T_UNKNOWN; v->unk_box = nullptr;
+        }
+        return true;
+    }
     }
     return false;
 }
@@ -68,7 +128,12 @@ inline HRESULT to_prop(const Value &v, PROPVARIANT *p)
     case T_GUID: if (!(p->puuid = (GUID *)co_alloc(sizeof(GUID)))) return E_OUTOFMEMORY; *p->puuid = v.g; break;
     case T_STRING: if (!(p->pwszVal = (WCHAR *)co_alloc(v.bytes.size()))) return E_OUTOFMEMORY; memcpy(p->pwszVal, v.bytes.data(), v.bytes.size()); break;
     case T_BLOB: if (!(p->blob.pBlobData = (BYTE *)co_alloc(v.bytes.size() ? v.bytes.size() : 1))) return E_OUTOFMEMORY; memcpy(p->blob.pBlobData, v.bytes.data(), v.bytes.size()); p->blob.cbSize = (ULONG)v.bytes.size(); break;
-    case T_UNKNOWN: p->punkVal = v.unk; if (v.unk) v.unk->AddRef(); break;
+    case T_UNKNOWN: {
+        tt::IUnknown *u = v.unk_ptr();
+        p->punkVal = u;
+        if (u) u->AddRef();
+        break;
+    }
     }
     p->vt = (USHORT)v.vt;
     return S_OK;
@@ -101,17 +166,26 @@ protected:
     {
         const GUID *pk = tt_refiid_ptr(k);
         if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (Value *e = find(*pk)) *e = v; else items_.push_back({ *pk, v });
+        Value dropped;
+        {
+            tt::ScopedLock l(lock_);
+            if (Value *e = find(*pk)) { dropped = std::move(*e); *e = v; }
+            else items_.push_back({ *pk, v });
+        }
         return S_OK;
     }
 public:
     HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *value) override
     {
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        return value ? to_prop(*v, value) : S_OK;
+        Value copy;
+        {
+            tt::ScopedLock l(lock_);
+            Value *v = find(k);
+            if (!v) return MF_E_ATTRIBUTENOTFOUND;
+            if (!value) return S_OK;
+            copy = *v;
+        }
+        return to_prop(copy, value);
     }
     HRESULT WINAPI GetItemType(const GUID &k, DWORD *type) override
     {
@@ -126,9 +200,10 @@ public:
     {
         if (!result) return E_POINTER;
         Value want;
+        if (!from_prop(value, &want)) { *result = FALSE; return S_OK; }
         tt::ScopedLock l(lock_);
         Value *v = find(k);
-        *result = v && from_prop(value, &want) && *v == want;
+        *result = v && *v == want;
         return S_OK;
     }
     HRESULT WINAPI Compare(IMFAttributes_ *theirs, int match, BOOL *result) override
@@ -228,18 +303,36 @@ public:
         Value v;
         HRESULT hr = get(k, T_UNKNOWN, &v);
         if (hr < 0) return hr;
-        return v.unk ? v.unk->QueryInterface(iid, out) : E_NOINTERFACE;
+        tt::IUnknown *u = v.unk_ptr();
+        return u ? u->QueryInterface(iid, out) : E_NOINTERFACE;
     }
     HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &value) override { Value v; if (!from_prop(value, &v)) return MF_E_INVALIDTYPE; return set(k, v); }
     HRESULT WINAPI DeleteItem(const GUID &k) override
     {
         const GUID *pk = tt_refiid_ptr(k);
         if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < items_.size(); i++) if (guid_eq(items_[i].first, *pk)) { items_.erase(items_.begin() + (long)i); break; }
+        Value dropped;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < items_.size(); i++) {
+                if (guid_eq(items_[i].first, *pk)) {
+                    dropped = std::move(items_[i].second);
+                    items_.erase(items_.begin() + (long)i);
+                    break;
+                }
+            }
+        }
         return S_OK;
     }
-    HRESULT WINAPI DeleteAllItems() override { tt::ScopedLock l(lock_); items_.clear(); return S_OK; }
+    HRESULT WINAPI DeleteAllItems() override
+    {
+        std::vector<std::pair<GUID, Value>> dropped;
+        {
+            tt::ScopedLock l(lock_);
+            dropped.swap(items_);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SetUINT32(const GUID &k, UINT value) override { Value v; v.vt = T_UINT32; v.u32 = value; return set(k, v); }
     HRESULT WINAPI SetUINT64(const GUID &k, ULONGLONG value) override { Value v; v.vt = T_UINT64; v.u64 = value; return set(k, v); }
     HRESULT WINAPI SetDouble(const GUID &k, double value) override { Value v; v.vt = T_DOUBLE; v.d = value; return set(k, v); }
@@ -264,16 +357,33 @@ public:
         if (size) v.bytes.assign(buf, buf + size);
         return set(k, v);
     }
-    HRESULT WINAPI SetUnknown(const GUID &k, tt::IUnknown *unk) override { Value v; v.vt = T_UNKNOWN; v.unk = unk; if (unk) unk->AddRef(); return set(k, v); }
+    HRESULT WINAPI SetUnknown(const GUID &k, tt::IUnknown *unk) override
+    {
+        Value v;
+        v.vt = T_UNKNOWN;
+        if (unk) {
+            unk->AddRef();
+            v.unk_box = UnkBox::adopt(unk);
+            if (!v.unk_box) return E_OUTOFMEMORY;
+        } else {
+            v.unk_box = nullptr;
+        }
+        return set(k, v);
+    }
     HRESULT WINAPI LockStore() override { pthread_mutex_lock(&lock_); return S_OK; }
     HRESULT WINAPI UnlockStore() override { pthread_mutex_unlock(&lock_); return S_OK; }
     HRESULT WINAPI GetCount(UINT *count) override { if (!count) return E_POINTER; tt::ScopedLock l(lock_); *count = (UINT)items_.size(); return S_OK; }
     HRESULT WINAPI GetItemByIndex(UINT index, GUID *key, PROPVARIANT *value) override
     {
-        tt::ScopedLock l(lock_);
-        if (index >= items_.size()) return E_INVALIDARG;
-        if (key) *key = items_[index].first;
-        return value ? to_prop(items_[index].second, value) : S_OK;
+        Value copy;
+        {
+            tt::ScopedLock l(lock_);
+            if (index >= items_.size()) return E_INVALIDARG;
+            if (key) *key = items_[index].first;
+            if (!value) return S_OK;
+            copy = items_[index].second;
+        }
+        return to_prop(copy, value);
     }
     HRESULT WINAPI CopyAllItems(IMFAttributes_ *dest) override
     {

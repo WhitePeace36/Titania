@@ -499,8 +499,9 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
                 if (sidx > 0) pending_streams[--sidx].first = sn;
             }
         }
-        nt->add_row(row);
+        nt->add_row_bulk(row);
     }
+    nt->finish_bulk_rows();
 
     /* Commit imported table into database (replacing existing table of same name if present) */
     bool existed = std::find(db->table_order.begin(), db->table_order.end(), table_name) != db->table_order.end();

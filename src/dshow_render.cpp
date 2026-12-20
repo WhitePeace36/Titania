@@ -709,8 +709,16 @@ public:
     /* windowless */
     HWND clip_ = nullptr;
     /* renderless */
-    IVMRSurfaceAllocator9_ *alloc9_ = nullptr;
-    IVMRImagePresenter9_ *presenter_ = nullptr;
+    struct ApBox {
+        LONG refs = 1;
+        tt::IUnknown *p;
+        explicit ApBox(tt::IUnknown *u) : p(u) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (p) p->Release(); delete this; } }
+        static ApBox *adopt(tt::IUnknown *owned) { auto *b = owned ? new (std::nothrow) ApBox(owned) : nullptr; if (!b && owned) owned->Release(); return b; }
+    };
+    ApBox *alloc9_box_ = nullptr;
+    ApBox *presenter_box_ = nullptr;
     DWORD_PTR alloc_id_ = 0;
     IDirect3DDevice9_ *dev_ = nullptr;
     IVMRSurfaceAllocator7_ *alloc7_ = nullptr;
@@ -882,8 +890,8 @@ public:
     {
         destroy_window();
         if (staging_) staging_->Release();
-        if (presenter_) presenter_->Release();
-        if (alloc9_) alloc9_->Release();
+        if (presenter_box_) presenter_box_->unpin();
+        if (alloc9_box_) alloc9_box_->unpin();
         if (dev_) dev_->Release();
         if (alloc7_) alloc7_->Release();
         if (ddraw7_) ddraw7_->Release();
@@ -1017,9 +1025,9 @@ public:
             next_raw_.clear();
         }
         if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
-            tt::ScopedLock p(present_lock_);
             HRESULT hr = init_device();
             if (hr < 0) return hr;
+            tt::ScopedLock p(present_lock_);
             ap_connected_ = true;
         }
         if (windowed()) {
@@ -1032,11 +1040,17 @@ public:
     void disconnected() override
     {
         IDirect3DSurface9_ *old_staging = nullptr;
+        ApBox *term_alloc = nullptr;
+        DWORD_PTR term_id = 0;
         {
             tt::ScopedLock p(present_lock_);
             ap_connected_ = false;
-            if (alloc9_ && surfaces_) { alloc9_->TerminateDevice(alloc_id_); surfaces_ = 0; }
+            if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; }
             old_staging = staging_; staging_ = nullptr;
+        }
+        if (term_alloc) {
+            static_cast<IVMRSurfaceAllocator9_ *>(term_alloc->p)->TerminateDevice(term_id);
+            term_alloc->unpin();
         }
         if (old_staging) old_staging->Release();
         tt::ScopedLock l(frame_lock_);
@@ -1246,14 +1260,24 @@ public:
     {
         if (windowed() && hwnd_ && autoshow_ && in_->connected() && !w32.IsWindowVisible(hwnd_))
             w32.ShowWindow(hwnd_, 1 /* SW_SHOWNORMAL */);
-        tt::ScopedLock p(present_lock_);
-        if (presenter_ && !presenting_) { presenter_->StartPresenting(alloc_id_); presenting_ = true; }
+        ApBox *pres = nullptr;
+        DWORD_PTR id = 0;
+        {
+            tt::ScopedLock p(present_lock_);
+            if (presenter_box_ && !presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = true; }
+        }
+        if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StartPresenting(id); pres->unpin(); }
     }
     void stopped() override
     {
         {
-            tt::ScopedLock p(present_lock_);
-            if (presenter_ && presenting_) { presenter_->StopPresenting(alloc_id_); presenting_ = false; }
+            ApBox *pres = nullptr;
+            DWORD_PTR id = 0;
+            {
+                tt::ScopedLock p(present_lock_);
+                if (presenter_box_ && presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = false; }
+            }
+            if (pres) { static_cast<IVMRImagePresenter9_ *>(pres->p)->StopPresenting(id); pres->unpin(); }
         }
         tt::ScopedLock l(frame_lock_);
         /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
@@ -1268,47 +1292,88 @@ public:
     /* ---- renderless (VMR-9 allocator-presenter) ---- */
     HRESULT init_device()
     {
-        tt::ScopedLock p(present_lock_);
-        if (!alloc9_) return VFW_E_VMR_NO_AP_SUPPLIED;
-        if (!presenter_ && alloc9_->QueryInterface(IID_IVMRImagePresenter9_, (void **)&presenter_) < 0) presenter_ = nullptr;
+        ApBox *alloc_b = nullptr;
+        bool need_pres = false;
+        DWORD_PTR id = 0;
         VMR9AllocationInfo info = {};
         info.dwFlags = VMR9AllocFlag_3DRenderTarget;
         info.Format = D3DFMT_X8R8G8B8; info.Pool = D3DPOOL_DEFAULT; info.MinBuffers = 1;
         {
+            tt::ScopedLock p(present_lock_);
+            if (!alloc9_box_) return VFW_E_VMR_NO_AP_SUPPLIED;
+            alloc_b = alloc9_box_;
+            alloc_b->pin();
+            need_pres = (presenter_box_ == nullptr);
+            id = alloc_id_;
             tt::ScopedLock l(frame_lock_);   /* the size, against a reconnect (ChangeD3DDevice comes from any thread) */
             info.dwWidth = (DWORD)w_; info.dwHeight = (DWORD)h_;
             info.szAspectRatio = { arx_, ary_ }; info.szNativeSize = { w_, h_ };
         }
+        auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p);
+        if (need_pres) {
+            IVMRImagePresenter9_ *pr = nullptr;
+            if (a9->QueryInterface(IID_IVMRImagePresenter9_, (void **)&pr) >= 0 && pr) {
+                ApBox *pb = ApBox::adopt(pr);
+                if (pb) {
+                    ApBox *drop = nullptr;
+                    {
+                        tt::ScopedLock p(present_lock_);
+                        if (alloc9_box_ == alloc_b && !presenter_box_) presenter_box_ = pb;
+                        else drop = pb;
+                    }
+                    if (drop) drop->unpin();
+                }
+            }
+        }
         DWORD n = 1;
-        HRESULT hr = alloc9_->InitializeDevice(alloc_id_, &info, &n);
-        if (hr < 0) return hr;
-        surfaces_ = n ? n : 1;
-        next_surface_ = 0;
-        return S_OK;
+        HRESULT hr = a9->InitializeDevice(id, &info, &n);
+        if (hr >= 0) {
+            tt::ScopedLock p(present_lock_);
+            if (alloc9_box_ == alloc_b) {
+                surfaces_ = n ? n : 1;
+                next_surface_ = 0;
+            }
+        }
+        alloc_b->unpin();
+        return hr;
     }
     void present()
     {
-        IDirect3DSurface9_ *surf = nullptr, *old_staging = nullptr;
+        ApBox *alloc_b = nullptr;
+        ApBox *pres_b = nullptr;
+        DWORD_PTR id = 0;
+        DWORD idx = 0;
         {
             tt::ScopedLock p(present_lock_);
             DWORD n = surfaces_;
-            if (!alloc9_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
-            DWORD idx = next_surface_++ % n;
-            if (alloc9_->GetSurface(alloc_id_, idx, 0, &surf) < 0 || !surf) return;
-            old_staging = upload(surf);
-            VMR9PresentationInfo pi = {};
-            pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
-            pi.lpSurf = surf;
-            {
-                tt::ScopedLock l(frame_lock_);
-                pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
-                pi.szAspectRatio = { arx_, ary_ };
-                pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
-            }
-            if (presenter_) presenter_->PresentImage(alloc_id_, &pi);
+            if (!alloc9_box_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
+            idx = next_surface_++ % n;
+            id = alloc_id_;
+            alloc_b = alloc9_box_; alloc_b->pin();
+            pres_b = presenter_box_; if (pres_b) pres_b->pin();
         }
+        IDirect3DSurface9_ *surf = nullptr, *old_staging = nullptr;
+        if (static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p)->GetSurface(id, idx, 0, &surf) < 0 || !surf) {
+            if (pres_b) pres_b->unpin();
+            alloc_b->unpin();
+            return;
+        }
+        VMR9PresentationInfo pi = {};
+        pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
+        pi.lpSurf = surf;
+        {
+            tt::ScopedLock p(present_lock_);
+            old_staging = upload(surf);
+            tt::ScopedLock l(frame_lock_);
+            pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
+            pi.szAspectRatio = { arx_, ary_ };
+            pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
+        }
+        if (pres_b) static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi);
         if (old_staging) old_staging->Release();
         surf->Release();
+        if (pres_b) pres_b->unpin();
+        alloc_b->unpin();
     }
     static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG w, LONG h, bool opaque)
     {
@@ -1944,26 +2009,31 @@ HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c) return E_POINTER; *c 
 /* ---- IVMRSurfaceAllocatorNotify9 ---- */
 HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_ *a)
 {
-    if (a) a->AddRef();
-    IVMRImagePresenter9_ *old_pres = nullptr;
-    IVMRSurfaceAllocator9_ *old_alloc = nullptr;
+    VideoRenderer::ApBox *new_alloc = nullptr;
+    if (a) {
+        a->AddRef();
+        new_alloc = VideoRenderer::ApBox::adopt(a);
+        if (!new_alloc) return E_OUTOFMEMORY;
+    }
+    VideoRenderer::ApBox *old_pres = nullptr;
+    VideoRenderer::ApBox *old_alloc = nullptr;
     bool wrong_state = false;
     {
         tt::ScopedLock l(r->lock_);
         tt::ScopedLock p(r->present_lock_);
         if (r->connected_()) {
             wrong_state = true;
-            old_alloc = a;
+            old_alloc = new_alloc;
         } else {
-            old_pres = r->presenter_;
-            r->presenter_ = nullptr;
-            old_alloc = r->alloc9_;
-            r->alloc9_ = a;
+            old_pres = r->presenter_box_;
+            r->presenter_box_ = nullptr;
+            old_alloc = r->alloc9_box_;
+            r->alloc9_box_ = new_alloc;
             r->alloc_id_ = id;
         }
     }
-    if (old_pres) old_pres->Release();
-    if (old_alloc) old_alloc->Release();
+    if (old_pres) old_pres->unpin();
+    if (old_alloc) old_alloc->unpin();
     return wrong_state ? VFW_E_WRONG_STATE : S_OK;
 }
 HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
@@ -2002,6 +2072,8 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     IDirect3DDevice9_ *old_dev = nullptr;
     IDirect3DSurface9_ *old_staging = nullptr;
     HRESULT hr = S_OK;
+    VideoRenderer::ApBox *reinit_alloc = nullptr;
+    DWORD_PTR reinit_id = 0;
     {
         tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
         if (warn_mt && !r->warned_mt_) {
@@ -2012,7 +2084,17 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
         r->dev_ = d;
         old_staging = r->staging_;
         r->staging_ = nullptr;
-        if (r->ap_connected_ && r->alloc9_) { r->alloc9_->TerminateDevice(r->alloc_id_); r->surfaces_ = 0; hr = r->init_device(); }
+        if (r->ap_connected_ && r->alloc9_box_) {
+            reinit_alloc = r->alloc9_box_;
+            reinit_alloc->pin();
+            reinit_id = r->alloc_id_;
+            r->surfaces_ = 0;
+        }
+    }
+    if (reinit_alloc) {
+        static_cast<IVMRSurfaceAllocator9_ *>(reinit_alloc->p)->TerminateDevice(reinit_id);
+        reinit_alloc->unpin();
+        hr = r->init_device();
     }
     if (old_staging) old_staging->Release();
     if (old_dev) old_dev->Release();
