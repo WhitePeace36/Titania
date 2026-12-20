@@ -1463,8 +1463,9 @@ public:
     {
         if (pdisp && !com_ptr_ok(pdisp)) return E_INVALIDARG;
         if (pdisp) pdisp->AddRef();
-        if (view_dual_) view_dual_->Release();
+        tt::IUnknown *old = view_dual_;
         view_dual_ = pdisp;
+        if (old) old->Release();
         return S_OK;
     }
 };

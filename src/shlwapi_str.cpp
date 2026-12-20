@@ -324,20 +324,21 @@ bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
     }
     case STRRET_CSTR_: out = to_w(std::string(sr->cstr, strnlen(sr->cstr, sizeof(sr->cstr))).c_str()); return true;
     case STRRET_OFFSET_: {
+        const UINT off = sr->offset;
         uint16_t cb;
         if (!pidl || !tt_mem_readable(pidl, 2)) return false;
         memcpy(&cb, pidl, 2);
         if (cb) {
-            if (cb < 2 || sr->offset >= cb || (uintptr_t)pidl > UINTPTR_MAX - sr->offset) return false;
-            const char *s = (const char *)pidl + sr->offset;
+            if (cb < 2 || off >= cb || (uintptr_t)pidl > UINTPTR_MAX - off) return false;
+            const char *s = (const char *)pidl + off;
             size_t n;
-            if (!tt_safe_strnlen(s, 1, cb - sr->offset, &n)) return false;
+            if (!tt_safe_strnlen(s, 1, cb - off, &n)) return false;
             out = to_w(std::string(s, n).c_str());
             return true;
         }
         /* cb == 0: synthetic/zero-header PIDL (as Windows allows); fault-safe and bounded */
-        if (sr->offset > (1u << 16) || (uintptr_t)pidl > UINTPTR_MAX - sr->offset) return false;
-        const char *s = (const char *)pidl + sr->offset;
+        if (off > (1u << 16) || (uintptr_t)pidl > UINTPTR_MAX - off) return false;
+        const char *s = (const char *)pidl + off;
         size_t n;
         if (!tt_safe_strnlen(s, 1, 1u << 16, &n)) return false;
         out = to_w(std::string(s, n).c_str());

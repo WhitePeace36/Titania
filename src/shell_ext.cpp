@@ -1079,6 +1079,8 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         int w, h;
         appbar_screen_size(&w, &h);
         bool set_pos = (msg == 3 /* ABM_SETPOS */);
+        const HWND hwnd = d->hWnd;
+        const UINT edge = d->uEdge;
         RECT rc = d->rc;
         rc.left = std::clamp<LONG>(rc.left, 0, w);
         rc.right = std::clamp<LONG>(rc.right, set_pos ? rc.left : 0, w);
@@ -1087,15 +1089,15 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         std::vector<std::pair<HWND, UINT>> notify;
         {
             tt::ScopedLock l(appbar_lock);
-            appbar_adjust_rect_locked(d->hWnd, d->uEdge, rc, w, h, set_pos);
+            appbar_adjust_rect_locked(hwnd, edge, rc, w, h, set_pos);
             if (set_pos) {
                 bool changed = false;
                 for (auto &e : appbar_list) {
-                    if (e.hWnd == d->hWnd) {
-                        changed = !e.positioned || e.edge != d->uEdge ||
+                    if (e.hWnd == hwnd) {
+                        changed = !e.positioned || e.edge != edge ||
                                   e.rc.left != rc.left || e.rc.top != rc.top ||
                                   e.rc.right != rc.right || e.rc.bottom != rc.bottom;
-                        e.edge = d->uEdge;
+                        e.edge = edge;
                         e.rc = rc;
                         e.positioned = true;
                         break;
@@ -1103,7 +1105,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                 }
                 if (changed) {
                     for (const auto &e : appbar_list)
-                        if (e.hWnd != d->hWnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                        if (e.hWnd != hwnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
                 }
             }
         }
