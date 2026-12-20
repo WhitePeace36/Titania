@@ -312,7 +312,8 @@ static void test_security_manager(void)
     CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_OK && pol == URLPOLICY_ALLOW);
     CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://sub.bad.test/x", URLACTION_SCRIPT_RUN, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_FALSE && pol == URLPOLICY_DISALLOW);
     CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_DOWNLOAD_UNSIGNED_ACTIVEX, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_FALSE && pol == URLPOLICY_DISALLOW);
-    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, 2, NULL, 0, 0, 0) == E_INVALIDARG);
+    pol = 0xdeadbeef;
+    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, 2, NULL, 0, 0, 0) == S_OK && pol == 0xdeadbeef);
 
     /* IEnumString Next/Skip/Reset/Clone */
     IEnumString *en = NULL, *cl = NULL;

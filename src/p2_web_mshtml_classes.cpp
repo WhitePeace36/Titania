@@ -3132,8 +3132,8 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
         }
         HRESULT WINAPI IsDirty() override
         {
-            pthread_mutex_lock(&o_->mu_); bool d = o_->dirty_; pthread_mutex_unlock(&o_->mu_);
-            return d ? S_OK : S_FALSE;
+            /* Win11 26100: PersistentZoneIdentifier::IsDirty always returns S_OK */
+            return S_OK;
         }
         HRESULT WINAPI Load(const WCHAR *pszFileName, DWORD) override
         {
@@ -3713,6 +3713,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     std::vector<uint8_t> data_;
     size_t pos_ = 0;
     bool locked_ = false;
+    bool terminated_ = false;
     bool aborted_ = false;
     bool file_started_ = false;
     std::u16string last_url_;
@@ -3995,6 +3996,7 @@ public:
         if (!read_wstr(szUrl, url)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         last_url_ = url;
+        terminated_ = false;
         pthread_mutex_unlock(&mu_);
 
         if (kind_ == ProtoKind::DeCompFilter) {
@@ -4143,7 +4145,7 @@ public:
                 static const WCHAR kMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
                 pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
                 pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, kMime);
-                pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 0, nullptr);
+                pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 2 /* ERROR_FILE_NOT_FOUND */, nullptr);
             }
             return INET_E_RESOURCE_NOT_FOUND_m;
         }
@@ -4222,6 +4224,7 @@ public:
     {
         std::shared_ptr<IInternetProtocolSink_m> old;
         pthread_mutex_lock(&mu_);
+        terminated_ = true;
         old = std::move(filter_sink_);
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -4279,7 +4282,10 @@ public:
     }
     HRESULT WINAPI UnlockRequest() override
     {
-        pthread_mutex_lock(&mu_); locked_ = false; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        if (kind_ == ProtoKind::File && terminated_ && locked_) pos_ = 0;
+        locked_ = false;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 

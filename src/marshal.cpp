@@ -478,6 +478,7 @@ extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid)
 bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid);
 void tt_marshal_clear_registered_ps(long apt);
 extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
+extern HRESULT tt_urlmon_wrap_bsc_proxy(tt::IUnknown *itf, const GUID &iid, void **out);
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid);
 namespace {
 bool is_typelib_ps(const GUID &iid)
@@ -1068,6 +1069,10 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
             if (!px) { got->Release(); return E_OUTOFMEMORY; }
             *out = static_cast<IDispatchEx_m *>(px);
             return S_OK;
+        }
+        {
+            HRESULT bhr = ::tt_urlmon_wrap_bsc_proxy(itf, iid, out);
+            if (bhr != E_NOINTERFACE) return bhr;
         }
         if (is_typelib_ps(iid)) {
             long orpc_apt = (src_apt == kSyntheticHostStaApt) ? 0 : src_apt;

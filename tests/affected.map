@@ -5110,3 +5110,9 @@ src/stdctrls.cpp          ^wave_1305_edit_gdi_conformance\b
 src/menu.cpp              ^wave_1305_edit_gdi_conformance\b
 src/imm.cpp               ^wave_1305_edit_gdi_conformance\b
 src/user32_geom.cpp       ^wave_1305_edit_gdi_conformance\b
+
+# wave_1306_urlmon_closure: urlmon sec_mgr/misc/protocol Win11 26100 closure
+tests/wave_1306_urlmon_closure.c ^wave_1306_urlmon_closure\b
+src/urlmon.cpp            ^wave_1306_urlmon_closure\b
+src/p2_web_mshtml_classes.cpp ^wave_1306_urlmon_closure\b
+src/marshal.cpp           ^wave_1306_urlmon_closure\b
