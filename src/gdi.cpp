@@ -133,10 +133,16 @@ HGDIOBJ gdi_add(gdi_obj *o)
         uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
         o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
         if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
+            static uint32_t cached_pid = 0;
+            uint32_t pid = __atomic_load_n(&cached_pid, __ATOMIC_RELAXED);
+            if (__builtin_expect(!pid, 0)) {
+                pid = (uint32_t)getpid();
+                __atomic_store_n(&cached_pid, pid, __ATOMIC_RELAXED);
+            }
             gdi_handle_entry_ &e = shared[i];
             /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
             e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
-            e.ProcessId = o->stock ? 0 : (uint16_t)getpid();
+            e.ProcessId = o->stock ? 0 : (uint16_t)pid;
             e.LockCount = 0;
             e.Unique = unique;
             e.Type = (uint8_t)(ext & 0x1Fu);
@@ -191,7 +197,11 @@ void tt_gdi::destroy(gdi_obj *o)
          * until reuse); clear PEB->GdiSharedHandleTable immediately for all other GDI object types. */
         if (gdi_shared_entries && i < GDI_MAX_HANDLES && o->type != G_REGION) gdi_shared_entries[i] = {};
     }
-    if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); tt_win32u_gdi_obj_erase(o->handle); }
+    if (o->type == G_BRUSH) {
+        if (!dib_pal_brush_idx.empty()) dib_pal_brush_idx.erase(o->handle);
+        if (!brush_orig_hatch.empty()) brush_orig_hatch.erase(o->handle);
+        tt_win32u_gdi_obj_erase(o->handle);
+    }
     if (type_matches(G_DC, o->type)) {
         HDC hdc = (HDC)o->handle;
         tt_gdi_icm_mode_erase(hdc);
@@ -431,7 +441,7 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     else if (bpp == 16 || bpp == 32) { if (comp != 0 && comp != 3 && comp != 6) return false; }
     else return false;
     if (usage == 2 && (bpp != 1 || comp != 0)) return false;
-    long long ah = h < 0 ? -h : h;
+    long long ah = h < 0 ? -(long long)h : (long long)h;
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
     if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
         stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) return false;
@@ -947,7 +957,7 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
         d->compression = hdr.biCompression; d->size_image = hdr.biSizeImage; clr = hdr.biClrUsed;
     } else return false;
     if (w <= 0 || !h) return false;
-    long long ah = h < 0 ? -h : h;
+    long long ah = h < 0 ? -(long long)h : (long long)h;
     if (d->compression == 1 || d->compression == 2) {   /* BI_RLE8, BI_RLE4 */
         if (!allow_rle || h < 0 || !d->size_image || bpp != (d->compression == 1 ? 8u : 4u)) return false;
     } else {
@@ -1165,7 +1175,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
     if (!b) return 0;
-    long long H = h < 0 ? -h : h;
+    long long H = h < 0 ? -(long long)h : (long long)h;
     if (!n || start >= H) bits = nullptr;
     if (!bits && !bpp) {   /* describe the bitmap */
         if (core) { cw16[0] = (WORD)b->w; cw16[1] = (WORD)b->h; cw16[2] = 1; cw16[3] = (WORD)b->bpp; memcpy((uint8_t *)bi + 4, cw16, sizeof cw16); return 1; }

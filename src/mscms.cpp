@@ -17,6 +17,7 @@
 #include <math.h>
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <string>
@@ -251,9 +252,11 @@ struct IccTagEntry {
 struct ProfileObj {
     DWORD magic = PROFILE_MAGIC;
     DWORD access = PROFILE_READ_;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::string unix_path;
     bool dirty = false;
     std::vector<BYTE> data;
+    ~ProfileObj() { tt::kill_magic(magic); pthread_mutex_destroy(&mu); }
 };
 
 struct ColorSpaceModel {
@@ -280,14 +283,15 @@ struct TransformObj {
     DWORD intent = 0;
     ColorSpaceModel src;
     ColorSpaceModel dst;
+    ~TransformObj() { tt::kill_magic(magic); }
 };
 
 pthread_mutex_t g_cms_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<std::string, std::vector<std::string>> g_device_profiles; /* lowercase dev -> list of filenames */
 std::map<DWORD, std::string> g_standard_profiles;
 std::map<DWORD, std::string> g_registered_cmms;
-std::set<ProfileObj *> g_live_profiles;
-std::set<TransformObj *> g_live_transforms;
+std::unordered_map<HANDLE, std::shared_ptr<ProfileObj>> g_live_profiles;
+std::unordered_map<HANDLE, std::shared_ptr<TransformObj>> g_live_transforms;
 DWORD g_selected_cmm = CMM_WIN_DEFAULT_;
 
 DWORD current_selected_cmm()
@@ -296,18 +300,20 @@ DWORD current_selected_cmm()
     return g_selected_cmm;
 }
 
-HANDLE register_profile(ProfileObj *p)
+HANDLE register_profile(std::shared_ptr<ProfileObj> p)
 {
+    HANDLE h = (HANDLE)p.get();
     tt::ScopedLock lk(g_cms_lock);
-    g_live_profiles.insert(p);
-    return (HANDLE)p;
+    g_live_profiles.emplace(h, std::move(p));
+    return h;
 }
 
-HANDLE register_transform(TransformObj *t)
+HANDLE register_transform(std::shared_ptr<TransformObj> t)
 {
+    HANDLE h = (HANDLE)t.get();
     tt::ScopedLock lk(g_cms_lock);
-    g_live_transforms.insert(t);
-    return (HANDLE)t;
+    g_live_transforms.emplace(h, std::move(t));
+    return h;
 }
 
 inline uint32_t read_be32(const BYTE *p) { return tt_rd32_be(p); }
@@ -487,28 +493,22 @@ char *srgb_path(void)
     return strdup(p.c_str());
 }
 
-ProfileObj *get_profile_locked(HANDLE h)
-{
-    if (!h) return nullptr;
-    auto *p = (ProfileObj *)h;
-    if (!g_live_profiles.count(p)) return nullptr;
-    return p->magic == PROFILE_MAGIC ? p : nullptr;
-}
-
-ProfileObj *get_profile(HANDLE h)
+std::shared_ptr<ProfileObj> get_profile(HANDLE h)
 {
     if (!h) return nullptr;
     tt::ScopedLock lk(g_cms_lock);
-    return get_profile_locked(h);
+    auto it = g_live_profiles.find(h);
+    if (it == g_live_profiles.end() || !it->second || it->second->magic != PROFILE_MAGIC) return nullptr;
+    return it->second;
 }
 
-TransformObj *get_transform(HANDLE h)
+std::shared_ptr<TransformObj> get_transform(HANDLE h)
 {
     if (!h) return nullptr;
-    auto *t = (TransformObj *)h;
     tt::ScopedLock lk(g_cms_lock);
-    if (!g_live_transforms.count(t)) return nullptr;
-    return t->magic == TRANSFORM_MAGIC ? t : nullptr;
+    auto it = g_live_transforms.find(h);
+    if (it == g_live_transforms.end() || !it->second || it->second->magic != TRANSFORM_MAGIC) return nullptr;
+    return it->second;
 }
 
 bool parse_icc_header(const std::vector<BYTE> &data, PROFILEHEADER_ &hdr)
@@ -764,10 +764,12 @@ void parse_trc_tag(const std::vector<BYTE> &data, DWORD sig, double &gamma_out, 
     }
 }
 
-ColorSpaceModel build_model_from_profile(const ProfileObj *p)
+ColorSpaceModel build_model_from_profile(ProfileObj *p)
 {
     ColorSpaceModel m;
-    if (!p || p->data.size() < 128) return m;
+    if (!p) return m;
+    tt::ScopedLock plk(p->mu);
+    if (p->data.size() < 128) return m;
     PROFILEHEADER_ hdr;
     if (!parse_icc_header(p->data, hdr)) return m;
     m.data_space = hdr.phDataColorSpace ? hdr.phDataColorSpace : ICC_SPACE_RGB;
@@ -1287,19 +1289,17 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto *p = new (std::nothrow) ProfileObj();
+    std::shared_ptr<ProfileObj> p(new (std::nothrow) ProfileObj());
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = access ? access : PROFILE_READ_;
     if (pr->dwType == PROFILE_MEMBUFFER_) {
         if (pr->cbDataSize && !tt_mem_readable(pr->pProfileData, pr->cbDataSize)) {
-            delete p;
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
         p->data.assign((const BYTE *)pr->pProfileData, (const BYTE *)pr->pProfileData + pr->cbDataSize);
         if ((pr->cbDataSize > 0 || p->access == PROFILE_READ_) &&
             (p->data.size() < 128 || memcmp(p->data.data() + 36, "acsp", 4) != 0)) {
-            delete p;
             tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */);
             return nullptr;
         }
@@ -1332,16 +1332,14 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
                 if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
                     err = ERROR_PATH_NOT_FOUND;
             }
-            delete p;
             tt_set_last_error(err);
             return nullptr;
         }
     } else {
-        delete p;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    return register_profile(p);
+    return register_profile(std::move(p));
 }
 
 static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWORD share, DWORD create)
@@ -1363,20 +1361,28 @@ static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWOR
 static WINAPI BOOL tt_CloseColorProfile(HANDLE h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto *p = (ProfileObj *)h;
+    std::shared_ptr<ProfileObj> p;
     {
         tt::ScopedLock lk(g_cms_lock);
-        auto it = g_live_profiles.find(p);
-        if (it == g_live_profiles.end() || p->magic != PROFILE_MAGIC) {
+        auto it = g_live_profiles.find(h);
+        if (it == g_live_profiles.end() || !it->second || it->second->magic != PROFILE_MAGIC) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
+        p = std::move(it->second);
         g_live_profiles.erase(it);
     }
-    if (p->dirty && !p->unix_path.empty() && (p->access & PROFILE_READWRITE_))
-        write_file_raw(p->unix_path.c_str(), p->data);
-    tt::kill_magic(p->magic);
-    delete p;
+    std::vector<BYTE> flush_data;
+    std::string flush_path;
+    {
+        tt::ScopedLock plk(p->mu);
+        if (p->dirty && !p->unix_path.empty() && (p->access & PROFILE_READWRITE_)) {
+            flush_data = p->data;
+            flush_path = p->unix_path;
+            p->dirty = false;
+        }
+    }
+    if (!flush_path.empty()) write_file_raw(flush_path.c_str(), flush_data);
     return TRUE;
 }
 
@@ -1386,8 +1392,9 @@ static WINAPI BOOL tt_GetColorProfileFromHandle(HANDLE h, BYTE *buf, DWORD *size
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     DWORD n = (DWORD)p->data.size();
     if (!buf || *size < n) {
         *size = n;
@@ -1406,8 +1413,9 @@ static WINAPI BOOL tt_IsColorProfileValid(HANDLE h, BOOL *valid)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     *valid = (p->data.size() >= 132 && memcmp(p->data.data() + 36, "acsp", 4) == 0) ? TRUE : FALSE;
     return TRUE;
 }
@@ -1418,8 +1426,9 @@ static WINAPI BOOL tt_GetColorProfileHeader(HANDLE h, PROFILEHEADER_ *hdr)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     if (!parse_icc_header(p->data, *hdr)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
@@ -1433,12 +1442,13 @@ static WINAPI BOOL tt_SetColorProfileHeader(HANDLE h, const PROFILEHEADER_ *hdr)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!(p->access & PROFILE_READWRITE_)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
+    tt::ScopedLock plk(p->mu);
     write_icc_header(p->data, *hdr);
     p->dirty = true;
     return TRUE;
@@ -1450,8 +1460,9 @@ static WINAPI BOOL tt_GetCountColorProfileElements(HANDLE h, DWORD *count)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     std::vector<IccTagEntry> tags;
     if (!parse_icc_tags(p->data, tags)) {
         tt_set_last_error(ERROR_INVALID_DATA);
@@ -1467,8 +1478,9 @@ static WINAPI BOOL tt_GetColorProfileElementTag(HANDLE h, DWORD index, DWORD *ta
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     std::vector<IccTagEntry> tags;
     if (!parse_icc_tags(p->data, tags) || index > tags.size()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1484,8 +1496,9 @@ static WINAPI BOOL tt_IsColorProfileTagPresent(HANDLE h, DWORD tag, BOOL *presen
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     *present = find_icc_tag(p->data, tag, e) ? TRUE : FALSE;
     return TRUE;
@@ -1497,12 +1510,13 @@ static WINAPI BOOL tt_GetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ref && !tt_mem_writable(ref, sizeof(*ref))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     bool is_ref = false;
     if (!find_icc_tag(p->data, tag, e, &is_ref)) {
@@ -1540,7 +1554,7 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!(p->access & PROFILE_READWRITE_)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1548,6 +1562,7 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
     }
     DWORD n = *size;
     if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     std::vector<BYTE> bytes;
     if (find_icc_tag(p->data, tag, e)) {
@@ -1576,9 +1591,10 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
 
 static WINAPI BOOL tt_SetColorProfileElementSize(HANDLE h, DWORD tag, DWORD new_size)
 {
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!(p->access & PROFILE_READWRITE_)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     if (new_size == 0) {
         rebuild_icc_with_tag(p->data, tag, nullptr);
         p->dirty = true;
@@ -1597,9 +1613,10 @@ static WINAPI BOOL tt_SetColorProfileElementSize(HANDLE h, DWORD tag, DWORD new_
 
 static WINAPI BOOL tt_SetColorProfileElementReference(HANDLE h, DWORD new_tag, DWORD ref_tag)
 {
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!(p->access & PROFILE_READWRITE_)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     if (!rebuild_icc_with_tag(p->data, new_tag, nullptr, &ref_tag)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2243,7 +2260,7 @@ static WINAPI BOOL tt_WcsGpCanInstallOrUninstallProfiles(BOOL *can_install)
 static WINAPI BOOL tt_WcsCheckColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWORD cdt_in,
                                      DWORD cb_in, void *in_data, BYTE *result)
 {
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD bpc = wcs_cdt_bytes_per_channel(cdt_in);
     if (!bpc || !n_in_ch || n_in_ch > 8 || !in_data || !result) {
@@ -2279,7 +2296,7 @@ static WINAPI BOOL tt_WcsCheckColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWO
 static WINAPI BOOL tt_WcsTranslateColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWORD cdt_in, DWORD cb_in, void *in_data,
                                          DWORD n_out_ch, DWORD cdt_out, DWORD cb_out, void *out_data)
 {
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ibpc = wcs_cdt_bytes_per_channel(cdt_in), obpc = wcs_cdt_bytes_per_channel(cdt_out);
     if (!ibpc || !obpc || !n_in_ch || n_in_ch > 8 || !n_out_ch || n_out_ch > 8 || !in_data || !out_data) {
@@ -2337,19 +2354,19 @@ static WINAPI HANDLE tt_WcsCreateIccProfile(HANDLE wcs_profile, DWORD options)
 {
     (void)options;
     if (!wcs_profile) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    auto src = get_profile(wcs_profile);
+    if (!src) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     std::vector<BYTE> copied;
     {
-        tt::ScopedLock lk(g_cms_lock);
-        ProfileObj *src = get_profile_locked(wcs_profile);
-        if (!src) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        tt::ScopedLock plk(src->mu);
         copied = (src->data.size() >= 132 && memcmp(src->data.data() + 36, "acsp", 4) == 0)
                ? src->data : build_srgb_icc_profile();
     }
-    auto *p = new (std::nothrow) ProfileObj();
+    std::shared_ptr<ProfileObj> p(new (std::nothrow) ProfileObj());
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = PROFILE_READ_;
     p->data = std::move(copied);
-    return register_profile(p);
+    return register_profile(std::move(p));
 }
 
 /* ------------------------------------------------------------------ Profile Creation */
@@ -2438,16 +2455,16 @@ static WINAPI HANDLE tt_CreateColorTransformW(LOGCOLORSPACEW_ *lcs, HANDLE dest_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    ProfileObj *dp = get_profile(dest_profile);
+    auto dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (target_profile && !get_profile(target_profile)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    auto *t = new (std::nothrow) TransformObj();
+    std::shared_ptr<TransformObj> t(new (std::nothrow) TransformObj());
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = (DWORD)lcs->lcsIntent;
     t->src = build_model_from_lcs(lcs->lcsCSType, lcs->lcsEndpoints, lcs->lcsGammaRed, lcs->lcsGammaGreen, lcs->lcsGammaBlue);
-    t->dst = build_model_from_profile(dp);
-    return register_transform(t);
+    t->dst = build_model_from_profile(dp.get());
+    return register_transform(std::move(t));
 }
 
 static WINAPI HANDLE tt_CreateColorTransformA(LOGCOLORSPACEA_ *lcs, HANDLE dest_profile, HANDLE target_profile, DWORD flags)
@@ -2458,16 +2475,16 @@ static WINAPI HANDLE tt_CreateColorTransformA(LOGCOLORSPACEA_ *lcs, HANDLE dest_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    ProfileObj *dp = get_profile(dest_profile);
+    auto dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (target_profile && !get_profile(target_profile)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    auto *t = new (std::nothrow) TransformObj();
+    std::shared_ptr<TransformObj> t(new (std::nothrow) TransformObj());
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = (DWORD)lcs->lcsIntent;
     t->src = build_model_from_lcs(lcs->lcsCSType, lcs->lcsEndpoints, lcs->lcsGammaRed, lcs->lcsGammaGreen, lcs->lcsGammaBlue);
-    t->dst = build_model_from_profile(dp);
-    return register_transform(t);
+    t->dst = build_model_from_profile(dp.get());
+    return register_transform(std::move(t));
 }
 
 static WINAPI HANDLE tt_CreateMultiProfileTransform(HANDLE *profiles, DWORD nprofiles, DWORD *intents,
@@ -2482,37 +2499,38 @@ static WINAPI HANDLE tt_CreateMultiProfileTransform(HANDLE *profiles, DWORD npro
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    std::shared_ptr<ProfileObj> first, last;
     for (DWORD i = 0; i < nprofiles; i++) {
         if (!profiles[i]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        if (!get_profile(profiles[i])) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        auto p = get_profile(profiles[i]);
+        if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        if (i == 0) first = p;
+        if (i == nprofiles - 1) last = std::move(p);
     }
-    ProfileObj *first = get_profile(profiles[0]);
-    ProfileObj *last  = get_profile(profiles[nprofiles - 1]);
     if (!first || !last) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    auto *t = new (std::nothrow) TransformObj();
+    std::shared_ptr<TransformObj> t(new (std::nothrow) TransformObj());
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = intents[0];
-    t->src = build_model_from_profile(first);
-    t->dst = build_model_from_profile(last);
-    return register_transform(t);
+    t->src = build_model_from_profile(first.get());
+    t->dst = build_model_from_profile(last.get());
+    return register_transform(std::move(t));
 }
 
 static WINAPI BOOL tt_DeleteColorTransform(HANDLE h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto *t = (TransformObj *)h;
+    std::shared_ptr<TransformObj> t;
     {
         tt::ScopedLock lk(g_cms_lock);
-        auto it = g_live_transforms.find(t);
-        if (it == g_live_transforms.end() || t->magic != TRANSFORM_MAGIC) {
+        auto it = g_live_transforms.find(h);
+        if (it == g_live_transforms.end() || !it->second || it->second->magic != TRANSFORM_MAGIC) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
+        t = std::move(it->second);
         g_live_transforms.erase(it);
     }
-    tt::kill_magic(t->magic);
-    delete t;
     return TRUE;
 }
 
@@ -2529,7 +2547,7 @@ static WINAPI BOOL tt_TranslateColors(HANDLE h, COLOR_ *in_colors, DWORD ncolors
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     for (DWORD i = 0; i < ncolors; i++) {
         double xyz[3];
@@ -2549,7 +2567,7 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
     }
     DWORD ibpp = bm_bytes_per_pixel(in_fmt), obpp = bm_bytes_per_pixel(out_fmt);
     if (!ibpp || !obpp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (bm_color_space(in_fmt) != t->src.data_space || bm_color_space(out_fmt) != t->dst.data_space) {
         tt_set_last_error(2021 /* ERROR_TRANSFORM_NOT_SUPPORTED */);
@@ -2604,7 +2622,7 @@ static WINAPI BOOL tt_CheckColors(HANDLE h, COLOR_ *in_colors, DWORD ncolors, DW
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     for (DWORD i = 0; i < ncolors; i++) {
         double xyz[3], rgb[3];
@@ -2618,7 +2636,7 @@ static WINAPI BOOL tt_CheckColors(HANDLE h, COLOR_ *in_colors, DWORD ncolors, DW
 static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DWORD width, DWORD height,
                                       DWORD stride, BYTE *result, PBMCALLBACKFN_ cb, LPARAM cb_data)
 {
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!src_bits || !result || !width || !height) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ibpp = bm_bytes_per_pixel(in_fmt);
@@ -2660,7 +2678,7 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
 
 static WINAPI DWORD tt_GetCMMInfo(HANDLE h, DWORD info)
 {
-    TransformObj *t = get_transform(h);
+    auto t = get_transform(h);
     if (!t) { tt_set_last_error(h ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER); return 0; }
     switch (info) {
     case CMM_IDENT_:          return t->cmm_id;
@@ -2727,8 +2745,9 @@ static WINAPI BOOL tt_GetNamedProfileInfo(HANDLE h, NAMED_PROFILE_INFO_ *info)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
         tt_set_last_error(ERROR_INVALID_DATA);
@@ -2749,7 +2768,7 @@ typedef char COLOR_NAME_32_[32];
 static WINAPI BOOL tt_ConvertColorNameToIndex(HANDLE h, COLOR_NAME_32_ *names, DWORD *indices, DWORD count)
 {
     if (!h || !names || !indices) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (count && ((uint64_t)count > (uint64_t)SIZE_MAX / 32 ||
                   (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(DWORD) ||
@@ -2758,6 +2777,7 @@ static WINAPI BOOL tt_ConvertColorNameToIndex(HANDLE h, COLOR_NAME_32_ *names, D
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
         tt_set_last_error(ERROR_INVALID_DATA);
@@ -2783,7 +2803,7 @@ static WINAPI BOOL tt_ConvertColorNameToIndex(HANDLE h, COLOR_NAME_32_ *names, D
 static WINAPI BOOL tt_ConvertIndexToColorName(HANDLE h, DWORD *indices, COLOR_NAME_32_ *names, DWORD count)
 {
     if (!h || !indices || !names) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (count && ((uint64_t)count > (uint64_t)SIZE_MAX / 32 ||
                   (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(DWORD) ||
@@ -2792,6 +2812,7 @@ static WINAPI BOOL tt_ConvertIndexToColorName(HANDLE h, DWORD *indices, COLOR_NA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
         tt_set_last_error(ERROR_INVALID_DATA);
@@ -2819,7 +2840,7 @@ static WINAPI BOOL tt_GetPS2ColorRenderingIntent(HANDLE h, DWORD intent, BYTE *b
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     static const char *const names[4] = { "Perceptual", "RelativeColorimetric", "Saturation", "AbsoluteColorimetric" };
     const char *s = names[intent < 4 ? intent : 0];
@@ -2838,7 +2859,7 @@ static WINAPI BOOL tt_GetPS2ColorSpaceArray(HANDLE h, DWORD intent, DWORD csa_ty
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (binary && !tt_mem_writable(binary, sizeof(*binary))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2861,7 +2882,7 @@ static WINAPI BOOL tt_GetPS2ColorRenderingDictionary(HANDLE h, DWORD intent, BYT
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    ProfileObj *p = get_profile(h);
+    auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (binary && !tt_mem_writable(binary, sizeof(*binary))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);

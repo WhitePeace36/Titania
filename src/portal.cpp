@@ -10,6 +10,7 @@
  */
 #include "portal.h"
 #include "dbus_dl.h"
+#include "util/file_url.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <type_traits>
@@ -67,17 +68,8 @@ void append_filter(DBusMessageIter_ *into, const tt_portal_filter &f)
 
 std::string uri_to_path(const char *uri)
 {
-    if (strncmp(uri, "file://", 7)) return "";
-    const char *p = uri + 7;
-    if (*p != '/') { p = strchr(p, '/'); if (!p) return ""; }   /* file://host/path */
     std::string out;
-    for (; *p; p++) {
-        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
-            char hex[3] = { p[1], p[2], 0 };
-            out.push_back((char)strtol(hex, nullptr, 16));
-            p += 2;
-        } else out.push_back(*p);
-    }
+    if (!uri || !tt_posix_file_uri_to_path(uri, out)) return "";
     return out;
 }
 

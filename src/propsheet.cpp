@@ -24,7 +24,8 @@
  */
 #include "ui.h"
 #include <algorithm>
-#include <unordered_set>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 using namespace tt_ui;
@@ -74,17 +75,18 @@ struct page {
     std::string title_a;
     std::u16string title, header_title, header_sub;
     PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp.data(); }
+    ~page() { tt::kill_magic(magic); }
 };
 pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<void *> g_pages;
+std::unordered_map<void *, std::shared_ptr<page>> g_pages;
 
-page *page_of(void *h)
+std::shared_ptr<page> page_of(void *h)
 {
     if (!h) return nullptr;
     tt::ScopedLock l(g_pages_lock);
-    if (g_pages.find(h) == g_pages.end()) return nullptr;
-    page *p = (page *)h;
-    return p->magic == PAGE_MAGIC ? p : nullptr;
+    auto it = g_pages.find(h);
+    if (it == g_pages.end() || !it->second || it->second->magic != PAGE_MAGIC) return nullptr;
+    return it->second;
 }
 
 std::u16string res_string(HINSTANCE inst, const void *s, bool ansi)
@@ -98,63 +100,121 @@ std::u16string res_string(HINSTANCE inst, const void *s, bool ansi)
     return text_in(s, ansi);
 }
 
-/* the size of an in-memory dialog template (DLGTEMPLATE or DLGTEMPLATEEX) */
-const WORD *skip_sz(const WORD *p) { if (*p == 0xFFFF) return p + 2; while (*p) p++; return p + 1; }
-size_t template_size(const BYTE *t)
+/* bounded, fault-safe sizing of an in-memory dialog template (DLGTEMPLATE or DLGTEMPLATEEX) */
+constexpr size_t MAX_TEMPLATE_BYTES_ = 1u << 20;
+bool skip_sz(const BYTE *t, size_t off, size_t limit, size_t *out_off)
 {
-    const WORD *w = (const WORD *)t;
-    bool ex = w[0] == 1 && w[1] == 0xFFFF;
-    DWORD style = ex ? *(const DWORD *)(t + 12) : *(const DWORD *)t;
-    int n = ex ? w[8] : w[4];
-    const WORD *p = (const WORD *)(t + (ex ? 26 : 18));
-    p = skip_sz(p); p = skip_sz(p); p = skip_sz(p);   /* menu, class, title */
-    if (style & 0x48 /* DS_SETFONT | DS_SHELLFONT */) { p += ex ? 3 : 1; p = skip_sz(p); }
-    for (int i = 0; i < n; i++) {
-        p = (const WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
-        p = (const WORD *)((const BYTE *)p + (ex ? 24 : 18));
-        p = skip_sz(p); p = skip_sz(p);   /* class, title */
-        WORD extra = *p++;
-        p = (const WORD *)((const BYTE *)p + extra);
+    if (off > limit || limit - off < 2 || !tt_mem_readable(t + off, 2)) return false;
+    WORD w = 0;
+    memcpy(&w, t + off, 2);
+    if (w == 0xFFFF) {
+        if (limit - off < 4 || !tt_mem_readable(t + off, 4)) return false;
+        *out_off = off + 4;
+        return true;
     }
-    return (size_t)((const BYTE *)p - t);
+    while (w != 0) {
+        off += 2;
+        if (off > limit || limit - off < 2 || !tt_mem_readable(t + off, 2)) return false;
+        memcpy(&w, t + off, 2);
+    }
+    *out_off = off + 2;
+    return true;
 }
-void template_dims(const BYTE *t, int *cx, int *cy)
+size_t template_size(const BYTE *t, size_t limit = MAX_TEMPLATE_BYTES_)
 {
-    const WORD *w = (const WORD *)t;
-    bool ex = w[0] == 1 && w[1] == 0xFFFF;
-    const short *dim = (const short *)(t + (ex ? 22 : 14));
+    if (!t || limit < 18 || !tt_mem_readable(t, 4)) return 0;
+    WORD w0 = 0, w1 = 0;
+    memcpy(&w0, t, 2); memcpy(&w1, t + 2, 2);
+    bool ex = (w0 == 1 && w1 == 0xFFFF);
+    size_t hdr_sz = ex ? 26u : 18u;
+    if (limit < hdr_sz || !tt_mem_readable(t, hdr_sz)) return 0;
+    DWORD style = 0;
+    WORD n = 0;
+    memcpy(&style, t + (ex ? 12 : 0), sizeof style);
+    memcpy(&n, t + (ex ? 16 : 8), sizeof n);
+    size_t off = hdr_sz;
+    if (!skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off)) return 0;
+    if (style & 0x48 /* DS_SETFONT | DS_SHELLFONT */) {
+        size_t fsz = ex ? 6u : 2u;
+        if (off > limit || limit - off < fsz || !tt_mem_readable(t + off, fsz)) return 0;
+        off += fsz;
+        if (!skip_sz(t, off, limit, &off)) return 0;
+    }
+    size_t item_hdr = ex ? 24u : 18u;
+    for (int i = 0; i < (int)n; i++) {
+        size_t aligned = (size_t)((((ULONG_PTR)(t + off) + 3u) & ~(ULONG_PTR)3u) - (ULONG_PTR)t);
+        if (aligned < off || aligned > limit || limit - aligned < item_hdr || !tt_mem_readable(t + aligned, item_hdr)) return 0;
+        off = aligned + item_hdr;
+        if (!skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off)) return 0;
+        if (off > limit || limit - off < 2 || !tt_mem_readable(t + off, 2)) return 0;
+        WORD extra = 0;
+        memcpy(&extra, t + off, 2);
+        off += 2;
+        if (off > limit || limit - off < extra || (extra && !tt_mem_readable(t + off, extra))) return 0;
+        off += extra;
+    }
+    return off;
+}
+void template_dims(const BYTE *t, int *cx, int *cy, size_t limit = MAX_TEMPLATE_BYTES_)
+{
+    *cx = 0; *cy = 0;
+    if (!t || limit < 18 || !tt_mem_readable(t, 4)) return;
+    WORD w0 = 0, w1 = 0;
+    memcpy(&w0, t, 2); memcpy(&w1, t + 2, 2);
+    bool ex = (w0 == 1 && w1 == 0xFFFF);
+    size_t hdr_sz = ex ? 26u : 18u;
+    if (limit < hdr_sz || !tt_mem_readable(t, hdr_sz)) return;
+    short dim[2] = {};
+    memcpy(dim, t + (ex ? 22 : 14), sizeof dim);
     *cx = dim[0]; *cy = dim[1];
 }
-std::u16string template_caption(const BYTE *t)
+std::u16string template_caption(const BYTE *t, size_t limit = MAX_TEMPLATE_BYTES_)
 {
-    const WORD *w = (const WORD *)t;
-    bool ex = w[0] == 1 && w[1] == 0xFFFF;
-    const WORD *p = (const WORD *)(t + (ex ? 26 : 18));
-    p = skip_sz(p); p = skip_sz(p);
-    return std::u16string((const char16_t *)p);
+    if (!t || limit < 18 || !tt_mem_readable(t, 4)) return u"";
+    WORD w0 = 0, w1 = 0;
+    memcpy(&w0, t, 2); memcpy(&w1, t + 2, 2);
+    bool ex = (w0 == 1 && w1 == 0xFFFF);
+    size_t off = ex ? 26u : 18u;
+    if (limit < off || !tt_mem_readable(t, off)) return u"";
+    if (!skip_sz(t, off, limit, &off) || !skip_sz(t, off, limit, &off)) return u"";
+    std::u16string out;
+    while (off + 2 <= limit && tt_mem_readable(t + off, 2)) {
+        WORD ch = 0;
+        memcpy(&ch, t + off, 2);
+        if (!ch) break;
+        out.push_back((char16_t)ch);
+        off += 2;
+    }
+    return out;
 }
 /* the page's template */
-const BYTE *page_template(page *pg)
+const BYTE *page_template(page *pg, size_t *limit_out = nullptr)
 {
     PROPSHEETPAGE_ *p = pg->p();
+    if (limit_out) *limit_out = MAX_TEMPLATE_BYTES_;
     if (p->dwFlags & PSP_DLGINDIRECT) return (const BYTE *)p->pszTemplate;
     UI("kernel32", FindResourceW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *, const WCHAR *));
     UI("kernel32", FindResourceA, HANDLE (WINAPI *)(HINSTANCE, const char *, const char *));
     UI("kernel32", LoadResource, HANDLE (WINAPI *)(HINSTANCE, HANDLE));
     UI("kernel32", LockResource, void *(WINAPI *)(HANDLE));
+    UI("kernel32", SizeofResource, DWORD (WINAPI *)(HINSTANCE, HANDLE));
     HANDLE r = pg->ansi && (ULONG_PTR)p->pszTemplate >= 0x10000 ? FindResourceA_(p->hInstance, (const char *)p->pszTemplate, (const char *)(ULONG_PTR)5)
                                                                : FindResourceW_(p->hInstance, (const WCHAR *)p->pszTemplate, (const WCHAR *)(ULONG_PTR)5 /* RT_DIALOG */);
     if (!r) return nullptr;
+    if (limit_out && SizeofResource_) {
+        DWORD rsz = SizeofResource_(p->hInstance, r);
+        if (rsz) *limit_out = std::min<size_t>(rsz, MAX_TEMPLATE_BYTES_);
+    }
     HANDLE g = LoadResource_(p->hInstance, r);
     return g ? (const BYTE *)LockResource_(g) : nullptr;
 }
 
 static constexpr size_t PSP_V1_SIZE_ = offsetof(PROPSHEETPAGE_, pszHeaderTitle);
-page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
+std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
 {
     if (!src || !tt_mem_readable(src, sizeof(DWORD))) return nullptr;
     if (src->dwSize < PSP_V1_SIZE_ || src->dwSize > 65536 || !tt_mem_readable(src, src->dwSize)) return nullptr;
-    page *pg = new (std::nothrow) page();
+    std::shared_ptr<page> pg(new (std::nothrow) page());
     if (!pg) return nullptr;
     pg->ansi = ansi;
     pg->psp.assign((const BYTE *)src, (const BYTE *)src + src->dwSize);
@@ -178,39 +238,41 @@ page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if ((p->dwFlags & PSP_USECALLBACK) && src->dwSize > PSP_V1_SIZE_ && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
     {
         tt::ScopedLock l(g_pages_lock);
-        g_pages.insert(pg);
+        g_pages.emplace(pg.get(), pg);
     }
     return pg;
 }
 void destroy_page(page *pg);
 /* Accept either an HPROPSHEETPAGE or a raw PROPSHEETPAGE[AW]* (Windows legacy compat) */
-page *resolve_page_handle(void *h, bool sheet_ansi)
+std::shared_ptr<page> resolve_page_handle(void *h, bool sheet_ansi)
 {
-    if (page *pg = page_of(h)) return pg;
+    if (auto pg = page_of(h)) return pg;
     if (!h || !tt_mem_readable(h, PSP_V1_SIZE_)) return nullptr;
     DWORD sz = 0;
     memcpy(&sz, h, sizeof sz);
     if (sz < PSP_V1_SIZE_ || sz > 4096 || !tt_mem_readable(h, sz)) return nullptr;
-    page *pg = create_page((const PROPSHEETPAGE_ *)h, sheet_ansi);
+    auto pg = create_page((const PROPSHEETPAGE_ *)h, sheet_ansi);
     if (!pg) return nullptr;
-    if (!page_template(pg)) { destroy_page(pg); return nullptr; }
+    if (!page_template(pg.get())) { destroy_page(pg.get()); return nullptr; }
     return pg;
 }
 void destroy_page(page *pg)
 {
     if (!pg) return;
+    std::shared_ptr<page> held;
     {
         tt::ScopedLock l(g_pages_lock);
-        if (g_pages.erase(pg) == 0) return;
+        auto it = g_pages.find(pg);
+        if (it == g_pages.end()) return;
+        held = std::move(it->second);
+        g_pages.erase(it);
     }
-    PROPSHEETPAGE_ *p = pg->p();
+    PROPSHEETPAGE_ *p = held->p();
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_RELEASE, p);
-    if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)--;
-    tt::kill_magic(pg->magic);
-    delete pg;
+    if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)--;
 }
 
-struct sheet_page { page *pg; HWND hwnd = nullptr; bool own = true; };
+struct sheet_page { std::shared_ptr<page> pg; HWND hwnd = nullptr; bool own = true; };
 struct sheet {
     HWND hwnd = nullptr, parent = nullptr, tab = nullptr;
     PROPSHEETHEADER_ h = {};
@@ -252,9 +314,10 @@ SIZE max_page_size(sheet *s)
 {
     int cx = 0, cy = 0;
     for (sheet_page &sp : s->pages) {
-        const BYTE *t = page_template(sp.pg);
+        size_t lim = MAX_TEMPLATE_BYTES_;
+        const BYTE *t = page_template(sp.pg.get(), &lim);
         if (!t) continue;
-        int w, h; template_dims(t, &w, &h);
+        int w, h; template_dims(t, &w, &h, lim);
         cx = std::max(cx, w); cy = std::max(cy, h);
     }
     if (!cx) { cx = s->wizard ? 317 : 212; cy = s->wizard ? 143 : 188; }   /* the system's default sizes */
@@ -267,8 +330,8 @@ SIZE max_page_size(sheet *s)
    sheet twice, so a first-match lookup would hit the other copy */
 int bare_slot(sheet *s, page *pg, int i)
 {
-    if (i >= 0 && i < (int)s->pages.size() && s->pages[(size_t)i].pg == pg && !s->pages[(size_t)i].hwnd) return i;
-    for (size_t j = 0; j < s->pages.size(); j++) if (s->pages[j].pg == pg && !s->pages[j].hwnd) return (int)j;
+    if (i >= 0 && i < (int)s->pages.size() && s->pages[(size_t)i].pg.get() == pg && !s->pages[(size_t)i].hwnd) return i;
+    for (size_t j = 0; j < s->pages.size(); j++) if (s->pages[j].pg.get() == pg && !s->pages[j].hwnd) return (int)j;
     return -1;
 }
 
@@ -277,11 +340,14 @@ int bare_slot(sheet *s, page *pg, int i)
 HWND create_page_window(sheet *s, int i)
 {
     if (s->pages[(size_t)i].hwnd) return s->pages[(size_t)i].hwnd;
-    page *pg = s->pages[(size_t)i].pg;
-    const BYTE *t = page_template(pg);
+    std::shared_ptr<page> pg_ref = s->pages[(size_t)i].pg;
+    page *pg = pg_ref.get();
+    size_t lim = MAX_TEMPLATE_BYTES_;
+    const BYTE *t = page_template(pg, &lim);
     if (!t || creating(s, pg)) return nullptr;
     PROPSHEETPAGE_ *p = pg->p();
-    size_t n = template_size(t);
+    size_t n = template_size(t, lim);
+    if (!n) return nullptr;
     std::vector<BYTE> copy(t, t + n);
     const WORD *w = (const WORD *)copy.data();
     bool ex = w[0] == 1 && w[1] == 0xFFFF;
@@ -347,7 +413,8 @@ bool show_page(sheet *s, int i)
 {
     if (i < 0 || i >= (int)s->pages.size()) return false;
     if (i == s->active && s->pages[(size_t)i].hwnd) return true;
-    page *pg = s->pages[(size_t)i].pg;
+    std::shared_ptr<page> pg_ref = s->pages[(size_t)i].pg;
+    page *pg = pg_ref.get();
     HWND h = create_page_window(s, i);
     if (!h || (i = page_index(s, pg)) < 0) return false;
     if (s->active >= 0 && s->active < (int)s->pages.size() && s->active != i) show(s->pages[(size_t)s->active].hwnd, false);
@@ -365,7 +432,8 @@ void remove_page(sheet *s, int i);
 bool set_cur_sel(sheet *s, int i, bool notify_kill)
 {
     if (i < 0 || i >= (int)s->pages.size()) return false;
-    page *pg = s->pages[(size_t)i].pg;   /* indices go stale across notifications: track the page itself */
+    std::shared_ptr<page> pg_ref = s->pages[(size_t)i].pg;   /* indices go stale across notifications: track the page itself */
+    page *pg = pg_ref.get();
     if (notify_kill && s->active >= 0 && s->active != i && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return false;
     for (int guard = 0; guard < 64; guard++) {
         if ((i = page_index(s, pg)) < 0 || creating(s, pg)) return false;   /* asked from the page's own creation */
@@ -381,14 +449,14 @@ bool set_cur_sel(sheet *s, int i, bool notify_kill)
             int dir = i >= s->active ? 1 : -1;
             i += dir;
             if (!s->wizard || i < 0 || i >= (int)s->pages.size()) return false;
-            pg = s->pages[(size_t)i].pg;
+            pg_ref = s->pages[(size_t)i].pg; pg = pg_ref.get();
             continue;
         }
         int found = -1;   /* a page's resource id */
         for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) found = (int)k;
         if (found < 0 || found == i) break;
         i = found;
-        pg = s->pages[(size_t)i].pg;
+        pg_ref = s->pages[(size_t)i].pg; pg = pg_ref.get();
     }
     show_page(s, i);
     return true;
@@ -491,15 +559,15 @@ void press(sheet *s, int btn)
     }
 }
 
-int page_index(sheet *s, page *pg) { for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg == pg) return (int)i; return -1; }
+int page_index(sheet *s, page *pg) { for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg.get() == pg) return (int)i; return -1; }
 int hwnd_index(sheet *s, HWND h) { for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].hwnd == h && h) return (int)i; return -1; }
 
 void add_tab(sheet *s, int at)
 {
     if (!s->tab) return;
-    page *pg = s->pages[(size_t)at].pg;
+    page *pg = s->pages[(size_t)at].pg.get();
     std::u16string t = pg->title;
-    if (t.empty()) { const BYTE *tp = page_template(pg); if (tp) t = template_caption(tp); }
+    if (t.empty()) { size_t lim = MAX_TEMPLATE_BYTES_; const BYTE *tp = page_template(pg, &lim); if (tp) t = template_caption(tp, lim); }
     TCITEM_ ti = {}; ti.mask = 1 /* TCIF_TEXT */; ti.pszText = (void *)t.c_str();
     send(s->tab, 0x133E /* TCM_INSERTITEMW */, (WPARAM)at, (LPARAM)&ti);
 }
@@ -507,9 +575,10 @@ void remove_page(sheet *s, int i)
 {
     if (i < 0 || i >= (int)s->pages.size()) return;
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    page *pg = s->pages[(size_t)i].pg;
+    std::shared_ptr<page> pg_ref = s->pages[(size_t)i].pg;
+    page *pg = pg_ref.get();
     if (i == s->active && s->pages.size() > 1) set_cur_sel(s, i + 1 < (int)s->pages.size() ? i + 1 : i - 1, false);
-    if (i >= (int)s->pages.size() || s->pages[(size_t)i].pg != pg) i = page_index(s, pg);   /* slots shifted */
+    if (i >= (int)s->pages.size() || s->pages[(size_t)i].pg.get() != pg) i = page_index(s, pg);   /* slots shifted */
     if (i < 0) return;   /* the program removed it while the sheet switched away */
     sheet_page sp = s->pages[(size_t)i];
     s->pages.erase(s->pages.begin() + i);   /* out of the sheet before the page's WM_DESTROY runs program code */
@@ -519,7 +588,7 @@ void remove_page(sheet *s, int i)
     if (s->active >= 0 && s->tab) send(s->tab, 0x130C, (WPARAM)s->active, 0);
     if (s->pages.empty() && !s->modeless) s->ended = true;
     if (sp.hwnd) DestroyWindow_(sp.hwnd);
-    if (sp.own && page_index(s, sp.pg) < 0) destroy_page(sp.pg);   /* a duplicate slot still uses it */
+    if (sp.own && page_index(s, sp.pg.get()) < 0) destroy_page(sp.pg.get());   /* a duplicate slot still uses it */
 }
 
 void layout(sheet *s)
@@ -589,7 +658,7 @@ void layout(sheet *s)
 void paint_header(sheet *s, HDC dc)
 {
     if (!s->wizard97 || !s->header_h || s->active < 0) return;
-    page *pg = s->pages[(size_t)s->active].pg;
+    page *pg = s->pages[(size_t)s->active].pg.get();
     if (pg->p()->dwFlags & PSP_HIDEHEADER) return;
     gdi g(dc);
     RECT c; client_rect(s->hwnd, &c);
@@ -702,14 +771,15 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         pages.swap(s->pages);   /* empty before PSPCB_RELEASE callbacks run */
         s->active = -1;
         s->dead = true;   /* sheet_proc frees a modeless sheet once no frame uses it */
-        for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg);
+        for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg.get());
         return FALSE;
     }
     }
     if (!s || m < 0x0400 + 101 || m > 0x0400 + 140) return FALSE;
     switch (m) {
     case 0x0400 + 101: {   /* PSM_SETCURSEL: page handle if valid, else index */
-        int i = lp ? page_index(s, page_of((void *)lp)) : -1;
+        auto p = lp ? page_of((void *)lp) : nullptr;
+        int i = p ? page_index(s, p.get()) : -1;
         if (i < 0) i = (int)wp;
         return result(set_cur_sel(s, i, true));
     }
@@ -718,26 +788,27 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         return result(FALSE);
     }
     case 0x0400 + 102: {   /* PSM_REMOVEPAGE: index, or the page handle */
-        int i = lp ? page_index(s, page_of((void *)lp)) : (int)wp;
+        auto p = lp ? page_of((void *)lp) : nullptr;
+        int i = lp ? page_index(s, p.get()) : (int)wp;
         remove_page(s, i);
         return result(0);
     }
     case 0x0400 + 103: case 0x0400 + 119: {   /* PSM_ADDPAGE, PSM_INSERTPAGE (wParam index or page to insert after) */
         bool caller_hpsp = (page_of((void *)lp) != nullptr);
-        page *pg = resolve_page_handle((void *)lp, s->ansi);
+        auto pg = resolve_page_handle((void *)lp, s->ansi);
         if (!pg) return result(FALSE);
         int at = (int)s->pages.size();
         if (m == 0x0400 + 119) {
             if (wp < 0x10000) at = std::min((int)wp, (int)s->pages.size());
-            else { int k = page_index(s, page_of((void *)wp)); if (k < 0) { if (!caller_hpsp) destroy_page(pg); return result(FALSE); } at = k + 1; }
+            else { auto wp_pg = page_of((void *)wp); int k = page_index(s, wp_pg.get()); if (k < 0) { if (!caller_hpsp) destroy_page(pg.get()); return result(FALSE); } at = k + 1; }
         }
         s->pages.insert(s->pages.begin() + at, sheet_page{ pg, nullptr, true });
         if (s->active >= at) s->active++;
         add_tab(s, at);   /* the sheet is consistent before the page's creation runs program code */
         if ((pg->p()->dwFlags & 0x0400 /* PSP_PREMATURE */) && !create_page_window(s, at)) {
-            int k = bare_slot(s, pg, at);   /* the failed slot, not a duplicate that has its window */
+            int k = bare_slot(s, pg.get(), at);   /* the failed slot, not a duplicate that has its window */
             /* k < 0: the program removed it meanwhile, which already destroyed it (pg may be a new page by now) */
-            if (k >= 0) { s->pages[(size_t)k].own = false; remove_page(s, k); if (!caller_hpsp) destroy_page(pg); }
+            if (k >= 0) { s->pages[(size_t)k].own = false; remove_page(s, k); if (!caller_hpsp) destroy_page(pg.get()); }
             return result(FALSE);
         }
         if (s->active < 0 && !s->pages.empty()) set_cur_sel(s, 0, false);
@@ -822,8 +893,8 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 129: return result(hwnd_index(s, (HWND)wp));   /* PSM_HWNDTOINDEX */
     case 0x0400 + 130: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)s->pages[wp].hwnd : 0);   /* PSM_INDEXTOHWND */
-    case 0x0400 + 131: return result(page_index(s, page_of((void *)lp)));   /* PSM_PAGETOINDEX */
-    case 0x0400 + 132: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)s->pages[wp].pg : 0);   /* PSM_INDEXTOPAGE */
+    case 0x0400 + 131: { auto p = page_of((void *)lp); return result(page_index(s, p.get())); }   /* PSM_PAGETOINDEX */
+    case 0x0400 + 132: return result((int)wp >= 0 && wp < s->pages.size() ? (LRESULT)s->pages[wp].pg.get() : 0);   /* PSM_INDEXTOPAGE */
     case 0x0400 + 133: {   /* PSM_IDTOINDEX */
         for (size_t k = 0; k < s->pages.size(); k++) if ((LPARAM)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == lp) return result((LRESULT)k);
         return result(-1);
@@ -897,16 +968,20 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (s->flags & PSH_PROPSHEETPAGE) {
         const BYTE *p = (const BYTE *)hdr->ppsp;
         for (UINT i = 0; p && i < hdr->nPages; i++) {
+            if (!tt_mem_readable(p, sizeof(DWORD))) break;
+            DWORD sz = 0; memcpy(&sz, p, sizeof sz);
+            if (sz < PSP_V1_SIZE_ || sz > 65536) break;
             const PROPSHEETPAGE_ *psp = (const PROPSHEETPAGE_ *)p;
-            page *pg = create_page(psp, ansi);
-            if (pg) s->pages.push_back(sheet_page{ pg, nullptr, true });
-            p += psp->dwSize;
+            auto pg = create_page(psp, ansi);
+            if (pg) s->pages.push_back(sheet_page{ std::move(pg), nullptr, true });
+            p += sz;
         }
     } else {
         void *const *ph = (void *const *)hdr->ppsp;
         for (UINT i = 0; ph && i < hdr->nPages; i++) {
-            page *pg = resolve_page_handle(ph[i], ansi);
-            if (pg) s->pages.push_back(sheet_page{ pg, nullptr, true });
+            if (!tt_mem_readable(ph + i, sizeof(void *))) break;
+            auto pg = resolve_page_handle(ph[i], ansi);
+            if (pg) s->pages.push_back(sheet_page{ std::move(pg), nullptr, true });
         }
     }
     if (s->flags & PSH_USEPSTARTPAGE) {
@@ -959,7 +1034,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         if (owner) enable(owner, true);
         std::vector<sheet_page> pages;
         pages.swap(s->pages);
-        for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg);
+        for (sheet_page &sp : pages) if (sp.own) destroy_page(sp.pg.get());
         if (s->header_bmp && !(s->flags & PSH_USEHBMHEADER)) {   /* no WM_NCDESTROY freed the loaded bitmap */
             UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
             DeleteObject_(s->header_bmp);
@@ -997,9 +1072,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
 
 }   // namespace
 
-static WINAPI void *tt_CreatePropertySheetPageW(const void *psp) { return create_page((const PROPSHEETPAGE_ *)psp, false); }
-static WINAPI void *tt_CreatePropertySheetPageA(const void *psp) { return create_page((const PROPSHEETPAGE_ *)psp, true); }
-static WINAPI BOOL tt_DestroyPropertySheetPage(void *h) { page *pg = page_of(h); if (!pg) return FALSE; destroy_page(pg); return TRUE; }
+static WINAPI void *tt_CreatePropertySheetPageW(const void *psp) { auto pg = create_page((const PROPSHEETPAGE_ *)psp, false); return pg ? pg.get() : nullptr; }
+static WINAPI void *tt_CreatePropertySheetPageA(const void *psp) { auto pg = create_page((const PROPSHEETPAGE_ *)psp, true); return pg ? pg.get() : nullptr; }
+static WINAPI BOOL tt_DestroyPropertySheetPage(void *h) { auto pg = page_of(h); if (!pg) return FALSE; destroy_page(pg.get()); return TRUE; }
 static WINAPI INT_PTR tt_PropertySheetW(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, false); }
 static WINAPI INT_PTR tt_PropertySheetA(const void *h) { return property_sheet((const PROPSHEETHEADER_ *)h, true); }
 

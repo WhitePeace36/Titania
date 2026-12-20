@@ -386,13 +386,16 @@ std::vector<eudc_link_entry> g_eudc_links;
 std::unordered_map<std::u16string, ULONG> g_eudc_face_ts;
 std::unordered_map<HDC, form_page_state> g_form_pages;
 std::unordered_map<HDC, gls_dc_state> g_gls_state;
+uint32_t g_font_emf_has_dc = 0;
 
 extern "C" void tt_gdi_font_emf_dc_erase(HDC hdc)
 {
-    if (!hdc) return;
+    if (!hdc || !__atomic_load_n(&g_font_emf_has_dc, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(g_font_emf_lock);
     g_form_pages.erase(hdc);
     g_gls_state.erase(hdc);
+    if (g_form_pages.empty() && g_gls_state.empty())
+        __atomic_store_n(&g_font_emf_has_dc, 0u, __ATOMIC_RELEASE);
 }
 std::unordered_map<std::u16string, int32_t> g_driver_refs;
 std::unordered_map<HANDLE, emf_spool_doc> g_emf_spools;
@@ -2043,6 +2046,7 @@ static WINAPI int tt_StartFormPage(HDC hdc)
     {
         tt::ScopedLock l(g_font_emf_lock);
         auto &st = g_form_pages[hdc];
+        __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
         if (st.obj != id) {
             st = {};
             st.obj = id;
@@ -2125,6 +2129,7 @@ static WINAPI BOOL tt_GdiAddGlsBounds(HDC hdc, const RECT *prc)
     {
         tt::ScopedLock l(g_font_emf_lock);
         auto &gs = g_gls_state[hdc];
+        __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
         if (gs.obj != id) {
             gs = {};
             gs.obj = id;
@@ -2192,6 +2197,7 @@ static WINAPI BOOL tt_GdiAddGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, const R
     {
         tt::ScopedLock l(g_font_emf_lock);
         auto &gs = g_gls_state[hdc];
+        __atomic_store_n(&g_font_emf_has_dc, 1u, __ATOMIC_RELEASE);
         if (gs.obj != id) {
             gs = {};
             gs.obj = id;

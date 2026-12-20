@@ -952,7 +952,8 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return 0;
     }
-    if (!tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    if (__builtin_expect(__atomic_load_n(&tt_user32::has_custom_desktop, __ATOMIC_ACQUIRE), 0) &&
+        !tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     note_input();
     bool prev_in = in_send_input;
     ULONG_PTR prev_extra = injected_extra;

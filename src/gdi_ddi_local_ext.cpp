@@ -300,23 +300,33 @@ std::unordered_map<HDC, dc_cache_entry>            g_dc_cache_state;
 std::unordered_map<HGDIOBJ, obj_assoc_entry>       g_obj_assoc;
 std::unordered_map<HGDIOBJ, tracked_handle_entry>  g_tracked_handles;
 std::unordered_map<HDC, dci_dc_entry>              g_dci_initialized;
+uint32_t                                           g_ddi_has_dc = 0;
+uint32_t                                           g_ddi_has_obj = 0;
 
 extern "C" void tt_gdi_ddi_local_dc_erase(HDC hdc)
 {
-    if (!hdc) return;
+    if (!hdc || (!__atomic_load_n(&g_ddi_has_dc, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&g_ddi_has_obj, __ATOMIC_ACQUIRE)))
+        return;
     tt::ScopedLock l(g_ddi_local_lock);
     g_dc_cache_state.erase(hdc);
     g_dci_initialized.erase(hdc);
     g_obj_assoc.erase((HGDIOBJ)hdc);
     g_tracked_handles.erase((HGDIOBJ)hdc);
+    if (g_dc_cache_state.empty() && g_dci_initialized.empty())
+        __atomic_store_n(&g_ddi_has_dc, 0u, __ATOMIC_RELEASE);
+    if (g_obj_assoc.empty() && g_tracked_handles.empty())
+        __atomic_store_n(&g_ddi_has_obj, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" void tt_gdi_ddi_local_obj_erase(HGDIOBJ obj)
 {
-    if (!obj) return;
+    if (!obj || !__atomic_load_n(&g_ddi_has_obj, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(g_ddi_local_lock);
     g_obj_assoc.erase(obj);
     g_tracked_handles.erase(obj);
+    if (g_obj_assoc.empty() && g_tracked_handles.empty())
+        __atomic_store_n(&g_ddi_has_obj, 0u, __ATOMIC_RELEASE);
 }
 
 uint64_t g_km_gen = 0;
@@ -1640,6 +1650,7 @@ static WINAPI BOOL tt_GdiDciInitialize(HDC hdc)
     {
         tt::ScopedLock l(g_ddi_local_lock);
         g_dci_initialized[hdc] = { dc_obj, ++g_dci_seq };
+        __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
     }
     return TRUE;
 }
@@ -2731,7 +2742,7 @@ static WINAPI BOOL tt_GdiAssociateObject(HGDIOBJ hobj, ULONG_PTR hAssoc)
     prune_stale_gdi_map(g_obj_assoc, 0);
     {
         tt::ScopedLock l(g_ddi_local_lock);
-        if (hAssoc) g_obj_assoc[hobj] = { live, hAssoc };
+        if (hAssoc) { g_obj_assoc[hobj] = { live, hAssoc }; __atomic_store_n(&g_ddi_has_obj, 1u, __ATOMIC_RELEASE); }
         else g_obj_assoc.erase(hobj);
     }
     return TRUE;
@@ -2869,6 +2880,7 @@ static WINAPI HGDIOBJ tt_GdiTrackHCreate(HGDIOBJ hobj)
     {
         tt::ScopedLock l(g_ddi_local_lock);
         g_tracked_handles[hobj] = { live, ++g_track_seq, tid };
+        __atomic_store_n(&g_ddi_has_obj, 1u, __ATOMIC_RELEASE);
     }
     return hobj;
 }
@@ -2953,6 +2965,7 @@ static WINAPI BOOL tt_GdiSetAttrs(HDC hdc)
     {
         tt::ScopedLock l(g_ddi_local_lock);
         auto &e = g_dc_cache_state[hdc];
+        __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
         e.obj = dc_obj;
         e.attrs_dirty = false;
         e.sync_seq = ++g_dc_sync_seq;
@@ -2986,6 +2999,7 @@ static WINAPI BOOL tt_GdiSetServerAttr(HDC hdc, void *pAttr)
     {
         tt::ScopedLock l(g_ddi_local_lock);
         auto &e = g_dc_cache_state[hdc];
+        __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
         e.obj = dc_obj;
         e.server_attr = pAttr;
         e.sync_seq = ++g_dc_sync_seq;

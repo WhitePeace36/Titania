@@ -107,6 +107,9 @@ int input_desktop_obj = 1;
 std::vector<std::pair<uint64_t, HANDLE>> thread_desktops;
 std::unordered_map<HWND, int> window_desktops;
 bool has_extra_window_desktops = false;
+}
+bool tt_user32::has_custom_desktop = false;
+namespace {
 
 void user_objects_init_once(void)
 {
@@ -284,6 +287,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     free(n);
     HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped);
     if (!h) { user_objects[free_obj].used = false; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (desktop && free_obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     return h;
 }
 }
@@ -332,6 +336,7 @@ void tt_user32::desktop_thread_exit(tt_thread *t)
 }
 int tt_user32::get_input_desktop_obj(void)
 {
+    if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return 1;
     ensure_user_objects_init();
     tt::ScopedLock l(user_objects_lock);
     if (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop)
@@ -340,6 +345,7 @@ int tt_user32::get_input_desktop_obj(void)
 }
 int tt_user32::get_thread_desktop_obj(tt_thread *t)
 {
+    if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return 1;
     ensure_user_objects_init();
     if (!t) return 1;
     uint64_t ser = t->serial;
@@ -350,6 +356,7 @@ int tt_user32::get_thread_desktop_obj(tt_thread *t)
 }
 bool tt_user32::thread_on_input_desktop(void)
 {
+    if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return true;
     ensure_user_objects_init();
     uint64_t ser = tt_ensure_thread()->serial;
     tt::ScopedLock l(user_objects_lock);
@@ -393,16 +400,17 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     uint64_t ser = me->serial;
     bool has_wnd = false;
     pthread_mutex_lock(&win_lock);
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        tt_window *w = windows[i];
-        if (w && !w->destroyed && w->thread == me) { has_wnd = true; break; }
+    FOR_WINDOWS(w) {
+        if (!w->destroyed && w->thread == me) { has_wnd = true; break; }
     }
     pthread_mutex_unlock(&win_lock);
     tt::ScopedLock l(user_objects_lock);
-    user_object *o = user_obj_locked(h);
+    user_handle *uh = user_handle_locked(h);
+    user_object *o = uh ? &user_objects[uh->obj] : NULL;
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     HANDLE cur_desk = thread_desktop_locked(ser);
     if (has_wnd && cur_desk != h) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
+    if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; return TRUE; }
     thread_desktops.push_back({ ser, h });
     return TRUE;
@@ -489,6 +497,7 @@ static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
     }
     input_desktop_obj = uh->obj;
     input_desktop_handle = h;
+    if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     return TRUE;
 }
 HANDLE tt_user32::get_input_desktop(void)
@@ -866,11 +875,7 @@ static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags)
         if (pid(p) != pid((HANDLE)(LONG_PTR)-1)) return 0;   /* another process: its objects are not known here */
     }
     if (!(flags & 1) && !(flags & 4)) return gdi_object_count(flags == 2);
-    DWORD n = 0;
-    pthread_mutex_lock(&win_lock);
-    for (int i = 1; i < MAX_WINDOWS; i++) { tt_window *w = windows[i]; if (w && !w->destroyed) n++; }
-    pthread_mutex_unlock(&win_lock);
-    return n;
+    return __atomic_load_n(&win_live_count, __ATOMIC_ACQUIRE);
 }
 /* LASTINPUTINFO { cbSize, dwTime }; bug: dwTime was the time of the call. A NULL pointer fails here (Windows faults) */
 static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)

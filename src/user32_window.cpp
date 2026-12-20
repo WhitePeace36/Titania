@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include <unordered_map>
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
@@ -7,10 +8,188 @@ bool tt_trace_budget(unsigned *n, const char *what); /* process.cpp */
 extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
 #include "nls.h"
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
+uint32_t tt_user32::win_live_count = 0;
+static int free_slot_hint = 1;                     /* protected by win_lock */
 static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
+struct zlist { tt_window *first = nullptr, *last = nullptr; };
+static zlist top_zlist, msg_zlist;                 /* protected by win_lock */
+static std::unordered_map<HWND, zlist> foreign_zlists; /* protected by win_lock */
+static DWORD g_cached_pid = 0;
+
+static WINAPI __attribute__((noinline, cold)) DWORD get_cached_pid_slow(void)
+{
+    DWORD p = (DWORD)getpid();
+    __atomic_store_n(&g_cached_pid, p, __ATOMIC_RELEASE);
+    return p;
+}
+static inline DWORD cached_pid(void)
+{
+    DWORD p = __atomic_load_n(&g_cached_pid, __ATOMIC_RELAXED);
+    return __builtin_expect(p != 0, 1) ? p : get_cached_pid_slow();
+}
+
+static bool zlist_endpoints_locked(HWND parent, bool msg_only, tt_window **zp_out, uint8_t *kind_out,
+                                   tt_window ***first_out, tt_window ***last_out, bool create)
+{
+    if (!parent) {
+        zlist &zl = msg_only ? msg_zlist : top_zlist;
+        *kind_out = msg_only ? 2 : 1;
+        *zp_out = nullptr;
+        *first_out = &zl.first;
+        *last_out = &zl.last;
+        return true;
+    }
+    int pi = hwnd_index(parent);
+    tt_window *p = (pi >= 0) ? __atomic_load_n(&windows[pi], __ATOMIC_ACQUIRE) : nullptr;
+    if (p && (uint32_t)(uintptr_t)p->hwnd == (uint32_t)(uintptr_t)parent) {
+        *kind_out = 3;
+        *zp_out = p;
+        *first_out = &p->first_child;
+        *last_out = &p->last_child;
+        return true;
+    }
+    if (create) {
+        zlist &zl = foreign_zlists[parent];
+        *kind_out = 4;
+        *zp_out = nullptr;
+        *first_out = &zl.first;
+        *last_out = &zl.last;
+        return true;
+    }
+    auto it = foreign_zlists.find(parent);
+    if (it == foreign_zlists.end()) return false;
+    *kind_out = 4;
+    *zp_out = nullptr;
+    *first_out = &it->second.first;
+    *last_out = &it->second.last;
+    return true;
+}
+static void zlist_unlink_locked(tt_window *w)
+{
+    if (!w || !w->zlist_kind) return;
+    tt_window **first = nullptr, **last = nullptr;
+    std::unordered_map<HWND, zlist>::iterator fit;
+    bool has_fit = false;
+    if (w->zlist_kind == 1) { first = &top_zlist.first; last = &top_zlist.last; }
+    else if (w->zlist_kind == 2) { first = &msg_zlist.first; last = &msg_zlist.last; }
+    else if (w->zlist_kind == 3 && w->zparent) { first = &w->zparent->first_child; last = &w->zparent->last_child; }
+    else if (w->zlist_kind == 4) {
+        fit = foreign_zlists.find(w->zparent_hwnd);
+        if (fit != foreign_zlists.end()) { has_fit = true; first = &fit->second.first; last = &fit->second.last; }
+    }
+    if (first && last) {
+        if (w->prev_sib) w->prev_sib->next_sib = w->next_sib;
+        else *first = w->next_sib;
+        if (w->next_sib) w->next_sib->prev_sib = w->prev_sib;
+        else *last = w->prev_sib;
+        if (has_fit && !*first) foreign_zlists.erase(fit);
+    }
+    w->prev_sib = w->next_sib = w->zparent = nullptr;
+    w->zparent_hwnd = NULL;
+    w->zlist_kind = 0;
+}
+static void zlist_place_between_locked(tt_window *w, tt_window **first, tt_window **last,
+                                       tt_window *prev, tt_window *next, tt_window *zp, uint8_t kind, HWND zp_hwnd)
+{
+    w->prev_sib = prev;
+    w->next_sib = next;
+    if (prev) prev->next_sib = w; else *first = w;
+    if (next) next->prev_sib = w; else *last = w;
+    w->zparent = zp;
+    w->zparent_hwnd = zp_hwnd;
+    w->zlist_kind = kind;
+}
+static void zlist_insert_front_locked(tt_window *w)
+{
+    zlist_unlink_locked(w);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    zlist_place_between_locked(w, first, last, nullptr, *first, zp, kind, w->parent);
+}
+static void zlist_insert_back_locked(tt_window *w)
+{
+    zlist_unlink_locked(w);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    zlist_place_between_locked(w, first, last, *last, nullptr, zp, kind, w->parent);
+}
+static void zlist_insert_by_zorder_locked(tt_window *w)
+{
+    zlist_unlink_locked(w);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    if (!*first || w->zorder <= (*first)->zorder) {
+        zlist_place_between_locked(w, first, last, nullptr, *first, zp, kind, w->parent);
+    } else if (w->zorder >= (*last)->zorder) {
+        zlist_place_between_locked(w, first, last, *last, nullptr, zp, kind, w->parent);
+    } else {
+        tt_window *c = *first;
+        while (c && c->zorder <= w->zorder) c = c->next_sib;
+        zlist_place_between_locked(w, first, last, c ? c->prev_sib : *last, c, zp, kind, w->parent);
+    }
+}
+static void zlist_detach_children_locked(tt_window *w)
+{
+    if (!w || !w->first_child) return;
+    zlist &dst = foreign_zlists[w->hwnd];
+    for (tt_window *c = w->first_child; c; c = c->next_sib) {
+        c->zparent = nullptr;
+        c->zparent_hwnd = w->hwnd;
+        c->zlist_kind = 4;
+    }
+    if (!dst.first) {
+        dst.first = w->first_child;
+        dst.last = w->last_child;
+    } else {
+        dst.last->next_sib = w->first_child;
+        w->first_child->prev_sib = dst.last;
+        dst.last = w->last_child;
+    }
+    w->first_child = w->last_child = nullptr;
+}
+static void zlist_sync_locked(tt_window *w)
+{
+    if (!w || !w->zlist_kind) return;
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    bool found = zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, false);
+    if (!found || w->zlist_kind != kind || w->zparent != zp || w->zparent_hwnd != w->parent)
+        zlist_insert_by_zorder_locked(w);
+}
+static void zlist_insert_after_locked(tt_window *w, tt_window *a)
+{
+    if (!w || !a || w == a) return;
+    zlist_sync_locked(a);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    if (a->zlist_kind != kind || a->zparent != zp || a->zparent_hwnd != w->parent) {
+        zlist_insert_by_zorder_locked(w);
+        return;
+    }
+    zlist_unlink_locked(w);
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    zlist_place_between_locked(w, first, last, a, a->next_sib, zp, kind, w->parent);
+}
+static void zlist_insert_before_locked(tt_window *w, tt_window *b)
+{
+    if (!w || !b || w == b) return;
+    zlist_sync_locked(b);
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    if (b->zlist_kind != kind || b->zparent != zp || b->zparent_hwnd != w->parent) {
+        zlist_insert_by_zorder_locked(w);
+        return;
+    }
+    zlist_unlink_locked(w);
+    zlist_endpoints_locked(w->parent, w->message_only, &zp, &kind, &first, &last, true);
+    zlist_place_between_locked(w, first, last, b->prev_sib, b, zp, kind, w->parent);
+}
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
@@ -329,7 +508,16 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (hwnd && windows[idx]) hwnd = NULL;
     if (!hwnd) {   /* no shared table: unique in this process */
         idx = -1;
-        for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
+        int start = (free_slot_hint >= 1 && free_slot_hint < MAX_WINDOWS) ? free_slot_hint : 1;
+        for (int n = 0; n < MAX_WINDOWS - 1; n++) {
+            int i = start + n;
+            if (i >= MAX_WINDOWS) i -= (MAX_WINDOWS - 1);
+            if (!windows[i] && i != DESKTOP_INDEX) {
+                idx = i;
+                free_slot_hint = (i + 1 < MAX_WINDOWS) ? i + 1 : 1;
+                break;
+            }
+        }
         if (idx >= 0) hwnd = HWND_FROM_INDEX(idx);
     }
     if (idx < 0) { pthread_mutex_unlock(&win_lock); return fail(ERROR_NOT_ENOUGH_MEMORY); }
@@ -385,6 +573,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->has_normal_rect = true;
     update_client(w);
     __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
@@ -407,16 +596,25 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbt, unicode)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
-            __atomic_store_n(&w->destroyed, true, __ATOMIC_RELEASE);
+            if (!__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST))
+                __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
-            pthread_mutex_lock(&win_lock); __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE); win_unlink(w); pthread_mutex_unlock(&win_lock);
+            pthread_mutex_lock(&win_lock);
+            if (windows[idx] == w) {
+                __atomic_store_n(&windows[idx], (tt_window *)NULL, __ATOMIC_RELEASE);
+                if (idx > 0 && idx != DESKTOP_INDEX) free_slot_hint = idx;
+            }
+            zlist_detach_children_locked(w);
+            zlist_unlink_locked(w);
+            win_unlink(w);
+            pthread_mutex_unlock(&win_lock);
             tt_xwin_free(w->hwnd);
             return NULL;
         }
         pthread_mutex_lock(&win_lock);
         bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
-        if (!dead) win_link(w);
+        if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
         pthread_mutex_unlock(&win_lock);
         if (dead) return NULL;
         if (cs.x != x || cs.y != y || cs.cx != cx || cs.cy != cy)   /* a hook may place and size the window */
@@ -961,6 +1159,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
      * takes the window apart: a thread that ends and one that destroys the parent may both get here. */
     if (__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST)) return TRUE;
+    __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
     tt_clear_real_class(h);
     tt_dialog_forget(h);
     if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); }   /* no WM_NCDESTROY told them */
@@ -1022,7 +1221,13 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
     /* the slot is reused later; keep the struct for in-flight backend events */
     pthread_mutex_lock(&win_lock);
-    int i = hwnd_index(h); if (i >= 0 && windows[i] == w) __atomic_store_n(&windows[i], (tt_window *)NULL, __ATOMIC_RELEASE);
+    int i = hwnd_index(h);
+    if (i >= 0 && windows[i] == w) {
+        __atomic_store_n(&windows[i], (tt_window *)NULL, __ATOMIC_RELEASE);
+        if (i > 0 && i != DESKTOP_INDEX) free_slot_hint = i;
+    }
+    zlist_detach_children_locked(w);
+    zlist_unlink_locked(w);
     win_unlink(w);
     promoted_owners.erase(h);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
@@ -1632,7 +1837,10 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         w->parent = new_parent;
         w->message_only = to_msg;
         changed = (o != w->parent || was_msg != w->message_only);
-        if (changed) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
+        if (changed) {
+            w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
+            if (w->zlist_kind) zlist_insert_by_zorder_locked(w);
+        }
         if (lpw) w->dpi_ctx = lpw->dpi_ctx;
         rx = w->rect.left; ry = w->rect.top;
     }
@@ -1658,35 +1866,32 @@ static WINAPI HWND tt_GetShellWindow(void) { return NULL; }
 /* siblings: windows with the same parent (top-level: parent NULL and matching message_only), ordered by zorder */
 static tt_window *sibling_edge(HWND parent, bool top, bool msg_only = false)
 {
-    tt_window *best = NULL;
-    FOR_WINDOWS(c) {
-        if (c->destroyed || c->parent != parent) continue;
-        if (!parent && c->message_only != msg_only) continue;
-        if (!best || (top ? c->zorder < best->zorder : c->zorder > best->zorder)) best = c;
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    if (!zlist_endpoints_locked(parent, msg_only, &zp, &kind, &first, &last, false)) return NULL;
+    for (tt_window *c = top ? *first : *last; c; c = top ? c->next_sib : c->prev_sib) {
+        if (!c->destroyed && c->parent == parent && (parent || c->message_only == msg_only)) return c;
     }
-    return best;
+    return NULL;
 }
 static tt_window *sibling_step(tt_window *w, bool next)
 {
-    if (w != win_first && !w->lprev) return NULL;
-    tt_window *best = NULL;
-    FOR_WINDOWS(c) {
-        if (c == w || c->destroyed || c->parent != w->parent) continue;
-        if (!w->parent && c->message_only != w->message_only) continue;
-        if (next ? c->zorder > w->zorder && (!best || c->zorder < best->zorder) : c->zorder < w->zorder && (!best || c->zorder > best->zorder)) best = c;
+    if (!w || !w->zlist_kind) return NULL;
+    zlist_sync_locked(w);
+    for (tt_window *c = next ? w->next_sib : w->prev_sib; c; c = next ? c->next_sib : c->prev_sib) {
+        if (!c->destroyed && c->parent == w->parent && (w->parent || c->message_only == w->message_only)) return c;
     }
-    return best;
+    return NULL;
 }
 /* children of parent (NULL: top-level windows, without message-only ones unless msg_only) from top to bottom; win_lock held */
 void tt_user32::sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only)
 {
-    std::vector<tt_window *> v;
-    FOR_WINDOWS(c) {
+    tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
+    if (!zlist_endpoints_locked(parent, msg_only, &zp, &kind, &first, &last, false)) return;
+    for (tt_window *c = *first; c; c = c->next_sib) {
         if (c->destroyed) continue;
-        if (parent ? c->parent == parent : (!c->parent && !(tt_is_child(c)) && c->message_only == msg_only)) v.push_back(c);
+        if (parent ? c->parent == parent : (!c->parent && !tt_is_child(c) && c->message_only == msg_only))
+            out.push_back(c->hwnd);
     }
-    std::sort(v.begin(), v.end(), z_above);
-    for (tt_window *c : v) out.push_back(c->hwnd);
 }
 static void descendants_rec(HWND parent, std::vector<HWND> &out, int depth)
 {
@@ -1768,6 +1973,21 @@ static WINAPI HWND tt_GetTopWindow(HWND h)
  * Maintains WS_EX_TOPMOST band and owned-popup topmost propagation for top-level windows. */
 static void insert_below_locked(tt_window *w, tt_window *a)
 {
+    if (w == a) return;
+    if (a->zlist_kind) {
+        if (w->zlist_kind) zlist_insert_after_locked(w, a);
+        w->zorder = a->zorder + 1;
+        if (w->zorder > zorder_bottom) zorder_bottom = w->zorder;
+        tt_window *start = w->zlist_kind ? w->next_sib : a->next_sib;
+        int64_t prev_z = w->zorder;
+        for (tt_window *c = start; c; c = c->next_sib) {
+            if (c == w) continue;
+            if (c->zorder > prev_z) break;
+            c->zorder = ++prev_z;
+            if (c->zorder > zorder_bottom) zorder_bottom = c->zorder;
+        }
+        return;
+    }
     FOR_WINDOWS(c) {
         if (c != w && c->parent == w->parent && (w->parent || c->message_only == w->message_only) && c->zorder > a->zorder) {
             c->zorder++;
@@ -1779,6 +1999,28 @@ static void insert_below_locked(tt_window *w, tt_window *a)
 }
 static void insert_above_locked(tt_window *w, tt_window *b)
 {
+    if (w == b) return;
+    if (b->zlist_kind) {
+        if (w->zlist_kind) zlist_insert_before_locked(w, b);
+        tt_window *prev = w->zlist_kind ? w->prev_sib : b->prev_sib;
+        if (prev == w) prev = prev->prev_sib;
+        if (!prev || prev->zorder < b->zorder - 1) {
+            w->zorder = b->zorder - 1;
+            if (w->zorder < zorder_top) zorder_top = w->zorder;
+            return;
+        }
+        int64_t target = b->zorder;
+        w->zorder = target;
+        if (w->zorder < zorder_top) zorder_top = w->zorder;
+        int64_t prev_z = target;
+        for (tt_window *c = b; c; c = c->next_sib) {
+            if (c == w) continue;
+            if (c->zorder > prev_z) break;
+            c->zorder = ++prev_z;
+            if (c->zorder > zorder_bottom) zorder_bottom = c->zorder;
+        }
+        return;
+    }
     int64_t target = b->zorder;
     FOR_WINDOWS(c) {
         if (c != w && c->parent == w->parent && (w->parent || c->message_only == w->message_only) && c->zorder >= target) {
@@ -1831,7 +2073,9 @@ bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
 {
     bool moved = false;
     pthread_mutex_lock(&win_lock);
-    if (ow && !ow->destroyed && topmost && !topmost->destroyed && !(ow->exstyle & 0x8u)) {
+    if (ow && !ow->destroyed && topmost && !topmost->destroyed && !(ow->exstyle & 0x8u) &&
+        !ow->parent && !tt_is_child(ow) && !ow->message_only &&
+        !topmost->parent && !tt_is_child(topmost) && !topmost->message_only) {
         bool already_below = ow->zorder > topmost->zorder;
         if (already_below) {
             FOR_WINDOWS(c) {
@@ -1870,27 +2114,36 @@ static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notifi
 static tt_window *lowest_topmost_locked(tt_window *skip)
 {
     tt_window *best = NULL;
-    FOR_WINDOWS(c) {
+    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only) continue;
         if (!(c->exstyle & 0x8u) && !promoted_owners.count(c->hwnd)) continue;
-        if (!best || c->zorder > best->zorder) best = c;
+        best = c;
     }
     return best;
 }
 bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::vector<HWND> *owned_notified)
 {
     pthread_mutex_lock(&win_lock);
+    zlist_sync_locked(w);
     tt_window *prev_a = sibling_step(w, false), *prev_b = sibling_step(w, true);
     HWND prev_above = prev_a ? prev_a->hwnd : NULL, prev_below = prev_b ? prev_b->hwnd : NULL;
     bool prev_tm = (w->exstyle & 0x8u) != 0;
     bool toplevel = !w->parent && !tt_is_child(w) && !w->message_only;
+    auto place_top = [&](tt_window *x) {
+        x->zorder = --zorder_top;
+        if (x->zlist_kind) zlist_insert_front_locked(x);
+    };
+    auto place_bottom = [&](tt_window *x) {
+        x->zorder = ++zorder_bottom;
+        if (x->zlist_kind) zlist_insert_back_locked(x);
+    };
     if (after == (HWND)(LONG_PTR)-1) {   /* HWND_TOPMOST */
         if (toplevel) {
             w->exstyle |= 0x8u;
             promoted_owners.erase(w->hwnd);
             if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, true);
         }
-        w->zorder = --zorder_top;
+        place_top(w);
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (after == (HWND)(LONG_PTR)-2) {   /* HWND_NOTOPMOST */
         if (toplevel) {
@@ -1900,19 +2153,19 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
                 promoted_owners.erase(w->hwnd);
                 if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
                 if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
-                else w->zorder = --zorder_top;
+                else place_top(w);
                 if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
             }
         } else {
-            w->zorder = --zorder_top;
+            place_top(w);
         }
     } else if (after == (HWND)0) {   /* HWND_TOP */
         if (toplevel) promoted_owners.erase(w->hwnd);
         if (toplevel && !(w->exstyle & 0x8u)) {
             if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
-            else w->zorder = --zorder_top;
+            else place_top(w);
         } else {
-            w->zorder = --zorder_top;
+            place_top(w);
         }
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (after == (HWND)1) {   /* HWND_BOTTOM */
@@ -1921,7 +2174,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             promoted_owners.erase(w->hwnd);
             if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
         }
-        w->zorder = ++zorder_bottom;
+        place_bottom(w);
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent && (w->parent || a->message_only == w->message_only)) {
         if (toplevel) {
@@ -1957,20 +2210,25 @@ static WINAPI HWND tt_GetLastActivePopup(HWND h)
     for (HWND t : tops) { tt_window *w = tt_window_get(t); if (w && w->owner == h && w->visible && w->enabled) return t; }
     return h;
 }
-static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
+static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id_cold(HWND h, DWORD *pid)
+{
+    if (h == tt_GetDesktopWindow() || h == message_window()) {
+        if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
+            DWORD p = cached_pid();
+            memcpy(pid, &p, sizeof p);
+        }
+        return (DWORD)tt_ensure_thread()->tid;
+    }
+    uint32_t tid = 0; pid_t p = tt_xwin_owner(h, &tid);
+    if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (pid) *pid = (DWORD)p;
+    return tid;
+}
+static WINAPI TT_NOSP DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) {   /* desktop/message pseudo-windows or another process's window */
-        if (h == tt_GetDesktopWindow() || h == message_window()) {
-            if (pid && tt_mem_writable(pid, sizeof(DWORD))) { DWORD p = (DWORD)getpid(); memcpy(pid, &p, sizeof p); }
-            return (DWORD)tt_ensure_thread()->tid;
-        }
-        uint32_t tid = 0; pid_t p = tt_xwin_owner(h, &tid);
-        if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-        if (pid) *pid = (DWORD)p;
-        return tid;
-    }
-    if (pid) *pid = (DWORD)getpid();
+    if (__builtin_expect(!w, 0)) return get_window_thread_process_id_cold(h, pid);
+    if (pid) *pid = cached_pid();
     return (DWORD)w->thread->tid;
 }
 

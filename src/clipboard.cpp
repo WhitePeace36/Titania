@@ -28,6 +28,7 @@
  */
 #include "user.h"
 #include "xwindow.h"
+#include "util/file_url.h"
 #include <fcntl.h>
 #include <png.h>
 #include <string>
@@ -355,24 +356,6 @@ std::string urilist_from_hdrop(const std::string &d)
     }
     return out;
 }
-int hex_digit(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
-bool local_host(const std::string &h)
-{
-    if (h.empty() || !strcasecmp(h.c_str(), "localhost")) return true;
-    char me[256] = "";
-    return !gethostname(me, sizeof me - 1) && !strcasecmp(h.c_str(), me);
-}
-bool valid_utf8(const std::string &s)
-{
-    for (size_t i = 0; i < s.size();) {
-        unsigned char c = (unsigned char)s[i];
-        size_t n = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : 9;
-        if (n == 9 || i + n >= s.size()) return false;
-        for (size_t k = 1; k <= n; k++) if (((unsigned char)s[i + k] >> 6) != 2) return false;
-        i += n + 1;
-    }
-    return true;
-}
 std::string hdrop_from_urilist(const std::string &l)
 {
     std::u16string files;
@@ -382,18 +365,8 @@ std::string hdrop_from_urilist(const std::string &l)
         std::string line = l.substr(p, e == std::string::npos ? std::string::npos : e - p);
         p = e == std::string::npos ? l.size() : e + 1;
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#' || line.compare(0, 7, "file://")) continue;
-        size_t s = line.find('/', 7);   /* file://host/path */
-        if (s == std::string::npos || !local_host(line.substr(7, s - 7))) continue;   /* another machine's file is not ours */
         std::string path;
-        bool bad = false;
-        for (size_t i = s; i < line.size() && !bad; i++) {
-            if (line[i] != '%') { path += line[i]; continue; }
-            int hi = i + 2 < line.size() ? hex_digit(line[i + 1]) : -1, lo = hi >= 0 ? hex_digit(line[i + 2]) : -1;
-            bad = lo < 0 || (hi | lo) == 0;   /* a broken escape or %00 (it cut the path to another one) */
-            path += (char)(hi << 4 | lo); i += 2;
-        }
-        if (bad || !valid_utf8(path)) continue;   /* skipped as a Windows shell does, not a wrong path */
+        if (line.empty() || line[0] == '#' || !tt_posix_file_uri_to_path(line, path)) continue;
         char *w = tt_unix_to_win(path.c_str());
         if (!w) continue;
         files += utf16(w); files += u'\0';
@@ -654,11 +627,22 @@ bool lock_clip_shm(int fd, short type)
     fl.l_whence = SEEK_SET;
     fl.l_start = 0;
     fl.l_len = 0;
-    int cmd = F_OFD_SETLKW;
+    int cmd = (type == F_UNLCK) ? F_OFD_SETLK : F_OFD_SETLKW;
+    int fallback = (type == F_UNLCK) ? F_SETLK : F_SETLKW;
     for (;;) {
-        if (fcntl(fd, cmd, &fl) == 0) return true;
+        int r;
+        if (type != F_UNLCK) {
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            r = fcntl(fd, cmd, &fl);
+            int err = errno;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            errno = err;
+        } else {
+            r = fcntl(fd, cmd, &fl);
+        }
+        if (r == 0) return true;
         if (errno == EINTR) continue;
-        if (errno == EINVAL && cmd == F_OFD_SETLKW) { cmd = F_SETLKW; continue; }
+        if (errno == EINVAL && cmd != fallback) { cmd = fallback; continue; }
         return false;
     }
 }

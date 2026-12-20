@@ -855,9 +855,8 @@ static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show)
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     std::vector<HWND> owned;
     pthread_mutex_lock(&win_lock);
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *o = windows[i];
-        if (o && !o->destroyed && !tt_is_child(o) && o->owner == h && (show ? o->hidden_by_owner : o->visible)) owned.push_back(o->hwnd);
+    FOR_WINDOWS(o) {
+        if (!o->destroyed && !tt_is_child(o) && o->owner == h && (show ? o->hidden_by_owner : o->visible)) owned.push_back(o->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
     for (HWND o : owned)
@@ -869,12 +868,18 @@ static inline bool own_input_queue(const tt_window *w)
     return w && w->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)w->thread->tid);
 }
 HWND tt_user_focus_window(void) { return __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE); }
-static WINAPI HWND tt_GetForegroundWindow(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_foreground_window_cold(void)
 {
     if (!thread_on_input_desktop()) return NULL;
     HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     if (h && desktop_window_obj(h) != get_input_desktop_obj()) return NULL;
     return h;
+}
+static WINAPI TT_NOSP HWND tt_GetForegroundWindow(void)
+{
+    if (__builtin_expect(__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 0))
+        return get_foreground_window_cold();
+    return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
 }
 static WINAPI HWND tt_GetActiveWindow(void)
 {

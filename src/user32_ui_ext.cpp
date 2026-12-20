@@ -45,7 +45,7 @@ std::unordered_map<HWND, HMENU> g_sys_menus;
 std::unordered_map<DWORD, HCURSOR> g_sys_cursors;
 std::unordered_map<HWND, bool> g_winnls_enabled;
 std::unordered_map<DWORD, DWORD> g_fg_boost_policy;
-std::unordered_map<tt_window *, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
+std::unordered_map<HWND, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
 struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
@@ -75,6 +75,7 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     g_print_redirected.erase(h);
     g_intercept_windows.erase(h);
     g_touchpad_windows.erase(h);
+    g_comp_attrs.erase(h);
     if (g_progman_hwnd == h) g_progman_hwnd = nullptr;
     if (g_taskman_hwnd == h) g_taskman_hwnd = nullptr;
     if (g_shell_hwnd == h) g_shell_hwnd = nullptr;
@@ -1720,7 +1721,7 @@ bool tt_user32_get_comp_attr(tt_window *w, DWORD attrib, std::vector<uint8_t> &o
 {
     if (!w) return false;
     tt::ScopedLock l(uext_lock);
-    auto wit = g_comp_attrs.find(w);
+    auto wit = g_comp_attrs.find(w->hwnd);
     if (wit == g_comp_attrs.end()) return false;
     auto ait = wit->second.find(attrib);
     if (ait == wit->second.end()) return false;
@@ -1753,13 +1754,7 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
         memcpy(payload.data(), d.pvData, d.cbData);
     }
     tt::ScopedLock l(uext_lock);
-    if (g_comp_attrs.size() > 64) {
-        for (auto it = g_comp_attrs.begin(); it != g_comp_attrs.end(); ) {
-            if (__atomic_load_n(&it->first->destroyed, __ATOMIC_ACQUIRE)) it = g_comp_attrs.erase(it);
-            else ++it;
-        }
-    }
-    g_comp_attrs[w][d.Attrib] = std::move(payload);
+    g_comp_attrs[w->hwnd][d.Attrib] = std::move(payload);
     return TRUE;
 }
 

@@ -5792,3 +5792,23 @@ src/crypto.cpp                 ^(bcrypt|crypt32|wave_1356_hunt1_net_pipe_reg)\b
 src/crypto_cng.inc             ^(bcrypt|wave_1356_hunt1_net_pipe_reg)\b
 src/crypt_keys.cpp             ^(crypt32|wave_1356_hunt1_net_pipe_reg)\b
 src/msxml_http.cpp             ^(msxml|wave_1356_hunt1_net_pipe_reg)\b
+# wave_1357_hunt1_ui_gdi_safety: Hunt-1 UI, GDI, Display, Clipboard/Portal, Metafile, PropSheet & MSCMS perf/safety/locks
+tests/wave_1357_hunt1_ui_gdi_safety.c ^wave_1357_hunt1_ui_gdi_safety\b
+src/user32_window.cpp          ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_geom.cpp            ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_misc.cpp            ^(window|user32ext|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_rawinput.cpp        ^(rawinput|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_display.cpp         ^(display|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_ui_ext.cpp          ^(user32ext|wave_1357_hunt1_ui_gdi_safety)\b
+src/clipboard.cpp              ^(clipboard|wave_1357_hunt1_ui_gdi_safety)\b
+src/portal.cpp                 ^(filedlg|wave_1357_hunt1_ui_gdi_safety)\b
+src/util/file_url.h            ^(clipboard|filedlg|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi.cpp                    ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_ext.cpp                ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_opm_icm_dpi.cpp        ^(gdi|gdi_opm_icm_555|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_font_emf_ext.cpp       ^(gdi|gdi_font_emf_558|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_ddi_local_ext.cpp      ^(gdi|gdi_ddi_local_561|wave_1357_hunt1_ui_gdi_safety)\b
+src/metafile.cpp               ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
+src/propsheet.cpp              ^(comctl32|dialog|wave_1357_hunt1_ui_gdi_safety)\b
+src/mscms.cpp                  ^wave_1357_hunt1_ui_gdi_safety\b
+include/user.h                 ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b

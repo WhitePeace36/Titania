@@ -553,6 +553,8 @@ BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, SENDASYN
 bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
 void xwatch_parent(pid_t pid);
 extern tt_window *win_first, *win_last;
+extern uint32_t win_live_count;
+extern bool has_custom_desktop;
 extern int q_lookups;
 extern double vcur_x, vcur_y;
 extern int64_t zorder_top, zorder_bottom;

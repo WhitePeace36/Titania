@@ -196,6 +196,29 @@ static disp_shm_table *disp_shm = nullptr;
 static int disp_shm_fd = -1;
 static uint32_t disp_my_tag = 0;
 
+static bool disp_shm_flock(int fd, short type)
+{
+    struct flock fl = {};
+    fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 1;
+    int cmd = (type == F_UNLCK) ? F_OFD_SETLK : F_OFD_SETLKW;
+    int fallback = (type == F_UNLCK) ? F_SETLK : F_SETLKW;
+    for (;;) {
+        int r;
+        if (type != F_UNLCK) {
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            r = fcntl(fd, cmd, &fl);
+            int err = errno;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+            errno = err;
+        } else {
+            r = fcntl(fd, cmd, &fl);
+        }
+        if (r == 0) return true;
+        if (errno == EINTR) continue;
+        if (errno == EINVAL && cmd != fallback) { cmd = fallback; continue; }
+        return false;
+    }
+}
 static void disp_shm_init_locked(void)
 {
     if (disp_shm) return;
@@ -210,17 +233,12 @@ static void disp_shm_init_locked(void)
                 if (p != MAP_FAILED) {
                     disp_shm_fd = fd;
                     disp_shm = (disp_shm_table *)p;
-                    struct flock fl = {};
-                    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 1;
-                    int r;
-                    do r = fcntl(fd, F_SETLKW, &fl); while (r < 0 && errno == EINTR);
-                    if (r == 0) {
+                    if (disp_shm_flock(fd, F_WRLCK)) {
                         if (disp_shm->cookie != cookie) {
                             memset(disp_shm->mon, 0, sizeof disp_shm->mon);
                             __atomic_store_n(&disp_shm->cookie, cookie, __ATOMIC_RELEASE);
                         }
-                        fl.l_type = F_UNLCK;
-                        fcntl(fd, F_SETLK, &fl);
+                        disp_shm_flock(fd, F_UNLCK);
                     }
                     return;
                 }
@@ -233,23 +251,16 @@ static void disp_shm_init_locked(void)
 struct disp_shm_guard {
     bool locked_fd = false;
     disp_shm_guard() {
+        tt_nosuspend_enter();
         pthread_mutex_lock(&emu_mode_lock);
         disp_shm_init_locked();
-        if (disp_shm_fd >= 0) {
-            struct flock fl = {};
-            fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 1;
-            int r;
-            do r = fcntl(disp_shm_fd, F_SETLKW, &fl); while (r < 0 && errno == EINTR);
-            locked_fd = (r == 0);
-        }
+        if (disp_shm_fd >= 0)
+            locked_fd = disp_shm_flock(disp_shm_fd, F_WRLCK);
     }
     ~disp_shm_guard() {
-        if (locked_fd) {
-            struct flock fl = {};
-            fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET; fl.l_start = 0; fl.l_len = 1;
-            fcntl(disp_shm_fd, F_SETLK, &fl);
-        }
+        if (locked_fd) disp_shm_flock(disp_shm_fd, F_UNLCK);
         pthread_mutex_unlock(&emu_mode_lock);
+        tt_nosuspend_leave();
     }
 };
 static void disp_sync_mon_locked(int mon)

@@ -111,6 +111,9 @@ typedef struct tt_window {
     uint32_t feedback;         /* SetWindowFeedbackSetting: bit t = type t is configured, bit 16 + t = its BOOL (user32_pointer.cpp) */
     uint32_t display_affinity; /* SetWindowDisplayAffinity: WDA_NONE (0) / WDA_MONITOR (1) / WDA_EXCLUDEFROMCAPTURE (0x11) */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
+    struct tt_window *first_child, *last_child, *next_sib, *prev_sib, *zparent;   /* z-order child/sibling links (win_lock) */
+    HWND zparent_hwnd;
+    uint8_t zlist_kind;   /* 0: unlinked, 1: top-level, 2: message-only, 3: local parent, 4: foreign parent */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
  * embedded at run time does (SetWindowLong(GWL_STYLE, style | WS_CHILD) + SetParent with WS_POPUP left set;

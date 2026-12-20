@@ -96,6 +96,8 @@ std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
 std::unordered_map<HDC, virt_res> dc_virt_res;
 std::unordered_map<HDC, void *> g_dc_pldc;   /* vSetPldc / pldcGet */
 std::unordered_map<HGDIOBJ, HANDLE> g_obj_owners;
+uint32_t g_gdi_ext_has_dc = 0;
+uint32_t g_gdi_ext_has_obj = 0;
 DWORD g_magic_colors[10] = {};
 int32_t g_eudc_enabled = 1;
 HANDLE g_gdi_hinst = nullptr;
@@ -247,11 +249,13 @@ static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
     HDC key = norm_dc(hdc);
     HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
     dc_cs_map[key] = hcs;
+    __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return prev;
 }
 
 extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc)
 {
+    if (!__atomic_load_n(&g_gdi_ext_has_dc, __ATOMIC_ACQUIRE)) return (HANDLE)&stock_srgb_cs;
     tt::ScopedLock l(gdi_ext_lock);
     auto it = dc_cs_map.find(norm_dc(hdc));
     return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
@@ -265,11 +269,15 @@ extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs)
     HDC key = norm_dc(hdc);
     HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
     dc_cs_map[key] = hcs;
+    __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return prev;
 }
 
 extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
 {
+    if (!__atomic_load_n(&g_gdi_ext_has_dc, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_gdi_ext_has_obj, __ATOMIC_ACQUIRE))
+        return;
     HDC key = norm_dc(hdc);
     tt::ScopedLock l(gdi_ext_lock);
     dc_cs_map.erase(key);
@@ -277,13 +285,19 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
     dc_virt_res.erase(key);
     g_dc_pldc.erase(hdc);   /* a reused HDC value must not inherit the old DC's pointer */
     g_obj_owners.erase((HGDIOBJ)hdc);
+    if (dc_cs_map.empty() && dc_icm_profile.empty() && dc_virt_res.empty() && g_dc_pldc.empty())
+        __atomic_store_n(&g_gdi_ext_has_dc, 0u, __ATOMIC_RELEASE);
+    if (g_obj_owners.empty())
+        __atomic_store_n(&g_gdi_ext_has_obj, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" void tt_gdi_ext_obj_erase(HGDIOBJ obj)
 {
-    if (!obj) return;
+    if (!obj || !__atomic_load_n(&g_gdi_ext_has_obj, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(gdi_ext_lock);
     g_obj_owners.erase(obj);
+    if (g_obj_owners.empty())
+        __atomic_store_n(&g_gdi_ext_has_obj, 0u, __ATOMIC_RELEASE);
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
@@ -337,6 +351,7 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
     std::u16string name((const char16_t *)lpFileName, len);
     tt::ScopedLock l(gdi_ext_lock);
     dc_icm_profile[norm_dc(hdc)] = name;
+    __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -840,6 +855,7 @@ static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
         if (g_obj_owners.size() >= 4096 && !g_obj_owners.count(obj))
             g_obj_owners.erase(g_obj_owners.begin());
         g_obj_owners[obj] = owner;
+        __atomic_store_n(&g_gdi_ext_has_obj, 1u, __ATOMIC_RELEASE);
     } else {
         g_obj_owners.erase(obj);
     }
@@ -854,11 +870,12 @@ static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_r
     HDC key = norm_dc(hdc);
     tt::ScopedLock l(gdi_ext_lock);
     if (all_zero) dc_virt_res.erase(key);
-    else dc_virt_res[key] = { horz_res, vert_res, horz_size, vert_size };
+    else { dc_virt_res[key] = { horz_res, vert_res, horz_size, vert_size }; __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE); }
     return TRUE;
 }
 extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size)
 {
+    if (!__atomic_load_n(&g_gdi_ext_has_dc, __ATOMIC_ACQUIRE)) return false;
     HDC key = norm_dc(hdc);
     tt::ScopedLock l(gdi_ext_lock);
     auto it = dc_virt_res.find(key);
@@ -964,7 +981,7 @@ static WINAPI void tt_vSetPldc(HDC hdc, void *pldc)
 {
     if (!hdc) return;
     tt::ScopedLock l(gdi_ext_lock);
-    if (pldc) g_dc_pldc[hdc] = pldc;
+    if (pldc) { g_dc_pldc[hdc] = pldc; __atomic_store_n(&g_gdi_ext_has_dc, 1u, __ATOMIC_RELEASE); }
     else g_dc_pldc.erase(hdc);
 }
 
