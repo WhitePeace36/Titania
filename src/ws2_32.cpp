@@ -477,25 +477,31 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
  * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
 static uint32_t finishing, finishing_waiters;
+static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
-void tt_ws2::finishing_begin() { tt_nosuspend_enter(); __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
+void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
 void tt_ws2::finishing_end()
 {
-    if (__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) == 0 &&
-        __atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST))
+    finishing_self--;
+    __atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST))
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     tt_nosuspend_leave();
 }
 static void wait_finishing()
 {
     if (on_reactor_thread) return;
+    uint32_t self = finishing_self;
     uint32_t v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST);
-    if (!v) return;
+    if (v <= self) return;
     tt_nosuspend_enter();
     __atomic_add_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
-    while ((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) != 0)
+    while ((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) > self) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
     __atomic_sub_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
@@ -1836,11 +1842,34 @@ static void release_op_acc(sock_op *op)
     if (lo) tt_object_release(lo);
     tt_object_release(acc);
 }
+static pthread_mutex_t g_sock_issuer_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, std::unordered_map<tt_object *, uint32_t>> g_sock_issuer_ops;
+static uint32_t g_sock_issuer_total;
+static void sock_issuer_inc(uint64_t issuer, tt_object *owner)
+{
+    if (!issuer || !owner) return;
+    tt::ScopedLock l(g_sock_issuer_lock);
+    g_sock_issuer_ops[issuer][owner]++;
+    __atomic_add_fetch(&g_sock_issuer_total, 1u, __ATOMIC_RELEASE);
+}
+static void sock_issuer_dec(uint64_t issuer, tt_object *owner)
+{
+    if (!issuer || !owner) return;
+    tt::ScopedLock l(g_sock_issuer_lock);
+    auto it = g_sock_issuer_ops.find(issuer);
+    if (it != g_sock_issuer_ops.end()) {
+        auto oit = it->second.find(owner);
+        if (oit != it->second.end() && --oit->second == 0) it->second.erase(oit);
+        if (it->second.empty()) g_sock_issuer_ops.erase(it);
+    }
+    __atomic_sub_fetch(&g_sock_issuer_total, 1u, __ATOMIC_RELEASE);
+}
 void tt_ws2::discard(sock_op *op)
 {
     op_clear_busy(op);
     if (op->thread) tt_object_release(op->thread);
     release_op_acc(op);
+    sock_issuer_dec(op->issuer, op->owner);   /* remove while op still owns a ref to op->owner */
     tt_object_release(op->owner);
     delete op;
 }
@@ -1895,6 +1924,7 @@ sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex)
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
     op->issuer = tt_issuer();
+    sock_issuer_inc(op->issuer, owner);
     tt_object *th = tt_current()->handle_obj;
     if (cb && th) { op->cb = (ws_cb)cb; op->cb_ex = cb_ex; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     return op;
@@ -2500,30 +2530,36 @@ static uint32_t g_live_socks_n;
 static void live_sock_add(tt_object *o)
 {
     tt::ScopedLock l(g_live_socks_lock);
+    if (o->u.file.sock) o->u.file.sock->live_idx = g_live_socks.size();
     g_live_socks.push_back(o);
     __atomic_store_n(&g_live_socks_n, (uint32_t)g_live_socks.size(), __ATOMIC_RELEASE);
 }
 static void live_sock_remove(tt_object *o)
 {
+    tt_sock *s = o->u.file.sock;
+    if (!s) return;
     tt::ScopedLock l(g_live_socks_lock);
-    for (size_t i = 0; i < g_live_socks.size(); i++) {
-        if (g_live_socks[i] == o) {
-            g_live_socks[i] = g_live_socks.back();
-            g_live_socks.pop_back();
-            __atomic_store_n(&g_live_socks_n, (uint32_t)g_live_socks.size(), __ATOMIC_RELEASE);
-            return;
-        }
+    size_t i = s->live_idx;
+    if (i < g_live_socks.size() && g_live_socks[i] == o) {
+        tt_object *last = g_live_socks.back();
+        g_live_socks[i] = last;
+        if (last != o && last->u.file.sock) last->u.file.sock->live_idx = i;
+        g_live_socks.pop_back();
+        s->live_idx = SIZE_MAX;
+        __atomic_store_n(&g_live_socks_n, (uint32_t)g_live_socks.size(), __ATOMIC_RELEASE);
     }
 }
 void tt_sock_cancel_thread(tt_thread *t)
 {
-    if (!t || !t->serial || !__atomic_load_n(&g_live_socks_n, __ATOMIC_ACQUIRE)) return;
+    if (!t || !t->serial || !__atomic_load_n(&g_sock_issuer_total, __ATOMIC_ACQUIRE)) return;
     std::vector<tt_object *> snap;
     {
-        tt::ScopedLock l(g_live_socks_lock);
-        snap.reserve(g_live_socks.size());
-        for (tt_object *o : g_live_socks)
-            if (tt_object_try_ref(o)) snap.push_back(o);
+        tt::ScopedLock l(g_sock_issuer_lock);
+        auto it = g_sock_issuer_ops.find(t->serial);
+        if (it == g_sock_issuer_ops.end()) return;
+        snap.reserve(it->second.size());
+        for (const auto &kv : it->second)
+            if (tt_object_try_ref(kv.first)) snap.push_back(kv.first);
     }
     for (tt_object *o : snap) {
         if (o->u.file.sock) tt_sock_cancel(o, nullptr, t);

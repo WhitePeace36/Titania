@@ -134,6 +134,7 @@ struct local_table {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
+    std::vector<uint16_t> free_slots;                    /* O(1) free-slot stack */
 };
 pthread_mutex_t g_atom_tables_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<local_table *> g_atom_tables;
@@ -168,10 +169,14 @@ static NTST local_add(local_table *t, const WCHAR *name, ATOM_ *atom)
             if (e.refs < 0xFFFF) e.refs++; else e.pinned = true;
             out = it->second;
         } else {
-            size_t i = 0;
-            while (i < t->slots.size() && t->slots[i].refs) i++;
-            if (i >= MAX_ATOMS) return ST_NO_MEMORY;
-            if (i == t->slots.size()) t->slots.emplace_back();
+            size_t i = t->slots.size();
+            if (!t->free_slots.empty()) {
+                i = t->free_slots.back();
+                t->free_slots.pop_back();
+            } else {
+                if (i >= MAX_ATOMS) return ST_NO_MEMORY;
+                t->slots.emplace_back();
+            }
             t->slots[i] = { std::move(orig), 1, false };
             out = (ATOM_)(MAXINTATOM_ + i);
             t->by_name[k] = out;
@@ -208,7 +213,11 @@ static NTST local_delete(local_table *t, ATOM_ a)
     local_entry *e = local_slot(t, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
-    if (!--e->refs) { t->by_name.erase(upper(e->name.data(), e->name.size())); e->name.clear(); }
+    if (!--e->refs) {
+        t->by_name.erase(upper(e->name.data(), e->name.size()));
+        e->name.clear();
+        t->free_slots.push_back((uint16_t)(a - MAXINTATOM_));
+    }
     return ST_SUCCESS;
 }
 /* RtlQueryAtomInAtomTable: *len is the buffer size in bytes on input, the name's on output */
@@ -284,11 +293,22 @@ static local_table *get_local_table()
 
 namespace {
 /* one layout for 32- and 64-bit processes */
+static constexpr uint32_t SHARED_VERSION = 2u;
+static constexpr uint32_t SHARED_HASH_BUCKETS = 32768u;   /* power of 2, 2x MAX_ATOMS */
+static constexpr uint16_t SHARED_NONE = 0xFFFFu;
 struct shared_entry { uint32_t refs; uint16_t len; uint16_t pinned; char16_t name[256]; };
 struct shared_table { uint32_t used, pad; uint32_t hash[MAX_ATOMS]; shared_entry e[MAX_ATOMS]; };
-struct shared_file { uint32_t magic, version, lock, pad; shared_table t[2]; };
+struct shared_index {
+    uint32_t free_top, built;
+    uint16_t free_stack[MAX_ATOMS];
+    uint16_t bucket_head[SHARED_HASH_BUCKETS];
+    uint16_t slot_next[MAX_ATOMS];
+    uint16_t slot_prev[MAX_ATOMS];
+};
+struct shared_file { uint32_t magic, version, lock, pad; shared_table t[2]; shared_index idx[2]; };
 static_assert(sizeof(shared_entry) == 520 && offsetof(shared_file, t) == 16, "fixed layout");
 static_assert(offsetof(shared_table, e) == 8 + 4 * MAX_ATOMS && sizeof(shared_table) == 8 + 524 * MAX_ATOMS, "fixed layout");
+static_assert(sizeof(shared_index) == 8 + 2 * (SHARED_HASH_BUCKETS + 3 * MAX_ATOMS), "fixed layout");
 #define SHARED_MAGIC 0x6d6f7454u   /* 'Ttom' */
 shared_file *shared;
 int shared_state;   /* 0 not tried, 1 mapped */
@@ -400,7 +420,10 @@ struct shared_lock {
                 else stale = now - since > 2000;
             }
             if (stale) {
-                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    f->idx[0].built = 0; f->idx[1].built = 0;   /* dead owner may have crashed mid-index update */
+                    return;
+                }
                 continue;
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
@@ -417,12 +440,72 @@ struct shared_lock {
         pthread_mutex_unlock(&local_lock);
     }
 };
-int shared_lookup(shared_table *t, uint32_t first, const char16_t *name, size_t len, uint32_t h)
+void shared_idx_link(shared_index *idx, uint32_t h, uint16_t slot)
 {
+    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint16_t head = idx->bucket_head[b];
+    idx->slot_prev[slot] = SHARED_NONE;
+    idx->slot_next[slot] = head;
+    if (head != SHARED_NONE && head < MAX_ATOMS) idx->slot_prev[head] = slot;
+    idx->bucket_head[b] = slot;
+}
+void shared_idx_unlink(shared_index *idx, uint32_t h, uint16_t slot)
+{
+    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint16_t prev = idx->slot_prev[slot], next = idx->slot_next[slot];
+    if (prev != SHARED_NONE && prev < MAX_ATOMS) idx->slot_next[prev] = next;
+    else if (idx->bucket_head[b] == slot) idx->bucket_head[b] = next;
+    if (next != SHARED_NONE && next < MAX_ATOMS) idx->slot_prev[next] = prev;
+    idx->slot_prev[slot] = SHARED_NONE;
+    idx->slot_next[slot] = SHARED_NONE;
+}
+void shared_idx_ensure(shared_file *f, int which)
+{
+    if (f->version != SHARED_VERSION) {
+        f->idx[0].built = 0;
+        f->idx[1].built = 0;
+        f->version = SHARED_VERSION;
+    }
+    shared_index *idx = &f->idx[which];
+    if (idx->built) return;
+    shared_table *t = &f->t[which];
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : 0u;
+    uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
+    uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
+    if (used > limit) used = limit;
+    memset(idx->bucket_head, 0xFF, sizeof idx->bucket_head);
+    memset(idx->slot_next, 0xFF, sizeof idx->slot_next);
+    memset(idx->slot_prev, 0xFF, sizeof idx->slot_prev);
+    idx->free_top = 0;
+    for (uint32_t k = used; k > first; ) {
+        --k;
+        if (t->e[k].refs) {
+            uint32_t h = t->hash[k];
+            if (!h) {
+                size_t elen = t->e[k].len < 256 ? t->e[k].len : 255;
+                h = name_hash(t->e[k].name, elen);
+                t->hash[k] = h;
+            }
+            shared_idx_link(idx, h, (uint16_t)k);
+        } else if (idx->free_top < MAX_ATOMS) {
+            idx->free_stack[idx->free_top++] = (uint16_t)k;
+        }
+    }
+    idx->built = 1;
+}
+int shared_lookup(shared_file *f, int which, uint32_t first, const char16_t *name, size_t len, uint32_t h)
+{
+    shared_idx_ensure(f, which);
+    shared_table *t = &f->t[which];
+    shared_index *idx = &f->idx[which];
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
     if (used > MAX_ATOMS) used = MAX_ATOMS;
-    for (uint32_t i = first; i < used; i++)
-        if (t->hash[i] == h && t->e[i].refs && t->e[i].len == len && same_name(t->e[i].name, name, len)) return (int)i;
+    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint16_t i = idx->bucket_head[b];
+    for (uint32_t steps = 0; i != SHARED_NONE && i < MAX_ATOMS && steps < MAX_ATOMS; steps++, i = idx->slot_next[i]) {
+        if (i >= first && i < used && t->hash[i] == h && t->e[i].refs && t->e[i].len == len && same_name(t->e[i].name, name, len))
+            return (int)i;
+    }
     return -1;
 }
 shared_entry *shared_slot(shared_table *t, uint32_t first, ATOM_ a)
@@ -463,17 +546,25 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     uint32_t h = name_hash(n, len);
     shared_lock l(f);
     uint32_t first = which == 1 ? USER_ATOM_FIRST : 0u;
-    int i = shared_lookup(t, first, n, len, h);
+    int i = shared_lookup(f, which, first, n, len, h);
     if (i >= 0) {
         shared_entry &e = t->e[i];
         if (e.refs < 0xFFFF) e.refs++; else e.pinned = 1;
         *atom = (ATOM_)(MAXINTATOM_ + i);
         return ST_SUCCESS;
     }
+    shared_index *idx = &f->idx[which];
     uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
-    uint32_t used = t->used < limit ? t->used : limit, k = first;
-    while (k < used && t->e[k].refs) k++;
-    if (k >= limit) return ST_NO_MEMORY;
+    uint32_t used = t->used < limit ? t->used : limit;
+    uint32_t k = limit;
+    while (idx->free_top > 0) {
+        uint16_t cand = idx->free_stack[--idx->free_top];
+        if (cand >= first && cand < limit && !t->e[cand].refs) { k = cand; break; }
+    }
+    if (k >= limit) {
+        k = used < first ? first : used;
+        if (k >= limit) return ST_NO_MEMORY;
+    }
     shared_entry &e = t->e[k];
     /* fill the entry while it is unused, then publish it with its first reference */
     memcpy(e.name, n, len * 2); e.name[len] = 0;
@@ -482,6 +573,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     t->hash[k] = h;
     __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
     if (k >= used) __atomic_store_n(&t->used, k + 1, __ATOMIC_RELEASE);
+    shared_idx_link(idx, h, (uint16_t)k);
     *atom = (ATOM_)(MAXINTATOM_ + k);
     return ST_SUCCESS;
 }
@@ -493,7 +585,7 @@ static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
     const char16_t *n = (const char16_t *)name;
     shared_lock l(f);
-    int i = shared_lookup(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, n, len, name_hash(n, len));
+    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : 0u, n, len, name_hash(n, len));
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -505,10 +597,19 @@ static NTST shared_delete(int which, ATOM_ a)
     shared_file *f = shared_map();
     if (!f) return ST_INVALID_HANDLE;
     shared_lock l(f);
+    shared_idx_ensure(f, which);
     shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
-    __atomic_store_n(&e->refs, e->refs - 1, __ATOMIC_RELEASE);
+    uint32_t next_refs = e->refs - 1;
+    __atomic_store_n(&e->refs, next_refs, __ATOMIC_RELEASE);
+    if (!next_refs) {
+        uint16_t slot = (uint16_t)(a - MAXINTATOM_);
+        shared_index *idx = &f->idx[which];
+        shared_idx_unlink(idx, f->t[which].hash[slot], slot);
+        f->t[which].hash[slot] = 0;
+        if (idx->free_top < MAX_ATOMS) idx->free_stack[idx->free_top++] = slot;
+    }
     return ST_SUCCESS;
 }
 /* name (up to 255 characters), reference count and pin of a string atom; false: no such atom */
@@ -570,8 +671,20 @@ static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)
 {
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(t->lock);
-    for (auto &e : t->slots)
-        if (e.refs && (pinned_too || !e.pinned)) { t->by_name.erase(upper(e.name.data(), e.name.size())); e = local_entry{}; }
+    if (pinned_too) {
+        t->by_name.clear();
+        t->slots.clear();
+        t->free_slots.clear();
+        return ST_SUCCESS;
+    }
+    for (size_t i = 0; i < t->slots.size(); i++) {
+        local_entry &e = t->slots[i];
+        if (e.refs && !e.pinned) {
+            t->by_name.erase(upper(e.name.data(), e.name.size()));
+            e = local_entry{};
+            t->free_slots.push_back((uint16_t)i);
+        }
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)

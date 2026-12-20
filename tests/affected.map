@@ -6437,3 +6437,15 @@ src/msvcrt_str.cpp             ^wave_1393_h3c_core_hotpath\b
 src/rtl.cpp                    ^wave_1393_h3c_core_hotpath\b
 src/loader_api.cpp             ^wave_1393_h3c_core_hotpath\b
 src/process_thread.cpp         ^wave_1393_h3c_core_hotpath\b
+src/seh.cpp                    ^wave_1392_h3e_core_scale\b
+src/ws2_32_internal.h          ^wave_1392_h3e_core_scale\b
+src/ws2_32.cpp                 ^wave_1392_h3e_core_scale\b
+src/ws2_32_sock.cpp            ^wave_1392_h3e_core_scale\b
+src/pipe.cpp                   ^wave_1392_h3e_core_scale\b
+src/share.cpp                  ^wave_1392_h3e_core_scale\b
+src/file_map.cpp               ^wave_1392_h3e_core_scale\b
+src/dirwatch.cpp               ^wave_1392_h3e_core_scale\b
+src/dbghelp.cpp                ^wave_1392_h3e_core_scale\b
+src/profile.cpp                ^wave_1392_h3e_core_scale\b
+src/atom.cpp                   ^wave_1392_h3e_core_scale\b
+src/esent.cpp                  ^wave_1392_h3e_core_scale\b

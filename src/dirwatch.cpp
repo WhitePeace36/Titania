@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <unistd.h>
+#include <deque>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -72,13 +73,13 @@ struct tt_dirwatch {
     bool subtree = false;
     DWORD filter = 0;
     std::unordered_map<int, std::string> wds;   /* watch descriptor -> path relative to root ("" = root) */
-    std::vector<std::pair<DWORD, std::u16string>> queue;
+    std::deque<std::pair<DWORD, std::u16string>> queue;
     size_t queued_bytes = 0;
     bool overflow = false;
     bool deleted = false;           /* the watched directory itself was removed: requests fail STATUS_DELETE_PENDING */
     bool zero_buf = false;          /* latched when watch is created with a 0-length buffer */
     /* outstanding ReadDirectoryChangesW / NtNotifyChangeDirectoryFile requests (FIFO) */
-    std::vector<dw_req> reqs;
+    std::deque<dw_req> reqs;
     tt_object *owner = nullptr;    /* the directory (no reference: destroy unregisters first) */
     uint32_t nt_gen = 0;           /* generation token stored in owner->nt_busy for async NT notify */
     /* FindFirstChangeNotification */
@@ -231,7 +232,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         if (w->deleted) {   /* Windows: the pending notify completes STATUS_DELETE_PENDING, no records */
             w->queue.clear(); w->queued_bytes = 0; w->overflow = false;
             dw_req done_req = r;
-            w->reqs.erase(w->reqs.begin());
+            w->reqs.pop_front();
             dw_completion c = finish_req_locked(w->owner, done_req, ST_DELETE_PENDING, 0, pinned, want_sig, false);
             if (c.has) comps->push_back(std::move(c));
             continue;
@@ -243,6 +244,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             if (!r.buf || !r.len) {
                 enum_dir = true;
                 w->queue.clear();
+                w->queued_bytes = 0;
             } else {
                 size_t i = 0;
                 for (; i < w->queue.size(); i++) {
@@ -256,13 +258,15 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
                 if (i == 0) {
                     used = 0;
                     enum_dir = true;
+                    w->queue.clear();
+                    w->queued_bytes = 0;
                 } else {
                     staged.assign(used, 0);
                     BYTE *b = staged.data();
                     DWORD *prev_next = nullptr;
                     DWORD cur = 0;
                     for (size_t k = 0; k < i; k++) {
-                        const auto &[act, name] = w->queue[k];
+                        const auto &[act, name] = w->queue.front();
                         DWORD off = (cur + 3u) & ~3u;
                         DWORD raw_sz = (DWORD)(12 + name.size() * 2);
                         DWORD *rec = (DWORD *)(b + off);
@@ -271,16 +275,19 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
                         memcpy(rec + 3, name.data(), name.size() * 2);
                         prev_next = rec;
                         cur = off + raw_sz;
+                        DWORD rsz = rec_size(name);
+                        w->queued_bytes = w->queued_bytes > rsz ? w->queued_bytes - rsz : 0;
+                        w->queue.pop_front();
                     }
                 }
-                w->queue.erase(w->queue.begin(), i ? w->queue.begin() + i : w->queue.end());
             }
-        } else w->queue.clear();
-        w->queued_bytes = 0;
-        for (auto &q : w->queue) w->queued_bytes += rec_size(q.second);
+        } else {
+            w->queue.clear();
+            w->queued_bytes = 0;
+        }
         w->overflow = false;
         dw_req done_req = r;
-        w->reqs.erase(w->reqs.begin());
+        w->reqs.pop_front();
         dw_completion c = finish_req_locked(w->owner, done_req, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, pinned, want_sig, !take_owner_ref, std::move(staged));
         if (c.has) comps->push_back(std::move(c));
     }

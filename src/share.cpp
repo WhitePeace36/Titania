@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 /* the marks of Windows-made links (file_path.cpp) */
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
@@ -49,11 +50,21 @@ constexpr NTSTATUS ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_CANNOT_DELETE = (
 constexpr DWORD ERROR_SHARING_VIOLATION_ = 32, ERROR_DIRECTORY_ = 267;
 
 struct entry { dev_t dev; ino_t ino; int fd; int cnt[NB]; bool idle; };
+struct dev_ino {
+    dev_t dev; ino_t ino;
+    bool operator==(const dev_ino &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct dev_ino_hash {
+    size_t operator()(const dev_ino &k) const {
+        uint64_t h = (uint64_t)k.ino * 0x9e3779b97f4a7c15ULL ^ ((uint64_t)k.dev * 0xbf58476d1ce4e5b9ULL);
+        return (size_t)(h ^ (h >> 32));
+    }
+};
 constexpr size_t IDLE_MAX = 32;   /* entries kept after their last open: reopening a file stays cheap */
 struct content { uint32_t magic; uint8_t delete_pending; uint8_t pad[3]; };
 constexpr uint32_t MAGIC = 0x54534831;   /* "TSH1" */
 pthread_mutex_t share_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<entry *> entries;
+std::unordered_map<dev_ino, entry *, dev_ino_hash> entries;
 std::vector<entry *> idle;   /* oldest first */
 char lock_dir[PATH_MAX];
 pthread_once_t lock_dir_once = PTHREAD_ONCE_INIT;
@@ -126,9 +137,9 @@ void set_pending(entry *e, bool on)
 entry *attach(dev_t dev, ino_t ino)
 {
     std::string p = lock_path(dev, ino);
-    for (size_t i = 0; i < entries.size(); i++) {
-        entry *e = entries[i];
-        if (e->dev != dev || e->ino != ino) continue;
+    auto it = entries.find({ dev, ino });
+    if (it != entries.end()) {
+        entry *e = it->second;
         guard(e->fd);
         if (!e->idle) return e;
         for (size_t k = 0; k < idle.size(); k++) if (idle[k] == e) { idle.erase(idle.begin() + (long)k); break; }
@@ -139,9 +150,8 @@ entry *attach(dev_t dev, ino_t ino)
             return e;
         }
         close(e->fd);
-        entries[i] = entries.back(); entries.pop_back();
+        entries.erase(it);
         delete e;
-        break;
     }
     int fd;
     for (int tries = 0;; tries++) {
@@ -155,7 +165,7 @@ entry *attach(dev_t dev, ino_t ino)
     }
     entry *e = new entry{ dev, ino, fd, {}, false };
     if (!others(fd, B_OPEN) && pending(e)) set_pending(e, false);   /* left by a process that died */
-    entries.push_back(e);
+    entries[{ dev, ino }] = e;
     return e;
 }
 /* remove the lock file only if nobody else holds B_OPEN and the path still names this exact inode */
@@ -171,7 +181,8 @@ void unlink_if_same(entry *e)   /* guard held */
 void forget(entry *e)
 {
     close(e->fd);
-    for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
+    auto it = entries.find({ e->dev, e->ino });
+    if (it != entries.end() && it->second == e) entries.erase(it);
     delete e;
 }
 /* drop the guard; an entry the process no longer uses goes, with the lock file if nobody else uses it */
@@ -323,8 +334,8 @@ DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
 {
     uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
     Locked l;
-    entry *known = nullptr;
-    for (entry *e : entries) if (e->dev == dev && e->ino == ino) { known = e; break; }
+    auto it = entries.find({ dev, ino });
+    entry *known = it != entries.end() ? it->second : nullptr;
     struct stat st;
     std::string lp = lock_path(dev, ino);
     if (!known && stat(lp.c_str(), &st)) return 0;
@@ -426,8 +437,11 @@ bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
 {
     {
         Locked l;
-        for (entry *e : entries)
-            if (e->dev == dev && e->ino == ino) return pending(e) && (!e->idle || others(e->fd, B_OPEN));
+        auto it = entries.find({ dev, ino });
+        if (it != entries.end()) {
+            entry *e = it->second;
+            return pending(e) && (!e->idle || others(e->fd, B_OPEN));
+        }
     }
     lock_name p;   /* no std::string: GetFileAttributes of every existing file comes here */
     int fd = open(lock_path_in(p, dev, ino), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);

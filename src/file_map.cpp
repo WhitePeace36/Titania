@@ -3,6 +3,7 @@
 #include "module_lookup.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
+#include <unordered_map>
 extern bool tt_fd_path(int fd, std::string *out);
 
 /* ------------------------------------------------------------------ file mappings */
@@ -274,33 +275,57 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
  * CreateFileMapping handle stays open (even after the original file handle is closed). */
 static pthread_mutex_t file_map_lock = PTHREAD_MUTEX_INITIALIZER;
 struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
-static std::vector<file_map_rec> file_map_recs;
+struct fm_dev_ino {
+    dev_t dev; ino_t ino;
+    bool operator==(const fm_dev_ino &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct fm_dev_ino_hash {
+    size_t operator()(const fm_dev_ino &k) const {
+        uint64_t h = (uint64_t)k.ino * 0x9e3779b97f4a7c15ULL ^ ((uint64_t)k.dev * 0xbf58476d1ce4e5b9ULL);
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+static std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> file_map_by_ino;
+static std::unordered_map<tt_object *, fm_dev_ino> file_map_by_obj;
+static uint32_t file_map_count = 0;
 
 static void file_map_track(tt_object *o, int fd, DWORD prot)
 {
     struct stat st;
     if (!o || fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
+    fm_dev_ino key{ st.st_dev, st.st_ino };
     tt::ScopedLock l(file_map_lock);
-    file_map_recs.push_back({ o, st.st_dev, st.st_ino, prot });
+    if (file_map_by_obj.count(o)) return;
+    file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
+    file_map_by_obj[o] = key;
+    __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd, prot); }
 void tt_file_map_untrack(tt_object *o)
 {
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(file_map_lock);
-    for (size_t i = 0; i < file_map_recs.size(); i++) {
-        if (file_map_recs[i].obj == o) {
-            file_map_recs[i] = file_map_recs.back();
-            file_map_recs.pop_back();
-            return;
+    auto oit = file_map_by_obj.find(o);
+    if (oit == file_map_by_obj.end()) return;
+    auto bit = file_map_by_ino.find(oit->second);
+    if (bit != file_map_by_ino.end()) {
+        auto &v = bit->second;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i].obj == o) { v[i] = v.back(); v.pop_back(); break; }
         }
+        if (v.empty()) file_map_by_ino.erase(bit);
     }
+    file_map_by_obj.erase(oit);
+    __atomic_sub_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DWORD disp, DWORD flags)
 {
     (void)disp;
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return 0;
     tt::ScopedLock l(file_map_lock);
-    for (const auto &m : file_map_recs) {
-        if (m.dev != dev || m.ino != ino) continue;
+    auto it = file_map_by_ino.find({ dev, ino });
+    if (it == file_map_by_ino.end()) return 0;
+    for (const auto &m : it->second) {
         if (m.prot & 0x1000000u /* SEC_IMAGE */) {
             if (rights & 2u /* FILE_WRITE_DATA */) return 32 /* ERROR_SHARING_VIOLATION */;
             if (flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) return ERROR_ACCESS_DENIED;
@@ -317,17 +342,23 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 }
 bool tt_file_map_has_section(dev_t dev, ino_t ino)
 {
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock l(file_map_lock);
-    for (const auto &m : file_map_recs) {
-        if (m.dev == dev && m.ino == ino && !(m.prot & 0x1000000u)) return true;
+    auto it = file_map_by_ino.find({ dev, ino });
+    if (it == file_map_by_ino.end()) return false;
+    for (const auto &m : it->second) {
+        if (!(m.prot & 0x1000000u)) return true;
     }
     return false;
 }
 bool tt_file_map_has_image_section(dev_t dev, ino_t ino)
 {
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock l(file_map_lock);
-    for (const auto &m : file_map_recs) {
-        if (m.dev == dev && m.ino == ino && (m.prot & 0x1000000u)) return true;
+    auto it = file_map_by_ino.find({ dev, ino });
+    if (it == file_map_by_ino.end()) return false;
+    for (const auto &m : it->second) {
+        if (m.prot & 0x1000000u) return true;
     }
     return false;
 }

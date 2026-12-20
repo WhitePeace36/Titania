@@ -24,6 +24,10 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <asm/prctl.h>
+#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #define UNW_FLAG_NHANDLER 0
 #define UNW_FLAG_EHANDLER 1
@@ -88,20 +92,42 @@ typedef struct dyn_table {
     dyn_retire retire;   /* first field: retired nodes are freed directly */
     RUNTIME_FUNCTION *table; DWORD count, max; DWORD64 base, start, end;
     RUNTIME_FUNCTION *(WINAPI *callback)(DWORD64 pc, void *ctx); void *ctx;
+    uint64_t seq;
+    uint32_t deleted;    /* atomic: 1 once deleted, skipped lock-free by readers */
     bool unsorted, growable;
-    struct dyn_table *next;
 } dyn_table;
-struct dyn_snap {
+struct dyn_entry {
+    dyn_table *d;
+    DWORD64 start, end, prefix_max_end;
+};
+struct dyn_run {
     dyn_retire retire;   /* first field */
     size_t count;
-    dyn_table *items[];
+    DWORD64 min_start, max_end;
+    dyn_entry items[];   /* sorted by (start, seq) with prefix_max_end */
 };
-static dyn_table *dyn_tables;
+static constexpr size_t DYN_TIERS = 24;
+struct dyn_snap {
+    dyn_retire retire;   /* first field */
+    uint32_t nruns;
+    dyn_run *runs[DYN_TIERS];   /* ascending tier order: newest entries first */
+};
+static_assert(offsetof(dyn_table, retire) == 0 && offsetof(dyn_run, retire) == 0 && offsetof(dyn_snap, retire) == 0, "retire offset");
+static dyn_run *dyn_tiers[DYN_TIERS];
+static size_t dyn_live_count;
+static size_t dyn_dead_count;
+static uint64_t dyn_seq;
+static std::unordered_map<RUNTIME_FUNCTION *, std::vector<dyn_table *>> dyn_by_table;
+static std::unordered_set<dyn_table *> dyn_growables;
 static dyn_snap *dyn_cur;         /* atomic RCU snapshot: read lock-free in lookup_entry / signal handlers */
 static dyn_retire *dyn_retired;   /* deferred frees (dyn_lock) while dyn_readers > 0 */
 static unsigned dyn_readers;      /* atomic active readers of dyn_cur */
 static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static inline bool dyn_entry_less(const dyn_entry &a, const dyn_entry &b)
+{
+    return a.start != b.start ? a.start < b.start : a.d->seq < b.d->seq;
+}
 static void dyn_reclaim_locked(void)
 {
     if (!dyn_retired || __atomic_load_n(&dyn_readers, __ATOMIC_SEQ_CST) != 0) return;
@@ -109,32 +135,157 @@ static void dyn_reclaim_locked(void)
     dyn_retired = NULL;
     while (r) { dyn_retire *next = r->retire_next; free(r); r = next; }
 }
-static bool dyn_publish_locked(dyn_table *added, dyn_table *removed)
+static inline void dyn_retire_push_locked(dyn_retire *r)
 {
-    size_t n = 0;
-    for (dyn_table *d = dyn_tables; d; d = d->next) if (d != removed) n++;
-    if (added) n++;
-    dyn_snap *ns = NULL;
-    if (n) {
-        ns = (dyn_snap *)malloc(sizeof(dyn_snap) + n * sizeof(dyn_table *));
-        if (!ns) return false;
-        ns->retire.retire_next = NULL;
-        ns->count = n;
+    r->retire_next = dyn_retired;
+    dyn_retired = r;
+}
+static dyn_run *dyn_make_run(const dyn_entry *src, size_t n)
+{
+    dyn_run *r = (dyn_run *)malloc(sizeof(dyn_run) + n * sizeof(dyn_entry));
+    if (!r) return NULL;
+    r->retire.retire_next = NULL;
+    r->count = n;
+    r->min_start = n ? src[0].start : 0;
+    DWORD64 mx = 0;
+    for (size_t i = 0; i < n; i++) {
+        r->items[i] = src[i];
+        if (src[i].end > mx) mx = src[i].end;
+        r->items[i].prefix_max_end = mx;
     }
-    if (added) { added->next = dyn_tables; dyn_tables = added; }
-    if (removed) {
-        for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
-            if (*pp == removed) { *pp = removed->next; break; }
+    r->max_end = mx;
+    return r;
+}
+static void dyn_fill_snap_locked(dyn_snap *ns)
+{
+    ns->retire.retire_next = NULL;
+    ns->nruns = 0;
+    for (size_t k = 0; k < DYN_TIERS; k++) {
+        if (dyn_tiers[k]) ns->runs[ns->nruns++] = dyn_tiers[k];
     }
-    if (ns) {
-        size_t i = 0;
-        for (dyn_table *d = dyn_tables; d; d = d->next) ns->items[i++] = d;
+}
+/* Amortized O(log N) Bentley-Saxe sorted run merge + atomic RCU snapshot publish. */
+static bool dyn_add_locked(dyn_table *d)
+{
+    d->seq = ++dyn_seq;
+    size_t dst = 0;
+    while (dst + 1 < DYN_TIERS && dyn_tiers[dst]) dst++;
+    std::vector<dyn_entry> cur = { { d, d->start, d->end, d->end } }, tmp;
+    std::vector<dyn_table *> purged;
+    auto merge_tier = [&](dyn_run *r) {
+        if (!r) return;
+        std::vector<dyn_entry> live;
+        live.reserve(r->count);
+        for (size_t i = 0; i < r->count; i++) {
+            if (r->items[i].d->deleted) purged.push_back(r->items[i].d);
+            else live.push_back(r->items[i]);
+        }
+        if (live.empty()) return;
+        tmp.clear();
+        tmp.reserve(cur.size() + live.size());
+        std::merge(cur.begin(), cur.end(), live.begin(), live.end(), std::back_inserter(tmp), dyn_entry_less);
+        cur.swap(tmp);
+    };
+    for (size_t k = 0; k < dst; k++) merge_tier(dyn_tiers[k]);
+    if (dyn_tiers[dst]) merge_tier(dyn_tiers[dst]);
+    dyn_run *nr = dyn_make_run(cur.data(), cur.size());
+    if (!nr) return false;
+    dyn_snap *ns = (dyn_snap *)malloc(sizeof(dyn_snap));
+    if (!ns) { free(nr); return false; }
+    for (size_t k = 0; k < dst; k++) {
+        if (dyn_tiers[k]) { dyn_retire_push_locked(&dyn_tiers[k]->retire); dyn_tiers[k] = NULL; }
     }
+    if (dyn_tiers[dst]) dyn_retire_push_locked(&dyn_tiers[dst]->retire);
+    dyn_tiers[dst] = nr;
+    for (dyn_table *pd : purged) dyn_retire_push_locked(&pd->retire);
+    dyn_dead_count -= purged.size();
+    dyn_live_count++;
+    if (d->growable) dyn_growables.insert(d);
+    else dyn_by_table[d->table].push_back(d);
+    dyn_fill_snap_locked(ns);
     dyn_snap *old = __atomic_exchange_n(&dyn_cur, ns, __ATOMIC_SEQ_CST);
-    if (old) { old->retire.retire_next = dyn_retired; dyn_retired = &old->retire; }
-    if (removed) { removed->retire.retire_next = dyn_retired; dyn_retired = &removed->retire; }
+    if (old) dyn_retire_push_locked(&old->retire);
     dyn_reclaim_locked();
     return true;
+}
+static void dyn_compact_locked(void)
+{
+    if (dyn_live_count == 0) {
+        dyn_snap *old = __atomic_exchange_n(&dyn_cur, NULL, __ATOMIC_SEQ_CST);
+        if (old) dyn_retire_push_locked(&old->retire);
+        for (size_t k = 0; k < DYN_TIERS; k++) {
+            dyn_run *r = dyn_tiers[k];
+            if (!r) continue;
+            for (size_t i = 0; i < r->count; i++) dyn_retire_push_locked(&r->items[i].d->retire);
+            dyn_retire_push_locked(&r->retire);
+            dyn_tiers[k] = NULL;
+        }
+        dyn_dead_count = 0;
+        dyn_reclaim_locked();
+        return;
+    }
+    std::vector<dyn_entry> live;
+    std::vector<dyn_table *> purged;
+    live.reserve(dyn_live_count);
+    for (size_t k = 0; k < DYN_TIERS; k++) {
+        dyn_run *r = dyn_tiers[k];
+        if (!r) continue;
+        for (size_t i = 0; i < r->count; i++) {
+            if (r->items[i].d->deleted) purged.push_back(r->items[i].d);
+            else live.push_back(r->items[i]);
+        }
+    }
+    std::sort(live.begin(), live.end(), dyn_entry_less);
+    dyn_run *nr = dyn_make_run(live.data(), live.size());
+    if (!nr) return;
+    dyn_snap *ns = (dyn_snap *)malloc(sizeof(dyn_snap));
+    if (!ns) { free(nr); return; }
+    for (size_t k = 0; k < DYN_TIERS; k++) {
+        if (dyn_tiers[k]) { dyn_retire_push_locked(&dyn_tiers[k]->retire); dyn_tiers[k] = NULL; }
+    }
+    for (dyn_table *pd : purged) dyn_retire_push_locked(&pd->retire);
+    dyn_dead_count = 0;
+    size_t dst = 0;
+    while (dst + 1 < DYN_TIERS && ((size_t)1 << dst) < live.size()) dst++;
+    dyn_tiers[dst] = nr;
+    dyn_fill_snap_locked(ns);
+    dyn_snap *old = __atomic_exchange_n(&dyn_cur, ns, __ATOMIC_SEQ_CST);
+    if (old) dyn_retire_push_locked(&old->retire);
+    dyn_reclaim_locked();
+}
+static void dyn_delete_locked(dyn_table *d)
+{
+    __atomic_store_n(&d->deleted, 1u, __ATOMIC_SEQ_CST);
+    dyn_live_count--;
+    dyn_dead_count++;
+    if (dyn_live_count == 0 || (dyn_dead_count >= 64 && dyn_dead_count >= dyn_live_count))
+        dyn_compact_locked();
+    else
+        dyn_reclaim_locked();
+}
+/* Lock-free, async-signal-safe binary search over sorted runs with prefix_max_end pruning. */
+template <class F>
+static inline void dyn_for_each_match(const dyn_snap *s, DWORD64 pc, F &&fn)
+{
+    for (uint32_t ri = 0; s && ri < s->nruns; ri++) {
+        const dyn_run *r = s->runs[ri];
+        if (!r || !r->count || pc < r->min_start || pc >= r->max_end) continue;
+        size_t lo = 0, hi = r->count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (r->items[mid].start <= pc) lo = mid + 1;
+            else hi = mid;
+        }
+        while (lo > 0) {
+            --lo;
+            const dyn_entry &e = r->items[lo];
+            if (e.prefix_max_end <= pc) break;
+            if (pc >= e.end) continue;
+            dyn_table *d = e.d;
+            if (__atomic_load_n(&d->deleted, __ATOMIC_ACQUIRE)) continue;
+            if (!fn(d)) return;
+        }
+    }
 }
 
 static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
@@ -245,17 +396,16 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
         struct dyn_cb_hit { RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *); void *ctx; DWORD64 base; } cbs[16];
         size_t ncbs = 0;
-        for (size_t i = 0; s && i < s->count; i++) {
-            dyn_table *d = s->items[i];
-            if (pc < d->start || pc >= d->end) continue;
+        dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
             *known_code = true;
             if (d->callback) {
                 if (ncbs < 16) cbs[ncbs++] = { d->callback, d->ctx, d->base };
             } else if (pc - d->base <= 0xFFFFFFFFULL) {
                 fe = search_dyn_table(d, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
-                if (fe) { *base = d->base; break; }
+                if (fe) { *base = d->base; return false; }
             }
-        }
+            return true;
+        });
         __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
         if (!fe && allow_cb) {
             for (size_t i = 0; i < ncbs; i++) {
@@ -308,25 +458,24 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
         RUNTIME_FUNCTION *tab = NULL;
         DWORD64 tab_base = 0;
         ULONG tab_len = 0;
-        for (size_t i = 0; s && i < s->count; i++) {
-            dyn_table *d = s->items[i];
-            if (pc < d->start || pc >= d->end) continue;
-            if (d->growable) { hit_growable = true; continue; }
-            if (d->callback || !d->table) continue;
+        dyn_for_each_match(s, pc, [&](dyn_table *d) -> bool {
+            if (d->growable) { hit_growable = true; return true; }
+            if (d->callback || !d->table) return true;
             DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
-            if (!cnt) continue;
+            if (!cnt) return true;
             if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
                 tab = d->table;
                 tab_base = d->base;
                 tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
-                break;
+                return false;
             }
             if (!tab) {
                 tab = d->table;
                 tab_base = d->base;
                 tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
             }
-        }
+            return true;
+        });
         __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
         if (tab) {
             if (base) *base = tab_base;
@@ -443,7 +592,7 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
     d->end = has_range ? base + max_end : base;
     d->unsorted = unsorted;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_publish_locked(d, NULL);
+    bool ok = dyn_add_locked(d);
     pthread_mutex_unlock(&dyn_lock);
     if (!ok) { free(d); return FALSE; }
     return TRUE;
@@ -456,7 +605,7 @@ static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 bas
     if (!d) return FALSE;
     d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_publish_locked(d, NULL);
+    bool ok = dyn_add_locked(d);
     pthread_mutex_unlock(&dyn_lock);
     if (!ok) { free(d); return FALSE; }
     return TRUE;
@@ -464,9 +613,15 @@ static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 bas
 static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
     pthread_mutex_lock(&dyn_lock);
-    dyn_table *found = NULL;
-    for (dyn_table *d = dyn_tables; d; d = d->next) if (d->table == t && !d->growable) { found = d; break; }
-    bool ok = found && dyn_publish_locked(NULL, found);
+    auto it = dyn_by_table.find(t);
+    bool ok = false;
+    if (it != dyn_by_table.end() && !it->second.empty()) {
+        dyn_table *found = it->second.back();
+        it->second.pop_back();
+        if (it->second.empty()) dyn_by_table.erase(it);
+        dyn_delete_locked(found);
+        ok = true;
+    }
     pthread_mutex_unlock(&dyn_lock);
     return ok ? TRUE : FALSE;
 }
@@ -477,7 +632,7 @@ static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t
     if (!d) return 0xC0000017u;   /* STATUS_NO_MEMORY */
     d->table = t; d->count = n; d->max = max; d->base = start; d->start = start; d->end = end; d->growable = true;
     pthread_mutex_lock(&dyn_lock);
-    bool ok = dyn_publish_locked(d, NULL);
+    bool ok = dyn_add_locked(d);
     pthread_mutex_unlock(&dyn_lock);
     if (!ok) { free(d); return 0xC0000017u; }
     *h = d;
@@ -487,11 +642,10 @@ static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n)
 {
     if (!h) return;
     pthread_mutex_lock(&dyn_lock);
-    for (dyn_table *d = dyn_tables; d; d = d->next) {
-        if (d == h && d->growable) {
-            if (n <= d->max) __atomic_store_n(&d->count, n, __ATOMIC_RELEASE);
-            break;
-        }
+    auto it = dyn_growables.find((dyn_table *)h);
+    if (it != dyn_growables.end()) {
+        dyn_table *d = *it;
+        if (n <= d->max) __atomic_store_n(&d->count, n, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&dyn_lock);
 }
@@ -499,9 +653,12 @@ static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 {
     if (!h) return;
     pthread_mutex_lock(&dyn_lock);
-    dyn_table *found = NULL;
-    for (dyn_table *d = dyn_tables; d; d = d->next) if (d == h && d->growable) { found = d; break; }
-    if (found) dyn_publish_locked(NULL, found);
+    auto it = dyn_growables.find((dyn_table *)h);
+    if (it != dyn_growables.end()) {
+        dyn_table *found = *it;
+        dyn_growables.erase(it);
+        dyn_delete_locked(found);
+    }
     pthread_mutex_unlock(&dyn_lock);
 }
 

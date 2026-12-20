@@ -22,9 +22,11 @@
 #include "codepage.h"
 #include <sys/stat.h>
 #include <wctype.h>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 typedef std::u16string ws;
@@ -56,10 +58,31 @@ struct ini_line {
      * write of an unrelated key) */
     bool keep = false; std::string bytes; ws orig;
 };
-struct ini_file { std::vector<ini_line> lines; enc encoding = ENC_ANSI; off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false; };
+struct ini_sec_index {
+    int begin = -1, end = -1, last_key_end = -1;
+    std::unordered_map<ws, int> first_key;      /* upcase key -> first kind==2 line in [begin, end) */
+    std::unordered_map<ws, int> first_eq_key;   /* upcase key -> first kind==2 && has_eq line */
+};
+struct ini_file {
+    std::vector<ini_line> lines; enc encoding = ENC_ANSI;
+    off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false;
+    bool indexed = false;
+    std::unordered_map<ws, ini_sec_index> sec_map;
+    std::list<std::string>::iterator lru_it;
+    bool in_lru = false;
+};
 }
 static pthread_mutex_t ini_lock = PTHREAD_MUTEX_INITIALIZER;
+static constexpr size_t INI_CACHE_MAX = 64;
 static std::unordered_map<std::string, ini_file> ini_cache;
+static std::list<std::string> ini_lru;
+
+static ws upcase_ws(const ws &s)
+{
+    ws r(s.size(), u'\0');
+    for (size_t i = 0; i < s.size(); i++) r[i] = tt_upcase16(s[i]);
+    return r;
+}
 
 static ws trim(const ws &s)
 {
@@ -192,6 +215,8 @@ static ini_line make_line(const ws &raw, const ws &eol)
 static void parse(ini_file &f, const ws &text)
 {
     f.lines.clear();
+    f.indexed = false;
+    f.sec_map.clear();
     size_t i = 0;
     while (i < text.size()) {
         /* a line ends in CR LF, LF or a lone CR */
@@ -209,6 +234,8 @@ static void parse(ini_file &f, const ws &text)
 static void parse_bytes(ini_file &f, const char *d, size_t n)
 {
     f.lines.clear();
+    f.indexed = false;
+    f.sec_map.clear();
     size_t i = 0;
     while (i < n) {
         size_t e = i;
@@ -239,7 +266,22 @@ static bool open_ini(const ws &full, bool write, ini_handle &fh)
  * (a write) or the host file */
 static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
 {
-    ini_file &f = ini_cache[key];
+    auto cit = ini_cache.find(key);
+    if (cit != ini_cache.end()) {
+        if (cit->second.in_lru) ini_lru.splice(ini_lru.begin(), ini_lru, cit->second.lru_it);
+    } else {
+        while (ini_cache.size() >= INI_CACHE_MAX && !ini_lru.empty()) {
+            ini_cache.erase(ini_lru.back());
+            ini_lru.pop_back();
+        }
+        auto [ins, ok] = ini_cache.emplace(key, ini_file{});
+        (void)ok;
+        ini_lru.push_front(key);
+        ins->second.lru_it = ini_lru.begin();
+        ins->second.in_lru = true;
+        cit = ins;
+    }
+    ini_file &f = cit->second;
     if (f.exists && f.size == st.st_size && f.mtime == st.st_mtim.tv_sec && f.mtime_ns == st.st_mtim.tv_nsec && f.ino == st.st_ino) return f;
     std::string data((size_t)st.st_size, '\0');
     size_t got = 0;
@@ -303,21 +345,44 @@ static bool save(HANDLE h, ini_file &f)
         }
     }
     f.exists = false;   /* re-read on next access */
+    f.indexed = false;
+    f.sec_map.clear();
     DWORD put = 0;
     k32<sfp_t>("SetFilePointer")(h, 0, nullptr, 0 /* FILE_BEGIN */);
     if (!out.empty() && (!k32<wf_t>("WriteFile")(h, out.data(), (DWORD)out.size(), &put, nullptr) || put != out.size())) return false;
     return k32<h_t>("SetEndOfFile")(h);
 }
-/* index range [begin, end) of a section's lines after its header; begin = -1 if missing */
-static void section_range(const ini_file &f, const ws &sec, int *begin, int *end)
+static void ensure_index(ini_file &f)
 {
-    *begin = *end = -1;
+    if (f.indexed) return;
+    f.sec_map.clear();
+    ini_sec_index *cur = nullptr;
     for (int i = 0; i < (int)f.lines.size(); i++) {
-        if (f.lines[i].kind != 1) continue;
-        if (*begin >= 0) { *end = i; return; }
-        if (ieq(f.lines[i].name, sec)) *begin = i + 1;
+        const ini_line &ln = f.lines[i];
+        if (ln.kind == 1) {
+            if (cur) cur->end = i;
+            auto [it, inserted] = f.sec_map.emplace(upcase_ws(ln.name), ini_sec_index{ i + 1, (int)f.lines.size(), i + 1, {}, {} });
+            cur = inserted ? &it->second : nullptr;
+        } else if (ln.kind == 2 && cur) {
+            ws kk = upcase_ws(ln.name);
+            cur->first_key.emplace(kk, i);
+            if (ln.has_eq) cur->first_eq_key.emplace(std::move(kk), i);
+            cur->last_key_end = i + 1;
+        }
     }
-    if (*begin >= 0) *end = (int)f.lines.size();
+    f.indexed = true;
+}
+/* index range [begin, end) of a section's lines after its header; begin = -1 if missing */
+static const ini_sec_index *find_section(ini_file &f, const ws &sec)
+{
+    ensure_index(f);
+    auto it = f.sec_map.find(upcase_ws(sec));
+    return it != f.sec_map.end() ? &it->second : nullptr;
+}
+static void section_range(ini_file &f, const ws &sec, int *begin, int *end)
+{
+    if (const ini_sec_index *si = find_section(f, sec)) { *begin = si->begin; *end = si->end; }
+    else { *begin = *end = -1; }
 }
 /* insert lines at index at; the line before them gets a line end if it had none (a file whose last
  * line was not terminated) */
@@ -544,8 +609,8 @@ void reg_clear_all_values(HKEY root, const ws &subkey)
 }
 void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_only, std::vector<ws> &items)
 {
-    std::vector<ws> seen;
-    auto has_seen = [&](const ws &k) { for (auto &s : seen) if (ieq(s, k)) return true; return false; };
+    std::unordered_set<ws> seen;
+    auto has_seen = [&](const ws &k) { return seen.count(upcase_ws(k)) != 0; };
     std::vector<std::pair<ws, ws>> mvals; reg_enum_values(sk, mvals, true);
     bool has_def = false;
     IniMapTarget def_t;
@@ -553,7 +618,7 @@ void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_on
         IniMapTarget t;
         if (!parse_map_target(kv.second, t)) continue;
         if (kv.first.empty()) { has_def = true; def_t = t; continue; }
-        seen.push_back(kv.first);
+        seen.insert(upcase_ws(kv.first));
         RegKey tk; ws v;
         if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, &kv.first, v))
             items.push_back(keys_only ? kv.first : (kv.first + u"=" + v));
@@ -562,8 +627,7 @@ void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_on
         RegKey tk;
         if (reg_open(def_t.root, def_t.subkey, K_READ, tk) == 0) {
             std::vector<std::pair<ws, ws>> dvals; reg_enum_values(tk.h, dvals, true);
-            for (auto &dv : dvals) if (!dv.first.empty() && !has_seen(dv.first)) {
-                seen.push_back(dv.first);
+            for (auto &dv : dvals) if (!dv.first.empty() && seen.insert(upcase_ws(dv.first)).second) {
                 items.push_back(keys_only ? dv.first : (dv.first + u"=" + dv.second));
             }
         }
@@ -585,10 +649,10 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
     if (open_ini_map(file, mk)) {
         if (!sec) {
             std::vector<ws> names;
+            std::unordered_set<ws> seen;
             auto add_uniq = [&](const ws &n) {
                 if (n.empty()) return;
-                for (auto &e : names) if (ieq(e, n)) return;
-                names.push_back(n);
+                if (seen.insert(upcase_ws(n)).second) names.push_back(n);
             };
             std::vector<std::pair<ws, ws>> mvals; reg_enum_values(mk.h, mvals, false);
             for (auto &kv : mvals) add_uniq(kv.first);
@@ -645,19 +709,21 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
         for (auto &ln : f.lines) if (ln.kind == 1) names.push_back(ln.name);
         return copy_names(names, out, size);
     }
-    int b, e; section_range(f, *sec, &b, &e);
+    const ini_sec_index *si = find_section(f, *sec);
     if (!key) {   /* the keys; a line without '=' is no key */
         std::vector<ws> keys;
-        if (b >= 0) for (int i = b; i < e; i++) if (f.lines[i].kind == 2 && f.lines[i].has_eq) keys.push_back(f.lines[i].name);
-        if (b >= 0) return copy_keys(keys, out, size);
+        if (si) for (int i = si->begin; i < si->end; i++) if (f.lines[i].kind == 2 && f.lines[i].has_eq) keys.push_back(f.lines[i].name);
+        if (si) return copy_keys(keys, out, size);
         /* no such section: the default, as for a missing key (Win11 26100) */
     }
-    if (key && b >= 0) for (int i = b; i < e; i++)
-        if (f.lines[i].kind == 2 && f.lines[i].has_eq && ieq(f.lines[i].name, *key)) {
-            ws v = unquote(f.lines[i].value);
+    if (key && si) {
+        auto kit = si->first_eq_key.find(upcase_ws(*key));
+        if (kit != si->first_eq_key.end()) {
+            ws v = unquote(f.lines[kit->second].value);
             tt_set_last_error(size <= v.size() + 1 ? 234 /* ERROR_MORE_DATA */ : 0);
             return copy_value(v, out, size);   /* a line without '=' is no key: the default (review F10) */
         }
+    }
     ws d = def ? *def : ws();
     while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -717,15 +783,17 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
     ini_file *fp = load_write(file, fh);   /* the file exists from here on, as on Windows, even if nothing changes */
     if (!fp) return FALSE;
     ini_file &f = *fp;
-    int b, e; section_range(f, *sec, &b, &e);
+    const ini_sec_index *si = find_section(f, *sec);
     if (!key) {   /* delete the section */
-        if (b < 0) return TRUE;
+        if (!si) return TRUE;
+        int b = si->begin, e = si->end;
         f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
         return save(fh.h, f);
     }
-    if (b >= 0) {
-        for (int i = b; i < e; i++) {
-            if (f.lines[i].kind != 2 || !ieq(f.lines[i].name, *key)) continue;
+    if (si) {
+        auto kit = si->first_key.find(upcase_ws(*key));
+        if (kit != si->first_key.end()) {
+            int i = kit->second;
             ini_line &ln = f.lines[i];
             if (!val) f.lines.erase(f.lines.begin() + i);
             else {
@@ -743,8 +811,7 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             return save(fh.h, f);
         }
         if (!val) return TRUE;
-        int at = b;   /* after the section's last key (a comment or blank line before the next section stays there) */
-        for (int i = b; i < e; i++) if (f.lines[i].kind == 2) at = i + 1;
+        int at = si->last_key_end;   /* after the section's last key (a comment or blank line before the next section stays there) */
         insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
         return save(fh.h, f);
     }

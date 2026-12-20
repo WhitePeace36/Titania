@@ -50,6 +50,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
@@ -97,6 +98,44 @@ static WINAPI void pipe_ex_apc_thunk(ULONG_PTR a)
     free(x);
     c.fn(c.err, c.bytes, c.ov);
 }
+static pthread_mutex_t g_pipe_issuer_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, uint32_t> g_pipe_issuer_ops;
+static uint32_t g_pipe_issuer_total;
+static void pipe_issuer_inc(uint64_t s)
+{
+    if (!s) return;
+    tt::ScopedLock l(g_pipe_issuer_lock);
+    g_pipe_issuer_ops[s]++;
+    __atomic_add_fetch(&g_pipe_issuer_total, 1u, __ATOMIC_RELEASE);
+}
+static void pipe_issuer_dec(uint64_t s)
+{
+    if (!s) return;
+    tt::ScopedLock l(g_pipe_issuer_lock);
+    auto it = g_pipe_issuer_ops.find(s);
+    if (it != g_pipe_issuer_ops.end() && --it->second == 0) g_pipe_issuer_ops.erase(it);
+    __atomic_sub_fetch(&g_pipe_issuer_total, 1u, __ATOMIC_RELEASE);
+}
+static bool pipe_issuer_has(uint64_t s)
+{
+    if (!s || !__atomic_load_n(&g_pipe_issuer_total, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(g_pipe_issuer_lock);
+    return g_pipe_issuer_ops.count(s) != 0;
+}
+struct PipeIssuerTrack {
+    uint64_t serial = 0;
+    PipeIssuerTrack() = default;
+    PipeIssuerTrack(const PipeIssuerTrack &) = delete;
+    PipeIssuerTrack &operator=(const PipeIssuerTrack &) = delete;
+    void set(uint64_t s)
+    {
+        if (serial == s) return;
+        if (serial) pipe_issuer_dec(serial);
+        serial = s;
+        if (serial) pipe_issuer_inc(serial);
+    }
+    ~PipeIssuerTrack() { if (serial) pipe_issuer_dec(serial); }
+};
 constexpr size_t PIPE_PW_MAX_BYTES = 64u << 20;
 struct pipe_pw {
     tt_object *writer_obj;
@@ -113,6 +152,7 @@ struct pipe_pw {
     uint32_t sync_done = 0;
     NTSTATUS sync_st = 0;
     bool sync_shared = false;
+    PipeIssuerTrack issuer_track;
     ~pipe_pw() { free(data); }
 };
 struct pipe_pr {
@@ -124,11 +164,17 @@ struct pipe_pr {
     DWORD n;
     pipe_apc_fn apc = nullptr;
     tt_thread *apc_thread = nullptr;
+    PipeIssuerTrack issuer_track;
+};
+struct sync_rd_efd_ent {
+    int fd;
+    bool signaled;
 };
 struct pipe_dir_q {
     std::deque<pipe_pw *> writes;
     std::deque<pipe_pr *> reads;
-    std::vector<int> sync_rd_efds;
+    std::vector<sync_rd_efd_ent> sync_rd_efds;
+    std::vector<int> sync_rd_efd_pool;   /* reusable eventfds (capped at 4) to avoid eventfd()+close() per sync read */
     size_t write_bytes = 0;
     uint32_t flush_seq = 0;
     uint32_t flush_waiters = 0;
@@ -150,6 +196,7 @@ static void conn_unref(pipe_conn *c)
     for (int d = 0; d < 2; d++) {
         for (pipe_pw *w : c->dir[d].writes) { if (w->writer_obj) tt_object_release(w->writer_obj); delete w; }
         for (pipe_pr *r : c->dir[d].reads) { if (r->reader_obj) tt_object_release(r->reader_obj); delete r; }
+        for (int efd : c->dir[d].sync_rd_efd_pool) if (efd >= 0) close(efd);
     }
     pthread_mutex_destroy(&c->mu);
     delete c;
@@ -197,9 +244,9 @@ static void pipe_conn_finishing(pipe_conn *c)
     for (;;) {
         uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_ACQUIRE);
         if (!v) return;
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
 }
 struct ConnDone {
@@ -251,6 +298,7 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
     }
     pipe_pw *pw = new (std::nothrow) pipe_pw{ wo, ov, issuer, buf, rem, 0, orig_n, is_msg, apc, apc_thread };
     if (!pw) { free(buf); *st_out = (NTSTATUS)0xC000009A; return nullptr; }
+    if (wo && ov && issuer) pw->issuer_track.set(issuer);
     dq.write_bytes += rem;
     return pw;
 }
@@ -271,6 +319,7 @@ struct xpw_deferred {
     pipe_apc_fn apc = nullptr;
     tt_thread *apc_thread = nullptr;
     uint32_t cancel_status = 0;   /* atomic: 0 = not cancelled */
+    PipeIssuerTrack issuer_track;
     ~xpw_deferred() { free(data); }
 };
 struct xpw_op {
@@ -285,6 +334,7 @@ struct xpw_op {
     uint32_t cancel_status = 0;   /* atomic: 0 = not cancelled */
     xpw_deferred *cur_d = nullptr;   /* currently draining deferred write (guarded by fd_lock) */
     std::string path;
+    PipeIssuerTrack issuer_track;
 };
 /* a pipe name's namespace, mapped once per process */
 struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; std::vector<BYTE> sd; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
@@ -549,6 +599,7 @@ struct tt_pipe {
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
+    size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
 };
 
 namespace {
@@ -1367,8 +1418,18 @@ void tt_pipe_fd_release(tt_object *o)
  * pipe ends with active pending overlapped reads so a same-process write waits for the already-woken
  * io_uring/worker completion to finish setting OVERLAPPED::Internal before returning. Zero overhead
  * when g_pend_rd_count == 0 (one atomic load). */
+struct PendRdKey {
+    std::string base;
+    int slot;
+    bool operator==(const PendRdKey &o) const { return slot == o.slot && base == o.base; }
+};
+struct PendRdKeyHash {
+    size_t operator()(const PendRdKey &k) const {
+        return std::hash<std::string>{}(k.base) ^ ((size_t)(unsigned)k.slot * 0x9e3779b9u);
+    }
+};
 static pthread_mutex_t g_pend_rd_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_object *> g_pend_rd_objs;
+static std::unordered_map<PendRdKey, std::vector<tt_object *>, PendRdKeyHash> g_pend_rd_objs;
 static uint32_t g_pend_rd_count = 0;
 
 static bool xpw_active_dir(tt_pipe *p, bool same_dir, uint32_t *unread_out = nullptr)
@@ -1419,7 +1480,8 @@ uint64_t tt_pipe_read_pend_begin(tt_object *o, DWORD n)
     }
     tt::ScopedLock lk(g_pend_rd_lock);
     __atomic_add_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
-    if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u) g_pend_rd_objs.push_back(o);
+    if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u && p->n && p->slot >= 0)
+        g_pend_rd_objs[{ p->n->base, p->slot }].push_back(o);
     __atomic_add_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
     return rd_gen;
 }
@@ -1436,9 +1498,14 @@ void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t rd_gen)
     {
         tt::ScopedLock lk(g_pend_rd_lock);
         __atomic_sub_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
-        if (__atomic_sub_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 0u) {
-            for (size_t i = 0; i < g_pend_rd_objs.size(); i++) {
-                if (g_pend_rd_objs[i] == o) { g_pend_rd_objs[i] = g_pend_rd_objs.back(); g_pend_rd_objs.pop_back(); break; }
+        if (__atomic_sub_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 0u && p->n && p->slot >= 0) {
+            auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+            if (bit != g_pend_rd_objs.end()) {
+                auto &v = bit->second;
+                for (size_t i = 0; i < v.size(); i++) {
+                    if (v[i] == o) { v[i] = v.back(); v.pop_back(); break; }
+                }
+                if (v.empty()) g_pend_rd_objs.erase(bit);
             }
         }
         __atomic_sub_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
@@ -1454,10 +1521,11 @@ static uint64_t peer_pending_read_bytes(tt_pipe *p)
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
     tt::ScopedLock lk(g_pend_rd_lock);
-    for (tt_object *cand : g_pend_rd_objs) {
+    auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+    if (bit == g_pend_rd_objs.end()) return 0;
+    for (tt_object *cand : bit->second) {
         tt_pipe *cp = cand->u.file.pipe;
-        if (!cp || cp == p || cp->server == p->server || cp->slot != p->slot || !cp->n) continue;
-        if (cp->n->base != p->n->base) continue;
+        if (!cp || cp == p || cp->server == p->server) continue;
         if (!cp->server && cp->gen != cur_gen) continue;
         if (!p->server && p->gen != cur_gen) continue;
         return __atomic_load_n(&cp->pend_read_bytes, __ATOMIC_ACQUIRE);
@@ -1474,10 +1542,11 @@ PipePeerSync tt_pipe_peer_sync_begin(tt_object *o)
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
     tt::ScopedLock lk(g_pend_rd_lock);
-    for (tt_object *cand : g_pend_rd_objs) {
+    auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+    if (bit == g_pend_rd_objs.end()) return { nullptr, 0 };
+    for (tt_object *cand : bit->second) {
         tt_pipe *cp = cand->u.file.pipe;
-        if (!cp || cp == p || cp->server == p->server || cp->slot != p->slot || !cp->n) continue;
-        if (cp->n->base != p->n->base) continue;
+        if (!cp || cp == p || cp->server == p->server) continue;
         if (!cp->server && cp->gen != cur_gen) continue;
         if (!p->server && p->gen != cur_gen) continue;
         __atomic_add_fetch(&cand->refs, 1, __ATOMIC_ACQ_REL);
@@ -1522,8 +1591,13 @@ static void conn_wake_flush(pipe_dir_q &q)
     __atomic_add_fetch(&q.flush_seq, 1u, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&q.flush_waiters, __ATOMIC_SEQ_CST))
         tt_futex_wake(&q.flush_seq, INT32_MAX);
-    for (int efd : q.sync_rd_efds) {
-        if (efd >= 0) { uint64_t one = 1; (void)!write(efd, &one, sizeof one); }
+    for (sync_rd_efd_ent &e : q.sync_rd_efds) {
+        if (e.fd >= 0) {
+            e.signaled = true;
+            uint64_t one = 1;
+            ssize_t wr;
+            do { wr = write(e.fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
+        }
     }
 }
 static pipe_conn *conn_acquire(tt_object *o, tt_pipe *p, bool allow_shared = false)
@@ -2192,6 +2266,7 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
     xpw_deferred *d = new (std::nothrow) xpw_deferred();
     if (!d) { free(copy); set_err(ERROR_NOT_ENOUGH_MEMORY); return -1; }
     d->o = o; d->ov = ov; d->issuer = tt_issuer();
+    if (d->ov && d->issuer) d->issuer_track.set(d->issuer);
     d->data = copy; d->len = n; d->off = 0; d->orig_n = n; d->is_msg = p->message;
     d->skip_done = ov_skip_pipe_done(ov);
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -2284,6 +2359,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     xpw_op *op = new (std::nothrow) xpw_op();
     if (!op) { close(cfd); close(fd); unlink(sp.c_str()); return 0; }
     op->o = o; op->ov = ov; op->issuer = tt_current() ? tt_current()->serial : 0;
+    if (op->ov && op->issuer) op->issuer_track.set(op->issuer);
     op->gen = g; op->orig_n = n; op->skip_done = ov_skip_pipe_done(ov);
     op->fd = fd; op->cancel_fd = cfd; op->path = sp;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -2924,6 +3000,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, tt_current() ? tt_current()->serial : 0, buf, n, apc, ath };
             if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
             else {
+                if (pr->issuer) pr->issuer_track.set(pr->issuer);
                 if (ath) tt_thread_pin(ath);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -2955,6 +3032,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, tt_current() ? tt_current()->serial : 0, buf, n, apc, ath };
                     if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
                     else {
+                        if (pr->issuer) pr->issuer_track.set(pr->issuer);
                         if (ath) tt_thread_pin(ath);
                         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                         __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -2970,8 +3048,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 if (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
                     action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
                 } else {
-                    rd_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-                    if (rd_efd >= 0) dq.sync_rd_efds.push_back(rd_efd);
+                    if (!dq.sync_rd_efd_pool.empty()) {
+                        rd_efd = dq.sync_rd_efd_pool.back();
+                        dq.sync_rd_efd_pool.pop_back();
+                    } else {
+                        rd_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                    }
+                    if (rd_efd >= 0) dq.sync_rd_efds.push_back({ rd_efd, false });
                     action = 3;
                 }
             }
@@ -3038,14 +3121,29 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             if (got_result) break;
         }
         if (rd_efd >= 0) {
+            bool keep = false;
+            bool need_drain = false;
             {
                 tt::ScopedLock l(c->mu);
-                auto &v = c->dir[d].sync_rd_efds;
-                for (auto it = v.begin(); it != v.end(); ++it) {
-                    if (*it == rd_efd) { v.erase(it); break; }
+                pipe_dir_q &dq = c->dir[d];
+                for (auto it = dq.sync_rd_efds.begin(); it != dq.sync_rd_efds.end(); ++it) {
+                    if (it->fd == rd_efd) {
+                        need_drain = it->signaled;
+                        dq.sync_rd_efds.erase(it);
+                        break;
+                    }
+                }
+                if (dq.sync_rd_efd_pool.size() < 4) {
+                    if (need_drain) {
+                        uint64_t sink = 0;
+                        ssize_t rr;
+                        do { rr = read(rd_efd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
+                    }
+                    dq.sync_rd_efd_pool.push_back(rd_efd);
+                    keep = true;
                 }
             }
-            close(rd_efd);
+            if (!keep) close(rd_efd);
         }
         if (fell_shared) {
             done.flush();
@@ -3169,24 +3267,28 @@ static uint32_t g_live_pipes_n;
 static void live_pipe_add(tt_object *o)
 {
     tt::ScopedLock l(g_live_pipes_lock);
+    if (o->u.file.pipe) o->u.file.pipe->live_idx = g_live_pipes.size();
     g_live_pipes.push_back(o);
     __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
 }
 static void live_pipe_remove(tt_object *o)
 {
+    tt_pipe *p = o->u.file.pipe;
+    if (!p) return;
     tt::ScopedLock l(g_live_pipes_lock);
-    for (size_t i = 0; i < g_live_pipes.size(); i++) {
-        if (g_live_pipes[i] == o) {
-            g_live_pipes[i] = g_live_pipes.back();
-            g_live_pipes.pop_back();
-            __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
-            return;
-        }
+    size_t i = p->live_idx;
+    if (i < g_live_pipes.size() && g_live_pipes[i] == o) {
+        tt_object *last = g_live_pipes.back();
+        g_live_pipes[i] = last;
+        if (last != o && last->u.file.pipe) last->u.file.pipe->live_idx = i;
+        g_live_pipes.pop_back();
+        p->live_idx = SIZE_MAX;
+        __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
     }
 }
 void tt_pipe_thread_gone(tt_thread *t)
 {
-    if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE)) return;
+    if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;
     {
         tt::ScopedLock l(g_live_pipes_lock);
@@ -3364,19 +3466,26 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     tt_object *o = nullptr;
     tt_pipe *p = nullptr;
     int saved_errno = 0;
+    std::string bound_sp;
     if (!err) {
         inst = open((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
         std::string sp = sock_path(n, slot, (uint32_t)getpid());
         unlink(sp.c_str());
         ls = socket(AF_UNIX, (pg->pipe_mode & 4 ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         sockaddr_un a;
-        if (inst < 0 || !lk(inst, F_OFD_SETLK, F_RDLCK, 1 + slot) || ls < 0 || !fill_addr(a, sp) || bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, SOMAXCONN)) {
+        if (inst < 0 || !lk(inst, F_OFD_SETLK, F_RDLCK, 1 + slot) || ls < 0 || !fill_addr(a, sp) || bind(ls, (sockaddr *)&a, sizeof a)) {
             saved_errno = errno;
             err = 1450;
         } else {
-            o = tt_object_new(TT_OBJ_FILE);
-            p = o ? new (std::nothrow) tt_pipe() : nullptr;
-            if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+            bound_sp = std::move(sp);
+            if (listen(ls, SOMAXCONN)) {
+                saved_errno = errno;
+                err = 1450;
+            } else {
+                o = tt_object_new(TT_OBJ_FILE);
+                p = o ? new (std::nothrow) tt_pipe() : nullptr;
+                if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+            }
         }
     }
     if (err) {
@@ -3385,6 +3494,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
                      name, (unsigned)err, saved_errno, inst, ls, live, slot);
         if (inst >= 0) close(inst);
         if (ls >= 0) close(ls);
+        if (!bound_sp.empty()) unlink(bound_sp.c_str());
         if (!live_count(n)) unlink((n->base + ".ns").c_str());
         unguard(n); ns_release(n);
         if (o) tt_object_release(o);
@@ -3495,13 +3605,15 @@ static bool server_bind_listen_locked(tt_pipe *p)
     unlink(sp.c_str());
     int ls = socket(AF_UNIX, (p->message ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     sockaddr_un a;
-    if (ls >= 0 && fill_addr(a, sp) && !bind(ls, (sockaddr *)&a, sizeof a) && !listen(ls, SOMAXCONN)) {
+    bool bound = ls >= 0 && fill_addr(a, sp) && !bind(ls, (sockaddr *)&a, sizeof a);
+    if (bound && !listen(ls, SOMAXCONN)) {
         p->listen_fd = ls; p->sock_id = id;
         p->n->pg->slots[p->slot].sock_id = id;
         __atomic_store_n(&p->n->pg->slots[p->slot].server_pid, id, __ATOMIC_RELEASE);
         bump(p->n);
         return true;
     }
+    if (bound) unlink(sp.c_str());
     if (ls >= 0) close(ls);
     return false;
 }
@@ -4760,6 +4872,7 @@ void tt_pipe_shared(tt_object *o)
                     if (pw->writer_obj) qd->o = pw->writer_obj;   /* transfer pw's ref */
                     else { __atomic_add_fetch(&wo->refs, 1, __ATOMIC_ACQ_REL); qd->o = wo; }
                     qd->ov = pw->ov; qd->issuer = pw->issuer;
+                    if (qd->ov && qd->issuer) qd->issuer_track.set(qd->issuer);
                     qd->data = pw->data; pw->data = nullptr;
                     qd->len = pw->len; qd->off = pw->off; qd->orig_n = pw->orig_n;
                     qd->is_msg = pw->is_msg; qd->skip_done = !pw->apc && ov_skip_pipe_done(pw->ov);

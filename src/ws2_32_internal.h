@@ -34,6 +34,7 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include <deque>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } WS_GUID;
@@ -159,6 +160,8 @@ struct alignas(64) tt_sock {
     DWORD rcv_ms = 0, snd_ms = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
     int bound_fd = -1;                         /* atomic: fd once bound/autobound; -1 fresh/reused; -2 sticky after AF_UNSPEC */
+    bool in_excl_binds = false;                /* atomic: present in ws2_32_sock.cpp excl_binds table */
+    size_t live_idx = SIZE_MAX;                /* slot index in g_live_socks (g_live_socks_lock) */
 
     /* Isolated cache line for atomic sref fd pinning (contended across concurrent TX/RX threads) */
     alignas(64) int inflight = 0;              /* srefs using the fd now (atomic) */

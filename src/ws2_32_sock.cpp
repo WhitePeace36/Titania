@@ -101,7 +101,26 @@ struct tcp_bind_ent {
     socklen_t ss_len;
 };
 static pthread_mutex_t excl_bind_m = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tcp_bind_ent> excl_binds;
+static std::unordered_map<uint32_t, std::vector<tcp_bind_ent>> excl_binds_by_key;
+static std::unordered_map<tt_sock *, uint32_t> excl_bind_sock_key;
+static inline uint32_t excl_bind_key(int type, uint16_t port)
+{
+    return ((uint32_t)(uint16_t)type << 16) | (uint32_t)port;
+}
+static tcp_bind_ent *excl_bind_find_locked(tt_sock *s, std::vector<tcp_bind_ent> **bucket_out = nullptr)
+{
+    auto kit = excl_bind_sock_key.find(s);
+    if (kit == excl_bind_sock_key.end()) return nullptr;
+    auto bit = excl_binds_by_key.find(kit->second);
+    if (bit == excl_binds_by_key.end()) return nullptr;
+    for (auto &e : bit->second) {
+        if (e.s == s) {
+            if (bucket_out) *bucket_out = &bit->second;
+            return &e;
+        }
+    }
+    return nullptr;
+}
 
 static tcp_bind_ent make_bind_ent(tt_sock *s, int fd, const sockaddr_storage &ss, socklen_t ss_len, bool reuse, bool excl)
 {
@@ -175,8 +194,9 @@ extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t a
         return false;
     }
     tt::ScopedLock lk(excl_bind_m);
-    for (const auto &e : excl_binds) {
-        if (e.type != SOCK_STREAM || e.port != q.port) continue;
+    auto bit = excl_binds_by_key.find(excl_bind_key(SOCK_STREAM, q.port));
+    if (bit == excl_binds_by_key.end()) return false;
+    for (const auto &e : bit->second) {
         if (bind_overlap(e, q) != 0) return true;
     }
     return false;
@@ -187,51 +207,86 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
 {
     tt::ScopedLock lk(excl_bind_m);
     if (__atomic_load_n(&b.s->closed, __ATOMIC_SEQ_CST)) return WSAENOTSOCK;
+    if (excl_bind_sock_key.count(b.s)) return WSAEINVAL;   /* already bound (including deferred bind) */
+    uint32_t key = excl_bind_key(b.type, b.port);
     int err = 0;
-    for (const auto &e : excl_binds) {
-        if (e.s == b.s) return WSAEINVAL;   /* already bound (including deferred bind) */
-        if (!b.port || e.type != b.type || e.port != b.port) continue;
-        int ov = bind_overlap(e, b);
-        if (ov == 0) continue;
-        if (ov == 1) {
-            if (b.reuse) {
-                if (!e.reuse || e.excl) return WSAEACCES;
-            } else {
-                err = WSAEADDRINUSE;
+    if (b.port) {
+        auto bit = excl_binds_by_key.find(key);
+        if (bit != excl_binds_by_key.end()) {
+            for (const auto &e : bit->second) {
+                int ov = bind_overlap(e, b);
+                if (ov == 0) continue;
+                if (ov == 1) {
+                    if (b.reuse) {
+                        if (!e.reuse || e.excl) return WSAEACCES;
+                    } else {
+                        err = WSAEADDRINUSE;
+                    }
+                } else if (ov == 2) {   /* e strictly broader than b */
+                    if (e.excl) return WSAEACCES;
+                } else if (ov == 3) {   /* b strictly broader than e */
+                    if (b.excl) err = WSAEADDRINUSE;
+                }
             }
-        } else if (ov == 2) {   /* e strictly broader than b */
-            if (e.excl) return WSAEACCES;
-        } else if (ov == 3) {   /* b strictly broader than e */
-            if (b.excl) err = WSAEADDRINUSE;
         }
     }
     if (err) return err;
-    excl_binds.push_back(b);
+    excl_binds_by_key[key].push_back(b);
+    excl_bind_sock_key[b.s] = key;
+    __atomic_store_n(&b.s->in_excl_binds, true, __ATOMIC_RELEASE);
     return 0;
 }
 static void tcp_bind_update(const tcp_bind_ent &b)
 {
     tt::ScopedLock lk(excl_bind_m);
     if (__atomic_load_n(&b.s->closed, __ATOMIC_SEQ_CST)) return;
-    for (auto &e : excl_binds) if (e.s == b.s) { e = b; return; }
+    auto kit = excl_bind_sock_key.find(b.s);
+    if (kit == excl_bind_sock_key.end()) return;
+    uint32_t old_key = kit->second;
+    uint32_t new_key = excl_bind_key(b.type, b.port);
+    auto bit = excl_binds_by_key.find(old_key);
+    if (bit == excl_binds_by_key.end()) return;
+    auto &vec = bit->second;
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (it->s != b.s) continue;
+        if (new_key == old_key) { *it = b; return; }
+        vec.erase(it);
+        if (vec.empty()) excl_binds_by_key.erase(bit);
+        excl_binds_by_key[new_key].push_back(b);
+        kit->second = new_key;
+        return;
+    }
 }
 static bool tcp_bind_get_deferred(tt_sock *s, sockaddr_storage *ss, socklen_t *len)
 {
+    if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock lk(excl_bind_m);
-    for (const auto &e : excl_binds) {
-        if (e.s == s && e.deferred_bind) { *ss = e.ss; *len = e.ss_len; return true; }
-    }
+    tcp_bind_ent *e = excl_bind_find_locked(s);
+    if (e && e->deferred_bind) { *ss = e->ss; *len = e->ss_len; return true; }
     return false;
 }
 void tt_ws2::excl_bind_remove(tt_sock *s, uint16_t *out_port)
 {
+    if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock lk(excl_bind_m);
-    for (auto it = excl_binds.begin(); it != excl_binds.end(); ) {
-        if (it->s == s) {
-            if (out_port) *out_port = it->port;
-            it = excl_binds.erase(it);
-        } else ++it;
+    auto kit = excl_bind_sock_key.find(s);
+    if (kit == excl_bind_sock_key.end()) {
+        __atomic_store_n(&s->in_excl_binds, false, __ATOMIC_RELEASE);
+        return;
     }
+    auto bit = excl_binds_by_key.find(kit->second);
+    if (bit != excl_binds_by_key.end()) {
+        auto &vec = bit->second;
+        for (auto it = vec.begin(); it != vec.end(); ) {
+            if (it->s == s) {
+                if (out_port) *out_port = it->port;
+                it = vec.erase(it);
+            } else ++it;
+        }
+        if (vec.empty()) excl_binds_by_key.erase(bit);
+    }
+    excl_bind_sock_key.erase(kit);
+    __atomic_store_n(&s->in_excl_binds, false, __ATOMIC_RELEASE);
 }
 void tt_ws2::excl_bind_promote_port(uint16_t port)
 {
@@ -240,23 +295,28 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
     std::vector<cand> todo;
     {
         tt::ScopedLock lk(excl_bind_m);
-        for (auto &e : excl_binds) {
-            if (e.port != port || !e.o || __atomic_load_n(&e.s->closed, __ATOMIC_SEQ_CST)) continue;
-            bool need_bind = e.deferred_bind;
-            bool need_listen = e.listening && !e.active_listener;
-            if (!need_bind && !need_listen) continue;
-            /* Only promote standby listener if no other socket is currently active_listener on exact same addr */
-            if (need_listen) {
-                bool other_active = false;
-                for (const auto &o2 : excl_binds)
-                    if (o2.s != e.s && o2.type == e.type && o2.port == e.port && o2.active_listener && bind_overlap(o2, e) == 1) { other_active = true; break; }
-                if (other_active) need_listen = false;
+        for (int tp : { SOCK_STREAM, SOCK_DGRAM }) {
+            auto bit = excl_binds_by_key.find(excl_bind_key(tp, port));
+            if (bit == excl_binds_by_key.end()) continue;
+            auto &bucket = bit->second;
+            for (auto &e : bucket) {
+                if (!e.o || __atomic_load_n(&e.s->closed, __ATOMIC_SEQ_CST)) continue;
+                bool need_bind = e.deferred_bind;
+                bool need_listen = e.listening && !e.active_listener;
+                if (!need_bind && !need_listen) continue;
+                /* Only promote standby listener if no other socket is currently active_listener on exact same addr */
+                if (need_listen) {
+                    bool other_active = false;
+                    for (const auto &o2 : bucket)
+                        if (o2.s != e.s && o2.active_listener && bind_overlap(o2, e) == 1) { other_active = true; break; }
+                    if (other_active) need_listen = false;
+                }
+                if (!need_bind && !need_listen) continue;
+                int refs = __atomic_load_n(&e.o->refs, __ATOMIC_RELAXED);
+                while (refs > 0 && !__atomic_compare_exchange_n(&e.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                if (refs <= 0) continue;
+                todo.push_back({ tt::Ref(e.o), e.s, need_bind, need_listen, e.reuse, e.excl, e.backlog, e.ss, e.ss_len });
             }
-            if (!need_bind && !need_listen) continue;
-            int refs = __atomic_load_n(&e.o->refs, __ATOMIC_RELAXED);
-            while (refs > 0 && !__atomic_compare_exchange_n(&e.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-            if (refs <= 0) continue;
-            todo.push_back({ tt::Ref(e.o), e.s, need_bind, need_listen, e.reuse, e.excl, e.backlog, e.ss, e.ss_len });
         }
     }
     for (auto &c : todo) {
@@ -273,7 +333,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                 bound_ok = true;
                 mark_bound(c.s, fd);
                 tt::ScopedLock lk(excl_bind_m);
-                for (auto &e : excl_binds) if (e.s == c.s) { e.deferred_bind = false; break; }
+                if (tcp_bind_ent *e = excl_bind_find_locked(c.s)) e->deferred_bind = false;
             }
         }
         if (bound_ok && c.do_listen) {
@@ -281,13 +341,12 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
             bool can_listen = false;
             {
                 tt::ScopedLock lk(excl_bind_m);
-                for (auto &e : excl_binds) {
-                    if (e.s != c.s) continue;
+                std::vector<tcp_bind_ent> *bucket = nullptr;
+                if (tcp_bind_ent *e = excl_bind_find_locked(c.s, &bucket)) {
                     bool other = false;
-                    for (const auto &o2 : excl_binds)
-                        if (o2.s != e.s && o2.type == e.type && o2.port == e.port && o2.active_listener && bind_overlap(o2, e) == 1) { other = true; break; }
-                    if (!other && e.listening && !e.active_listener) { e.active_listener = true; can_listen = true; }
-                    break;
+                    for (const auto &o2 : *bucket)
+                        if (o2.s != e->s && o2.active_listener && bind_overlap(o2, *e) == 1) { other = true; break; }
+                    if (!other && e->listening && !e->active_listener) { e->active_listener = true; can_listen = true; }
                 }
             }
             if (can_listen) {
@@ -297,7 +356,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                 }
                 if (listen(fd, c.backlog)) {
                     tt::ScopedLock lk(excl_bind_m);
-                    for (auto &e : excl_binds) if (e.s == c.s) { e.active_listener = false; break; }
+                    if (tcp_bind_ent *e = excl_bind_find_locked(c.s)) e->active_listener = false;
                 }
             }
         }
@@ -580,13 +639,16 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
             std::vector<tt::Ref> peers;
             {
                 tt::ScopedLock lk(excl_bind_m);
-                for (const auto &ex : excl_binds) {
-                    if (ex.s == r.s || ex.type != SOCK_DGRAM || ex.port != bent.port || !ex.o || ex.excl) continue;
-                    int ov = bind_overlap(ex, bent);
-                    if (ov == 2 || ov == 3) {
-                        int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
-                        while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-                        if (refs > 0) peers.push_back(tt::Ref(ex.o));
+                auto bit = excl_binds_by_key.find(excl_bind_key(SOCK_DGRAM, bent.port));
+                if (bit != excl_binds_by_key.end()) {
+                    for (const auto &ex : bit->second) {
+                        if (ex.s == r.s || !ex.o || ex.excl) continue;
+                        int ov = bind_overlap(ex, bent);
+                        if (ov == 2 || ov == 3) {
+                            int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
+                            while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                            if (refs > 0) peers.push_back(tt::Ref(ex.o));
+                        }
                     }
                 }
             }
@@ -609,8 +671,11 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
             bool has_overlap = false;
             {
                 tt::ScopedLock lk(excl_bind_m);
-                for (const auto &ex : excl_binds)
-                    if (ex.s != r.s && ex.type == r.s->type && ex.port == bent.port && bind_overlap(ex, bent) != 0) { has_overlap = true; break; }
+                auto bit = excl_binds_by_key.find(excl_bind_key(r.s->type, bent.port));
+                if (bit != excl_binds_by_key.end()) {
+                    for (const auto &ex : bit->second)
+                        if (ex.s != r.s && bind_overlap(ex, bent) != 0) { has_overlap = true; break; }
+                }
             }
             if (has_overlap) {
                 deferred = true;
@@ -667,24 +732,23 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && !is_deferred && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     int bl = backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog;
     bool standby = false;
-    if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6)) {
+    if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6) && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock lk(excl_bind_m);
-        for (auto &e : excl_binds) {
-            if (e.s != r.s) continue;
+        std::vector<tcp_bind_ent> *bucket = nullptr;
+        if (tcp_bind_ent *e = excl_bind_find_locked(r.s, &bucket)) {
             bool same_active = false;
-            for (const auto &o2 : excl_binds)
-                if (o2.s != e.s && o2.type == e.type && o2.port == e.port && o2.active_listener && bind_overlap(o2, e) == 1) { same_active = true; break; }
+            for (const auto &o2 : *bucket)
+                if (o2.s != e->s && o2.active_listener && bind_overlap(o2, *e) == 1) { same_active = true; break; }
             if (is_deferred || same_active) {
-                e.listening = true;
-                e.active_listener = false;
-                e.backlog = bl;
+                e->listening = true;
+                e->active_listener = false;
+                e->backlog = bl;
                 standby = true;
             } else {
-                e.listening = true;
-                e.active_listener = true;
-                e.backlog = bl;
+                e->listening = true;
+                e->active_listener = true;
+                e->backlog = bl;
             }
-            break;
         }
     }
     if (standby) {
@@ -693,9 +757,9 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     }
     if (listen(r.fd, bl)) {
         int e = errno;
-        if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6)) {
+        if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6) && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
             tt::ScopedLock lk(excl_bind_m);
-            for (auto &ent : excl_binds) if (ent.s == r.s) { ent.listening = false; ent.active_listener = false; break; }
+            if (tcp_bind_ent *ent = excl_bind_find_locked(r.s)) { ent->listening = false; ent->active_listener = false; }
         }
         errno = e; return fail();
     }
