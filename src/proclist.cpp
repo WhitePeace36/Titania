@@ -12,6 +12,7 @@
  * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
  */
 #include "proclist.h"
+#include "util/clock_sync.h"
 #include "util/filetime.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -126,10 +127,7 @@ static uint64_t host_boot_ft(void)
         while (f && fgets(line, sizeof line, f) && sscanf(line, "btime %llu", &bt) != 1) {}
         if (f) fclose(f);
         if (bt) return tt_unix_sec_to_ft100((int64_t)bt);
-        timespec now, up;   /* (no /proc/stat: the boot as this process sees it) */
-        clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &up);
-        return tt_unix_timespec_to_ft100(now) -
-               ((uint64_t)up.tv_sec * (uint64_t)TT_FT_TICKS_PER_SEC + (uint64_t)up.tv_nsec / 100u);
+        return tt_boot_filetime_100ns();   /* (no /proc/stat: single cached boot FILETIME without dual-clock jitter) */
     }();
     return boot;
 }

@@ -343,7 +343,8 @@ bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
 {
     int kind = via ? 1 : 0;
     if (!job_admit(peer, kind)) return false;
-    embed_job *j = new embed_job{ c, m.handle, m.access, via, peer };
+    embed_job *j = new (std::nothrow) embed_job{ c, m.handle, m.access, via, peer };
+    if (!j) { job_done(peer, kind); return false; }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     bool ok = !pthread_create(&t, &at, embed_worker, j);
@@ -377,7 +378,15 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
         r.handle = out;
         if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
     }
-    if (send_msg(c, r, -1) && !r.status && op == TT_MT_GETCTX) send(c, ctx, sizeof *ctx, MSG_NOSIGNAL);
+    if (send_msg(c, r, -1) && !r.status && op == TT_MT_GETCTX) {
+        size_t off = 0;
+        while (off < sizeof *ctx) {
+            ssize_t w = send(c, (const char *)ctx + off, sizeof *ctx - off, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            if (w == 0) break;
+            off += (size_t)w;
+        }
+    }
 }
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
  * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread

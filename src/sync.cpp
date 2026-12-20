@@ -272,7 +272,10 @@ static void handle_count_drop(tt_object *o)
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
     else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
     else if (o->type == TT_OBJ_EVENT) tt_dirwatch_event_last_close(o);   /* FindFirstChangeNotification closed by CloseHandle */
-    else if (o->type == TT_OBJ_CUSTOM && o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
+    else if (o->type == TT_OBJ_CUSTOM) {
+        if (o->u.custom.kind == 0x48545450 /* TT_HTTP_QUEUE_KIND */) tt_io_last_close(o);
+        if (o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
+    }
     if ((o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) && !tt_object_is_permanent(o)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
@@ -744,6 +747,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
 /* Handles of other Titania processes go through the handle broker (hbroker.cpp): pushed into
  * the target (DuplicateHandle(self, h, child, ...), Chromium hands its children shared memory and
  * pipes this way) or pulled from the source. */
+static __thread bool tt_dup_not_closable;
 bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
     extern DWORD tt_spawn_pid(HANDLE h);
@@ -751,6 +755,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
     extern __thread bool tt_hb_peer_dead;
     tt_hb_peer_dead = false;
+    tt_dup_not_closable = false;
     auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
     pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
     if (!spid) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
@@ -872,12 +877,13 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
 
     /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
+    HANDLE created_nh = nullptr;
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
         HANDLE nh = nullptr;
         /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
         if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
-        if (!nh) nh = handle_alloc_flags_access(o, flags, want);
+        if (!nh) { nh = handle_alloc_flags_access(o, flags, want); created_nh = nh; }
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
@@ -904,14 +910,24 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
     }
     if (close_src) {
-        if (src_hold) tt_handle_close_if(src, src_hold.get());
-        else tt_handle_close(src);
+        NTSTATUS cst = src_hold ? tt_handle_close_if_nt(src, src_hold.get()) : tt_handle_close_nt(src);
+        if (cst == (NTSTATUS)0xC0000235) {
+            if (created_nh) {
+                if (flags & 2) tt_handle_set_flags(created_nh, 2, 0);
+                tt_handle_close(created_nh);
+                if (dst) { HANDLE z = nullptr; memcpy(dst, &z, sizeof z); }
+            }
+            tt_dup_not_closable = true;
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
     }
     return true;
 }
 NTSTATUS tt_dup_error_status(DWORD err)
 {
     extern __thread bool tt_hb_peer_dead;
+    if (tt_dup_not_closable) return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     if (err == ERROR_ACCESS_DENIED) return tt_hb_peer_dead ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : (NTSTATUS)0xC0000022;
     if (err == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (err == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017;     /* STATUS_NO_MEMORY */
@@ -1632,9 +1648,10 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
     overlay_sync(o, tt_evs(o)->signaled);
+    bool is_shared = o->sh != nullptr;
     punlock(o);
-    if (op != 1) ms_page_notify(o);
     ounlock(o);
+    if (op != 1 && is_shared) ms_page_notify(o);
 }
 void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
 void tt_event_reset(tt_object *o)
@@ -1945,9 +1962,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 olock(sig); plock(sig);
                 if (!signal_apply_locked(sig, me, err, &freed)) failed = true;
                 else if (sig->wait_head) wake_locked(sig);
+                bool is_shared = sig->sh != nullptr;
                 punlock(sig);
-                if (!failed && sig->sh) ms_page_notify(sig);
                 ounlock(sig);
+                if (!failed && is_shared) ms_page_notify(sig);
             } else {
                 /* one wait object: both objects locked (address order, pages in inode order) while
                  * this thread joins the wait list and the signal happens */
@@ -1970,11 +1988,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                         q_unlink_held(&q, w, 0);
                     }
                 }
+                bool is_shared = sig->sh != nullptr;
                 if (pb) ms_page_unlock(pb);
                 if (pa) ms_page_unlock(pa);
-                if (!failed && sig->sh) ms_page_notify(sig);
                 if (b != a) ounlock(b);
                 ounlock(a);
+                if (!failed && is_shared) ms_page_notify(sig);
             }
             if (freed) oref_drop(sig);
             if (failed) {
@@ -3155,7 +3174,7 @@ static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
     tt_object *o = href(h, TT_OBJ_MUTEX);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
     tt_thread *me = tt_current();
-    bool ok = true, freed = false;
+    bool ok = true, freed = false, notify = false;
     olock(o); plock(o);
     tt_mutex_state *m = tt_mxs(o);
     if (m->owner != me->tid) ok = false;
@@ -3163,10 +3182,12 @@ static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
         __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
         freed = own_unlink(me, o);
         if (o->wait_head) wake_locked(o);
-        if (o->sh) ms_page_notify(o);
+        notify = true;
     }
+    bool is_shared = o->sh != nullptr;
     punlock(o);
     ounlock(o);
+    if (notify && is_shared) ms_page_notify(o);
     if (freed) oref_drop(o);   /* the owned list's reference */
     oref_drop(o);
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000046 /* STATUS_MUTANT_NOT_OWNED */);
@@ -3189,9 +3210,10 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
         if (o->wait_head) wake_locked(o);
         changed = true;
     }
+    bool is_shared = o->sh != nullptr;
     punlock(o);
-    if (changed && o->sh) ms_page_notify(o);
     ounlock(o);
+    if (changed && is_shared) ms_page_notify(o);
     if (freed) oref_drop(o);   /* the owned list's reference */
 }
 
@@ -3255,9 +3277,10 @@ static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
         __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
         if (o->wait_head) wake_locked(o);
     }
+    bool is_shared = o->sh != nullptr;
     punlock(o);
-    if (ok && o->sh) ms_page_notify(o);
     ounlock(o);
+    if (ok && is_shared) ms_page_notify(o);
     oref_drop(o);
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000047 /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */);
     if (prev) *prev = old;
@@ -3280,9 +3303,10 @@ static WINAPI __attribute__((noinline, cold)) bool ms_event_op_shared_prev(tt_ob
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) __atomic_store_n(&tt_evs(o)->signaled, false, __ATOMIC_RELAXED);
     overlay_sync(o, tt_evs(o)->signaled);
+    bool is_shared = o->sh != nullptr;
     punlock(o);
-    if (op != 1) ms_page_notify(o);
     ounlock(o);
+    if (op != 1 && is_shared) ms_page_notify(o);
     return prev;
 }
 WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev)
@@ -3317,7 +3341,7 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
     if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
     if (__builtin_expect(o->type != TT_OBJ_MUTEX, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
     tt_thread *me = tt_current();
-    bool ok = true, freed = false;
+    bool ok = true, freed = false, notify = false;
     LONG prev_count = 0;
     olock(o); plock(o);
     tt_mutex_state *m = tt_mxs(o);
@@ -3329,11 +3353,13 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
             __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
             freed = own_unlink(me, o);
             if (o->wait_head) wake_locked(o);
-            if (o->sh) ms_page_notify(o);
+            notify = true;
         }
     }
+    bool is_shared = o->sh != nullptr;
     punlock(o);
     ounlock(o);
+    if (notify && is_shared) ms_page_notify(o);
     if (freed) oref_drop(o);
     oref_drop(o);
     if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000046; /* STATUS_MUTANT_NOT_OWNED */
@@ -3359,9 +3385,10 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
         __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
         if (o->wait_head) wake_locked(o);
     }
+    bool is_shared = o->sh != nullptr;
     punlock(o);
-    if (ok && o->sh) ms_page_notify(o);
     ounlock(o);
+    if (ok && is_shared) ms_page_notify(o);
     oref_drop(o);
     if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
     if (prev) memcpy(prev, &old, sizeof old);
@@ -4157,7 +4184,8 @@ tt_object *tt_wcp_object_new(void)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return nullptr;
-    tt_wcp *w = new tt_wcp();
+    tt_wcp *w = new (std::nothrow) tt_wcp();
+    if (!w) { tt_object_release(o); return nullptr; }
     w->owner_obj = o;
     o->u.custom.kind = TT_WCP_KIND;
     o->u.custom.data = w;
@@ -4234,9 +4262,10 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         __atomic_store_n(&w->state, (uint32_t)WCP_WAITING, __ATOMIC_RELEASE);
         entry_link(target_obj, &w->wait_ent);
     }
+    bool is_shared = target_obj->sh != nullptr;
     punlock(target_obj);
-    if (signaled_now && target_obj->sh) ms_page_notify(target_obj);
     ounlock(target_obj);
+    if (signaled_now && is_shared) ms_page_notify(target_obj);
     if (signaled_now) {
         __atomic_add_fetch(&iocp_obj->refs, 1, __ATOMIC_ACQ_REL);
         w->target = nullptr;
@@ -4390,6 +4419,12 @@ static WINAPI TT_NOSP NTSTATUS tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 }
 static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { if (!cs) return 0; DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
 
+static inline void teb_owned_cs_delta(LONG delta)
+{
+    uint8_t *teb = tt_teb();
+    if (__builtin_expect(teb != NULL, 1))
+        *(ULONG *)(teb + (TT_64 ? 0x6C : 0x38)) += (ULONG)delta;
+}
 static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
 {
     if (__builtin_expect(!cs, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -4398,6 +4433,7 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
     __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
+    teb_owned_cs_delta(1);
     return TRUE;
 }
 
@@ -4457,6 +4493,7 @@ static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
     uint32_t c = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
     __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
+    teb_owned_cs_delta(1);
     return 0;
 }
 
@@ -4466,6 +4503,7 @@ static WINAPI NTSTATUS tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
     LONG rc = cs->RecursionCount - 1;
     __atomic_store_n(&cs->RecursionCount, rc, __ATOMIC_RELAXED);
     if (rc > 0) return 0;
+    if (rc == 0) teb_owned_cs_delta(-1);
     __atomic_store_n(&cs->OwningThread, (HANDLE)0, __ATOMIC_RELAXED); cs->LockCount = -1;
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
     return 0;

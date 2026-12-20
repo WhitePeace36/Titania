@@ -172,6 +172,7 @@ static int64_t suspend_bias_measure(void)
     if (hi >= 0) return 0;
     return lo - (lo % 100 + 100) % 100;   /* rounded down, also below 0 */
 }
+uint32_t tt_suspend_bias_epoch;
 static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen)
 {
     int64_t bias = suspend_bias_measure();
@@ -180,20 +181,22 @@ static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen
         if (seen != INT64_MIN && bias - seen > -500000 && bias - seen < 500000) return seen;
         /* never regress a previously published suspend bias (e.g. concurrent thread already stored a newer resume) */
         if (seen != INT64_MIN && seen > bias) return seen;
-        int64_t expected = seen;
-        if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            /* Invalidate TSC QPC cache on resume so callers never pair post-resume bias with stale pre-suspend TSC boot0_ns. */
-            if (expected != INT64_MIN)
-                __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
-            return bias;
+        /* Bump epoch and invalidate TSC QPC cache BEFORE publishing the new suspend_bias so no reader
+         * observing the post-resume bias can still see ready==1 with a stale pre-suspend TSC boot0_ns,
+         * and kuser::update_clocks cannot re-arm ready=1 over a concurrent resume. */
+        if (seen != INT64_MIN) {
+            __atomic_add_fetch(&tt_suspend_bias_epoch, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
         }
+        if (__atomic_compare_exchange_n(&suspend_bias, &seen, bias, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return bias;
         /* CAS failed: seen now holds the current suspend_bias; re-check against it. */
     }
 }
 int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
 {
     int64_t b = boot_ns();
-    int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_RELAXED);
+    int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cached != INT64_MIN, 1)) {   /* the sentinel is tested first: b - mono_ns - INT64_MIN overflows */
         int64_t d = b - mono_ns - cached;
         if (__builtin_expect(d > -500000 && d < 500000, 1)) return cached;
@@ -1069,7 +1072,7 @@ static void ensure_thread_dtor(void *p)
     if (t->dr7) tt_dr_clear(t);
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
+    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
     if (t->msgq) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
@@ -1767,7 +1770,7 @@ static void *thread_trampoline(void *p)
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
-    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
+    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }            /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid) */
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
@@ -1855,7 +1858,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         if (t->dr7) tt_dr_clear(t);
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-        { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
+        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
         thread_list_remove(t);
@@ -1995,6 +1998,12 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
                     com = rsv - 0x2000u;
                 }
             }
+        }
+        if (!r && rsv > tt_max_app_address()) {
+            /* A stack reservation larger than user VA space (e.g. 1ULL << 47) fails with STATUS_NO_MEMORY /
+             * ERROR_NOT_ENOUGH_MEMORY on Win11 rather than NtAllocateVirtualMemory's STATUS_INVALID_PARAMETER. */
+            stack_ntst = (NTSTATUS)0xC0000017u;
+            r = ENOMEM;
         }
         if (!r) {
             void *wbase = NULL;

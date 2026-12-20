@@ -2566,7 +2566,10 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
     memset(si, 0, sizeof *si);
     si->cb = sizeof *si;
     si->wShowWindow = 1;
-    RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    RTL_USER_PROCESS_PARAMETERS *pp = (peb && tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *)))
+        ? *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters) : NULL;
+    if (pp && !tt_mem_readable(pp, sizeof *pp)) pp = NULL;
     if (pp) {
         si->dwX = pp->StartingX; si->dwY = pp->StartingY;
         si->dwXSize = pp->CountX; si->dwYSize = pp->CountY;
@@ -2599,9 +2602,9 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
         si->hStdOutput = INVALID_HANDLE_VALUE;
         si->hStdError = INVALID_HANDLE_VALUE;
     }
-    if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {
-        si->cbReserved2 = (WORD)tt_spawn_info->reserved2_size;
-        si->lpReserved2 = (BYTE *)tt_spawn_info + tt_spawn_info->reserved2_off;
+    if (pp && pp->RuntimeData.Length) {
+        si->cbReserved2 = pp->RuntimeData.Length;
+        si->lpReserved2 = (BYTE *)pp->RuntimeData.Buffer;
     }
 }
 /* the ANSI copy is made once (Windows): later changes to the process parameters show in GetStartupInfoW only */

@@ -472,15 +472,15 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
     if (!__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return false;   /* every CloseHandle comes here */
     uint64_t only_serial = only ? only->serial : 0;
     auto matches = [&](const lk_wait *w) {
-        return w->o == o && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial);
+        return (!o || w->o == o) && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial);
     };
     bool any = false, wake = false;
     fl_lock();
     for (lk_wait *w : flocks_waits)
         if (matches(w) && !w->cancelled && !w->completing) { w->cancelled = true; any = true; }
-    if (!ov && !only) {
+    if (!ov) {
         for (sync_lk_wait *sw : flocks_sync_waits)
-            if (sw->o == o && !sw->cancelled) { sw->cancelled = true; any = true; }
+            if ((!o || sw->o == o) && (!only || sw->issuer == only_serial) && !sw->cancelled) { sw->cancelled = true; any = true; }
     }
     if (any) wake = fl_mark_wake();
     if (wake) {
@@ -619,7 +619,13 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             if (!l) {
                 for (tt_flocks *f : flocks_files) if (f->dev == st.st_dev && f->ino == st.st_ino) { l = f; break; }
                 if (!l) {
-                    l = new tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false };
+                    l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false };
+                    if (!l) {
+                        fl_unlock();
+                        if (kfd >= 0) close(kfd);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
                     flocks_files.push_back(l);
                     kfd = -1;
                 }
@@ -660,7 +666,16 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                 __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
             }
-            lk_wait *w = new lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false, evless };
+            lk_wait *w = new (std::nothrow) lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false, evless };
+            if (!w) {
+                if (evless) {
+                    __atomic_sub_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+                }
+                fl_unlock();
+                if (me_obj) tt_object_release(me_obj);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             if (w->nt.ev) __atomic_add_fetch(&w->nt.ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             flocks_waits.push_back(w);

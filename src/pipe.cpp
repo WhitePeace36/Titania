@@ -1737,6 +1737,12 @@ static inline void xpw_wake_cancel_fd(int cfd)
     do { wr = write(cfd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
     (void)wr;
 }
+static uint32_t g_xpw_done_seq;
+static inline void xpw_signal_done_wake()
+{
+    __atomic_add_fetch(&g_xpw_done_seq, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+}
 static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD status,
                               bool *did_any = nullptr, std::vector<PipeDone> *done_out = nullptr)
 {
@@ -1744,6 +1750,9 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     uint32_t cst = status ? status : (uint32_t)ST_CANCELLED;
     std::vector<PipeDone> local_done;
     std::vector<PipeDone> *done = done_out ? done_out : &local_done;
+    xpw_op *wait_op = nullptr;
+    OVERLAPPED_ *wait_ov = nullptr;
+    xpw_deferred *wait_cur_d = nullptr;
     {
         tt::ScopedLock l(p->fd_lock);
         xpw_op *op = p->xpw;
@@ -1755,6 +1764,8 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
                     wake = true;
                     if (did_any) *did_any = true;
                 }
+                wait_op = op;
+                wait_ov = op->ov;
             }
             if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
                 uint32_t z = 0;
@@ -1762,6 +1773,8 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
                     wake = true;
                     if (did_any) *did_any = true;
                 }
+                wait_op = op;
+                wait_cur_d = op->cur_d;
             }
         }
         for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
@@ -1777,6 +1790,22 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
         }
         if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
         if (wake && op) xpw_wake_cancel_fd(op->cancel_fd);
+    }
+    if (wait_op) {
+        /* Completion barrier: wait until xpw_watcher finishes writing the cancelled OVERLAPPED. */
+        uint64_t end = tt_monotonic_100ns() + 5000000ull;   /* 500 ms bound */
+        for (;;) {
+            uint32_t seq = __atomic_load_n(&g_xpw_done_seq, __ATOMIC_SEQ_CST);
+            bool busy = false;
+            {
+                tt::ScopedLock l(p->fd_lock);
+                if (p->xpw == wait_op && ((wait_ov && wait_op->ov == wait_ov) || (wait_cur_d && wait_op->cur_d == wait_cur_d)))
+                    busy = true;
+            }
+            if (!busy || tt_monotonic_100ns() >= end) break;
+            struct timespec ts = { 0, 10000000 };
+            syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
+        }
     }
     if (!done_out) flush_pipe_done(local_done);
 }
@@ -1823,11 +1852,12 @@ static void *xpw_watcher(void *arg)
             }
             unguard(p->n);
         }
-        OVERLAPPED_ *pov = nullptr;
-        if (p) { tt::ScopedLock l(p->fd_lock); pov = op->ov; op->ov = nullptr; }
-        else { pov = op->ov; op->ov = nullptr; }
+        OVERLAPPED_ *pov = op->ov;
         if (pov) tt_overlapped_complete(o, pov, (DWORD)comp_st, comp_bytes, false);
         if (!op->skip_done) tt_pipe_transfer_done(o);
+        if (p) { tt::ScopedLock l(p->fd_lock); op->ov = nullptr; }
+        else { op->ov = nullptr; }
+        xpw_signal_done_wake();
     } else if (p && sl && xpw_active_dir(p, true)) {
         /* Phase 1b: waiter mode — wait for another process's same-direction sidecar to clear before draining xpw_q. */
         while (xpw_active_dir(p, true)) {
@@ -1895,14 +1925,16 @@ static void *xpw_watcher(void *arg)
                 }
             }
         }
-        if (p) { tt::ScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; }
         if (d->apc && d->ov) pipe_complete_apc(d->ov, dst, dst ? 0 : d->orig_n, d->apc, d->apc_thread, true);
         else if (d->ov) tt_overlapped_complete(d->o, d->ov, (DWORD)dst, dst ? 0 : d->orig_n, false);
         if (!d->skip_done && d->ov) tt_pipe_transfer_done(d->o);
+        if (p) { tt::ScopedLock l(p->fd_lock); if (op->cur_d == d) op->cur_d = nullptr; }
+        xpw_signal_done_wake();
         tt_object *do_rel = d->o;
         delete d;
         if (do_rel) tt_object_release(do_rel);
     }
+    xpw_signal_done_wake();
     close(op->cancel_fd);
     delete op;
     tt_object_release(o);
@@ -3060,8 +3092,45 @@ void tt_pipe_last_close(tt_object *o)
         end_disconnect(o, p);
     }
 }
+static pthread_mutex_t g_live_pipes_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<tt_object *> g_live_pipes;
+static uint32_t g_live_pipes_n;
+static void live_pipe_add(tt_object *o)
+{
+    tt::ScopedLock l(g_live_pipes_lock);
+    g_live_pipes.push_back(o);
+    __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
+}
+static void live_pipe_remove(tt_object *o)
+{
+    tt::ScopedLock l(g_live_pipes_lock);
+    for (size_t i = 0; i < g_live_pipes.size(); i++) {
+        if (g_live_pipes[i] == o) {
+            g_live_pipes[i] = g_live_pipes.back();
+            g_live_pipes.pop_back();
+            __atomic_store_n(&g_live_pipes_n, (uint32_t)g_live_pipes.size(), __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+void tt_pipe_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE)) return;
+    std::vector<tt_object *> snap;
+    {
+        tt::ScopedLock l(g_live_pipes_lock);
+        snap.reserve(g_live_pipes.size());
+        for (tt_object *o : g_live_pipes)
+            if (tt_object_try_ref(o)) snap.push_back(o);
+    }
+    for (tt_object *o : snap) {
+        if (o->u.file.pipe) tt_pipe_cancel_conn(o, nullptr, t, ST_CANCELLED);
+        tt_object_release(o);
+    }
+}
 void tt_pipe_release(tt_object *o)
 {
+    live_pipe_remove(o);
     tt_pipe *p = o->u.file.pipe;
     if (!p) return;
     if (p->conn) {
@@ -3276,6 +3345,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)getpid(); p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
+    live_pipe_add(o);
     DWORD granted = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0)
                   | (open_mode & (0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */));
     o->u.file.access = granted;
@@ -3710,6 +3780,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     p->conn = stashed_conn;
     o->u.file.pipe = p;
+    live_pipe_add(o);
     if (stashed_conn) { tt::ScopedLock cl(stashed_conn->mu); stashed_conn->ends[1] = o; }
     HANDLE h = tt_handle_alloc_access(o, granted | (access & 0x01000000u) | 0x00800000u);
     if (!h) {
@@ -4226,7 +4297,8 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 DWORD k = want < lft ? want : lft;
                 if (tt_poke_copy(buf, p->left.data() + p->loff, k)) got = k; else bad = true;
             } else if (want && p->msg_rem) {
-                ssize_t r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT);
+                ssize_t r;
+                do { r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
                 got = r > 0 ? (DWORD)r : 0;
                 if (r < 0 && errno == EFAULT) bad = true;
             } else if (want) {
@@ -4235,12 +4307,14 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 struct msghdr mh = {};
                 mh.msg_iov = iov;
                 mh.msg_iovlen = 2;
-                ssize_t r = recvmsg(fd, &mh, MSG_PEEK | MSG_DONTWAIT);
+                ssize_t r;
+                do { r = recvmsg(fd, &mh, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
                 got = r > (ssize_t)sizeof dhdr ? (DWORD)((size_t)r - sizeof dhdr) : 0u;
                 if (r < 0 && errno == EFAULT) bad = true;
             }
         } else if (buf && n && q) {
-            ssize_t r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT);
+            ssize_t r;
+            do { r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
             got = r > 0 ? (DWORD)r : 0;
             if (r < 0 && errno == EFAULT) bad = true;
         }
@@ -4685,7 +4759,8 @@ static int pipe_inh_bundle(int conn_fd, const std::string &ns_path, int slot)
     int sv[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { close(h); return -1; }
     int fds[2] = { conn_fd, h };
-    char cbuf[CMSG_SPACE(sizeof fds)] = {}, b = 'P';
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    char b = 'P';
     struct iovec iov = { &b, 1 };
     struct msghdr m = {};
     m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
@@ -4820,6 +4895,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
         }
     }
     o->u.file.pipe = p;
+    live_pipe_add(o);
     return o;
 }
 

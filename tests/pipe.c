@@ -308,7 +308,7 @@ static void test_cancel_reused_handle(void)
 
 /* CancelIo cancels only the operations the calling thread issued; CancelIoEx(h, NULL) those of every
  * thread (bug: CancelIo cancelled every thread's operations on the handle) */
-static HANDLE ct_srv, ct_go, ct_done; static OVERLAPPED ct_ov; static char ct_buf[8];
+static HANDLE ct_srv, ct_go, ct_done, ct_exit; static OVERLAPPED ct_ov; static char ct_buf[8];
 static DWORD WINAPI ct_reader(void *arg)
 {
     DWORD n;
@@ -317,6 +317,8 @@ static DWORD WINAPI ct_reader(void *arg)
     WaitForSingleObject(ct_go, 5000);
     if (arg) { if (!CancelIo(ct_srv)) return 2; }   /* its own CancelIo */
     SetEvent(ct_done);
+    /* Stay alive until parent finishes CancelIoEx check; exiting cancels pending I/O (IoCancelThreadIo). */
+    WaitForSingleObject(ct_exit, 5000);
     return 0;
 }
 static void test_cancelio_thread(void)
@@ -324,6 +326,7 @@ static void test_cancelio_thread(void)
     HANDLE cli; DWORD n;
     make_pair("cancelio_thread", &ct_srv, &cli);
     ct_go = CreateEventW(NULL, FALSE, FALSE, NULL); ct_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ct_exit = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (int own = 0; own < 2; own++) {
         memset(&ct_ov, 0, sizeof ct_ov); ct_ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         HANDLE th = CreateThread(NULL, 0, ct_reader, (void *)(ULONG_PTR)own, 0, NULL);
@@ -339,9 +342,10 @@ static void test_cancelio_thread(void)
             CHECK(CancelIoEx(ct_srv, NULL));
             CHECK(!GetOverlappedResult(ct_srv, &ct_ov, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
         }
+        SetEvent(ct_exit);
         WaitForSingleObject(th, 5000); CloseHandle(th); CloseHandle(ct_ov.hEvent);
     }
-    CloseHandle(cli); CloseHandle(ct_srv); CloseHandle(ct_go); CloseHandle(ct_done);
+    CloseHandle(cli); CloseHandle(ct_srv); CloseHandle(ct_go); CloseHandle(ct_done); CloseHandle(ct_exit);
 }
 
 /* CancelIoEx racing a readiness completion: two reads pend on one pipe, one byte arrives, and the

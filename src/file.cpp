@@ -295,7 +295,7 @@ static constexpr DWORD TT_FILE_ACCESS_TRACKED = 0x00800000u;   /* matches TT_ACC
 static inline DWORD win32_file_granted(DWORD acc, DWORD flags)
 {
     /* Windows kernelbase!CreateFileW always adds SYNCHRONIZE | FILE_READ_ATTRIBUTES (and DELETE for DELETE_ON_CLOSE). */
-    return tt_file_access(acc | 0x00100080u | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0)) | TT_FILE_ACCESS_TRACKED;
+    return tt_file_access(acc | 0x00100080u | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0)) | (acc & 0x01000000u) | TT_FILE_ACCESS_TRACKED;
 }
 static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share, DWORD disp, DWORD flags, bool dir)
 {
@@ -456,6 +456,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.waits |= (3u << 3);   /* FILE_SEEK_NULL: /dev/null cached without fstat per read */
         HANDLE h = tt_handle_alloc(o);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
         return h;
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
@@ -501,6 +502,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.ksecdd = !is_nsi;
         HANDLE h = tt_handle_alloc(o);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
         return h;
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
@@ -546,6 +548,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         char dos_tgt[PATH_MAX];
         if (!tt_dos_device_lookup_drive((char)(dp[0] | 0x20), dos_tgt, sizeof dos_tgt)) {
             tt_set_last_error(ERROR_PATH_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
             return INVALID_HANDLE_VALUE;
         }
     }
@@ -1014,6 +1023,13 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         memcpy(&sd, (const BYTE *)sa + sizeof(void *), sizeof sd);
         if (sd) {
             if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        }
+    }
+    if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (!tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
+            return INVALID_HANDLE_VALUE;
         }
     }
     DWORD rights = tt_file_access(acc) & ~0x100000u;
@@ -2312,7 +2328,6 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
         NTSTATUS mst = 0;
         if (::tt_mailslot_any()) {
-            if (eobj) tt_event_reset(eobj.get());
             if (::tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) {
                 if (apc && !fobj->port && mst != (NTSTATUS)0x103 && ((ULONG)mst >> 30) != 3) {
                     extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);

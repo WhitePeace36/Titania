@@ -225,6 +225,7 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
     tt_object *o = tt_object_new((int)p->type);
     if (!o) return NULL;   /* out of memory: fd and p stay the caller's */
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
+    __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     reg_add(o, o->sh);
     if (o->type == TT_OBJ_TIMER) {
         o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
@@ -284,7 +285,7 @@ static bool ns_linked(int fd)
 static void ns_discard(int fd, const std::string &path)
 {
     if (ns_linked(fd)) unlink(path.c_str());
-    flock(fd, LOCK_UN);
+    while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
 }
 /* a new namespace file that appears under its name already locked exclusively: an anonymous file (O_TMPFILE, or a
  * private temporary name) is locked, then linked to the name. Bug: the creator made the name with O_EXCL and locked
@@ -359,10 +360,14 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
 void ns_release(int fd, const char *path)
 {
     tt_nosuspend_enter();
-    flock(fd, LOCK_UN);
-    if (path && flock(fd, LOCK_EX | LOCK_NB) == 0) {   /* we were the last holder */
-        if (ns_linked(fd)) unlink(path);
-        flock(fd, LOCK_UN);
+    while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
+    if (path) {
+        int r;
+        while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
+        if (r == 0) {   /* we were the last holder */
+            if (ns_linked(fd)) unlink(path);
+            while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
+        }
     }
     tt_nosuspend_leave();
 }
@@ -524,8 +529,11 @@ void tt_shobj_unlock(tt_object *o)
 void tt_shobj_notify(tt_object *o)
 {
     if (!o->sh) return;
-    __atomic_add_fetch(&o->sh->p->seq, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &o->sh->p->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);
+    tt_shared_page *p = o->sh->p;
+    /* Skip single-process tt-shobj-relay FUTEX_WAKE storms: local waiters are already woken via wake_locked(). */
+    if (__atomic_load_n(&p->tm_pad, __ATOMIC_SEQ_CST) <= 1u) return;
+    __atomic_add_fetch(&p->seq, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &p->seq, FUTEX_WAKE, 0x7FFFFFFF, NULL, NULL, 0);
 }
 
 bool tt_shobj_promote(tt_object *o)
@@ -540,8 +548,11 @@ bool tt_shobj_promote(tt_object *o)
     init_page(p, o->type, o);
     extern void tt_object_sd_mirror_to_page(tt_object *o, void *page);
     tt_object_sd_mirror_to_page(o, p);
-    o->sh = new tt_shobj{ p, fd, NULL, file_id(fd) };
-    reg_add(o, o->sh);
+    tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, NULL, file_id(fd) };
+    if (!sh) { munmap(p, PAGE_SIZE_); close(fd); return false; }
+    __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&o->sh, sh, __ATOMIC_RELEASE);
+    reg_add(o, sh);
     return true;
 }
 tt_object *tt_shobj_attach(int fd)
@@ -565,6 +576,8 @@ void tt_shobj_destroy(tt_object *o)
     tt_shobj *s = o->sh;
     o->sh = NULL;
     reg_remove(s);
+    uint32_t c = __atomic_load_n(&s->p->tm_pad, __ATOMIC_RELAXED);
+    while (c > 0 && !__atomic_compare_exchange_n(&s->p->tm_pad, &c, c - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
     munmap(s->p, PAGE_SIZE_);
     if (s->path) ns_release(s->fd, s->path);
     close(s->fd);
@@ -577,8 +590,10 @@ static bool ns_held(const std::string &path)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    bool held = flock(fd, LOCK_EX | LOCK_NB) != 0;
-    if (!held) flock(fd, LOCK_UN);
+    int r;
+    while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
+    bool held = r != 0;
+    if (!held) while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
     close(fd);
     return held;
 }
@@ -825,7 +840,8 @@ int tt_named_section_bundle(int data_fd, int hold)
     int h = tt_ns_hold(hold), sv[2] = { -1, -1 };
     if (h < 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { if (h >= 0) close(h); return -1; }
     int fds[2] = { data_fd, h };
-    char cbuf[CMSG_SPACE(sizeof fds)] = {}, b = 'S';
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    char b = 'S';
     struct iovec iov = { &b, 1 };
     struct msghdr m = {};
     m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
@@ -879,7 +895,9 @@ int tt_ns_hold(int fd)
     char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
     int n = open(p, O_RDWR | O_CLOEXEC);
     if (n < 0) return -1;
-    if (flock(n, LOCK_SH | LOCK_NB) || !ns_linked(n)) { close(n); return -1; }   /* (cannot block while we hold it) */
+    int fr;
+    while ((fr = flock(n, LOCK_SH | LOCK_NB)) < 0 && errno == EINTR) {}
+    if (fr || !ns_linked(n)) { close(n); return -1; }   /* (cannot block while we hold it) */
     return n;
 }
 /* a pagefile-backed named section's last handle (its namespace file is its data) */

@@ -16,6 +16,7 @@
  * NtQueryWnfStateNameInformation answers for these names; NtUpdateWnfStateData writes none (no program may).
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "xwindow.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -241,34 +242,38 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
     if (!tt_probe_write_range(stamp, sizeof *stamp, &pst)) return (NTSTATUS_)pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) return (NTSTATUS_)pst;
     ULONG have = 0;
-    memcpy(&have, size, sizeof have);
+    if (!tt_poke_copy(&have, size, sizeof have)) return ST_ACCESS_VIOLATION;
     if (buf && have && !tt_probe_write_range(buf, have, &pst)) return (NTSTATUS_)pst;
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val != WNF_SHEL_FOREGROUND) {
-        tt::ScopedLock lk(wnf_store_lock);
-        auto &stmap = wnf_states();
-        auto it = stmap.find((uint64_t)state_val);
-        if (it == stmap.end())
-            return ST_OBJECT_NAME_NOT_FOUND_;
-        const wnf_state_entry &e = it->second;
-        ULONG st = e.stamp;
-        ULONG need = (ULONG)e.data.size();
-        memcpy(stamp, &st, sizeof st);
-        memcpy(size, &need, sizeof need);
+        ULONG st = 0, need = 0;
+        std::vector<uint8_t> staged;
+        {
+            tt::ScopedLock lk(wnf_store_lock);
+            auto &stmap = wnf_states();
+            auto it = stmap.find((uint64_t)state_val);
+            if (it == stmap.end())
+                return ST_OBJECT_NAME_NOT_FOUND_;
+            const wnf_state_entry &e = it->second;
+            st = e.stamp;
+            need = (ULONG)e.data.size();
+            if (need > 0 && buf && have >= need) staged = e.data;
+        }
+        if (!tt_poke_copy(stamp, &st, sizeof st) || !tt_poke_copy(size, &need, sizeof need))
+            return ST_ACCESS_VIOLATION;
         if (need == 0) return ST_SUCCESS;
         if (have < need || !buf) return ST_BUFFER_TOO_SMALL;
-        memcpy(buf, e.data.data(), need);
+        if (!tt_poke_copy(buf, staged.data(), need)) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     uint32_t st, pid;
     foreground(&st, &pid);
-    memcpy(stamp, &st, sizeof st);
-    if (!st) { ULONG z = 0; memcpy(size, &z, sizeof z); return ST_SUCCESS; }   /* never written */
+    if (!tt_poke_copy(stamp, &st, sizeof st)) return ST_ACCESS_VIOLATION;
+    if (!st) { ULONG z = 0; return tt_poke_copy(size, &z, sizeof z) ? ST_SUCCESS : ST_ACCESS_VIOLATION; }   /* never written */
     ULONG need = sizeof pid;
-    memcpy(size, &need, sizeof need);
+    if (!tt_poke_copy(size, &need, sizeof need)) return ST_ACCESS_VIOLATION;
     if (have < sizeof pid || !buf) return ST_BUFFER_TOO_SMALL;
-    memcpy(buf, &pid, sizeof pid);
-    return ST_SUCCESS;
+    return tt_poke_copy(buf, &pid, sizeof pid) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, uint64_t state, ULONG stamp, void *callback, void *context,
@@ -394,8 +399,12 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (len > 4096 /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
-    if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
-    if (type && !tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst)) return (NTSTATUS_)pst;
+    uint8_t staged_buf[4096];
+    if (len && (!tt_probe_read_range(buf, len, &pst) || !tt_poke_copy(staged_buf, buf, len)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
+    uint8_t staged_type[16];
+    if (type && (!tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst) || !tt_poke_copy(staged_type, type, 16)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt_object *ev_to_signal = nullptr;
@@ -406,10 +415,10 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
         if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
         wnf_state_entry &e = it->second;
         if (len > e.max_size) return ST_INVALID_PARAMETER;
-        if (e.has_type && type && memcmp(e.type_id, type, 16) != 0) return ST_INVALID_PARAMETER;
+        if (e.has_type && type && memcmp(e.type_id, staged_type, 16) != 0) return ST_INVALID_PARAMETER;
         if (check_stamp && e.stamp != match_stamp) return ST_UNSUCCESSFUL;
         e.data.resize(len);
-        if (len) memcpy(e.data.data(), buf, len);
+        if (len) memcpy(e.data.data(), staged_buf, len);
         e.stamp++;
         if (e.stamp == 0) e.stamp = 1;
         bool any_sub = false;
@@ -434,11 +443,13 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(state_out, sizeof(uint64_t), &pst)) return (NTSTATUS_)pst;
-    if (type_id && !tt_probe_read_range(type_id, 16, &pst)) return (NTSTATUS_)pst;
+    uint8_t staged_type[16];
+    if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_poke_copy(staged_type, type_id, 16)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (!security_descriptor) return ST_INVALID_PARAMETER;
     uint8_t sd_hdr[4] = {};
-    if (!tt_probe_read_range(security_descriptor, sizeof sd_hdr, &pst)) return (NTSTATUS_)pst;
-    memcpy(sd_hdr, security_descriptor, sizeof sd_hdr);
+    if (!tt_probe_read_range(security_descriptor, sizeof sd_hdr, &pst) || !tt_poke_copy(sd_hdr, security_descriptor, sizeof sd_hdr))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
     if (sd_hdr[0] != 1) return ST_INVALID_SECURITY_DESCR;
     WORD sd_ctrl = 0;
     memcpy(&sd_ctrl, sd_hdr + 2, sizeof sd_ctrl);
@@ -467,12 +478,11 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
         e.max_size = max_state_size ? max_state_size : 4096u;
         if (type_id) {
             e.has_type = true;
-            memcpy(e.type_id, type_id, 16);
+            memcpy(e.type_id, staged_type, 16);
         }
         wnf_states()[encoded] = std::move(e);
     }
-    memcpy(state_out, &encoded, sizeof encoded);
-    return ST_SUCCESS;
+    return tt_poke_copy(state_out, &encoded, sizeof encoded) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS_ tt_NtDeleteWnfStateData(const uint64_t *state, const void *explicit_scope)
@@ -613,47 +623,57 @@ static WINAPI NTSTATUS_ tt_NtGetCompleteWnfStateSubscription(const uint64_t *old
     if (buf_size && !tt_probe_write_range(delivery_buf, buf_size, &pst)) return (NTSTATUS_)pst;
     if (buf_size < sizeof(WNF_DELIVERY_DESCRIPTOR_)) return ST_BUFFER_TOO_SMALL;
 
-    tt::ScopedLock lk(wnf_store_lock);
-    auto &ks = wnf_ksubs();
-    for (wnf_ksub &k : ks) {
-        if (!k.pending) continue;
-        WNF_DELIVERY_DESCRIPTOR_ desc = {};
-        desc.SubscriptionId = k.id;
-        desc.StateName = k.state;
-        desc.EventMask = k.event_mask;
-        desc.StateDataOffset = (ULONG)sizeof(WNF_DELIVERY_DESCRIPTOR_);
-        const uint8_t *payload = nullptr;
-        uint32_t fg_pid = 0;
-        ULONG payload_sz = 0;
-        if (k.state == WNF_SHEL_FOREGROUND) {
-            uint32_t fg_st = 0;
-            foreground(&fg_st, &fg_pid);
-            desc.ChangeStamp = fg_st;
-            if (fg_st) {
-                payload = (const uint8_t *)&fg_pid;
-                payload_sz = sizeof fg_pid;
+    WNF_DELIVERY_DESCRIPTOR_ desc = {};
+    std::vector<uint8_t> staged_payload;
+    bool found = false, too_small = false;
+    {
+        tt::ScopedLock lk(wnf_store_lock);
+        auto &ks = wnf_ksubs();
+        for (wnf_ksub &k : ks) {
+            if (!k.pending) continue;
+            desc = {};
+            desc.SubscriptionId = k.id;
+            desc.StateName = k.state;
+            desc.EventMask = k.event_mask;
+            desc.StateDataOffset = (ULONG)sizeof(WNF_DELIVERY_DESCRIPTOR_);
+            uint32_t fg_pid = 0;
+            const uint8_t *payload = nullptr;
+            ULONG payload_sz = 0;
+            if (k.state == WNF_SHEL_FOREGROUND) {
+                uint32_t fg_st = 0;
+                foreground(&fg_st, &fg_pid);
+                desc.ChangeStamp = fg_st;
+                if (fg_st) {
+                    payload = (const uint8_t *)&fg_pid;
+                    payload_sz = sizeof fg_pid;
+                }
+            } else {
+                auto it = wnf_states().find(k.state);
+                if (it == wnf_states().end()) { k.pending = false; continue; }
+                desc.ChangeStamp = it->second.stamp;
+                if (it->second.has_type) memcpy(desc.TypeId, it->second.type_id, 16);
+                payload_sz = (ULONG)it->second.data.size();
+                payload = payload_sz ? it->second.data.data() : nullptr;
             }
-        } else {
-            auto it = wnf_states().find(k.state);
-            if (it == wnf_states().end()) { k.pending = false; continue; }
-            desc.ChangeStamp = it->second.stamp;
-            if (it->second.has_type) memcpy(desc.TypeId, it->second.type_id, 16);
-            payload_sz = (ULONG)it->second.data.size();
-            payload = payload_sz ? it->second.data.data() : nullptr;
+            desc.StateDataSize = payload_sz;
+            found = true;
+            if (buf_size < sizeof(WNF_DELIVERY_DESCRIPTOR_) + payload_sz) {
+                too_small = true;
+                break;
+            }
+            if (payload_sz && payload) staged_payload.assign(payload, payload + payload_sz);
+            k.seen_stamp = desc.ChangeStamp;
+            k.pending = false;
+            break;
         }
-        desc.StateDataSize = payload_sz;
-        if (buf_size < sizeof(WNF_DELIVERY_DESCRIPTOR_) + payload_sz) {
-            memcpy(delivery_buf, &desc, sizeof desc);
-            return ST_BUFFER_TOO_SMALL;
-        }
-        memcpy(delivery_buf, &desc, sizeof desc);
-        if (payload_sz && payload)
-            memcpy((uint8_t *)delivery_buf + sizeof(WNF_DELIVERY_DESCRIPTOR_), payload, payload_sz);
-        k.seen_stamp = desc.ChangeStamp;
-        k.pending = false;
-        return ST_SUCCESS;
     }
-    return ST_NO_MORE_ENTRIES;
+    if (!found) return ST_NO_MORE_ENTRIES;
+    if (!tt_poke_copy(delivery_buf, &desc, sizeof desc)) return ST_ACCESS_VIOLATION;
+    if (too_small) return ST_BUFFER_TOO_SMALL;
+    if (!staged_payload.empty() &&
+        !tt_poke_copy((uint8_t *)delivery_buf + sizeof(WNF_DELIVERY_DESCRIPTOR_), staged_payload.data(), staged_payload.size()))
+        return ST_ACCESS_VIOLATION;
+    return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)

@@ -199,6 +199,11 @@ struct dw_completion {
     tt_object *thread = nullptr;
     NTSTATUS status = 0;
     DWORD bytes = 0;
+    void *buf = nullptr;
+    std::vector<uint8_t> data;
+    uint32_t *sync_done = nullptr;
+    DWORD *sync_bytes = nullptr;
+    NTSTATUS *sync_status = nullptr;
     void *nt_iosb = nullptr;
     tt_object *nt_event = nullptr;
     void *nt_apc = nullptr;
@@ -206,7 +211,8 @@ struct dw_completion {
     uint32_t nt_gen = 0;
 };
 static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS status, DWORD bytes,
-                                       bool owner_pinned, bool signal_owner, bool sync_success = false);
+                                       bool owner_pinned, bool signal_owner, bool sync_success = false,
+                                       std::vector<uint8_t> data = {});
 
 /* the queued records into pending request buffer(s) (dw_lock held) */
 static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bool take_owner_ref)
@@ -227,32 +233,46 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             dw_req done_req = r;
             w->reqs.erase(w->reqs.begin());
             dw_completion c = finish_req_locked(w->owner, done_req, ST_DELETE_PENDING, 0, pinned, want_sig, false);
-            if (c.has) comps->push_back(c);
+            if (c.has) comps->push_back(std::move(c));
             continue;
         }
         DWORD used = 0;
+        std::vector<uint8_t> staged;
         bool enum_dir = w->overflow || w->zero_buf || r.zero_buf;
         if (!enum_dir) {
-            if (!r.buf || !tt_mem_writable(r.buf, r.len)) {
+            if (!r.buf || !r.len) {
                 enum_dir = true;
                 w->queue.clear();
             } else {
-                BYTE *b = (BYTE *)r.buf; DWORD *prev_next = nullptr;
                 size_t i = 0;
                 for (; i < w->queue.size(); i++) {
                     const auto &[act, name] = w->queue[i];
+                    (void)act;
                     DWORD off = (used + 3u) & ~3u;
                     DWORD raw_sz = (DWORD)(12 + name.size() * 2);
                     if (off + raw_sz > r.len) break;
-                    if (off > used) memset(b + used, 0, off - used);
-                    DWORD *rec = (DWORD *)(b + off);
-                    if (prev_next) *prev_next = (DWORD)((BYTE *)rec - (BYTE *)prev_next);
-                    rec[0] = 0; rec[1] = act; rec[2] = (DWORD)(name.size() * 2);
-                    memcpy(rec + 3, name.data(), name.size() * 2);
-                    prev_next = rec;
                     used = off + raw_sz;
                 }
-                if (i == 0) { used = 0; enum_dir = true; }   /* not even one fits: the caller has to rescan */
+                if (i == 0) {
+                    used = 0;
+                    enum_dir = true;
+                } else {
+                    staged.assign(used, 0);
+                    BYTE *b = staged.data();
+                    DWORD *prev_next = nullptr;
+                    DWORD cur = 0;
+                    for (size_t k = 0; k < i; k++) {
+                        const auto &[act, name] = w->queue[k];
+                        DWORD off = (cur + 3u) & ~3u;
+                        DWORD raw_sz = (DWORD)(12 + name.size() * 2);
+                        DWORD *rec = (DWORD *)(b + off);
+                        if (prev_next) *prev_next = (DWORD)((BYTE *)rec - (BYTE *)prev_next);
+                        rec[0] = 0; rec[1] = act; rec[2] = (DWORD)(name.size() * 2);
+                        memcpy(rec + 3, name.data(), name.size() * 2);
+                        prev_next = rec;
+                        cur = off + raw_sz;
+                    }
+                }
                 w->queue.erase(w->queue.begin(), i ? w->queue.begin() + i : w->queue.end());
             }
         } else w->queue.clear();
@@ -261,8 +281,8 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         w->overflow = false;
         dw_req done_req = r;
         w->reqs.erase(w->reqs.begin());
-        dw_completion c = finish_req_locked(w->owner, done_req, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, pinned, want_sig, !take_owner_ref);
-        if (c.has) comps->push_back(c);
+        dw_completion c = finish_req_locked(w->owner, done_req, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, pinned, want_sig, !take_owner_ref, std::move(staged));
+        if (c.has) comps->push_back(std::move(c));
     }
 }
 
@@ -277,18 +297,25 @@ static WINAPI void nt_io_apc_tramp(ULONG_PTR p)
     free(a);
 }
 
-/* detach one request under dw_lock; async completions run outside dw_lock via complete_unlocked */
+/* detach one request under dw_lock; guest buffer copies & completions run outside dw_lock via complete_unlocked */
 static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS status, DWORD bytes,
-                                       bool owner_pinned, bool signal_owner, bool sync_success)
+                                       bool owner_pinned, bool signal_owner, bool sync_success,
+                                       std::vector<uint8_t> data)
 {
     dw_completion comp;
     if (r.sync_done) {
-        *r.sync_bytes = bytes; *r.sync_status = status;
-        __atomic_store_n(r.sync_done, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, r.sync_done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        comp.has = true;
+        comp.owner = owner;
+        comp.owner_ref = owner_pinned && owner != nullptr;
+        comp.thread = r.thread;
+        comp.status = status;
+        comp.bytes = bytes;
+        comp.buf = r.buf;
+        comp.data = std::move(data);
+        comp.sync_done = r.sync_done;
+        comp.sync_bytes = r.sync_bytes;
+        comp.sync_status = r.sync_status;
         r.sync_done = nullptr;
-        if (r.thread) { comp.has = true; comp.thread = r.thread; }
-        if (owner_pinned && owner) { comp.has = true; comp.owner = owner; comp.owner_ref = true; }
     } else if (r.nt_iosb) {
         comp.has = true;
         comp.owner = owner;
@@ -303,6 +330,8 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
         comp.thread = r.thread;
         comp.status = status;
         comp.bytes = bytes;
+        comp.buf = r.buf;
+        comp.data = std::move(data);
     } else if ((r.cb && r.thread) || r.ov) {
         comp.has = true;
         comp.owner = owner;
@@ -312,15 +341,30 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
         comp.thread = r.thread;
         comp.status = status;
         comp.bytes = bytes;
+        comp.buf = r.buf;
+        comp.data = std::move(data);
     } else {
         if (r.thread) { comp.has = true; comp.thread = r.thread; }
         if (owner_pinned && owner) { comp.has = true; comp.owner = owner; comp.owner_ref = true; }
     }
     return comp;
 }
-static void complete_unlocked(const dw_completion &c)
+static void complete_unlocked(dw_completion &c)
 {
     if (!c.has) return;
+    if (!c.data.empty()) {
+        if (!c.buf || !tt_poke_copy(c.buf, c.data.data(), c.data.size())) {
+            c.status = ST_NOTIFY_ENUM_DIR_;
+            c.bytes = 0;
+        }
+    }
+    if (c.sync_done) {
+        *c.sync_bytes = c.bytes;
+        *c.sync_status = c.status;
+        __atomic_store_n(c.sync_done, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, c.sync_done, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        return;
+    }
     if (c.nt_iosb) {
         struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
         tt_object *port = !c.nt_apc && c.nt_apc_ctx && c.owner && !(c.sync_success && (c.owner->port_flags & 1)) ? c.owner->port : nullptr;
@@ -367,10 +411,10 @@ static void complete_unlocked(const dw_completion &c)
             tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
     }
 }
-static void complete_all_unlocked(const std::vector<dw_completion> &comps)
+static void complete_all_unlocked(std::vector<dw_completion> &comps)
 {
     if (comps.empty()) return;
-    for (const auto &c : comps) complete_unlocked(c);
+    for (auto &c : comps) complete_unlocked(c);
     pthread_mutex_lock(&dw_lock);
     dw_completing--;
     pthread_cond_broadcast(&dw_cond);
@@ -601,14 +645,19 @@ void tt_dirwatch_destroy(tt_object *o)
     if (had_watch) wait_completing_unlocked();
 }
 /* cancel w's requests that match (dw_lock held) */
-template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, F match)
+template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, F match, bool pin_owner = false)
 {
     bool hit = false;
     for (auto it = w->reqs.begin(); it != w->reqs.end(); ) {
         if (!match(*it)) { ++it; continue; }
+        bool pinned = false;
+        if (pin_owner && w->owner) {
+            if (!tt_object_try_ref(w->owner)) return hit; /* owner refs == 0: tt_dirwatch_destroy is about to cancel */
+            pinned = true;
+        }
         hit = true;
         bool sig = (it->nt_iosb && !it->nt_event && w->owner != nullptr);
-        dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, false, sig);
+        dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, pinned, sig);
         if (c.has) comps->push_back(c);
         it = w->reqs.erase(it);
     }
@@ -643,11 +692,24 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
     bool hit = false;
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
-        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; });
+        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync_done && r.issuer == serial; }, true);
     if (!comps.empty()) dw_completing++;
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     return hit;
+}
+void tt_dirwatch_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return;
+    uint64_t serial = t->serial;
+    std::vector<dw_completion> comps;
+    pthread_mutex_lock(&dw_lock);
+    for (auto &e : live)
+        cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.issuer == serial; }, true);
+    if (!comps.empty()) dw_completing++;
+    pthread_mutex_unlock(&dw_lock);
+    complete_all_unlocked(comps);
+    wait_completing_unlocked();
 }
 
 static std::string dir_path(tt_object *o)

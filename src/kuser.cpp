@@ -126,7 +126,9 @@ static bool sample_clock_bracketed(clockid_t clk, uint64_t *tsc_out, uint64_t *n
     *ns_out = best_ns;
     return true;
 }
-static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
+extern uint32_t tt_suspend_bias_epoch;
+static uint32_t tsc_last_epoch;
+static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32_t ep0)
 {
     if (!tsc_enabled || __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) return boot_ns;
     if (!tsc_cal_anchored) {
@@ -170,7 +172,14 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
     uint64_t new_frac = 0;
     uint64_t cur_mul_ns = tsc_base_mul_ns;
     bool continuous = false;
-    if (tsc_prev_mul_ns && tsc_now >= tsc_prev_tsc0) {
+    bool invalidated = tsc_prev_mul_ns &&
+        (!__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) || ep0 != tsc_last_epoch);
+    if (invalidated) {
+        /* Host resume (invalidated by suspend_bias_refresh, including 0.5-10 ms micro-suspends):
+         * snap to CLOCK_BOOTTIME immediately and re-anchor frequency calibration cleanly. */
+        tsc_cal0 = tsc_now;
+        boot_ns_cal0 = boot_ns;
+    } else if (tsc_prev_mul_ns && tsc_now >= tsc_prev_tsc0) {
         uint64_t dtsc = tsc_now - tsc_prev_tsc0;
         if (dtsc <= tsc_max_dtsc) {
             /* Exact sub-nanosecond accumulator: zero systematic rounding bias across 1 ms ticks. */
@@ -226,7 +235,11 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
     __atomic_store_n(&tt_qpc_tsc_state.mul_ns, cur_mul_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.max_dtsc, tsc_max_dtsc, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);
-    __atomic_store_n(&tt_qpc_tsc_state.ready, 1, __ATOMIC_RELEASE);
+    /* Only re-arm ready=1 if no concurrent suspend_bias_refresh bumped the epoch while sampling. */
+    if (__atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE) == ep0) {
+        tsc_last_epoch = ep0;
+        __atomic_store_n(&tt_qpc_tsc_state.ready, 1, __ATOMIC_RELEASE);
+    }
     return new_boot0_ns;
 }
 #endif
@@ -267,9 +280,10 @@ static void update_clocks(void)
 #ifdef __x86_64__
     uint64_t it = 0;
     if (tsc_enabled && !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
+        uint32_t ep0 = __atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE);
         uint64_t tsc_sample = 0, boot_ns = 0;
         if (sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_sample, &boot_ns, tsc_max_bracket)) {
-            uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns);
+            uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns, ep0);
             it = pub_ns / 100 + tt_tick_offset_100ns;
         } else {
             it = tt_tick_100ns();

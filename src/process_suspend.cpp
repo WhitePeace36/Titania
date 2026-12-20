@@ -1387,6 +1387,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
     thread_teardown_subsys(t);
+    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     for (;;) {
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
@@ -2422,10 +2423,12 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
         { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
+        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     } else {
         tt_dbg_thread_teardown(t);
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     }
     tt_teardown_exit_jmp = nullptr;
     DWORD ec = t->exit_code;

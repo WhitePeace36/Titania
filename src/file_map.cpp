@@ -410,6 +410,14 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(!hi && !lo ? ERROR_INVALID_PARAMETER /* no size, checked first */ : 193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        DWORD facc = tt_handle_access(file);
+        if (!facc) facc = f->u.file.access;
+        DWORD ipage = prot & 0xFFu;
+        DWORD need = 0x01u; /* FILE_READ_DATA */
+        if (!(prot & S_NOCACHE /* SEC_IMAGE_NO_EXECUTE == SEC_IMAGE | SEC_NOCACHE */) && ipage >= 0x10u)
+            need |= 0x20u; /* FILE_EXECUTE */
+        if (ipage == 0x04u || ipage == 0x40u) need |= 0x02u; /* FILE_WRITE_DATA */
+        if ((facc & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         pe_layout l; std::vector<uint8_t> hdr;
         if (!pe_layout_of(f->u.file.fd, &l, hdr)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
         uint64_t req_sz = ((uint64_t)hi << 32) | lo;

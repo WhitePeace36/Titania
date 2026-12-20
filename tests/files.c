@@ -757,8 +757,8 @@ static int test_nt_lock_file(void)
     /* an APC on a handle bound to a completion port: STATUS_INVALID_PARAMETER, as Windows (bug: the APC won) */
     io.Status = 0x1234;
     RCHECK(lock(c, NULL, nt_lock_apc, NULL, &io, &off, &len, 0, TRUE, TRUE) == (LONG)0xC000000D && io.Status == 0x1234);
-    /* a pending request whose issuing thread exits before the grant: completes without the APC, no crash
-     * (bug: the APC went to the freed thread) */
+    /* a pending request whose issuing thread exits before the grant: IoCancelThreadIo cancels it with
+     * STATUS_CANCELLED without delivering the APC to the exited thread (no crash, lock not granted) */
     HANDLE d = CreateFileA("ntlock.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     RCHECK(LockFile(a, 40, 0, 4, 0));
     nt_pend.lock = lock; nt_pend.h = d; nt_pend.io.Status = 0x1234; nt_pend.off = off; nt_pend.len = len; nt_apc_calls = 0;
@@ -767,8 +767,9 @@ static int test_nt_lock_file(void)
     CloseHandle(t);
     RCHECK(UnlockFile(a, 40, 0, 4, 0));
     for (int i = 0; i < 500 && nt_pend.io.Status == 0x1234; i++) Sleep(10);
-    RCHECK(nt_pend.io.Status == 0 && SleepEx(0, TRUE) == 0 && nt_apc_calls == 0);
-    RCHECK(unlock(d, &io, &off, &len, 0) == 0);
+    RCHECK(nt_pend.io.Status == (LONG)0xC0000120 && SleepEx(0, TRUE) == 0 && nt_apc_calls == 0);
+    /* Lock was cancelled on thread exit, so a can re-acquire it immediately */
+    RCHECK(LockFile(a, 40, 0, 4, 0) && UnlockFile(a, 40, 0, 4, 0));
     CloseHandle(d);
     CloseHandle(port); CloseHandle(c); CloseHandle(ev);
     CloseHandle(a); CloseHandle(b);

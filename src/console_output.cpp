@@ -15,6 +15,7 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "nt_io.h"
 #include "util/str_conv.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1628,26 +1629,33 @@ void tt_console_sess_set_input_count(uint32_t n)
 DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n)
 {
     if (!tt_console_attached()) return 0;
-    tt::ScopedLock l(lock);
-    tt_console_sess *s = ensure_sess_locked();
-    if (!s || !s->shm) return 0;
-    uint32_t me = (uint32_t)getpid();
-    sess_add_pid(s->shm, me);
     DWORD live[TT_CONSOLE_SHM_MAXPIDS];
     DWORD count = 0;
-    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
-        uint32_t p = __atomic_load_n(&s->shm->pids[i], __ATOMIC_ACQUIRE);
-        if (!p) continue;
-        if (p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
-            __atomic_compare_exchange_n(&s->shm->pids[i], &p, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-            continue;
+    {
+        tt::ScopedLock l(lock);
+        tt_console_sess *s = ensure_sess_locked();
+        if (!s || !s->shm) return 0;
+        uint32_t me = (uint32_t)getpid();
+        sess_add_pid(s->shm, me);
+        for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+            uint32_t p = __atomic_load_n(&s->shm->pids[i], __ATOMIC_ACQUIRE);
+            if (!p) continue;
+            if (p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
+                __atomic_compare_exchange_n(&s->shm->pids[i], &p, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                continue;
+            }
+            bool dup = false;
+            for (DWORD j = 0; j < count; j++) if (live[j] == p) { dup = true; break; }
+            if (!dup) live[count++] = p;
         }
-        bool dup = false;
-        for (DWORD j = 0; j < count; j++) if (live[j] == p) { dup = true; break; }
-        if (!dup) live[count++] = p;
+        if (!count) live[count++] = me;
     }
-    if (!count) live[count++] = me;
-    if (count <= max_n && out) memcpy(out, live, count * sizeof(DWORD));
+    if (count <= max_n && out) {
+        if (!tt_poke_copy(out, live, count * sizeof(DWORD))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+    }
     return count;
 }
 bool tt_console_sess_has_window(void)

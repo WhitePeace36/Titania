@@ -21,7 +21,9 @@
 #include "proclist.h"
 #include "display.h"
 #include "fingerprint.h"
+#include "util/clock_sync.h"
 #include "util/filetime.h"
+extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -218,13 +220,8 @@ bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint
     if (ut_100ns) *ut_100ns = ut * 10000000ull / (unsigned long long)hz;
     if (kt_100ns) *kt_100ns = st * 10000000ull / (unsigned long long)hz;
     if (create_ft) {
-        struct timespec now, boot;
-        clock_gettime(CLOCK_REALTIME, &now);
-        clock_gettime(CLOCK_BOOTTIME, &boot);
-        uint64_t real_ft = tt_unix_timespec_to_ft100(now);
-        uint64_t up_100ns = (uint64_t)boot.tv_sec * 10000000ull + (uint64_t)boot.tv_nsec / 100ull;
-        uint64_t start_100ns = start_ticks * 10000000ull / (unsigned long long)hz;
-        *create_ft = real_ft >= up_100ns ? real_ft - up_100ns + start_100ns : start_100ns;
+        uint64_t ft = ::tt_proclist_create_time_ft((DWORD)pid);
+        *create_ft = ft ? ft : (tt_boot_filetime_100ns() + start_ticks * 10000000ull / (unsigned long long)hz);
     }
     return true;
 }
@@ -428,14 +425,15 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         /* a SEC_RESERVE section: the receiver's views all committed, this process's from now on too (kernel32_vm.cpp) */
         e->a = o->u.mapping.size; e->b = o->u.mapping.prot & ~0x4000000u;
         tt_memory_section_shared(o->u.mapping.rsec);
-        if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
             int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
             if (b < 0) { *fd_out = -2; return false; }
             e->flags |= 0x20u; *fd_out = export_dup(b); close(b);
-            if (*fd_out < 0) *fd_out = -2;
-            return *fd_out >= 0;
+            if (*fd_out < 0) { *fd_out = -2; return false; }
+            if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
+            return true;
         }
+        if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         src = o->u.mapping.fd;
         break;
     }
@@ -1753,7 +1751,21 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
 {
     if (!pp || !tt_spawn_info) return;
     uint32_t sz = tt_spawn_info->size;
-    if (sz > spawn_info_mapped || sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return;
+    if (sz > spawn_info_mapped) return;
+    if (sz >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size &&
+        tt_spawn_info->reserved2_off >= sizeof(tt_spawn_shared) &&
+        tt_spawn_info->reserved2_off <= sz &&
+        tt_spawn_info->reserved2_size <= sz - tt_spawn_info->reserved2_off) {
+        uint16_t rlen = (uint16_t)(tt_spawn_info->reserved2_size > 0xFFFFu ? 0xFFFFu : tt_spawn_info->reserved2_size);
+        if (void *rbuf = malloc(rlen)) {
+            memcpy(rbuf, (const uint8_t *)tt_spawn_info + tt_spawn_info->reserved2_off, rlen);
+            if (pp->RuntimeData.Buffer) free(pp->RuntimeData.Buffer);
+            pp->RuntimeData.Length = rlen;
+            pp->RuntimeData.MaximumLength = rlen;
+            pp->RuntimeData.Buffer = (WCHAR *)rbuf;
+        }
+    }
+    if (sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return;
     const uint8_t *base = (const uint8_t *)tt_spawn_info;
     uint32_t foot_off = sz - (uint32_t)sizeof(tt_spawn_startup_footer);
     tt_spawn_startup_footer foot;
@@ -3557,7 +3569,8 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     if (cn) name = cn;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { free(cn); return J_NO_MEMORY; }
-    job *j = new job();
+    job *j = new (std::nothrow) job();
+    if (!j) { tt_object_release(o); free(cn); return J_NO_MEMORY; }
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
     tt_object_created(o, sa);

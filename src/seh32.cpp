@@ -602,6 +602,9 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING
         if (!lo) lo = *(uintptr_t *)(teb + TEB_StackLimit);
         tt_exc_bt_trim((uintptr_t)sc.Esp, lo, hi);
     }
+    /* Restore debug registers BEFORE fxrstor: on i386 GCC compiles 64-bit atomic loads of t->dr[0..3]
+     * inside tt_dr_restore into SSE2 movq %xmm0..%xmm3, which would clobber lower XMM halves. */
+    if ((sc.ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(&sc);
     const bool has_ext = (sc.ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
     const bool has_fp  = (sc.ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
     if (has_ext || has_fp) {
@@ -618,7 +621,6 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING
         memcpy(fx + 24, &mxcsr, 4);
         __asm__ volatile("fxrstor %0" : : "m"(fx));
     }
-    if ((sc.ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(&sc);   /* (inline: every restore passes here) */
     if (ymmh) tt_ymmh_load(ymmh);   /* last: no host code after it (the fxrstor above kept them) */
     if (sc.EFlags & 0x10100u) tt_restore_context32_iret(&sc);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(&sc);

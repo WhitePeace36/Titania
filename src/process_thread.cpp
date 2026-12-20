@@ -4,6 +4,7 @@
 #include "util/str_conv.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
+#include "nt_io.h"
 #include <unordered_map>
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
@@ -1234,12 +1235,11 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     return TRUE;
 }
 extern void tt_xusb_thread_gone(uint64_t);
-extern void tt_hid_thread_gone(uint64_t);
+extern void tt_io_thread_exit(tt_thread *);
 void tt_process::thread_teardown_subsys(tt_thread *t)
 {
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
     ::tt_xusb_thread_gone(t->serial);   /* its device waits (xusb.cpp) */
-    ::tt_hid_thread_gone(t->serial);    /* (hid.cpp) */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
 }
@@ -1253,7 +1253,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
     }
-    bool killed_running = false;
+    bool killed_running = false, teardown_io = false;
     if (killed) {
         /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
          * only the handle is signalled here */
@@ -1272,10 +1272,14 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;
-            if (!tt_thread_terminated_at_exit(t, code)) thread_teardown_subsys(t);
+            if (!tt_thread_terminated_at_exit(t, code)) {
+                thread_teardown_subsys(t);
+                teardown_io = true;
+            }
         }
     }
     pthread_mutex_unlock(&suspend_lock);
+    if (teardown_io) ::tt_io_thread_exit(t);
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }
@@ -1405,23 +1409,43 @@ uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
  * (ERROR_INVALID_HANDLE) and a processor past 64 (ERROR_INVALID_PARAMETER) with (DWORD)-1;
  * MAXIMUM_PROCESSORS (64, 32 for 32-bit programs) only queries. */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
+static constexpr size_t TEB_IDEAL_PROC_OFF = TT_64 ? 0x1744u : 0x0F74u;
+static inline void mirror_teb_ideal_cpu(tt_thread *t, uint8_t cpu)
+{
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : NULL;
+    if (teb) {
+        PROCESSOR_NUMBER_ pn = { 0, cpu, 0 };
+        tt_poke_copy(teb + TEB_IDEAL_PROC_OFF, &pn, sizeof pn);
+    }
+}
+static inline uint8_t read_teb_ideal_cpu(tt_thread *t)
+{
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : NULL;
+    uint8_t v = 0;
+    if (teb && tt_peek_u8(teb + TEB_IDEAL_PROC_OFF + 2u, &v)) return v;
+    return __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED);
+}
 static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    DWORD prev = __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED);
+    DWORD prev = read_teb_ideal_cpu(t);
     /* the kernel (64-bit under WOW64 too) only rejects a processor past its MAXIMUM_PROCESSORS (64); one this machine
      * does not have is accepted and changes nothing (Win11: 33 from a WOW64 program succeeds) */
     if (p > 64u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (p == 64u || (!TT_64 && p == 32u) || p >= (DWORD)tt_ncpus()) return prev;
-    return __atomic_exchange_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
+    mirror_teb_ideal_cpu(t, (uint8_t)p);
+    return prev;
 }
 static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p || p->Group || p->Reserved || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    uint8_t old = __atomic_exchange_n(&t->ideal_cpu, p->Number, __ATOMIC_RELAXED);
+    uint8_t old = read_teb_ideal_cpu(t);
+    __atomic_store_n(&t->ideal_cpu, p->Number, __ATOMIC_RELAXED);
+    mirror_teb_ideal_cpu(t, p->Number);
     if (prev) { prev->Group = 0; prev->Number = old; prev->Reserved = 0; }
     return TRUE;
 }
@@ -1430,7 +1454,7 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    p->Group = 0; p->Number = __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED); p->Reserved = 0;
+    p->Group = 0; p->Number = read_teb_ideal_cpu(t); p->Reserved = 0;
     return TRUE;
 }
 

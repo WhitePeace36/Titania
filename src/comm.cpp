@@ -110,6 +110,7 @@ struct comm_op {
 };
 pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
+uint32_t g_comm_count;
 static inline void comm_clear_busy(tt_object *o, bool &busy)
 {
     if (!busy) return;
@@ -531,7 +532,8 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     ioctl(fd, TCSETS2_, &t);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    tt_comm *c = new tt_comm();
+    tt_comm *c = new (std::nothrow) tt_comm();
+    if (!c) { tt_object_release(o); ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);
     c->ring.resize(DEFAULT_RXQUEUE);
@@ -552,7 +554,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);
     if (!c->th_started) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); }
+    { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); }
     HANDLE h = tt_handle_alloc(o);
     if (!h) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
@@ -567,7 +569,7 @@ void tt_comm_release(tt_object *o)
     {
         tt::ScopedLock lk(g_comm_list_lock);
         for (size_t i = 0; i < g_comm_list.size(); i++)
-            if (g_comm_list[i] == c) { g_comm_list.erase(g_comm_list.begin() + (long)i); break; }
+            if (g_comm_list[i] == c) { g_comm_list.erase(g_comm_list.begin() + (long)i); __atomic_sub_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); break; }
     }
     if (c->th_started) {
         pthread_mutex_lock(&c->m); c->stop = true; pthread_cond_broadcast(&c->c); pthread_mutex_unlock(&c->m);
@@ -616,7 +618,7 @@ bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only)
 }
 bool tt_comm_cancel_sync(uint64_t serial)
 {
-    if (!serial) return false;
+    if (!serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE)) return false;
     bool any = false;
     tt::ScopedLock lk(g_comm_list_lock);
     for (tt_comm *c : g_comm_list) {
@@ -636,6 +638,21 @@ bool tt_comm_cancel_sync(uint64_t serial)
         pthread_mutex_unlock(&c->m);
     }
     return any;
+}
+void tt_comm_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<tt_object *> snap;
+    {
+        tt::ScopedLock lk(g_comm_list_lock);
+        snap.reserve(g_comm_list.size());
+        for (tt_comm *c : g_comm_list)
+            if (c->obj && tt_object_try_ref(c->obj)) snap.push_back(c->obj);
+    }
+    for (tt_object *o : snap) {
+        if (o->u.file.comm) tt_comm_cancel(o, nullptr, t);
+        tt_object_release(o);
+    }
 }
 
 static inline uint64_t comm_add_deadline(uint64_t now, DWORD mul, DWORD n, DWORD constant)
@@ -663,7 +680,8 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
         }
         return TRUE;
     }
-    comm_op *op = new comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
+    comm_op *op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
+    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->issuer = tt_issuer();
     op->apc = apc;
     op->apc_th = apc_th;

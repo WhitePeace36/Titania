@@ -295,6 +295,7 @@ void *tt_uring_reaper(void *)
             if (!c.user_data) continue;   /* an ASYNC_CANCEL or NOP completion */
             op *x = nullptr;
             bool cont = false;
+            bool cancelled = false;
             {
                 tt::ScopedLock l(lock);
                 auto it = pending.find(c.user_data);
@@ -302,7 +303,10 @@ void *tt_uring_reaper(void *)
                     x = it->second;
                     if (!x->ready) {
                         cont = c.res > 0 && x->got + (DWORD)c.res < x->n;
-                        if (!cont) pending.erase(it);
+                        if (!cont) {
+                            pending.erase(it);
+                            if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
+                        }
                     }
                 }
             }
@@ -349,6 +353,7 @@ void *tt_uring_reaper(void *)
                 if (!fstat(x->fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size <= x->off + x->got + (DWORD)c.res) {
                     tt::ScopedLock l(lock);
                     erase_pending_locked(x);
+                    if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                     cont = false;
                 }
             }
@@ -361,6 +366,7 @@ void *tt_uring_reaper(void *)
                                               part(x->n - x->got, false), x->off + x->got, x->id, 0, x, &cqe_buf);
                 if (sr == SUBMIT_OK) continue;
                 erase_pending_locked(x);
+                if ((cancelled = (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)))) tt_cancel_finishing(true);
                 if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
                     TT_TRACE("uring: short-io continuation submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
                 stop = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
@@ -377,6 +383,7 @@ void *tt_uring_reaper(void *)
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
             finish(x, status, bytes);
+            if (cancelled) tt_cancel_finishing(false);
             tt_object_release(x->o);
             delete x;
         }
@@ -462,8 +469,9 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         return 1;
     }
     if (errno != EAGAIN) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
+    op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
+    if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) *done = 0; return 0; }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
-    op *x = new op{ o, ov, h, n, write, apc, tt_current() };
     x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -483,16 +491,19 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
             __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
             sr = SUBMIT_CANCELLED;
+            tt_cancel_finishing(true);
         } else {
             x->id = alloc_op_id_locked();
             pending.emplace(x->id, x);
             sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
                                part(n - got, got == 0), off + got, x->id, 0, x);
             if (sr != SUBMIT_OK) erase_pending_locked(x);
+            if (sr == SUBMIT_CANCELLED) tt_cancel_finishing(true);
         }
     }
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
@@ -524,7 +535,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         if (setup_locked() < 0) return false;
     }
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
-    op *x = new op{ o, ov, h, 0, false, apc, tt_current_or_null() };
+    op *x = new (std::nothrow) op{ o, ov, h, 0, false, apc, tt_current_or_null() };
+    if (!x) return false;
     x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     if (issuer_override) x->issuer = issuer_override;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -569,7 +581,7 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only)
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::ScopedLock l(lock);
     for (auto &kv : pending)
-        if (op *x = kv.second; x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
+        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
             return true;
     return false;
 }
@@ -581,7 +593,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     std::vector<uint64_t> ids;
     tt::ScopedLock l(lock);
     for (auto &kv : pending)
-        if (op *x = kv.second; x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
             __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             ids.push_back(x->id);

@@ -3055,6 +3055,14 @@ run "wave_1376_media_mf_audio (Wave 1376: Media, Audio, MF, DShow, WMVCore, WinM
 run "wave_1379_conf_urlmon_net (Wave 1379: Win11 26100 winspool/urlmon/wldap32/iphlpapi conformance burn-down)" "WAVE_1379_CONF_URLMON_NET OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1379_conf_urlmon_net.exe
 run "wave_1377_gfx_com_ole_gdi (Wave 1377: D3DKMT/Vulkan/Wayland/CursorIcon/DInput/OLE/GDI/D2D1/DWrite/WIC/DDraw/DComp/COM/Shell/SetupAPI/PDH fixes)" "WAVE_1377_GFX_COM_OLE_GDI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1377_gfx_com_ole_gdi.exe
 run "wave_1378_ui_comctl_richedit (Wave 1378: ComCtl32 WM_NCDESTROY refcounting, RichEdit/PropSheet TOCTOU, PostMessageW 0-XMM, xproc COPYDATA probes, live TEB->Peb)" "WAVE_1378_UI_COMCTL_RICHEDIT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1378_ui_comctl_richedit.exe
+run "wave_1374a_core_io_clocks (Wave 1374A: clocks/TSC micro-suspend, uring/dirwatch/console/WNF off-lock & cancel barriers, IoCancelThreadIo, i386 VEH XMM/YMM, shobj tm_pad, DUPLICATE_CLOSE_SOURCE, TEB CS/IdealProc/RuntimeData, SEC_IMAGE/SACL/MIC)" "WAVE_1374A_ALL OK" sh -c '
+    ok=1
+    o0=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1374a_core_io_clocks.exe)
+    printf "%s\n" "$o0" | grep -q "WAVE_1374A_CORE_IO_CLOCKS OK" || ok=0
+    o1=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3@60 ../titania wave_1374a_core_io_clocks.exe --child-micro-suspend)
+    printf "%s\n" "$o1" | grep -q "WAVE_1374A_MICRO_SUSPEND OK" || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1374A_ALL OK"; else printf "o0:\n%s\no1:\n%s\n" "$o0" "$o1"; fi
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
