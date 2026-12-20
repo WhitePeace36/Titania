@@ -95,13 +95,15 @@ bool animator_switch(Target *t)
     HANDLE latency;
     void *chain = new_chain(t, dev, cw, ch, true, &latency);   /* (else the next compose tries, in the context) */
     TT_TRACE("dcomp: window %p: the old swapchain went in %.1f ms (frames on the GPU), the animator's came in %.1f ms\n", t->hwnd, (t1 - t0) / 1e4, ((int64_t)tt_qpc_100ns() - t1) / 1e4);
-    Lock l;
-    if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
+    {
+        Lock l;
+        if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
+        t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
+        pthread_cond_broadcast(&idle_cv);
+    }
     rel(chain);
     if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
     rel(dev);
-    t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
-    pthread_cond_broadcast(&idle_cv);
     return true;
 }
 /* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */

@@ -1374,7 +1374,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         STGMEDIUM_ m{};
         m.tymed = 1 /* TYMED_HGLOBAL */;
         m.u.hGlobal = hg;
-        *box_out = new MedBox{ 1, m };
+        *box_out = new (std::nothrow) MedBox{ 1, m };
+        if (!*box_out) { release_med_full(m); return false; }
         return true;
     }
 

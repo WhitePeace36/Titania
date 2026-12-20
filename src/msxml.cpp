@@ -420,6 +420,7 @@ IXTLRuntime *create_xtl_runtime(IXMLDOMNode *owner);
 
 /* ---- helpers ---- */
 pthread_mutex_t msx_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* libxml2 trees are not thread-safe */
+__attribute__((constructor)) static void msx_lock_region(void) { tt_mutex_region(&msx_lock); }
 /* every call also starts with no external loads allowed; parse, validate and transform set their own policy */
 #define LOCK tt::ScopedLock lock_(msx_lock); PolicyScope policy_(&no_loads)
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }

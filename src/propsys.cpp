@@ -891,42 +891,44 @@ public:
 
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
-        if (!pkey) return E_POINTER_;
-        pthread_mutex_lock(&lock_);
+        if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_POINTER_;
+        PROPERTYKEY k{};
         HRESULT hr = E_INVALIDARG_;
+        pthread_mutex_lock(&lock_);
         if (iProp < items_.size()) {
-            memcpy(pkey, &items_[iProp].key, sizeof(PROPERTYKEY));
+            k = items_[iProp].key;
             hr = S_OK;
         }
         pthread_mutex_unlock(&lock_);
+        if (hr >= 0) memcpy(pkey, &k, sizeof k);
         return hr;
     }
 
     HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
     {
-        if (!pv) return E_POINTER_;
+        if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PV empty = {};
-        if (!key) { write_pv(pv, empty); return E_POINTER_; }
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { write_pv(pv, empty); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); return E_FAIL_; }
+        PROPVARIANT tmp = {};
+        bool have = false;
+        HRESULT hr = S_OK;
         pthread_mutex_lock(&lock_);
         Entry *e = find_locked(k);
-        HRESULT hr = S_OK;
         if (e) {
-            PROPVARIANT tmp = {};
             hr = pv_copy(&tmp, &e->val);
-            if (hr >= 0) memcpy(pv, &tmp, sizeof tmp);
-            else write_pv(pv, empty);
-        } else {
-            write_pv(pv, empty);
+            have = (hr >= 0);
         }
         pthread_mutex_unlock(&lock_);
+        if (have) memcpy(pv, &tmp, sizeof tmp);
+        else write_pv(pv, empty);
         return hr;
     }
 
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
-        if (!key || !pv) return E_POINTER_;
+        if (!key || !pv || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) return E_FAIL_;
         PROPVARIANT src = {}, tmp = {};
@@ -953,9 +955,9 @@ public:
 
     HRESULT WINAPI GetState(const PROPERTYKEY *key, DWORD *pstate) override
     {
-        if (!pstate) return E_POINTER_;
+        if (!pstate || !tt_mem_writable(pstate, sizeof(DWORD))) return E_POINTER_;
         DWORD st = PSC_NORMAL_;
-        if (!key) { memcpy(pstate, &st, sizeof st); return E_POINTER_; }
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { memcpy(pstate, &st, sizeof st); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { memcpy(pstate, &st, sizeof st); return E_FAIL_; }
         pthread_mutex_lock(&lock_);
@@ -969,22 +971,24 @@ public:
 
     HRESULT WINAPI GetValueAndState(const PROPERTYKEY *key, PROPVARIANT *pv, DWORD *pstate) override
     {
-        if (!pv || !pstate) return E_POINTER_;
+        if (!pv || !pstate || !tt_mem_writable(pv, sizeof(PROPVARIANT)) || !tt_mem_writable(pstate, sizeof(DWORD))) return E_POINTER_;
         PV empty = {};
         DWORD st = PSC_NORMAL_;
-        if (!key) { write_pv(pv, empty); memcpy(pstate, &st, sizeof st); return E_POINTER_; }
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) { write_pv(pv, empty); memcpy(pstate, &st, sizeof st); return E_POINTER_; }
         PROPERTYKEY k = read_pkey(key);
         if (k.fmtid == FMTID_NamedProperties_) { write_pv(pv, empty); memcpy(pstate, &st, sizeof st); return E_FAIL_; }
+        PROPVARIANT tmp = {};
+        bool have = false;
+        HRESULT hr = TYPE_E_ELEMENTNOTFOUND_;
         pthread_mutex_lock(&lock_);
         Entry *e = find_locked(k);
-        HRESULT hr = TYPE_E_ELEMENTNOTFOUND_;
         if (e) {
-            PROPVARIANT tmp = {};
             hr = pv_copy(&tmp, &e->val);
-            if (hr >= 0) { memcpy(pv, &tmp, sizeof tmp); st = e->state; }
+            if (hr >= 0) { have = true; st = e->state; }
         }
         pthread_mutex_unlock(&lock_);
-        if (hr < 0) write_pv(pv, empty);
+        if (have) memcpy(pv, &tmp, sizeof tmp);
+        else write_pv(pv, empty);
         memcpy(pstate, &st, sizeof st);
         return hr;
     }

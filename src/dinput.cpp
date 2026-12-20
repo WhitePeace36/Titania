@@ -982,9 +982,11 @@ public:
 
     HRESULT WINAPI GetCapabilities(DIDEVCAPS_ *c) override
     {
-        if (!c) return E_POINTER_;
-        if (c->dwSize != sizeof(DIDEVCAPS_) && c->dwSize != DEVCAPS_DX3) return DIERR_INVALIDPARAM;
-        DWORD sz = c->dwSize;
+        if (!c || !tt_mem_readable(c, sizeof(DWORD))) return E_POINTER_;
+        DWORD sz = 0;
+        memcpy(&sz, &c->dwSize, sizeof sz);
+        if (sz != sizeof(DIDEVCAPS_) && sz != DEVCAPS_DX3) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(c, sz)) return E_POINTER_;
         memset(c, 0, sz);
         c->dwSize = sz;
         bool attached = true;
@@ -1611,8 +1613,11 @@ public:
     }
     HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override
     {
-        if (!o) return E_POINTER_;
-        if (o->dwSize != sizeof(*o) && o->dwSize != objinst_dx3<C>()) return DIERR_INVALIDPARAM;
+        if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER_;
+        DWORD sz = 0;
+        memcpy(&sz, &o->dwSize, sizeof sz);
+        if (sz != sizeof(*o) && sz != objinst_dx3<C>()) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(o, sz)) return E_POINTER_;
         if (how == DIPH_DEVICE || how > DIPH_BYUSAGE) return DIERR_INVALIDPARAM;
         if (how == DIPH_BYUSAGE && v_->d.kind != JOY) return DIERR_UNSUPPORTED;
         pthread_mutex_lock(&v_->lock);
@@ -1620,14 +1625,17 @@ public:
         dobj copy; if (i >= 0) copy = v_->objs[(size_t)i];
         pthread_mutex_unlock(&v_->lock);
         if (i < 0) return DIERR_NOTFOUND;
-        fill_obj(o, copy, o->dwSize);
+        fill_obj(o, copy, sz);
         return DI_OK;
     }
     HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *d) override
     {
-        if (!d) return E_POINTER_;
-        if (d->dwSize != sizeof(*d) && d->dwSize != devinst_dx3<C>()) return DIERR_INVALIDPARAM;
-        fill_instance(d, v_->d, v_->version);
+        if (!d || !tt_mem_readable(d, sizeof(DWORD))) return E_POINTER_;
+        DWORD sz = 0;
+        memcpy(&sz, &d->dwSize, sizeof sz);
+        if (sz != sizeof(*d) && sz != devinst_dx3<C>()) return DIERR_INVALIDPARAM;
+        if (!tt_mem_writable(d, sz)) return E_POINTER_;
+        fill_instance(d, sz, v_->d, v_->version);
         return DI_OK;
     }
     HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
@@ -1744,9 +1752,8 @@ public:
     }
     HRESULT WINAPI GetImageInfo(void *) override { return DIERR_UNSUPPORTED; }
 
-    static void fill_instance(DIDEVICEINSTANCE_T<C> *d, const dev_desc &dd, DWORD version)
+    static void fill_instance(DIDEVICEINSTANCE_T<C> *d, DWORD sz, const dev_desc &dd, DWORD version)
     {
-        DWORD sz = d->dwSize;
         memset(d, 0, sz);
         d->dwSize = sz;
         d->guidInstance = dd.instance; d->guidProduct = dd.product;
@@ -2399,8 +2406,8 @@ public:
         for (const dev_desc &d : all_devices()) {
             if (di8 ? !type_matches8(d, type) : !type_matches7(d, type)) continue;
             if ((flags & DIEDFL_FORCEFEEDBACK) && !d.ff) continue;
-            inst.dwSize = (!di8 && s_->version < 0x500) ? devinst_dx3<C>() : sizeof inst;
-            DeviceT<C>::fill_instance(&inst, d, di8 ? 0x800 : s_->version);
+            DWORD isz = (!di8 && s_->version < 0x500) ? devinst_dx3<C>() : (DWORD)sizeof inst;
+            DeviceT<C>::fill_instance(&inst, isz, d, di8 ? 0x800 : s_->version);
             if (cb(&inst, ctx) == DIENUM_STOP) break;
         }
         return DI_OK;
@@ -2483,8 +2490,7 @@ public:
         for (size_t i = 0; i < matched.size(); i++) {
             const dev_desc &d = matched[i];
             DIDEVICEINSTANCE_T<C> inst;
-            inst.dwSize = sizeof inst;
-            DeviceT<C>::fill_instance(&inst, d, 0x800);
+            DeviceT<C>::fill_instance(&inst, (DWORD)sizeof inst, d, 0x800);
             Device *v = make_device(d, 0x800);
             DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
             if (!t) { delete v; return (HRESULT)0x8007000E; }

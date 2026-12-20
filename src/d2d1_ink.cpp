@@ -66,8 +66,21 @@ struct InkStyle final : tt::Com<InkStyle, ID2D1InkStyle> {
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) xf = *m; }
-    void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) *m = xf; }
+    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
+    {
+        if (!m || !tt_mem_readable(m, sizeof *m)) return;
+        D2D1_MATRIX_3X2_F tmp;
+        memcpy(&tmp, m, sizeof tmp);
+        FLock l(factory);
+        xf = tmp;
+    }
+    void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof *m)) return;
+        D2D1_MATRIX_3X2_F tmp;
+        { FLock l(factory); tmp = xf; }
+        *m = tmp;
+    }
     void WINAPI SetNibShape(UINT32 s) override { FLock l(factory); if (s <= NIB_SQUARE) shape = s; }
     UINT32 WINAPI GetNibShape() override { return shape; }
 };
@@ -87,17 +100,33 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override { FLock l(factory); if (p) start = *p; }
-    D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) override { FLock l(factory); *ret = start; return ret; }
+    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof *p)) return;
+        D2D1_INK_POINT tmp;
+        memcpy(&tmp, p, sizeof tmp);
+        FLock l(factory);
+        start = tmp;
+    }
+    D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) override
+    {
+        D2D1_INK_POINT tmp;
+        { FLock l(factory); tmp = start; }
+        if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = tmp;
+        return ret;
+    }
     /* [at, at + n) are segments there are */
     bool there(UINT32 at, UINT32 n) const { return at <= segs.size() && n <= segs.size() - at; }
     HRESULT WINAPI AddSegments(const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
-        FLock l(factory);
         if (!n) return S_OK;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (!readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        std::vector<D2D1_INK_BEZIER_SEGMENT> tmp(n);
+        memcpy(tmp.data(), s, (size_t)n * sizeof *s);
+        FLock l(factory);
         if (n > MAX_ITEMS - segs.size()) return E_OUTOFMEMORY;
-        segs.insert(segs.end(), s, s + n);
+        segs.insert(segs.end(), tmp.begin(), tmp.end());
         return S_OK;
     }
     HRESULT WINAPI RemoveSegmentsAtEnd(UINT32 n) override
@@ -109,26 +138,37 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
     }
     HRESULT WINAPI SetSegments(UINT32 at, const D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
-        FLock l(factory);
         if (!n) return S_OK;   /* like the sprite batch's */
-        if (!there(at, n) || !readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
-        memcpy(&segs[at], s, (size_t)n * sizeof *s);
+        if (n > MAX_ITEMS || !readable(s, n, sizeof *s, sizeof *s)) return E_INVALIDARG;
+        std::vector<D2D1_INK_BEZIER_SEGMENT> tmp(n);
+        memcpy(tmp.data(), s, (size_t)n * sizeof *s);
+        FLock l(factory);
+        if (!there(at, n)) return E_INVALIDARG;
+        memcpy(&segs[at], tmp.data(), (size_t)n * sizeof *s);
         return S_OK;
     }
     HRESULT WINAPI SetSegmentAtEnd(const D2D1_INK_BEZIER_SEGMENT *s) override
     {
+        if (!readable(s, 1, 0, sizeof *s)) return E_INVALIDARG;
+        D2D1_INK_BEZIER_SEGMENT tmp;
+        memcpy(&tmp, s, sizeof tmp);
         FLock l(factory);
-        if (segs.empty() || !readable(s, 1, 0, sizeof *s)) return E_INVALIDARG;
-        segs.back() = *s;
+        if (segs.empty()) return E_INVALIDARG;
+        segs.back() = tmp;
         return S_OK;
     }
     UINT32 WINAPI GetSegmentCount() override { FLock l(factory); return (UINT32)segs.size(); }
     HRESULT WINAPI GetSegments(UINT32 at, D2D1_INK_BEZIER_SEGMENT *s, UINT32 n) override
     {
-        FLock l(factory);
         if (!n) return S_OK;
-        if (!there(at, n) || !writable(s, n, sizeof *s)) return E_INVALIDARG;
-        memcpy(s, &segs[at], (size_t)n * sizeof *s);
+        if (n > MAX_ITEMS || !writable(s, n, sizeof *s)) return E_INVALIDARG;
+        std::vector<D2D1_INK_BEZIER_SEGMENT> tmp;
+        {
+            FLock l(factory);
+            if (!there(at, n)) return E_INVALIDARG;
+            tmp.assign(segs.begin() + at, segs.begin() + at + n);
+        }
+        memcpy(s, tmp.data(), (size_t)n * sizeof *s);
         return S_OK;
     }
     /* the union of the pieces (non-overlapping loops); nothing is written to the sink when it fails */
@@ -348,34 +388,63 @@ struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
     HRESULT WINAPI AddSprites(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
                               UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
-        FLock l(dev->factory);
         if (!n || !dst) return S_OK;
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
         if (!given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        std::vector<Sprite> tmp(n, Sprite{ {}, SPRITE_WHOLE, { 1, 1, 1, 1 }, IDENTITY });
+        for (size_t i = 0; i < n; i++) {
+            Sprite &s = tmp[i];
+            if (dst) memcpy(&s.dst, (const BYTE *)dst + i * ds, sizeof s.dst);
+            if (src) memcpy(&s.src, (const BYTE *)src + i * ss, sizeof s.src);
+            if (col) memcpy(&s.color, (const BYTE *)col + i * cs, sizeof s.color);
+            if (xf) memcpy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf);
+        }
+        FLock l(dev->factory);
         if (n > MAX_ITEMS - sprites.size()) return E_OUTOFMEMORY;
-        size_t at = sprites.size();
-        sprites.resize(at + n, Sprite{ {}, SPRITE_WHOLE, { 1, 1, 1, 1 }, IDENTITY });
-        put(at, n, dst, src, col, xf, ds, ss, cs, xs);
+        sprites.insert(sprites.end(), tmp.begin(), tmp.end());
         return S_OK;
     }
     HRESULT WINAPI SetSprites(UINT32 at, UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col,
                               const D2D1_MATRIX_3X2_F *xf, UINT32 ds, UINT32 ss, UINT32 cs, UINT32 xs) override
     {
-        FLock l(dev->factory);
         if (!n) return S_OK;
-        if (!there(at, n) || !given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
-        put(at, n, dst, src, col, xf, ds, ss, cs, xs);
+        if (n > MAX_ITEMS || !given(n, dst, src, col, xf, ds, ss, cs, xs)) return E_INVALIDARG;
+        std::vector<D2D1_RECT_F> dtmp(dst ? n : 0);
+        std::vector<D2D1_RECT_U> stmp(src ? n : 0);
+        std::vector<D2D1_COLOR_F> ctmp(col ? n : 0);
+        std::vector<D2D1_MATRIX_3X2_F> xtmp(xf ? n : 0);
+        for (size_t i = 0; i < n; i++) {
+            if (dst) memcpy(&dtmp[i], (const BYTE *)dst + i * ds, sizeof dtmp[i]);
+            if (src) memcpy(&stmp[i], (const BYTE *)src + i * ss, sizeof stmp[i]);
+            if (col) memcpy(&ctmp[i], (const BYTE *)col + i * cs, sizeof ctmp[i]);
+            if (xf) memcpy(&xtmp[i], (const BYTE *)xf + i * xs, sizeof xtmp[i]);
+        }
+        FLock l(dev->factory);
+        if (!there(at, n)) return E_INVALIDARG;
+        for (size_t i = 0; i < n; i++) {
+            Sprite &s = sprites[at + i];
+            if (dst) s.dst = dtmp[i];
+            if (src) s.src = stmp[i];
+            if (col) s.color = ctmp[i];
+            if (xf) s.xf = xtmp[i];
+        }
         return S_OK;
     }
     HRESULT WINAPI GetSprites(UINT32 at, UINT32 n, D2D1_RECT_F *dst, D2D1_RECT_U *src, D2D1_COLOR_F *col, D2D1_MATRIX_3X2_F *xf) override
     {
-        FLock l(dev->factory);
         if (!n) return S_OK;
-        if (!there(at, n)) return E_INVALIDARG;
+        if (n > MAX_ITEMS) return E_INVALIDARG;
         if ((dst && !writable(dst, n, sizeof *dst)) || (src && !writable(src, n, sizeof *src)) || (col && !writable(col, n, sizeof *col)) ||
             (xf && !writable(xf, n, sizeof *xf)))
             return E_INVALIDARG;
+        std::vector<Sprite> tmp;
+        {
+            FLock l(dev->factory);
+            if (!there(at, n)) return E_INVALIDARG;
+            tmp.assign(sprites.begin() + at, sprites.begin() + at + n);
+        }
         for (UINT32 i = 0; i < n; i++) {
-            const Sprite &s = sprites[at + i];
+            const Sprite &s = tmp[i];
             if (dst) dst[i] = s.dst;
             if (src) src[i] = s.src;
             if (col) col[i] = s.color;
@@ -461,8 +530,7 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
     HRESULT WINAPI TryReclaimResources(BOOL *discarded) override
     {
         if (!discarded || !tt_mem_writable(discarded, sizeof *discarded)) return E_INVALIDARG;
-        FLock l(dev->factory);
-        offered = false;
+        { FLock l(dev->factory); offered = false; }
         *discarded = FALSE;
         return S_OK;
     }

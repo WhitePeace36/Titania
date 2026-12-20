@@ -524,61 +524,93 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
     }
 }
 /* a DIB drawn into the rectangle: META_STRETCHDIB / EMR_STRETCHDIBITS */
-static void mf_dib_sizes(const void *bih, UINT usage, size_t *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
+/* Snapshot and probe a guest DIB header + palette once with 64-bit overflow checks. */
+static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
 {
-    uint32_t sz = get32((const uint8_t *)bih);
-    int w = 0, h = 0, bpp = 0, comp = 0; uint32_t img_sz = 0, clr_used = 0;
-    bool core = (sz == 12);
-    if (core) {
-        w = get16((const uint8_t *)bih + 4); h = get16((const uint8_t *)bih + 6); bpp = get16((const uint8_t *)bih + 10);
-    } else if (sz >= sizeof(BIH_)) {
-        const BIH_ *bi = (const BIH_ *)bih;
-        w = bi->biWidth; h = bi->biHeight; bpp = bi->biBitCount; comp = (int)bi->biCompression;
-        img_sz = bi->biSizeImage; clr_used = bi->biClrUsed;
-    }
-    size_t table = core ? 12u : std::max<size_t>(sz, comp == 3 ? 52u : 40u);
-    uint32_t max_clr = (bpp > 0 && bpp <= 8) ? (1u << bpp) : 0u;
-    uint32_t colors = (bpp > 0 && bpp <= 8) ? (clr_used && clr_used <= max_clr ? clr_used : max_clr) : 0u;
-    size_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : (core ? 3u : 4u));
-    *out_bmi = table + (size_t)colors * entry;
-    *out_stride = (((size_t)(w > 0 ? w : 0) * (size_t)(bpp > 0 ? bpp : 0) + 31u) / 32u) * 4u;
-    size_t ah = (size_t)(h < 0 ? -(int64_t)h : (int64_t)h);
-    *out_nbits = (comp == 1 || comp == 2) ? (size_t)img_sz : (*out_stride * ah);
-    if (out_comp) *out_comp = comp;
-}
-static void emf_copy_bmi(bytes *out, const void *bih, UINT usage, size_t *out_stride, size_t *out_nbits, int *out_comp)
-{
-    uint32_t sz = get32((const uint8_t *)bih);
+    static constexpr uint64_t MAX_DIB_BYTES = 256ull << 20;
+    if (!bih || usage > 2 || !tt_mem_readable(bih, 4)) return false;
+    uint32_t sz = 0;
+    memcpy(&sz, bih, 4);
     if (sz == 12) {
-        int w = get16((const uint8_t *)bih + 4), h = get16((const uint8_t *)bih + 6), bpp = get16((const uint8_t *)bih + 10);
-        size_t stride = (((size_t)w * (size_t)bpp + 31u) / 32u) * 4u;
-        BIH_ bi = {};
-        bi.biSize = sizeof bi; bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = (WORD)bpp;
-        bi.biSizeImage = 0;   /* Win11 leaves biSizeImage=0 when upgrading BITMAPCOREHEADER */
-        out->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
-        if (bpp > 0 && bpp <= 8 && usage != 2) {
-            int nc = 1 << bpp;
-            const uint8_t *t = (const uint8_t *)bih + 12;
-            if (usage == 1) out->insert(out->end(), t, t + (size_t)nc * 2u);
-            else for (int i = 0; i < nc; i++) { uint8_t q[4] = { t[i * 3], t[i * 3 + 1], t[i * 3 + 2], 0 }; out->insert(out->end(), q, q + 4); }
+        if (!tt_mem_readable(bih, 12)) return false;
+        uint8_t core[12];
+        memcpy(core, bih, 12);
+        uint32_t w = get16(core + 4), h = get16(core + 6), bpp = get16(core + 10);
+        if (!w || !h || !bpp || bpp > 32) return false;
+        uint64_t stride64 = (((uint64_t)w * (uint64_t)bpp + 31u) / 32u) * 4u;
+        if (stride64 > MAX_DIB_BYTES || stride64 > MAX_DIB_BYTES / h) return false;
+        uint64_t nbits64 = stride64 * (uint64_t)h;
+        if (nbits64 > (uint64_t)SIZE_MAX) return false;
+        size_t pal_src_bytes = 0;
+        uint32_t nc = (bpp <= 8 && usage != 2) ? (1u << bpp) : 0u;
+        if (nc) {
+            pal_src_bytes = (size_t)nc * (usage == 1 ? 2u : 3u);
+            if (!tt_mem_readable((const uint8_t *)bih + 12, pal_src_bytes)) return false;
         }
-        *out_stride = stride; *out_nbits = stride * (size_t)h;
+        if (for_emf) {
+            BIH_ bi = {};
+            bi.biSize = sizeof bi; bi.biWidth = (LONG)w; bi.biHeight = (LONG)h; bi.biPlanes = 1; bi.biBitCount = (WORD)bpp;
+            bi.biSizeImage = 0;   /* Win11 leaves biSizeImage=0 when upgrading BITMAPCOREHEADER */
+            out_bmi->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+            if (nc) {
+                bytes pal(pal_src_bytes);
+                memcpy(pal.data(), (const uint8_t *)bih + 12, pal_src_bytes);
+                if (usage == 1) out_bmi->insert(out_bmi->end(), pal.begin(), pal.end());
+                else for (uint32_t i = 0; i < nc; i++) {
+                    uint8_t q[4] = { pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2], 0 };
+                    out_bmi->insert(out_bmi->end(), q, q + 4);
+                }
+            }
+        } else {
+            out_bmi->resize(12 + pal_src_bytes);
+            memcpy(out_bmi->data(), core, 12);
+            if (pal_src_bytes) memcpy(out_bmi->data() + 12, (const uint8_t *)bih + 12, pal_src_bytes);
+        }
+        *out_stride = (size_t)stride64;
+        *out_nbits = (size_t)nbits64;
         if (out_comp) *out_comp = 0;
-        return;
+        return true;
     }
-    size_t bmi = 0;
-    mf_dib_sizes(bih, usage, &bmi, out_nbits, out_stride, out_comp);
-    const uint8_t *q = (const uint8_t *)bih;
-    out->assign(q, q + bmi);
+    if (sz < sizeof(BIH_) || sz > (16u << 20) || !tt_mem_readable(bih, sizeof(BIH_))) return false;
+    BIH_ bi;
+    memcpy(&bi, bih, sizeof bi);
+    bi.biSize = sz;
+    if (bi.biWidth <= 0 || !bi.biHeight || bi.biHeight == INT32_MIN || bi.biBitCount > 32) return false;
+    int comp = (int)bi.biCompression;
+    if (bi.biBitCount == 0 && comp != 4 && comp != 5) return false;
+    uint64_t table = std::max<uint64_t>(sz, comp == 3 ? 52u : 40u);
+    uint32_t max_clr = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (1u << bi.biBitCount) : 0u;
+    uint32_t colors = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (bi.biClrUsed && bi.biClrUsed <= max_clr ? bi.biClrUsed : max_clr) : 0u;
+    uint64_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : 4u);
+    uint64_t bmi64 = table + (uint64_t)colors * entry;
+    if (bmi64 > MAX_DIB_BYTES || bmi64 > (uint64_t)SIZE_MAX || !tt_mem_readable(bih, (size_t)bmi64)) return false;
+    uint64_t stride64 = (((uint64_t)bi.biWidth * (uint64_t)bi.biBitCount + 31u) / 32u) * 4u;
+    uint64_t ah = (uint64_t)(bi.biHeight < 0 ? -(int64_t)bi.biHeight : (int64_t)bi.biHeight);
+    uint64_t nbits64 = 0;
+    if (comp == 1 || comp == 2) {
+        nbits64 = bi.biSizeImage;
+    } else {
+        if (stride64 > MAX_DIB_BYTES || (ah && stride64 > MAX_DIB_BYTES / ah)) return false;
+        nbits64 = stride64 * ah;
+    }
+    if (nbits64 > MAX_DIB_BYTES || nbits64 > (uint64_t)SIZE_MAX) return false;
+    out_bmi->resize((size_t)bmi64);
+    memcpy(out_bmi->data(), bih, (size_t)bmi64);
+    memcpy(out_bmi->data(), &bi, sizeof bi);
+    *out_stride = (size_t)stride64;
+    *out_nbits = (size_t)nbits64;
+    if (out_comp) *out_comp = comp;
+    return true;
 }
-void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop)
+bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop)
 {
     gdi_mf *m = dc->mf; size_t s;
     size_t bmi = 0, nbits = 0, stride = 0;
+    bytes bmibuf;
+    if (!mf_dib_snapshot(bih, usage, m->emf, &bmibuf, &nbits, &stride, nullptr)) return false;
+    if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
+    bmi = bmibuf.size();
     if (m->emf) {
-        bytes bmibuf;
-        emf_copy_bmi(&bmibuf, bih, usage, &stride, &nbits, nullptr);
-        bmi = bmibuf.size();
         size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 81, 0, &s);
         for (int v : { x, y, x + w - 1, y + h - 1, x, y, sx, sy, sw, sh }) put32(m->d, (uint32_t)v);
@@ -587,11 +619,10 @@ void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, i
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
         while (m->d.size() % 4) m->d.push_back(0);
     } else {
-        mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, nullptr);
         begin(m, 0, 0x0F43, &s);
         put32(m->d, rop); put16(m->d, usage); put16(m->d, sh); put16(m->d, sw); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
-        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
     const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
     end(m, s);
@@ -609,21 +640,28 @@ void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, i
             if (y1 > b.bottom) b.bottom = y1;
         }
     }
+    return true;
 }
-void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
+void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop)
+{
+    tt_mf_dib_checked(dc, x, y, w, h, sx, sy, sw, sh, bits, bih, usage, rop);
+}
+bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
 {
     gdi_mf *m = dc->mf; size_t s;
     size_t bmi = 0, nbits = 0, stride = 0;
     int comp = 0;
+    bytes bmibuf;
+    if (!mf_dib_snapshot(bih, usage, m->emf, &bmibuf, &nbits, &stride, &comp)) return false;
+    bmi = bmibuf.size();
+    UINT rec_lines = lines;
     if (m->emf) {
-        bytes bmibuf;
-        emf_copy_bmi(&bmibuf, bih, usage, &stride, &nbits, &comp);
-        bmi = bmibuf.size();
-        UINT rec_lines = lines;
         if (comp != 1 && comp != 2 && stride && lines) {
             if (h && lines > h) rec_lines = (UINT)h;
-            nbits = std::min(nbits, stride * (size_t)rec_lines);
+            uint64_t lbytes = (uint64_t)stride * (uint64_t)rec_lines;
+            if (lbytes < nbits) nbits = (size_t)lbytes;
         }
+        if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
         size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 80, 0, &s);
         for (int v : { x, y, x + (int)w - 1, y + (int)h - 1, x, y, sx, sy, (int)w, (int)h }) put32(m->d, (uint32_t)v);
@@ -632,16 +670,24 @@ void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy,
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
         while (m->d.size() % 4) m->d.push_back(0);
     } else {
-        mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, &comp);
-        if (comp != 1 && comp != 2 && stride && lines) nbits = std::min(nbits, stride * (size_t)lines);
+        if (comp != 1 && comp != 2 && stride && lines) {
+            uint64_t lbytes = (uint64_t)stride * (uint64_t)lines;
+            if (lbytes < nbits) nbits = (size_t)lbytes;
+        }
+        if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
         begin(m, 0, 0x0D33, &s);
         put16(m->d, usage); put16(m->d, lines); put16(m->d, start); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);
-        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
     const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
     end(m, s);
     grow(dc, x, y); grow(dc, x + (int)w - 1, y + (int)h - 1);
+    return true;
+}
+void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
+{
+    tt_mf_setdibits_checked(dc, x, y, w, h, sx, sy, start, lines, bits, bih, usage);
 }
 void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx, const RECT *bounds)
 {
@@ -1583,7 +1629,7 @@ struct gdi_fns {
     F(CreateDIBPatternBrushPt, HGDIOBJ (WINAPI *)(const void *, UINT)); F(GetGraphicsMode, int (WINAPI *)(HDC));
 #undef F
 };
-const gdi_fns &fns() { static gdi_fns *f; if (!f) f = new gdi_fns(); return *f; }
+const gdi_fns &fns() { static const gdi_fns f; return f; }
 void store(HGDIOBJ *table, UINT n, HGDIOBJ obj)
 {
     if (table) {

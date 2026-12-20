@@ -774,7 +774,11 @@ namespace {
  * object groups 1/3/5) */
 struct ole_menu { HANDLE combined; LONG widths[6]; HWND frame, object; IOleInPlaceFrame_ *ipframe; void *active; LONG_PTR old_proc; bool object_menu; };
 const WCHAR menu_prop[] = { 'T', 'T', 'O', 'l', 'e', 'M', 'e', 'n', 'u', 0 };
-template <class T> T *lock(HANDLE h) { return (T *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h); }
+template <class T> T *lock(HANDLE h)
+{
+    if (!h || api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(h) < sizeof(T)) return nullptr;
+    return (T *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h);
+}
 void unlock(HANDLE h) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h); }
 /* which group a top-level popup of the combined menu belongs to: odd groups are the object's */
 bool popup_is_object(const ole_menu &m, HANDLE popup)
@@ -818,10 +822,10 @@ TT_IMAGE_PROCS("ole32", wndproc_olemenu, (void *)frame_hook)
 }
 static WINAPI HANDLE tt_OleCreateMenuDescriptor(HANDLE combined, const LONG *widths)
 {
-    if (!combined || !widths) return nullptr;
+    if (!combined || !widths || !tt_mem_readable(widths, 6 * sizeof(LONG))) return nullptr;
     HANDLE h = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(ole_menu));
     ole_menu *m = h ? lock<ole_menu>(h) : nullptr;
-    if (!m) return nullptr;
+    if (!m) { if (h) api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h); return nullptr; }
     m->combined = combined;
     memcpy(m->widths, widths, sizeof m->widths);
     unlock(h);

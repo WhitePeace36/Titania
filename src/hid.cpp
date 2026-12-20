@@ -1958,7 +1958,8 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(L) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(L)
                           : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);
         if (get) memset(b + 1, 0, L - 1);
-        int r = ioctl(h->fd, req, b);
+        int r;
+        do { r = ioctl(h->fd, req, b); } while (r < 0 && errno == EINTR);
         if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) {
             ssize_t w;
             do { w = write(h->fd, b, L); } while (w < 0 && errno == EINTR);

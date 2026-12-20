@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/clock_sync.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -45,6 +46,7 @@
 #include <new>
 
 extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
+extern uint64_t tt_proclist_create_time_ft(DWORD pid); /* proclist.cpp */
 
 namespace {
 
@@ -1221,11 +1223,10 @@ std::vector<BYTE> perf_block(const char16_t *query)
     LONGLONG now_ft = b.PerfTime100nSec;
     LONGLONG qpc_freq = b.PerfFreq ? b.PerfFreq : 10000000LL;
 
-    bool have_stat = false, have_uptime = false;
+    bool have_stat = false;
     proc_stat_snapshot st;
-    double up_sec = 0.0;
     auto ensure_stat = [&]() { if (!have_stat) { st = read_proc_stat(); have_stat = true; } };
-    auto ensure_uptime = [&]() { if (!have_uptime) { up_sec = read_uptime_sec(); have_uptime = true; } };
+    uint64_t boot_ft = tt_boot_filetime_100ns();
 
     DWORD emitted = 0;
     for (DWORD oid : wanted) {
@@ -1239,15 +1240,12 @@ std::vector<BYTE> perf_block(const char16_t *query)
                 {  44, PERF_COUNTER_RAWCOUNT_, 4 }, /* Processor Queue Length */
             };
             ensure_stat();
-            ensure_uptime();
             int running = 0, total_t = 0;
             read_loadavg_tasks(&running, &total_t);
             long cpus = sysconf(_SC_NPROCESSORS_ONLN);
             uint64_t qlen = (running > cpus && cpus > 0) ? (uint64_t)(running - cpus) : 0;
             DWORD nprocs = 0, nthreads = 0, nhandles = 0;
             tt_visible_totals(&nprocs, &nthreads, &nhandles);
-            uint64_t up_100ns = up_sec > 0.0 ? (uint64_t)(up_sec * 10000000.0) : 0;
-            uint64_t boot_ft = (uint64_t)now_ft > up_100ns ? ((uint64_t)now_ft - up_100ns) : 0;
             uint64_t vals[] = { st.ctxt_total, 0, nprocs, nthreads, boot_ft, qlen };
             append_perf_object(out, 2, 0, now_ft, 10000000LL, kSysDefs, 6, false, vals, nullptr);
             emitted++;
@@ -1326,9 +1324,6 @@ std::vector<BYTE> perf_block(const char16_t *query)
                 { 1408, PERF_COUNTER_LARGE_RAWCOUNT_, 8 }, /* Working Set - Private */
                 {  684, PERF_ELAPSED_TIME_,           8 }, /* Elapsed Time */
             };
-            ensure_uptime();
-            uint64_t up_100ns = up_sec > 0.0 ? (uint64_t)(up_sec * 10000000.0) : 0;
-            uint64_t boot_ft = (uint64_t)now_ft > up_100ns ? ((uint64_t)now_ft - up_100ns) : 0;
             std::vector<proc_info> procs = enumerate_procs();
             std::vector<perf_inst_row> rows;
             rows.reserve(procs.size() + 1);
@@ -1359,9 +1354,10 @@ std::vector<BYTE> perf_block(const char16_t *query)
                 r.vals[7] = p.vm_size;
                 r.vals[8] = p.vm_swap;
                 r.vals[9] = p.rss_anon;
-                uint64_t start_ft = boot_ft + p.start_ticks * ticks_to_100ns;
+                uint64_t start_ft = tt_proclist_create_time_ft((DWORD)p.pid);
+                if (!start_ft) start_ft = p.start_ticks ? boot_ft + p.start_ticks * ticks_to_100ns : boot_ft;
                 if (start_ft > (uint64_t)now_ft) start_ft = (uint64_t)now_ft;
-                r.vals[10] = p.start_ticks ? start_ft : boot_ft;
+                r.vals[10] = start_ft;
                 rows.push_back(std::move(r));
             }
             append_perf_object(out, 230, 0, now_ft, 10000000LL, kProcDefs, 11, true, nullptr, &rows);

@@ -333,19 +333,24 @@ public:
     /* ---- IShellLinkW ---- */
     HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) override
     {
-        if (!file || cch <= 0) return E_INVALIDARG;
-        tt::ScopedLock g(lock);
+        if (!file || cch <= 0 || !tt_mem_writable(file, (size_t)cch * sizeof(WCHAR))) return E_INVALIDARG;
+        if (fd && !tt_mem_writable(fd, sizeof *fd)) return E_INVALIDARG;
+        tt_wstr p, path_copy;
+        {
+            tt::ScopedLock g(lock);
+            path_copy = l.path;
+            p = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
+        }
         if (fd) memset(fd, 0, sizeof *fd);
-        tt_wstr p = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
         copy_out(file, cch, p);
-        if (l.path.empty()) return S_FALSE;
+        if (path_copy.empty()) return S_FALSE;
         /* Windows: a truncated path is HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
         HRESULT hr = p.size() >= (size_t)cch ? (HRESULT)0x8007007A : S_OK;
         if (fd) {
-            size_t sl = l.path.rfind(u'\\');
-            copy_out(fd->name, 260, sl == tt_wstr::npos ? l.path : l.path.substr(sl + 1));
+            size_t sl = path_copy.rfind(u'\\');
+            copy_out(fd->name, 260, sl == tt_wstr::npos ? path_copy : path_copy.substr(sl + 1));
             FILE_ATTR_DATA d;
-            if (get_attrs(l.path, d)) {
+            if (get_attrs(path_copy, d)) {
                 fd->attrs = d.attrs; fd->ct = d.ct; fd->at = d.at; fd->wt = d.wt;
                 fd->size_hi = d.size_hi; fd->size_lo = d.size_lo;
             }
@@ -354,15 +359,23 @@ public:
     }
     HRESULT WINAPI GetIDList(void **pidl) override
     {
-        if (!pidl) return E_INVALIDARG;
-        tt::ScopedLock g(lock);
+        if (!pidl || !tt_mem_writable(pidl, sizeof *pidl)) return E_INVALIDARG;
         *pidl = nullptr;
-        if (!l.path.empty()) *pidl = tt_pidl_from_path(l.path.c_str());
-        else if (!l.idlist.empty()) {
-            *pidl = co_alloc(l.idlist.size());
-            if (*pidl) memcpy(*pidl, l.idlist.data(), l.idlist.size());
+        tt_wstr path_copy;
+        std::vector<uint8_t> idlist_copy;
+        {
+            tt::ScopedLock g(lock);
+            path_copy = l.path;
+            if (path_copy.empty()) idlist_copy = l.idlist;
         }
-        return *pidl ? S_OK : S_FALSE;
+        void *res = nullptr;
+        if (!path_copy.empty()) res = tt_pidl_from_path(path_copy.c_str());
+        else if (!idlist_copy.empty()) {
+            res = co_alloc(idlist_copy.size());
+            if (res) memcpy(res, idlist_copy.data(), idlist_copy.size());
+        }
+        *pidl = res;
+        return res ? S_OK : S_FALSE;
     }
     HRESULT WINAPI SetIDList(const void *pidl) override
     {
@@ -373,28 +386,34 @@ public:
         bool fs = p_path && p_path(pidl, b, 1024, 0);
         UINT sz = p_size ? p_size(pidl) : 0;
         if (!sz) return E_INVALIDARG;
+        std::vector<uint8_t> idcopy;
+        if (!fs) {
+            if (!tt_mem_readable(pidl, sz)) return E_INVALIDARG;
+            idcopy.assign((const uint8_t *)pidl, (const uint8_t *)pidl + sz);
+        }
         tt::ScopedLock g(lock);
         l.env_target.clear();
         l.idlist.clear();
         tt_lnk_new_target(l);
         l.path = fs ? tt_wstr(b) : tt_wstr();
-        if (!fs) l.idlist.assign((const uint8_t *)pidl, (const uint8_t *)pidl + sz);
+        if (!fs) l.idlist = std::move(idcopy);
         dirty = true;
         return S_OK;
     }
     HRESULT str_set(tt_wstr &f, const WCHAR *s, size_t max)
     {
-        tt::ScopedLock g(lock);
         tt_wstr v = wz(s);
         if (v.size() > max) v.resize(max);
-        if (v != f) { f = v; dirty = true; }
+        tt::ScopedLock g(lock);
+        if (v != f) { f = std::move(v); dirty = true; }
         return S_OK;
     }
     HRESULT str_get(const tt_wstr &f, WCHAR *s, int cch)
     {
-        if (!s) return E_INVALIDARG;
-        tt::ScopedLock g(lock);
-        copy_out(s, cch, f);
+        if (!s || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch * sizeof(WCHAR)))) return E_INVALIDARG;
+        tt_wstr v;
+        { tt::ScopedLock g(lock); v = f; }
+        copy_out(s, cch, v);
         return S_OK;
     }
     HRESULT WINAPI GetDescription(WCHAR *s, int cch) override { return str_get(l.desc, s, cch); }
@@ -409,18 +428,26 @@ public:
     HRESULT WINAPI SetShowCmd(int c) override { l.show = c; dirty = true; return S_OK; }
     HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) override
     {
-        if (!s || !idx) return E_INVALIDARG;
-        tt::ScopedLock g(lock);
-        copy_out(s, cch, l.icon_env.empty() ? l.icon : l.icon_env);
-        *idx = l.icon_index;
+        if (!s || !idx || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch * sizeof(WCHAR))) || !tt_mem_writable(idx, sizeof *idx)) return E_INVALIDARG;
+        tt_wstr icon_copy;
+        int idx_copy = 0;
+        {
+            tt::ScopedLock g(lock);
+            icon_copy = l.icon_env.empty() ? l.icon : l.icon_env;
+            idx_copy = l.icon_index;
+        }
+        copy_out(s, cch, icon_copy);
+        *idx = idx_copy;
         return S_OK;
     }
     HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) override
     {
-        tt::ScopedLock g(lock);
         tt_wstr v = wz(s);
-        if (v.find(u'%') != tt_wstr::npos) { l.icon_env = v; l.icon = expand(v); }
-        else { l.icon_env.clear(); l.icon = v; }
+        bool has_env = v.find(u'%') != tt_wstr::npos;
+        tt_wstr exp = has_env ? expand(v) : tt_wstr();
+        tt::ScopedLock g(lock);
+        if (has_env) { l.icon_env = std::move(v); l.icon = std::move(exp); }
+        else { l.icon_env.clear(); l.icon = std::move(v); }
         l.icon_index = idx;
         dirty = true;
         return S_OK;

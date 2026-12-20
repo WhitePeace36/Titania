@@ -280,10 +280,9 @@ static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, 
     (void)seq_hi; (void)seq_lo; (void)flags;
     remote_shown *r = (remote_shown *)d;
     int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
-    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by the clocks' offset now */
-        struct timespec a, b;
-        clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
-        ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by bracketed offset */
+        extern int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk);
+        ns += tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
     }
     wp_presentation_feedback_destroy(f);
     r->cb(r->data, ns > 0 ? ns : 1, refresh);

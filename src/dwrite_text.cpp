@@ -262,10 +262,14 @@ struct Typography final : tt::Com<Typography, IDWriteTypography> {
     UINT32 WINAPI GetFontFeatureCount() override { tt::ScopedLock l(lock); return (UINT32)features.size(); }
     HRESULT WINAPI GetFontFeature(UINT32 i, DWRITE_FONT_FEATURE_ *f) override
     {
-        if (!f) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (i >= features.size()) return E_INVALIDARG;
-        *f = features[i];
+        if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
+        DWRITE_FONT_FEATURE_ tmp{};
+        {
+            tt::ScopedLock l(lock);
+            if (i >= features.size()) return E_INVALIDARG;
+            tmp = features[i];
+        }
+        *f = tmp;
         return S_OK;
     }
 };

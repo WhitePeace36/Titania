@@ -348,19 +348,22 @@ public:
     HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **s) override { if (s) *s = nullptr; return WINCODEC_ERR_CODECNOTHUMBNAIL; }
     HRESULT WINAPI GetFrameCount(UINT *n) override
     {
-        if (!n) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (!init) {
-            if (be->is_dds()) return WINCODEC_ERR_WRONGSTATE;
-            *n = 0;
-            return S_OK;
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
+        UINT cnt = 0;
+        {
+            tt::ScopedLock l(lock);
+            if (!init) {
+                if (be->is_dds()) return WINCODEC_ERR_WRONGSTATE;
+            } else {
+                cnt = (UINT)be->frames.size();
+            }
         }
-        *n = (UINT)be->frames.size();
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI GetFrame(UINT i, IWICBitmapFrameDecode_ **f) override
     {
-        if (!f) return E_INVALIDARG;
+        if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
         *f = nullptr;
         {
             tt::ScopedLock l(lock);

@@ -26,6 +26,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
@@ -11653,7 +11654,7 @@ public:
                 out[0].rtTimelength = (REFERENCE_TIME)((uint64_t)out[0].rtTimelength + dur);
             } else {
                 out[0].rtTimelength = (REFERENCE_TIME)dur;
-                uint64_t now = tt_qpc_100ns();
+                uint64_t now = tt_qpc_fast_100ns();
                 out[0].rtTimestamp = (REFERENCE_TIME)(now > 1 ? now - 1 : 0);
             }
             return S_OK;

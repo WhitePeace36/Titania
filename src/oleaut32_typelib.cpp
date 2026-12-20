@@ -2617,13 +2617,15 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
         static const GUID null_iid{};
-        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
         return ti->GetIDsOfNames(names, n, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
         static const GUID null_iid{};
-        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
         return ti->Invoke(self, id, flags, dp, res, ei, argerr);
     }
 };

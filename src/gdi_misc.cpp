@@ -63,7 +63,8 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
 }
 extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf);
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask);
-void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage);
+bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
+bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage);
 /* SetDIBitsToDevice draws in device pixels, so it sets the DC's mapping aside around blit(). A fault in the program's
  * bits unwinds to its __try past the restore: a tt_unwind_entry puts the mapping back (per thread, never on the stack) */
 struct dibdev_saved { HDC h; POINT wnd_org, vp_org; SIZE wnd_ext, vp_ext; gdi_xform world; DWORD layout; };
@@ -86,7 +87,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     if (dc && dc->mf && bi) {
         dib_info dm;
         if (!dib_parse(bi, usage, dc, true, &dm)) return 0;
-        tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop);
+        if (!tt_mf_dib_checked(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop)) return 0;
         return rop == 0x00CC0020u ? (dm.h == INT_MIN ? INT_MAX : abs(dm.h)) : dm.h;
     }
     dib_info d;
@@ -127,7 +128,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     if (!bits || !dib_parse(bi, usage, dc, true, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!lines) return 0;
     if (dc->mf) {
-        tt_mf_setdibits(dc, x, y, w, h, sx, sy, start, lines, bits, bi, usage);
+        if (!tt_mf_setdibits_checked(dc, x, y, w, h, sx, sy, start, lines, bits, bi, usage)) return 0;
         return (int)std::min<DWORD>(lines, h);
     }
     bool is_rle = d.compression == 1 || d.compression == 2;

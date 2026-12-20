@@ -109,6 +109,7 @@ public:
 };
 
 pthread_mutex_t drop_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void drop_lock_region(void) { tt_mutex_region(&drop_lock); }
 /* Raw DropBox* entries so process exit never runs COM Release() from a global destructor. */
 std::vector<std::pair<HWND, DropBox *>> drop_targets;
 

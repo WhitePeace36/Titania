@@ -561,25 +561,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI getResponseHeader(BSTR h, BSTR *v) override
     {
         if (!h) return E_INVALIDARG;
-        if (!v) return E_POINTER;
-        tt::ScopedLock l(mu);
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         *v = NULL;
-        if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
         std::string hh = utf8(h), all;
         bool found = false;
-        for (auto &p : resp)
-            if (!strcasecmp(p.first.c_str(), hh.c_str())) { if (found) all += ", "; all += p.second; found = true; }
+        {
+            tt::ScopedLock l(mu);
+            if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
+            for (auto &p : resp)
+                if (!strcasecmp(p.first.c_str(), hh.c_str())) { if (found) all += ", "; all += p.second; found = true; }
+        }
         if (!found) { *v = tt_SysAllocStringLen(NULL, 0); return S_FALSE; }
         *v = bstr(all);
         return S_OK;
     }
     HRESULT WINAPI getAllResponseHeaders(BSTR *v) override
     {
-        if (!v) return E_POINTER;
-        tt::ScopedLock l(mu);
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         *v = NULL;
-        if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
-        *v = bstr(raw_headers);
+        std::string raw;
+        {
+            tt::ScopedLock l(mu);
+            if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
+            raw = raw_headers;
+        }
+        *v = bstr(raw);
         return S_OK;
     }
     /* the request body: text (UTF-8), bytes, one of our documents, or a stream */
@@ -1033,21 +1039,37 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         bool done = xfer_done;
         pthread_mutex_unlock(&mu);
         if (done) deliver_if_polled();   /* the changes on their way to this thread arrive now */
-        tt::ScopedLock l(mu);
-        /* another thread than the sender sees the transfer done before the change is delivered */
-        if (ok) *ok = done && (state == COMPLETE || completed) ? VARIANT_TRUE : VARIANT_FALSE;
+        bool ready = false;
+        {
+            tt::ScopedLock l(mu);
+            /* another thread than the sender sees the transfer done before the change is delivered */
+            ready = done && (state == COMPLETE || completed);
+        }
+        if (ok && tt_mem_writable(ok, sizeof *ok)) *ok = ready ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     HRESULT WINAPI getOption(int opt, VARIANT *v) override
     {
-        if (!v) return E_INVALIDARG;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
         tt_VariantInit(v);
-        tt::ScopedLock l(mu);
+        std::string url_copy;
+        LONG cp = 0, cf = 0;
+        bool esc = false;
+        {
+            tt::ScopedLock l(mu);
+            switch (opt) {
+            case -1: url_copy = url; break;
+            case 0: cp = url_codepage; break;
+            case 1: esc = escape_percent; break;
+            case 2: cf = cert_flags; break;
+            default: return E_INVALIDARG;
+            }
+        }
         switch (opt) {
-        case -1: v->vt = VT_BSTR; v->bstrVal = bstr(url); return S_OK;                         /* SXH_OPTION_URL */
-        case 0: v->vt = VT_I4; v->lVal = url_codepage; return S_OK;                            /* SXH_OPTION_URL_CODEPAGE */
-        case 1: v->vt = VT_BOOL; v->boolVal = escape_percent ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;   /* ESCAPE_PERCENT_IN_URL */
-        case 2: v->vt = VT_I4; v->lVal = cert_flags; return S_OK;                              /* IGNORE_SERVER_SSL_CERT_ERROR_FLAGS */
+        case -1: v->vt = VT_BSTR; v->bstrVal = bstr(url_copy); return S_OK;                 /* SXH_OPTION_URL */
+        case 0: v->vt = VT_I4; v->lVal = cp; return S_OK;                                   /* SXH_OPTION_URL_CODEPAGE */
+        case 1: v->vt = VT_BOOL; v->boolVal = esc ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;   /* ESCAPE_PERCENT_IN_URL */
+        case 2: v->vt = VT_I4; v->lVal = cf; return S_OK;                                   /* IGNORE_SERVER_SSL_CERT_ERROR_FLAGS */
         default: return E_INVALIDARG;
         }
     }

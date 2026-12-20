@@ -4950,55 +4950,57 @@ static void format_nb_name(const std::string &src, UCHAR dst[NCBNAMSZ_])
 static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
 {
     if (!pncb || !tt_mem_writable(pncb, sizeof(NCB_))) return NRC_BADDR_;
+    NCB_ ncb;
+    memcpy(&ncb, pncb, sizeof ncb);
 
-    bool async = (pncb->ncb_command & NCB_ASYNCH_) != 0;
-    if (async && pncb->ncb_event && pncb->ncb_post) {
+    bool async = (ncb.ncb_command & NCB_ASYNCH_) != 0;
+    if (async && ncb.ncb_event && ncb.ncb_post) {
         pncb->ncb_retcode = NRC_ILLCMD_;
         pncb->ncb_cmd_cplt = NRC_ILLCMD_;
         return NRC_ILLCMD_;
     }
-    UCHAR cmd = pncb->ncb_command & ~NCB_ASYNCH_;
+    UCHAR cmd = ncb.ncb_command & ~NCB_ASYNCH_;
     UCHAR rc = NRC_ILLCMD_;
     bool immediate_reject = false;
 
     auto adapters = collect_adapters();
     if (cmd == NCBENUM_) {
-        if (!pncb->ncb_buffer || pncb->ncb_length < (WORD)(1 + adapters.size())) {
+        if (!ncb.ncb_buffer || ncb.ncb_length < (WORD)(1 + adapters.size())) {
             rc = NRC_BUFLEN_;
             immediate_reject = true;
-        } else if (!tt_mem_writable(pncb->ncb_buffer, pncb->ncb_length)) {
+        } else if (!tt_mem_writable(ncb.ncb_buffer, ncb.ncb_length)) {
             rc = NRC_BADDR_;
             immediate_reject = true;
         } else {
-            auto *le = (LANA_ENUM_ *)pncb->ncb_buffer;
-            memset(pncb->ncb_buffer, 0, pncb->ncb_length);
+            auto *le = (LANA_ENUM_ *)ncb.ncb_buffer;
+            memset(ncb.ncb_buffer, 0, ncb.ncb_length);
             le->length = (UCHAR)adapters.size();
             for (size_t i = 0; i < adapters.size(); i++) le->lana[i] = (UCHAR)i;
             rc = NRC_GOODRET_;
         }
-    } else if (pncb->ncb_lana_num >= adapters.size()) {
+    } else if (ncb.ncb_lana_num >= adapters.size()) {
         rc = NRC_BRIDGE_;
         immediate_reject = true;
     } else if (cmd == NCBRESET_) {
-        UCHAR lana = pncb->ncb_lana_num;
+        UCHAR lana = ncb.ncb_lana_num;
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         if (st.nb_names.size() <= lana) st.nb_names.resize(lana + 1);
         st.nb_names[lana].clear();
         rc = NRC_GOODRET_;
     } else if (cmd == NCBASTAT_) {
-        if (!pncb->ncb_buffer || pncb->ncb_length < sizeof(ADAPTER_STATUS_)) {
+        if (!ncb.ncb_buffer || ncb.ncb_length < sizeof(ADAPTER_STATUS_)) {
             rc = NRC_BUFLEN_;
             immediate_reject = true;
-        } else if (!tt_mem_writable(pncb->ncb_buffer, pncb->ncb_length)) {
+        } else if (!tt_mem_writable(ncb.ncb_buffer, ncb.ncb_length)) {
             rc = NRC_BADDR_;
             immediate_reject = true;
-        } else if (pncb->ncb_callname[0] != '*') {
+        } else if (ncb.ncb_callname[0] != '*') {
             rc = NRC_CMDTMO_;
         } else {
-            UCHAR lana = pncb->ncb_lana_num;
-            memset(pncb->ncb_buffer, 0, pncb->ncb_length);
-            auto *as = (ADAPTER_STATUS_ *)pncb->ncb_buffer;
+            UCHAR lana = ncb.ncb_lana_num;
+            memset(ncb.ncb_buffer, 0, ncb.ncb_length);
+            auto *as = (ADAPTER_STATUS_ *)ncb.ncb_buffer;
             memcpy(as->adapter_address, adapters[lana].mac, 6);
             as->rev_major         = 3;
             as->adapter_type      = 0xFE; /* Ethernet */
@@ -5024,9 +5026,9 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
                 self.flags = 0x04; /* REGISTERED | UNIQUE_NAME */
                 names.push_back(self);
             }
-            size_t avail = (pncb->ncb_length - sizeof(ADAPTER_STATUS_)) / sizeof(NAME_BUFFER_);
+            size_t avail = (ncb.ncb_length - sizeof(ADAPTER_STATUS_)) / sizeof(NAME_BUFFER_);
             size_t write_n = std::min(avail, names.size());
-            auto *nb = (NAME_BUFFER_ *)(pncb->ncb_buffer + sizeof(ADAPTER_STATUS_));
+            auto *nb = (NAME_BUFFER_ *)(ncb.ncb_buffer + sizeof(ADAPTER_STATUS_));
             for (size_t i = 0; i < write_n; i++) {
                 memcpy(nb[i].name, names[i].name, NCBNAMSZ_);
                 nb[i].name_num   = names[i].num;
@@ -5036,12 +5038,12 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             rc = NRC_GOODRET_;
         }
     } else if (cmd == NCBADDNAME_ || cmd == NCBADDGRNAME_) {
-        if (pncb->ncb_name[0] == '*') {
+        if (ncb.ncb_name[0] == '*') {
             rc = NRC_NOWILD_;
         } else {
-            UCHAR lana = pncb->ncb_lana_num;
+            UCHAR lana = ncb.ncb_lana_num;
             UCHAR req_name[NCBNAMSZ_];
-            memcpy(req_name, pncb->ncb_name, NCBNAMSZ_);
+            memcpy(req_name, ncb.ncb_name, NCBNAMSZ_);
             UCHAR assigned_num = 0;
             {
                 auto &st = net_state();
@@ -5081,9 +5083,9 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             if (rc == NRC_GOODRET_) pncb->ncb_num = assigned_num;
         }
     } else if (cmd == NCBDELNAME_) {
-        UCHAR lana = pncb->ncb_lana_num;
+        UCHAR lana = ncb.ncb_lana_num;
         UCHAR req_name[NCBNAMSZ_];
-        memcpy(req_name, pncb->ncb_name, NCBNAMSZ_);
+        memcpy(req_name, ncb.ncb_name, NCBNAMSZ_);
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         rc = NRC_NAMERR_;
@@ -5098,14 +5100,14 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             }
         }
     } else if (cmd == NCBSSTAT_) {
-        if (!pncb->ncb_buffer || pncb->ncb_length < sizeof(SESSION_HEADER_)) {
+        if (!ncb.ncb_buffer || ncb.ncb_length < sizeof(SESSION_HEADER_)) {
             rc = NRC_BUFLEN_;
             immediate_reject = true;
-        } else if (!tt_mem_writable(pncb->ncb_buffer, sizeof(SESSION_HEADER_))) {
+        } else if (!tt_mem_writable(ncb.ncb_buffer, sizeof(SESSION_HEADER_))) {
             rc = NRC_BADDR_;
             immediate_reject = true;
         } else {
-            memset(pncb->ncb_buffer, 0, sizeof(SESSION_HEADER_));
+            memset(ncb.ncb_buffer, 0, sizeof(SESSION_HEADER_));
             rc = NRC_GOODRET_;
         }
     } else if (cmd == NCBCANCEL_) {
@@ -5121,13 +5123,13 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
     pncb->ncb_retcode = rc;
     pncb->ncb_cmd_cplt = rc;
     if (async && !immediate_reject) {
-        if (pncb->ncb_event) {
+        if (ncb.ncb_event) {
             typedef BOOL (WINAPI *set_ev_t)(HANDLE);
             static void *ev_slot_;
             if (auto fn = (set_ev_t)tt_cached_builtin(&ev_slot_, "kernel32", "SetEvent"))
-                fn(pncb->ncb_event);
-        } else if (pncb->ncb_post && tt_mem_readable((const void *)pncb->ncb_post, 1)) {
-            pncb->ncb_post(pncb);
+                fn(ncb.ncb_event);
+        } else if (ncb.ncb_post && tt_mem_readable((const void *)ncb.ncb_post, 1)) {
+            ncb.ncb_post(pncb);
         }
     }
     return rc;

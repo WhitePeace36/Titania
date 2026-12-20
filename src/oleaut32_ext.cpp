@@ -1793,9 +1793,11 @@ ULONG WINAPI FontPoints::AddRef() { return o->AddRef(); }
 ULONG WINAPI FontPoints::Release() { return o->Release(); }
 HRESULT WINAPI FontPoints::FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp)
 {
-    if (!cp) return E_POINTER;
+    if (!cp || !tt_mem_writable(cp, sizeof *cp)) return E_POINTER;
     *cp = nullptr;
-    FontPoint *p = iid == *events.iid ? &events : iid == *notify.iid ? &notify : nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    FontPoint *p = *piid == *events.iid ? &events : *piid == *notify.iid ? &notify : nullptr;
     if (!p) return (HRESULT)0x80040200;   /* CONNECT_E_NOCONNECTION */
     p->AddRef();
     *cp = p;
@@ -2459,9 +2461,13 @@ struct OlePictureImpl final : IPicture_ {
     }
     HRESULT WINAPI get_Attributes(DWORD *pDwAttr) override
     {
-        if (!pDwAttr) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *pDwAttr = (desc.picType == PICTYPE_ICON) ? 2u /* PICTURE_TRANSPARENT */ : 0u;
+        if (!pDwAttr || !tt_mem_writable(pDwAttr, sizeof *pDwAttr)) return E_POINTER;
+        DWORD attr;
+        {
+            tt::ScopedLock l(lock);
+            attr = (desc.picType == PICTYPE_ICON) ? 2u /* PICTURE_TRANSPARENT */ : 0u;
+        }
+        *pDwAttr = attr;
         return S_OK;
     }
 };

@@ -296,10 +296,12 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     }
     HRESULT WINAPI CreateFontFallback(IDWriteFontFallback **fallback) override
     {
-        if (!fallback) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *fallback = new (std::nothrow) FontFallback(maps, owner_factory.get());
-        return *fallback ? S_OK : E_OUTOFMEMORY;
+        if (!fallback || !tt_mem_writable(fallback, sizeof *fallback)) return E_INVALIDARG;
+        Mappings copy;
+        { tt::ScopedLock l(lock); copy = maps; }
+        IDWriteFontFallback *res = new (std::nothrow) FontFallback(std::move(copy), owner_factory.get());
+        *fallback = res;
+        return res ? S_OK : E_OUTOFMEMORY;
     }
     ~FallbackBuilder() { pthread_mutex_destroy(&lock); }
 };

@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "xwindow.h"
@@ -1326,6 +1327,7 @@ struct kmt_resource_obj {
     bool shared = false;
     bool nt_shared = false;
     UINT global_handle = 0;
+    KMT_LUID adapter_luid = {};
     int opaque_fd = -1;
     std::shared_ptr<kmt_mutex_obj> keyed_mutex;
     std::vector<BYTE> private_runtime_data;
@@ -1375,6 +1377,7 @@ struct kmt_adapter_entry {
 struct kmt_device {
     UINT handle;
     UINT adapter_idx;
+    KMT_LUID adapter_luid;
     UINT num_sources;
     UINT queued_present_limit;
     std::shared_ptr<bool> alive;
@@ -1598,6 +1601,14 @@ static int kmt_find_adapter_by_luid(DWORD lo, LONG hi, tt_display_adapter *out,
     }
     if (all_out) *all_out = std::move(adapters);
     return found;
+}
+
+static KMT_LUID kmt_default_adapter_luid()
+{
+    std::vector<tt_display_adapter> adapters;
+    tt_display_adapters(adapters);
+    if (!adapters.empty()) return { adapters[0].luid_low, adapters[0].luid_high };
+    return { 0, 0 };
 }
 
 static GUID kmt_adapter_guid(const tt_display_adapter &a)
@@ -2000,7 +2011,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
         tt::ScopedLock l(st->lock);
         hdev = alloc_handle_locked(st);
         if (!hdev) return KMT_STATUS_NO_MEMORY;
-        st->devices.push_back({ hdev, ent.adapter_idx, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT, std::make_shared<bool>(true) });
+        st->devices.push_back({ hdev, ent.adapter_idx, { ent.ad.luid_low, ent.ad.luid_high }, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT, std::make_shared<bool>(true) });
     }
     d.hDevice = hdev;
     d.pCommandBuffer = nullptr;
@@ -4230,7 +4241,8 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     UINT h_res = 0, h_global = 0;
     {
         tt::ScopedLock l(st->lock);
-        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        kmt_device *dev = find_device_locked(st, d.hDevice);
+        if (!dev) return KMT_STATUS_INVALID_PARAMETER;
 
         kmt_resource_local *existing_res = nullptr;
         if (!create_res && d.hResource) {
@@ -4251,6 +4263,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
             res_obj = std::make_shared<kmt_resource_obj>();
             res_obj->shared = create_shared;
             res_obj->nt_shared = nt_shared;
+            res_obj->adapter_luid = dev->adapter_luid;
             res_obj->private_runtime_data = std::move(rt_data);
             res_obj->resource_driver_data = std::move(res_drv_data);
             res_obj->alloc_driver_data = std::move(alloc_drv_data);
@@ -4878,7 +4891,10 @@ static bool kmt_same_fd_inode(int a, int b)
     return !fstat(a, &sa) && !fstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
-static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle)
+extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+
+static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle,
+                                        const BYTE *sd_raw = nullptr, size_t sd_len = 0)
 {
     std::string canon;
     bool has_name = false;
@@ -4891,6 +4907,7 @@ static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host
     o->u.custom.kind = KMT_NT_KIND;
     o->u.custom.data = bundle;
     o->u.custom.destroy = kmt_nt_bundle_destroy;
+    if (sd_raw && sd_len >= 20) tt_object_sd_set_raw(o, sd_raw, sd_len);
     DWORD eff_access = access ? access : 0x10000000u /* GENERIC_ALL */;
     if (has_name) {
         NTSTATUS ins = kmt_insert_named_bundle(o, bundle, canon);
@@ -4996,8 +5013,9 @@ static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_km(const std::shared_ptr<
     return res->keyed_mutex;
 }
 
-bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
-                             const std::shared_ptr<kmt_mutex_obj> &km, HANDLE *out_handle, UINT *out_global_kmt)
+bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
+                                const std::shared_ptr<kmt_mutex_obj> &km, const BYTE *sd_raw, size_t sd_len,
+                                HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
     if (fd < 0 || !out_handle) {
@@ -5007,6 +5025,7 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
     auto res = std::make_shared<kmt_resource_obj>();
     res->shared = true;
     res->nt_shared = nt_handle;
+    res->adapter_luid = kmt_default_adapter_luid();
     res->opaque_fd = fd; /* owned by res; closed automatically by ~kmt_resource_obj on any error */
     res->keyed_mutex = km;
     res->alloc_driver_data.resize(1); /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
@@ -5023,7 +5042,7 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
         }
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), std::move(bundle_km), std::move(sync), nullptr };
         if (!bundle) return false;
-        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle, sd_raw, sd_len);
     }
 
     kmt_state *st = kmt();
@@ -5039,6 +5058,12 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
+}
+
+bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
+                             const std::shared_ptr<kmt_mutex_obj> &km, HANDLE *out_handle, UINT *out_global_kmt)
+{
+    return tt_kmt_export_vk_memory_sd(fd, nt_handle, name, access, inherit, km, nullptr, 0, out_handle, out_global_kmt);
 }
 
 int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
@@ -5579,7 +5604,8 @@ void tt_kmt_release_vk_memory_kmt(UINT global_kmt)
     if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
 }
 
-bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
+bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
+                                   const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
     if (fd < 0 || !out_handle) {
@@ -5595,7 +5621,7 @@ bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD
     if (nt_handle) {
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
         if (!bundle) return false;
-        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle, sd_raw, sd_len);
     }
 
     kmt_state *st = kmt();
@@ -5611,6 +5637,11 @@ bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
+}
+
+bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
+{
+    return tt_kmt_export_vk_semaphore_sd(fd, nt_handle, name, access, inherit, nullptr, 0, out_handle, out_global_kmt);
 }
 
 int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
@@ -5670,7 +5701,8 @@ void tt_kmt_release_vk_semaphore_kmt(UINT global_kmt)
     if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
 }
 
-bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
+bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
+                               const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt)
 {
     if (out_global_kmt) *out_global_kmt = 0;
     if (fd < 0 || !out_handle) {
@@ -5684,7 +5716,7 @@ bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD acc
     if (nt_handle) {
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, nullptr, std::move(fence) };
         if (!bundle) return false;
-        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
+        return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle, sd_raw, sd_len);
     }
 
     kmt_state *st = kmt();
@@ -5700,6 +5732,11 @@ bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD acc
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
+}
+
+bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt)
+{
+    return tt_kmt_export_vk_fence_sd(fd, nt_handle, name, access, inherit, nullptr, 0, out_handle, out_global_kmt);
 }
 
 int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
@@ -5982,7 +6019,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
     if (!p || !tt_mem_writable(p, sizeof(KMT_CLOCK_CAL_))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_CLOCK_CAL_ c{};
     memcpy(&c, p, sizeof c);
-    uint64_t t = tt_monotonic_100ns();
+    uint64_t t = tt_qpc_fast_100ns();
     c.GpuFrequency = 10000000ull;
     c.GpuClockCounter = t;
     c.CpuClockCounter = t;
@@ -6135,7 +6172,47 @@ KMT_OK_1(D3DKMTGetProperties)
 KMT_OK_1(D3DKMTGetResourcePresentPrivateDriverData)
 KMT_OK_1(D3DKMTGetRuntimeData)
 KMT_OK_1(D3DKMTGetSharedPrimaryHandle)
-KMT_OK_1(D3DKMTGetSharedResourceAdapterLuid)
+static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
+{
+    struct KMT_GETSHAREDRESOURCEADAPTERLUID {
+        UINT     hGlobalShare;
+        HANDLE   hNtHandle;
+        KMT_LUID AdapterLuid;
+    };
+    static_assert(offsetof(KMT_GETSHAREDRESOURCEADAPTERLUID, hNtHandle) == (TT_64 ? 8 : 4));
+    static_assert(offsetof(KMT_GETSHAREDRESOURCEADAPTERLUID, AdapterLuid) == (TT_64 ? 16 : 8));
+    static_assert(sizeof(KMT_GETSHAREDRESOURCEADAPTERLUID) == (TT_64 ? 24 : 16));
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!kmt_probe_write(p, sizeof(KMT_GETSHAREDRESOURCEADAPTERLUID), &pst)) return pst;
+    KMT_GETSHAREDRESOURCEADAPTERLUID d;
+    memcpy(&d, p, sizeof d);
+    bool has_global = d.hGlobalShare != 0;
+    bool has_nt = d.hNtHandle != nullptr;
+    if (has_global == has_nt) return KMT_STATUS_INVALID_PARAMETER;
+
+    std::shared_ptr<kmt_resource_obj> res;
+    if (has_global) {
+        if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
+        kmt_state *st = kmt();
+        tt::ScopedLock l(st->lock);
+        auto git = st->global_resources.find(d.hGlobalShare);
+        if (git == st->global_resources.end()) return KMT_STATUS_INVALID_HANDLE;
+        res = git->second.lock();
+        if (!res) { st->global_resources.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+    } else {
+        tt::Ref ref;
+        kmt_nt_bundle *bundle = nullptr;
+        if (NTSTATUS err = kmt_resolve_nt_bundle(d.hNtHandle, ref, &bundle)) return err;
+        if (!bundle->resource) return KMT_STATUS_OBJECT_TYPE_MISMATCH;
+        res = bundle->resource;
+    }
+    KMT_LUID luid = res->adapter_luid;
+    if (!luid.LowPart && !luid.HighPart) luid = kmt_default_adapter_luid();
+    d.AdapterLuid = luid;
+    memcpy(p, &d, sizeof d);
+    return KMT_STATUS_SUCCESS;
+}
 KMT_OK_1(D3DKMTInvalidateActiveVidPn)
 KMT_OK_1(D3DKMTInvalidateCache)
 KMT_OK_1(D3DKMTLock)

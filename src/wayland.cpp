@@ -268,16 +268,34 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
     tt_wl_unlock();
     delete r;
 }
+/* 3-read tightest-bracket sample of (CLOCK_MONOTONIC - clk) in nanoseconds. */
+int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk)
+{
+    int64_t best_span = INT64_MAX, best_off = 0;
+    for (int k = 0; k < 3; k++) {
+        struct timespec m0, p, m1;
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        clock_gettime(clk, &p);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+        int64_t t0 = (int64_t)m0.tv_sec * 1000000000LL + m0.tv_nsec;
+        int64_t tp = (int64_t)p.tv_sec * 1000000000LL + p.tv_nsec;
+        int64_t t1 = (int64_t)m1.tv_sec * 1000000000LL + m1.tv_nsec;
+        int64_t span = t1 - t0;
+        if (span >= 0 && span < best_span) {
+            best_span = span;
+            best_off = (t0 + (span >> 1)) - tp;
+        }
+    }
+    return best_off;
+}
+
 /* a presented event: its time on CLOCK_MONOTONIC, taken as the vblank of the output it names */
 static int64_t fb_report(struct tt_wl_window *ww, struct wl_output *out, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
                          uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
     int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
-    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by the clocks' offset now */
-        struct timespec a, b;
-        clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
-        ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
-    }
+    if (wl.pres_clock != CLOCK_MONOTONIC)   /* another clock (CLOCK_MONOTONIC_RAW, ...): shift by bracketed offset */
+        ns += tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
     tt_wl_lock();
     /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
      * kept, nor another library's wl_output binding, nor a hot-unplugged output): else the window's output */
@@ -357,11 +375,8 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
     }
     if (ww->timer && plan.target_ns) {
         int64_t t = plan.target_ns;
-        if (wl.pres_clock != CLOCK_MONOTONIC) {   /* the compositor's clock: shift by the clocks' offset now */
-            struct timespec a, b;
-            clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
-            t += ((int64_t)a.tv_sec - b.tv_sec) * 1000000000 + (a.tv_nsec - b.tv_nsec);
-        }
+        if (wl.pres_clock != CLOCK_MONOTONIC)   /* the compositor's clock: shift by bracketed offset */
+            t -= tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
         if (t > 0) wp_commit_timer_v1_set_timestamp(ww->timer, (uint32_t)((uint64_t)(t / 1000000000) >> 32), (uint32_t)(t / 1000000000), (uint32_t)(t % 1000000000));
         else plan.target_ns = 0;
     }

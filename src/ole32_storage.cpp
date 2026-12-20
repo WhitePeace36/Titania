@@ -232,7 +232,7 @@ struct LockBytesBacking final : cfb::Backing {
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         *got = 0;
-        if (!end_known || off + n > end) end_known = size(&end) >= 0;
+        if (!end_known || off > end || n > end - off) end_known = size(&end) >= 0;
         if (end_known) {
             if (off >= end) return S_OK;
             if (n > end - off) n = (size_t)(end - off);

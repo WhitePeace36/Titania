@@ -1285,26 +1285,38 @@ std::vector<std::string> collect_matching_profiles(const ENUMTYPEW_ &et)
 static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWORD share, DWORD create)
 {
     (void)share;
-    if (!pr || !tt_mem_readable(pr, sizeof(*pr)) || !pr->pProfileData) {
+    if (!pr || !tt_mem_readable(pr, sizeof(*pr))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    PROFILE_ pcopy{};
+    memcpy(&pcopy, pr, sizeof pcopy);
+    if (!pcopy.pProfileData) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     std::shared_ptr<ProfileObj> p(new (std::nothrow) ProfileObj());
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = access ? access : PROFILE_READ_;
-    if (pr->dwType == PROFILE_MEMBUFFER_) {
-        if (pr->cbDataSize && !tt_mem_readable(pr->pProfileData, pr->cbDataSize)) {
+    if (pcopy.dwType == PROFILE_MEMBUFFER_) {
+        if (pcopy.cbDataSize > (256u << 20) ||
+            (pcopy.cbDataSize && !tt_mem_readable(pcopy.pProfileData, pcopy.cbDataSize))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        p->data.assign((const BYTE *)pr->pProfileData, (const BYTE *)pr->pProfileData + pr->cbDataSize);
-        if ((pr->cbDataSize > 0 || p->access == PROFILE_READ_) &&
+        p->data.assign((const BYTE *)pcopy.pProfileData, (const BYTE *)pcopy.pProfileData + pcopy.cbDataSize);
+        if ((pcopy.cbDataSize > 0 || p->access == PROFILE_READ_) &&
             (p->data.size() < 128 || memcmp(p->data.data() + 36, "acsp", 4) != 0)) {
             tt_set_last_error(2011 /* ERROR_INVALID_PROFILE */);
             return nullptr;
         }
-    } else if (pr->dwType == PROFILE_FILENAME_) {
-        std::u16string name((const char16_t *)pr->pProfileData);
+    } else if (pcopy.dwType == PROFILE_FILENAME_) {
+        size_t name_len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)pcopy.pProfileData, 32768, &name_len)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        std::u16string name((const char16_t *)pcopy.pProfileData, name_len);
         if (name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos)
             name = u"" COLOR_DIR "\\" + name;
         tt::U8 u((const WCHAR *)name.c_str());

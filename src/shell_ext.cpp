@@ -5525,9 +5525,11 @@ static pthread_mutex_t appid_lock = PTHREAD_MUTEX_INITIALIZER;
 static WCHAR *explicit_appid_owned;
 static RTL_USER_PROCESS_PARAMETERS *process_params(void)
 {
-    if (!tt_peb) return nullptr;
+    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return nullptr;
     RTL_USER_PROCESS_PARAMETERS *p = nullptr;
-    memcpy(&p, tt_peb + PEB_ProcessParameters, sizeof p);
+    memcpy(&p, peb + PEB_ProcessParameters, sizeof p);
+    if (!p || !tt_mem_readable(p, sizeof *p)) return nullptr;
     return p;
 }
 static WINAPI HRESULT tt_SetCurrentProcessExplicitAppUserModelID(const WCHAR *id)

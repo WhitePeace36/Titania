@@ -580,20 +580,28 @@ struct BV4_ { BIH_ h; DWORD r, g, b, a; };
 static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bits, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
-    if (!info || !bits) return InvalidParameter;
-    if (info->biSize < sizeof(BIH_) || info->biWidth <= 0 || !info->biHeight || info->biHeight == INT_MIN) return InvalidParameter;
-    UINT h = (UINT)(info->biHeight < 0 ? -info->biHeight : info->biHeight);
+    if (!info || !bits || !tt_mem_readable(info, sizeof(BIH_))) return InvalidParameter;
+    BIH_ bi;
+    memcpy(&bi, info, sizeof bi);
+    if (bi.biSize < sizeof(BIH_) || bi.biSize > (16u << 20) || !tt_mem_readable(info, bi.biSize)) return InvalidParameter;
+    if (bi.biWidth <= 0 || !bi.biHeight || bi.biHeight == INT_MIN) return InvalidParameter;
+    UINT h = (UINT)(bi.biHeight < 0 ? -bi.biHeight : bi.biHeight);
     PixelFormat fmt;
-    switch (info->biBitCount) {
+    switch (bi.biBitCount) {
     case 1: fmt = PF_1bppIndexed; break;
     case 4: fmt = PF_4bppIndexed; break;
     case 8: fmt = PF_8bppIndexed; break;
     case 16:
-        if (info->biCompression == 0) fmt = PF_16bppRGB555;
-        else if (info->biCompression == 3 /* BI_BITFIELDS */) {
-            const DWORD *m = info->biSize >= sizeof(BV4_) ? &((const BV4_ *)info)->r : (const DWORD *)(info + 1);
+        if (bi.biCompression == 0) fmt = PF_16bppRGB555;
+        else if (bi.biCompression == 3 /* BI_BITFIELDS */) {
+            const BYTE *mp = bi.biSize >= sizeof(BV4_)
+                ? (const BYTE *)info + offsetof(BV4_, r)
+                : (const BYTE *)info + sizeof(BIH_);
+            if (!tt_mem_readable(mp, 3 * sizeof(DWORD))) return InvalidParameter;
+            DWORD m[3];
+            memcpy(m, mp, sizeof m);
             if (m[0] == 0x7c00 && m[1] == 0x3e0 && m[2] == 0x1f) fmt = PF_16bppRGB555;
             else if (m[0] == 0xf800 && m[1] == 0x7e0 && m[2] == 0x1f) fmt = PF_16bppRGB565;
             else return InvalidParameter;
@@ -603,20 +611,29 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
     case 32: fmt = PF_32bppRGB; break;
     default: return InvalidParameter;
     }
-    if (info->biCompression != 0 && !(info->biCompression == 3 && info->biBitCount == 16)) return InvalidParameter;
-    uint64_t stride = ((uint64_t)info->biWidth * info->biBitCount + 31) / 32 * 4;
-    if (stride > 0x7fffffff) return InvalidParameter;
+    if (bi.biCompression != 0 && !(bi.biCompression == 3 && bi.biBitCount == 16)) return InvalidParameter;
+    uint64_t stride = ((uint64_t)bi.biWidth * bi.biBitCount + 31) / 32 * 4;
+    if (stride > 0x7fffffff || stride > 0x7fffffffULL / h) return InvalidParameter;
+    uint64_t total = stride * h;
+    if (total > (uint64_t)SIZE_MAX || !tt_mem_readable(bits, (size_t)total)) return InvalidParameter;
+    UINT pal_n = 0;
+    std::vector<BYTE> pal_raw;
+    if (bi.biBitCount <= 8) {
+        UINT max_n = 1u << bi.biBitCount;
+        pal_n = bi.biClrUsed ? std::min(bi.biClrUsed, max_n) : max_n;
+        const BYTE *q = (const BYTE *)info + bi.biSize;
+        if (!tt_mem_readable(q, (size_t)pal_n * 4u)) return InvalidParameter;
+        pal_raw.resize((size_t)pal_n * 4u);
+        memcpy(pal_raw.data(), q, pal_raw.size());
+    }
     BYTE *scan0 = (BYTE *)bits;
     INT s = (INT)stride;
-    if (info->biHeight > 0) { scan0 += (size_t)(h - 1) * stride; s = -s; }
-    GpStatus st = api<GpStatus (WINAPI *)(INT, INT, INT, PixelFormat, BYTE *, GpBitmap **)>("GdipCreateBitmapFromScan0")(info->biWidth, (INT)h, s, fmt, scan0, out);
-    if (st == Ok && info->biBitCount <= 8) {
-        /* the DIB's colour table (biClrUsed entries, 0: all of them) */
-        UINT n = info->biClrUsed ? info->biClrUsed : 1u << info->biBitCount;
-        if (n > 1u << info->biBitCount) n = 1u << info->biBitCount;
-        const BYTE *q = (const BYTE *)info + info->biSize;
-        (*out)->pal.resize(n);
-        for (UINT i = 0; i < n; i++) (*out)->pal[i] = 0xff000000u | q[4 * i + 2] << 16 | q[4 * i + 1] << 8 | q[4 * i];
+    if (bi.biHeight > 0) { scan0 += (size_t)(h - 1) * (size_t)stride; s = -s; }
+    GpStatus st = api<GpStatus (WINAPI *)(INT, INT, INT, PixelFormat, BYTE *, GpBitmap **)>("GdipCreateBitmapFromScan0")(bi.biWidth, (INT)h, s, fmt, scan0, out);
+    if (st == Ok && pal_n) {
+        (*out)->pal.resize(pal_n);
+        for (UINT i = 0; i < pal_n; i++)
+            (*out)->pal[i] = 0xff000000u | (DWORD)pal_raw[4 * i + 2] << 16 | (DWORD)pal_raw[4 * i + 1] << 8 | pal_raw[4 * i];
         (*out)->palflags = 0;
     }
     return st;

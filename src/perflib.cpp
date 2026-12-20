@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/clock_sync.h"
 #include "util/filetime.h"
 #include "com.h"
 #include "fingerprint.h"
@@ -407,7 +408,7 @@ static bool validate_ident_buffer(const BYTE *buf, DWORD cb)
 
 static void fill_perf_timestamps(PerfDataHeader &hdr)
 {
-    hdr.PerfTimeStamp = (LONGLONG)tt_qpc_100ns();
+    hdr.PerfTimeStamp = (LONGLONG)tt_qpc_fast_100ns();
     hdr.PerfFreq = 10000000LL;
     hdr.PerfTime100NSec = (LONGLONG)(tt_kuser_mapped ? tt_kuser_system_time() : tt_now_ft100());
     struct timespec ts = tt_ft100_to_unix_timespec((uint64_t)hdr.PerfTime100NSec);

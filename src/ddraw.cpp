@@ -539,7 +539,12 @@ bool dd_code_ptr_ok(const void *p)
 }
 
 pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-struct Guard { Guard() { pthread_mutex_lock(&g_lock); } ~Guard() { pthread_mutex_unlock(&g_lock); } };
+struct dd_lock_hold { dd_lock_hold() { pthread_mutex_lock(&g_lock); } ~dd_lock_hold() { pthread_mutex_unlock(&g_lock); } };
+struct Guard {
+    dd_lock_hold lock;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) Guard() : on_unwind(nullptr, [](void *) { pthread_mutex_unlock(&g_lock); }) {}
+};
 
 int64_t now_ns() { return tt_vblank_now(); }
 bool rect_empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }

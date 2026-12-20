@@ -203,9 +203,11 @@ bool choice_to_handles(const choice &c, HANDLE *devmode, HANDLE *devnames)
     HANDLE hn = galloc(c.wide ? chars * 2 : chars);
     if (!hm || !hn) { gfree(hm); gfree(hn); return false; }
     void *m = glock(hm);
+    if (!m) { gfree(hm); gfree(hn); return false; }
     if (c.wide) memcpy(m, &c.dm, dmn); else { tt_devmodea a; tt_devmode_w_to_a(&c.dm, &a); memcpy(m, &a, dmn); }
     gunlock(hm);
     WORD *n = (WORD *)glock(hn);
+    if (!n) { gfree(hm); gfree(hn); return false; }
     if (c.wide) {
         WCHAR *s = (WCHAR *)n;
         WORD o = 4;

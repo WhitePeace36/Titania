@@ -1548,21 +1548,25 @@ struct ErrorInfoImpl final : IErrorInfo {
     }
     HRESULT get_bstr(BSTR *slot, BSTR *out)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = NULL;
-        tt::ScopedLock l(lock);
-        if (!*slot) return S_OK;
-        BSTR copy = tt_SysAllocStringLen(*slot, tt_SysStringLen(*slot));
-        if (!copy) return E_OUTOFMEMORY;
+        BSTR copy = NULL;
+        {
+            tt::ScopedLock l(lock);
+            if (!*slot) return S_OK;
+            copy = tt_SysAllocStringLen(*slot, tt_SysStringLen(*slot));
+            if (!copy) return E_OUTOFMEMORY;
+        }
         *out = copy;
         return S_OK;
     }
 
     HRESULT WINAPI GetGUID(GUID *pguid) override
     {
-        if (!pguid) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *pguid = guid;
+        if (!pguid || !tt_mem_writable(pguid, sizeof *pguid)) return E_POINTER;
+        GUID g;
+        { tt::ScopedLock l(lock); g = guid; }
+        *pguid = g;
         return S_OK;
     }
     HRESULT WINAPI GetSource(BSTR *out) override { return get_bstr(&source, out); }
@@ -1570,9 +1574,10 @@ struct ErrorInfoImpl final : IErrorInfo {
     HRESULT WINAPI GetHelpFile(BSTR *out) override { return get_bstr(&help_file, out); }
     HRESULT WINAPI GetHelpContext(DWORD *out) override
     {
-        if (!out) return E_POINTER;
-        tt::ScopedLock l(lock);
-        *out = help_ctx;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        DWORD ctx;
+        { tt::ScopedLock l(lock); ctx = help_ctx; }
+        *out = ctx;
         return S_OK;
     }
 };
@@ -1582,8 +1587,9 @@ ULONG WINAPI CreateErrorInfoTearOff::AddRef() { return outer->AddRef(); }
 ULONG WINAPI CreateErrorInfoTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI CreateErrorInfoTearOff::SetGUID(const GUID *rguid)
 {
-    if (!rguid) return E_INVALIDARG;
-    GUID g = *rguid;
+    if (!rguid || !tt_mem_readable(rguid, sizeof *rguid)) return E_INVALIDARG;
+    GUID g;
+    memcpy(&g, rguid, sizeof g);
     tt::ScopedLock l(outer->lock);
     outer->guid = g;
     return S_OK;

@@ -1,5 +1,6 @@
 /* msvcrt_time.cpp: time, time zones, strftime (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "util/clock_sync.h"
 #include "util/filetime.h"
 
 /* ------------------------------------------------------------------ time */
@@ -21,12 +22,12 @@ static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); i
 static uint64_t crt_clock_start;   /* QPC, 100 ns; 0: not taken yet */
 extern "C" void tt_crt_clock_start(void)   /* loader.cpp, once the exe is mapped */
 {
-    uint64_t q = tt_qpc_100ns();
+    uint64_t q = tt_qpc_fast_100ns();
     __atomic_store_n(&crt_clock_start, q ? q : 1, __ATOMIC_RELEASE);
 }
 static CDECL int32_t tt_clock(void)
 {
-    uint64_t now = tt_qpc_100ns(), s = __atomic_load_n(&crt_clock_start, __ATOMIC_ACQUIRE);
+    uint64_t now = tt_qpc_fast_100ns(), s = __atomic_load_n(&crt_clock_start, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!s, 0)) {
         uint64_t expect = 0, o = now ? now : 1;
         s = __atomic_compare_exchange_n(&crt_clock_start, &expect, o, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? o : expect;

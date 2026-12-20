@@ -688,17 +688,22 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
 }
 HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
 {
-    if (!v) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    *v = i_ < v_->items.size() ? 1 : 0;
+    if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+    BYTE has = 0;
+    { tt::ScopedLock l(lock_); has = i_ < v_->items.size() ? 1 : 0; }
+    *v = has;
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 {
-    if (!v) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    if (i_ < v_->items.size()) i_++;
-    *v = i_ < v_->items.size() ? 1 : 0;
+    if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+    BYTE has = 0;
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ < v_->items.size()) i_++;
+        has = i_ < v_->items.size() ? 1 : 0;
+    }
+    *v = has;
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)

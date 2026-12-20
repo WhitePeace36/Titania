@@ -88,6 +88,7 @@ struct lzstate {
 };
 lzstate *slots[SLOTS];
 pthread_mutex_t slots_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void lz_lock_region(void) { tt_mutex_region(&slots_lock); }
 struct LZLock { LZLock() { pthread_mutex_lock(&slots_lock); } ~LZLock() { pthread_mutex_unlock(&slots_lock); } };
 int slot_of(int h) { return h >= LZ_BASE && h < LZ_BASE + SLOTS * LZ_STEP && (h - LZ_BASE) % LZ_STEP == 0 ? (h - LZ_BASE) / LZ_STEP : -1; }
 lzstate *state(int h)   /* slots_lock held (an LZLock in the calling export) */
@@ -303,7 +304,18 @@ static WINAPI void tt_LZClose(int h)
             tt_set_last_error(prev);
     }
 }
-static WINAPI int tt_LZRead(int h, char *buf, int n) { LZLock g; return lz_read(h, buf, n); }
+static WINAPI int tt_LZRead(int h, char *buf, int n)
+{
+    if (n < 0) return LZERROR_BADVALUE;
+    if (n > 0 && (!buf || !tt_mem_writable(buf, (size_t)n))) return LZERROR_BADVALUE;
+    char *tmp = n > 0 ? (char *)malloc((size_t)n) : nullptr;
+    if (n > 0 && !tmp) return LZERROR_READ;
+    int r;
+    { LZLock g; r = lz_read(h, tmp, n); }
+    if (r > 0) memcpy(buf, tmp, (size_t)r);
+    free(tmp);
+    return r;
+}
 static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
 {
     LZLock g;

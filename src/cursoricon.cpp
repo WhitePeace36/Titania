@@ -914,37 +914,44 @@ bool bitmap_size(HBITMAP b, int *w, int *h, int *bpp)
 static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 {
     int mw, mh, mbpp, cw = 0, ch = 0, cbpp = 0;
-    if (ii && !tt_mem_readable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
-    if (!ii || !ii->hbmMask || !bitmap_size(ii->hbmMask, &mw, &mh, &mbpp)) {
-        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii && ii->fIcon, 0, 0, 0, 0, !ii ? "null" : "bad-mask");
-        if (!ii || ii->hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
+    if (!ii) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, false, 0, 0, 0, 0, "null");
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
+    if (!tt_mem_readable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
+    ICONINFO_ info;
+    memcpy(&info, ii, sizeof info);
+    if (!info.hbmMask || !bitmap_size(info.hbmMask, &mw, &mh, &mbpp)) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, 0, 0, 0, 0, "bad-mask");
+        if (info.hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
         return nullptr;
     }
     /* Win11: a colour bitmap needs a mask of its own height (a double-height AND/XOR mask with one fails, sweep86) */
-    if (ii->hbmColor && (!bitmap_size(ii->hbmColor, &cw, &ch, &cbpp) || ch != mh)) {
-        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, mw, mh, (int)ii->xHotspot, (int)ii->yHotspot, "bad-color");
+    if (info.hbmColor && (!bitmap_size(info.hbmColor, &cw, &ch, &cbpp) || ch != mh)) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, mw, mh, (int)info.xHotspot, (int)info.yHotspot, "bad-color");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
     icon_obj *o = new (std::nothrow) icon_obj();
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    o->is_icon = ii->fIcon;
-    int w = mw, h = ii->hbmColor ? mh : mh / 2;
-    if (ii->hbmColor) { w = cw; h = ch; }
-    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h < 0 || w > 1024 || h > 1024 || (ii->hbmColor && h <= 0)) {
+    o->is_icon = info.fIcon;
+    int w = mw, h = info.hbmColor ? mh : mh / 2;
+    if (info.hbmColor) { w = cw; h = ch; }
+    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h < 0 || w > 1024 || h > 1024 || (info.hbmColor && h <= 0)) {
         delete o;
-        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, w, h, (int)ii->xHotspot, (int)ii->yHotspot, "bad-dim");
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, w, h, (int)info.xHotspot, (int)info.yHotspot, "bad-dim");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
     std::vector<uint32_t> mask, color;
-    bitmap_pixels(ii->hbmMask, mw, mh, mask);
+    bitmap_pixels(info.hbmMask, mw, mh, mask);
     o->w = w; o->h = h;
     if (h > 0) {
         o->argb.assign((size_t)w * h, 0);
         o->and_mask.assign((size_t)w * h, 0);
         for (int y = 0; y < h && y < mh; y++) for (int x = 0; x < w && x < mw; x++) o->and_mask[(size_t)y * w + x] = (mask[(size_t)y * mw + x] & 0xFFFFFF) != 0;
     }
-    if (ii->hbmColor) {
-        bitmap_pixels(ii->hbmColor, cw, ch, color);
+    if (info.hbmColor) {
+        bitmap_pixels(info.hbmColor, cw, ch, color);
         bool any_alpha = false;
         if (cbpp == 32) for (uint32_t p : color) any_alpha |= (p >> 24) != 0;
         o->alpha = any_alpha;
@@ -965,11 +972,11 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
                 o->extra_mask[x] = (mask[(size_t)(mh - 1) * mw + x] & 0xFFFFFF) != 0;
         }
     }
-    if (ii->fIcon) { o->hx = w / 2; o->hy = h / 2; } else { o->hx = (int)ii->xHotspot; o->hy = (int)ii->yHotspot; }
+    if (info.fIcon) { o->hx = w / 2; o->hy = h / 2; } else { o->hx = (int)info.xHotspot; o->hy = (int)info.yHotspot; }
     int hx = o->hx, hy = o->hy;
     bool has_alpha = o->alpha;
     HICON out = add_icon(o);
-    if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", out, ii->fIcon != 0, w, h, hx, hy, ii->hbmColor ? (has_alpha ? "color+alpha" : "color") : "mono");
+    if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", out, info.fIcon != 0, w, h, hx, hy, info.hbmColor ? (has_alpha ? "color+alpha" : "color") : "mono");
     return out;
 }
 /* monochrome cursor/icon from AND and XOR planes (rows padded to 16 bits, as Windows expects) */

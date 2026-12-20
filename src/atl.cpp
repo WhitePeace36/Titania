@@ -1233,30 +1233,35 @@ static WINAPI HDC tt_AtlCreateTargetDC(HDC hdc, DVTARGETDEVICE_ *ptd)
         return cdc(disp, nullptr, nullptr, nullptr);
     }
     if (!tt_mem_readable(ptd, offsetof(DVTARGETDEVICE_, tdData))) { tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
-    if (ptd->tdSize < offsetof(DVTARGETDEVICE_, tdData) || ptd->tdSize > 1024u * 1024u) { tt_set_last_error(1801); return nullptr; }
-    if (!tt_mem_readable(ptd, ptd->tdSize)) { tt_set_last_error(1801); return nullptr; }
-    const BYTE *base = (const BYTE *)ptd;
+    DVTARGETDEVICE_ hdr{};
+    memcpy(&hdr, ptd, offsetof(DVTARGETDEVICE_, tdData));
+    if (hdr.tdSize < offsetof(DVTARGETDEVICE_, tdData) || hdr.tdSize > 1024u * 1024u) { tt_set_last_error(1801); return nullptr; }
+    if (!tt_mem_readable(ptd, hdr.tdSize)) { tt_set_last_error(1801); return nullptr; }
+    std::vector<BYTE> td_buf(hdr.tdSize);
+    memcpy(td_buf.data(), ptd, hdr.tdSize);
+    const BYTE *base = td_buf.data();
+    const DWORD td_size = hdr.tdSize;
     auto checked_wstr = [&](WORD off) -> const WCHAR * {
         if (!off) return nullptr;
-        if (off >= ptd->tdSize || ptd->tdSize - off < sizeof(WCHAR)) return nullptr;
+        if (off >= td_size || td_size - off < sizeof(WCHAR)) return nullptr;
         const WCHAR *s = (const WCHAR *)(base + off);
-        size_t max_w = (ptd->tdSize - off) / sizeof(WCHAR);
+        size_t max_w = (td_size - off) / sizeof(WCHAR);
         for (size_t i = 0; i < max_w; i++) {
             if (s[i] == 0) return s;
         }
         return nullptr;
     };
-    const WCHAR *drv = checked_wstr(ptd->tdDriverNameOffset);
-    const WCHAR *dev = checked_wstr(ptd->tdDeviceNameOffset);
-    const WCHAR *prt = checked_wstr(ptd->tdPortNameOffset);
-    if ((ptd->tdDriverNameOffset && !drv) || (ptd->tdDeviceNameOffset && !dev) || (ptd->tdPortNameOffset && !prt)) {
+    const WCHAR *drv = checked_wstr(hdr.tdDriverNameOffset);
+    const WCHAR *dev = checked_wstr(hdr.tdDeviceNameOffset);
+    const WCHAR *prt = checked_wstr(hdr.tdPortNameOffset);
+    if ((hdr.tdDriverNameOffset && !drv) || (hdr.tdDeviceNameOffset && !dev) || (hdr.tdPortNameOffset && !prt)) {
         tt_set_last_error(1801);
         return nullptr;
     }
     const void *dm = nullptr;
-    if (ptd->tdExtDevmodeOffset) {
-        if (ptd->tdExtDevmodeOffset >= ptd->tdSize) { tt_set_last_error(1801); return nullptr; }
-        dm = (const void *)(base + ptd->tdExtDevmodeOffset);
+    if (hdr.tdExtDevmodeOffset) {
+        if (hdr.tdExtDevmodeOffset >= td_size) { tt_set_last_error(1801); return nullptr; }
+        dm = (const void *)(base + hdr.tdExtDevmodeOffset);
     }
     HDC res = cdc(drv, dev, prt, dm);
     if (!res) tt_set_last_error(1801);

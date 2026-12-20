@@ -668,30 +668,43 @@ template <class D, class I> struct AttrT : tt::Com<D, I>, AttrBase {
     void WINAPI GetElement(ID2D1SvgElement **e) override;
     HRESULT WINAPI Clone(ID2D1SvgAttribute **out) override
     {
-        if (!out) return E_POINTER;
-        FLock l(life->f);
-        D *c = new (std::nothrow) D(life);
-        if (!c) return E_OUTOFMEMORY;
-        c->val = static_cast<D *>(this)->val;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        D *c = nullptr;
+        {
+            FLock l(life->f);
+            c = new (std::nothrow) D(life);
+            if (!c) return E_OUTOFMEMORY;
+            c->val = static_cast<D *>(this)->val;
+        }
         *out = c;
         return S_OK;
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
-template <class T> static HRESULT vec_update(std::vector<T> &v, const T *src, UINT32 n, UINT32 start)
+template <class T> static HRESULT vec_update(Factory *f, std::vector<T> &v, const T *src, UINT32 n, UINT32 start)
 {
-    if (start > v.size() || (n && !src)) return E_INVALIDARG;
-    if ((size_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+    if (n && !src) return E_INVALIDARG;
+    if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
     if (n && !tt_mem_readable(src, (size_t)n * sizeof(T))) return E_INVALIDARG;
+    std::vector<T> tmp(n);
+    if (n) memcpy(tmp.data(), src, (size_t)n * sizeof(T));
+    FLock l(f);
+    if (start > v.size()) return E_INVALIDARG;
     if ((size_t)start + n > v.size()) v.resize((size_t)start + n);
-    if (n) memcpy(v.data() + start, src, (size_t)n * sizeof(T));
+    if (n) memcpy(v.data() + start, tmp.data(), (size_t)n * sizeof(T));
     return S_OK;
 }
-template <class T> static HRESULT vec_get(const std::vector<T> &v, T *dst, UINT32 n, UINT32 start)
+template <class T> static HRESULT vec_get(Factory *f, const std::vector<T> &v, T *dst, UINT32 n, UINT32 start)
 {
-    if ((n && !dst) || start > v.size() || n > v.size() - start) return E_INVALIDARG;
-    if (n && !tt_mem_writable(dst, (size_t)n * sizeof(T))) return E_INVALIDARG;
-    if (n) memcpy(dst, v.data() + start, (size_t)n * sizeof(T));
+    if (n && !dst) return E_INVALIDARG;
+    if (n > MAX_ITEMS || (n && !tt_mem_writable(dst, (size_t)n * sizeof(T)))) return E_INVALIDARG;
+    std::vector<T> tmp;
+    {
+        FLock l(f);
+        if (start > v.size() || n > v.size() - start) return E_INVALIDARG;
+        if (n) tmp.assign(v.begin() + start, v.begin() + start + n);
+    }
+    if (n) memcpy(dst, tmp.data(), (size_t)n * sizeof(T));
     return S_OK;
 }
 template <class T> static HRESULT vec_remove(std::vector<T> &v, UINT32 n)
@@ -710,11 +723,19 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
     HRESULT WINAPI SetColor(const D2D1_COLOR_F *c) override
     {
         if (!c || !tt_mem_readable(c, sizeof *c)) return E_INVALIDARG;
+        D2D1_COLOR_F tmp;
+        memcpy(&tmp, c, sizeof tmp);
         FLock l(life->f);
-        val.color = *c;
+        val.color = tmp;
         return S_OK;
     }
-    void WINAPI GetColor(D2D1_COLOR_F *c) override { if (c && tt_mem_writable(c, sizeof *c)) { FLock l(life->f); *c = val.color; } }
+    void WINAPI GetColor(D2D1_COLOR_F *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return;
+        D2D1_COLOR_F tmp;
+        { FLock l(life->f); tmp = val.color; }
+        *c = tmp;
+    }
     HRESULT WINAPI SetId(const WCHAR *id) override
     {
         std::string s;
@@ -723,7 +744,12 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
         val.id = std::move(s);
         return S_OK;
     }
-    HRESULT WINAPI GetId(WCHAR *id, UINT32 n) override { FLock l(life->f); return to_w(val.id, id, n); }
+    HRESULT WINAPI GetId(WCHAR *id, UINT32 n) override
+    {
+        std::string copy;
+        { FLock l(life->f); copy = val.id; }
+        return to_w(copy, id, n);
+    }
     UINT32 WINAPI GetIdLength() override { FLock l(life->f); return wlen(val.id); }
 };
 struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
@@ -733,13 +759,18 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     HRESULT WINAPI RemoveDashesAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val, n); }
     HRESULT WINAPI UpdateDashesL(const D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override
     {
+        if (n && !d) return E_INVALIDARG;
+        if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+        if (n && !tt_mem_readable(d, (size_t)n * sizeof *d)) return E_INVALIDARG;
+        std::vector<D2D1_SVG_LENGTH> in(n);
+        if (n) memcpy(in.data(), d, (size_t)n * sizeof *d);
+        for (UINT32 i = 0; i < n; i++)
+            if (!(in[i].value >= 0) || !isfinite(in[i].value) || in[i].units > 1) return E_INVALIDARG;
         FLock l(life->f);
-        std::vector<D2D1_SVG_LENGTH> t = val;
-        HRESULT hr = vec_update(t, d, n, start);
-        for (UINT32 i = 0; SUCCEEDED(hr) && i < n; i++)
-            if (!(t[start + i].value >= 0) || !isfinite(t[start + i].value) || t[start + i].units > 1) hr = E_INVALIDARG;
-        if (SUCCEEDED(hr)) val.swap(t);
-        return hr;
+        if (start > val.size()) return E_INVALIDARG;
+        if ((size_t)start + n > val.size()) val.resize((size_t)start + n);
+        if (n) memcpy(val.data() + start, in.data(), (size_t)n * sizeof *d);
+        return S_OK;
     }
     HRESULT WINAPI UpdateDashesF(const FLOAT *d, UINT32 n, UINT32 start) override
     {
@@ -748,13 +779,19 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
         for (UINT32 i = 0; i < n; i++) t[i] = { d[i], 0 };
         return UpdateDashesL(t.data(), n, start);
     }
-    HRESULT WINAPI GetDashesL(D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_get(val, d, n, start); }
+    HRESULT WINAPI GetDashesL(D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override { return vec_get(life->f, val, d, n, start); }
     HRESULT WINAPI GetDashesF(FLOAT *d, UINT32 n, UINT32 start) override
     {
-        FLock l(life->f);
-        if ((n && !d) || start > val.size() || n > val.size() - start) return E_INVALIDARG;
-        if (n && !tt_mem_writable(d, (size_t)n * sizeof *d)) return E_INVALIDARG;
-        for (UINT32 i = 0; i < n; i++) d[i] = val[start + i].value;
+        if (n && !d) return E_INVALIDARG;
+        if (n > MAX_ITEMS || (n && !tt_mem_writable(d, (size_t)n * sizeof *d))) return E_INVALIDARG;
+        std::vector<FLOAT> tmp;
+        {
+            FLock l(life->f);
+            if (start > val.size() || n > val.size() - start) return E_INVALIDARG;
+            tmp.resize(n);
+            for (UINT32 i = 0; i < n; i++) tmp[i] = val[start + i].value;
+        }
+        if (n) memcpy(d, tmp.data(), (size_t)n * sizeof *d);
         return S_OK;
     }
     UINT32 WINAPI GetDashesCount() override { FLock l(life->f); return (UINT32)val.size(); }
@@ -764,8 +801,8 @@ struct Points final : AttrT<Points, ID2D1SvgPointCollection> {
     std::vector<D2D1_POINT_2F> val;
     explicit Points(DocLife *l) : AttrT(l, K_POINTS) {}
     HRESULT WINAPI RemovePointsAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val, n); }
-    HRESULT WINAPI UpdatePoints(const D2D1_POINT_2F *p, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_update(val, p, n, start); }
-    HRESULT WINAPI GetPoints(D2D1_POINT_2F *p, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_get(val, p, n, start); }
+    HRESULT WINAPI UpdatePoints(const D2D1_POINT_2F *p, UINT32 n, UINT32 start) override { return vec_update(life->f, val, p, n, start); }
+    HRESULT WINAPI GetPoints(D2D1_POINT_2F *p, UINT32 n, UINT32 start) override { return vec_get(life->f, val, p, n, start); }
     UINT32 WINAPI GetPointsCount() override { FLock l(life->f); return (UINT32)val.size(); }
 };
 struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
@@ -773,28 +810,39 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
     PathVal val;
     explicit PathData(DocLife *l) : AttrT(l, K_PATH) {}
     HRESULT WINAPI RemoveSegmentDataAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val.d, n); }
-    HRESULT WINAPI UpdateSegmentData(const FLOAT *d, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_update(val.d, d, n, start); }
-    HRESULT WINAPI GetSegmentData(FLOAT *d, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_get(val.d, d, n, start); }
+    HRESULT WINAPI UpdateSegmentData(const FLOAT *d, UINT32 n, UINT32 start) override { return vec_update(life->f, val.d, d, n, start); }
+    HRESULT WINAPI GetSegmentData(FLOAT *d, UINT32 n, UINT32 start) override { return vec_get(life->f, val.d, d, n, start); }
     UINT32 WINAPI GetSegmentDataCount() override { FLock l(life->f); return (UINT32)val.d.size(); }
     HRESULT WINAPI RemoveCommandsAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val.c, n); }
     HRESULT WINAPI UpdateCommands(const UINT32 *c, UINT32 n, UINT32 start) override
     {
+        if (n && !c) return E_INVALIDARG;
+        if (n > MAX_ITEMS || (uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
+        if (n && !tt_mem_readable(c, (size_t)n * sizeof *c)) return E_INVALIDARG;
+        std::vector<UINT32> in(n);
+        if (n) memcpy(in.data(), c, (size_t)n * sizeof *c);
+        for (UINT32 i = 0; i < n; i++) if (in[i] > CMD_MAX) return E_INVALIDARG;
         FLock l(life->f);
-        std::vector<UINT32> t = val.c;
-        HRESULT hr = vec_update(t, c, n, start);
-        for (UINT32 i = 0; SUCCEEDED(hr) && i < n; i++) if (t[start + i] > CMD_MAX) hr = E_INVALIDARG;
-        if (SUCCEEDED(hr)) val.c.swap(t);
-        return hr;
+        if (start > val.c.size()) return E_INVALIDARG;
+        if ((size_t)start + n > val.c.size()) val.c.resize((size_t)start + n);
+        if (n) memcpy(val.c.data() + start, in.data(), (size_t)n * sizeof *c);
+        return S_OK;
     }
-    HRESULT WINAPI GetCommands(UINT32 *c, UINT32 n, UINT32 start) override { FLock l(life->f); return vec_get(val.c, c, n, start); }
+    HRESULT WINAPI GetCommands(UINT32 *c, UINT32 n, UINT32 start) override { return vec_get(life->f, val.c, c, n, start); }
     UINT32 WINAPI GetCommandsCount() override { FLock l(life->f); return (UINT32)val.c.size(); }
     HRESULT WINAPI CreatePathGeometry(UINT32 fill, ID2D1PathGeometry1 **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (fill > D2D1_FILL_MODE_WINDING) return E_INVALIDARG;
-        FLock l(life->f);
-        return build_path(life->f, val, fill, out);
+        ID2D1PathGeometry1 *res = nullptr;
+        HRESULT hr;
+        {
+            FLock l(life->f);
+            hr = build_path(life->f, val, fill, &res);
+        }
+        if (SUCCEEDED(hr)) *out = res;
+        return hr;
     }
 };
 static AttrBase *new_attr(DocLife *l, Kind k)   /* NULL: out of memory */
@@ -903,14 +951,37 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     void WINAPI GetDocument(ID2D1SvgDocument **d) override;
-    HRESULT WINAPI GetTagName(WCHAR *s, UINT32 n) override { FLock l(life->f); return to_w(tag, s, n); }
+    HRESULT WINAPI GetTagName(WCHAR *s, UINT32 n) override
+    {
+        std::string copy;
+        { FLock l(life->f); copy = tag; }
+        return to_w(copy, s, n);
+    }
     UINT32 WINAPI GetTagNameLength() override { FLock l(life->f); return wlen(tag); }
     BOOL WINAPI IsTextContent() override { return text_tag(tag); }
     static void give(Elem *e, ID2D1SvgElement **out) { if (e) e->AddRef(); *out = e; }
-    void WINAPI GetParent(ID2D1SvgElement **p) override { if (p) { FLock l(life->f); give(parent, p); } }
+    void WINAPI GetParent(ID2D1SvgElement **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof *p)) return;
+        Elem *res = nullptr;
+        { FLock l(life->f); res = parent; if (res) res->AddRef(); }
+        *p = res;
+    }
     BOOL WINAPI HasChildren() override { FLock l(life->f); return !kids.empty(); }
-    void WINAPI GetFirstChild(ID2D1SvgElement **c) override { if (c) { FLock l(life->f); give(kids.empty() ? nullptr : kids.front(), c); } }
-    void WINAPI GetLastChild(ID2D1SvgElement **c) override { if (c) { FLock l(life->f); give(kids.empty() ? nullptr : kids.back(), c); } }
+    void WINAPI GetFirstChild(ID2D1SvgElement **c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return;
+        Elem *res = nullptr;
+        { FLock l(life->f); res = kids.empty() ? nullptr : kids.front(); if (res) res->AddRef(); }
+        *c = res;
+    }
+    void WINAPI GetLastChild(ID2D1SvgElement **c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return;
+        Elem *res = nullptr;
+        { FLock l(life->f); res = kids.empty() ? nullptr : kids.back(); if (res) res->AddRef(); }
+        *c = res;
+    }
     size_t index_of(ID2D1SvgElement *e) const
     {
         for (size_t i = 0; i < kids.size(); i++) if (kids[i] == e) return i;
@@ -918,12 +989,16 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     HRESULT sibling(ID2D1SvgElement *ref, ID2D1SvgElement **out, int dir)
     {
-        if (!out) return E_POINTER;
-        FLock l(life->f);
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        size_t i = index_of(ref);
-        if (i == SIZE_MAX) return E_INVALIDARG;
-        if (i + dir < kids.size()) give(kids[i + dir], out);   /* i - 1 wraps past the end for the first child */
+        Elem *res = nullptr;
+        {
+            FLock l(life->f);
+            size_t i = index_of(ref);
+            if (i == SIZE_MAX) return E_INVALIDARG;
+            if (i + dir < kids.size()) { res = kids[i + dir]; if (res) res->AddRef(); }
+        }
+        *out = res;
         return S_OK;
     }
     HRESULT WINAPI GetPreviousChild(ID2D1SvgElement *ref, ID2D1SvgElement **c) override { return sibling(ref, c, -1); }
@@ -975,26 +1050,43 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     {
         std::string n;
         if (!from_w(name, n)) return FALSE;
-        FLock l(life->f);
-        const Attr *a = find(n);
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = a && !a->obj && a->val == "inherit";
-        return a != nullptr;
+        bool found = false, inh = false;
+        {
+            FLock l(life->f);
+            const Attr *a = find(n);
+            found = a != nullptr;
+            inh = a && !a->obj && a->val == "inherit";
+        }
+        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
+        return found;
     }
     UINT32 WINAPI GetSpecifiedAttributeCount() override { FLock l(life->f); return (UINT32)attrs.size(); }
     HRESULT WINAPI GetSpecifiedAttributeName(UINT32 i, WCHAR *s, UINT32 n, BOOL *inherited) override
     {
-        FLock l(life->f);
-        if (i >= attrs.size()) return E_INVALIDARG;
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = !attrs[i].obj && attrs[i].val == "inherit";
-        return to_w(attrs[i].name, s, n);
+        std::string nm;
+        bool inh = false;
+        {
+            FLock l(life->f);
+            if (i >= attrs.size()) return E_INVALIDARG;
+            nm = attrs[i].name;
+            inh = !attrs[i].obj && attrs[i].val == "inherit";
+        }
+        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
+        return to_w(nm, s, n);
     }
     HRESULT WINAPI GetSpecifiedAttributeNameLength(UINT32 i, UINT32 *len, BOOL *inherited) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
-        FLock l(life->f);
-        if (i >= attrs.size()) return E_INVALIDARG;
-        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = !attrs[i].obj && attrs[i].val == "inherit";
-        *len = wlen(attrs[i].name);
+        UINT32 lval = 0;
+        bool inh = false;
+        {
+            FLock l(life->f);
+            if (i >= attrs.size()) return E_INVALIDARG;
+            inh = !attrs[i].obj && attrs[i].val == "inherit";
+            lval = wlen(attrs[i].name);
+        }
+        if (inherited && tt_mem_writable(inherited, sizeof *inherited)) *inherited = inh;
+        *len = lval;
         return S_OK;
     }
     HRESULT WINAPI RemoveAttribute(const WCHAR *name) override
@@ -1016,7 +1108,12 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         text.swap(t);
         return S_OK;
     }
-    HRESULT WINAPI GetTextValue(WCHAR *s, UINT32 n) override { FLock l(life->f); return to_w(text, s, n); }
+    HRESULT WINAPI GetTextValue(WCHAR *s, UINT32 n) override
+    {
+        std::string copy;
+        { FLock l(life->f); copy = text; }
+        return to_w(copy, s, n);
+    }
     UINT32 WINAPI GetTextValueLength() override { FLock l(life->f); return wlen(text); }
     HRESULT WINAPI SetAttributeObj(const WCHAR *name, ID2D1SvgAttribute *v) override
     {
@@ -1061,10 +1158,18 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         *out = nullptr;
         std::string n;
         if (!from_w(name, n) || !iid || !tt_mem_readable(iid, sizeof *iid)) return E_INVALIDARG;
-        FLock l(life->f);
-        Attr *a = find(n);
-        if (!a || !a->obj) return E_INVALIDARG;
-        return a->obj->self->QueryInterface(*iid, out);
+        GUID g = *iid;
+        ID2D1SvgAttribute *obj = nullptr;
+        {
+            FLock l(life->f);
+            Attr *a = find(n);
+            if (!a || !a->obj) return E_INVALIDARG;
+            obj = a->obj->self;
+            obj->AddRef();
+        }
+        HRESULT hr = obj->QueryInterface(g, out);
+        obj->Release();
+        return hr;
     }
     HRESULT WINAPI GetAttributePod(const WCHAR *name, UINT32 type, void *v, UINT32 size) override
     {
@@ -1072,17 +1177,17 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (!from_w(name, n)) return E_INVALIDARG;
         Kind k = kind_of(n);
         if (k > K_VIEWBOX || !(type == k || (k == K_NUM && type == POD_LENGTH)) || size != pod_size(type) || !v || !tt_mem_writable(v, size)) return E_INVALIDARG;
-        FLock l(life->f);
-        const Attr *a = find(n);
         Pod p;
-        if (!a || !pod_parse(k, a->val, type, p)) return E_INVALIDARG;
+        {
+            FLock l(life->f);
+            const Attr *a = find(n);
+            if (!a || !pod_parse(k, a->val, type, p)) return E_INVALIDARG;
+        }
         memcpy(v, &p, size);
         return S_OK;
     }
-    HRESULT string_of(const WCHAR *name, UINT32 type, std::string &out)
+    HRESULT string_of_locked(const std::string &n, UINT32 type, std::string &out)
     {
-        std::string n;
-        if (!from_w(name, n) || type > STR_ID) return E_INVALIDARG;
         Kind k = kind_of(n);
         if (k == K_NONE || (type == STR_ID && k != K_ID)) return E_INVALIDARG;
         const Attr *a = find(n);
@@ -1092,26 +1197,31 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     }
     HRESULT WINAPI GetAttributeStr(const WCHAR *name, UINT32 type, WCHAR *v, UINT32 n) override
     {
-        FLock l(life->f);
+        std::string nm;
+        if (!from_w(name, nm) || type > STR_ID) return E_INVALIDARG;
         std::string s;
-        HRESULT hr = string_of(name, type, s);
+        HRESULT hr;
+        { FLock l(life->f); hr = string_of_locked(nm, type, s); }
         return FAILED(hr) ? hr : to_w(s, v, n);
     }
     HRESULT WINAPI GetAttributeValueLength(const WCHAR *name, UINT32 type, UINT32 *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_INVALIDARG;
-        FLock l(life->f);
+        std::string nm;
+        if (!from_w(name, nm) || type > STR_ID) { *len = 0; return E_INVALIDARG; }
         std::string s;
-        HRESULT hr = string_of(name, type, s);
+        HRESULT hr;
+        { FLock l(life->f); hr = string_of_locked(nm, type, s); }
         *len = SUCCEEDED(hr) ? wlen(s) : 0;   /* Win11: 0 on failure */
         return hr;
     }
 };
 template <class D, class I> void WINAPI AttrT<D, I>::GetElement(ID2D1SvgElement **e)
 {
-    if (!e) return;
-    FLock l(life->f);
-    Elem::give(elem, e);
+    if (!e || !tt_mem_writable(e, sizeof *e)) return;
+    Elem *res = nullptr;
+    { FLock l(life->f); res = elem; if (res) res->AddRef(); }
+    *e = res;
 }
 struct ElemPin {
     Elem *p = nullptr;
@@ -1165,7 +1275,13 @@ struct Doc final : ID2D1SvgDocument {
         vp = s;
         return S_OK;
     }
-    D2D1_SIZE_F *WINAPI GetViewportSize(D2D1_SIZE_F *ret) override { FLock l(life->f); *ret = vp; return ret; }
+    D2D1_SIZE_F *WINAPI GetViewportSize(D2D1_SIZE_F *ret) override
+    {
+        D2D1_SIZE_F tmp;
+        { FLock l(life->f); tmp = vp; }
+        if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = tmp;
+        return ret;
+    }
     HRESULT WINAPI SetRoot(ID2D1SvgElement *r) override
     {
         ElemPin ep(elem_of_ref(r));
@@ -1182,7 +1298,13 @@ struct Doc final : ID2D1SvgDocument {
         if (old) old->Release();
         return S_OK;
     }
-    void WINAPI GetRoot(ID2D1SvgElement **r) override { if (r) { FLock l(life->f); Elem::give(root, r); } }
+    void WINAPI GetRoot(ID2D1SvgElement **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof *r)) return;
+        Elem *res = nullptr;
+        { FLock l(life->f); res = root; if (res) res->AddRef(); }
+        *r = res;
+    }
     static Elem *find_id(Elem *e, const std::string &id)
     {
         if (!e) return nullptr;
@@ -1196,8 +1318,9 @@ struct Doc final : ID2D1SvgDocument {
         *e = nullptr;
         std::string s;
         if (!from_w(id, s)) return E_INVALIDARG;
-        FLock l(life->f);
-        Elem::give(find_id(root, s), e);
+        Elem *res = nullptr;
+        { FLock l(life->f); res = find_id(root, s); if (res) res->AddRef(); }
+        *e = res;
         return S_OK;
     }
     HRESULT WINAPI Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree) override;
@@ -1257,10 +1380,10 @@ struct Doc final : ID2D1SvgDocument {
 
 void WINAPI Elem::GetDocument(ID2D1SvgDocument **d)
 {
-    if (!d) return;
-    FLock l(life->f);
-    *d = life->doc;
-    if (*d) (*d)->AddRef();
+    if (!d || !tt_mem_writable(d, sizeof *d)) return;
+    ID2D1SvgDocument *res = nullptr;
+    { FLock l(life->f); res = life->doc; if (res) res->AddRef(); }
+    *d = res;
 }
 HRESULT Elem::can_adopt(Elem *c)
 {
@@ -1313,15 +1436,19 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
     *c = nullptr;
     std::string t;
     if (!from_w(tag_, t) || !known_tag(t)) return E_INVALIDARG;
-    FLock l(life->f);
-    size_t depth = 0;
-    for (const Elem *a = this; a; a = a->parent) depth++;
-    if (depth >= MAX_DEPTH) return E_INVALIDARG;
-    Elem *e = new (std::nothrow) Elem(life, std::move(t));
-    if (!e) return E_OUTOFMEMORY;
-    kids.push_back(e);
-    e->parent = this;
-    give(e, c);
+    Elem *e = nullptr;
+    {
+        FLock l(life->f);
+        size_t depth = 0;
+        for (const Elem *a = this; a; a = a->parent) depth++;
+        if (depth >= MAX_DEPTH) return E_INVALIDARG;
+        e = new (std::nothrow) Elem(life, std::move(t));
+        if (!e) return E_OUTOFMEMORY;
+        kids.push_back(e);
+        e->parent = this;
+        e->AddRef();
+    }
+    *c = e;
     return S_OK;
 }
 

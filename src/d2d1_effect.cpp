@@ -369,17 +369,19 @@ static bool value_ok(const Entry &e, const BYTE *v)
 }
 HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 {
+    if (!v || (n && !tt_mem_readable(v, n)) || n > 65536u) return E_INVALIDARG;
+    std::vector<BYTE> vcopy(v, v + n);
     tt::IUnknown *unk_in = nullptr;
     {
         FLock l(dev->factory);
         Entry *e = find(i);
         if (!e) return D2DERR_INVALID_PROPERTY;
         if (frozen) return D2DERR_WRONG_STATE;
-        if (e->ro || !v || (type != T_UNKNOWN && type != e->type) || n != e->size || !value_ok(*e, v)) return E_INVALIDARG;
+        if (e->ro || (type != T_UNKNOWN && type != e->type) || n != e->size || !value_ok(*e, vcopy.data())) return E_INVALIDARG;
         if (e->type == T_IUNKNOWN) {
-            memcpy(&unk_in, v, sizeof unk_in);
+            memcpy(&unk_in, vcopy.data(), sizeof unk_in);
         } else {
-            memcpy(e->b, v, n);
+            memcpy(e->b, vcopy.data(), n);
             if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
             return S_OK;
         }
@@ -439,10 +441,14 @@ HRESULT Effect::SetInputCount(UINT32 n)
 }
 void Effect::GetInput(UINT32 i, ID2D1Image **img)
 {
-    FLock l(dev->factory);
-    if (!img) return;
-    *img = i < inputs.size() ? inputs[i] : nullptr;
-    if (*img) (*img)->AddRef();
+    if (!img || !tt_mem_writable(img, sizeof *img)) return;
+    ID2D1Image *res = nullptr;
+    {
+        FLock l(dev->factory);
+        res = i < inputs.size() ? inputs[i] : nullptr;
+        if (res) res->AddRef();
+    }
+    *img = res;
 }
 /* ---- custom effects (ID2D1Factory1::RegisterEffectFromString / ID2D1EffectImpl) ---- */
 TT_GUID(IID_ID2D1EffectImpl_,      0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
@@ -1558,15 +1564,17 @@ public:
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
-        if (!buf || !size || !tt_mem_readable(buf, size)) return E_INVALIDARG;
+        if (!buf || !size || size > (64u << 20) || !tt_mem_readable(buf, size)) return E_INVALIDARG;
+        GUID g = *pid;
+        std::vector<BYTE> copy(buf, buf + size);
+        if (!dxbc_is_stage(copy.data(), size, stage)) return E_INVALIDARG;
         FLock l(dev_->factory);
-        for (const auto &s : dev_->loaded_shaders) if (s.id == *pid) return S_OK;
-        if (!dxbc_is_stage(buf, size, stage)) return E_INVALIDARG;
+        for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
         void *ps = nullptr;
         if (stage == 0 && dev_->dev) {
-            if (FAILED(d3d::create_ps(dev_->dev, buf, size, &ps))) ps = nullptr;
+            if (FAILED(d3d::create_ps(dev_->dev, copy.data(), size, &ps))) ps = nullptr;
         }
-        dev_->loaded_shaders.push_back({ *pid, stage, ps });
+        dev_->loaded_shaders.push_back({ g, stage, ps });
         return S_OK;
     }
     HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }
@@ -1576,8 +1584,9 @@ public:
     {
         const GUID *pid = tt_refiid_ptr(id);
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return FALSE;
+        GUID g = *pid;
         FLock l(dev_->factory);
-        for (const auto &s : dev_->loaded_shaders) if (s.id == *pid) return TRUE;
+        for (const auto &s : dev_->loaded_shaders) if (s.id == g) return TRUE;
         return FALSE;
     }
     HRESULT WINAPI CreateResourceTexture(const GUID *resource_id, const void *props_raw, const BYTE *data, const UINT32 *strides,
@@ -1873,7 +1882,10 @@ public:
             }
             return E_INVALIDARG;
         }
-        tt::IUnknown *old_unk = nullptr;
+        if (n > 65536u) return E_INVALIDARG;
+        std::vector<BYTE> vcopy(v, v + n);
+        bool need_unk = false;
+        tt::IUnknown *nu_pre = nullptr;
         {
             FLock l(dev->factory);
             Entry *e = find(i);
@@ -1886,7 +1898,7 @@ public:
                 u16.reserve(chars);
                 for (UINT32 k = 0; k < chars; k++) {
                     char16_t c = 0;
-                    memcpy(&c, v + k * 2, 2);
+                    memcpy(&c, vcopy.data() + k * 2, 2);
                     if (!c) break;
                     u16.push_back(c);
                 }
@@ -1895,21 +1907,32 @@ public:
             }
             if (n != e->size) return E_INVALIDARG;
             if (e->type == T_IUNKNOWN) {
-                tt::IUnknown *nu = nullptr;
-                memcpy(&nu, v, sizeof nu);
-                if (nu) {
-                    if (!safe_com_vtable(nu)) return E_INVALIDARG;
-                    nu->AddRef();
-                }
-                memcpy(&old_unk, e->b, sizeof old_unk);
-                memcpy(e->b, &nu, sizeof nu);
+                memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
+                need_unk = true;
             } else {
-                if (i == P_PRECISION) { UINT32 u; memcpy(&u, v, 4); if (u > 5) return E_INVALIDARG; }
-                memcpy(e->b, v, n);
+                if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
+                memcpy(e->b, vcopy.data(), n);
+                return S_OK;
             }
         }
-        if (old_unk) old_unk->Release();
-        return S_OK;
+        if (need_unk && nu_pre) {
+            if (!safe_com_vtable(nu_pre)) return E_INVALIDARG;
+            { tt::AppCall ac; nu_pre->AddRef(); }
+        }
+        tt::IUnknown *old_unk = nullptr;
+        {
+            FLock l(dev->factory);
+            Entry *e = find(i);
+            if (!e || e->ro || e->type != T_IUNKNOWN || n != e->size) {
+                old_unk = nu_pre;
+            } else {
+                memcpy(&old_unk, e->b, sizeof old_unk);
+                memcpy(e->b, &nu_pre, sizeof nu_pre);
+                nu_pre = nullptr;
+            }
+        }
+        if (old_unk) { tt::AppCall ac; old_unk->Release(); }
+        return nu_pre ? E_INVALIDARG : S_OK;
     }
     HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override
     {
@@ -1925,15 +1948,20 @@ public:
                 return hr;
             }
             if (cp.has_binding) { memset(v, 0, n); return E_INVALIDARG; }
-            FLock l(dev->factory);
             if (cp.type == T_BLOB) {
                 if (n) memset(v, 0, n);
                 return S_OK;
             }
-            return PropsT<ID2D1Effect>::GetValue(i, type, v, n);
         }
-        FLock l(dev->factory);
-        return PropsT<ID2D1Effect>::GetValue(i, type, v, n);
+        if (n > 65536u) return E_INVALIDARG;
+        std::vector<BYTE> tmp(n, 0);
+        HRESULT hr;
+        {
+            FLock l(dev->factory);
+            hr = PropsT<ID2D1Effect>::GetValue(i, type, tmp.data(), n);
+        }
+        if (n) memcpy(v, tmp.data(), n);
+        return hr;
     }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override
     {
@@ -1941,26 +1969,32 @@ public:
             if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
         }
-        FLock l(dev->factory);
-        Entry *e = find(i);
-        if (!e) return D2DERR_INVALID_PROPERTY;
-        if (i < own) {
-            const CustomProp &cp = desc->props[i];
-            if (cp.subs.empty()) return D2DERR_NO_SUBPROPERTIES;
-            if (!out) return S_OK;
-            auto *b = new (std::nothrow) Bag();
-            if (!b) return E_OUTOFMEMORY;
-            for (const CustomSubProp &sp : cp.subs) {
-                Entry se = entry(sp.index, sp.name.c_str(), sp.type);
-                se.size = sp.size;
-                memcpy(se.b, sp.b, sizeof se.b);
-                se.str = sp.str;
-                b->entries.push_back(std::move(se));
+        ID2D1Properties *res = nullptr;
+        HRESULT hr = S_OK;
+        {
+            FLock l(dev->factory);
+            Entry *e = find(i);
+            if (!e) return D2DERR_INVALID_PROPERTY;
+            if (i < own) {
+                const CustomProp &cp = desc->props[i];
+                if (cp.subs.empty()) return D2DERR_NO_SUBPROPERTIES;
+                if (!out) return S_OK;
+                auto *b = new (std::nothrow) Bag();
+                if (!b) return E_OUTOFMEMORY;
+                for (const CustomSubProp &sp : cp.subs) {
+                    Entry se = entry(sp.index, sp.name.c_str(), sp.type);
+                    se.size = sp.size;
+                    memcpy(se.b, sp.b, sizeof se.b);
+                    se.str = sp.str;
+                    b->entries.push_back(std::move(se));
+                }
+                res = b;
+            } else {
+                hr = PropsT<ID2D1Effect>::GetSubProperties(i, out ? &res : nullptr);
             }
-            *out = b;
-            return S_OK;
         }
-        return PropsT<ID2D1Effect>::GetSubProperties(i, out);
+        if (out && SUCCEEDED(hr)) *out = res;
+        return hr;
     }
     void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL) override
     {
@@ -2027,9 +2061,10 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
     if (!xml || !factory_fn || (n && !b)) return E_INVALIDARG;
     if (n && (n > SIZE_MAX / sizeof(PropertyBinding_) || !tt_mem_readable(b, (size_t)n * sizeof(PropertyBinding_)))) return E_INVALIDARG;
-    if (desc_of(*pclsid)) return E_INVALIDARG;
+    GUID g = *pclsid;
+    if (desc_of(g)) return E_INVALIDARG;
     auto cd = std::make_shared<CustomEffectDesc>();
-    cd->clsid = *pclsid;
+    cd->clsid = g;
     cd->factory = (effect_factory_fn)factory_fn;
     HRESULT hr = parse_effect_xml(w2utf8(xml), *cd);
     if (FAILED(hr)) return hr;
@@ -2051,7 +2086,7 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
     }
     auto *reg = static_cast<CustomRegistry *>(custom_effects);
     for (auto &existing : reg->list) {
-        if (existing->clsid == *pclsid) {
+        if (existing->clsid == g) {
             existing->reg_refs++;
             return S_OK;
         }
@@ -2068,11 +2103,12 @@ HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 {
     const GUID *pclsid = tt_refiid_ptr(clsid);
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g = *pclsid;
     FLock l(this);
     auto *reg = static_cast<CustomRegistry *>(custom_effects);
     if (!reg) return D2DERR_EFFECT_IS_NOT_REGISTERED;
     for (auto it = reg->list.begin(); it != reg->list.end(); ++it) {
-        if ((*it)->clsid == *pclsid) {
+        if ((*it)->clsid == g) {
             if (--(*it)->reg_refs == 0) reg->list.erase(it);
             return S_OK;
         }
@@ -2086,7 +2122,8 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     *out = nullptr;
     const GUID *pclsid = tt_refiid_ptr(clsid);
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    if (const EffectDesc *k = desc_of(*pclsid)) {
+    GUID g = *pclsid;
+    if (const EffectDesc *k = desc_of(g)) {
         *out = new (std::nothrow) Effect(d, *k);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -2094,9 +2131,9 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     {
         FLock l(d->factory);
         if (auto *reg = static_cast<CustomRegistry *>(d->factory->custom_effects))
-            for (const auto &it : reg->list) if (it->clsid == *pclsid) { cd = it; break; }
+            for (const auto &it : reg->list) if (it->clsid == g) { cd = it; break; }
     }
-    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)pclsid->d1); return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */ }
+    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)g.d1); return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */ }
     tt::IUnknown *unk = nullptr;
     HRESULT hr;
     { tt::AppCall ac; hr = cd->factory(&unk); }
@@ -2133,18 +2170,27 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
 /* ---- ID2D1Factory1 ---- */
 HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UINT32 *registered)
 {
-    FLock l(this);
-    auto *reg = static_cast<CustomRegistry *>(custom_effects);
-    UINT32 custom_n = reg ? (UINT32)reg->list.size() : 0;
-    UINT32 total = EFFECTS + custom_n;
-    UINT32 k = out ? std::min(n, total) : 0;
-    for (UINT32 i = 0; i < k; i++) {
-        const GUID &g = i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid;
-        memcpy((void *)(out + i), &g, sizeof(GUID));
+    if (returned && !tt_mem_writable(returned, sizeof *returned)) return E_INVALIDARG;
+    if (registered && !tt_mem_writable(registered, sizeof *registered)) return E_INVALIDARG;
+    std::vector<GUID> list;
+    UINT32 total = 0;
+    {
+        FLock l(this);
+        auto *reg = static_cast<CustomRegistry *>(custom_effects);
+        UINT32 custom_n = reg ? (UINT32)reg->list.size() : 0;
+        total = EFFECTS + custom_n;
+        UINT32 k = out ? std::min(n, total) : 0;
+        list.reserve(k);
+        for (UINT32 i = 0; i < k; i++)
+            list.push_back(i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid);
     }
-    if (returned) *returned = k;
+    if (!list.empty()) {
+        if (!tt_mem_writable(out, list.size() * sizeof(GUID))) return E_INVALIDARG;
+        memcpy(out, list.data(), list.size() * sizeof(GUID));
+    }
+    if (returned) *returned = (UINT32)list.size();
     if (registered) *registered = total;
-    return out && k < total ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
+    return out && list.size() < total ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
 }
 /* Windows' object has the types and sub-properties of an effect, but no values, and is one per effect */
 HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
@@ -2153,28 +2199,33 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     *out = nullptr;
     const GUID *pclsid = tt_refiid_ptr(clsid);
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    const EffectDesc *d = desc_of(*pclsid);
+    GUID g = *pclsid;
+    const EffectDesc *d = desc_of(g);
     if (d) {
-        FLock l(this);
-        effect_props.resize(EFFECTS);
-        tt::IUnknown *&p = effect_props[d - effects];
-        if (!p) {
-            auto *b = new (std::nothrow) Bag();
-            if (!b) return E_OUTOFMEMORY;
-            b->entries = effect_entries(*d);
-            b->own = d->count;
-            for (UINT32 i = 0; i < b->own; i++) memset(b->entries[i].b, 0, sizeof b->entries[i].b);
-            p = b;
+        tt::IUnknown *res = nullptr;
+        {
+            FLock l(this);
+            effect_props.resize(EFFECTS);
+            tt::IUnknown *&p = effect_props[d - effects];
+            if (!p) {
+                auto *b = new (std::nothrow) Bag();
+                if (!b) return E_OUTOFMEMORY;
+                b->entries = effect_entries(*d);
+                b->own = d->count;
+                for (UINT32 i = 0; i < b->own; i++) memset(b->entries[i].b, 0, sizeof b->entries[i].b);
+                p = b;
+            }
+            p->AddRef();
+            res = p;
         }
-        p->AddRef();
-        *out = p;
+        *out = res;
         return S_OK;
     }
     std::shared_ptr<CustomEffectDesc> cd;
     {
         FLock l(this);
         if (auto *reg = static_cast<CustomRegistry *>(custom_effects))
-            for (const auto &it : reg->list) if (it->clsid == *pclsid) { cd = it; break; }
+            for (const auto &it : reg->list) if (it->clsid == g) { cd = it; break; }
     }
     if (!cd) return (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     auto *b = new (std::nothrow) Bag();
