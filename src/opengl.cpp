@@ -62,6 +62,7 @@ bool  tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww);
 bool  tt_wl_child_frame(struct tt_wl_child *c, uint32_t *seq);
 void *tt_wl_child_detach(struct tt_wl_child *c);
 void  tt_wl_child_destroy(struct tt_wl_child *c);
+void  tt_vk_window_destroyed(HWND hwnd);
 
 /* the hand-written GL functions (gen_opengl.py SPECIAL) */
 static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user);
@@ -2316,6 +2317,7 @@ static void wait_in_swap_locked(glsurf *s)
 
 void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
 {
+    if (!keep_format) tt_vk_window_destroyed(hwnd);
     if (!gl_ok) return;
     EGLDisplay rebind_edpy = EGL_NO_DISPLAY;
     EGLSurface rebind_surf = EGL_NO_SURFACE;

@@ -66,7 +66,11 @@ struct tt_wl_child {
     struct wp_tearing_control_v1 *tearing;
     struct wp_content_type_v1 *ctype;
     int px, py, pw, ph;   /* last sent position and viewport destination in surface coordinates */
+    uint32_t z;           /* stacking order among sibling child subsurfaces */
+    int opaque_state;     /* opaque region last declared: 1 whole surface, 0 none, -1 not yet */
     bool visible;
+    bool wsi;             /* Vulkan WSI owns tearing/fifo/commit_timer/syncobj and commits on s */
+    bool dead;            /* window/ancestor destroyed under live WSI surface; s is kept in wsi_dead */
     struct tt_wl_child *next;
 };
 struct attention;

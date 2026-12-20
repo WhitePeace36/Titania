@@ -544,21 +544,63 @@ static bool hidden_func(const char *n)
 
 /* ------------------------------------------------------------------ win32 surface */
 
+struct tt_wl_child;
+struct tt_wl_child *tt_wl_child_create_wsi(struct tt_wl_window *ww, HWND hwnd, void **display);
+void *tt_wl_child_surface(struct tt_wl_child *c);
+void  tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww);
+bool  tt_wl_child_kill_wsi(struct tt_wl_child *c);
+void  tt_wl_child_destroy(struct tt_wl_child *c);
+void  tt_wl_flush(void);
+
+static inline tt_window *vk_top_level(tt_window *w)
+{
+    for (int d = 0; w && !__atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) && w->parent && d < 64; d++)
+        w = tt_window_get(w->parent);
+    return w;
+}
+
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
-/* wls: the wl_surface of a Wayland surface (the window's content subsurface or a sibling of it) */
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; uint32_t min_w, min_h, max_w, max_h; } surfaces[256];
+/* wls: the wl_surface of a Wayland surface (the window's content subsurface, a sibling, or a WS_CHILD subsurface) */
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; struct tt_wl_child *child; uint32_t min_w, min_h, max_w, max_h; } surfaces[256];
 /* false: the table is full (the caller destroys the surface: untracked, its Wayland surface would leak for good) */
-static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, 0, 0, 0, 0 }; ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
-static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
+static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0 }; ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
+static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; if (child) *child = surfaces[i].child; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
-/* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it uses that surface */
-bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
+/* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it or a child uses that surface */
+bool tt_vk_window_has_wayland_surface(HWND h)
+{
+    tt_window *w = h ? tt_window_get(h) : NULL;
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    bool r = false;
+    pthread_mutex_lock(&vk_lock);
+    for (int i = 0; i < 256; i++)
+        if (surfaces[i].surface && surfaces[i].wayland &&
+            (surfaces[i].hwnd == h || (ww && surfaces[i].ww == ww) ||
+             (w && surfaces[i].child && vk_top_level(tt_window_get(surfaces[i].hwnd)) == w))) {
+            r = true;
+            break;
+        }
+    pthread_mutex_unlock(&vk_lock);
+    return r;
+}
+/* DestroyWindow on a WS_CHILD with a live Vulkan WSI surface: tear down its subsurface role and keep c->s alive in wsi_dead until vkDestroySurfaceKHR */
+void tt_vk_window_destroyed(HWND hwnd)
+{
+    if (!hwnd) return;
+    bool changed = false;
+    pthread_mutex_lock(&vk_lock);
+    for (int i = 0; i < 256; i++)
+        if (surfaces[i].surface && surfaces[i].hwnd == hwnd && surfaces[i].child)
+            changed |= tt_wl_child_kill_wsi(surfaces[i].child);
+    pthread_mutex_unlock(&vk_lock);
+    if (changed) tt_wl_flush();
+}
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
-static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; surfaces[i] = {}; break; } pthread_mutex_unlock(&vk_lock); }
+static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; surfaces[i] = {}; break; } pthread_mutex_unlock(&vk_lock); }
 /* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
  * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
@@ -606,9 +648,12 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", hwnd, r);
         return r;
     }
-    struct tt_wl_window *ww = (w && tt_wl_available()) ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    tt_window *top = vk_top_level(w);
+    struct tt_wl_window *ww = (top && tt_wl_available()) ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
     void *display = NULL;
-    void *wls = ww ? tt_wl_vulkan_surface(ww, &display) : NULL;
+    bool is_child = w && top && w != top;
+    struct tt_wl_child *child = (ww && is_child) ? tt_wl_child_create_wsi(ww, hwnd, &display) : NULL;
+    void *wls = is_child ? (child ? tt_wl_child_surface(child) : NULL) : (ww ? tt_wl_vulkan_surface(ww, &display) : NULL);
     VkResult r = VK_ERROR_EXTENSION_NOT_PRESENT;
     if (wls) {
         VkWaylandSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, NULL, 0, ((wl_display*)display), ((wl_surface*)wls) };
@@ -619,10 +664,14 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
         if (f) { vk_nosuspend ns; r = f(inst, &ci, NULL, out); }
     }
-    if (r == VK_SUCCESS && !surface_map(*out, hwnd, wls, ww)) r = surface_table_full(inst, out);
-    if (r != VK_SUCCESS && wls) tt_wl_vulkan_surface_release(ww, wls);
-    if (wls) wsi_top_changed();   /* a new content surface may be on top */
-    TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", hwnd, wls ? "wayland" : "headless", r);
+    if (r == VK_SUCCESS && !surface_map(*out, hwnd, wls, ww, false, child)) r = surface_table_full(inst, out);
+    if (r != VK_SUCCESS) {
+        if (child) tt_wl_child_destroy(child);
+        else if (wls) tt_wl_vulkan_surface_release(ww, wls);
+    }
+    if (r == VK_SUCCESS && wls) wsi_top_changed();   /* a new content surface may be on top */
+    TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", hwnd,
+             child ? "wayland child" : (wls ? "wayland" : "headless"), r);
     return r;
 }
 
@@ -720,7 +769,8 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
     bool zero = false;
     tt_xwin_info xi;
     if (w) {
-        if (w->minimized) {
+        tt_window *top = vk_top_level(w);
+        if (w->minimized || (top && top->minimized)) {
             cw = ch = 0;
             zero = true;
         } else {
@@ -1015,12 +1065,16 @@ static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurface
     (void)a;
     void *wls = NULL;
     struct tt_wl_window *ww = NULL;
+    struct tt_wl_child *child = NULL;
     if (s) {
         wsi_surface_destroyed(s);
-        surface_unmap(s, &wls, &ww);
+        surface_unmap(s, &wls, &ww, &child);
     }
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(i, s, NULL);
-    if (wls) {
+    if (child) {
+        tt_wl_child_destroy(child);
+        wsi_top_changed();
+    } else if (wls) {
         tt_wl_vulkan_surface_release(ww, wls);
         wsi_top_changed();
     }
@@ -3610,7 +3664,7 @@ static inline uint64_t vk_qpc_to_mono_ns(uint64_t qpc)
     return boot_ns > UINT64_MAX - mag ? UINT64_MAX : boot_ns + mag;
 }
 
-static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; uint32_t w, h, min_w, min_h, max_w, max_h; bool retired; bool has_qpc_dom; bool saw_rel_target; uint64_t qpc_dom_id; } wsi_chains[64];
+static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; struct tt_wl_child *child; uint32_t w, h, min_w, min_h, max_w, max_h; bool retired; bool has_qpc_dom; bool saw_rel_target; uint64_t qpc_dom_id; } wsi_chains[64];
 static unsigned wsi_chains_gen;
 /* short holds only, never across the driver's create or destroy (a Mesa roundtrip a present of another
  * swapchain would wait for): a create reserves its slot as WSI_PENDING first, a destroy frees its slot
@@ -3658,9 +3712,9 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
 static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller)
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
-    void *wls = NULL; HWND hwnd = NULL;
+    void *wls = NULL; HWND hwnd = NULL; struct tt_wl_child *child = NULL;
     uint32_t min_w = 0, min_h = 0, max_w = 0, max_h = 0;
-    surface_get_info(ci->surface, &wls, &hwnd, &min_w, &min_h, &max_w, &max_h);
+    surface_get_info(ci->surface, &wls, &hwnd, &child, &min_w, &min_h, &max_w, &max_h);
     if (!wls) {
         if (surface_is_windowless(ci->surface)) return VK_ERROR_INITIALIZATION_FAILED;
         if (!hwnd) {
@@ -3685,7 +3739,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         if (!slot)
             for (auto &c : wsi_chains)
                 if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, 0 };
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, 0 };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     VkResult r;
@@ -3696,8 +3750,8 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
     if (r == VK_SUCCESS && wls) {
-        tt_window *w = tt_window_get(hwnd);
-        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        tt_window *top = vk_top_level(tt_window_get(hwnd));
+        tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
         if (ww) tt_wl_vulkan_set_opaque(ww, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     }
     if (__builtin_expect(tt_debug, 0)) {   /* a recreation loop shows as a stream of these: the extent against the window's client size and state */
@@ -3774,6 +3828,10 @@ static inline bool wsi_extent_suboptimal(VkSwapchainKHR sc, VkDevice dev = VK_NU
     if (!wsi_ext_cache.hwnd) return false;
     tt_window *win = tt_window_get(wsi_ext_cache.hwnd);
     if (!win || __atomic_load_n(&win->minimized, __ATOMIC_RELAXED)) return false;
+    if (win->parent) {
+        tt_window *top = vk_top_level(win);
+        if (top && __atomic_load_n(&top->minimized, __ATOMIC_RELAXED)) return false;
+    }
     LONG rw = __atomic_load_n(&win->client.right, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.left, __ATOMIC_RELAXED);
     LONG rh = __atomic_load_n(&win->client.bottom, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.top, __ATOMIC_RELAXED);
     if (rw <= 0 || rh <= 0) return false;
@@ -3798,11 +3856,13 @@ static __attribute__((noinline)) void wsi_presenting(const VkPresentInfoKHR *pi)
     memcpy(scs, info.pSwapchains, (size_t)n * sizeof(VkSwapchainKHR));
     tt::ScopedLock l(wsi_lock);   /* (rare: a presenter change; also orders the wsi_top_sc store after the raise) */
     for (uint32_t i = 0; i < n; i++) {
-        HWND hwnd = NULL; void *wls = NULL;
-        for (auto &c : wsi_chains) if (c.sc == scs[i]) { hwnd = c.hwnd; wls = c.wls; break; }
+        HWND hwnd = NULL; void *wls = NULL; struct tt_wl_child *child = NULL;
+        for (auto &c : wsi_chains) if (c.sc == scs[i]) { hwnd = c.hwnd; wls = c.wls; child = c.child; break; }
         tt_window *w = wls ? tt_window_get(hwnd) : NULL;
-        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
-        if (ww) tt_wl_vulkan_presented(ww, wls);
+        tt_window *top = vk_top_level(w);
+        tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
+        if (child) tt_wl_child_presented(child, ww);
+        else if (ww) tt_wl_vulkan_presented(ww, wls);
     }
     if (n == 1) __atomic_store_n(&wsi_top_sc, scs[0], __ATOMIC_RELAXED);
 }
@@ -5333,8 +5393,8 @@ static uint64_t rswap_refresh_ns(rswap *r)
     if (ns) return ns;
     int mon = 0;
     if (r->hwnd) {
-        tt_window *w = tt_window_get(r->hwnd);
-        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        tt_window *top = vk_top_level(tt_window_get(r->hwnd));
+        tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
         if (ww) {
             int m = tt_wl_window_monitor(ww);
             if (m >= 0) mon = m;
@@ -5431,8 +5491,18 @@ static VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t 
         if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return -1;
         tt_window *w = tt_window_get(hwnd);
         if (!w) return -1;
-        tt_wl_window *ww = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
-        return (ww && tt_wl_shown_state(ww) == 0) ? 1 : 0;
+        bool vis = true;
+        tt_window *cur = w;
+        for (int d = 0; cur && d < 64; d++) {
+            if (cur->destroyed) return -1;
+            if (!cur->visible || cur->no_redraw) vis = false;
+            if (__atomic_load_n(&cur->wl, __ATOMIC_ACQUIRE) || !cur->parent) break;
+            cur = tt_window_get(cur->parent);
+        }
+        if (!cur || cur->destroyed) return -1;
+        tt_wl_window *ww = __atomic_load_n(&cur->wl, __ATOMIC_ACQUIRE);
+        if (ww) return (!vis || tt_wl_shown_state(ww) == 0) ? 1 : 0;
+        return (tt_wl_available() && (w != cur || cur->message_only)) ? 1 : 0;
     };
     int st = check_win();
     if (st < 0) return VK_ERROR_SURFACE_LOST_KHR;

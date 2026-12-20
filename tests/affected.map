@@ -6386,3 +6386,7 @@ src/gdi_text.cpp               ^wave_1386_conf_gdi_dwrite\b
 src/msvcrt_ext.cpp             ^wave_1388_conf_crt_crypto\b
 src/cryptnet.cpp               ^wave_1388_conf_crt_crypto\b
 src/crypt_chain.cpp            ^wave_1388_conf_crt_crypto\b
+src/vulkan.cpp                 ^(vkinfo|vkclear|vkwsi|wave_1390_vk_child_wsi)\b
+src/wayland_popup.cpp          ^(vkwsi|opengl|wave_1390_vk_child_wsi)\b
+src/wayland_internal.h         ^(vkwsi|opengl|wave_1390_vk_child_wsi)\b
+src/opengl.cpp                 ^(opengl|wave_1390_vk_child_wsi)\b

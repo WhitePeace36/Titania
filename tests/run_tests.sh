@@ -1298,6 +1298,8 @@ wayland_tests() {  # compositor-label
         sh -c "out=\$(TITANIA_STRICT=1 TITANIA_COMMIT_PACING=both ../titania wave_970.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_970 OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_970 DONE"
     run "wave_1234_vk_resize_suboptimal on Wayland (AoE IV fullscreen resize: local Vulkan swapchain VK_SUBOPTIMAL_KHR on resize, VK_SUCCESS after recreate & when minimized/0x0)" "WAVE_1234 DONE" \
         sh -c "out=\$(TITANIA_STRICT=1 ../titania wave_1234_vk_resize_suboptimal.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_1234 OK\|WAVE_1234 SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_1234 DONE"
+    run "wave_1390_vk_child_wsi on Wayland (WS_CHILD Vulkan subsurface WSI, IMMEDIATE+tearing, resize, minimize, reparent, child/parent DestroyWindow before vkDestroySurfaceKHR)" "WAVE_1390_WL DONE" \
+        sh -c "out=\$(TITANIA_ALLOW_TEARING=1 TITANIA_DEBUG=1 TITANIA_STRICT=1 ../titania wave_1390_vk_child_wsi.exe wl 2>&1); printf '%s\n' \"\$out\"; if printf '%s\n' \"\$out\" | grep -q 'WAVE_1390_VK_CHILD_WSI SKIP'; then echo WAVE_1390_WL DONE; else printf '%s\n' \"\$out\" | grep -q 'WAVE_1390_VK_CHILD_WSI OK' && printf '%s\n' \"\$out\" | grep -q 'wayland child surface' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|tearing controller\|protocol error' && echo WAVE_1390_WL DONE; fi"
     run "wave_1271_zero_cost_logging on Wayland (TITANIA_MILESTONES=1 emits window/GDI milestones; TITANIA_MILESTONES=0/unset emits none)" "WAVE_1271_WL OK" sh -c '
         ok=1
         o_on=$(env -u TITANIA_DEBUG TITANIA_MILESTONES=1 ../titania wave_1271_zero_cost_logging.exe milestone 2>&1 | tr -d "\r")
@@ -3072,6 +3074,7 @@ run "wave_1385_conf_script_xml (Wave 1385: Win11 26100 wshom.ocx, itss:protocol 
 run "wave_1387_conf_msi_shell (Wave 1387: Win11 26100 msi/shell32/shlwapi conformance burn-down)" "WAVE_1387_CONF_MSI_SHELL OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1387_conf_msi_shell.exe
 run "wave_1386_conf_gdi_dwrite (Wave 1386: Win11 26100 GDI32/GDI+ conformance — D3DKMTCreateDCFromMemory formats, Arial/Times VDMX, core font OTM/name-table parity)" "WAVE_1386_CONF_GDI_DWRITE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1386_conf_gdi_dwrite.exe
 run "wave_1388_conf_crt_crypto (Wave 1388: Win11 Conformance CRT & Crypto OCSP/AIA/I10_OUTPUT)" "WAVE_1388_CONF_CRT_CRYPTO OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1388_conf_crt_crypto.exe
+run "wave_1390_vk_child_wsi (Wave 1390: Vulkan WS_CHILD WSI subsurface lifecycle, resize, minimize, reparent & teardown)" "WAVE_1390_VK_CHILD_WSI OK\|WAVE_1390_VK_CHILD_WSI SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1390_vk_child_wsi.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
