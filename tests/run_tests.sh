@@ -2950,6 +2950,7 @@ run "wave_1316_file_path_volume_conformance (Wave 1316: Win11 10.0.26100 kernel3
 run "wave_1320_scrrun_scrobj_conformance (Wave 1320: scrrun dictionary/filesystem & scrobj Win11 26100 closure, ActiveScript::Clone)" "WAVE_1320 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1320_scrrun_scrobj_conformance.exe
 run "wave_1319_imm32_wayland (Wave 1319: W1311-WL xdg_surface geometry bounds + imm32 Win11 26100 lifecycle/cross-thread/NtUserAssociateInputContext/ImmLockIMC/ImmGenerateMessage parity)" "WAVE_1319_IMM32_WAYLAND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1319_imm32_wayland.exe
 run "wave_1318_mf_conformance (Wave 1318: Win11 26100 mf:topology ok & mf:transform burn-down — DMOGetName/Types, CWMAudioAEC, CResizerDMO, MSH264Dec, CWMVDec, CMP3Dec, CColorConv, TopoLoader 2-hop/XVP/optional/SampleCopier)" "WAVE_1318_MF_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1318_mf_conformance.exe
+run "wave_1323_richedit_conformance (Wave 1323: riched20 editor/richole + riched32 editor Win11 26100 0-BUG closure)" "WAVE_1323_RICHEDIT_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1323_richedit_conformance.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

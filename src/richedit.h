@@ -28,6 +28,8 @@ struct CF {
     uint32_t effects = CFE_AUTOCOLOR | CFE_AUTOBACKCOLOR;
     COLORREF color = 0, back = 0;
     uint16_t weight = 400;
+    int16_t spacing = 0;
+    uint16_t kerning = 0;
     uint8_t charset = 1 /* DEFAULT_CHARSET */, pitch = 0;
     int32_t offset = 0;           /* twips, positive: up */
     uint8_t ultype = 1;           /* CFU_UNDERLINE */
@@ -36,7 +38,7 @@ struct CF {
     bool operator==(const CF &o) const
     {
         return face == o.face && height == o.height && effects == o.effects && color == o.color && back == o.back && weight == o.weight &&
-               charset == o.charset && pitch == o.pitch && offset == o.offset && ultype == o.ultype && url == o.url && lcid == o.lcid;
+               spacing == o.spacing && kerning == o.kerning && charset == o.charset && pitch == o.pitch && offset == o.offset && ultype == o.ultype && url == o.url && lcid == o.lcid;
     }
     bool operator!=(const CF &o) const { return !(*this == o); }
 };
@@ -44,7 +46,7 @@ struct CF {
 struct PF {
     int32_t start = 0, right = 0, offset = 0;
     uint16_t align = PFA_LEFT;
-    uint16_t numbering = 0, numstyle = 0, numstart = 1, numtab = 0;
+    uint16_t numbering = 0, numstyle = 0, numstart = 0, numtab = 0;
     uint16_t label = 0;           /* interned bullet/number text from \pntext/\listtext when there is no \pn */
     int16_t ntabs = 0;
     int32_t tabs[32] = {};
@@ -106,7 +108,7 @@ struct doc {
 /* RTF -> doc. base: the format text starts with (the control's default). The final paragraph mark of
  * the stream is dropped when strip_last (a whole-document load). Returns false on malformed input
  * that leaves nothing. */
-bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err = nullptr);
+bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err = nullptr, bool allow_bare_brace = false);
 /* doc range [from, to) -> RTF (the final \par included when the range reaches the end) */
 std::string rtf_write(const doc &d, int from, int to);
 /* code page bytes -> UTF-16 (1252 built in, others through iconv) */

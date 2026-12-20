@@ -586,7 +586,7 @@ struct reader {
         (void)has_arg; (void)arg;
         static const struct { const char *w; char16_t c; } chars[] = {
             { "tab", u'\t' }, { "emdash", 0x2014 }, { "endash", 0x2013 }, { "bullet", 0x2022 }, { "lquote", 0x2018 }, { "rquote", 0x2019 },
-            { "ldblquote", 0x201C }, { "rdblquote", 0x201D }, { "emspace", 0x2003 }, { "enspace", 0x2002 }, { "qmspace", 0x2005 },
+            { "ldblquote", 0x201C }, { "rdblquote", 0x201D }, { "emspace", u' ' }, { "enspace", u' ' }, { "qmspace", 0x2005 },
             { "zwj", 0x200D }, { "zwnj", 0x200C }, { "ltrmark", 0x200E }, { "rtlmark", 0x200F }, { "zwbo", 0x200B }, { "zwnbo", 0xFEFF },
             { "~", 0x00A0 }, { "_", 0x2011 }, { "-", 0x00AD },
         };
@@ -679,16 +679,23 @@ struct reader {
 
 }   // namespace
 
-bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err)
+bool rtf_read(const char *data, size_t n, const CF &base, const PF &base_pf, bool strip_last, doc *out, bool *eof_err, bool allow_bare_brace)
 {
     if (eof_err) *eof_err = false;
-    if (!is_rtf(data, n)) return false;
-    reader r(data, n, base, base_pf, out);
+    size_t start = 0;
+    bool ok_hdr = is_rtf(data, n);
+    if (!ok_hdr && allow_bare_brace && data && n > 0) {
+        size_t i = 0;
+        while (i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) i++;
+        if (i < n && data[i] == '{') { ok_hdr = true; start = i; }
+    }
+    if (!ok_hdr) return false;
+    reader r(data + start, n - start, base, base_pf, out);
     r.run();
     if (eof_err) *eof_err = (!r.stack.empty() || r.too_deep > 0);
     /* the paragraph of the last characters without a \par keeps the base format; a final \par
      * of a whole-document load becomes the document's final paragraph mark */
-    if (strip_last && out->size() && out->text.back() == u'\r') {
+    if (strip_last && out->size() && (out->text.back() == u'\r' || (allow_bare_brace && out->text.back() == 0x0B))) {
         out->end_pf = out->pf.back();
         out->end_cf = out->cf.back();
         out->text.pop_back(); out->cf.pop_back(); out->pf.pop_back();

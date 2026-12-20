@@ -5299,3 +5299,10 @@ src/mfsession.cpp         ^wave_1318_mf_conformance\b
 src/msdmo.cpp             ^wave_1318_mf_conformance\b
 src/p4_com_classes.cpp    ^wave_1318_mf_conformance\b
 src/dshow_classes.cpp     ^wave_1318_mf_conformance\b
+# wave_1323: riched20 editor/richole + riched32 editor Win11 26100 0-BUG closure
+tests/wave_1323_richedit_conformance.c ^wave_1323_richedit_conformance\b
+src/richedit.h            ^(wave_1323_richedit_conformance|richedit|wave_1184_s98_msftedit_win11)\b
+src/richedit.cpp          ^(wave_1323_richedit_conformance|richedit|wave_1184_s98_msftedit_win11)\b
+src/richedit_rtf.cpp      ^(wave_1323_richedit_conformance|richedit)\b
+src/user32_window.cpp     ^wave_1323_richedit_conformance\b
+src/user32_xlate.cpp      ^wave_1323_richedit_conformance\b

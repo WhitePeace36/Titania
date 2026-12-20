@@ -533,7 +533,7 @@ void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
 bool tt_user32::shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
-        if (!w->visible || w->no_redraw || w->message_only) return false;   /* under the message root: never visible */
+        if (!w->visible || !(w->style & WS_VISIBLE) || w->no_redraw || w->message_only) return false;   /* under the message root: never visible */
         if (!(tt_is_child(w))) return true;
         w = tt_window_get(w->parent);
     }
@@ -1306,7 +1306,7 @@ static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
 static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
-        if (!w->visible || w->no_redraw || w->message_only) return false;
+        if (!w->visible || !(w->style & WS_VISIBLE) || w->no_redraw || w->message_only) return false;
         if (!(tt_is_child(w))) return true;
         w = tt_window_get(w->parent);
     }
