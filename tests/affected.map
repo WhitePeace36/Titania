@@ -6383,3 +6383,6 @@ src/shell32_ui.cpp             ^wave_1387_conf_msi_shell\b
 tests/wave_1386_conf_gdi_dwrite.c ^wave_1386_conf_gdi_dwrite\b
 src/gdi_dc.cpp                 ^wave_1386_conf_gdi_dwrite\b
 src/gdi_text.cpp               ^wave_1386_conf_gdi_dwrite\b
+src/msvcrt_ext.cpp             ^wave_1388_conf_crt_crypto\b
+src/cryptnet.cpp               ^wave_1388_conf_crt_crypto\b
+src/crypt_chain.cpp            ^wave_1388_conf_crt_crypto\b

@@ -328,6 +328,108 @@ struct ms_i10_output_data {
 };
 static_assert(sizeof(ms_i10_output_data) == 26);
 
+/* 80-bit mantissa + signed exponent (_LDBL12): matches MSVC $I10_OUTPUT scaling/rounding */
+struct ld12 { uint64_t hi; uint16_t lo; int32_t exp; };
+
+static ld12 ld12_mul(ld12 x, ld12 y)
+{
+    uint32_t a[5] = { x.lo, (uint32_t)(x.hi & 0xffffu), (uint32_t)((x.hi >> 16) & 0xffffu),
+                      (uint32_t)((x.hi >> 32) & 0xffffu), (uint32_t)(x.hi >> 48) };
+    uint32_t b[5] = { y.lo, (uint32_t)(y.hi & 0xffffu), (uint32_t)((y.hi >> 16) & 0xffffu),
+                      (uint32_t)((y.hi >> 32) & 0xffffu), (uint32_t)(y.hi >> 48) };
+    uint32_t p[10] = {};
+    for (int i = 0; i < 5; i++) {
+        uint32_t carry = 0;
+        for (int j = 0; j < 5; j++) {
+            uint32_t v = p[i + j] + a[i] * b[j] + carry;
+            p[i + j] = v & 0xffffu;
+            carry = v >> 16;
+        }
+        p[i + 5] += carry;
+    }
+    int32_t exp = x.exp + y.exp + 80;
+    if (p[9] < 0x8000u) {
+        uint32_t c = 0;
+        for (int i = 0; i < 10; i++) {
+            uint32_t v = (p[i] << 1) | c;
+            p[i] = v & 0xffffu;
+            c = v >> 16;
+        }
+        exp--;
+    }
+    uint32_t rbit = p[4] & 0x8000u;
+    uint32_t sticky = (p[4] & 0x7fffu) | p[3] | p[2] | p[1] | p[0];
+    if (rbit && (sticky || (p[5] & 1u))) {
+        uint32_t c = 1;
+        for (int i = 5; i < 10 && c; i++) {
+            uint32_t v = p[i] + c;
+            p[i] = v & 0xffffu;
+            c = v >> 16;
+        }
+        if (c) {
+            p[9] = 0x8000u;
+            p[8] = p[7] = p[6] = p[5] = 0;
+            exp++;
+        }
+    }
+    uint64_t hi = ((uint64_t)p[9] << 48) | ((uint64_t)p[8] << 32) | ((uint64_t)p[7] << 16) | p[6];
+    return { hi, (uint16_t)p[5], exp };
+}
+
+static ld12 ld12_mul_pow10(ld12 x, int p)
+{
+    static const ld12 pow10_pos_small[] = {
+        { 0xa000000000000000ull, 0x0000u,    -76 }, /* 10^1 */
+        { 0xc800000000000000ull, 0x0000u,    -73 }, /* 10^2 */
+        { 0xfa00000000000000ull, 0x0000u,    -70 }, /* 10^3 */
+        { 0x9c40000000000000ull, 0x0000u,    -66 }, /* 10^4 */
+        { 0xc350000000000000ull, 0x0000u,    -63 }, /* 10^5 */
+        { 0xf424000000000000ull, 0x0000u,    -60 }, /* 10^6 */
+        { 0x9896800000000000ull, 0x0000u,    -56 }, /* 10^7 */
+    };
+    static const ld12 pow10_neg_small[] = {
+        { 0xccccccccccccccccull, 0xccccu,    -83 }, /* 10^-1 */
+        { 0xa3d70a3d70a3d70aull, 0x3d70u,    -86 }, /* 10^-2 */
+        { 0x83126e978d4fdf3bull, 0x645au,    -89 }, /* 10^-3 */
+        { 0xd1b71758e219652bull, 0xd3c3u,    -93 }, /* 10^-4 */
+        { 0xa7c5ac471b478423ull, 0x0fcfu,    -96 }, /* 10^-5 */
+        { 0x8637bd05af6c69b5ull, 0xa63fu,    -99 }, /* 10^-6 */
+        { 0xd6bf94d5e57a42bcull, 0x3d32u,   -103 }, /* 10^-7 */
+    };
+    static const ld12 pow10_pos_big[] = {
+        { 0xbebc200000000000ull, 0x0000u,    -53 }, /* 10^8 */
+        { 0x8e1bc9bf04000000ull, 0x0000u,    -26 }, /* 10^16 */
+        { 0x9dc5ada82b70b59dull, 0xf020u,     27 }, /* 10^32 */
+        { 0xc2781f49ffcfa6d5ull, 0x3cbfu,    133 }, /* 10^64 */
+        { 0x93ba47c980e98cdfull, 0xc66fu,    346 }, /* 10^128 */
+        { 0xaa7eebfb9df9de8dull, 0xddbbu,    771 }, /* 10^256 */
+        { 0xe319a0aea60e91c6ull, 0xcc65u,   1621 }, /* 10^512 */
+        { 0xc976758681750c17ull, 0x650du,   3322 }, /* 10^1024 */
+        { 0x9e8b3b5dc53d5de4ull, 0xa74du,   6724 }, /* 10^2048 */
+        { 0xc46052028a20979aull, 0xc94cu,  13527 }, /* 10^4096 */
+    };
+    static const ld12 pow10_neg_big[] = {
+        { 0xabcc77118461cefcull, 0xfdc2u,   -106 }, /* 10^-8 */
+        { 0xe69594bec44de15bull, 0x4c2eu,   -133 }, /* 10^-16 */
+        { 0xcfb11ead453994baull, 0x67deu,   -186 }, /* 10^-32 */
+        { 0xa87fea27a539e9a5ull, 0x3f23u,   -292 }, /* 10^-64 */
+        { 0xddd0467c64bce4a0ull, 0xac7cu,   -505 }, /* 10^-128 */
+        { 0xc0314325637a1939ull, 0xfa91u,   -930 }, /* 10^-256 */
+        { 0x9049ee32db23d21cull, 0x7132u,  -1780 }, /* 10^-512 */
+        { 0xa2a682a5da57c0bdull, 0x87a6u,  -3481 }, /* 10^-1024 */
+        { 0xceae534f34362de4ull, 0x4925u,  -6883 }, /* 10^-2048 */
+        { 0xa6dd04c8d2ce9fdeull, 0x2de3u, -13686 }, /* 10^-4096 */
+    };
+    if (!p) return x;
+    bool neg = p < 0;
+    unsigned s = neg ? (unsigned)(-p) : (unsigned)p;
+    if (s & 7u) x = ld12_mul(x, neg ? pow10_neg_small[(s & 7u) - 1] : pow10_pos_small[(s & 7u) - 1]);
+    s >>= 3;
+    for (int i = 0; s && i < 10; i++, s >>= 1)
+        if (s & 1u) x = ld12_mul(x, neg ? pow10_neg_big[i] : pow10_pos_big[i]);
+    return x;
+}
+
 static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_output_data *data)
 {
     if (!data) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
@@ -336,51 +438,64 @@ static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_outpu
     memcpy(&mant, ld80.ld, 8);
     memcpy(&exp, ld80.ld + 8, 2);
 
-    if ((exp & 0x7fffu) == 0x7fffu) {
+    data->sign = (exp & 0x8000u) ? '-' : ' ';
+    uint16_t uexp = exp & 0x7fffu;
+    if (uexp == 0x7fffu) {
         if (mant == 0x8000000000000000ull) strcpy(data->str, "1#INF");
         else strcpy(data->str, (mant & 0x4000000000000000ull) ? "1#QNAN" : "1#SNAN");
         data->pos = 1;
-        data->sign = (exp & 0x8000u) ? '-' : ' ';
         data->len = (BYTE)strlen(data->str);
         return 0;
     }
-
-    long double ld = 0.0L;
-    memcpy(&ld, ld80.ld, 10);
-    if (exp & 0x8000u) {
-        data->sign = '-';
-        ld = -ld;
-    } else {
-        data->sign = ' ';
-    }
-
-    if (ld == 0.0L) {
+    if (mant == 0) {
         data->pos = 0;
         data->len = 1;
         strcpy(data->str, "0");
         return 1;
     }
 
-    char ebuf[64];
-    int elen = snprintf(ebuf, sizeof ebuf, "%.21Le", ld);
-    if (elen <= 0) {
+    int exp2 = (uexp == 0) ? -16382 : ((int)uexp - 16383);
+    while ((mant & 0x8000000000000000ull) == 0) { mant <<= 1; exp2--; }
+
+    ld12 x = { mant, 0, exp2 - 79 };
+    /* floor(exp2 * log10(2)) + 1 never overestimates true decimal exponent */
+    int dexp = (int)floor((double)exp2 * 0.30102999566398119521) + 1;
+    ld12 y = ld12_mul_pow10(x, -dexp);
+    while (y.exp >= -79) { y = ld12_mul_pow10(y, -1); dexp++; }
+    while (y.exp <= -84 || (y.exp == -83 && y.hi < 0xcccccccccccccc00ull)) { y = ld12_mul_pow10(y, 1); dexp--; }
+
+    int64_t ndig64 = (flag & 1) ? ((int64_t)prec + dexp) : (int64_t)prec;
+    if (ndig64 > 21) ndig64 = 21;
+    if (ndig64 < 0) {
         data->pos = 0;
         data->len = 1;
         strcpy(data->str, "0");
         return 1;
     }
-    const char *eep = strchr(ebuf, 'e');
-    if (!eep) eep = strchr(ebuf, 'E');
-    int e0 = eep ? atoi(eep + 1) : 0;
+    int ndig = (int)ndig64;
 
-    int64_t p64 = prec;
-    if (flag & 1) p64 += (int64_t)e0 + 1;
-    p64--;
-    if (p64 + 1 > 21) {
-        prec = 20;
-    } else if (p64 == -1) {
-        if (sci_rounds_up_half(ebuf, eep ? eep : ebuf + elen)) {
-            data->pos = (short)(e0 + 2);
+    /* Extract ndig + 1 digits directly into data->str[0..ndig] (preserves untouched guard digit after NUL) */
+    int shift = -80 - y.exp; /* 0..3 */
+    uint32_t w[3] = {
+        (uint32_t)y.lo | ((uint32_t)(y.hi & 0xffffu) << 16),
+        (uint32_t)((y.hi >> 16) & 0xffffffffu),
+        (uint32_t)(y.hi >> 48)
+    };
+    uint32_t mask = (1u << (16 + shift)) - 1u;
+    for (int i = 0; i <= ndig; i++) {
+        uint64_t t0 = (uint64_t)w[0] * 10u;
+        w[0] = (uint32_t)t0;
+        uint64_t t1 = (uint64_t)w[1] * 10u + (t0 >> 32);
+        w[1] = (uint32_t)t1;
+        uint64_t t2 = (uint64_t)w[2] * 10u + (t1 >> 32);
+        uint32_t dig = (uint32_t)(t2 >> (16 + shift));
+        w[2] = (uint32_t)(t2 & mask);
+        data->str[i] = (char)('0' + dig);
+    }
+
+    if (ndig == 0) {
+        if (data->str[0] >= '5') {
+            data->pos = (short)(dexp + 1);
             data->len = 1;
             strcpy(data->str, "1");
         } else {
@@ -389,45 +504,24 @@ static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_outpu
             strcpy(data->str, "0");
         }
         return 1;
-    } else if (p64 < -1) {
-        data->pos = 0;
-        data->len = 1;
-        strcpy(data->str, "0");
-        return 1;
-    } else {
-        prec = (int)p64;
     }
 
-    char buf[64];
-    int n = snprintf(buf, sizeof buf, "%.*Le", prec, ld);
-    if (n <= 0) {
-        data->pos = 0;
-        data->len = 1;
-        strcpy(data->str, "0");
-        return 1;
+    if (data->str[ndig] >= '5') {
+        int k = ndig - 1;
+        while (k >= 0 && data->str[k] == '9') { data->str[k] = '0'; k--; }
+        if (k < 0) {
+            data->str[0] = '1';
+            dexp++;
+        } else {
+            data->str[k]++;
+        }
     }
-    char *ep = strchr(buf, 'e');
-    if (!ep) ep = strchr(buf, 'E');
-    int e_val = ep ? atoi(ep + 1) : 0;
 
-    char digits[24];
-    int dlen = 0;
-    for (char *p = buf; p < (ep ? ep : buf + n) && dlen < 21; p++) {
-        if (*p >= '0' && *p <= '9') digits[dlen++] = *p;
-    }
-    int orig_dlen = dlen;
-    while (dlen > 1 && digits[dlen - 1] == '0') dlen--;
-    digits[dlen] = 0;
-
-    data->pos = (short)(digits[0] != '0' ? (e_val + 1) : 0);
+    int dlen = ndig;
+    while (dlen > 1 && data->str[dlen - 1] == '0') dlen--;
+    data->str[dlen] = 0;
+    data->pos = (short)(data->str[0] != '0' ? dexp : 0);
     data->len = (BYTE)dlen;
-    memcpy(data->str, digits, (size_t)dlen + 1);
-    /* Preserve stripped trailing zero slots after NUL (msvcrt $I10_OUTPUT layout) */
-    if (orig_dlen > dlen) {
-        int rem = orig_dlen - dlen;
-        if (dlen + 1 + rem <= 22)
-            memset(data->str + dlen + 1, '0', (size_t)rem);
-    }
     return 1;
 }
 

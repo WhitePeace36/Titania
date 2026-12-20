@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <algorithm>
 #include <unordered_set>
@@ -591,6 +592,14 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                 std::vector<BYTE> der;
                 fetch_result fr = fetch_root_file(url, deadline, der);
                 if (fr == FETCH_OK && !der.empty() && pCCC && pAdd) {
+                    /* Strip PEM armor if present */
+                    if (der.size() > 15 && !memcmp(der.data(), "-----BEGIN ", 11)) {
+                        if (BIO *b = BIO_new_mem_buf(der.data(), (int)der.size())) {
+                            char *nm = nullptr, *hd = nullptr; unsigned char *d = nullptr; long l = 0;
+                            if (PEM_read_bio(b, &nm, &hd, &d, &l) == 1 && d && l > 0) der.assign(d, d + l);
+                            OPENSSL_free(nm); OPENSSL_free(hd); OPENSSL_free(d); BIO_free(b);
+                        }
+                    }
                     if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, der.data(), (DWORD)der.size())) {
                         if (issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
                             pAdd(auto_store(), 1, der.data(), (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
@@ -598,6 +607,20 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                         }
                         cert_free(cand);
                         if (added) break;
+                    } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
+                        /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
+                        BLOB pb = { (DWORD)der.size(), der.data() };
+                        if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
+                            for (const CERT_CONTEXT *cand : store_certs(p7st)) {
+                                if (!added && issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
+                                    pAdd(auto_store(), 1, cand->pbCertEncoded, cand->cbCertEncoded, 3, nullptr);
+                                    added = true;
+                                }
+                                cert_free(cand);
+                            }
+                            store_close(p7st);
+                            if (added) break;
+                        }
                     }
                 }
                 tt::ScopedLock l(auto_lock);
@@ -669,25 +692,8 @@ bool has_rev_pointers(const CERT_CONTEXT *c)
     }
     return false;
 }
-/* the issuer's current CRL from the certificate's distribution points when no store holds one, as Windows'
- * revocation provider (cryptnet) fetches it: http(s) only, its disk cache; cache_only keeps it off the wire */
-void *fetch_crl_store(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, bool cache_only, DWORD timeout_ms)
-{
-    if ((!timeout_ms && !cache_only) || !find_ext(c->pCertInfo, "2.5.29.31")) return nullptr;   /* cache_only: no wire, no timeout needed */
-    typedef BOOL (WINAPI *tvo_t)(const char *, void *, const CERT_CONTEXT *, FT *, DWORD, DWORD, void **, void *, void *);
-    typedef BOOL (WINAPI *add_t)(void *, const CRL_CONTEXT *, DWORD, const CRL_CONTEXT **);
-    void *crl = nullptr;
-    if (!api<tvo_t>("cryptnet", "CryptGetTimeValidObject")((const char *)3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */, (void *)c,
-            issuer, nullptr, cache_only ? 0x2 /* CRYPT_CACHE_ONLY_RETRIEVAL */ : 0, timeout_ms, &crl, nullptr, nullptr) || !crl)
-        return nullptr;
-    void *mem = api<void *(WINAPI *)(const char *, DWORD, void *, DWORD, const void *)>("crypt32", "CertOpenStore")(
-        (const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, nullptr, 0, nullptr);
-    if (mem) api<add_t>("crypt32", "CertAddCRLContextToStore")(mem, (const CRL_CONTEXT *)crl, 4 /* ALWAYS */, nullptr);
-    crl_free((const CRL_CONTEXT *)crl);
-    return mem;
-}
-/* the status of one certificate from the CRLs of its issuer in these stores, else (fetch_ms: a URL retrieval
- * timeout) from the CRL its distribution points name */
+/* the status of one certificate from the CRLs of its issuer in these stores, else via cryptnet
+ * (OCSP responder or CRL distribution point, with disk cache; cache_only keeps it off the wire) */
 rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, const std::vector<void *> &stores, uint64_t when,
                             DWORD fetch_ms = 0, bool cache_only = false)
 {
@@ -721,10 +727,25 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
     }
     if (r.checked) return r;
     if (found_crl) { r.checked = true; return r; }
-    if (void *net = fetch_crl_store(c, issuer, cache_only, fetch_ms)) {
-        r = check_revocation(c, issuer, { net }, when);
-        store_close(net);
-        return r;
+    if ((fetch_ms || cache_only) && has_rev_pointers(c)) {
+        struct REV_PARA_ { DWORD cbSize; const CERT_CONTEXT *pIssuerCert; DWORD cCertStore; void **rgCertStore; void *hCrlStore; FT *pftTimeToUse; DWORD dwUrlRetrievalTimeout; BOOL fCheckFreshnessTime; DWORD dwFreshnessTime; FT *pftCurrentTime; };
+        struct REV_STATUS_ { DWORD cbSize, dwIndex, dwError, dwReason; BOOL fHasFreshnessTime; DWORD dwFreshnessTime; };
+        typedef BOOL (WINAPI *verify_rev_t)(DWORD, DWORD, DWORD, void **, DWORD, REV_PARA_ *, REV_STATUS_ *);
+        if (auto pRev = api<verify_rev_t>("cryptnet", "CertDllVerifyRevocation")) {
+            FT ft_when = ft_of(when);
+            REV_PARA_ rp{}; rp.cbSize = sizeof rp; rp.pIssuerCert = issuer; rp.pftTimeToUse = &ft_when; rp.dwUrlRetrievalTimeout = fetch_ms;
+            REV_STATUS_ rs{}; rs.cbSize = sizeof rs;
+            void *pv = (void *)c;
+            if (pRev(1 /* X509_ASN_ENCODING */, 1 /* CERT_CONTEXT_REVOCATION_TYPE */, 1, &pv,
+                     cache_only ? 2u /* CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION */ : 0u, &rp, &rs)) {
+                r.error = 0; r.checked = true;
+                return r;
+            }
+            r.error = rs.dwError ? rs.dwError : E_REVOCATION_OFFLINE;
+            r.reason = rs.dwReason;
+            if (r.error == E_REVOKED) r.checked = true;
+            return r;
+        }
     }
     r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK;
     return r;
