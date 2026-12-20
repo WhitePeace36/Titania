@@ -6235,9 +6235,10 @@ class UrlBindStream final : public tt::Com<UrlBindStream, IStream_um> {
     IStream_um *inner_;
     std::u16string cache_name_;
     std::shared_ptr<SpillFile> spill_;   /* destroyed after ~UrlBindStream released inner_: closed before deleted */
+    bool async_stream_ = false;
 public:
-    explicit UrlBindStream(IStream_um *inner, std::u16string cache_name = {}, std::shared_ptr<SpillFile> spill = {})
-        : inner_(inner), cache_name_(std::move(cache_name)), spill_(std::move(spill)) {}
+    explicit UrlBindStream(IStream_um *inner, std::u16string cache_name = {}, std::shared_ptr<SpillFile> spill = {}, bool async_stream = false)
+        : inner_(inner), cache_name_(std::move(cache_name)), spill_(std::move(spill)), async_stream_(async_stream) {}
     ~UrlBindStream() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_ }); }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
@@ -6282,6 +6283,7 @@ public:
                 }
             }
         }
+        if (async_stream_) st.cbSize = 0;
         st.grfMode = (st.cbSize != 0) ? 0x80000000u /* GENERIC_READ */ : 0u;
         st.grfLocksSupported = 0;
         st.grfStateBits = 0;
@@ -6296,7 +6298,7 @@ public:
         IStream_um *c = nullptr;
         HRESULT hr = inner_->Clone(&c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
-        auto *w = new (std::nothrow) UrlBindStream(c, cache_name_, spill_);
+        auto *w = new (std::nothrow) UrlBindStream(c, cache_name_, spill_, async_stream_);
         if (!w) { c->Release(); return E_OUTOFMEMORY_; }
         *ppstm = w;
         return S_OK;
@@ -6400,7 +6402,7 @@ IBindStatusCallback_ *get_bsc_from_bc(ttcom::IBindCtx *pbc)
     return bsc;
 }
 
-static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const std::u16string &cache_name = {})
+static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const std::u16string &cache_name = {}, bool async_stream = false)
 {
     auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
     auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
@@ -6419,7 +6421,7 @@ static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const 
     IStream_um *raw = nullptr;
     if (FAILED(csh(hMem, TRUE, &raw)) || !raw) { gf(hMem); return nullptr; }
     if (body.empty()) raw->SetSize(0);
-    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name);
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name, {}, async_stream);
     if (!stm) { raw->Release(); return nullptr; }
     return stm;
 }
@@ -6564,9 +6566,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     pthread_t main_tid_;
     bool in_continue_ = false;
     bool in_callback_ = false;
+    bool in_read_ = false;
     bool began_ = false;
     bool locked_ = false;
     bool stopped_ = false;
+    bool bsc_stopped_ = false;
     bool storage_stopped_ = false;
     bool aborted_ = false;
     bool done_ = false;
@@ -6574,6 +6578,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     bool want_file_ = false;
     bool obj_started_ = false;
     bool obj_created_ = false;
+    bool direct_bind_ = false;
+    bool mime_sent_ = false;
+    bool cache_sent_ = false;
+    bool data_delivered_ = false;
+    bool data_finished_ = false;
     DWORD last_bscf_ = 0;
     ULONG last_maxp_ = 0;
     ttcom::IMoniker *moniker_ = nullptr;
@@ -6585,6 +6594,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     HRESULT result_hr_ = S_OK;
     std::u16string mime_;
     std::u16string cache_file_;
+    std::u16string redirect_url_;
     std::vector<BYTE> body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
@@ -6733,6 +6743,18 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void exec_progress(ULONG code, const std::u16string &text)
     {
+        if (data_finished_) {
+            /* Win11: ITS protocol reports BEGINDOWNLOADDATA after data completion, prompting one final Read() */
+            if (code == 4 /* BINDSTATUS_BEGINDOWNLOADDATA */ && proto_) {
+                BYTE tmp[64];
+                ULONG got = 0;
+                bool prev_r = in_read_;
+                in_read_ = true;
+                proto_->Read(tmp, sizeof tmp, &got);
+                in_read_ = prev_r;
+            }
+            return;
+        }
         if (stopped_) return;
         if (code == 20 /* BINDSTATUS_PROTOCOLCLASSID */) {
             if (!text.empty()) {
@@ -6742,12 +6764,21 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             }
             return;
         }
-        if (code == 30 /* BINDSTATUS_DIRECTBIND */ || code == 33 /* BINDSTATUS_ACCEPTRANGES */)
-            return;
-        if ((code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ || code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) && !text.empty())
-            mime_ = text;
-        if (code == 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */ && !text.empty())
-            cache_file_ = text;
+        if (code == 30 /* BINDSTATUS_DIRECTBIND */) { direct_bind_ = true; return; }
+        if (code == 33 /* BINDSTATUS_ACCEPTRANGES */) return;
+        if (code == 3 /* BINDSTATUS_REDIRECTING */) redirect_url_ = text;
+        if (code == 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */) {
+            if (!text.empty()) cache_file_ = text;
+            return; /* Win11: deferred until ReportData after BEGINDOWNLOADDATA */
+        }
+        if (code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */) {
+            if (!text.empty()) mime_ = text;
+            return; /* Win11: unverified MIME deferred until ReportData after Read */
+        }
+        if (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) {
+            if (!text.empty()) mime_ = text;
+            mime_sent_ = true;
+        }
         IBindStatusCallback_ *target = (obj_mode_ && obj_started_) ? storage_bsc_ : bsc_;
         if (!target) return;
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
@@ -6763,22 +6794,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         }
     }
 
-    IStream_um *build_delivery_stream(DWORD *out_sz)
-    {
-        std::vector<BYTE> file_bytes;
-        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty()) {
-            /* a cache file over 64 MiB (a protocol may name any file, or it grew after the read) is not streamed:
-             * the complete in-memory body_ (exec_data caps it at 64 MiB) is returned instead */
-            if (read_file_to_vec(cache_file_, file_bytes)) {
-                if (out_sz) *out_sz = (DWORD)file_bytes.size();
-                return build_stream_from_bytes(file_bytes, cache_file_);
-            }
-        }
-        if (out_sz) *out_sz = (DWORD)body_.size();
-        return build_stream_from_bytes(body_, cache_file_);
-    }
-
-    void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last)
+    void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last, bool sent_dl_progress = false)
     {
         if (!target) return;
         DWORD sz = (DWORD)body_.size();
@@ -6787,19 +6803,22 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (want_file_ && !cache_file_.empty()) {
             if (is_last)
                 target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-            else
+            else if (!sent_dl_progress)
                 target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
-            FORMATETC_ fe = {};
-            fe.cfFormat = mime_clipformat(mime_);
-            fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_FILE_;
-            STGMEDIUM_ stg = {};
-            stg.tymed = TYMED_FILE_;
-            stg.h = tt_co_wcsdup((const WCHAR *)cache_file_.c_str());
-            bind_->AddRef();
-            stg.pUnkForRelease = bind_;
-            target->OnDataAvailable(bscf, sz, &fe, &stg);
-            if (stg.h) tt_heap_free(stg.h);
-            bind_->Release();
+            if (!bind_->is_aborted()) {
+                FORMATETC_ fe = {};
+                fe.cfFormat = direct_bind_ ? 0 : mime_clipformat(mime_);
+                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_FILE_;
+                STGMEDIUM_ stg = {};
+                stg.tymed = TYMED_FILE_;
+                stg.h = tt_co_wcsdup((const WCHAR *)cache_file_.c_str());
+                bind_->AddRef();
+                stg.pUnkForRelease = bind_;
+                data_delivered_ = true;
+                target->OnDataAvailable(bscf, sz, &fe, &stg);
+                if (stg.h) tt_heap_free(stg.h);
+                bind_->Release();
+            }
             in_callback_ = prev_cb;
             if (bind_->is_aborted()) aborted_ = true;
             return;
@@ -6807,31 +6826,48 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         IStream_um *stm = build_delivery_stream(&sz);
         if (is_last)
             target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-        else
+        else if (!sent_dl_progress)
             target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
-        if (stm) {
+        if (stm && !bind_->is_aborted()) {
             FORMATETC_ fe = {};
-            fe.cfFormat = mime_clipformat(mime_);
+            fe.cfFormat = direct_bind_ ? 0 : mime_clipformat(mime_);
             fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
             STGMEDIUM_ stg = {};
             stg.tymed = TYMED_ISTREAM_;
             stg.h = stm;
             stm->AddRef();
             stg.pUnkForRelease = stm;
+            data_delivered_ = true;
             target->OnDataAvailable(bscf, sz, &fe, &stg);
             stm->Release();
+            stm->Release();
+        } else if (stm) {
             stm->Release();
         }
         in_callback_ = prev_cb;
         if (bind_->is_aborted()) aborted_ = true;
     }
 
-    void start_object_binding(DWORD bscf, ULONG maxp)
+    void start_object_binding(DWORD bscf, ULONG maxp, bool is_last)
     {
         obj_started_ = true;
         last_bscf_ = bscf;
         last_maxp_ = maxp;
-        if (bsc_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+        if (bsc_) {
+            if (!mime_sent_ && !direct_bind_ && !mime_.empty()) {
+                mime_sent_ = true;
+                bsc_->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_.c_str());
+            }
+            bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+            if (!cache_file_.empty() && !cache_sent_) {
+                cache_sent_ = true;
+                bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
+            }
+            if (is_last) {
+                DWORD sz = (DWORD)body_.size();
+                bsc_->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+            }
+        }
         GUID clsid = {};
         HRESULT hr = S_OK;
         if (!clsid_from_mime(mime_, &clsid)) {
@@ -6872,10 +6908,12 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         }
         obj_hr_ = hr;
         obj_created_ = true;
+        if (is_last) data_finished_ = true;
         if (SUCCEEDED(hr) && obj_) {
             if (bindf_ & 1u /* BINDF_ASYNCHRONOUS */) {
                 if (bsc_) {
                     bsc_->OnObjectAvailable(&riid_, obj_);
+                    bsc_stopped_ = true;
                     bsc_->OnStopBinding(S_OK, nullptr);
                 }
                 obj_->Release();
@@ -6883,27 +6921,40 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             }
         } else {
             if (obj_) { obj_->Release(); obj_ = nullptr; }
-            if (bsc_) bsc_->OnStopBinding(hr, nullptr);
+            if (bsc_) { bsc_stopped_ = true; bsc_->OnStopBinding(hr, nullptr); }
         }
     }
 
     void exec_data(DWORD bscf, ULONG prog, ULONG maxp)
     {
-        (void)prog;
-        if (stopped_ || !proto_) return;
-        if (!began_) {
-            began_ = true;
-            if (!obj_mode_) {
-                if (bsc_) {
-                    bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-                    proto_->LockRequest(0);
-                    locked_ = true;
-                }
+        if (data_finished_) {
+            if (proto_) {
+                BYTE tmp[64];
+                ULONG got = 0;
+                bool prev_r = in_read_;
+                in_read_ = true;
+                proto_->Read(tmp, sizeof tmp, &got);
+                in_read_ = prev_r;
             }
+            return;
+        }
+        if (stopped_ || !proto_) return;
+        bool is_last = ((bscf & (0x4u /* BSCF_LASTDATANOTIFICATION */ | 0x8u /* BSCF_DATAFULLYAVAILABLE */)) != 0);
+        bool sent_dl = false;
+        /* Win11: intermediate DOWNLOADINGDATA fires before Read so IBinding::Abort inside OnProgress skips Read/OnDataAvailable */
+        if (!obj_mode_ && began_ && !is_last && bsc_) {
+            sent_dl = true;
+            bool prev_cb = in_callback_;
+            in_callback_ = true;
+            bsc_->OnProgress(prog, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
+            in_callback_ = prev_cb;
+            if (bind_->is_aborted()) { aborted_ = true; return; }
         }
         BYTE chunk[4096];
         HRESULT rhr = S_OK;
         bool overflow = false;
+        bool prev_r = in_read_;
+        in_read_ = true;
         for (int iters = 0; iters < 16384 && proto_ && !stopped_; iters++) {
             ULONG got = 0;
             rhr = proto_->Read(chunk, sizeof chunk, &got);
@@ -6914,27 +6965,51 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
-        if (!locked_ && !obj_mode_ && proto_) {
-            proto_->LockRequest(0);
-            locked_ = true;
-        }
+        in_read_ = prev_r;
         if (stopped_) return;
         if (overflow) {   /* the body is delivered whole from memory: past 64 MiB the bind fails, never a truncated success */
             if (proto_ && !aborted_) { aborted_ = true; proto_->Abort(E_OUTOFMEMORY_, 0); }
             if (!stopped_) exec_result(E_OUTOFMEMORY_, std::u16string());
             return;
         }
-        bool is_last = (rhr == S_FALSE) || ((bscf & 0x4u) != 0);
         if (obj_mode_) {
             if (!obj_started_) {
-                start_object_binding(bscf, maxp);
+                start_object_binding(bscf, maxp, is_last);
                 return;
             }
             if (storage_bsc_ && !storage_stopped_)
-                deliver_data_to(storage_bsc_, bscf, maxp, is_last);
+                deliver_data_to(storage_bsc_, bscf, maxp, is_last, sent_dl);
             return;
         }
-        deliver_data_to(bsc_, bscf, maxp, is_last);
+        if (!began_) {
+            began_ = true;
+            sent_dl = true; /* Win11: BEGINDOWNLOADDATA covers the first chunk; do not follow with DOWNLOADINGDATA */
+            if (bsc_) {
+                bool prev_cb = in_callback_;
+                in_callback_ = true;
+                if (!mime_sent_ && !direct_bind_ && !mime_.empty()) {
+                    mime_sent_ = true;
+                    bsc_->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_.c_str());
+                }
+                bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+                if (!cache_file_.empty() && !cache_sent_) {
+                    cache_sent_ = true;
+                    bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
+                }
+                in_callback_ = prev_cb;
+            }
+            if (!locked_ && proto_) {
+                proto_->LockRequest(0);
+                locked_ = true;
+            }
+        }
+        deliver_data_to(bsc_, bscf, maxp, is_last, sent_dl);
+        if (is_last && !stopped_ && !bsc_stopped_) {
+            data_finished_ = true;
+            bsc_stopped_ = true;
+            bind_->set_result(GUID{}, S_OK);
+            if (bsc_) bsc_->OnStopBinding(S_OK, nullptr);
+        }
     }
 
     void exec_result(HRESULT hr, const std::u16string &res)
@@ -6944,15 +7019,19 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         result_hr_ = hr;
         bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
         if (!obj_mode_) {
-            if (bsc_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+            if (bsc_ && !bsc_stopped_) {
+                bsc_stopped_ = true;
+                bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+            }
         } else {
             if (storage_bsc_ && !storage_stopped_) {
                 storage_stopped_ = true;
                 storage_bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
             }
-            if (!obj_created_ && FAILED(hr) && bsc_) {
+            if (!obj_created_ && FAILED(hr) && bsc_ && !bsc_stopped_) {
                 obj_created_ = true;
                 obj_hr_ = hr;
+                bsc_stopped_ = true;
                 bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
             }
         }
@@ -6998,6 +7077,8 @@ public:
         bool finish_now = (scheme_ != URL_SCHEME_HTTP_ && scheme_ != URL_SCHEME_HTTPS_) || done_ || ((last_bscf_ & 0x4u) != 0);
         if (storage_bsc_) {
             storage_bsc_->OnStartBinding(0xff, bind_);
+            if (!redirect_url_.empty())
+                storage_bsc_->OnProgress(0, 0, 3 /* BINDSTATUS_REDIRECTING */, (const WCHAR *)redirect_url_.c_str());
             storage_bsc_->OnProgress(0, last_maxp_ ? last_maxp_ : sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
             if (scheme_ == URL_SCHEME_FILE_ && !cache_file_.empty())
                 storage_bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
@@ -7011,7 +7092,7 @@ public:
             stg.h = stm;
             stm->AddRef();
             stg.pUnkForRelease = stm;
-            storage_bsc_->OnDataAvailable(finish_now ? (last_bscf_ | 0x5u) : (last_bscf_ | 0x1u), sz, &fe, &stg);
+            storage_bsc_->OnDataAvailable(finish_now ? 0x5u : ((last_bscf_ & ~0x8u) | 0x1u), sz, &fe, &stg);
             stm->Release();
             if (finish_now) {
                 storage_stopped_ = true;
@@ -7044,9 +7125,47 @@ public:
         return d;
     }
     HRESULT result_hr() const { return result_hr_; }
+    bool data_delivered() const { return data_delivered_; }
+    bool aborted() const { return aborted_; }
 
-    IStream_um *build_stream_from_body() { return build_stream_from_bytes(body_); }
+    IStream_um *build_delivery_stream(DWORD *out_sz)
+    {
+        bool async_stm = (bindf_ & 1u /* BINDF_ASYNCHRONOUS */) != 0;
+        std::vector<BYTE> file_bytes;
+        if (!async_stm && !cache_file_.empty()) {
+            /* a cache file over 64 MiB (a protocol may name any file, or it grew after the read) is not streamed:
+             * the complete in-memory body_ (exec_data caps it at 64 MiB) is returned instead */
+            if (read_file_to_vec(cache_file_, file_bytes)) {
+                if (out_sz) *out_sz = (DWORD)file_bytes.size();
+                return build_stream_from_bytes(file_bytes, cache_file_, false);
+            }
+        }
+        if (out_sz) *out_sz = (DWORD)body_.size();
+        return build_stream_from_bytes(body_, cache_file_, async_stm);
+    }
 
+    void force_stop(HRESULT hr, HRESULT stop_cb_hr)
+    {
+        if (stopped_) return;
+        stopped_ = true;
+        result_hr_ = hr;
+        bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
+        if (!obj_mode_ && bsc_ && !bsc_stopped_) {
+            bsc_stopped_ = true;
+            bsc_->OnStopBinding(stop_cb_hr, nullptr);
+        }
+        IInternetProtocol_um *drop_proto = proto_;
+        proto_ = nullptr;
+        if (drop_proto) {
+            if (locked_) drop_proto->UnlockRequest();
+            drop_proto->Terminate(0);
+            drop_proto->Release();
+        }
+        pthread_mutex_lock(&mu_);
+        done_ = true;
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(&mu_);
+    }
     void force_stop(HRESULT hr) { exec_result(hr, std::u16string()); }
 
     bool pump_once(int timeout_ms)
@@ -7124,7 +7243,7 @@ public:
     {
         std::u16string s;
         if (szStatusText) read_guest_wstr(szStatusText, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
             Task t{};
             t.kind = TK_PROGRESS;
             t.code = ulStatusCode;
@@ -7137,7 +7256,7 @@ public:
     }
     HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) override
     {
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
             Task t{};
             t.kind = TK_DATA;
             t.bscf = grfBSCF;
@@ -7153,7 +7272,7 @@ public:
     {
         std::u16string s;
         if (szResult) read_guest_wstr(szResult, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
             Task t{};
             t.kind = TK_RESULT;
             t.hr = hrResult;
@@ -7288,7 +7407,8 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
 
     HRESULT shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
     if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
-        if (!sink->is_done()) sink->force_stop(shr);
+        /* Win11: direct Start() failure delivers OnStopBinding(S_OK) while returning Start's error HR */
+        if (!sink->is_done()) sink->force_stop(shr, S_OK);
     } else {
         while (!sink->is_done()) {
             if (!sink->pump_once(5000)) {
@@ -7302,15 +7422,39 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
     bind->set_proto(nullptr);
     HRESULT final_hr = sink->result_hr();
     bool has_cache = !sink->cache_file().empty();
-    IStream_um *stm = ((!want_file || !has_cache) && SUCCEEDED(final_hr)) ? sink->build_stream_from_body() : nullptr;
+    bool delivered = sink->data_delivered();
+    bool was_aborted = sink->aborted();
+    bool is_async = (bindf & 1u /* BINDF_ASYNCHRONOUS */) != 0;
+    bool is_file_url = url_str.size() >= 7 && ascii_lower((const WCHAR *)url_str.c_str(), 7) == "file://";
+    bool need_stream = (SUCCEEDED(final_hr) || (was_aborted && delivered && SUCCEEDED(shr))) &&
+                       (!want_file || (is_async && has_cache && !is_file_url && delivered)) &&
+                       (delivered || (final_hr == S_OK && !is_async));
+    IStream_um *stm = need_stream ? sink->build_delivery_stream(nullptr) : nullptr;
     sink->Release();
     bind->Release();
     if (bsc) bsc->Release();
     proto->Release();
-    if (FAILED(final_hr)) return final_hr;
-    if (want_file && has_cache) {
+    if (FAILED(final_hr)) {
+        if (was_aborted && delivered && SUCCEEDED(shr) && stm) {
+            *ppvObj = stm;
+            return S_OK;
+        }
+        if (stm) stm->Release();
+        if (is_async && want_file && !delivered && final_hr == INET_E_DATA_NOT_AVAILABLE_) {
+            *ppvObj = nullptr;
+            return (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
+        }
+        return final_hr;
+    }
+    if (!delivered && (final_hr == S_FALSE || is_async)) {
+        if (stm) stm->Release();
         *ppvObj = nullptr;
-        return (bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : S_OK;
+        return final_hr == S_FALSE ? S_OK : (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
+    }
+    if (want_file && has_cache && (!is_async || is_file_url || !delivered)) {
+        if (stm) stm->Release();
+        *ppvObj = nullptr;
+        return is_async ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : S_OK;
     }
     if (!stm) return E_OUTOFMEMORY_;
     *ppvObj = stm;
@@ -8333,12 +8477,17 @@ public:
                 SimpleBinding *bind = new (std::nothrow) SimpleBinding();
                 if (bind) {
                     bsc->OnStartBinding(0xff, bind);
+                    if (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) {
+                        bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)u"text/html");
+                        bsc->OnProgress(0, 0, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                        bsc->OnProgress(0, 0, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    }
                     bind->set_result(CLSID_AboutProtocol_um, (DWORD)INET_E_DATA_NOT_AVAILABLE_);
                     bsc->OnStopBinding(INET_E_DATA_NOT_AVAILABLE_, nullptr);
                     bind->Release();
                 }
                 bsc->Release();
-                return INET_E_DATA_NOT_AVAILABLE_;
+                return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : INET_E_DATA_NOT_AVAILABLE_;
             }
             std::string lo = ascii_lower((const WCHAR *)after.c_str(), after.size());
             std::string txt = (lo == "blank") ? "<HTML></HTML>" : std::string(after.begin(), after.end());
@@ -10279,7 +10428,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { auto cb = get_cb(); return cb ? cb->OnStartBinding(dwReserved, pib) : S_OK; }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { (void)dwReserved; auto cb = get_cb(); return cb ? cb->OnStartBinding(0xff, pib) : S_OK; }
     HRESULT WINAPI GetPriority(LONG *pnPriority) override { auto cb = get_cb(); return cb ? cb->GetPriority(pnPriority) : S_OK; }
     HRESULT WINAPI OnLowResource(DWORD reserved) override { auto cb = get_cb(); return cb ? cb->OnLowResource(reserved) : S_OK; }
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override

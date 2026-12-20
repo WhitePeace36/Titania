@@ -6175,3 +6175,9 @@ src/dxva2.cpp                  ^wave_1376_media_mf_audio\b
 src/wgi.cpp                    ^wave_1376_media_mf_audio\b
 src/wgi_ff.cpp                 ^wave_1376_media_mf_audio\b
 src/dplay.cpp                  ^wave_1376_media_mf_audio\b
+# Wave 1379 (Win11 26100 winspool/urlmon/wldap32/iphlpapi conformance burn-down)
+src/winspool.cpp               ^(printing|p3_ui_print_449|wave_1379_conf_urlmon_net)\b
+src/winspool_ext.cpp           ^(printing|p3_ui_print_449|wave_1379_conf_urlmon_net)\b
+src/urlmon.cpp                 ^(urlmon|wave_1379_conf_urlmon_net)\b
+src/wldap32.cpp                ^(wldap32|wave_1375_net_tls_rpc_svc|wave_1379_conf_urlmon_net)\b
+src/iphlpapi.cpp               ^(IP helper|wave_1375_net_tls_rpc_svc|wave_1379_conf_urlmon_net)\b

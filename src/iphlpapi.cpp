@@ -1961,6 +1961,21 @@ static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
             }
         fclose(f);
     }
+    /* Windows includes permanent IGMPv3 all-routers (224.0.0.22) multicast neighbor per IPv4 interface */
+    const DWORD igmp3 = htonl(0xE0000016u);
+    std::set<DWORD> seen_if, has_igmp3;
+    for (const NETROW &r : rows) {
+        seen_if.insert(r.index);
+        if (r.addr == igmp3) has_igmp3.insert(r.index);
+    }
+    for (DWORD idx : seen_if) {
+        if (has_igmp3.count(idx)) continue;
+        NETROW m = {};
+        m.index = idx; m.physlen = 6;
+        m.phys[0] = 0x01; m.phys[1] = 0x00; m.phys[2] = 0x5E; m.phys[3] = 0x00; m.phys[4] = 0x00; m.phys[5] = 0x16;
+        m.addr = igmp3; m.type = 4 /* STATIC */;
+        rows.push_back(m);
+    }
     if (rows.empty()) return ERR_NO_DATA;
     if (order) std::sort(rows.begin(), rows.end(), [](const NETROW &a, const NETROW &b) { return a.index != b.index ? a.index < b.index : ntohl(a.addr) < ntohl(b.addr); });
     ULONG need = (ULONG)(4 + rows.size() * sizeof(NETROW));
@@ -2021,6 +2036,30 @@ static WINAPI DWORD tt_GetIpNetTable2(ULONG family, void **table)
             if (!i) continue;
             NETROW2 w; fill_netrow2(&w, *i, nr);
             rows.push_back(w);
+        }
+    }
+    if (family_ok(family, AF_INET)) {
+        static const uint8_t igmp3_ip[4] = { 224, 0, 0, 22 };
+        static const uint8_t igmp3_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0x16 };
+        std::set<DWORD> seen_v4, has_igmp3;
+        for (const NETROW2 &r : rows) {
+            if (r.Address.family != AF_INET) continue;
+            seen_v4.insert(r.InterfaceIndex);
+            if (!memcmp(r.Address.u.v4.a4, igmp3_ip, 4)) has_igmp3.insert(r.InterfaceIndex);
+        }
+        for (DWORD idx : seen_v4) {
+            if (has_igmp3.count(idx)) continue;
+            for (const ifc &x : list) {
+                if (x.index != idx) continue;
+                neigh_row nr = {};
+                nr.fam = AF_INET; nr.ifindex = idx;
+                memcpy(nr.addr, igmp3_ip, 4);
+                memcpy(nr.phys, igmp3_mac, 6); nr.phys_len = 6;
+                nr.state = 6 /* NlnsPermanent */;
+                NETROW2 w; fill_netrow2(&w, x, nr);
+                rows.push_back(w);
+                break;
+            }
         }
     }
     return mib_table(rows, table);
@@ -2740,6 +2779,7 @@ struct icmp_h {
     uint32_t magic;
     int family;
     int cancel_fd = -1;
+    int refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     int inflight = 0;
@@ -2916,10 +2956,22 @@ WINAPI void echo_apc(ULONG_PTR p)
     ((void (WINAPI *)(void *, void *, ULONG))j->apc)(j->apc_ctx, &j->iosb, 0);
     delete j;
 }
+void icmp_release(icmp_h *i)
+{
+    if (!i) return;
+    if (__atomic_sub_fetch(&i->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (i->cancel_fd >= 0) close(i->cancel_fd);
+        pthread_cond_destroy(&i->cv);
+        pthread_mutex_destroy(&i->mu);
+        tt::kill_magic(i->magic);
+        delete i;
+    }
+}
 void *echo_thread(void *p)   /* native thread: no TEB access */
 {
     echo_job *j = (echo_job *)p;
-    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout, j->icmp ? j->icmp->cancel_fd : -1);
+    /* Win11: IcmpCloseHandle does not cancel already-submitted async IcmpSendEcho2 requests */
+    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout, -1);
     if (!e.cancelled) {
         if (tt_mem_writable(j->reply, j->size)) {
             DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
@@ -2951,10 +3003,7 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     }
     if (!queued_apc) delete j;
     if (tobj) tt_object_release(tobj);
-    if (ih) {
-        tt::ScopedLock l(ih->mu);
-        if (--ih->inflight == 0) pthread_cond_broadcast(&ih->cv);
-    }
+    if (ih) icmp_release(ih);
     return nullptr;
 }
 }
@@ -2966,16 +3015,8 @@ static icmp_h *icmp_acquire(HANDLE h, int fam)
     if (!h || h == (HANDLE)(LONG_PTR)-1) return nullptr;
     tt::ScopedLock gl(g_icmp_lock);
     if (!g_icmp_handles.count(i) || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
-    tt::ScopedLock l(i->mu);
-    if (i->closing) return nullptr;
-    i->inflight++;
+    __atomic_add_fetch(&i->refs, 1, __ATOMIC_RELAXED);
     return i;
-}
-static void icmp_release(icmp_h *i)
-{
-    if (!i) return;
-    tt::ScopedLock l(i->mu);
-    if (--i->inflight == 0) pthread_cond_broadcast(&i->cv);
 }
 static HANDLE icmp_create(int fam)
 {
@@ -2997,21 +3038,9 @@ static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
         if (!h || h == (HANDLE)(LONG_PTR)-1 || !g_icmp_handles.erase(i)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
         tt::ScopedLock l(i->mu);
         i->closing = true;
-        if (i->cancel_fd >= 0) {
-            uint64_t one = 1;
-            ssize_t r;
-            do r = write(i->cancel_fd, &one, 8); while (r < 0 && errno == EINTR);
-            (void)r;
-        }
     }
-    {
-        tt::ScopedLock l(i->mu);
-        while (i->inflight > 0) pthread_cond_wait(&i->cv, &i->mu);
-    }
-    if (i->cancel_fd >= 0) close(i->cancel_fd);
-    pthread_cond_destroy(&i->cv);
-    pthread_mutex_destroy(&i->mu);
-    tt::kill_magic(i->magic); delete i;
+    /* Win11: IcmpCloseHandle returns immediately; in-flight async IcmpSendEcho2 completes and frees via refs */
+    icmp_release(i);
     return TRUE;
 }
 static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx, const sockaddr_storage *src, const sockaddr_storage &dst,

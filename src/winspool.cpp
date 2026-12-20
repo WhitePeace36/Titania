@@ -260,9 +260,24 @@ bool tt_printer_find(const WCHAR *name, tt_printer_desc *out)
     tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
     return false;
 }
+static std::atomic<bool> winini_device_seeded { false };
+static void seed_winini_default_once(const tt_printer_desc &d)
+{
+    if (winini_device_seeded.exchange(true, std::memory_order_acq_rel)) return;
+    UI("kernel32", GetProfileStringW, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD));
+    UI("kernel32", WriteProfileStringW, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
+    WCHAR cur[16] = {};
+    if (GetProfileStringW_ && WriteProfileStringW_ &&
+        GetProfileStringW_((const WCHAR *)u"windows", (const WCHAR *)u"device", (const WCHAR *)u"", cur, 16) == 0) {
+        tt_wstr v = d.name + wstr_of(u",winspool,") + d.port;
+        WriteProfileStringW_((const WCHAR *)u"windows", (const WCHAR *)u"device", v.c_str());
+    }
+}
 tt_wstr tt_printer_default(void)
 {
-    for (const tt_printer_desc &d : tt_printers()) if (d.is_default) return d.name;
+    for (const tt_printer_desc &d : tt_printers()) if (d.is_default) { seed_winini_default_once(d); return d.name; }
+    tt_printer_desc pdf = pdf_printer();
+    seed_winini_default_once(pdf);
     return wstr_of(PDF_NAME);
 }
 
@@ -649,6 +664,8 @@ struct prn_handle {
     bool server = false;
     tt_printer_desc p;
     tt_devmodew dm;              /* PRINTER_DEFAULTS' DEVMODE merged with the printer's */
+    bool has_def_dm = false;     /* verbatim PRINTER_DEFAULTS' DEVMODE for jobs created on this handle */
+    tt_devmodew def_dm = {};
     tt_print_job *job = nullptr; /* StartDocPrinter */
     bool in_page = false;
     struct added { int id; std::string path; };
@@ -693,10 +710,26 @@ public:
 /* PRINTER_DEFAULTSW / A: pDatatype, pDevMode, DesiredAccess */
 struct printer_defaults_ { void *pDatatype; void *pDevMode; DWORD DesiredAccess; };
 
+extern bool tt_ext_has_monitor(const WCHAR *name);
+static bool is_xcv_name(const WCHAR *name)
+{
+    if (!name || name[0] != ',') return false;
+    static const char16_t kMon[] = u",XcvMonitor ";
+    static const char16_t kPort[] = u",XcvPort ";
+    auto eq_prefix = [&](const char16_t *pre, size_t n) {
+        for (size_t i = 0; i < n; i++) if (!name[i] || tt_downcase16_hot(name[i]) != tt_downcase16_hot(pre[i])) return false;
+        return true;
+    };
+    if (eq_prefix(kMon, 12)) return tt_ext_has_monitor(name + 12);
+    if (eq_prefix(kPort, 9)) return name[9] != 0;
+    return false;
+}
+
 static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_ *def, bool wide)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
+    if (def && (def->DesiredAccess & ~0xF21F003Fu)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (name && name[0] == '\\' && name[1] == '\\') {   /* "\\<this computer>": the local server; "\\<this computer>\<printer>" */
         UI("kernel32", GetComputerNameW, BOOL (WINAPI *)(WCHAR *, DWORD *));
         WCHAR cn[64]; DWORD n = 64;
@@ -706,9 +739,21 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
             name = name[2 + k] ? name + 3 + k : nullptr;
     }
     prn_handle *h = new prn_handle();
-    if (!name) h->server = true;   /* the local print server (Win11 26100: "" is no printer name, 1801) */
+    if (!name || is_xcv_name(name)) h->server = true;   /* the local print server or XcvMonitor/XcvPort */
     else {
         if (!*name || !tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
+        if (def && def->pDevMode) {
+            h->has_def_dm = true;
+            if (wide) {
+                size_t n = ((const tt_devmodew *)def->pDevMode)->dmSize;
+                if (n > sizeof(h->def_dm)) n = sizeof(h->def_dm);
+                memset(&h->def_dm, 0, sizeof(h->def_dm));
+                memcpy(&h->def_dm, def->pDevMode, n);
+                h->def_dm.dmSize = (WORD)n;
+            } else {
+                tt_devmode_a_to_w((const tt_devmodea *)def->pDevMode, &h->def_dm);
+            }
+        }
     }
     { tt::ScopedLock g(handles_mu); handles.insert(h); }
     *out = (HANDLE)h;
@@ -880,8 +925,11 @@ static BOOL get_printer(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *need
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     tt_printer_desc p;
     if (!tt_printer_find(h->p.name.c_str(), &p)) p = h->p;   /* gone from CUPS since: what it was */
+    tt_devmodew prn_dm;
+    if (!tt_ext_default_devmode(p.name, &prn_dm)) default_devmode(p, &prn_dm);
     packer pk(buf, cb, sz, wide);
-    pack_printer(pk, (uint8_t *)buf, level, p, &h->dm);
+    /* Win11: GetPrinter level 2 returns the printer's default DEVMODE; levels 8/9 reflect handle defaults */
+    pack_printer(pk, (uint8_t *)buf, level, p, (level == 8 || level == 9) ? &h->dm : &prn_dm);
     *needed = (DWORD)pk.need;
     if (!pk.fits()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
@@ -1092,6 +1140,9 @@ static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
     if (!RegSetKeyValueW_ || RegSetKeyValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 1 /* REG_SZ */, v.c_str(), (DWORD)(v.size() + 1) * 2)) {
         tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE;
     }
+    UI("kernel32", WriteProfileStringW, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
+    if (WriteProfileStringW_) WriteProfileStringW_((const WCHAR *)u"windows", (const WCHAR *)u"device", v.c_str());
+    winini_device_seeded.store(true, std::memory_order_release);
     return TRUE;
 }
 static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name) { tt_wstr w = from_acp(name); return tt_SetDefaultPrinterW(name ? w.c_str() : nullptr); }
@@ -1183,7 +1234,7 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
         return count;
     };
     switch (cap) {
-    case 1: return (int)DM_SUPPORTED;                                    /* DC_FIELDS */
+    case 1: return (int)(DM_SUPPORTED & ~(DM_PAPERLENGTH | DM_PAPERWIDTH)); /* DC_FIELDS */
     case 2: if (out) for (int i = 0; i < nf; i++) ((WORD *)out)[i] = (WORD)fl[i].id; return nf;   /* DC_PAPERS */
     case 3: if (out) for (int i = 0; i < nf; i++) ((POINT *)out)[i] = { fl[i].w / 100, fl[i].h / 100 }; return nf;   /* DC_PAPERSIZE (0.1 mm) */
     case 4: return (int)((DWORD)MIN_EXTENT << 16 | MIN_EXTENT);         /* DC_MINEXTENT: 10 x 10 mm */
@@ -1426,7 +1477,7 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     rec.print_processor = wstr_of(u"winprint");
     rec.driver = h->p.driver;
     rec.status = 0x8 /* JOB_STATUS_SPOOLING */;
-    rec.dm = h->dm;
+    rec.dm = h->has_def_dm ? h->def_dm : h->dm;
     rec.spool_path = spl;
     UI("kernel32", GetSystemTime, void (WINAPI *)(tt_systemtime *));
     if (GetSystemTime_) GetSystemTime_(&rec.submitted);

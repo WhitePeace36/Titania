@@ -3052,6 +3052,7 @@ run "wave_1370_conf_user32_ui (Wave 1370: Win11 26100 user32/win32u/comctl32 con
 run "wave_1375_net_tls_rpc_svc (Wave 1375: Network, TLS, Crypto, RPC, NDR & Services Pass-3C + Pass-2B P0/P1/P2 fixes)" "WAVE_1375_NET_TLS_RPC_SVC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1375_net_tls_rpc_svc.exe
 run "wave_1374b_nt_k32_sec_dbg (Wave 1374B: Core NTDLL, Loader, Kernel32, DbgHelp, Security, Threadpool & Wave 1365/1368/1372 follow-ups)" "WAVE_1374B_NT_K32_SEC_DBG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1374b_nt_k32_sec_dbg.exe
 run "wave_1376_media_mf_audio (Wave 1376: Media, Audio, MF, DShow, WMVCore, WinMM, DMusic, DSound, DXVA2, WGI & DPlay Pass-2/Hunt-2/Pass-3D fixes)" "WAVE_1376_MEDIA_MF_AUDIO OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1376_media_mf_audio.exe
+run "wave_1379_conf_urlmon_net (Wave 1379: Win11 26100 winspool/urlmon/wldap32/iphlpapi conformance burn-down)" "WAVE_1379_CONF_URLMON_NET OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1379_conf_urlmon_net.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

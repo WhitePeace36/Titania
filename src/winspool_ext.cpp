@@ -789,12 +789,24 @@ static WINAPI BOOL tt_EnumMonitorsA(LPSTR srv, DWORD lv, BYTE *buf, DWORD cb, DW
     return enum_monitors_impl(srv ? w.c_str() : nullptr, lv, buf, cb, need, ret, false);
 }
 
+bool tt_ext_has_monitor(const WCHAR *name)
+{
+    if (!name || !*name) return false;
+    spooler_state &s = S();
+    tt::ScopedLock g(s.mu);
+    s.init_defaults_locked();
+    for (const auto &m : s.monitors)
+        if (tt_ws_same_name(m.name, name)) return true;
+    return false;
+}
+
 static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon, bool wide)
 {
     if (level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (!pMon) return FALSE; /* Win11: NULL pMonitors on level 2 leaves LastError unchanged */
     NTSTATUS st = 0;
-    if (!pMon || !tt_probe_read_range(pMon, sizeof(monitor_info_2_), &st)) {
+    if (!tt_probe_read_range(pMon, sizeof(monitor_info_2_), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     monitor_info_2_ mi = {};
@@ -805,12 +817,25 @@ static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon,
     if (name.empty() || dll.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env.empty() ? nullptr : env.c_str(), false);
     if (!valid_env) return FALSE;
+    /* Validate monitor DLL exists and exports InitializePrintMonitor[2] off-lock (Win11 parity) */
+    UI("kernel32", LoadLibraryW, HMODULE (WINAPI *)(const WCHAR *));
+    UI("kernel32", GetProcAddress, void *(WINAPI *)(HMODULE, const char *));
+    UI("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+    if (LoadLibraryW_ && GetProcAddress_ && FreeLibrary_) {
+        HMODULE hm = LoadLibraryW_(dll.c_str());
+        if (!hm) { tt_set_last_error(126 /* ERROR_MOD_NOT_FOUND */); return FALSE; }
+        void *fn = GetProcAddress_(hm, "InitializePrintMonitor2");
+        if (!fn) fn = GetProcAddress_(hm, "InitializePrintMonitor");
+        FreeLibrary_(hm);
+        if (!fn) { tt_set_last_error(127 /* ERROR_PROC_NOT_FOUND */); return FALSE; }
+    }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &m : s.monitors)
         if (tt_ws_same_name(m.name, name.c_str())) { tt_set_last_error(ERR_MONITOR_EXISTS_); return FALSE; }
     s.monitors.push_back({ name, w_of(valid_env), dll, false });
+    tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
 static WINAPI BOOL tt_AddMonitorW(LPWSTR srv, DWORD lv, BYTE *p) { return add_monitor_impl(srv, lv, p, true); }
@@ -922,9 +947,9 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     s.init_defaults_locked();
     bool mon_ok = false;
     for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, monitor)) { mon_ok = true; break; }
-    if (!mon_ok) { tt_set_last_error(ERR_UNKNOWN_MONITOR_); return FALSE; }
+    if (!mon_ok) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     for (const auto &p : s.ports)
-        if (tt_ws_same_name(p.name, pname.c_str())) { tt_set_last_error(ERR_ALREADY_EXISTS_); return FALSE; }
+        if (tt_ws_same_name(p.name, pname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     s.ports.push_back({ pname, tt_wstr(monitor), tt_wstr(monitor), 1, false });
     return TRUE;
 }
@@ -947,7 +972,7 @@ static BOOL add_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *monitor)
         tt_set_last_error(ERR_CANCELLED_); /* interactive port dialog has no user input in headless mode */
         return FALSE;
     }
-    tt_set_last_error(ERR_UNKNOWN_MONITOR_);
+    tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
 static WINAPI BOOL tt_AddPortW(LPWSTR srv, HWND hwnd, LPWSTR mon) { return add_port_impl(srv, hwnd, mon); }
@@ -966,7 +991,7 @@ static BOOL configure_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *por
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.ports) if (tt_ws_same_name(p.name, port)) return TRUE;
-    tt_set_last_error(ERR_UNKNOWN_PORT_);
+    tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
 static WINAPI BOOL tt_ConfigurePortW(LPWSTR srv, HWND hwnd, LPWSTR port) { return configure_port_impl(srv, hwnd, port); }
@@ -991,7 +1016,7 @@ static BOOL delete_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *port)
             return TRUE;
         }
     }
-    tt_set_last_error(ERR_UNKNOWN_PORT_);
+    tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
 static WINAPI BOOL tt_DeletePortW(LPWSTR srv, HWND hwnd, LPWSTR port) { return delete_port_impl(srv, hwnd, port); }
@@ -1157,7 +1182,7 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
     if (!is_local_server(server)) {
         bool bad_name = server && tt_mem_readable(server, 2 * sizeof(WCHAR)) &&
                         server[0] && (server[0] != u'\\' || server[1] != u'\\');
-        tt_set_last_error(bad_name ? 123u /* ERROR_INVALID_NAME */ : ERR_INVALID_PRN_NAME_);
+        tt_set_last_error(bad_name ? 123u /* ERROR_INVALID_NAME */ : 1722u /* RPC_S_SERVER_UNAVAILABLE */);
         return FALSE;
     }
     /* NULL/"" names the spooler's own (native x64) environment, also for a WOW64 caller (Win11 26100) */
@@ -1878,8 +1903,7 @@ static bool handle_reg_root(HANDLE hp, tt_wstr *root_out)
 
 static tt_wstr normalize_reg_subkey(const tt_wstr &root, const WCHAR *key)
 {
-    if (!key || !*key) return tt_wstr();
-    if (root.empty() && tt_ws_same_name(w_of(u"PrinterDriverData"), key)) return tt_wstr();
+    if (root.empty() || !key || !*key) return tt_wstr(); /* Win11: server handle ignores pKeyName */
     return lower_w(key);
 }
 
@@ -2520,15 +2544,21 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
 {
     if (!tt_ws_is_valid_handle(hXcv, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
-    if (!dataName || !tt_probe_read_range(dataName, 2, &st) || !*dataName ||
-        !pcbNeed || !tt_probe_write_range(pcbNeed, sizeof(DWORD), &st) ||
-        !pdwStatus || (probe_status && !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st))) {
+    if (!pcbNeed || !tt_probe_write_range(pcbNeed, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    if (!dataName || !pdwStatus || (cbOut && !outData)) {
+        tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE;
+    }
+    if (!tt_probe_read_range(dataName, 2, &st) ||
+        (probe_status && !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (cbIn && (!inData || !tt_probe_read_range(inData, cbIn, &st))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    if (cbOut && (!outData || !tt_probe_write_range(outData, cbOut, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if (cbOut && !tt_probe_write_range(outData, cbOut, &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     *pcbNeed = 0;
     *pdwStatus = ERR_SUCCESS_;
+    if (!*dataName) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
     if (tt_ws_same_name(w_of(u"MonitorUI"), dataName)) {
         static const char16_t ui[] = u"localui.dll";
         DWORD need = sizeof(ui);
@@ -2571,7 +2601,28 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         return TRUE;
     }
     if (tt_ws_same_name(w_of(u"PortIsValid"), dataName)) {
-        if (!inData || cbIn < 2) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
+        if (!inData || cbIn < 2) { *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE; }
+        size_t maxc = cbIn / 2, len = 0;
+        const WCHAR *ws = (const WCHAR *)inData;
+        while (len < maxc && ws[len]) len++;
+        tt_wstr pname(ws, len);
+        if (pname.empty()) { *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE; }
+        tt_wstr low = lower_w(pname);
+        bool known = (low == w_of(u"file:") || low == w_of(u"nul:") || low == w_of(u"portprompt:") ||
+                      (low.size() == 5 && low[4] == u':' && low[3] >= u'1' && low[3] <= u'9' &&
+                       ((low[0] == u'l' && low[1] == u'p' && low[2] == u't') ||
+                        (low[0] == u'c' && low[1] == u'o' && low[2] == u'm'))));
+        if (known) { *pdwStatus = ERR_SUCCESS_; return TRUE; }
+        UI("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
+        if (GetFileAttributesW_) {
+            DWORD attr = GetFileAttributesW_(pname.c_str());
+            if (attr != 0xFFFFFFFFu) {
+                *pdwStatus = (attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) ? ERR_PATH_NOT_FOUND_ : ERR_SUCCESS_;
+                return TRUE;
+            }
+            *pdwStatus = ERR_FILE_NOT_FOUND_;
+            return TRUE;
+        }
         *pdwStatus = ERR_SUCCESS_;
         return TRUE;
     }

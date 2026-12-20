@@ -158,7 +158,7 @@ static void test_winspool_ext(void)
     BYTE *mbuf = malloc(need);
     CHECK(EnumMonitorsW(NULL, 2, mbuf, need, &need, &ret) && ret >= 1);
     free(mbuf);
-    MONITOR_INFO_2W mi = { L"TestMon449", NULL, L"testmon449.dll" };
+    MONITOR_INFO_2W mi = { L"TestMon449", NULL, L"localspl.dll" };
     CHECK(AddMonitorW(NULL, 2, (BYTE *)&mi));
     CHECK(DeleteMonitorW(NULL, NULL, L"TestMon449"));
 

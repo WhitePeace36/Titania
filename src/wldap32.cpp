@@ -1171,10 +1171,10 @@ static ULONG session_upgrade_tls_locked(LdapSession *s, const std::string &sni_h
     }
     if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, nullptr);
     if (rc != 1) {
-        long vr = SSL_get_verify_result(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        return (vr != X509_V_OK) ? LDAP_CONNECT_ERROR : LDAP_SERVER_DOWN;
+        /* Win11: LDAPS connect/verify failure returns LDAP_SERVER_DOWN (do_start_tls maps to LDAP_LOCAL_ERROR) */
+        return LDAP_SERVER_DOWN;
     }
     s->ssl_ctx = ctx;
     s->ssl = ssl;
@@ -3931,8 +3931,26 @@ static bool cmp_val_w(const WCHAR *v, const BERVAL_ *bv, std::vector<uint8_t> &o
     return true;
 }
 
-static CDECL ULONG tt_ldap_compareA(LDAP_ *ld, char *dn, char *attr, char *val) { bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_a(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, false, nullptr) : ~0u; }
-static CDECL ULONG tt_ldap_compareW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_w(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, false, nullptr) : ~0u; }
+static CDECL ULONG tt_ldap_compareA(LDAP_ *ld, char *dn, char *attr, char *val)
+{
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
+    if (!attr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return ~0u; }
+    bool o1 = true, o2 = true;
+    std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2);
+    std::vector<uint8_t> v;
+    return (o1 && o2 && cmp_val_a(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, false, nullptr) : ~0u;
+}
+static CDECL ULONG tt_ldap_compareW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val)
+{
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
+    if (!attr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return ~0u; }
+    bool o1 = true, o2 = true;
+    std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2);
+    std::vector<uint8_t> v;
+    return (o1 && o2 && cmp_val_w(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, false, nullptr) : ~0u;
+}
 static CDECL ULONG tt_ldap_compare_sA(LDAP_ *ld, char *dn, char *attr, char *val) { bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_a(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_compare_sW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_w(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_compare_extA(LDAP_ *ld, char *dn, char *attr, char *val, BERVAL_ *data, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id)
@@ -4061,8 +4079,9 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     if (srv_ret) *srv_ret = rc;
     if (result) *result = msg;
     if (rc != LDAP_SUCCESS) return rc;
-    /* L3: use parsed connected_host as SNI */
+    /* L3: use parsed connected_host as SNI; Win11 returns LDAP_LOCAL_ERROR on StartTLS handshake/verify failure */
     rc = session_upgrade_tls_locked(s.get(), s->connected_host.empty() ? s->host : s->connected_host, 5000);
+    if (rc != LDAP_SUCCESS) rc = LDAP_LOCAL_ERROR;
     set_ldap_err(&s->pub, rc);
     return rc;
 }
