@@ -2338,7 +2338,7 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
         snap = r->st;
     }
     write_status(r->name, snap);
-    if (tt_debug > 1) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), local[1], local[2]);
+    if (__builtin_expect(tt_debug > 1, 0)) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), local[1], local[2]);
     if (local[1] == SVC_STOPPED) __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
     return TRUE;
 }

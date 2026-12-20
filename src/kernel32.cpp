@@ -6,6 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#include "console_session.h"
 #include "util/filetime.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -991,6 +992,7 @@ static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
+bool tt_console_attached(void);
 static int console_kind_ref(HANDLE h, tt_object **out_obj);
 int tt_console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
 int tt_console_kind_ref(HANDLE h, tt_object **out_obj) { return console_kind_ref(h, out_obj); }
@@ -1015,6 +1017,7 @@ int tt_console_tty_kind(HANDLE h) { return console_tty_kind_ref(h, nullptr); }
 /* terminal handles and off-screen screen buffers (console_output.cpp) */
 static int console_kind_ref(HANDLE h, tt_object **out_obj)
 {
+    if (!tt_console_attached()) { if (out_obj) *out_obj = nullptr; return 0; }
     extern int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj);
     if (int k = tt_console_buffer_kind_ref(h, out_obj)) return k;
     return console_tty_kind_ref(h, out_obj);
@@ -1044,11 +1047,24 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
     return TRUE;
 }
 static pthread_mutex_t console_attach_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool console_attach_init = false;
+static int console_attach_init = 0;   /* atomic: 0 uninit, 1 initing, 2 done */
 static bool console_attached = false;
-/* console_attached for the SIGINT handler (kernel32_more.cpp ctrl_signal): written with it, under console_attach_lock */
+static HWND console_hwnd = nullptr;
+static HANDLE console_owned_std[3];
+/* console_attached for the SIGINT handler (kernel32_more.cpp ctrl_signal) and lock-free readers */
 int tt_has_console;
-static void set_console_attached(bool on) { console_attached = on; __atomic_store_n(&tt_has_console, on ? 1 : 0, __ATOMIC_RELEASE); }
+static void update_peb_console_handle(bool on)
+{
+    if (!tt_peb) return;
+    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+    if (pp) pp->ConsoleHandle = on ? (HANDLE)(uintptr_t)0x3u : NULL;
+}
+static void set_console_attached(bool on)
+{
+    console_attached = on;
+    __atomic_store_n(&tt_has_console, on ? 1 : 0, __ATOMIC_RELEASE);
+    update_peb_console_handle(on);
+}
 static bool console_has_tty(void)
 {
     return tt_console_tty_kind(tt_std_handle(0)) != 0 ||
@@ -1060,52 +1076,186 @@ static bool console_has_tty(void)
  * or once it allocates or attaches one (its host SIGINT is the default end, kernel32_more.cpp ctrl_signal) */
 static bool console_from_start(void)
 {
-    if (console_has_tty()) return true;
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_NO_CONSOLE)) return false;
+    uint32_t sflags = 0; int pw = 0, ph = 0;
+    if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & (TT_SCON_OWN_CONSOLE | TT_SCON_INHERIT_CON | TT_SCON_PSEUDOCONSOLE)))
+        return true;
+    if (console_has_tty()) return true;
     ULONG subsystem = 0;
     if (tt_peb) memcpy(&subsystem, tt_peb + PEB_OSMajorVersion + 0x10 /* ImageSubsystem */, sizeof subsystem);
     return subsystem == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
 }
-static void console_ensure_init_locked(void)
+static void adopt_console_std_handles(bool force_all, bool replace_console_only, bool track_owned = false)
 {
-    if (!console_attach_init) {
-        console_attach_init = true;
-        set_console_attached(console_from_start());
+    extern HANDLE tt_console_open_conin(void);
+    extern HANDLE tt_console_open_conout(void);
+    extern void tt_std_handle_adopt(int i, HANDLE h);
+    auto open_in = [&]() -> HANDLE {
+        HANDLE h = tt_console_open_conin();
+        if (!h || h == INVALID_HANDLE_VALUE) h = tt_console_open_condrv(TT_CONDRV_IN_KIND, true, 0x0012019Fu);
+        return h;
+    };
+    auto open_out = [&]() -> HANDLE {
+        HANDLE h = tt_console_open_conout();
+        if (!h || h == INVALID_HANDLE_VALUE) h = tt_console_open_condrv(TT_CONDRV_OUT_KIND, true, 0x0012019Fu);
+        return h;
+    };
+    bool use_std = false;
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp && (pp->WindowFlags & 0x100u /* STARTF_USESTDHANDLES */)) use_std = true;
+    }
+    HANDLE out_h = nullptr;
+    for (int s = 0; s < 3; s++) {
+        HANDLE cur = tt_std_handle(s);
+        bool need = force_all;
+        if (!need) {
+            if (replace_console_only) {
+                need = (!cur || cur == INVALID_HANDLE_VALUE || tt_console_raw_kind(cur) != 0);
+                if (s == 2 && cur == INVALID_HANDLE_VALUE && use_std) need = false;
+            } else {
+                need = (!use_std || !cur);
+            }
+        }
+        if (!need) continue;
+        if (s == 0) {
+            if (HANDLE h = open_in()) {
+                tt_std_handle_adopt(0, h);
+                if (track_owned && !use_std) console_owned_std[0] = h;
+            }
+        } else {
+            if (!out_h) out_h = open_out();
+            else {
+                HANDLE dup = nullptr;
+                out_h = tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, out_h, (HANDLE)(LONG_PTR)-1, &dup, 0, TRUE, 2)
+                            ? dup
+                            : open_out();
+            }
+            if (out_h) {
+                tt_std_handle_adopt(s, out_h);
+                if (track_owned && !use_std) console_owned_std[s] = out_h;
+            }
+        }
     }
 }
-/* the process has a console (initialised before the Ctrl+C service thread reads tt_has_console) */
+static __thread bool console_initing = false;
+static void console_ensure_init(void)
+{
+    if (__atomic_load_n(&console_attach_init, __ATOMIC_ACQUIRE) == 2 || console_initing) return;
+    pthread_mutex_lock(&console_attach_lock);
+    if (__atomic_load_n(&console_attach_init, __ATOMIC_ACQUIRE) == 2) {
+        pthread_mutex_unlock(&console_attach_lock);
+        return;
+    }
+    console_initing = true;
+    __atomic_store_n(&console_attach_init, 1, __ATOMIC_RELEASE);
+    bool attached = console_from_start();
+    set_console_attached(attached);
+    if (attached) {
+        uint32_t sflags = 0; int pw = 0, ph = 0;
+        bool has_si = tt_spawn_console_info(&sflags, &pw, &ph);
+        if (has_si && (sflags & TT_SCON_INHERIT_CON) && tt_spawn_info && tt_spawn_info->parent_pid) {
+            int cfd = tt_hbroker_console_fd((pid_t)tt_spawn_info->parent_pid, nullptr);
+            if (cfd >= 0) tt_console_sess_attach_fd(cfd);
+        } else if (has_si && (sflags & (TT_SCON_OWN_CONSOLE | TT_SCON_PSEUDOCONSOLE))) {
+            int w = (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 ? pw : 80;
+            int h = (sflags & TT_SCON_PSEUDOCONSOLE) && ph > 0 ? ph : 25;
+            tt_console_sess_alloc_new(w, h, !(sflags & TT_SCON_NO_WINDOW));
+            if (!(sflags & TT_SCON_PSEUDOCONSOLE))
+                adopt_console_std_handles(false, true, true);
+        } else {
+            tt_console_sess *s = tt_console_sess_current();
+            tt_console_sess_release(s);
+        }
+    }
+    __atomic_store_n(&console_attach_init, 2, __ATOMIC_RELEASE);
+    console_initing = false;
+    pthread_mutex_unlock(&console_attach_lock);
+}
+void tt_console_init_peb(void)
+{
+    console_ensure_init();
+    update_peb_console_handle(__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0);
+}
+/* the process has a console (lock-free after initial one-time setup) */
 bool tt_console_attached(void)
 {
-    tt::ScopedLock l(console_attach_lock);
-    console_ensure_init_locked();
-    return console_attached;
+    if (__atomic_load_n(&console_attach_init, __ATOMIC_ACQUIRE) != 2 && !console_initing) console_ensure_init();
+    return __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0;
 }
-static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
+static void destroy_console_hwnd(void)
+{
+    HWND h = __atomic_exchange_n(&console_hwnd, (HWND)nullptr, __ATOMIC_ACQ_REL);
+    if (!h) return;
+    typedef BOOL (WINAPI *dw_t)(HWND);
+    if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(h);
+}
+static WINAPI HWND tt_GetConsoleWindow(void)
+{
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (!tt_console_sess_has_window()) return NULL;
+    HWND cur = __atomic_load_n(&console_hwnd, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
+    cw_t cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    if (!cw) return NULL;
+    int ww = 80, wh = 25;
+    extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
+    extern bool tt_console_font_cell(HANDLE h, SHORT *x, SHORT *y);
+    HANDLE out = tt_std_handle(1);
+    tt_console_get_win_dims(out, &ww, &wh, nullptr, nullptr);
+    SHORT fx = 8, fy = 16;
+    tt_console_font_cell(out, &fx, &fy);
+    if (fx <= 0) fx = 8;
+    if (fy <= 0) fy = 16;
+    static const WCHAR cls[] = { 'S','T','A','T','I','C',0 };
+    static const WCHAR empty[] = { 0 };
+    HWND h = cw(0, cls, empty, 0x80100000u /* WS_POPUP | WS_HSCROLL */, 0, 0, ww * fx, wh * fy, NULL, NULL, NULL, NULL);
+    if (!h) return NULL;
+    HWND expected = nullptr;
+    if (!__atomic_compare_exchange_n(&console_hwnd, &expected, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        typedef BOOL (WINAPI *dw_t)(HWND);
+        if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(h);
+        return expected;
+    }
+    return h;
+}
 static WINAPI BOOL tt_AllocConsole(void)
 {
+    console_ensure_init();
     pthread_mutex_lock(&console_attach_lock);
-    console_ensure_init_locked();
     if (console_attached) {
         pthread_mutex_unlock(&console_attach_lock);
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
+    tt_console_sess_alloc_new(80, 25, true);
+    tt_ctrl_handlers_reset();
     set_console_attached(true);
     pthread_mutex_unlock(&console_attach_lock);
+    adopt_console_std_handles(false, false);
     return TRUE;
 }
 static WINAPI BOOL tt_FreeConsole(void)
 {
+    destroy_console_hwnd();
+    HANDLE to_close[3] = {};
     pthread_mutex_lock(&console_attach_lock);
-    console_attach_init = true;
+    __atomic_store_n(&console_attach_init, 2, __ATOMIC_RELEASE);
+    for (int s = 0; s < 3; s++) {
+        if (console_owned_std[s] && tt_std_handle(s) == console_owned_std[s]) to_close[s] = console_owned_std[s];
+        console_owned_std[s] = nullptr;
+    }
+    tt_console_sess_detach();
     set_console_attached(false);
     pthread_mutex_unlock(&console_attach_lock);
+    for (int s = 0; s < 3; s++) if (to_close[s]) tt_handle_close(to_close[s]);
     return TRUE;
 }
 static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
 {
+    console_ensure_init();
     pthread_mutex_lock(&console_attach_lock);
-    console_ensure_init_locked();
     if (console_attached) {
         pthread_mutex_unlock(&console_attach_lock);
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1116,25 +1266,45 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (dwProcessId == (DWORD)-1 /* ATTACH_PARENT_PROCESS */) {
-        if (console_has_tty()) {
-            set_console_attached(true);
-            pthread_mutex_unlock(&console_attach_lock);
-            return TRUE;
-        }
+    pid_t target_pid = 0;
+    bool is_parent = (dwProcessId == (DWORD)-1 /* ATTACH_PARENT_PROCESS */);
+    if (is_parent) {
+        target_pid = (tt_spawn_info && tt_spawn_info->parent_pid) ? (pid_t)tt_spawn_info->parent_pid : getppid();
+    } else if (dwProcessId == (DWORD)getpid()) {
         pthread_mutex_unlock(&console_attach_lock);
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
-    }
-    if (dwProcessId == (DWORD)getpid()) {
-        pthread_mutex_unlock(&console_attach_lock);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
+    } else {
+        target_pid = (pid_t)dwProcessId;
     }
     pthread_mutex_unlock(&console_attach_lock);
-    if (!tt_process_scope(dwProcessId)) {
+    if (!is_parent && !tt_process_scope(dwProcessId)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    DWORD herr = 0;
+    int cfd = target_pid > 0 ? tt_hbroker_console_fd(target_pid, &herr) : -1;
+    pthread_mutex_lock(&console_attach_lock);
+    if (console_attached) {
+        if (cfd >= 0) close(cfd);
+        pthread_mutex_unlock(&console_attach_lock);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    bool attached_ok = false;
+    if (cfd >= 0 && tt_console_sess_attach_fd(cfd)) {
+        tt_ctrl_handlers_reset();
+        set_console_attached(true);
+        attached_ok = true;
+    } else if (is_parent && console_has_tty()) {
+        tt_ctrl_handlers_reset();
+        set_console_attached(true);
+        attached_ok = true;
+    }
+    pthread_mutex_unlock(&console_attach_lock);
+    if (attached_ok) {
+        adopt_console_std_handles(true, false);
+        return TRUE;
     }
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;

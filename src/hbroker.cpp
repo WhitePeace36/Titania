@@ -23,6 +23,8 @@
  * patched through PAGE_WRITECOPY; overlays and injectors open processes they did not start).
  */
 #include "titania.h"
+extern bool tt_vm_page_is_private(const void *va);
+extern int tt_console_current_shm_fd(void);
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -67,7 +69,7 @@ int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, S
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14 };
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
 struct hb_tt { uint32_t il, arg; };
@@ -619,6 +621,7 @@ bool serve(int c, bool need_pidfd)
             if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
             a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
             a.mbi.alloc_prot = mb.AllocationProtect; a.mbi.state = mb.State; a.mbi.protect = mb.Protect; a.mbi.type = mb.Type;
+            a.addr = tt_vm_page_is_private(addr) ? 1u : 0u;
             break;
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
@@ -753,6 +756,12 @@ bool serve(int c, bool need_pidfd)
         }
         a.err = err;
         memcpy(r.path, &a, sizeof a);
+        break;
+    }
+    case HB_CONSOLE: {
+        int cfd = tt_console_current_shm_fd();
+        if (cfd < 0) r.status = ERROR_INVALID_HANDLE;
+        else { out_fd = cfd; r.status = 0; }
         break;
     }
     default: r.status = ERROR_INVALID_PARAMETER;
@@ -1190,6 +1199,25 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
 
 /* windows of other processes (xwindow.cpp): a fixed-size answer about one window, or a channel to
  * present into it (the connected socket, -1 on failure); the answer is copied to out in both cases */
+int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
+{
+    hb_msg m = {}; m.op = HB_CONSOLE;
+    hb_msg r; int fd = -1;
+    int err = call(pid, m, -1, &r, &fd);
+    if (err) {
+        if (fd >= 0) close(fd);
+        if (err_out) *err_out = (DWORD)err;
+        return -1;
+    }
+    if (r.status) {
+        if (fd >= 0) close(fd);
+        if (err_out) *err_out = (DWORD)r.status;
+        return -1;
+    }
+    if (err_out) *err_out = 0;
+    return fd;
+}
+
 bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {
     hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd;

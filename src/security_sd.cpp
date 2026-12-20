@@ -1,5 +1,6 @@
 /* security_sd.cpp: SDDL, account lookup, security descriptors and ACLs (split from security.cpp) */
 #include "security_internal.h"
+#include "util/guid.h"
 
 /* ------------------------------------------------------------------ SDDL */
 
@@ -89,16 +90,9 @@ bool tt_sec::is_callback_ace_type(BYTE t) { return t >= 9 && t <= 0x10; }
 static void skip_sp(const char *&p, const char *e) { while (p < e && *p == ' ') p++; }
 static bool sddl_guid(const char *p, BYTE *g)
 {
-    static const int dash[] = { 8, 13, 18, 23 };
-    for (int i = 0; i < 36; i++) {
-        bool d = i == dash[0] || i == dash[1] || i == dash[2] || i == dash[3];
-        if (d ? p[i] != '-' : !isxdigit((unsigned char)p[i])) return false;
-    }
-    unsigned v[11];
-    sscanf(p, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10]);
-    DWORD d1 = v[0]; WORD d2 = (WORD)v[1], d3 = (WORD)v[2];
-    memcpy(g, &d1, 4); memcpy(g + 4, &d2, 2); memcpy(g + 6, &d3, 2);
-    for (int i = 0; i < 8; i++) g[8 + i] = (BYTE)v[3 + i];
+    uint8_t raw[16];
+    if (!tt_guid_parse_a(p, 36, &raw, TT_GUID_BARE_ONLY)) return false;
+    memcpy(g, raw, 16);
     return true;
 }
 /* an ACL: flags (P, AR, AI, NO_ACCESS_CONTROL) then "(type;flags;rights;object;inherited object;sid)"...

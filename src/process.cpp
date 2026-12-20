@@ -559,6 +559,8 @@ static void process_params_fill(void)
     pp->DesktopInfo.MaximumLength = pp->DesktopInfo.Length + 2;
     pp->ShowWindowFlags = 1;   /* SW_SHOWNORMAL */
     { extern void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp); tt_spawn_apply_startup(pp); }
+    pp->ProcessGroupId = tt_console_ctrl_group();
+    if (tt_ctrl_c_ignored()) pp->ConsoleFlags |= 1u;
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
     /* Pack the initial process parameters and all strings contiguously into a single process-heap
      * block (Win11 layout: header followed by ImagePathName, CommandLine, WindowTitle, DesktopInfo,

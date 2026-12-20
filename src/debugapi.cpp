@@ -1603,39 +1603,47 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = dbg_norm_name(name_u16, ci);
-        tt::ScopedLock l(dbg_name_lock);
-        auto &v = named_dbgs();
-        for (const auto &e : v) {
-            if (dbg_norm_name(e.name, ci) == key) {
-                if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
-                if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */)) return (NTSTATUS)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
-                if (!access) return DBG_ST_ACC_DENIED;
-                if (!tt_object_try_ref(e.obj)) continue;
-                HANDLE h = tt_handle_alloc_access(e.obj, map_dbg_access(access));
-                if (!h) { tt_object_release(e.obj); return DBG_ST_NO_MEM; }
-                if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-                memcpy(out, &h, sizeof h);
-                return (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
+        HANDLE res_h = nullptr;
+        NTSTATUS res_st = DBG_ST_SUCCESS;
+        {
+            tt::ScopedLock l(dbg_name_lock);
+            auto &v = named_dbgs();
+            for (const auto &e : v) {
+                if (dbg_norm_name(e.name, ci) == key) {
+                    if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
+                    if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */)) return (NTSTATUS)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
+                    if (!access) return DBG_ST_ACC_DENIED;
+                    if (!tt_object_try_ref(e.obj)) continue;
+                    HANDLE h = tt_handle_alloc_access(e.obj, map_dbg_access(access));
+                    if (!h) { tt_object_release(e.obj); return DBG_ST_NO_MEM; }
+                    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+                    res_h = h;
+                    res_st = (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
+                    break;
+                }
+            }
+            if (!res_h) {
+                tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+                if (!o) return DBG_ST_NO_MEM;
+                debug_object *d = new (std::nothrow) debug_object();
+                if (!d) { tt_object_release(o); return DBG_ST_NO_MEM; }
+                d->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                if (d->wake_fd < 0) { delete d; tt_object_release(o); return DBG_ST_NO_MEM; }
+                d->kill_on_exit = (flags & 1u) != 0;
+                o->u.custom.kind = DBG_OBJ_KIND;
+                o->u.custom.data = d;
+                o->u.custom.destroy = dbg_obj_destroy;
+                o->u.custom.last_close = dbg_obj_last_close;
+                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                HANDLE h = tt_handle_alloc_access(o, map_dbg_access(access));
+                if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
+                v.push_back({ std::move(name_u16), o });
+                if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+                res_h = h;
             }
         }
-        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-        if (!o) return DBG_ST_NO_MEM;
-        debug_object *d = new (std::nothrow) debug_object();
-        if (!d) { tt_object_release(o); return DBG_ST_NO_MEM; }
-        d->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (d->wake_fd < 0) { delete d; tt_object_release(o); return DBG_ST_NO_MEM; }
-        d->kill_on_exit = (flags & 1u) != 0;
-        o->u.custom.kind = DBG_OBJ_KIND;
-        o->u.custom.data = d;
-        o->u.custom.destroy = dbg_obj_destroy;
-        o->u.custom.last_close = dbg_obj_last_close;
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-        HANDLE h = tt_handle_alloc_access(o, map_dbg_access(access));
-        if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
-        v.push_back({ std::move(name_u16), o });
-        if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
-        memcpy(out, &h, sizeof h);
-        return DBG_ST_SUCCESS;
+        memcpy(out, &res_h, sizeof res_h);
+        return res_st;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return DBG_ST_NO_MEM;

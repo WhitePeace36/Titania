@@ -769,8 +769,16 @@ static WINAPI void tt_SetFileApisToOEM(void) { tt_file_apis_oem = true; }
 /* the console's code pages start as the OEM code page; only valid code pages can be set. A process without a console
  * (DETACHED_PROCESS, a GUI program that allocated none) has none: 0, and setting one fails with ERROR_INVALID_HANDLE */
 bool tt_console_attached(void);   /* kernel32.cpp */
-static WINAPI UINT tt_GetConsoleCP(void) { return tt_console_attached() ? console_cp : 0; }
-static WINAPI UINT tt_GetConsoleOutputCP(void) { return tt_console_attached() ? console_out_cp : 0; }
+static WINAPI UINT tt_GetConsoleCP(void)
+{
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return console_cp;
+}
+static WINAPI UINT tt_GetConsoleOutputCP(void)
+{
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return console_out_cp;
+}
 static WINAPI BOOL tt_SetConsoleCP(UINT cp)
 {
     if (cp != 65001 && !tt_cp_find(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

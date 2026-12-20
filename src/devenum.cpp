@@ -424,19 +424,44 @@ void sync_nodes(bool force = false)
         int gc = ig[(size_t)di] ? game_coll(d) : -1;
         for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
     }
-    /* Ensure at least one virtual HID interface exists when running headless/sandboxed with no hidraw;
-     * if real HID devices arrive later, drop the fallback's registered flag so it does not linger as a phantom. */
-    bool has_hid = false;
-    for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind == K_HID && nodes[i].present) { has_hid = true; break; }
-    if (!has_hid) {
+    /* Ensure virtual HID, mouse, and keyboard nodes exist when headless/sandboxed or when hidraw
+     * nodes for mouse/keyboard are root-only; drop each fallback's registered flag if real devices arrive. */
+    bool has_hid = false, has_mouse = false, has_kbd = false;
+    for (size_t i = 1; i < nodes.size(); i++) {
+        if (nodes[i].kind != K_HID || !nodes[i].present || nodes[i].dev < 0) continue;
+        has_hid = true;
+        if (tt_hid_dev *d = tt_hid_get(nodes[i].dev)) {
+            if (nodes[i].coll >= 0 && nodes[i].coll < d->ncoll) {
+                const tt_hid_coll &c = d->coll[nodes[i].coll];
+                if (c.usage_page == 1 && (c.usage == 1 || c.usage == 2)) has_mouse = true;
+                else if (c.usage_page == 1 && (c.usage == 6 || c.usage == 7)) has_kbd = true;
+            }
+        }
+    }
+    if (!has_hid || !has_mouse || !has_kbd) {
         int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
-        int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&0000000a&0&0000", bus, K_HID, -1, 0);
         nodes[bus].registered = true;
-        nodes[vhid].registered = true;
-    } else {
-        for (size_t i = 1; i < nodes.size(); i++)
-            if (nodes[i].dev == -1 && (nodes[i].kind == K_HID || nodes[i].kind == K_BUS))
+        if (!has_hid) {
+            int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&0000000a&0&0000", bus, K_HID, -1, 0);
+            nodes[vhid].registered = true;
+        }
+        if (!has_mouse) {
+            int vm = add_node_locked("HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000", bus, K_HID, -1, 1);
+            nodes[vm].registered = true;
+        }
+        if (!has_kbd) {
+            int vk = add_node_locked("HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000", bus, K_HID, -1, 2);
+            nodes[vk].registered = true;
+        }
+    }
+    for (size_t i = 1; i < nodes.size(); i++) {
+        if (nodes[i].dev != -1) continue;
+        if (nodes[i].kind == K_HID) {
+            if ((nodes[i].coll == 0 && has_hid) || (nodes[i].coll == 1 && has_mouse) || (nodes[i].coll == 2 && has_kbd))
                 nodes[i].registered = false;
+        } else if (nodes[i].kind == K_BUS && has_hid && has_mouse && has_kbd) {
+            nodes[i].registered = false;
+        }
     }
     /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
@@ -875,11 +900,21 @@ void node_info(const Node &n, Info &i)
     tt_hid_dev *d = tt_hid_get(n.dev);
     if (!d) {
         if (n.kind == K_HID) {
-            i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass"; i.bus = GUID_BUS_HID;
-            i.desc = "HID-compliant device";
+            i.bus = GUID_BUS_HID;
             std::string base = n.id.substr(0, n.id.rfind('\\'));
-            i.hwids = { base + "&REV_0000", base };
-            i.compat = { "HID_DEVICE_UP:0001_U:0000", "HID_DEVICE" };
+            if (n.coll == 1) {
+                i.cls = GUID_MOUSE; i.cls_name = "Mouse"; i.service = "mouhid"; i.desc = "HID-compliant mouse";
+                i.hwids = { base + "&REV_0100", base };
+                i.compat = { "HID_DEVICE_SYSTEM_MOUSE", "HID_DEVICE_UP:0001_U:0002", "HID_DEVICE" };
+            } else if (n.coll == 2) {
+                i.cls = GUID_KEYBOARD; i.cls_name = "Keyboard"; i.service = "kbdhid"; i.desc = "HID Keyboard Device";
+                i.hwids = { base + "&REV_0100", base };
+                i.compat = { "HID_DEVICE_SYSTEM_KEYBOARD", "HID_DEVICE_UP:0001_U:0006", "HID_DEVICE" };
+            } else {
+                i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass"; i.desc = "HID-compliant device";
+                i.hwids = { base + "&REV_0000", base };
+                i.compat = { "HID_DEVICE_UP:0001_U:0000", "HID_DEVICE" };
+            }
         } else if (n.kind == K_BUS) {
             i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass"; i.bus = GUID_BUS_HID;
             i.desc = "HID Device";

@@ -28,6 +28,7 @@
 #include "proclist.h"
 #include "fingerprint.h"
 #include "util/endian.h"
+#include "util/guid.h"
 #include "util/pe_view.h"
 #include "util/secureboot.h"
 extern int tt_process_is_32bit(HANDLE h);
@@ -412,11 +413,9 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
     uint8_t b[32] = {};
     char id[64];
     if (read_line("/proc/sys/kernel/random/boot_id", id, sizeof id)) {   /* 8-4-4-4-12 hex, like a GUID */
-        unsigned d1, d2, d3, x[8];
-        if (sscanf(id, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &d1, &d2, &d3, &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7]) == 11) {
-            tt_wr32_le(b, d1); tt_wr16_le(b + 4, (uint16_t)d2); tt_wr16_le(b + 6, (uint16_t)d3);
-            for (int i = 0; i < 8; i++) b[8 + i] = (uint8_t)x[i];
-        }
+        uint8_t g[16];
+        if (tt_guid_parse_a(id, strcspn(id, "\r\n"), &g, TT_GUID_BARE_ONLY))
+            memcpy(b, g, 16);
     }
     tt_wr32_le(b + 16, access("/sys/firmware/efi", F_OK) == 0 ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);
     memcpy(buf, b, n);

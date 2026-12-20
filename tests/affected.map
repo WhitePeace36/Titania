@@ -5545,3 +5545,18 @@ src/dwrite.cpp            ^(dwrite|wave_1342_ui_pass4_combo_dce)\b
 src/d2d1.cpp              ^(d2d1|wave_1342_ui_pass4_combo_dce)\b
 src/d2d1_target.cpp       ^(d2d1|wave_1342_ui_pass4_combo_dce)\b
 src/d2d1_geom.cpp         ^(d2d1_geom|wave_1342_ui_pass4_combo_dce)\b
+# wave_1336: Track 1 Pass-4 audit fixes + kernel32:console Win11 26100 closure
+src/console_session.h     ^(console|wave_1336_track1_pass4_console)\b
+src/console_input.cpp     ^(console|wave_1336_track1_pass4_console)\b
+src/console_output.cpp    ^(console|wave_1336_track1_pass4_console)\b
+src/iocp.cpp              ^(iocp|wave_1336_track1_pass4_console)\b
+src/pipe.cpp              ^(pipe|wave_1336_track1_pass4_console)\b
+src/debugapi.cpp          ^(debugapi|wave_1336_track1_pass4_console)\b
+src/msvcrt.cpp            ^(crt|wave_1336_track1_pass4_console)\b
+src/msvcrt_str.cpp        ^(crt|wave_1336_track1_pass4_console)\b
+src/rtl.cpp               ^(rtl|wave_1336_track1_pass4_console)\b
+src/etw.cpp               ^(etw|wave_1336_track1_pass4_console)\b
+src/devenum.cpp           ^(setupapi|wave_1336_track1_pass4_console)\b
+src/builtin_programs.cpp  ^(builtinprog|wave_1336_track1_pass4_console)\b
+src/sync.cpp              ^(sync|wave_1336_track1_pass4_console)\b
+src/shell_ext.cpp         ^wave_1336_track1_pass4_console\b

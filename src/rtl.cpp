@@ -993,16 +993,27 @@ static WINAPI signed char tt_RtlFindMostSignificantBit(ULONGLONG v) { return v ?
 
 /* Windows' exact generator: seed = (seed * 0x7fffffed + 0x7fffffc3) mod 0x7fffffff */
 static WINAPI ULONG tt_RtlUniform(ULONG *seed) { if (!seed) return 0; return *seed = (ULONG)(((ULONGLONG)*seed * 0x7fffffed + 0x7fffffc3) % 0x7fffffff); }
-/* RtlUniform behind a 128-entry shuffle table (per thread, so concurrent callers cannot corrupt it) */
+/* RtlUniform behind a process-global 128-entry atomic shuffle table (matching Win11 ntdll!RtlRandomEx, 0B static TLS) */
+static ULONG g_rtl_rand_table[128];
+static pthread_once_t g_rtl_rand_once = PTHREAD_ONCE_INIT;
+static int g_rtl_rand_ready = 0;
+static void rtl_rand_table_init(void)
+{
+    ULONG s = 0x2545F491;
+    for (auto &v : g_rtl_rand_table) v = tt_RtlUniform(&s);
+}
+static WINAPI __attribute__((noinline, cold)) void rtl_rand_init_cold(void)
+{
+    pthread_once(&g_rtl_rand_once, rtl_rand_table_init);
+    __atomic_store_n(&g_rtl_rand_ready, 1, __ATOMIC_RELEASE);
+}
 static WINAPI ULONG tt_RtlRandomEx(ULONG *seed)
 {
     if (!seed) return 0;
-    static __thread ULONG table[128];
-    static __thread bool ready;
-    if (!ready) { ULONG s = 0x2545F491; for (auto &v : table) v = tt_RtlUniform(&s); ready = true; }
-    ULONG r = tt_RtlUniform(seed), pos = *seed & 0x7F, out = table[pos];
-    table[pos] = r;
-    return out;
+    if (__builtin_expect(!__atomic_load_n(&g_rtl_rand_ready, __ATOMIC_ACQUIRE), 0))
+        rtl_rand_init_cold();
+    ULONG r = tt_RtlUniform(seed), pos = *seed & 0x7F;
+    return __atomic_exchange_n(&g_rtl_rand_table[pos], r, __ATOMIC_RELAXED);
 }
 static WINAPI ULONG tt_RtlRandom(ULONG *seed) { return tt_RtlRandomEx(seed); }
 

@@ -1059,7 +1059,7 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     if (!ev && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE)) { errno = e; return; }   /* Ctrl+C disabled */
     /* without a console there are no console events (Windows): a host signal (Steam, a launcher or kill ending a GUI
      * program) is the default end, not the handlers (bug: a game's crash reporter took it for a crash) */
-    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && (generated || __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE))) {
+    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) {
         if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0) ctrl_default_end();   /* escalation */
         if (!generated) ev |= CTRL_EV_COUNTED;
         ssize_t w;
@@ -1133,7 +1133,22 @@ bool ctrl_start_locked(void)
 } // namespace
 
 bool tt_ctrl_c_ignored(void) { return __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE) != 0; }
-void tt_ctrl_c_set_ignored(bool on) { __atomic_store_n(&ctrl_ignore_c, on ? 1 : 0, __ATOMIC_RELEASE); }
+void tt_ctrl_c_set_ignored(bool on)
+{
+    __atomic_store_n(&ctrl_ignore_c, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp) {
+            if (on) pp->ConsoleFlags |= 1u;
+            else pp->ConsoleFlags &= ~1u;
+        }
+    }
+}
+void tt_ctrl_handlers_reset(void)
+{
+    tt::ScopedLock l(ctrl_lock);
+    ctrl_handlers.clear();
+}
 
 static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
 {
@@ -1157,6 +1172,7 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
  * CTRL_BREAK_EVENT only. Not reached yet: grandchildren and the parent (follow-up). */
 static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 {
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ev > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool self = !group || group == tt_console_ctrl_group();
     if (self) {
@@ -1194,31 +1210,56 @@ bool console_cell(HANDLE h, COORD_ *size)
     return true;
 }
 } // namespace
+bool tt_console_font_cell(HANDLE h, SHORT *x, SHORT *y)
+{
+    COORD_ c;
+    if (!console_cell(h, &c)) return false;
+    if (x) *x = c.X;
+    if (y) *y = c.Y;
+    return true;
+}
 static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INFO_ *info)
 {
-    (void)max;   /* one font: the same for the largest window */
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     info->nFont = 0;
+    if (max) {
+        extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
+        int mw = 80, mh = 25;
+        if (tt_console_get_win_dims(h, nullptr, nullptr, &mw, &mh)) {
+            info->dwFontSize.X = (SHORT)mw;
+            info->dwFontSize.Y = (SHORT)mh;
+            return TRUE;
+        }
+    }
     info->dwFontSize = c;
     return TRUE;
 }
 static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_INFOEX_ *info)
 {
-    (void)max;
     if (!info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     extern bool tt_get_custom_console_font(void *out_info, size_t size);
-    if (tt_get_custom_console_font(info, sizeof *info)) return TRUE;
-    info->nFont = 0;
-    info->dwFontSize = c;
-    info->FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
-    info->FontWeight = 400;
-    static const char face[] = "Consolas";
-    memset(info->FaceName, 0, sizeof info->FaceName);
-    for (size_t i = 0; i < sizeof face - 1; i++) info->FaceName[i] = (WCHAR)face[i];
+    bool got_custom = tt_get_custom_console_font(info, sizeof *info);
+    if (!got_custom) {
+        info->nFont = 0;
+        info->dwFontSize = c;
+        info->FontFamily = 0x36;   /* FF_MODERN | TMPF_TRUETYPE | TMPF_VECTOR | TMPF_FIXED_PITCH bit as Windows reports it */
+        info->FontWeight = 400;
+        static const char face[] = "Consolas";
+        memset(info->FaceName, 0, sizeof info->FaceName);
+        for (size_t i = 0; i < sizeof face - 1; i++) info->FaceName[i] = (WCHAR)face[i];
+    }
+    if (max) {
+        extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
+        int mw = 80, mh = 25;
+        if (tt_console_get_win_dims(h, nullptr, nullptr, &mw, &mh)) {
+            info->dwFontSize.X = (SHORT)mw;
+            info->dwFontSize.Y = (SHORT)mh;
+        }
+    }
     return TRUE;
 }
 /* COORD in EAX (x64: in the low 32 bits of RAX); Win10 1809+ / Win11 26100 (kernel32:console:4129): ignores font index */

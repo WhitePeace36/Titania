@@ -875,7 +875,8 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         SA isa = { sizeof isa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
         ULONG kprot = prot == 0x10 ? 0x20 : prot;   /* (valid_section_prot refuses PAGE_NOACCESS) */
-        HANDLE h = tt_create_section_mapping(file, &isa, kprot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
+        ULONG sec_flags = SEC_IMAGE | (attrs & 0x10000000u /* SEC_IMAGE_NO_EXECUTE bit */);
+        HANDLE h = tt_create_section_mapping(file, &isa, kprot | sec_flags, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
         if (!h) {
             DWORD e = tt_get_last_error();
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
@@ -1812,7 +1813,8 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
         ULONG_PTR mm = p == 0x02 ? 1 : p == 0x10 ? 2 : p == 0x20 ? 3 : p == 0x04 ? 4 : p == 0x08 ? 5 : p == 0x40 ? 6 : p == 0x80 ? 7 : 0;
         if (base <= top && m.State == MEM_COMMIT_ && !(m.Protect & 0x100 /* PAGE_GUARD */) && mm) {
             if (m.Protect & 0x400 /* PAGE_WRITECOMBINE */) mm |= 0x18; else if (m.Protect & 0x200 /* PAGE_NOCACHE */) mm |= 0x08;
-            if (m.Type != MEM_PRIVATE_) mm |= 1u << 5 | 1u << 8;   /* an image or a view: Shared, ShareCount 1 */
+            extern bool tt_vm_page_is_private(const void *va);
+            if (m.Type != MEM_PRIVATE_ && !tt_vm_page_is_private((const void *)base)) mm |= 1u << 5 | 1u << 8;   /* shared image/view */
             /* Drive the inner walk by remaining pages (never a += 4 MiB, which wraps modulo 2^32 for regions >= 0xFFC00000
              * on i386 LAA processes) and clamp to [base, top]. */
             size_t avail = (size_t)((top - base) / 4096) + 1;

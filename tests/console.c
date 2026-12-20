@@ -61,8 +61,10 @@ static void test_screen_buffer(void)
     CHECK(SetConsoleCursorPosition(b, at(W - 2, 2)) && WriteConsoleW(b, L"WXYZ", 4, &n, NULL));
     CHECK(cells_are(b, W - 2, 2, L"WX") && cells_are(b, 0, 3, L"YZ"));
     CHECK(GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == 2 && info.dwCursorPosition.Y == 3);
+    /* Win11 26100 conhost (kernel32:console:352): without ENABLE_WRAP_AT_EOL_OUTPUT, hitting the right margin
+     * wraps X back to the start of the write run on the same row: "123" at W-2 -> '1'@(W-2), '2'@(W-1), '3'@(W-2) => "32". */
     CHECK(SetConsoleMode(b, ENABLE_PROCESSED_OUTPUT) && SetConsoleCursorPosition(b, at(W - 2, 4)) && WriteConsoleW(b, L"123", 3, &n, NULL));
-    CHECK(cells_are(b, W - 2, 4, L"13") && GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == W - 1 && info.dwCursorPosition.Y == 4);
+    CHECK(cells_are(b, W - 2, 4, L"32") && GetConsoleScreenBufferInfo(b, &info) && info.dwCursorPosition.X == W - 1 && info.dwCursorPosition.Y == 4);
     SetConsoleMode(b, mode);
     CHECK(SetConsoleCursorPosition(b, at(0, 5)) && WriteConsoleW(b, L"\tz ab\bc", 7, &n, NULL) && cells_are(b, 8, 5, L"z ac"));
     /* a newline at the bottom scrolls */
@@ -167,7 +169,8 @@ static void test_screen_buffer(void)
     WCHAR t[MAX_PATH]; char ta[MAX_PATH];
     CHECK(GetConsoleOriginalTitleW(t, MAX_PATH) && wcsstr(t, L"console.exe"));
     CHECK(SetConsoleTitleW(L"Titania test") && GetConsoleTitleW(t, MAX_PATH) == 12 && !wcscmp(t, L"Titania test"));
-    CHECK(GetConsoleTitleA(ta, MAX_PATH) == 12 && !strcmp(ta, "Titania test") && GetConsoleTitleW(t, 5) == 4 && !wcscmp(t, L"Tita"));
+    /* Win11 26100 (kernel32:console:4293,4326): GetConsoleTitleW returns full title length even when truncated. */
+    CHECK(GetConsoleTitleA(ta, MAX_PATH) == 12 && !strcmp(ta, "Titania test") && GetConsoleTitleW(t, 5) == 12 && !wcscmp(t, L"Tita"));
     CHECK(GetConsoleOriginalTitleA(ta, MAX_PATH) && strstr(ta, "console.exe"));
     CHECK(SetConsoleTitleA("ansi title") && GetConsoleTitleW(t, MAX_PATH) == 10);
     SetLastError(0);
@@ -197,8 +200,11 @@ static void test_fonts_display(BOOL tty)
     memset(&fi, 0xcc, sizeof fi);
     CHECK(GetCurrentConsoleFont(out, FALSE, &fi) && fi.nFont == 0 && fi.dwFontSize.X > 0 && fi.dwFontSize.Y > 0);
     if (!tty) CHECK(fi.dwFontSize.X == 8 && fi.dwFontSize.Y == 16);
+    /* Win11 26100 (kernel32:console:3976,3990,4002): GetCurrentConsoleFont(TRUE) returns max window size in cells (dwMaximumWindowSize). */
     CONSOLE_FONT_INFO fm;
-    CHECK(GetCurrentConsoleFont(out, TRUE, &fm) && fm.dwFontSize.X == fi.dwFontSize.X && fm.dwFontSize.Y == fi.dwFontSize.Y);
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    CHECK(GetConsoleScreenBufferInfo(out, &csbi) && GetCurrentConsoleFont(out, TRUE, &fm) &&
+          fm.dwFontSize.X == csbi.dwMaximumWindowSize.X && fm.dwFontSize.Y == csbi.dwMaximumWindowSize.Y);
     COORD c = GetConsoleFontSize(out, 0);
     CHECK(c.X == fi.dwFontSize.X && c.Y == fi.dwFontSize.Y);
     /* Win10 1809+ / Win11 26100 (windows-26100-x86_64.tsv kernel32:console:4129): ignores font index, leaves LastError untouched */
@@ -319,8 +325,9 @@ int main(int argc, char **argv)
     CHECK(WriteConsoleInputW(in, inj, 4, &n) && n == 4);
     WCHAR line[16]; DWORD got = 0;
     CHECK(ReadConsoleW(in, line, 16, &got, NULL) && got == 4 && !memcmp(line, L"hi\r\n", 8));
+    /* Win11 26100 (kernel32:console:1557): WriteConsoleInputW(in, NULL, 1, &n) fails with ERROR_INVALID_ACCESS (12). */
     SetLastError(0);
-    CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_INVALID_ACCESS);
 
     /* ---- CancelSynchronousIo ends a read that waits for the terminal (nothing more is typed): ReadConsoleW,
        ReadConsoleInputW, ReadFile; the console stays usable ---- */

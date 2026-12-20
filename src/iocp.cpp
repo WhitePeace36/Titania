@@ -716,16 +716,27 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
 }
 static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PTR *key, OVERLAPPED_ **ov, DWORD ms)
 {
+    NTSTATUS pst = 0;
+    if (ov) {
+        if (!tt_probe_write_range(ov, sizeof *ov, &pst)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        *ov = NULL;   /* Win11 zeroes *lpOverlapped even on invalid handle / bad out-params */
+    }
+    if (__builtin_expect((bytes && !tt_probe_write_range(bytes, sizeof *bytes, &pst)) ||
+                         (key && !tt_probe_write_range(key, sizeof *key, &pst)), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     DWORD rights = 0;
     tt_object *o = tt_handle_get_ms(h, TT_OBJ_IOCP, &rights);
     if (__builtin_expect(!o || !bytes || !key || !ov, 0)) {
-        if (ov) *ov = NULL;   /* Win11 zeroes *lpOverlapped on invalid handle too */
         tt_set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         iocp_oref_drop(o);
         return FALSE;
     }
     if (__builtin_expect(rights && !(rights & 0x2 /* IO_COMPLETION_MODIFY_STATE */), 0)) {
-        *ov = NULL;
         tt_set_last_error(ERROR_ACCESS_DENIED);
         iocp_oref_drop(o);
         return FALSE;
@@ -734,7 +745,6 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
     iocp_oref_drop(o);
     if (__builtin_expect(r != PR_OK, 0)) {
-        *ov = NULL;
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT);
         return FALSE;
     }
@@ -748,6 +758,13 @@ struct OVERLAPPED_ENTRY_ { ULONG_PTR lpCompletionKey; OVERLAPPED_ *lpOverlapped;
  * WAIT_IO_COMPLETION never came) */
 static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_ENTRY_ *e, ULONG count, ULONG *removed, DWORD ms, BOOL alertable)
 {
+    size_t ebytes = 0;
+    NTSTATUS pst = 0;
+    if (__builtin_expect((removed && !tt_probe_write_range(removed, sizeof *removed, &pst)) ||
+                         (e && count && (__builtin_mul_overflow((size_t)count, sizeof *e, &ebytes) || !tt_probe_write_range(e, ebytes, &pst))), 0)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     DWORD rights = 0;
     tt_object *o = tt_handle_get_ms(h, TT_OBJ_IOCP, &rights);
     if (__builtin_expect(!o || !e || !count || !removed, 0)) {

@@ -4625,6 +4625,28 @@ static uintptr_t extend_free_end(uintptr_t e, uintptr_t top)
     return e;
 }
 /* VirtualQuery's work, the error in *err (no TEB needed, as tt_virtual_alloc) */
+/* Anti-cheat WorkingSet shared/private parity: true for MEM_PRIVATE, COW-privatized pages (r.flags & 64),
+ * or writable MEM_IMAGE pages (PAGE_READWRITE / PAGE_EXECUTE_READWRITE). */
+bool tt_vm_page_is_private(const void *va)
+{
+    bool priv = false;
+    auto look = [&] {
+        region_node *n = region_find(va);
+        if (n) {
+            DWORD type = rget(n->r.type);
+            DWORD bp = rget(n->r.prot) & 0xFFu;
+            uint8_t fl = rget(n->r.flags);
+            priv = (type == MEM_PRIVATE) || ((fl & 64u) != 0) ||
+                   (type == MEM_IMAGE && (bp == 0x04u /* PAGE_READWRITE */ || bp == 0x40u /* PAGE_EXECUTE_READWRITE */));
+        } else {
+            priv = false;
+        }
+        return true;
+    };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    return priv;
+}
+
 SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
     MEMORY_BASIC_INFORMATION *mbi = (MEMORY_BASIC_INFORMATION *)mbi_;

@@ -390,6 +390,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         devpath[2] = '.';
         wpath = devpath.c_str();
     }
+    if (!strncmp(wpath, "\\??\\", 4) && (!strcasecmp(wpath + 4, "CONIN$") || !strcasecmp(wpath + 4, "CONOUT$") || !strcasecmp(wpath + 4, "CON"))) {
+        devpath = std::string("\\\\.\\") + (wpath + 4);
+        wpath = devpath.c_str();
+    }
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
      * name GetFullPathName gives. (Bug: only bare "NUL" was known, so CreateFile("C:\\dir\\nul"), "CON" or "nul:"
      * made host files while GetFullPathName named the device.) */
@@ -397,8 +401,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (int kind = tt_path_device(wpath, dev + 4)) {
         const char *d = dev + 4;
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-        if (!strcasecmp(d, "CON") && disp == TRUNCATE_EXISTING) {
-            /* Win7+/Win8+/Win11 (kernel32:console:1446,1456): CON rejects TRUNCATE_EXISTING */
+        if (!strcasecmp(d, "CON") || !strcasecmp(d, "CONIN$") || !strcasecmp(d, "CONOUT$")) {
+            extern bool tt_console_attached(void);
+            if (!tt_console_attached()) { set_file_err(ERROR_INVALID_HANDLE, (NTSTATUS)0xC0000008); return INVALID_HANDLE_VALUE; }
+        }
+        if (!strcasecmp(d, "CON") && (disp == TRUNCATE_EXISTING || ((acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)) && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA))))) {
+            /* Win7+/Win11: CON rejects TRUNCATE_EXISTING and simultaneous read+write access */
             set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
             return INVALID_HANDLE_VALUE;
         }
@@ -475,7 +483,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {
         const char *dn = wpath + 4;
-        if (!strcasecmp(dn, "CON") && disp == TRUNCATE_EXISTING) {
+        if (!strcasecmp(dn, "CON") || !strcasecmp(dn, "CONIN$") || !strcasecmp(dn, "CONOUT$")) {
+            extern bool tt_console_attached(void);
+            if (!tt_console_attached()) { set_file_err(ERROR_INVALID_HANDLE, (NTSTATUS)0xC0000008); return INVALID_HANDLE_VALUE; }
+        }
+        if (!strcasecmp(dn, "CON") && (disp == TRUNCATE_EXISTING || ((acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)) && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA))))) {
             set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
             return INVALID_HANDLE_VALUE;
         }
@@ -2276,6 +2288,8 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
 {
     static void *s_qif;
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_fsize_via_nt(fn, h, sz);
+    extern int tt_console_raw_kind(HANDLE h);
+    if (tt_console_raw_kind(h)) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st; int r = fstat(fd, &st);
@@ -2535,8 +2549,8 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     if (void *fn = tt_ntdll_hooked(&s_qvi, "NtQueryVolumeInformationFile")) {
         if (!is_console_handle_for_nt_fwd(h)) return get_ftype_via_nt(fn, h);
     }
-    extern int tt_console_buffer_kind(HANDLE h);
-    if (tt_console_buffer_kind(h)) { tt_set_last_error(0); return 2; }   /* console input/screen buffer: FILE_TYPE_CHAR */
+    extern int tt_console_raw_kind(HANDLE h);
+    if (tt_console_raw_kind(h)) { tt_set_last_error(0); return 2; }   /* console input/screen buffer: FILE_TYPE_CHAR */
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
     if (o && o->u.file.disk) return 1;   /* FILE_TYPE_DISK */
@@ -2560,6 +2574,10 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     if (void *fn = tt_ntdll_hooked(&s_ntfb, "NtFlushBuffersFile")) {
         if (!is_console_handle_for_nt_fwd(h)) return flush_via_nt(fn, h);
     }
+    extern int tt_console_kind(HANDLE h);
+    int ck = tt_console_kind(h);
+    if (ck == 'i') { extern BOOL tt_console_flush_input(HANDLE h); return tt_console_flush_input(h); }
+    if (ck == 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern BOOL tt_pipe_flush(tt_object *o);
     if (o && o->u.file.pipe) return tt_pipe_flush(o.get());   /* waits until the other end has read everything */

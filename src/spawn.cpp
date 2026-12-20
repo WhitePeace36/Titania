@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "console_session.h"
 #include "proclist.h"
 #include "display.h"
 #include <errno.h>
@@ -410,6 +411,17 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
             *fd_out = dfd;
             return true;
         }
+        if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
+            o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND) {
+            int cfd = tt_console_obj_export_fd(o);
+            if (cfd < 0) return false;
+            int dfd = export_dup(cfd);
+            close(cfd);
+            if (dfd < 0) { *fd_out = -2; return false; }
+            e->flags = (uint32_t)o->u.custom.kind;
+            *fd_out = dfd;
+            return true;
+        }
         return false;
     default: return false;
     }
@@ -631,6 +643,10 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             fd = -1;
         } else if (e->flags == (uint32_t)TT_KMT_NT_KIND) {
             o = tt_kmt_nt_bundle_import(fd, (uint32_t)e->a);
+            fd = -1;
+        } else if (e->flags == (uint32_t)TT_CSB_KIND || e->flags == (uint32_t)TT_CIB_KIND ||
+                   e->flags == (uint32_t)TT_CONDRV_IN_KIND || e->flags == (uint32_t)TT_CONDRV_OUT_KIND) {
+            o = tt_console_obj_import(e->flags, fd);
             fd = -1;
         }
         break;
@@ -1288,13 +1304,15 @@ int tt_spawn_ctrl_signal(DWORD group, int sig)
     si.si_value.sival_int = TT_CTRL_SIGVAL;
     tt::ScopedLock l(children_lock);
     for (tt_object *c : children) {
-        if (!c->u.process.ctrl_console || (group && c->u.process.ctrl_group != group)) continue;
+        if (group && c->u.process.ctrl_group != group) continue;
+        if (!group && !c->u.process.ctrl_console) continue;
         tt_obj_lock(c);
         bool live = !c->u.process.exited;
         tt_obj_unlock(c);
         if (!live || c->u.process.pidfd < 0) continue;
         matched++;
-        syscall(SYS_pidfd_send_signal, c->u.process.pidfd, sig, &si, 0);
+        if (c->u.process.ctrl_console)
+            syscall(SYS_pidfd_send_signal, c->u.process.pidfd, sig, &si, 0);
     }
     return matched;
 }
@@ -1344,6 +1362,9 @@ struct spawn_opts {
     WORD si_show = 0;
     bool has_desktop = false, has_title = false, has_reserved = false;
     ws si_desktop, si_title, si_reserved;
+    DWORD creation_flags = 0;
+    bool has_pcon = false;
+    int16_t pcon_cols = 0, pcon_rows = 0;
 };
 struct tt_spawn_startup_ext {
     uint32_t magic;        /* 0x54545349 "TTST" */
@@ -1353,6 +1374,8 @@ struct tt_spawn_startup_ext {
     uint32_t desktop_off, desktop_chars;
     uint32_t title_off, title_chars;
     uint32_t reserved_off, reserved_chars;
+    uint32_t console_flags;
+    int16_t  pcon_cols, pcon_rows;
 };
 struct tt_spawn_startup_footer {
     uint32_t ext_off;
@@ -1399,6 +1422,27 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
     if (ext.str_present & 1u) apply_str(pp->DesktopInfo, ext.desktop_off, ext.desktop_chars, true);
     if (ext.str_present & 2u) apply_str(pp->WindowTitle, ext.title_off, ext.title_chars, true);
     if (ext.str_present & 4u) apply_str(pp->ShellInfo, ext.reserved_off, ext.reserved_chars, false);
+}
+
+bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
+{
+    if (!tt_spawn_info) return false;
+    uint32_t sz = tt_spawn_info->size;
+    if (sz > spawn_info_mapped || sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return false;
+    const uint8_t *base = (const uint8_t *)tt_spawn_info;
+    uint32_t foot_off = sz - (uint32_t)sizeof(tt_spawn_startup_footer);
+    tt_spawn_startup_footer foot;
+    memcpy(&foot, base + foot_off, sizeof foot);
+    if (foot.magic != SPAWN_STARTUP_FOOTER) return false;
+    if (foot.ext_off < sizeof(tt_spawn_shared) || foot.ext_off > foot_off ||
+        foot_off - foot.ext_off < sizeof(tt_spawn_startup_ext)) return false;
+    tt_spawn_startup_ext ext;
+    memcpy(&ext, base + foot.ext_off, sizeof ext);
+    if (ext.magic != SPAWN_STARTUP_MAGIC || ext.total_size != foot_off - foot.ext_off) return false;
+    if (flags_out) *flags_out = ext.console_flags;
+    if (pcon_w) *pcon_w = ext.pcon_cols;
+    if (pcon_h) *pcon_h = ext.pcon_rows;
+    return true;
 }
 
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
@@ -1476,7 +1520,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         if (!h || h == INVALID_HANDLE_VALUE) return false;
         tt::Ref o = tt::handle(tt_handle_untag(h), 0);
         if (!o) return false;
-        if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'C') return true;
+        if (o->type == TT_OBJ_CUSTOM &&
+            (o->u.custom.kind == 'C' || o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
+             o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND))
+            return true;
         return o->type == TT_OBJ_FILE && !o->u.file.path && !o->u.file.pipe && o->u.file.fd >= 0 && o->u.file.fd <= 2;
     };
     auto in_inh = [&](uint32_t hv) -> bool {
@@ -1627,9 +1674,27 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
     if (size > 0x70000000u) { close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    extern bool tt_console_attached(void);
+    bool is_cui_child = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
+    bool parent_has_con = tt_console_attached();
+    bool new_con_flag = (opt.creation_flags & 0x10u /* CREATE_NEW_CONSOLE */) != 0;
+    bool no_win_flag = (opt.creation_flags & 0x08000000u /* CREATE_NO_WINDOW */) != 0;
+    uint32_t scon_flags = 0;
+    bool child_no_console = !is_cui_child || opt.detached;
+    if (!child_no_console) {
+        if (opt.has_pcon) {
+            scon_flags = TT_SCON_OWN_CONSOLE | TT_SCON_PSEUDOCONSOLE;
+        } else if (new_con_flag || no_win_flag || !parent_has_con) {
+            scon_flags = TT_SCON_OWN_CONSOLE | ((!new_con_flag && no_win_flag) ? TT_SCON_NO_WINDOW : 0u);
+        } else {
+            scon_flags = TT_SCON_INHERIT_CON;
+        }
+    }
+    opt.ctrl_console = is_cui_child && (scon_flags & TT_SCON_INHERIT_CON) != 0;
+    bool write_startup_ext = opt.has_startup || scon_flags != 0;
     uint32_t st_off = 0, st_d_off = 0, st_t_off = 0, st_r_off = 0, st_foot_off = 0;
     uint32_t st_d_len = 0, st_t_len = 0, st_r_len = 0;
-    if (opt.has_startup) {
+    if (write_startup_ext) {
         st_off = (size + 7) & ~7u;
         uint32_t cur = st_off + (uint32_t)sizeof(tt_spawn_startup_ext);
         if (opt.has_desktop) { st_d_off = cur; st_d_len = (uint32_t)std::min<size_t>(opt.si_desktop.size(), 32766u); cur += (st_d_len + 1u) * 2u; }
@@ -1659,8 +1724,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     sh->ctrl_group = opt.new_group ? 0 : tt_console_ctrl_group();
     sh->parent_pid = (uint32_t)getpid();
     if (opt.attr_ppid) { sh->attr_ppid = opt.attr_ppid; sh->flags |= TT_SPAWN_PARENT_ATTR; }
-    if (opt.new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
-    if (opt.detached) sh->flags |= TT_SPAWN_NO_CONSOLE;   /* CREATE_NO_WINDOW: a console without a window (Windows) */
+    if ((opt.new_group && !new_con_flag) || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
+    if (child_no_console) sh->flags |= TT_SPAWN_NO_CONSOLE;   /* GUI child or DETACHED_PROCESS: no console */
     memcpy(sh->std_inherit, std_inherit, sizeof std_inherit);
     sh->flags |= TT_SPAWN_HAS_STD | (std_explicit ? TT_SPAWN_STD_EXPLICIT : 0u);
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
@@ -1679,7 +1744,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (debugged) sh->flags |= TT_SPAWN_DEBUG | (dbg_only_this ? TT_SPAWN_DEBUG_ONLY_THIS : 0);
     if (tok_size) { memcpy((uint8_t *)sh + tok_off, tok_blob.data(), tok_size); sh->token_off = tok_off; sh->token_size = tok_size; }
     if (imp_cap) { sh->imp_off = imp_off; sh->imp_cap = imp_cap; }
-    if (opt.has_startup) {
+    if (write_startup_ext) {
         tt_spawn_startup_ext ext = {};
         ext.magic = SPAWN_STARTUP_MAGIC;
         ext.total_size = st_foot_off - st_off;
@@ -1692,6 +1757,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         ext.desktop_off = st_d_off; ext.desktop_chars = st_d_len;
         ext.title_off = st_t_off; ext.title_chars = st_t_len;
         ext.reserved_off = st_r_off; ext.reserved_chars = st_r_len;
+        ext.console_flags = scon_flags;
+        ext.pcon_cols = opt.pcon_cols;
+        ext.pcon_rows = opt.pcon_rows;
         memcpy((uint8_t *)sh + st_off, &ext, sizeof ext);
         auto write_ws = [&](uint32_t off, const ws &s, uint32_t len) {
             if (len) memcpy((uint8_t *)sh + off, s.data(), (size_t)len * 2u);
@@ -1977,6 +2045,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                         if (cnt && cnt <= 4096 && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
                             for (SIZE_T k = 0; k < cnt; k++) job_list.push_back(((HANDLE *)al->a[i].value)[k]);
                         }
+                    } else if (al->a[i].attr == 0x20016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */) {
+                        void *hpcon = al->a[i].value;
+                        SHORT cols = 0, rows = 0;
+                        if (hpcon && tt_pseudoconsole_dims(hpcon, &cols, &rows)) {
+                            opt.has_pcon = true;
+                            opt.pcon_cols = cols;
+                            opt.pcon_rows = rows;
+                        }
                     }
                 }
             }
@@ -1987,6 +2063,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_set_last_error(spawn_job_error(vst));
         return FALSE;
     }
+    opt.creation_flags = flags;
     opt.suspended = (flags & 0x4 /* CREATE_SUSPENDED */) != 0;
     opt.new_group = (flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */) != 0;
     opt.no_window_or_detached = (flags & (0x08000000 /* CREATE_NO_WINDOW */ | 0x8 /* DETACHED_PROCESS */)) != 0;

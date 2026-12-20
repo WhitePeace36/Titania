@@ -80,7 +80,7 @@ struct image_view { uint8_t *base; size_t size; };
 std::vector<image_view> image_views;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, DWORD *err)
+void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
 {
     pe_layout l; std::vector<uint8_t> hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
@@ -180,8 +180,9 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
      * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
      * (only image_view_take owns SEC_IMAGE unmapping). */
     if (l.align < 0x1000) {
-        mprotect(base, view_sz, PROT_READ | PROT_WRITE | PROT_EXEC);
-        tt_memory_register_flags(base, view_sz, 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
+        int lp = no_exec ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_WRITE | PROT_EXEC);
+        mprotect(base, view_sz, lp);
+        tt_memory_register_flags(base, view_sz, no_exec ? 0x08 : 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
     } else {
         mprotect(base, view_sz, PROT_READ);
         tt_memory_register_flags(base, view_sz, 0x02, 0x1000000 /* MEM_IMAGE */, base, 8);
@@ -189,6 +190,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         auto apply_slice = [&](size_t s_lo, size_t s_hi, int p) {
             size_t a = std::max(s_lo, v_lo), b = std::min(s_hi, v_hi);
             if (b <= a) return;
+            if (no_exec) p &= ~PROT_EXEC;
             mprotect(base + (a - v_lo), b - a, p ? p : PROT_NONE);
             tt_memory_register_flags(base + (a - v_lo), b - a, win_prot_of(p), 0x1000000, base, 8);
         };
@@ -623,7 +625,8 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
         if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > limit - off))
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
         DWORD err = 0;
-        void *v = map_image_view(fd, addr, off, n, hi_limit, &err);
+        bool no_exec = (sec_prot & 0x11000000u) == 0x11000000u;   /* SEC_IMAGE_NO_EXECUTE */
+        void *v = map_image_view(fd, addr, off, n, hi_limit, no_exec, &err);
         if (!v) return fail(err);
         if (!off) {
             size_t view_sz = (size_t)std::min<uint64_t>(limit - off, ((uint64_t)n + 0xFFF) & ~(uint64_t)0xFFF);

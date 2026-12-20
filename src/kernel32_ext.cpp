@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/filetime.h"
 #include "proclist.h"
 #include "nt_internal.h"
@@ -300,13 +301,12 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
     return TRUE;
 }
 
-/* no list or no room is ERROR_INVALID_PARAMETER (Windows); the console's one process: this one */
+/* no list or no room is ERROR_INVALID_PARAMETER (Windows); returns 0 if no console, else live attached PIDs */
 static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 {
     if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (n > 0x10000000u || !tt_mem_writable(list, sizeof(DWORD))) return set_error_ret(ERROR_NOACCESS, 0);
-    list[0] = (DWORD)getpid();
-    return 1;
+    return tt_console_sess_get_pids(list, n);
 }
 
 /* ------------------------------------------------------------------ links, drives, search path */
@@ -3946,7 +3946,8 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
         struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
         bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
         if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */) {
-            bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */;
+            extern bool tt_vm_page_is_private(const void *va);
+            bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
             e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
         } else e[i].attrs = 0;
     }

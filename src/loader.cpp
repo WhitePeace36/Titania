@@ -8029,6 +8029,7 @@ tt_module *tt_load_exe(const char *unix_path)
     protect_sections(m);
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
+    { extern void tt_console_init_peb(void); tt_console_init_peb(); }
     return m;
 }
 

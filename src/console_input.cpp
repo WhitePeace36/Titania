@@ -11,6 +11,7 @@
  * when the console is in line mode, as on Windows; WriteConsoleInput injects records.
  */
 #include "titania.h"
+#include "console_session.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -74,29 +75,21 @@ void drain_wake()
 /* CONIN$ of a console without a terminal on stdin (redirected stdio: a CI runner, a service, a test harness):
  * conhost's input buffer with no keyboard, fed by WriteConsoleInput. One object for all its handles; a wait on it
  * is satisfied while events are queued (sync.cpp obj_signaled reads cib_events, published under the object lock) */
-constexpr int CIB_KIND = 0x43494231;   /* "CIB1": sync.cpp and console_output.cpp know the value */
-uint32_t cib_events;
-tt_object *cib_live;                    /* the object, once made */
-tt_object *cib_make()
-{
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return nullptr;
-    o->u.custom.data = &cib_events;
-    o->u.custom.kind = CIB_KIND;
-    __atomic_store_n(&cib_live, o, __ATOMIC_RELEASE);
-    return o;
-}
+constexpr int CIB_KIND = TT_CIB_KIND;
+tt_object *cib_cur;
+void cib_destroy(void *p) { tt_console_sess_release((tt_console_sess *)p); }
 /* no terminal on stdin: the input is the queue alone; fd 0 holds the program's data and is never read as keys */
 bool headless() { static const bool h = !isatty(0); return h; }
 /* the queue's length for waits on the input object; qlock held */
 void publish_locked()
 {
-    tt_object *o = __atomic_load_n(&cib_live, __ATOMIC_ACQUIRE);
-    if (!o) return;
-    tt_obj_lock(o);
-    __atomic_store_n(&cib_events, (uint32_t)queue.size(), __ATOMIC_RELEASE);
-    if (!queue.empty()) tt_obj_wake_locked(o);
-    tt_obj_unlock(o);
+    uint32_t cnt = (uint32_t)queue.size();
+    tt_console_sess_set_input_count(cnt);
+    if (cnt && cib_cur) {
+        tt_obj_lock(cib_cur);
+        tt_obj_wake_locked(cib_cur);
+        tt_obj_unlock(cib_cur);
+    }
 }
 
 /* US layout: VK and scan code of a character, and whether Shift produces it */
@@ -268,6 +261,7 @@ void raw_tty_release_locked()
 /* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; called and returns with
  * qlock held, unlocking qlock across blocking poll/read so concurrent WriteConsoleInput wakes us via wake_efd;
  * only the single thread claiming fd0_busy polls/reads fd 0; false: CancelSynchronousIo ended the wait */
+static bool tty_fg(void) { pid_t fg = tcgetpgrp(0); return fg < 0 || fg == getpgrp(); }
 bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 {
     ensure_winch();
@@ -277,7 +271,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     if (!pending.empty()) parse_pending(true);
     bool had = !queue.empty();
     if (had && timeout_ms != 0) return true;
-    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && !headless();
+    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && !headless() && tty_fg();
     bool wait_wfd = !had && timeout_ms != 0 && wfd >= 0;
     if (!poll_fd0 && !wait_wfd) return true;
     if (poll_fd0) fd0_busy = true;
@@ -438,7 +432,7 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
     if (!input_handle(h)) return FALSE;
     tt::ScopedLock l(qlock);
     queue.clear(); pending.clear();
-    if (!headless()) tcflush(0, TCIFLUSH);
+    if (!headless() && tty_fg()) tcflush(0, TCIFLUSH);
     publish_locked();
     signal_wake();
     return TRUE;
@@ -486,8 +480,9 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
         if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         *done = 0;
     }
+    if (n && !b) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
     if (!input_handle(h)) return FALSE;
-    if ((!b && n) || !done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::vector<INPUT_RECORD_> in;
     if (n) in.assign(b, b + n);
@@ -498,6 +493,8 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
             INPUT_RECORD_ r = in[i];
             if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
             if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
+            else if (n == 1 && r.EventType == MOUSE_EVENT && !queue.empty() && queue.back().EventType == MOUSE_EVENT)
+                queue.back() = r;   /* conhost coalesces a single written mouse event onto an adjacent queued mouse event */
             else queue.push_back(r);
         }
         if (n) { publish_locked(); signal_wake(); }
@@ -505,6 +502,7 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
     *done = n;
     return TRUE;
 }
+BOOL tt_console_flush_input(HANDLE h) { return tt_FlushConsoleInputBuffer(h); }
 static WINAPI BOOL tt_WriteConsoleInputW(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, false); }
 static WINAPI BOOL tt_WriteConsoleInputA(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, true); }
 static WINAPI BOOL tt_GetNumberOfConsoleMouseButtons(DWORD *n) { if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *n = 3; return TRUE; }
@@ -556,7 +554,9 @@ bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got)
 bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != CIB_KIND) return false;
+    if (!o || (o->u.custom.kind != CIB_KIND && o->u.custom.kind != TT_CONDRV_IN_KIND)) return false;
+    extern bool tt_console_attached(void);
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
     *ok = FALSE;
     if (nread) *nread = 0;
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
@@ -596,16 +596,47 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     *ok = TRUE;
     return true;
 }
+void tt_console_input_clear(void)
+{
+    tt_object *old = nullptr;
+    {
+        tt::ScopedLock l(qlock);
+        queue.clear();
+        pending.clear();
+        old = cib_cur;
+        cib_cur = nullptr;
+        publish_locked();
+    }
+    if (old) tt_object_release(old);
+}
 /* file.cpp CreateFile("CONIN$"): the input object of a console without a terminal on stdin; NULL: open the terminal */
 HANDLE tt_console_open_conin(void)
 {
     extern bool tt_console_attached(void);   /* kernel32.cpp */
     if (!headless() || !tt_console_attached()) return nullptr;
-    static tt_object *const cib = cib_make();
-    if (!cib) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    __atomic_add_fetch(&cib->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE h = tt_handle_alloc(cib);
-    if (!h) { tt_object_release(cib); tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES); return INVALID_HANDLE_VALUE; }
+    tt_console_sess *s = tt_console_sess_current();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    tt_object *o = nullptr, *old = nullptr;
+    {
+        tt::ScopedLock l(qlock);
+        if (cib_cur && cib_cur->u.custom.data == s) {
+            o = cib_cur;
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            tt_console_sess_release(s);
+        } else {
+            o = tt_object_new(TT_OBJ_CUSTOM);
+            if (!o) { tt_console_sess_release(s); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            o->u.custom.kind = CIB_KIND;
+            o->u.custom.data = s;
+            o->u.custom.destroy = cib_destroy;
+            old = cib_cur;
+            cib_cur = o;
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* cib_cur holds 1 ref, handle gets 1 ref */
+        }
+    }
+    if (old) tt_object_release(old);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES); return INVALID_HANDLE_VALUE; }
     return h;
 }
 

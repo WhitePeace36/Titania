@@ -324,7 +324,12 @@ ns *ns_open(const std::string &base, bool create)
                 if (!ns_current(n)) { nss[i] = nss.back(); nss.pop_back(); break; }
             }
             if (!existing) {
-                ns *n = new ns{ base, fd, (ns_page *)m, 1, {}, {}, {}, {} };
+                ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {}, {} };
+                if (!n) {
+                    munmap(m, sizeof(ns_page));
+                    close(fd);
+                    return NULL;
+                }
                 pthread_mutex_init(&n->lock, nullptr);
                 nss.push_back(n);
                 return n;
@@ -3486,8 +3491,18 @@ BOOL tt_pipe_flush(tt_object *o)
 
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
+    DWORD mv = 0;
+    if (mode) {
+        if (!tt_mem_readable(mode, sizeof *mode)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        mv = *mode;
+    }
+    if ((max_coll && !tt_mem_readable(max_coll, sizeof *max_coll)) ||
+        (timeout && !tt_mem_readable(timeout, sizeof *timeout))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     /* Windows validates the mode before it looks at the handle, and with nothing to set it does no call at all */
-    if (mode && (*mode & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (mode && (mv & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!mode && !max_coll && !timeout) return TRUE;
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3498,9 +3513,9 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
         /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
          * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
         if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
-        if ((*mode & 2) && !p->message) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* message reads need a message pipe */
-        p->read_mode = *mode & 2;
-        p->nowait = *mode & 1;
+        if ((mv & 2) && !p->message) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* message reads need a message pipe */
+        p->read_mode = mv & 2;
+        p->nowait = mv & 1;
     }
     return TRUE;
 }
@@ -3530,6 +3545,13 @@ static DWORD anon_pipe_size(tt_object *o)
 }
 static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, DWORD *in_size, DWORD *max_inst)
 {
+    if ((flags && !tt_mem_writable(flags, sizeof *flags)) ||
+        (out_size && !tt_mem_writable(out_size, sizeof *out_size)) ||
+        (in_size && !tt_mem_writable(in_size, sizeof *in_size)) ||
+        (max_inst && !tt_mem_writable(max_inst, sizeof *max_inst))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
@@ -3622,6 +3644,7 @@ static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return
 static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, false); }
 static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id)
 {
+    if (id && !tt_mem_writable(id, sizeof *id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     ULONG pid;
     if (!pipe_pid(h, &pid, true)) return FALSE;
     if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3631,6 +3654,7 @@ static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id)
 /* no buffer: the server function fails with ERROR_INSUFFICIENT_BUFFER, the client function faults (both as Windows) */
 static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
 {
+    if (id && !tt_mem_writable(id, sizeof *id)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     ULONG pid;
     if (!pipe_pid(h, &pid, false)) return FALSE;
     if (!id) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

@@ -160,7 +160,7 @@ void publish(int i)   /* xi.lock held */
 /* xi.lock held: the listeners take their own locks inside it, so no caller of tt_joy_* holds one (src/joystick.h) */
 void notify(Pad &p, int type, int code, int v) { for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v); }
 
-UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000 + (UINT64)t.tv_nsec / 1000000; }
+UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000u + (uint32_t)t.tv_nsec / 1000000u; }
 
 /* ------------------------------------------------------------------ mapping */
 

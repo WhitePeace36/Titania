@@ -54,8 +54,20 @@ static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
 }
 static CDECL int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l(a, b, NULL); }
 static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l(a, b, n, NULL); }
-static CDECL char *tt_strcpy(char *d, const char *s) { return strcpy(d, s); }
-static CDECL char *tt_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strcpy(char *d, const char *s)
+{
+    char *r = d;
+    while ((*d++ = *s++) != '\0') {}
+    return r;
+}
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strncpy(char *d, const char *s, size_t n)
+{
+    char *r = d;
+    size_t i = 0;
+    for (; i < n && s[i]; i++) d[i] = s[i];
+    for (; i < n; i++) d[i] = '\0';
+    return r;
+}
 static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
 static CDECL char *tt_strncat(char *d, const char *s, size_t n) { return strncat(d, s, n); }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strchr(const char *s, int c)
@@ -67,7 +79,16 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
         if (!b) return nullptr;
     }
 }
-static CDECL char *tt_strrchr(const char *s, int c) { return ((char*)strrchr(s, c)); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strrchr(const char *s, int c)
+{
+    unsigned char ch = (unsigned char)c;
+    const char *last = nullptr;
+    for (;; s++) {
+        unsigned char b = (unsigned char)*s;
+        if (b == ch) last = s;
+        if (!b) return (char *)last;
+    }
+}
 static CDECL char *tt_strstr(const char *s, const char *n) { return ((char*)strstr(s, n)); }
 static CDECL char *tt_strpbrk(const char *s, const char *a) { return ((char*)strpbrk(s, a)); }
 static CDECL size_t tt_strspn(const char *s, const char *a) { return strspn(s, a); }

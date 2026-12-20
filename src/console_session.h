@@ -1,0 +1,72 @@
+#pragma once
+#include "titania.h"
+#include <stdint.h>
+
+/* Shared-memory console session + ConDrv custom object kinds.
+ * Shared via memfd across inherited CUI children, AttachConsole(pid), and DuplicateHandle. */
+static constexpr int TT_CSB_KIND        = 0x43534231;   /* "CSB1": screen buffer */
+static constexpr int TT_CIB_KIND        = 0x43494231;   /* "CIB1": console input buffer */
+static constexpr int TT_CONDRV_IN_KIND  = 0x43444931;   /* "CDI1": \Device\ConDrv\Input */
+static constexpr int TT_CONDRV_OUT_KIND = 0x43444F31;   /* "CDO1": \Device\ConDrv\Output */
+static constexpr int TT_CONDRV_SRV_KIND = 0x43445331;   /* "CDS1": \Device\ConDrv\Server */
+
+static constexpr uint32_t TT_CONSOLE_SHM_MAGIC = 0x434F4E53u; /* "CONS" */
+static constexpr size_t TT_CONSOLE_SHM_CELLS   = 65536u;
+static constexpr size_t TT_CONSOLE_SHM_MAXPIDS = 64u;
+
+struct tt_console_cell { WCHAR ch; WORD attr; };
+static_assert(sizeof(tt_console_cell) == 4, "console cell");
+
+struct tt_console_shm {
+    uint32_t magic;
+    uint32_t orphaned;         /* atomic: 1 once owner allocates a new console (old handles signaled) */
+    uint32_t input_count;      /* atomic: queued input events on this console */
+    uint32_t has_window;       /* 1 unless CREATE_NO_WINDOW */
+    int32_t  w, h;             /* primary screen buffer dimensions */
+    int32_t  cx, cy;           /* primary cursor position */
+    int32_t  top;              /* primary scroll ring top */
+    int16_t  win_l, win_t, win_r, win_b;
+    uint16_t attr, popup;
+    uint32_t out_mode, in_mode;
+    uint32_t colors[16];
+    uint32_t pids[TT_CONSOLE_SHM_MAXPIDS];
+    tt_console_cell cells[TT_CONSOLE_SHM_CELLS];
+};
+
+struct tt_console_sess {
+    int fd;
+    tt_console_shm *shm;
+    int refs;
+};
+
+/* Session lifecycle & accessors (implemented in console_output.cpp) */
+tt_console_sess *tt_console_sess_current(void);           /* returns ref'd current session (creates if attached) */
+void tt_console_sess_release(tt_console_sess *s);
+int tt_console_current_shm_fd(void);                      /* dup'd fd of current session, or -1 if not attached */
+bool tt_console_sess_attach_fd(int fd);                   /* adopts fd (takes ownership), joins pids[], binds primary_buf */
+void tt_console_sess_alloc_new(int w, int h, bool has_window);
+void tt_console_sess_detach(void);
+void tt_console_sess_set_input_count(uint32_t n);
+DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n);
+bool tt_console_sess_has_window(void);
+
+/* ConDrv + cross-process handle export/import (implemented in console_output.cpp) */
+HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access);
+int tt_console_obj_export_fd(const tt_object *o);         /* dup'd shm fd or -1 */
+tt_object *tt_console_obj_import(uint32_t kind, int fd);  /* takes ownership of fd */
+int tt_console_raw_kind(HANDLE h);                        /* 'i'/'o' even when detached (GetFileType) */
+bool tt_console_is_any_handle(HANDLE h);                  /* true for CIB/CSB/CONDRV_* or tty */
+extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o);
+
+/* Helpers in console_input.cpp / kernel32.cpp / kernel32_more.cpp / hbroker.cpp / spawn.cpp */
+void tt_console_input_clear(void);
+void tt_ctrl_handlers_reset(void);
+int tt_hbroker_console_fd(pid_t pid, DWORD *err_out);
+bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h);
+bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows);
+
+/* tt_spawn_console_info flags */
+static constexpr uint32_t TT_SCON_NO_WINDOW      = 1u;
+static constexpr uint32_t TT_SCON_OWN_CONSOLE    = 2u;
+static constexpr uint32_t TT_SCON_INHERIT_CON    = 4u;
+static constexpr uint32_t TT_SCON_PSEUDOCONSOLE  = 8u;

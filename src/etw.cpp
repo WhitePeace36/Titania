@@ -405,13 +405,12 @@ pthread_mutex_t etw_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t etw_cb_done = PTHREAD_COND_INITIALIZER;
 pthread_cond_t etw_trace_cv = PTHREAD_COND_INITIALIZER;
 
-constexpr size_t MAX_CB_DEPTH = 32;
-struct ActiveCbStack {
-    uint32_t slots[MAX_CB_DEPTH];
-    uint32_t tags[MAX_CB_DEPTH];
-    size_t depth;
+struct ActiveCbFrame {
+    uint32_t slot;
+    uint32_t tag;
+    ActiveCbFrame *prev;
 };
-__thread ActiveCbStack tls_active_cbs;
+__thread ActiveCbFrame *tls_active_cb_head;
 
 struct ActiveClassicCb {
     bool active;
@@ -424,8 +423,8 @@ __thread ActiveClassicCb tls_classic_cb;
 static uint32_t self_cb_count_on_slot(uint32_t idx, uint32_t tag)
 {
     uint32_t n = 0;
-    for (size_t i = 0; i < tls_active_cbs.depth; i++)
-        if (tls_active_cbs.slots[i] == idx && tls_active_cbs.tags[i] == tag) n++;
+    for (ActiveCbFrame *f = tls_active_cb_head; f; f = f->prev)
+        if (f->slot == idx && f->tag == tag) n++;
     return n;
 }
 
@@ -615,13 +614,8 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             p.cb_active++;
         }
 
-        bool pushed = false;
-        if (tls_active_cbs.depth < MAX_CB_DEPTH) {
-            tls_active_cbs.slots[tls_active_cbs.depth] = c.slot_idx;
-            tls_active_cbs.tags[tls_active_cbs.depth] = c.slot_tag;
-            tls_active_cbs.depth++;
-            pushed = true;
-        }
+        ActiveCbFrame cb_frame{ c.slot_idx, c.slot_tag, tls_active_cb_head };
+        tls_active_cb_head = &cb_frame;
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;
@@ -648,7 +642,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             tls_classic_cb = prev_classic;
         }
 
-        if (pushed) tls_active_cbs.depth--;
+        tls_active_cb_head = cb_frame.prev;
 
         {
             tt::ScopedLock lock(etw_lock);

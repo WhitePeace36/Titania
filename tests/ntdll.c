@@ -2311,6 +2311,19 @@ static DWORD WINAPI chkstk_near_limit_worker(void *arg)
     RtlCaptureContext(&chkstk_so_ctx);
     chkstk_so_target = chkstk_so_recover;
     uintptr_t limit = (uintptr_t)((NT_TIB *)NtCurrentTeb())->StackLimit;
+#ifdef _WIN64
+    /* On a Windows-layout growable VM stack (DeallocationStack well below initial StackLimit), grow the
+     * guard down to the overflow threshold first so a 0x2000 probe from StackLimit+delta triggers overflow. */
+    uintptr_t dealloc = *(uintptr_t *)((char *)NtCurrentTeb() + 0x1478 /* DeallocationStack */);
+    if (dealloc && limit > dealloc + 0x10000) {
+        while (limit > dealloc + 0x9000) {
+            uintptr_t prev = limit;
+            (void)*(volatile char *)(limit - 0x1000);
+            limit = (uintptr_t)((NT_TIB *)NtCurrentTeb())->StackLimit;
+            if (limit >= prev) break;
+        }
+    }
+#endif
     uintptr_t near_sp = limit + delta;
 #ifdef _WIN64
     void *fn = (void *)GetProcAddress(nt, "__chkstk");

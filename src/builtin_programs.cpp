@@ -153,8 +153,9 @@ const KernelStub kernel_stubs[] = {
 };
 /* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
 const char *const driver_stubs[] = {
-    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "cng.sys", "disk.sys", "dxgkrnl.sys",
-    "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mountmgr.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
+    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "CLASSPNP.SYS", "cng.sys", "condrv.sys",
+    "disk.sys", "dxgkrnl.sys", "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "ksecdd.sys", "mountmgr.sys",
+    "mouhid.sys", "msfs.sys", "mup.sys", "ndis.sys", "npfs.sys", "nsiproxy.sys", "ntfs.sys",
     "null.sys", "partmgr.sys", "pci.sys", "serial.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
 };
 /* the builtin programs Windows links as console (CUI) programs: CreateProcess hands a CUI child the parent's console

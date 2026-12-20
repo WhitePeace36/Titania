@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/guid.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "ntdll_alpc_internal.h"
@@ -2128,14 +2129,9 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
         const char *fn = e->d_name;
         size_t flen = strlen(fn);
         if (flen < 38 || fn[flen - 37] != '-') continue;   /* <Name>-<8-4-4-4-12> */
-        unsigned d1 = 0, d2 = 0, d3 = 0, b[8] = {};
-        char trail = 0;
-        if (sscanf(fn + flen - 36, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%c",
-                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &trail) != 11)
-            continue;
         struct G_ { DWORD d1; WORD d2, d3; BYTE d4[8]; } g{};
-        g.d1 = (DWORD)d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
-        for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)b[i];
+        if (!tt_guid_parse_a(fn + flen - 36, 36, &g, TT_GUID_BARE_ONLY))
+            continue;
 
         size_t nlen = flen - 37;
         WCHAR *wn = tt_u2w(fn, (int)nlen);

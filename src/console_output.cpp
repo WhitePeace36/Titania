@@ -14,17 +14,25 @@
  *    shows one on the terminal's alternate screen and switches back.
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/str_conv.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <new>
 #include <string>
 #include <vector>
+
+extern bool tt_console_attached(void);   /* kernel32.cpp */
 
 extern int tt_console_tty_kind(HANDLE h);   /* kernel32.cpp: 'o' for a terminal output handle */
 extern void tt_console_input_unread(const char *bytes, size_t n);   /* console_input.cpp */
@@ -40,14 +48,14 @@ static_assert(sizeof(CSBI_) == 22 && sizeof(CSBIEX_) == 96 && sizeof(CHAR_INFO_)
 struct CURSOR_INFO_ { DWORD dwSize; BOOL bVisible; };
 
 constexpr DWORD ENABLE_PROCESSED_OUTPUT = 1, ENABLE_WRAP_AT_EOL_OUTPUT = 2;
-constexpr int CSB_KIND = 0x43534231;   /* "CSB1": TT_OBJ_CUSTOM kind of a screen buffer */
+constexpr int CSB_KIND = TT_CSB_KIND;
 const DWORD default_colors[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
                                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff };
 
 constexpr size_t MAX_CONSOLE_CELLS = 4u * 1024u * 1024u;
 constexpr size_t MAX_ANSI_CONVERT = 16u * 1024u * 1024u;
 
-struct Cell { WCHAR ch; WORD attr; };
+using Cell = tt_console_cell;
 struct Buffer {
     int w = 80, h = 25;
     Cell *cells = nullptr;   /* rows in a ring starting at row `top`: scrolling moves no memory */
@@ -61,18 +69,32 @@ struct Buffer {
     DWORD colors[16];
     int fd = -1;        /* the terminal it is drawn on while active */
     bool primary = false;
+    bool shm_backed = false;
+    tt_console_sess *sess = nullptr;
     int refs = 1;       /* handle references under console lock */
-    ~Buffer() { free(cells); }
+    ~Buffer()
+    {
+        if (!shm_backed) free(cells);
+        tt_console_sess_release(sess);
+    }
     bool resize(int nw, int nh)
     {
-        if (nw <= 0 || nh <= 0) return false;
+        if (nw <= 0 || nh <= 0 || (uint64_t)nw * (uint64_t)nh > MAX_CONSOLE_CELLS) return false;
         size_t total = (size_t)nw * (size_t)nh;
-        if (total > MAX_CONSOLE_CELLS) return false;
         Cell *n = (Cell *)malloc(total * sizeof(Cell));
         if (!n) return false;
         for (size_t i = 0; i < total; i++) n[i] = Cell{ ' ', attr };
         for (int y = 0; y < h && y < nh; y++) for (int x = 0; x < w && x < nw; x++) n[(size_t)y * nw + x] = at(x, y);
-        free(cells); cells = n; w = nw; h = nh; top = 0;
+        if (shm_backed && sess && sess->shm && total <= TT_CONSOLE_SHM_CELLS) {
+            memcpy(sess->shm->cells, n, total * sizeof(Cell));
+            free(n);
+            cells = sess->shm->cells;
+        } else {
+            if (!shm_backed) free(cells);
+            cells = n;
+            shm_backed = false;
+        }
+        w = nw; h = nh; top = 0;
         if (cx >= w) cx = w - 1;
         if (cy >= h) cy = h - 1;
         window = { 0, 0, (short)(w - 1), (short)(h - 1) };
@@ -86,7 +108,133 @@ pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void console_lock_region(void) { tt_mutex_region(&lock); }
 Buffer *primary_buf;
 Buffer *active;
+pthread_mutex_t sess_cnt_lock = PTHREAD_MUTEX_INITIALIZER;   /* strict leaf lock: guards g_sess pointer for tt_console_sess_set_input_count (lock < qlock < sess_cnt_lock) */
+tt_console_sess *g_sess;
+tt_console_sess *g_last_freed_sess;
 WCHAR title[1024], original_title[1024];
+
+static void sess_add_pid(tt_console_shm *shm, uint32_t pid)
+{
+    if (!shm || !pid) return;
+    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++)
+        if (__atomic_load_n(&shm->pids[i], __ATOMIC_ACQUIRE) == pid) return;
+    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+        uint32_t cur = __atomic_load_n(&shm->pids[i], __ATOMIC_ACQUIRE);
+        if (cur == 0 || (cur != pid && kill((pid_t)cur, 0) != 0 && errno == ESRCH)) {
+            if (__atomic_compare_exchange_n(&shm->pids[i], &cur, pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return;
+        }
+    }
+}
+static void sess_remove_pid(tt_console_shm *shm, uint32_t pid)
+{
+    if (!shm || !pid) return;
+    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+        uint32_t cur = __atomic_load_n(&shm->pids[i], __ATOMIC_ACQUIRE);
+        if (cur == pid) __atomic_compare_exchange_n(&shm->pids[i], &cur, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+}
+static tt_console_sess *sess_ref(tt_console_sess *s)
+{
+    if (s) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+    return s;
+}
+static tt_console_sess *sess_from_fd(int fd)
+{
+    if (fd < 0) return nullptr;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_console_shm)) {
+        close(fd);
+        return nullptr;
+    }
+    void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return nullptr; }
+    auto *shm = (tt_console_shm *)m;
+    if (shm->magic != TT_CONSOLE_SHM_MAGIC) { munmap(m, sizeof(tt_console_shm)); close(fd); return nullptr; }
+    auto *s = new (std::nothrow) tt_console_sess{ fd, shm, 1 };
+    if (!s) { munmap(m, sizeof(tt_console_shm)); close(fd); return nullptr; }
+    return s;
+}
+static tt_console_sess *sess_create_new(int w, int h, bool has_window)
+{
+    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > TT_CONSOLE_SHM_CELLS) { w = 80; h = 25; }
+    int fd = (int)syscall(SYS_memfd_create, "titania-con", 1u /* MFD_CLOEXEC */);
+    if (fd < 0) return nullptr;
+    if (ftruncate(fd, (off_t)sizeof(tt_console_shm)) < 0) { close(fd); return nullptr; }
+    void *m = mmap(nullptr, sizeof(tt_console_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { close(fd); return nullptr; }
+    auto *shm = (tt_console_shm *)m;
+    shm->magic = TT_CONSOLE_SHM_MAGIC;
+    shm->orphaned = 0;
+    shm->input_count = 0;
+    shm->has_window = has_window ? 1u : 0u;
+    shm->w = w; shm->h = h;
+    shm->cx = 0; shm->cy = 0; shm->top = 0;
+    shm->win_l = 0; shm->win_t = 0; shm->win_r = (int16_t)(w - 1); shm->win_b = (int16_t)(h - 1);
+    shm->attr = 0x07; shm->popup = 0xF5;
+    shm->out_mode = 0x7; shm->in_mode = 0x1F7;
+    memcpy(shm->colors, default_colors, sizeof shm->colors);
+    size_t total = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < total; i++) shm->cells[i] = Cell{ ' ', 0x07 };
+    sess_add_pid(shm, (uint32_t)getpid());
+    auto *s = new (std::nothrow) tt_console_sess{ fd, shm, 1 };
+    if (!s) { munmap(m, sizeof(tt_console_shm)); close(fd); return nullptr; }
+    return s;
+}
+static void shm_pull(Buffer *b)
+{
+    if (!b || !b->primary || !b->sess || !b->sess->shm) return;
+    tt_console_shm *shm = b->sess->shm;
+    int sw = __atomic_load_n(&shm->w, __ATOMIC_ACQUIRE);
+    int sh = __atomic_load_n(&shm->h, __ATOMIC_ACQUIRE);
+    if (sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= TT_CONSOLE_SHM_CELLS) {
+        if (!b->shm_backed) { free(b->cells); b->shm_backed = true; }
+        b->cells = shm->cells;
+        b->w = sw; b->h = sh;
+        b->top = shm->top % b->h;
+        if (b->top < 0) b->top = 0;
+        b->cx = shm->cx; if (b->cx < 0) b->cx = 0; if (b->cx >= b->w) b->cx = b->w - 1;
+        b->cy = shm->cy; if (b->cy < 0) b->cy = 0; if (b->cy >= b->h) b->cy = b->h - 1;
+        b->window = { shm->win_l, shm->win_t, shm->win_r, shm->win_b };
+        b->attr = shm->attr;
+        b->popup = shm->popup;
+        b->mode = shm->out_mode;
+        memcpy(b->colors, shm->colors, sizeof b->colors);
+    }
+}
+static void shm_push(Buffer *b)
+{
+    if (!b || !b->primary || !b->sess || !b->sess->shm) return;
+    tt_console_shm *shm = b->sess->shm;
+    if (b->shm_backed) {
+        shm->w = b->w; shm->h = b->h;
+        shm->top = b->top;
+        shm->cx = b->cx; shm->cy = b->cy;
+        shm->win_l = b->window.Left; shm->win_t = b->window.Top;
+        shm->win_r = b->window.Right; shm->win_b = b->window.Bottom;
+        shm->attr = b->attr;
+        shm->popup = b->popup;
+        shm->out_mode = b->mode;
+        memcpy(shm->colors, b->colors, sizeof shm->colors);
+    }
+}
+static tt_console_sess *ensure_sess_locked(int def_w = 80, int def_h = 25)
+{
+    if (!g_sess) {
+        uint32_t sflags = 0;
+        int pw = 0, ph = 0;
+        bool has_sinfo = tt_spawn_console_info(&sflags, &pw, &ph);
+        if (has_sinfo && (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 && ph > 0) {
+            def_w = pw; def_h = ph;
+        }
+        bool has_win = !(has_sinfo && (sflags & TT_SCON_NO_WINDOW));
+        tt_console_sess *ns = sess_create_new(def_w, def_h, has_win);
+        pthread_mutex_lock(&sess_cnt_lock);
+        g_sess = ns;
+        pthread_mutex_unlock(&sess_cnt_lock);
+    }
+    return g_sess;
+}
 
 /* ---- terminal output ---- */
 /* SGR for a Windows attribute (BGR color bits -> ANSI RGB) */
@@ -166,6 +314,8 @@ void draw_all(Buffer *b)
 bool query_cursor(int fd, int *x, int *y)
 {
     if (!isatty(0) || !isatty(fd)) return false;
+    pid_t fg = tcgetpgrp(0);
+    if (fg >= 0 && fg != getpgrp()) return false;
     struct termios old, raw;
     if (tcgetattr(0, &old)) return false;
     raw = old;
@@ -214,7 +364,7 @@ bool query_cursor(int fd, int *x, int *y)
 
 Buffer *new_buffer(int w, int h)
 {
-    if (w <= 0 || h <= 0 || (size_t)w * (size_t)h > MAX_CONSOLE_CELLS) { w = 80; h = 25; }
+    if (w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > MAX_CONSOLE_CELLS) { w = 80; h = 25; }
     size_t total = (size_t)w * (size_t)h;
     Buffer *b = new (std::nothrow) Buffer;
     if (!b) return nullptr;
@@ -232,23 +382,62 @@ Buffer *primary(int fd)
     if (!primary_buf) {
         struct winsize ws = {};
         int w = 80, h = 25;
-        if (!ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && (size_t)ws.ws_col * (size_t)ws.ws_row <= MAX_CONSOLE_CELLS) { w = ws.ws_col; h = ws.ws_row; }
-        primary_buf = new_buffer(w, h);
-        if (!primary_buf) return nullptr;
-        primary_buf->primary = true;
-        primary_buf->fd = fd;
+        uint32_t sflags = 0; int pw = 0, ph = 0;
+        if (tt_spawn_console_info(&sflags, &pw, &ph) && (sflags & TT_SCON_PSEUDOCONSOLE) && pw > 0 && ph > 0) {
+            w = pw; h = ph;
+        } else if (fd >= 0 && !ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && (uint64_t)ws.ws_col * (uint64_t)ws.ws_row <= MAX_CONSOLE_CELLS) {
+            w = ws.ws_col; h = ws.ws_row;
+        }
+        tt_console_sess *s = ensure_sess_locked(w, h);
+        int sw = (s && s->shm) ? __atomic_load_n(&s->shm->w, __ATOMIC_ACQUIRE) : 0;
+        int sh = (s && s->shm) ? __atomic_load_n(&s->shm->h, __ATOMIC_ACQUIRE) : 0;
+        if (s && s->shm && sw > 0 && sh > 0 && (uint64_t)sw * (uint64_t)sh <= TT_CONSOLE_SHM_CELLS) {
+            primary_buf = new (std::nothrow) Buffer;
+            if (!primary_buf) return nullptr;
+            primary_buf->primary = true;
+            primary_buf->shm_backed = true;
+            primary_buf->sess = sess_ref(s);
+            primary_buf->cells = s->shm->cells;
+            primary_buf->w = 80; primary_buf->h = 25;
+            shm_pull(primary_buf);
+        } else {
+            primary_buf = new_buffer(w, h);
+            if (!primary_buf) return nullptr;
+            primary_buf->primary = true;
+            primary_buf->sess = sess_ref(s);
+        }
+        primary_buf->fd = (fd >= 0 && isatty(fd)) ? fd : -1;
         int x, y;
-        if (query_cursor(fd, &x, &y)) { primary_buf->cx = x < w ? x : w - 1; primary_buf->cy = y < h ? y : h - 1; }
+        if (primary_buf->fd >= 0 && query_cursor(primary_buf->fd, &x, &y)) {
+            primary_buf->cx = x < primary_buf->w ? x : primary_buf->w - 1;
+            primary_buf->cy = y < primary_buf->h ? y : primary_buf->h - 1;
+            shm_push(primary_buf);
+        }
         if (!active) active = primary_buf;
+    } else {
+        shm_pull(primary_buf);
     }
     return primary_buf;
 }
 
-/* the buffer of a handle: an off-screen buffer object or the terminal's */
+/* the buffer of a handle: an off-screen buffer object, ConDrv\Output, or the terminal's */
 Buffer *buffer_of(HANDLE h)
 {
+    if (!tt_console_attached()) return nullptr;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (o && o->u.custom.kind == CSB_KIND) return (Buffer *)o->u.custom.data;
+    if (o) {
+        if (o->u.custom.kind == CSB_KIND) {
+            Buffer *b = (Buffer *)o->u.custom.data;
+            if (b && b->primary) shm_pull(b);
+            return b;
+        }
+        if (o->u.custom.kind == TT_CONDRV_OUT_KIND) {
+            Buffer *b = active ? active : primary(isatty(1) ? 1 : -1);
+            if (b && b->primary) shm_pull(b);
+            return b;
+        }
+        return nullptr;
+    }
     if (tt_console_tty_kind(h) != 'o') return nullptr;
     HANDLE s = h;
     if (h == (HANDLE)(LONG_PTR)-11) s = tt_std_handle(1); else if (h == (HANDLE)(LONG_PTR)-12) s = tt_std_handle(2);
@@ -274,18 +463,18 @@ void newline(Buffer *b) { b->cx = 0; if (++b->cy >= b->h) { b->cy = b->h - 1; sc
 void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, int *y1)
 {
     bool processed = b->mode & ENABLE_PROCESSED_OUTPUT, wrap = b->mode & ENABLE_WRAP_AT_EOL_OUTPUT;
-    int top_scrolls = 0;
+    int top_scrolls = 0, start_x = b->cx;
     for (size_t i = 0; i < n; i++) {
         WCHAR c = s[i];
-        if (c == 0x1B && (b->mode & 4) && i + 1 < n) {   /* VT sequence: CSI ... final, OSC ... BEL/ST, ESC x */
+        if (processed && c == 0x1B && (b->mode & 4) && i + 1 < n) {   /* VT sequence: CSI ... final, OSC ... BEL/ST, ESC x */
             if (s[i + 1] == '[') { i += 2; while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++; continue; }
             if (s[i + 1] == ']') { i += 2; while (i < n && s[i] != 7 && !(s[i] == 0x1B && i + 1 < n && s[i + 1] == '\\')) i++; if (i < n && s[i] == 0x1B) i++; continue; }
             i++;
             continue;
         }
         if (processed) {
-            if (c == '\r') { b->cx = 0; continue; }
-            if (c == '\n') { int was = b->cy; newline(b); if (b->cy == was) top_scrolls++; continue; }
+            if (c == '\r') { b->cx = 0; start_x = 0; continue; }
+            if (c == '\n') { int was = b->cy; newline(b); start_x = 0; if (b->cy == was) top_scrolls++; continue; }
             if (c == '\b') { if (b->cx > 0) b->cx--; continue; }
             if (c == '\t') { int to = (b->cx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1; while (b->cx < to) { b->at(b->cx, b->cy) = Cell{ ' ', b->attr }; b->cx++; } continue; }
             if (c == 7) continue;
@@ -293,9 +482,9 @@ void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, in
         b->at(b->cx, b->cy) = Cell{ c, b->attr };
         if (*y0 > b->cy || (*y0 == b->cy && *x0 > b->cx)) { *x0 = b->cx; *y0 = b->cy; }
         if (*y1 < b->cy || (*y1 == b->cy && *x1 < b->cx)) { *x1 = b->cx; *y1 = b->cy; }
-        /* the last column: with wrapping the cursor moves to the next line at once (conhost; terminals
-         * defer it, which lands the next character in the same place); without, it stays there */
-        if (++b->cx >= b->w) { if (wrap) { int was = b->cy; newline(b); if (b->cy == was) top_scrolls++; } else b->cx = b->w - 1; }
+        /* the last column: with wrapping the cursor moves to the next line at once (conhost);
+         * without wrapping, conhost wraps X back to the start of the write run on the same row */
+        if (++b->cx >= b->w) { if (wrap) { int was = b->cy; newline(b); start_x = 0; if (b->cy == was) top_scrolls++; } else b->cx = start_x; }
     }
     if (top_scrolls) { *y0 = 0; *x0 = 0; *y1 = b->h - 1; *x1 = b->w - 1; }
 }
@@ -320,7 +509,7 @@ void destroy(void *p)
     tt::ScopedLock l(lock);
     Buffer *b = (Buffer *)p;
     if (--b->refs > 0) return;
-    if (b->primary) return;
+    if (b == primary_buf) return;
     if (active == b) {
         active = primary_buf;
         if (primary_buf) show_primary(primary_buf);
@@ -366,14 +555,38 @@ bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out)
 
 }   /* namespace */
 
-/* kernel32.cpp's console_kind: screen buffers are console output handles, console_input.cpp's input buffer of a
- * console without a terminal ("CIB1") an input handle */
+/* kernel32.cpp's console_kind: screen buffers and ConDrv\Output are console output handles,
+ * CIB1 and ConDrv\Input are console input handles. Returns 0 when no console is attached. */
+int tt_console_raw_kind(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o) return 0;
+    int k = o->u.custom.kind;
+    if (k == TT_CSB_KIND || k == TT_CONDRV_OUT_KIND) return 'o';
+    if (k == TT_CIB_KIND || k == TT_CONDRV_IN_KIND) return 'i';
+    return 0;
+}
+bool tt_console_is_any_handle(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12)
+        return false;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (o) {
+        int k = o->u.custom.kind;
+        if (k == TT_CSB_KIND || k == TT_CIB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND || k == TT_CONDRV_SRV_KIND)
+            return true;
+    }
+    return tt_console_tty_kind(h) != 0;
+}
 int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj)
 {
     if (out_obj) *out_obj = nullptr;
+    if (!tt_console_attached()) return 0;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || (o->u.custom.kind != CSB_KIND && o->u.custom.kind != 0x43494231 /* CIB_KIND */)) return 0;
-    int k = o->u.custom.kind == CSB_KIND ? 'o' : 'i';
+    if (!o) return 0;
+    int ck = o->u.custom.kind;
+    int k = (ck == TT_CSB_KIND || ck == TT_CONDRV_OUT_KIND) ? 'o' : (ck == TT_CIB_KIND || ck == TT_CONDRV_IN_KIND) ? 'i' : 0;
+    if (!k) return 0;
     if (out_obj) *out_obj = o.release();
     return k;
 }
@@ -406,14 +619,15 @@ void tt_console_written(int fd, const void *buf, size_t n)
     if (b && wdata && wlen) {
         int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
         put_text(b, wdata, wlen, &x0, &y0, &x1, &y1);
+        shm_push(b);
     }
     free(raw_u);
 }
-/* file.cpp: WriteFile on an off-screen buffer handle; false when h is no screen buffer */
+/* file.cpp: WriteFile on an off-screen buffer or ConDrv\Output handle; false when h is neither */
 bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != CSB_KIND) return false;
+    if (!o || (o->u.custom.kind != CSB_KIND && o->u.custom.kind != TT_CONDRV_OUT_KIND)) return false;
     if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
     size_t conv_n = n > MAX_ANSI_CONVERT ? MAX_ANSI_CONVERT : (size_t)n;
     if (conv_n && (!buf || !tt_mem_readable(buf, conv_n))) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
@@ -421,9 +635,11 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
     if (!from_ansi_safe((const char *)buf, conv_n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); *ok = FALSE; return true; }
     {
         tt::ScopedLock l(lock);
-        Buffer *b = (Buffer *)o->u.custom.data;
+        Buffer *b = buffer_of(h);
+        if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
         int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
         if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
+        shm_push(b);
         if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
     }
     if (written) *written = (DWORD)conv_n;
@@ -438,10 +654,12 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
     (void)reserved;
     tt::ScopedLock l(lock);
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (o && o->u.custom.kind == CSB_KIND) {   /* an off-screen buffer: the model only (drawn if active) */
-        Buffer *b = (Buffer *)o->u.custom.data;
+    if (o && (o->u.custom.kind == CSB_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND)) {
+        Buffer *b = buffer_of(h);
+        if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
         if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
+        shm_push(b);
         if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
         if (written) *written = n;
         return TRUE;
@@ -505,11 +723,59 @@ static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *wri
     return ok;
 }
 
+static void console_largest_cells(HANDLE h, int *out_w, int *out_h)
+{
+    extern bool tt_console_font_cell(HANDLE h, SHORT *x, SHORT *y);
+    SHORT fx = 8, fy = 16;
+    tt_console_font_cell(h, &fx, &fy);
+    if (fx <= 0) fx = 8;
+    if (fy <= 0) fy = 16;
+    int wa_w = 1920, wa_h = 1040 - 23;
+    struct { LONG left, top, right, bottom; } rc = {};
+    typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
+    typedef int (WINAPI *gsm_t)(int);
+    static void *s_spi, *s_gsm;
+    spi_t spi = (spi_t)tt_cached_builtin(&s_spi, "user32", "SystemParametersInfoW");
+    gsm_t gsm = (gsm_t)tt_cached_builtin(&s_gsm, "user32", "GetSystemMetrics");
+    if (spi && spi(0x30 /* SPI_GETWORKAREA */, 0, &rc, 0) && rc.right > rc.left && rc.bottom > rc.top) {
+        int cap = gsm ? gsm(4 /* SM_CYCAPTION */) : 23;
+        wa_w = (int)(rc.right - rc.left);
+        wa_h = (int)(rc.bottom - rc.top) - cap;
+    }
+    int mw = wa_w > 0 ? wa_w / fx : 80;
+    int mh = wa_h > 0 ? wa_h / fy : 25;
+    if (mw < 1) mw = 1;
+    if (mh < 1) mh = 1;
+    *out_w = mw;
+    *out_h = mh;
+}
+
+bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h)
+{
+    int bw = 0, bh = 0, ww = 0, wh = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = buffer_of(h);
+        if (!b) return false;
+        bw = b->w; bh = b->h;
+        ww = b->window.Right - b->window.Left + 1;
+        wh = b->window.Bottom - b->window.Top + 1;
+    }
+    int lw = 80, lh = 25;
+    console_largest_cells(h, &lw, &lh);
+    if (win_w) *win_w = ww;
+    if (win_h) *win_h = wh;
+    if (max_w) *max_w = lw < bw ? lw : bw;
+    if (max_h) *max_h = lh < bh ? lh : bh;
+    return true;
+}
+
 static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, CSBI_ *i)
 {
     if (!i) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_mem_writable(i, sizeof *i)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     CSBI_ out = {};
+    int lw = 80, lh = 25;
     {
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
@@ -518,8 +784,9 @@ static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, CSBI_ *i)
         out.dwCursorPosition = { (short)b->cx, (short)b->cy };
         out.wAttributes = b->attr;
         out.srWindow = b->window;
-        out.dwMaximumWindowSize = { (short)b->w, (short)b->h };
     }
+    console_largest_cells(h, &lw, &lh);
+    out.dwMaximumWindowSize = { (short)(lw < out.dwSize.X ? lw : out.dwSize.X), (short)(lh < out.dwSize.Y ? lh : out.dwSize.Y) };
     *i = out;
     return TRUE;
 }
@@ -530,6 +797,7 @@ static WINAPI BOOL tt_GetConsoleScreenBufferInfoEx(HANDLE h, CSBIEX_ *i)
     if (i->cbSize != sizeof *i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     CSBIEX_ out = {};
     out.cbSize = sizeof out;
+    int lw = 80, lh = 25;
     {
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
@@ -538,11 +806,12 @@ static WINAPI BOOL tt_GetConsoleScreenBufferInfoEx(HANDLE h, CSBIEX_ *i)
         out.dwCursorPosition = { (short)b->cx, (short)b->cy };
         out.wAttributes = b->attr;
         out.srWindow = b->window;
-        out.dwMaximumWindowSize = { (short)b->w, (short)b->h };
         out.wPopupAttributes = b->popup;
         out.bFullscreenSupported = FALSE;
         memcpy(out.ColorTable, b->colors, sizeof b->colors);
     }
+    console_largest_cells(h, &lw, &lh);
+    out.dwMaximumWindowSize = { (short)(lw < out.dwSize.X ? lw : out.dwSize.X), (short)(lh < out.dwSize.Y ? lh : out.dwSize.Y) };
     *i = out;
     return TRUE;
 }
@@ -562,6 +831,7 @@ static WINAPI BOOL tt_SetConsoleScreenBufferInfoEx(HANDLE h, const CSBIEX_ *i)
     if (in.dwCursorPosition.X >= 0 && in.dwCursorPosition.X < b->w && in.dwCursorPosition.Y >= 0 && in.dwCursorPosition.Y < b->h) { b->cx = in.dwCursorPosition.X; b->cy = in.dwCursorPosition.Y; }
     b->attr = in.wAttributes; b->popup = in.wPopupAttributes;
     memcpy(b->colors, in.ColorTable, sizeof b->colors);
+    shm_push(b);
     draw_all(b);
     return TRUE;
 }
@@ -572,6 +842,7 @@ static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a)
     if (!b) return FALSE;
     if (a & 0x2000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* the one bit no attribute has (conhost) */
     b->attr = a;
+    shm_push(b);
     std::string out; sgr(out, a); flush(b, out);
     return TRUE;
 }
@@ -588,6 +859,7 @@ static WINAPI BOOL tt_SetConsoleCursorPosition(HANDLE h, COORD_ c)
         b->window.Bottom = (short)(b->window.Top + hgt);
         draw_all(b);
     }
+    shm_push(b);
     std::string out; move(out, b, b->cx, b->cy); flush(b, out);
     return TRUE;
 }
@@ -776,20 +1048,35 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
     if (!ci || !r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
     if (!tt_mem_readable(r, sizeof *r) || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     SMALL_RECT_ want = *r;
+    if (want.Right >= want.Left && want.Bottom >= want.Top &&
+        size.X > 0 && size.Y > 0 && at.X >= 0 && at.Y >= 0 && at.X <= size.X && at.Y <= size.Y) {
+        int max_r = (int)want.Left + ((int)size.X - (int)at.X) - 1;
+        int max_b = (int)want.Top + ((int)size.Y - (int)at.Y) - 1;
+        if (max_r >= -32768 && max_r < want.Right) want.Right = (short)max_r;
+        if (max_b >= -32768 && max_b < want.Bottom) want.Bottom = (short)max_b;
+    }
+    if (want.Right < want.Left || want.Bottom < want.Top ||
+        size.X <= 0 || size.Y <= 0 || at.X < 0 || at.Y < 0 || at.X >= size.X || at.Y >= size.Y) {
+        if (!write) {
+            *r = want;
+            tt_set_last_error(ERROR_INVALID_FUNCTION);
+        } else {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        return FALSE;
+    }
     int bw = 0, bh = 0;
     {
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
-        if (!b) return FALSE;
+        if (!b) { *r = want; return FALSE; }
         bw = b->w; bh = b->h;
     }
     int l0 = want.Left < 0 ? 0 : want.Left, t0 = want.Top < 0 ? 0 : want.Top;
     int r0 = want.Right >= bw ? bw - 1 : want.Right, b0 = want.Bottom >= bh ? bh - 1 : want.Bottom;
-    /* the part of the CHAR_INFO array available from (at) */
-    r0 = r0 < l0 + (size.X - at.X) - 1 ? r0 : l0 + (size.X - at.X) - 1;
-    b0 = b0 < t0 + (size.Y - at.Y) - 1 ? b0 : t0 + (size.Y - at.Y) - 1;
-    if (size.X <= 0 || size.Y <= 0 || at.X < 0 || at.Y < 0 || at.X >= size.X || at.Y >= size.Y || r0 < l0 || b0 < t0) {
+    if (r0 < l0 || b0 < t0) {
         r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
+        if (!write) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;   /* nothing to transfer */
     }
     size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
@@ -904,6 +1191,8 @@ static WINAPI BOOL tt_ScrollConsoleScreenBufferA(HANDLE h, const SMALL_RECT_ *s,
 static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, const void *sa, DWORD flags, void *data)
 {
     (void)data;
+    extern bool tt_console_attached(void);
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
     if ((share & ~3u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     /* the console object does not grant GENERIC_ALL (Win11 26100: ERROR_ACCESS_DENIED) */
@@ -912,13 +1201,44 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     bool inh = sa && tt_sa_inherit(sa);
     int w = 80, hgt = 25;
+    WORD init_attr = 0x07;
+    SMALL_RECT_ init_win = { 0, 0, 79, 24 };
+    DWORD init_colors[16];
+    memcpy(init_colors, default_colors, sizeof init_colors);
+    bool have_src = false;
     {
         tt::ScopedLock l(lock);
-        if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
-        else { struct winsize ws = {}; if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; hgt = ws.ws_row; } }
+        Buffer *src = active ? active : primary_buf;
+        if (src) {
+            w = src->w; hgt = src->h;
+            init_attr = src->attr;
+            init_win = src->window;
+            memcpy(init_colors, src->colors, sizeof init_colors);
+            have_src = true;
+        } else {
+            struct winsize ws = {};
+            if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) {
+                w = ws.ws_col; hgt = ws.ws_row;
+                init_win = { 0, 0, (short)(w - 1), (short)(hgt - 1) };
+            }
+        }
     }
     Buffer *b = new_buffer(w, hgt);
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    {
+        tt::ScopedLock l(lock);
+        b->sess = sess_ref(ensure_sess_locked(w, hgt));
+    }
+    if (have_src) {
+        b->attr = init_attr;
+        b->popup = init_attr;   /* Windows sets new buffer's wPopupAttributes to inherited wAttributes */
+        b->window = init_win;
+        memcpy(b->colors, init_colors, sizeof b->colors);
+        size_t total = (size_t)b->w * (size_t)b->h;
+        for (size_t k = 0; k < total; k++) b->cells[k].attr = init_attr;
+    } else {
+        b->popup = b->attr;
+    }
     b->mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;   /* a new buffer's mode: no VT processing (Windows) */
     if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -930,6 +1250,10 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
         tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
         return INVALID_HANDLE_VALUE;
     }
+    DWORD granted = access;
+    if (granted & 0x80000000u) granted |= 0x00120089u;
+    if (granted & 0x40000000u) granted |= 0x00120116u;
+    if (granted) tt_handle_set_access(h, granted);
     if (inh) tt_handle_set_flags(h, 1, 1);
     return h;
 }
@@ -941,6 +1265,11 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & (0x40000000u /* GENERIC_WRITE */ | 2u /* FILE_WRITE_DATA */))) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         if (b == active) return TRUE;
         Buffer *was = active;
         active = b;
@@ -965,6 +1294,7 @@ static WINAPI BOOL tt_SetConsoleScreenBufferSize(HANDLE h, COORD_ size)
     SMALL_RECT_ keep = b->window;
     if (!b->resize(size.X, size.Y)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     b->window = keep;
+    shm_push(b);
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_RECT_ *r)
@@ -988,6 +1318,7 @@ static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
         b->window = n;
+        shm_push(b);
         if (b == active && b->fd >= 0) { wfd = b->fd; build_draw_all(out, b); }
     }
     flush_fd(wfd, out);
@@ -995,19 +1326,22 @@ static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_
 }
 static WINAPI DWORD tt_GetLargestConsoleWindowSize(HANDLE h)
 {
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return 0;
-    struct winsize ws = {};
-    int w = b->w, hh = b->h;
-    if (b->fd >= 0 && !ioctl(b->fd, TIOCGWINSZ, &ws) && ws.ws_col) { w = ws.ws_col; hh = ws.ws_row; }
-    return (DWORD)(w & 0xFFFF) | (DWORD)hh << 16;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return 0;
+    }
+    int w = 80, hh = 25;
+    console_largest_cells(h, &w, &hh);
+    return (DWORD)(w & 0xFFFF) | ((DWORD)(hh & 0xFFFF) << 16);
 }
 
 /* ---- titles: OSC 0 on the terminal ---- */
+static bool title_inited = false;
 static void init_title();
 static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 {
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t n = 0;
     if (!tt_safe_wcsnlen(t, 65536, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1051,16 +1385,32 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
     copy[n] = 0;
     return tt_SetConsoleTitleW(copy);
 }
-/* the title starts as the program's path (Windows' default) */
+/* the title starts as STARTUPINFO.lpTitle (PEB WindowTitle, even if empty), else the program's path */
 static void init_title()
 {
-    if (title[0]) return;
-    typedef DWORD (WINAPI *gmfn_t)(HANDLE, WCHAR *, DWORD);
-    ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, title, 1024);
+    if (title_inited) return;
+    title_inited = true;
+    bool from_peb = false;
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp && pp->WindowTitle.Buffer) {
+            size_t chars = pp->WindowTitle.Length / sizeof(WCHAR);
+            if (chars > 1023) chars = 1023;
+            if (chars) memcpy(title, pp->WindowTitle.Buffer, chars * sizeof(WCHAR));
+            title[chars] = 0;
+            from_peb = true;
+        }
+    }
+    if (!from_peb) {
+        typedef DWORD (WINAPI *gmfn_t)(HANDLE, WCHAR *, DWORD);
+        ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, title, 1024);
+    }
     memcpy(original_title, title, sizeof title);
 }
 static DWORD get_title_safe(const WCHAR *src_field, void *buf, DWORD n, bool wide)
 {
+    extern bool tt_console_attached(void);
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!buf || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR copy[1024];
     {
@@ -1071,14 +1421,16 @@ static DWORD get_title_safe(const WCHAR *src_field, void *buf, DWORD n, bool wid
     copy[1023] = 0;
     if (wide) {
         size_t len = tt_wcslen(copy);
+        if (!len) return 0;
         size_t k = len < n - 1 ? len : n - 1;
         if (!tt_mem_writable(buf, (k + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         memcpy(buf, copy, k * sizeof(WCHAR)); ((WCHAR *)buf)[k] = 0;
-        return (DWORD)k;
+        return (DWORD)len;
     }
     char *u = tt_w2a(copy, -1, tt_console_cp(true));
     if (!u) return 0;
     size_t ulen = strlen(u);
+    if (!ulen) { free(u); return 0; }
     size_t k = ulen < n - 1 ? ulen : n - 1;
     if (!tt_mem_writable(buf, k + 1)) { free(u); tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, u, k); ((char *)buf)[k] = 0;
@@ -1096,13 +1448,10 @@ static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { return get_t
  * failed on it; libuv tty tests) */
 HANDLE tt_console_open_conout(void)
 {
-    extern bool tt_console_attached(void);   /* kernel32.cpp */
-    bool headless = !isatty(1) && !isatty(2) && tt_console_attached();
+    if (!tt_console_attached()) return nullptr;
+    bool headless = !isatty(1) && !isatty(2);
     tt::ScopedLock l(lock);
-    if (!active && !primary_buf && headless && (primary_buf = new_buffer(80, 25))) {
-        primary_buf->primary = true;
-        active = primary_buf;
-    }
+    if (!active && !primary_buf && headless) primary(-1);
     if (active) {
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
@@ -1136,10 +1485,249 @@ bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)
         Buffer *b = buffer_of(h);
         if (!b) return false;
         out = b->mode;
-        if (set_mode) b->mode = in;
+        if (set_mode) { b->mode = in; shm_push(b); }
     }
     if (get_mode) *get_mode = out;
     return true;
+}
+
+/* ---- shared console session & ConDrv helpers ---- */
+void tt_console_sess_release(tt_console_sess *s)
+{
+    if (!s) return;
+    if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (s->shm) munmap(s->shm, sizeof(tt_console_shm));
+        if (s->fd >= 0) close(s->fd);
+        delete s;
+    }
+}
+static void sess_destroy_cb(void *p) { tt_console_sess_release((tt_console_sess *)p); }
+tt_console_sess *tt_console_sess_current(void)
+{
+    if (!tt_console_attached()) return nullptr;
+    tt::ScopedLock l(lock);
+    return sess_ref(ensure_sess_locked());
+}
+int tt_console_current_shm_fd(void)
+{
+    if (!tt_console_attached()) return -1;
+    tt::ScopedLock l(lock);
+    tt_console_sess *s = ensure_sess_locked();
+    if (!s || s->fd < 0) return -1;
+    return fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
+}
+bool tt_console_sess_attach_fd(int fd)
+{
+    tt_console_sess *s = sess_from_fd(fd);
+    if (!s) return false;
+    sess_add_pid(s->shm, (uint32_t)getpid());
+    tt::ScopedLock l(lock);
+    tt_console_sess *old = nullptr;
+    pthread_mutex_lock(&sess_cnt_lock);
+    old = g_sess;
+    g_sess = s;
+    pthread_mutex_unlock(&sess_cnt_lock);
+    if (old) {
+        sess_remove_pid(old->shm, (uint32_t)getpid());
+        tt_console_sess_release(old);
+    }
+    if (primary_buf) {
+        primary_buf->primary = false;
+        if (--primary_buf->refs <= 0) delete primary_buf;
+        primary_buf = nullptr;
+        active = nullptr;
+    }
+    primary(-1);
+    return true;
+}
+static bool sess_has_live_pids(tt_console_shm *shm)
+{
+    if (!shm) return false;
+    uint32_t me = (uint32_t)getpid();
+    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+        uint32_t p = __atomic_load_n(&shm->pids[i], __ATOMIC_ACQUIRE);
+        if (!p) continue;
+        if (p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
+            __atomic_compare_exchange_n(&shm->pids[i], &p, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+void tt_console_sess_alloc_new(int w, int h, bool has_window)
+{
+    tt::ScopedLock l(lock);
+    if (g_last_freed_sess) {
+        if (g_last_freed_sess->shm && !sess_has_live_pids(g_last_freed_sess->shm))
+            __atomic_store_n(&g_last_freed_sess->shm->orphaned, 1u, __ATOMIC_RELEASE);
+        tt_console_sess_release(g_last_freed_sess);
+        g_last_freed_sess = nullptr;
+    }
+    tt_console_sess *ns = sess_create_new(w, h, has_window);
+    tt_console_sess *old = nullptr;
+    pthread_mutex_lock(&sess_cnt_lock);
+    old = g_sess;
+    g_sess = ns;
+    pthread_mutex_unlock(&sess_cnt_lock);
+    if (old) {
+        sess_remove_pid(old->shm, (uint32_t)getpid());
+        tt_console_sess_release(old);
+    }
+    if (primary_buf) {
+        primary_buf->primary = false;
+        if (--primary_buf->refs <= 0) delete primary_buf;
+        primary_buf = nullptr;
+        active = nullptr;
+    }
+    primary(isatty(1) ? 1 : -1);
+}
+void tt_console_sess_detach(void)
+{
+    {
+        tt::ScopedLock l(lock);
+        tt_console_sess *old = nullptr;
+        pthread_mutex_lock(&sess_cnt_lock);
+        old = g_sess;
+        g_sess = nullptr;
+        pthread_mutex_unlock(&sess_cnt_lock);
+        if (old) {
+            bool still_shared = false;
+            if (old->shm) {
+                sess_remove_pid(old->shm, (uint32_t)getpid());
+                still_shared = sess_has_live_pids(old->shm);
+                if (!still_shared)
+                    __atomic_store_n(&old->shm->input_count, 0u, __ATOMIC_RELEASE);
+            }
+            if (!still_shared) {
+                tt_console_sess_release(g_last_freed_sess);
+                g_last_freed_sess = old;
+            } else {
+                tt_console_sess_release(old);
+            }
+        }
+        if (primary_buf) {
+            primary_buf->primary = false;
+            if (--primary_buf->refs <= 0) delete primary_buf;
+            primary_buf = nullptr;
+            active = nullptr;
+        }
+    }
+    tt_console_input_clear();
+}
+void tt_console_sess_set_input_count(uint32_t n)
+{
+    pthread_mutex_lock(&sess_cnt_lock);
+    if (g_sess && g_sess->shm) __atomic_store_n(&g_sess->shm->input_count, n, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&sess_cnt_lock);
+}
+DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n)
+{
+    if (!tt_console_attached()) return 0;
+    tt::ScopedLock l(lock);
+    tt_console_sess *s = ensure_sess_locked();
+    if (!s || !s->shm) return 0;
+    uint32_t me = (uint32_t)getpid();
+    sess_add_pid(s->shm, me);
+    DWORD live[TT_CONSOLE_SHM_MAXPIDS];
+    DWORD count = 0;
+    for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+        uint32_t p = __atomic_load_n(&s->shm->pids[i], __ATOMIC_ACQUIRE);
+        if (!p) continue;
+        if (p != me && kill((pid_t)p, 0) != 0 && errno == ESRCH) {
+            __atomic_compare_exchange_n(&s->shm->pids[i], &p, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            continue;
+        }
+        bool dup = false;
+        for (DWORD j = 0; j < count; j++) if (live[j] == p) { dup = true; break; }
+        if (!dup) live[count++] = p;
+    }
+    if (!count) live[count++] = me;
+    if (count <= max_n && out) memcpy(out, live, count * sizeof(DWORD));
+    return count;
+}
+bool tt_console_sess_has_window(void)
+{
+    if (!tt_console_attached()) return false;
+    tt::ScopedLock l(lock);
+    tt_console_sess *s = ensure_sess_locked();
+    return s && s->shm && s->shm->has_window != 0;
+}
+HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access)
+{
+    tt_console_sess *s = nullptr;
+    if (kind != TT_CONDRV_SRV_KIND) {
+        if (!tt_console_attached()) return nullptr;
+        tt::ScopedLock l(lock);
+        s = sess_ref(ensure_sess_locked());
+        if (!s) return nullptr;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { tt_console_sess_release(s); return nullptr; }
+    o->u.custom.kind = kind;
+    o->u.custom.data = s;
+    o->u.custom.destroy = s ? sess_destroy_cb : nullptr;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return nullptr; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    if (access) tt_handle_set_access(h, access);
+    return h;
+}
+int tt_console_obj_export_fd(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM) return -1;
+    int k = o->u.custom.kind;
+    tt_console_sess *s = nullptr;
+    if (k == TT_CSB_KIND) {
+        const Buffer *b = (const Buffer *)o->u.custom.data;
+        s = b ? b->sess : nullptr;
+    } else if (k == TT_CIB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND) {
+        s = (tt_console_sess *)o->u.custom.data;
+    }
+    if (!s || s->fd < 0) return -1;
+    return fcntl(s->fd, F_DUPFD_CLOEXEC, 3);
+}
+tt_object *tt_console_obj_import(uint32_t kind, int fd)
+{
+    tt_console_sess *s = sess_from_fd(fd);
+    if (!s) return nullptr;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { tt_console_sess_release(s); return nullptr; }
+    if ((int)kind == TT_CSB_KIND) {
+        Buffer *b = new (std::nothrow) Buffer;
+        if (!b) { tt_object_release(o); tt_console_sess_release(s); return nullptr; }
+        b->primary = true;
+        b->shm_backed = true;
+        b->sess = s;
+        b->cells = s->shm->cells;
+        b->w = 80; b->h = 25;
+        shm_pull(b);
+        o->u.custom.kind = TT_CSB_KIND;
+        o->u.custom.data = b;
+        o->u.custom.destroy = destroy;
+        return o;
+    }
+    o->u.custom.kind = (int)kind;
+    o->u.custom.data = s;
+    o->u.custom.destroy = sess_destroy_cb;
+    return o;
+}
+extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_CUSTOM) return true;
+    int k = o->u.custom.kind;
+    tt_console_sess *s = nullptr;
+    if (k == TT_CSB_KIND) {
+        const Buffer *b = (const Buffer *)o->u.custom.data;
+        s = b ? b->sess : nullptr;
+    } else if (k == TT_CIB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND) {
+        s = (tt_console_sess *)o->u.custom.data;
+    } else {
+        return true;
+    }
+    if (!s || !s->shm) return false;
+    return __atomic_load_n(&s->shm->orphaned, __ATOMIC_ACQUIRE) != 0 ||
+           __atomic_load_n(&s->shm->input_count, __ATOMIC_ACQUIRE) != 0;
 }
 
 TT_EXPORTS("kernel32", console_output,

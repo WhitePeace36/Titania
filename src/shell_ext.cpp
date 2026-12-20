@@ -12,6 +12,7 @@
 #include "com_server.h"
 #include "shell32_ns.h"
 #include "lnk.h"
+#include "fingerprint.h"
 #include "util/file_url.h"
 #include <fcntl.h>
 #include <signal.h>
@@ -5596,9 +5597,9 @@ static WINAPI HRESULT tt_shell32_DllGetVersion(DLLVERSIONINFO_s32 *pdvi)
     if (!pdvi || !tt_mem_readable(pdvi, sizeof(DWORD))) return E_INVALIDARG;
     if (pdvi->cbSize < sizeof(DLLVERSIONINFO_s32) || !tt_mem_writable(pdvi, sizeof(DLLVERSIONINFO_s32)))
         return E_INVALIDARG;
-    pdvi->dwMajorVersion = 10;
-    pdvi->dwMinorVersion = 0;
-    pdvi->dwBuildNumber = 26100;
+    pdvi->dwMajorVersion = TT_WIN_MAJOR;
+    pdvi->dwMinorVersion = TT_WIN_MINOR;
+    pdvi->dwBuildNumber = TT_WIN_BUILD;
     pdvi->dwPlatformID = 2; /* DLLVER_PLATFORM_NT */
     return S_OK;
 }

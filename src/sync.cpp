@@ -306,8 +306,21 @@ extern "C" bool tt_any_open_file_under(const char *dir_unix)
     }
     return found;
 }
+extern ULONG tt_mitigation_flags(int policy);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static WINAPI __attribute__((noinline, cold)) void handle_close_maybe_raise(NTSTATUS st)
+{
+    if ((st == (NTSTATUS)0xC0000008 || st == (NTSTATUS)0xC0000235) &&
+        (__atomic_load_n(&tt_dbg_on, __ATOMIC_RELAXED) || (tt_mitigation_flags(3) & 1u)))
+        tt_RaiseException((DWORD)st, 0, 0, nullptr);
+}
 NTSTATUS tt_handle_close_nt(HANDLE h) { return handle_close_impl(h, nullptr); }
-extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDLE h) { return handle_close_impl(h, nullptr); }
+extern "C" WINAPI __attribute__((noinline)) NTSTATUS tt_handle_close_nt_ms(HANDLE h)
+{
+    NTSTATUS st = handle_close_impl(h, nullptr);
+    if (__builtin_expect(st != 0, 0)) handle_close_maybe_raise(st);
+    return st;
+}
 
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
@@ -442,7 +455,12 @@ static WINAPI __attribute__((noinline, cold)) BOOL close_std_handle(int i)
 }
 static WINAPI __attribute__((noinline)) BOOL close_handle_local_ms(HANDLE h)
 {
-    if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    NTSTATUS st = handle_close_impl(h, nullptr);
+    if (__builtin_expect(st != 0, 0)) {
+        handle_close_maybe_raise(st);
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_CloseHandle(HANDLE h)
@@ -1281,9 +1299,14 @@ static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o
 WINAPI bool tt_pipe_busy(tt_object *o);   /* pipe.cpp; WINAPI: the wait functions stay free of SysV calls */
 /* custom objects are signaled, except a console input buffer without events (console_input.cpp CIB_KIND: its data
  * is the event count, changed under the object lock) */
+extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o);   /* console_output.cpp; WINAPI: 0-spill */
 static TT_AI bool obj_custom_signaled(const tt_object *o)
 {
-    return o->u.custom.kind != 0x43494231 /* CIB_KIND */ || __atomic_load_n((const uint32_t *)o->u.custom.data, __ATOMIC_ACQUIRE) != 0;
+    int k = o->u.custom.kind;
+    if (k == 0x43494231 /* CIB_KIND */ || k == 0x43534231 /* CSB_KIND */ ||
+        k == 0x43444931 /* CONDRV_IN */ || k == 0x43444F31 /* CONDRV_OUT */)
+        return tt_console_obj_signaled(o);
+    return true;
 }
 extern "C" WINAPI bool tt_job_signaled(const void *data);   /* spawn.cpp; WINAPI: same, obj_signaled inlines into waits */   /* spawn.cpp */
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
@@ -2014,6 +2037,8 @@ static TT_AI bool obj_waitable(const tt_object *o)
         case 0x4E544B45:    /* KEYED_KIND (KeyedEvent: Windows ObpDefaultObject, waitable with SYNCHRONIZE) */
         case 0x43534231:    /* CSB_KIND (Console screen buffer) */
         case 0x43494231:    /* CIB_KIND (Console input buffer without a terminal) */
+        case 0x43444931:    /* TT_CONDRV_IN_KIND (\Device\ConDrv\Input) */
+        case 0x43444F31:    /* TT_CONDRV_OUT_KIND (\Device\ConDrv\Output) */
         case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
         case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
         case 0x4C504357:    /* KIND_PORT_WAITABLE (Waitable LPC port) */

@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/filetime.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
@@ -816,6 +817,28 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         io->Information = 1;
         return io->Status = ST_SUCCESS;
     }
+    if (oac.RootDirectory && oac.has_name && oac.name.empty() && tt_console_is_any_handle(oac.RootDirectory)) {
+        return io->Status = (NTSTATUS_)0xC0000225 /* STATUS_NOT_FOUND */;
+    }
+    if (!oac.RootDirectory && oac.has_name && istarts(oac.name, "\\Device\\ConDrv\\")) {
+        std::u16string sub = oac.name.substr(15);
+        int ckind = 0;
+        if (sub.size() == 5 && istarts(sub, "Input")) ckind = TT_CONDRV_IN_KIND;
+        else if (sub.size() == 6 && istarts(sub, "Output")) ckind = TT_CONDRV_OUT_KIND;
+        else if (sub.size() == 6 && istarts(sub, "Server")) ckind = TT_CONDRV_SRV_KIND;
+        else if (sub.size() == 9 && istarts(sub, "CurrentIn")) ckind = TT_CONDRV_IN_KIND;
+        else if (sub.size() == 10 && istarts(sub, "CurrentOut")) ckind = TT_CONDRV_OUT_KIND;
+        if (ckind) {
+            extern bool tt_console_attached(void);
+            if (ckind != TT_CONDRV_SRV_KIND && !tt_console_attached())
+                return io->Status = ST_INVALID_HANDLE;
+            HANDLE h = tt_console_open_condrv(ckind, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0, tt_file_access(access));
+            if (!h) return io->Status = (NTSTATUS_)0xC000009A;
+            memcpy(out, &h, sizeof h);
+            io->Information = 1;
+            return io->Status = ST_SUCCESS;
+        }
+    }
     if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
     {
         std::string pipe; bool pdir, no_slash = false;
@@ -1442,6 +1465,10 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     } else if (!buf) {
         return ST_ACCESS_VIOLATION;
     }
+    if (tt_console_is_any_handle(h)) {
+        io->Information = 0;
+        return io->Status = ST_INVALID_DEVICE_REQUEST;
+    }
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     if (!file_access_ok(h, qd.need_acc)) return ST_ACCESS_DENIED;
@@ -2030,6 +2057,16 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (cls < 0 || cls >= 16 || !fsq_tbl[cls].min_len) return ST_INVALID_INFO_CLASS;
     if (len < fsq_tbl[cls].min_len) return ST_INFO_LENGTH_MISMATCH;
     if (!tt_probe_write_aligned(buf, len, fsq_tbl[cls].align8 ? A8 : 4, &pst)) return (NTSTATUS_)pst;
+    if (tt_console_is_any_handle(h)) {
+        if (cls == 4) {
+            *(ULONG *)buf = 0x50u;                 /* FILE_DEVICE_CONSOLE */
+            *((ULONG *)buf + 1) = 0x00020000u;     /* FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL */
+            io->Information = 8;
+            return io->Status = ST_SUCCESS;
+        }
+        io->Information = 0;
+        return io->Status = ST_INVALID_DEVICE_REQUEST;
+    }
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return ST_INVALID_HANDLE;
@@ -6448,9 +6485,10 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
                 ULONG_PTR attrs = 0;
                 if (va) {
                     tt_vm_mbi v = {};
-                    if (tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)va, 0, 0, 0, 0, NULL, &v) == 0 &&
+                    uint64_t is_priv = 0;
+                    if (tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)va, 0, 0, 0, 0, &is_priv, &v) == 0 &&
                         v.state == 0x1000 /* MEM_COMMIT */ && !(v.protect & 0x101u)) {
-                        bool shared = v.type != 0x20000 /* MEM_PRIVATE */;
+                        bool shared = !is_priv && v.type != 0x20000 /* MEM_PRIVATE */;
                         attrs = 1u | ((ULONG_PTR)(v.protect & 0x7FFu) << 4) |
                                 (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
                     }

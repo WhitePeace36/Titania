@@ -18,6 +18,7 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
@@ -2427,7 +2428,23 @@ static pthread_mutex_t g_con_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, std::map<std::u16string, std::pair<std::u16string, std::u16string>>> g_con_aliases;
 /* exe_lower -> list of command history lines */
 static std::unordered_map<std::u16string, std::vector<std::u16string>> g_con_history;
-static std::u16string g_con_input_exe = u"cmd.exe";
+static std::u16string g_con_input_exe;
+static std::u16string get_console_input_exe_locked()
+{
+    if (g_con_input_exe.empty()) {
+        static void *s_gmfn;
+        auto pGMFN = k32_fn<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>(&s_gmfn, "GetModuleFileNameW");
+        WCHAR path[1024] = {};
+        DWORD n = pGMFN ? pGMFN(nullptr, path, 1024) : 0;
+        if (n > 0) {
+            const WCHAR *base = path;
+            for (DWORD i = 0; i < n; i++) if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
+            if (*base) g_con_input_exe = wptr_to_u16(base);
+        }
+        if (g_con_input_exe.empty()) g_con_input_exe = u"cmd.exe";
+    }
+    return g_con_input_exe;
+}
 static DWORD g_con_display_mode = 0;
 
 struct CONSOLE_FONT_INFOEX_K32 {
@@ -2729,7 +2746,7 @@ static WINAPI BOOL tt_GetConsoleInputExeNameW(DWORD buf_chars, WCHAR *buf)
     std::u16string cur;
     {
         tt::ScopedLock lk(g_con_ext_lock);
-        cur = g_con_input_exe;
+        cur = get_console_input_exe_locked();
     }
     if (!buf || buf_chars <= cur.size()) {
         tt_set_last_error(ERROR_BUFFER_OVERFLOW);
@@ -2749,7 +2766,7 @@ static WINAPI BOOL tt_GetConsoleInputExeNameA(DWORD buf_chars, char *buf)
     std::u16string cur;
     {
         tt::ScopedLock lk(g_con_ext_lock);
-        cur = g_con_input_exe;
+        cur = get_console_input_exe_locked();
     }
     std::string a;
     if (!tt_u16_to_acp(cur, a)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -2937,14 +2954,33 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
     delete pc;
 }
 
+} /* namespace */
+bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows)
+{
+    if (!hpcon) return false;
+    tt::ScopedLock lk(g_hpcon_lock);
+    auto *pc = (PseudoConsoleObj *)hpcon;
+    if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return false;
+    if (cols) *cols = pc->cols;
+    if (rows) *rows = pc->rows;
+    return true;
+}
+namespace {
+
 static WINAPI HANDLE tt_OpenConsoleW(const WCHAR *name, DWORD access, BOOL inherit, DWORD creation)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     std::u16string nw;
     if (!tt_probe_copy_wstr(name, nw, 256)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
+    if (nw.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (creation != 0 && (creation < 1 || creation > 5)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     std::u16string low = to_lower_u16(nw);
     if (low != u"conin$" && low != u"conout$") {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (access & ~0xF31F01FFu) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return INVALID_HANDLE_VALUE;
     }
     static void *s_cf;
@@ -2955,10 +2991,7 @@ static WINAPI HANDLE tt_OpenConsoleW(const WCHAR *name, DWORD access, BOOL inher
 
 static WINAPI BOOL tt_CloseConsoleHandle(HANDLE h)
 {
-    tt_object *raw = nullptr;
-    int k = tt_console_kind_ref(h, &raw);
-    tt::Ref o(raw);
-    if (!k || !o || !tt_handle_close_if(h, o.get())) {
+    if (!tt_handle_close(h)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -2967,7 +3000,6 @@ static WINAPI BOOL tt_CloseConsoleHandle(HANDLE h)
 
 static WINAPI HANDLE tt_DuplicateConsoleHandle(HANDLE src, DWORD access, BOOL inherit, DWORD opts)
 {
-    if (!tt_console_kind(src)) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     HANDLE dst = INVALID_HANDLE_VALUE;
     if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, src, (HANDLE)(LONG_PTR)-1, &dst, access, inherit, opts))
         return INVALID_HANDLE_VALUE;
@@ -3010,11 +3042,11 @@ static WINAPI BOOL tt_SetConsoleDisplayMode(HANDLE h, DWORD flags, DWORD *new_di
 static WINAPI BOOL tt_SetCurrentConsoleFontEx(HANDLE h, BOOL max_win, CONSOLE_FONT_INFOEX_K32 *info)
 {
     (void)max_win;
-    if (tt_console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!info || !tt_probe_read(info, sizeof(*info)) || info->cbSize != sizeof(*info)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (tt_console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_con_ext_lock);
     g_con_font = *info;
     g_con_font.FaceName[31] = 0;
@@ -3027,16 +3059,17 @@ static WINAPI DWORD tt_GetNumberOfConsoleFonts(void) { return 1; }
 struct CONSOLE_FONT_INFO_K32 { DWORD nFont; SHORT X, Y; };
 static WINAPI BOOL tt_GetConsoleFontInfo(HANDLE h, BOOL max_win, DWORD num_fonts, CONSOLE_FONT_INFO_K32 *fonts)
 {
-    (void)max_win;
     if (tt_console_kind(h) != 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!num_fonts || !fonts || !tt_probe_write(fonts, sizeof(*fonts))) {
+    if (!num_fonts) return FALSE;   /* Win11: returns FALSE without modifying LastError */
+    if (!fonts || !tt_probe_write(fonts, sizeof(*fonts))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_con_ext_lock);
-    fonts[0].nFont = g_con_font.nFont;
-    fonts[0].X = g_con_font.dwFontSizeX;
-    fonts[0].Y = g_con_font.dwFontSizeY;
+    int ww = 80, wh = 25, mw = 80, mh = 25;
+    tt_console_get_win_dims(h, &ww, &wh, &mw, &mh);
+    fonts[0].nFont = 0;
+    fonts[0].X = (SHORT)(max_win ? mw : ww);
+    fonts[0].Y = (SHORT)(max_win ? mh : wh);
     return TRUE;
 }
 
