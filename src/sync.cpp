@@ -3615,7 +3615,8 @@ static void *timer_main(void *)
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
                 __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
                 s->fires++;
-                int64_t pns = o->u.timer.period_ns > 0 ? o->u.timer.period_ns : (s->period > 0 ? (int64_t)s->period * 1000000 : 0);
+                int64_t t2_pns = o->sh ? o->sh->p->tm_period_ns : o->u.timer.period_ns;
+                int64_t pns = t2_pns > 0 ? t2_pns : (s->period > 0 ? (int64_t)s->period * 1000000 : 0);
                 if (pns > 0) {   /* drift-free: from the previous due time */
                     s->due = s->due > INT64_MAX - pns ? INT64_MAX : s->due + pns;
                     /* relative from now on: Windows re-inserts a periodic timer with a relative interval, only its
@@ -3740,6 +3741,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     s->due_ft = due_ft;
     s->period = period;
     o->u.timer.period_ns = 0;
+    if (o->sh) o->sh->p->tm_period_ns = 0;
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
@@ -3823,6 +3825,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     s->due_ft = due_ft;
     s->period = period_ms;
     o->u.timer.period_ns = period_ns;
+    if (o->sh) o->sh->p->tm_period_ns = period_ns;
     o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED);
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     timer_sched_locked(o);
@@ -3841,6 +3844,7 @@ void tt_timer2_cancel(tt_object *o)
     s->armed = false;
     s->gen++;
     o->u.timer.period_ns = 0;
+    if (o->sh) o->sh->p->tm_period_ns = 0;
     timer_sched_locked(o);
     tt_shobj_unlock(o);
     tt_shobj_notify(o);

@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "nt_io.h"
 extern void tt_ov_wake_if_needed(void *ovp);
+extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"
@@ -1744,6 +1745,8 @@ struct mailslot_iosb {
 };
 static_assert(sizeof(mailslot_iosb) == (TT_64 ? 16 : 8), "IO_STATUS_BLOCK ABI");
 
+using mailslot_apc_t = void (WINAPI *)(DWORD, DWORD, void *);
+
 struct mailslot_pending {
     void *buf;
     ULONG len;
@@ -1753,6 +1756,8 @@ struct mailslot_pending {
     uint64_t issuer;
     bool is_win32;
     bool track_busy;
+    mailslot_apc_t apc;
+    tt_thread *apc_th;
 };
 
 struct mailslot_sync_wait {
@@ -1863,7 +1868,8 @@ static mailslot_handle *mailslot_lookup(tt_object *o, mailslot_core **core_out)
 static void mailslot_complete_pending(mailslot_pending &pr, NTSTATUS st, ULONG_PTR info)
 {
     if (pr.is_win32) {
-        tt_overlapped_complete(pr.slot_obj, pr.iosb, (DWORD)st, (DWORD)info, false);
+        if (pr.apc) tt_complete_io_apc(pr.apc_th, pr.apc, pr.iosb, (DWORD)st, (DWORD)info);
+        else tt_overlapped_complete(pr.slot_obj, pr.iosb, (DWORD)st, (DWORD)info, false);
         if (pr.track_busy && pr.slot_obj) {
             tt_obj_lock(pr.slot_obj);
             if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
@@ -2202,7 +2208,8 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
 namespace {
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
-                                   DWORD *done, bool nt, void *iosb_ptr, tt_object *ev, void *win32_ov = nullptr)
+                                   DWORD *done, bool nt, void *iosb_ptr, tt_object *ev, void *win32_ov = nullptr,
+                                   mailslot_apc_t apc = nullptr, tt_thread *apc_th = nullptr)
 {
     /* a client is never read; Windows' access check comes first: a write-only client is ACCESS_DENIED (Win11) */
     if (!mh->is_server) return mh->can_read ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ : (NTSTATUS)0xC0000022;
@@ -2219,14 +2226,19 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                     pthread_mutex_unlock(&c->mu);
                     return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
                 }
-                void *hev = nullptr;
-                tt_peek_ptr((const char *)win32_ov + (TT_64 ? 24 : 16), &hev);
-                track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
+                if (apc) {
+                    tt_thread_pin(apc_th);
+                    track_busy = false;
+                } else {
+                    void *hev = nullptr;
+                    tt_peek_ptr((const char *)win32_ov + (TT_64 ? 24 : 16), &hev);
+                    track_busy = (((uintptr_t)hev & ~(uintptr_t)1) == 0);
+                }
             }
             if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             if (track_busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
-            c->pending_reads.push_back({ buf, len, ov_target, ev, o, tt_issuer(), !nt, track_busy });
+            c->pending_reads.push_back({ buf, len, ov_target, ev, o, tt_issuer(), !nt, track_busy, apc, apc_th });
             pthread_mutex_unlock(&c->mu);
             return (NTSTATUS)0x00000103; /* STATUS_PENDING */
         }
@@ -2366,23 +2378,29 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
 
 } // namespace
 
-bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out)
+bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out,
+                            void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
     mailslot_core *c = nullptr;
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
-    if (ov) tt_overlapped_start(ov);
+    if (ov && !apc) tt_overlapped_start(ov);
     DWORD got = 0;
-    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, &got, false, nullptr, nullptr, ov);
+    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, &got, false, nullptr, nullptr, ov, apc, apc_th);
     mailslot_core_release(c);
     if (st == (NTSTATUS)0x00000103) {
         if (nread) *nread = 0;
+        if (apc) {
+            *ok_out = TRUE;
+            return true;
+        }
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         *ok_out = FALSE;
         return true;
     }
     if (st == 0) {
-        if (ov) tt_overlapped_complete(o, ov, 0, got, true);
+        if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, got);
+        else if (ov) tt_overlapped_complete(o, ov, 0, got, true);
         if (nread) *nread = got;
         *ok_out = TRUE;
         return true;
@@ -2393,17 +2411,19 @@ bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void
     return true;
 }
 
-bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out)
+bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out,
+                             void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
     mailslot_core *c = nullptr;
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
-    if (ov) tt_overlapped_start(ov);
+    if (ov && !apc) tt_overlapped_start(ov);
     DWORD sent = 0;
     NTSTATUS st = mailslot_write_core(mh, c, buf, n, &sent, false, nullptr, nullptr);
     mailslot_core_release(c);
     if (st == 0) {
-        if (ov) tt_overlapped_complete(o, ov, 0, sent, true);
+        if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, sent);
+        else if (ov) tt_overlapped_complete(o, ov, 0, sent, true);
         if (written) *written = sent;
         *ok_out = TRUE;
         return true;

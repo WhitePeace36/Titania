@@ -43,6 +43,8 @@
 #define CMSPAR 010000000000
 #endif
 
+extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
+
 namespace {
 /* the kernel's struct termios2 (arbitrary baud rates through BOTHER) */
 struct k_termios2 { tcflag_t c_iflag, c_oflag, c_cflag, c_lflag; cc_t c_line; cc_t c_cc[19]; speed_t c_ispeed, c_ospeed; };
@@ -86,6 +88,7 @@ constexpr DWORD DEFAULT_RXQUEUE = 4096, MAX_QUEUE = 64u << 20;
 uint64_t now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
 enum op_kind { OP_READ, OP_WRITE, OP_WAIT };
+using comm_apc_t = void (WINAPI *)(DWORD, DWORD, void *);
 struct comm_op {
     op_kind kind;
     OVL *ov;                 /* NULL: a synchronous caller waits on the port's condition */
@@ -101,6 +104,8 @@ struct comm_op {
     uint64_t issuer;   /* tt_issuer() */
     bool finished = false; DWORD status = 0;
     bool busy = false; /* event-less Win32 overlapped request counted in o->nt_busy */
+    comm_apc_t apc = nullptr;
+    tt_thread *apc_th = nullptr;
 };
 pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
@@ -285,7 +290,8 @@ void complete_overlapped(tt_comm *c)
     std::vector<comm_op *> v; v.swap(c->done_ovl);
     pthread_mutex_unlock(&c->m);
     for (comm_op *op : v) {
-        tt_overlapped_complete(c->obj, op->ov, op->status, op->done, false);
+        if (op->apc) tt_complete_io_apc(op->apc_th, op->apc, op->ov, op->status, op->done);
+        else tt_overlapped_complete(c->obj, op->ov, op->status, op->done, false);
         comm_clear_busy(c->obj, op->busy);
         delete op;
     }
@@ -390,7 +396,8 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (ov) tt_overlapped_start(ov);
+    bool is_ex = op->apc != nullptr;
+    if (ov && !is_ex) tt_overlapped_start(ov);
     if (op->kind == OP_READ) c->reads.push_back(op);
     else if (op->kind == OP_WRITE) c->writes.push_back(op);
     else if (c->history & c->mask) {   /* recorded since the last wait: done, under the lock that would install it */
@@ -404,26 +411,38 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (fin) {   /* finished at once: completes through the OVERLAPPED like any other */
             for (size_t i = 0; i < c->done_ovl.size(); i++) if (c->done_ovl[i] == op) { c->done_ovl.erase(c->done_ovl.begin() + i); break; }
         } else {
-            void *hev = nullptr;
-            bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
-                          !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
-            if (evless) {
-                __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
-                op->busy = true;
+            if (is_ex) {
+                tt_thread_pin(op->apc_th);
+            } else {
+                void *hev = nullptr;
+                bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                              !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+                if (evless) {
+                    __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+                    __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+                    op->busy = true;
+                }
             }
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         }
         if (!c->done_ovl.empty()) complete_overlapped(c);
         pthread_mutex_unlock(&c->m);
-        if (!fin) wake_engine(c);
-        if (!fin) { if (out) *out = 0; tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
+        if (!fin) {
+            wake_engine(c);
+            if (is_ex) return TRUE;
+            if (out) *out = 0;
+            tt_set_last_error(ERROR_IO_PENDING);
+            return FALSE;
+        }
         DWORD st = op->status, n = op->done;
+        comm_apc_t apc = op->apc;
+        tt_thread *apc_th = op->apc_th;
         delete op;
         if (out) *out = n;
-        if (st < 0xC0000000) tt_overlapped_complete(o, ov, st, n, true);
         if (st >= 0xC0000000) { tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
+        if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
+        else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
     }
     if (!op->finished) wake_engine(c);
@@ -431,10 +450,13 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     if (!c->done_ovl.empty()) complete_overlapped(c);
     pthread_mutex_unlock(&c->m);
     DWORD st = op->status, n = op->done;
+    comm_apc_t apc = op->apc;
+    tt_thread *apc_th = op->apc_th;
     delete op;
     if (out) *out = n;
-    if (ov && st < 0xC0000000) tt_overlapped_complete(o, ov, st, n, true);
     if (st >= 0xC0000000) { if (out) *out = 0; tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
+    if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
+    else if (ov) tt_overlapped_complete(o, ov, st, n, true);
     return TRUE;
 }
 }
@@ -565,7 +587,8 @@ bool tt_comm_cancel_sync(uint64_t serial)
     return any;
 }
 
-static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write)
+static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write,
+                     comm_apc_t apc = nullptr, tt_thread *apc_th = nullptr)
 {
     tt_comm *c = o->u.file.comm;
     OVL *ov = (OVL *)ovp;
@@ -574,12 +597,18 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
     if (!n) {   /* serial.sys: a zero-byte transfer needs a byte offset (>= 0; -1 FILE_WRITE_TO_END_OF_FILE for writes) */
         int64_t off = ov ? (int64_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : -3;
         if (off < 0 && !(write && off == -1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* OVERLAPPED untouched */
-        tt_overlapped_start(ov);
-        tt_overlapped_complete(o, ov, 0, 0, true);
+        if (apc) {
+            tt_complete_io_apc(apc_th, apc, ov, 0, 0);
+        } else {
+            tt_overlapped_start(ov);
+            tt_overlapped_complete(o, ov, 0, 0, true);
+        }
         return TRUE;
     }
     comm_op *op = new comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
     op->issuer = tt_issuer();
+    op->apc = apc;
+    op->apc_th = apc_th;
     pthread_mutex_lock(&c->m);
     COMMTIMEOUTS_ to = c->to;
     pthread_mutex_unlock(&c->m);
@@ -602,8 +631,12 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
     }
     return submit(c, op, done, ov, o->u.file.overlapped);
 }
-BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov) { return transfer(o, buf, n, done, ov, false); }
-BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov) { return transfer(o, (void *)buf, n, done, ov, true); }
+BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
+                  void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
+{ return transfer(o, buf, n, done, ov, false, apc, apc_th); }
+BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
+                   void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
+{ return transfer(o, (void *)buf, n, done, ov, true, apc, apc_th); }
 
 /* FlushFileBuffers: until the queued writes and the device's output are sent */
 BOOL tt_comm_flush(tt_object *o)

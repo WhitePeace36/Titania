@@ -73,8 +73,10 @@ extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t c
 extern bool tt_mailslot_any(void);
 extern void tt_mailslot_destroy_obj(tt_object *o);
 extern HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags);
-extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out);
-extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out);
+extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out,
+                                   void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
+extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out,
+                                    void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
 extern bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out);
 extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULONG len, NTSTATUS *st_out);
 
@@ -1502,7 +1504,8 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (__builtin_expect(o && n && (!buf || !tt_mem_writable(buf, n)), 0)) { if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
     if (o && o->u.file.disk) { if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
-    extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov);
+    extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
+                             void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
     if (o && o->u.file.comm) return tt_comm_read(o.get(), buf, n, nread, ov);   /* serial ports: COMMTIMEOUTS (comm.cpp) */
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
@@ -1702,7 +1705,8 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (__builtin_expect(n && (!buf || !tt_mem_readable(buf, n)), 0)) { if (written) *written = 0; set_file_win_err(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (o->u.file.disk) { if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
-    extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov);
+    extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
+                              void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
     if (o->u.file.comm) return tt_comm_write(o.get(), buf, n, written, ov);
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
@@ -1783,7 +1787,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (!ov || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = file_handle(h);
     if (!o) return FALSE;
-    if (n && !b) { tt_set_last_error(write ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
+    if (n && (!b || !(write ? tt_mem_readable(b, n) : tt_mem_writable(b, n)))) { tt_set_last_error(write ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
     int fd = o->u.file.fd;
     if (o->u.file.pipe) {
         extern BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ov, io_completion_t cb, bool write);
@@ -1813,10 +1817,35 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         tt_set_last_error(last);
         return TRUE;
     }
-    if (!file) {   /* HID and comm devices */
+    if (o->u.file.hid) {
+        extern BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, io_completion_t apc, tt_thread *apc_th);
+        extern BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, io_completion_t apc, tt_thread *apc_th);
+        BOOL ok = write ? tt_hid_write_ex(o.get(), b, n, nullptr, ov, cb, tt_current())
+                        : tt_hid_read_ex(o.get(), b, n, nullptr, ov, cb, tt_current());
+        if (ok) tt_set_last_error(last);
+        return ok;
+    }
+    if (o->u.file.comm) {
+        extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, io_completion_t apc, tt_thread *apc_th);
+        extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov, io_completion_t apc, tt_thread *apc_th);
+        BOOL ok = write ? tt_comm_write(o.get(), b, n, nullptr, ov, cb, tt_current())
+                        : tt_comm_read(o.get(), b, n, nullptr, ov, cb, tt_current());
+        if (ok) tt_set_last_error(last);
+        return ok;
+    }
+    if (fd < 0 && ::tt_mailslot_any()) {
+        BOOL mok = FALSE;
+        bool hit = write ? ::tt_mailslot_write_win32(o.get(), b, n, nullptr, ov, &mok, cb, tt_current())
+                         : ::tt_mailslot_read_win32(o.get(), b, n, nullptr, ov, &mok, cb, tt_current());
+        if (hit) {
+            if (mok) tt_set_last_error(last);
+            return mok;
+        }
+    }
+    if (!file) {   /* other non-file devices */
         DWORD r = 0;
-        BOOL ok = write ? tt_WriteFile(h, b, n, &r, o->u.file.overlapped ? ov : NULL)
-                        : tt_ReadFile(h, b, n, &r, o->u.file.overlapped ? ov : NULL);
+        BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL)
+                        : tt_ReadFile(h, b, n, &r, NULL);
         if (ok) {
             ov->InternalHigh = r;
             __atomic_store_n(&ov->Internal, 0, __ATOMIC_SEQ_CST);

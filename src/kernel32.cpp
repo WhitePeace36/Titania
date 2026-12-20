@@ -1002,7 +1002,7 @@ static int console_tty_kind_ref(HANDLE h, tt_object **out_obj)
     if (out_obj) *out_obj = nullptr;
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-    if (!o || o->u.file.fd < 0 || !isatty(o->u.file.fd)) return 0;
+    if (!o || o->u.file.fd < 0 || o->u.file.comm || !isatty(o->u.file.fd)) return 0;
     int k;
     if (o->u.file.fd == 0) k = 'i';
     else if (o->u.file.fd <= 2) k = 'o';

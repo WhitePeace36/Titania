@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 #include "nt_internal.h"
 #include "nt_due.h"
 #include "nt_io.h"
@@ -949,19 +950,25 @@ DWORD accept_client(pending *p)
 }
 struct ex_apc { completion_t fn; DWORD err, bytes; void *ov; };
 WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; free(x); c.fn(c.err, c.bytes, c.ov); }
+void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes)
+{
+    tt_ov_store(ov, nt_status, bytes);
+    ov_wake_if_needed((OVERLAPPED_ *)ov);
+    /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
+    if (!apc || !th || __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE)) return;
+    ex_apc *a = (ex_apc *)malloc(sizeof *a);
+    if (!a) return;
+    a->fn = apc;
+    a->err = nt_status ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
+    a->bytes = bytes;
+    a->ov = ov;
+    if (!tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a)) free(a);
+}
 /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC to the issuing thread; otherwise the usual completion */
 void complete_pending(pending *p, DWORD status, DWORD bytes)
 {
-    if (p->apc && p->thread) {
-        tt_ov_store(p->ov, status, bytes);
-        ov_wake_if_needed(p->ov);
-        /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
-        if (__atomic_load_n(&p->thread->finished, __ATOMIC_ACQUIRE)) return;
-        ex_apc *a = (ex_apc *)malloc(sizeof *a);
-        if (!a) return;
-        a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
-        tt_queue_apc(p->thread, ex_apc_thunk, (ULONG_PTR)a);
-    } else tt_overlapped_complete(p->o, p->ov, status, bytes, false);
+    if (p->apc && p->thread) complete_io_apc_impl(p->thread, p->apc, p->ov, status, bytes);
+    else tt_overlapped_complete(p->o, p->ov, status, bytes, false);
 }
 /* io_uring readiness (uring.cpp): the fd is ready, transfer without blocking */
 bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
@@ -1051,6 +1058,11 @@ void *worker(void *arg)
     delete p;
     return NULL;
 }
+}
+
+void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes)
+{
+    complete_io_apc_impl(th, apc, ov, nt_status, bytes);
 }
 
 /* ReadFile/WriteFile with an OVERLAPPED on a non-seekable fd of an overlapped handle.
@@ -1647,6 +1659,7 @@ static NTSTATUS cancel_sync(HANDLE th, void *iosb)
     if (!iosb) {
         extern bool tt_dirwatch_cancel_sync(uint64_t serial);   /* dirwatch.cpp: synchronous ReadDirectoryChangesW */
         any |= tt_xusb_cancel_sync(serial); any |= tt_hid_cancel_sync(serial); any |= tt_dirwatch_cancel_sync(serial);
+        any |= tt_flocks_cancel_sync(serial); any |= tt_comm_cancel_sync(serial);
         if (tt_mailslot_any()) any |= tt_mailslot_cancel_sync(serial);
     }
     return any ? 0 : (NTSTATUS)0xC0000225;

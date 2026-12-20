@@ -536,7 +536,7 @@ static bool hidden_func(const char *n)
 {
     return strstr(n, "Wayland") || strstr(n, "Xlib") || strstr(n, "Xcb") || strstr(n, "MemoryFd") || strstr(n, "SemaphoreFd") ||
            strstr(n, "FenceFd") || strstr(n, "Drm") || strstr(n, "Display") || strstr(n, "Headless") ||
-           strstr(n, "GOOGLE") || strstr(n, "FullScreenExclusive") || strstr(n, "LocalDimming") ||
+           strstr(n, "GOOGLE") || strstr(n, "FullScreenExclusive") || strstr(n, "SurfacePresentModes2EXT") || strstr(n, "LocalDimming") ||
            strstr(n, "SharedSwapchains") || strstr(n, "SurfaceCapabilities2EXT") || strstr(n, "SwapchainCounterEXT") ||
            strstr(n, "RegisterDeviceEventEXT");
 }
@@ -1570,6 +1570,15 @@ static constexpr VkExternalMemoryHandleTypeFlags WIN32_MEM_KMT_BITS =
     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
     VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
 static constexpr VkExternalMemoryHandleTypeFlags WIN32_MEM_ALL_BITS = WIN32_MEM_NT_BITS | WIN32_MEM_KMT_BITS;
+static constexpr VkExternalMemoryHandleTypeFlags WIN32_MEM_D3D11_BITS =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+static constexpr VkExternalMemoryHandleTypeFlags WIN32_MEM_D3D12_BITS =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT |
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+static constexpr VkExternalMemoryHandleTypeFlagsNV NV_MEM_D3D11_BITS =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_IMAGE_BIT_NV |
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_IMAGE_KMT_BIT_NV;
 static constexpr VkExternalMemoryHandleTypeFlags LINUX_MEM_HIDE_BITS =
     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -1639,6 +1648,7 @@ struct ext_win32_dev {
     VkPhysicalDevice pd;
     bool ext_mem_win32;
     bool ext_nv_mem_win32;
+    bool ext_keyed_mutex;
     bool ext_sem_win32;
     bool ext_fence_win32;
     PFN_vkGetMemoryFdKHR get_memory_fd;
@@ -1689,10 +1699,17 @@ static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_f
 }
 static uint32_t ext_mem_count, ext_sem_count, ext_fence_count;
 
-static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::vector<const char *> *exts,
-                                            bool *want_mem, bool *want_nv_mem, bool *want_sem, bool *want_fence)
+static inline bool ext_mem_wants_km(const ext_win32_dev &d, uint32_t ht, bool is_nv)
 {
-    *want_mem = *want_nv_mem = *want_sem = *want_fence = false;
+    if (is_nv) return (ht & NV_MEM_D3D11_BITS) != 0 || d.ext_keyed_mutex;
+    if (ht & WIN32_MEM_D3D12_BITS) return false;
+    return (ht & WIN32_MEM_D3D11_BITS) != 0 || d.ext_keyed_mutex;
+}
+
+static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::vector<const char *> *exts,
+                                            bool *want_mem, bool *want_nv_mem, bool *want_km, bool *want_sem, bool *want_fence)
+{
+    *want_mem = *want_nv_mem = *want_km = *want_sem = *want_fence = false;
     exts->clear();
     if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames || ci->enabledExtensionCount > (1u << 20)) return;
     exts->reserve((size_t)ci->enabledExtensionCount + 3);
@@ -1712,7 +1729,7 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
         } else if (!strcmp(e, "VK_NV_external_memory")) {
             push_unique("VK_KHR_external_memory_fd");
         } else if (!strcmp(e, "VK_KHR_win32_keyed_mutex") || !strcmp(e, "VK_NV_win32_keyed_mutex")) {
-            /* handled by Titania */
+            *want_km = true; /* handled by Titania */
         } else if (!strcmp(e, "VK_KHR_external_semaphore_win32")) {
             *want_sem = true;
             push_unique("VK_KHR_external_semaphore_fd");
@@ -1725,7 +1742,7 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
     }
 }
 
-static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool want_mem, bool want_nv_mem, bool want_sem, bool want_fence)
+static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool want_mem, bool want_nv_mem, bool want_km, bool want_sem, bool want_fence)
 {
     if (!dev) return;
     ext_win32_dev rec = {};
@@ -1733,6 +1750,7 @@ static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool wan
     rec.pd = pd;
     rec.ext_mem_win32 = want_mem;
     rec.ext_nv_mem_win32 = want_nv_mem;
+    rec.ext_keyed_mutex = want_km;
     rec.ext_sem_win32 = want_sem;
     rec.ext_fence_win32 = want_fence;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
@@ -2294,7 +2312,16 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     }
     /* On VK_SUCCESS, Vulkan takes ownership of import_fd. */
     if (track_mem && out && *out != VK_NULL_HANDLE) {
-        meta.keyed_mutex = imported_km ? std::move(imported_km) : tt_kmt_create_vk_keyed_mutex(0);
+        if (imported_km) {
+            meta.keyed_mutex = std::move(imported_km);
+        } else {
+            ext_win32_dev d = {};
+            bool want_km = ((meta.export_types & WIN32_MEM_D3D11_BITS) != 0) ||
+                           ((meta.nv_export_types & NV_MEM_D3D11_BITS) != 0) ||
+                           (ext_win32_dev_lookup(dev, &d) && d.ext_keyed_mutex &&
+                            (((meta.export_types & ~WIN32_MEM_D3D12_BITS) != 0) || meta.nv_export_types != 0));
+            if (want_km) meta.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
+        }
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
@@ -2499,6 +2526,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
     DWORD access = 0;
     bool inherit = false;
     std::shared_ptr<kmt_mutex_obj> km;
+    bool want_km = ext_mem_wants_km(d, ht, is_nv);
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
@@ -2512,8 +2540,11 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         name = it->second.name;
         access = it->second.access;
         inherit = it->second.inherit;
-        if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
-        km = it->second.keyed_mutex;
+        if (want_km || (!is_nt && it->second.keyed_mutex)) {
+            if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
+            km = it->second.keyed_mutex;
+            if (want_km && !km) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
 
     VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2531,7 +2562,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             tt::ScopedLock l(vk_lock);
             auto *m = ext_mem_exports();
             auto &entry = (*m)[{ dev, (uint64_t)memory }];
-            if (!entry.keyed_mutex) entry.keyed_mutex = km;
+            if (km && !entry.keyed_mutex) entry.keyed_mutex = km;
             if (entry.kmt_handle) {
                 drop_dup = kmt_h;
                 h = (HANDLE)(uintptr_t)entry.kmt_handle;
@@ -3194,9 +3225,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     if (ci->ppEnabledExtensionNames)
         for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
             if (hidden_ext(ci->ppEnabledExtensionNames[i])) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    bool want_mem = false, want_nv_mem = false, want_sem = false, want_fence = false;
+    bool want_mem = false, want_nv_mem = false, want_km = false, want_sem = false, want_fence = false;
     std::vector<const char *> base_exts;
-    ext_win32_translate_device_exts(ci, &base_exts, &want_mem, &want_nv_mem, &want_sem, &want_fence);
+    ext_win32_translate_device_exts(ci, &base_exts, &want_mem, &want_nv_mem, &want_km, &want_sem, &want_fence);
     /* every device can present into another process's window (Chromium's GPU process does) */
     std::vector<const char *> exts = base_exts;
     remote_device_extensions(pd, ci, &exts);
@@ -3212,7 +3243,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     }
     if (r == VK_SUCCESS) {
         remote_device_created(*out, pd, exts);
-        ext_win32_device_created(*out, pd, want_mem, want_nv_mem, want_sem, want_fence);
+        ext_win32_device_created(*out, pd, want_mem, want_nv_mem, want_km, want_sem, want_fence);
         dev_dispatch_register(*out);
     }
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);

@@ -1776,6 +1776,44 @@ static WINAPI BOOL tt_NtUserDestroyInputContext(HANDLE handle)
     return TRUE;
 }
 
+extern "C" {
+void tt_win32u_thread_exit(DWORD tid)
+{
+    if (!tid) return;
+    std::vector<HANDLE> dead_handles;
+    std::vector<HANDLE> real_himcs;
+    pthread_mutex_lock(&w32_state_lock);
+    if (!w32_imcs.empty()) {
+        for (auto it = w32_imcs.begin(); it != w32_imcs.end(); ) {
+            if (it->second.thread_id == tid) {
+                dead_handles.push_back((HANDLE)it->first);
+                if (it->second.real_himc) real_himcs.push_back(it->second.real_himc);
+                it = w32_imcs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!dead_handles.empty() && !w32_hwnd_imc.empty()) {
+            for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
+                bool drop = false;
+                for (HANDLE dh : dead_handles) {
+                    if (hit->second == dh) { drop = true; break; }
+                }
+                if (drop) hit = w32_hwnd_imc.erase(hit);
+                else ++hit;
+            }
+        }
+    }
+    pthread_mutex_unlock(&w32_state_lock);
+    if (!real_himcs.empty()) {
+        W32_FN(BOOL, "imm32", ImmDestroyContext, HANDLE);
+        if (fn) {
+            for (HANDLE rh : real_himcs) fn(rh);
+        }
+    }
+}
+}
+
 static WINAPI BOOL tt_NtUserUpdateInputContext(HANDLE handle, UINT attr, UINT_PTR value)
 {
     if (!handle) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

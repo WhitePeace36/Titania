@@ -4860,14 +4860,13 @@ void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uin
     if (wake) kmt_shm_wake_all(km->shm);
 }
 
-static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_or_create_km(const std::shared_ptr<kmt_resource_obj> &res,
-                                                                    const std::shared_ptr<kmt_mutex_obj> &bundle_km)
+static std::shared_ptr<kmt_mutex_obj> kmt_resource_get_km(const std::shared_ptr<kmt_resource_obj> &res,
+                                                          const std::shared_ptr<kmt_mutex_obj> &bundle_km)
 {
     if (bundle_km) return bundle_km;
     if (!res) return nullptr;
     kmt_state *st = kmt();
     tt::ScopedLock l(st->lock);
-    if (!res->keyed_mutex) res->keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
     return res->keyed_mutex;
 }
 
@@ -4883,16 +4882,19 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
     res->shared = true;
     res->nt_shared = nt_handle;
     res->opaque_fd = fd; /* owned by res; closed automatically by ~kmt_resource_obj on any error */
-    res->keyed_mutex = km ? km : tt_kmt_create_vk_keyed_mutex(0);
-    if (!res->keyed_mutex) return false;
+    res->keyed_mutex = km;
     res->alloc_driver_data.resize(1); /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
 
     if (nt_handle) {
-        auto sync = std::make_shared<kmt_sync_obj>();
-        sync->type = KMT_SYNC_MUTEX;
-        sync->shared = true;
-        sync->nt_shared = true;
-        auto bundle_km = res->keyed_mutex;
+        std::shared_ptr<kmt_sync_obj> sync;
+        std::shared_ptr<kmt_mutex_obj> bundle_km;
+        if (res->keyed_mutex) {
+            sync = std::make_shared<kmt_sync_obj>();
+            sync->type = KMT_SYNC_MUTEX;
+            sync->shared = true;
+            sync->nt_shared = true;
+            bundle_km = res->keyed_mutex;
+        }
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), std::move(bundle_km), std::move(sync), nullptr };
         if (!bundle) return false;
         return kmt_create_nt_bundle_handle(bundle, name, access, inherit, out_handle);
@@ -4933,7 +4935,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
             if (!res) { st->global_resources.erase(git); return -1; }
         }
         int fd = kmt_dup_cloexec(res->opaque_fd);
-        if (fd >= 0 && out_km) *out_km = kmt_resource_get_or_create_km(res, nullptr);
+        if (fd >= 0 && out_km) *out_km = kmt_resource_get_km(res, nullptr);
         return fd;
     }
     if (handle) {
@@ -4941,7 +4943,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         kmt_nt_bundle *bundle = nullptr;
         if (kmt_resolve_nt_bundle(handle, ref, &bundle) != KMT_STATUS_SUCCESS || !bundle->resource) return -1;
         int fd = kmt_dup_cloexec(bundle->resource->opaque_fd);
-        if (fd >= 0 && out_km) *out_km = kmt_resource_get_or_create_km(bundle->resource, bundle->mutex);
+        if (fd >= 0 && out_km) *out_km = kmt_resource_get_km(bundle->resource, bundle->mutex);
         return fd;
     }
     std::string canon;
@@ -4953,7 +4955,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
         if (b->resource) {
             fd = kmt_dup_cloexec(b->resource->opaque_fd);
-            if (fd >= 0 && out_km) *out_km = kmt_resource_get_or_create_km(b->resource, b->mutex);
+            if (fd >= 0 && out_km) *out_km = kmt_resource_get_km(b->resource, b->mutex);
         }
     }
     tt_object_release(o);

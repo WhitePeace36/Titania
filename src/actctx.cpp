@@ -210,6 +210,7 @@ void tt_actctx_thread_init(void)
 extern "C" {
 void tt_combase_winrt_thread_exit(uint64_t serial);
 void tt_rpcrt4_thread_exit(uint64_t serial);
+void tt_win32u_thread_exit(DWORD tid);
 void tt_imm_thread_exit(DWORD tid);
 }
 
@@ -219,7 +220,11 @@ void tt_actctx_thread_exit(void)
         tt_combase_winrt_thread_exit(s);
         tt_rpcrt4_thread_exit(s);
     }
-    if (tt_thread_has_teb()) tt_imm_thread_exit((DWORD)tt_current()->tid);
+    if (tt_thread_has_teb()) {
+        DWORD tid = (DWORD)tt_current()->tid;
+        tt_win32u_thread_exit(tid);
+        tt_imm_thread_exit(tid);
+    }
     tt_RtlFreeThreadActivationContextStack();
     if (act_thread_heap) {
         act_state *h = act_thread_heap;

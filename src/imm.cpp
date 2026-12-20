@@ -155,6 +155,7 @@ pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void imm_lock_region(void) { tt_mutex_region(&imm_lock); }
 std::unordered_map<DWORD, imc *> thread_default_imcs; /* per-thread default IMC (never destroyed by ImmDestroyContext) */
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
+std::unordered_set<imc *> locked_imcs;   /* IMCs pinned by lock_count > 0 across ImmDestroyContext / thread exit */
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
@@ -932,7 +933,9 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
                 }
             }
         } else {
-            disabled_threads.push_back(cur);
+            bool seen = false;
+            for (DWORD d : disabled_threads) if (d == cur) { seen = true; break; }
+            if (!seen) disabled_threads.push_back(cur);
         }
     }
     destroy_thread_ime_wnd(cur);
@@ -3234,7 +3237,13 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
         ensure_imc_imccs_locked(p);
         if (installed_imes.count(cur_kl) && p->selected_hkl != cur_kl)
             need_select = true;
-        if (p->lock_count < 0xFFu /* GMEM_LOCKCOUNT */) p->lock_count++;
+        if (p->lock_count < 0xFFu /* GMEM_LOCKCOUNT */) {
+            if (p->lock_count == 0) {
+                p->refs++;
+                locked_imcs.insert(p);
+            }
+            p->lock_count++;
+        }
     }
     if (need_select) {
         ime_mod_guard g;
@@ -3261,16 +3270,34 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
     return &p->ic;
 }
 
+static bool unlock_imc_locked(imc *p, imc **del_out)
+{
+    bool live = is_live_imc_locked(p);
+    if (!live && !locked_imcs.count(p)) return false;
+    if (p->lock_count > 0) {
+        p->lock_count--;
+        if (p->lock_count == 0 && locked_imcs.erase(p)) {
+            if (--p->refs == 0) *del_out = p;
+        }
+    }
+    return live;
+}
+
 static WINAPI BOOL tt_ImmUnlockIMC(void *himc)
 {
     if (!himc) return FALSE;
     imc *p = (imc *)himc;
-    tt::ScopedLock l(imm_lock);
-    if (!is_live_imc_locked(p)) {
+    imc *del = nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        ok = unlock_imc_locked(p, &del);
+    }
+    if (del) delete_imc(del);
+    if (!ok) {
         tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
         return FALSE;
     }
-    if (p->lock_count > 0) p->lock_count--;
     return TRUE;
 }
 
@@ -3651,7 +3678,7 @@ void tt_imm_hwnd_destroyed(HWND h)
 void tt_imm_thread_exit(DWORD tid)
 {
     if (!tid) return;
-    imc *del = nullptr;
+    std::vector<imc *> to_del;
     {
         tt::ScopedLock l(imm_lock);
         auto it = thread_default_imcs.find(tid);
@@ -3662,7 +3689,20 @@ void tt_imm_thread_exit(DWORD tid)
                 if (ait->second == c) ait = assoc.erase(ait);
                 else ++ait;
             }
-            if (c && --c->refs == 0) del = c;
+            if (c && --c->refs == 0) to_del.push_back(c);
+        }
+        for (auto lit = live_imcs.begin(); lit != live_imcs.end(); ) {
+            imc *c = *lit;
+            if (c && c->tid == tid) {
+                lit = live_imcs.erase(lit);
+                for (auto ait = assoc.begin(); ait != assoc.end(); ) {
+                    if (ait->second == c) ait = assoc.erase(ait);
+                    else ++ait;
+                }
+                if (--c->refs == 0) to_del.push_back(c);
+            } else {
+                ++lit;
+            }
         }
         tsf_disabled_threads.erase(tid);
         ime_windows.erase(tid);
@@ -3673,7 +3713,7 @@ void tt_imm_thread_exit(DWORD tid)
             else i++;
         }
     }
-    if (del) delete_imc(del);
+    for (imc *d : to_del) delete_imc(d);
 }
 }
 
@@ -3734,9 +3774,11 @@ static WINAPI void *tt_ImmLockClientImc(void *himc) { return tt_ImmLockIMC(himc)
 static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
 {
     if (!pClientImc) return;
-    imc *found = nullptr;
+    imc *del = nullptr;
+    bool invalid = false;
     {
         tt::ScopedLock l(imm_lock);
+        imc *found = nullptr;
         for (auto &kv : thread_default_imcs) {
             if (&kv.second->ic == pClientImc || kv.second == pClientImc) { found = kv.second; break; }
         }
@@ -3745,8 +3787,15 @@ static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
                 if (&p->ic == pClientImc || p == pClientImc) { found = p; break; }
             }
         }
+        if (!found) {
+            for (imc *p : locked_imcs) {
+                if (&p->ic == pClientImc || p == pClientImc) { found = p; break; }
+            }
+        }
+        if (found) invalid = !unlock_imc_locked(found, &del);
     }
-    if (found) tt_ImmUnlockIMC(found);
+    if (del) delete_imc(del);
+    if (invalid) tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
 }
 static WINAPI void *tt_ImmLockImeDpi(void *hkl)
 {

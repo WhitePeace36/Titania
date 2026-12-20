@@ -2931,9 +2931,9 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
                 pthread_mutex_lock(&g_lock);
                 bool shown = d->primary == r && !s->lost;
                 if (shown) { d->last_flip = now_ns(); pj = prepare_present(d, full_rect(s)); }
-                surf_release(s);   /* first: a surface's last release releases its DirectDraw */
-                dd_internal_release(d);
                 pthread_mutex_unlock(&g_lock);
+                surf_release(s);   /* first: a surface's last release releases its DirectDraw (outside g_lock) */
+                dd_internal_release(d);
                 pj.run();
                 pthread_mutex_lock(&g_lock);
                 return DD_OK;

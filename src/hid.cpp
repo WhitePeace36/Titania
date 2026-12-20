@@ -1449,7 +1449,8 @@ struct tt_hidh {
     pthread_cond_t c;
     uint8_t *ring;                   /* nbuf reports of len[0] bytes */
     uint32_t nbuf, head, count;
-    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; };
+    using apc_t = void (WINAPI *)(DWORD, DWORD, void *);
+    struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th; };
     std::vector<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
@@ -1468,9 +1469,12 @@ static struct {
 
 static bool has_id(const uint8_t *set, unsigned id) { return set[id / 8] & (1 << (id % 8)); }
 
+extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
+
 static void hid_finish_pend(tt_object *o, const tt_hidh::pend &p, DWORD st, DWORD len)
 {
-    tt_overlapped_complete(o, p.ov, st, len, false);
+    if (p.apc) tt_complete_io_apc(p.apc_th, p.apc, p.ov, st, len);
+    else tt_overlapped_complete(o, p.ov, st, len, false);
     if (p.busy) {
         tt_obj_lock(o);
         if (__atomic_sub_fetch(&o->nt_busy, 1, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(o);
@@ -1624,7 +1628,10 @@ void tt_hid_release(tt_object *o)
         do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
         pthread_join(h->th, NULL);
     }
-    for (auto &p : h->pending) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    for (auto &p : h->pending) {
+        if (p.apc) tt_complete_io_apc(p.apc_th, p.apc, p.ov, ST_CANCELLED, 0);
+        else tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    }
     if (h->stop_fd >= 0) close(h->stop_fd);
     free(h->ring);
     pthread_mutex_destroy(&h->m);
@@ -1634,7 +1641,8 @@ void tt_hid_release(tt_object *o)
 }
 int tt_hid_handle_dev(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.hid ? o->u.file.hid->dev : -1; }
 
-BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
+BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
+                    void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
     tt_hidh *h = o->u.file.hid;
     OVL *ov = (OVL *)ovp;
@@ -1645,7 +1653,7 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     NTSTATUS pst = 0;
     if (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (L && !tt_probe_write_range(buf, L, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
+    if (ov && !apc) tt_overlapped_start(ov);
     uint8_t stack_buf[512];
     std::vector<uint8_t> heap_buf;
     uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
@@ -1656,10 +1664,12 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
-        bool busy = !tt_is_nt_req(ov) && (((uintptr_t)ov->hEvent & ~(uintptr_t)1) == 0);
+        if (apc) tt_thread_pin(apc_th);
+        bool busy = !apc && !tt_is_nt_req(ov) && (((uintptr_t)ov->hEvent & ~(uintptr_t)1) == 0);
         if (busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
-        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer(), busy });
+        h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer(), busy, apc, apc_th });
         pthread_mutex_unlock(&h->m);
+        if (apc) return TRUE;
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
     }
@@ -1685,8 +1695,13 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     pthread_mutex_unlock(&h->m);
     if (L) memcpy(buf, tmp, L);
     if (nread) *nread = L;
-    if (ov) tt_overlapped_complete(o, ov, 0, L, true);
+    if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, L);
+    else if (ov) tt_overlapped_complete(o, ov, 0, L, true);
     return TRUE;
+}
+BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
+{
+    return tt_hid_read_ex(o, buf, n, nread, ovp, nullptr, nullptr);
 }
 
 /* the pending reads that match (all, the one with ov, or those `only` issued) end with STATUS_CANCELLED; with syncs
@@ -1753,7 +1768,8 @@ void tt_hid_thread_gone(uint64_t thread)
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */
 static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTDOWN || e == ENOTCONN ? 1167 /* ERROR_DEVICE_NOT_CONNECTED */ : e == ETIMEDOUT ? 121 /* ERROR_SEM_TIMEOUT */ : 31 /* ERROR_GEN_FAILURE */; }
 
-BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov)
+BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov,
+                     void (WINAPI *apc)(DWORD, DWORD, void *), tt_thread *apc_th)
 {
     tt_hidh *h = o->u.file.hid;
     if (written) *written = 0;
@@ -1766,13 +1782,18 @@ BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *
     const uint8_t *b = (const uint8_t *)buf;
     uint32_t L = h->len[1];
     if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
+    if (ov && !apc) tt_overlapped_start(ov);
     ssize_t r;
     do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }
     if (written) *written = L;
-    if (ov) tt_overlapped_complete(o, ov, 0, L, true);
+    if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, L);
+    else if (ov) tt_overlapped_complete(o, ov, 0, L, true);
     return TRUE;
+}
+BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov)
+{
+    return tt_hid_write_ex(o, buf, n, written, ov, nullptr, nullptr);
 }
 
 /* ---- IOCTL_HID_* ---- */
