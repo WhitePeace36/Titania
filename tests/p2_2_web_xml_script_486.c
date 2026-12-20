@@ -880,7 +880,7 @@ static void test_dictionary(void)
 
     /* Invalid pointer safety */
     CHECK(dict->lpVtbl->get_Count(dict, NULL) == E_POINTER);
-    CHECK(dict->lpVtbl->Exists(dict, &k1, NULL) == E_POINTER);
+    CHECK(dict->lpVtbl->Exists(dict, &k1, NULL) == (HRESULT)0x800A0005); /* Win11 26100 CTL_E_ILLEGALFUNCTIONCALL */
 
     VariantClear(&k1); VariantClear(&k1_upper); VariantClear(&k2); VariantClear(&v2);
     dict->lpVtbl->Release(dict);
@@ -963,7 +963,7 @@ static void test_fso_and_textstream(void)
         if (ts) {
             BSTR r1 = NULL, r2 = NULL;
             CHECK(ts->lpVtbl->ReadLine(ts, &r1) == S_OK && r1 && wcscmp(r1, L"line one") == 0);
-            CHECK(ts->lpVtbl->ReadAll(ts, &r2) == S_OK && r2 && wcscmp(r2, L"line two") == 0);
+            CHECK(ts->lpVtbl->ReadAll(ts, &r2) == S_FALSE && r2 && wcscmp(r2, L"line two") == 0); /* Win11 26100 ReadAll -> S_FALSE at EOF */
             VARIANT_BOOL eos = VARIANT_FALSE;
             CHECK(ts->lpVtbl->get_AtEndOfStream(ts, &eos) == S_OK && eos == VARIANT_TRUE);
             CHECK(ts->lpVtbl->Close(ts) == S_OK);

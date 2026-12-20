@@ -2947,6 +2947,7 @@ run "wave_1315_track4_pass2_audit (Wave 1315: Track 4 Pass-2 P0/P1 deadlocks, pr
 run "wave_1313_track2_pass2_ddraw_ui (Wave 1313: Track 2 Pass-2 P0/P1 audit fixes, 0-XMM hot UI exports, i386 timer ticks, DD1-DD4 & DestroyWindow ordering)" "WAVE_1313_TRACK2_PASS2_DDRAW_UI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1313_track2_pass2_ddraw_ui.exe
 run "wave_1317_track3_conformance_closure (Wave 1317: webservices reader/writer 0 Win11 BUGs, inetcomm mimeole 0 BUGs)" "WAVE_1317 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1317_track3_conformance_closure.exe
 run "wave_1316_file_path_volume_conformance (Wave 1316: Win11 10.0.26100 kernel32:path/volume/file + ntdll:file conformance burndown + P2-U6 win_path.h SetVolumeMountPointW)" "WAVE_1316_FILE_PATH_VOLUME_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1316_file_path_volume_conformance.exe
+run "wave_1320_scrrun_scrobj_conformance (Wave 1320: scrrun dictionary/filesystem & scrobj Win11 26100 closure, ActiveScript::Clone)" "WAVE_1320 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1320_scrrun_scrobj_conformance.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

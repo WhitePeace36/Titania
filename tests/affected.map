@@ -5272,3 +5272,7 @@ src/webservices.cpp       ^wave_1317_track3_conformance_closure\b
 src/webservices_xml.cpp   ^wave_1317_track3_conformance_closure\b
 src/webservices_internal.h ^wave_1317_track3_conformance_closure\b
 src/p4_satellites.cpp     ^wave_1317_track3_conformance_closure\b
+
+# wave_1320_scrrun_scrobj_conformance: scrrun dictionary/filesystem & scrobj Win11 26100 closure
+tests/wave_1320_scrrun_scrobj_conformance.c ^wave_1320_scrrun_scrobj_conformance\b
+src/p2_web_script_classes.cpp ^wave_1320_scrrun_scrobj_conformance\b
