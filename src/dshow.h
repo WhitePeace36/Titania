@@ -767,6 +767,7 @@ public:
     IFilterGraph_ *graph_ = nullptr;       /* not referenced (the graph holds the filter) */
     IMediaEventSink_ *sink_ = nullptr;     /* the graph's, not referenced */
     pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t sink_inflight_ = 0;
     WCHAR name_[128] = {};
     std::vector<BasePin *> pins_;
     explicit BaseFilter(const GUID &clsid);
@@ -806,13 +807,22 @@ public:
     virtual HRESULT begin_flush(InputPin *pin) { (void)pin; return S_OK; }
     virtual HRESULT end_flush(InputPin *pin) { (void)pin; return S_OK; }
     virtual HRESULT new_segment(InputPin *pin, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) { (void)pin; (void)start; (void)stop; (void)rate; return S_OK; }
-    /* under sink_lock_: leaving the graph (JoinFilterGraph) waits for a notification in flight, e.g.
-     * from the renderer's window thread */
+    /* Pin sink_ via inflight counter + unlocked AddRef and invoke Notify outside sink_lock_
+     * so re-entrant JoinFilterGraph/Stop/Pause calls from Notify never invert lock_ vs sink_lock_
+     * and zero COM calls run under a lock. */
     void notify(LONG code, LONG_PTR p1, LONG_PTR p2)
     {
+        IMediaEventSink_ *s = nullptr;
         pthread_mutex_lock(&sink_lock_);
-        if (sink_) sink_->Notify(code, p1, p2);
+        s = sink_;
+        if (s) __atomic_add_fetch(&sink_inflight_, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&sink_lock_);
+        if (s) {
+            s->AddRef();
+            __atomic_sub_fetch(&sink_inflight_, 1, __ATOMIC_RELEASE);
+            s->Notify(code, p1, p2);
+            s->Release();
+        }
     }
     BasePin *pin(size_t i) { return i < pins_.size() ? pins_[i] : nullptr; }
 };

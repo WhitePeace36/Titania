@@ -1371,6 +1371,21 @@ void free_alt_mod(HMODULE alt)
 
 } // namespace
 
+extern "C" void tt_alt_res_unload(HMODULE h)
+{
+    if (!h) return;
+    HMODULE alt = nullptr;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto it = g_alt_res_map.find(h);
+        if (it != g_alt_res_map.end()) {
+            alt = it->second.alt_mod;
+            g_alt_res_map.erase(it);
+        }
+    }
+    if (alt) free_alt_mod(alt);
+}
+
 static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lang_id, void **out_base, SIZE_T *out_size, ULONG flags)
 {
     NTSTATUS pst = 0;

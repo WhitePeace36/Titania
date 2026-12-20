@@ -170,6 +170,13 @@ static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 
 extern "C" void tt_gdi_icm_mode_erase(HDC h);
 extern "C" void tt_gdi_ext_dc_erase(HDC h);
+extern "C" void tt_gdi_ext_obj_erase(HGDIOBJ h);
+extern "C" void tt_gdi_opm_dc_erase(HDC h);
+extern "C" void tt_gdi_opm_obj_erase(HGDIOBJ h);
+extern "C" void tt_gdi_font_emf_dc_erase(HDC h);
+extern "C" void tt_gdi_ddi_local_dc_erase(HDC h);
+extern "C" void tt_gdi_ddi_local_obj_erase(HGDIOBJ h);
+extern "C" void tt_dci_dc_erase(HDC h);
 extern "C" void tt_gl_dc_erase(HDC h);
 void tt_gdi::destroy(gdi_obj *o)
 {
@@ -183,13 +190,22 @@ void tt_gdi::destroy(gdi_obj *o)
     }
     if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); }
     if (type_matches(G_DC, o->type)) {
-        tt_gdi_icm_mode_erase((HDC)o->handle);
-        tt_gdi_ext_dc_erase((HDC)o->handle);
-        tt_mf_dc_erase((HDC)o->handle);
-        tt_gl_dc_erase((HDC)o->handle);
+        HDC hdc = (HDC)o->handle;
+        tt_gdi_icm_mode_erase(hdc);
+        tt_gdi_ext_dc_erase(hdc);
+        tt_gdi_opm_dc_erase(hdc);
+        tt_gdi_font_emf_dc_erase(hdc);
+        tt_gdi_ddi_local_dc_erase(hdc);
+        tt_dci_dc_erase(hdc);
+        tt_mf_dc_erase(hdc);
+        tt_gl_dc_erase(hdc);
+    } else {
+        tt_gdi_ext_obj_erase(o->handle);
+        tt_gdi_ddi_local_obj_erase(o->handle);
     }
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
+        tt_gdi_opm_obj_erase(o->handle);
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
         if (b->map) munmap(b->map, b->map_len);
         else if (b->view) {

@@ -273,6 +273,14 @@ static std::unordered_map<uintptr_t, std::unique_ptr<DdeConvList>> conv_lists;
 static std::unordered_map<HWND, SQOS_> hwnd_qos;
 static uint8_t empty_data_sentinel[1] = { 0 };
 
+extern "C" void tt_dde_window_destroyed(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&dde_lock);
+    hwnd_qos.erase(h);
+    pthread_mutex_unlock(&dde_lock);
+}
+
 static inline uintptr_t make_tag_handle(uint32_t tag_hi, uint32_t seq)
 {
     return ((uintptr_t)tag_hi << 20) | (uintptr_t)(seq & 0xFFFFFu);

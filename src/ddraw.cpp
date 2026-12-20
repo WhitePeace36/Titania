@@ -4769,6 +4769,13 @@ DirectDraw *to_ddraw_locked(void *p)
 }
 } // namespace
 
+extern "C" void tt_ddraw_window_destroyed(HWND h)
+{
+    if (!h) return;
+    Guard g;
+    g_dsound_helpers.erase(h);
+}
+
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 static inline void dd_raise_av(ULONG_PTR rw, ULONG_PTR addr)

@@ -504,6 +504,7 @@ void show_primary(Buffer *b)
     build_show_primary(out, b);
     flush(b, out);
 }
+extern "C" void tt_console_nls_destroy(const void *key);
 void destroy(void *p)
 {
     tt::ScopedLock l(lock);
@@ -514,6 +515,7 @@ void destroy(void *p)
         active = primary_buf;
         if (primary_buf) show_primary(primary_buf);
     }
+    tt_console_nls_destroy(b);
     delete b;
 }
 

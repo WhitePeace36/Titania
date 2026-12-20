@@ -3718,9 +3718,10 @@ DWORD g_drm_app_sec = 1000;
 std::u16string g_drm_store_path = u"drmv2.lic";
 std::vector<BYTE> g_drm_app_cert;
 std::map<std::string, DrmLicenseRec> g_drm_licenses;
-std::unordered_map<HANDLE, DrmBindSession> g_drm_binds;
 std::unordered_map<void *, DrmCryptoObj> g_drm_cryptos;
-uintptr_t g_drm_next_bind = 0x44520001u;
+
+constexpr int kDrmBindKind = 0x44524D42; /* 'DRMB' */
+static void drm_bind_destroy(void *p) { delete static_cast<DrmBindSession *>(p); }
 
 static uint32_t drm_fnv1a(const void *p, size_t n)
 {
@@ -3911,18 +3912,25 @@ static WINAPI HRESULT tt_BindEx(const char *pszKeyId, DWORD dwRights, HANDLE *ph
     *phBind = nullptr;
     std::string kid;
     if (!read_cstr(pszKeyId, 256, &kid) || kid.empty()) return E_INVALIDARG;
-    HANDLE h = nullptr;
+    uint32_t seed = 0;
     {
         tt::ScopedLock lk(g_drm_lock);
         auto it = g_drm_licenses.find(kid);
         if (it == g_drm_licenses.end()) return kDrmENoLicense;
         if ((it->second.rights & dwRights) != dwRights) return kDrmERightsNotAvailable;
-        h = reinterpret_cast<HANDLE>(g_drm_next_bind++);
-        DrmBindSession sess;
-        sess.key_id = kid;
-        sess.rights = dwRights;
-        sess.key_seed = drm_fnv1a(it->second.data.data(), it->second.data.size()) ^ drm_fnv1a(kid.data(), kid.size());
-        g_drm_binds[h] = std::move(sess);
+        seed = drm_fnv1a(it->second.data.data(), it->second.data.size()) ^ drm_fnv1a(kid.data(), kid.size());
+    }
+    auto *sess = new (std::nothrow) DrmBindSession{ std::move(kid), dwRights, seed };
+    if (!sess) return E_OUTOFMEMORY;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete sess; return E_OUTOFMEMORY; }
+    o->u.custom.kind = kDrmBindKind;
+    o->u.custom.data = sess;
+    o->u.custom.destroy = drm_bind_destroy;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) {
+        tt_object_release(o);
+        return E_OUTOFMEMORY;
     }
     *phBind = h;
     return S_OK;
@@ -3937,12 +3945,12 @@ static HRESULT drm_cipher_common(HANDLE hBind, BYTE *pbData, DWORD cbData)
 {
     if (!hBind || !pbData || cbData == 0 || cbData > (16u << 20) || !tt_mem_writable(pbData, cbData))
         return E_INVALIDARG;
+    tt::Ref o = tt::handle(hBind, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != kDrmBindKind || !o->u.custom.data) return kEHandle;
     uint32_t seed = 0;
     {
         tt::ScopedLock lk(g_drm_lock);
-        auto it = g_drm_binds.find(hBind);
-        if (it == g_drm_binds.end()) return kEHandle;
-        seed = it->second.key_seed;
+        seed = static_cast<DrmBindSession *>(o->u.custom.data)->key_seed;
     }
     std::vector<BYTE> tmp(cbData);
     memcpy(tmp.data(), pbData, cbData);
@@ -3968,14 +3976,15 @@ static WINAPI HRESULT tt_KeyExchange(HANDLE hBind, const BYTE *pbClientKey, DWOR
         !tt_mem_readable(pbClientKey, cbClientKey) ||
         !pcbServerKey || !tt_mem_writable(pcbServerKey, sizeof(DWORD)))
         return E_INVALIDARG;
+    tt::Ref o = tt::handle(hBind, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != kDrmBindKind || !o->u.custom.data) return kEHandle;
     uint32_t c_hash = drm_fnv1a(pbClientKey, cbClientKey);
     uint32_t new_seed = 0;
     {
         tt::ScopedLock lk(g_drm_lock);
-        auto it = g_drm_binds.find(hBind);
-        if (it == g_drm_binds.end()) return kEHandle;
-        it->second.key_seed ^= c_hash;
-        new_seed = it->second.key_seed;
+        auto *sess = static_cast<DrmBindSession *>(o->u.custom.data);
+        sess->key_seed ^= c_hash;
+        new_seed = sess->key_seed;
     }
     BYTE srv_key[16];
     for (int i = 0; i < 4; i++) {

@@ -1717,14 +1717,28 @@ struct JobIoRateInfo {
     ULONG ControlFlags;
 };
 static_assert(sizeof(JobIoRateInfo) == 40, "JOBOBJECT_IO_RATE_CONTROL_INFORMATION ABI size");
+struct JobIoRateEntry {
+    JobIoRateInfo info{};
+    uint64_t seq = 0;
+};
 static pthread_mutex_t g_job_iorate_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uintptr_t, JobIoRateInfo> g_job_iorate_map;
+static std::unordered_map<const void *, JobIoRateEntry> g_job_iorate_map;
+static uint64_t g_job_iorate_seq = 0;
 
-static bool validate_job_handle_w705(HANDLE hJob)
+extern "C" void tt_job_iorate_destroy(const void *job_data)
 {
-    if (!hJob || tt_is_pseudo_handle(hJob)) return false;
+    if (!job_data) return;
+    pthread_mutex_lock(&g_job_iorate_lock);
+    g_job_iorate_map.erase(job_data);
+    pthread_mutex_unlock(&g_job_iorate_lock);
+}
+
+static tt::Ref lookup_job_handle_w705(HANDLE hJob)
+{
+    if (!hJob || tt_is_pseudo_handle(hJob)) return tt::Ref{};
     tt::Ref r = tt::handle(hJob, TT_OBJ_CUSTOM);
-    return r && r->u.custom.kind == 'J';
+    if (!r || r->u.custom.kind != 'J' || !r->u.custom.data) return tt::Ref{};
+    return r;
 }
 
 static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const void *ioRateControlInfo)
@@ -1733,7 +1747,8 @@ static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const v
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (!validate_job_handle_w705(hJob)) {
+    tt::Ref job = lookup_job_handle_w705(hJob);
+    if (!job) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -1744,8 +1759,15 @@ static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const v
     JobIoRateInfo info{};
     memcpy(&info, ioRateControlInfo, sizeof(info));
     info.VolumeName = nullptr;
+    const void *key = job->u.custom.data;
     pthread_mutex_lock(&g_job_iorate_lock);
-    if (g_job_iorate_map.size() < 256) g_job_iorate_map[(uintptr_t)hJob] = info;
+    if (g_job_iorate_map.size() >= 1024 && g_job_iorate_map.find(key) == g_job_iorate_map.end()) {
+        auto oldest = g_job_iorate_map.begin();
+        for (auto it = g_job_iorate_map.begin(); it != g_job_iorate_map.end(); ++it)
+            if (it->second.seq < oldest->second.seq) oldest = it;
+        if (oldest != g_job_iorate_map.end()) g_job_iorate_map.erase(oldest);
+    }
+    g_job_iorate_map[key] = { info, ++g_job_iorate_seq };
     pthread_mutex_unlock(&g_job_iorate_lock);
     return 1;
 }
@@ -1769,8 +1791,10 @@ static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const
             return 0;
         }
     }
+    tt::Ref job;
     if (hJob) {
-        if (!validate_job_handle_w705(hJob)) {
+        job = lookup_job_handle_w705(hJob);
+        if (!job) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         }
@@ -1781,10 +1805,14 @@ static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const
     }
     JobIoRateInfo found{};
     bool has = false;
-    if (hJob) {
+    if (job) {
+        const void *key = job->u.custom.data;
         pthread_mutex_lock(&g_job_iorate_lock);
-        auto it = g_job_iorate_map.find((uintptr_t)hJob);
-        if (it != g_job_iorate_map.end()) { found = it->second; has = true; }
+        auto it = g_job_iorate_map.find(key);
+        if (it != g_job_iorate_map.end()) {
+            found = it->second.info;
+            has = true;
+        }
         pthread_mutex_unlock(&g_job_iorate_lock);
     }
     if (!has) return 1;

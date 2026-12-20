@@ -1001,6 +1001,14 @@ static pthread_mutex_t g_pan_mu = PTHREAD_MUTEX_INITIALIZER;
 struct PanState_ { LONG dx; LONG dy; BOOL inertia; };
 static std::unordered_map<HWND, PanState_> g_pan_hwnds;
 
+extern "C" void tt_uxtheme_ext_window_destroyed(HWND h)
+{
+    if (!h) return;
+    { tt::ScopedLock l(g_ux_ext_lock); g_wta_nc_flags.erase(h); }
+    { tt::ScopedLock l(g_dark_hwnd_mu); g_dark_hwnds.erase(h); }
+    { tt::ScopedLock l(g_pan_mu); g_pan_hwnds.erase(h); }
+}
+
 static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
 {
     if (!hwnd || !tt_window_get(hwnd)) return FALSE;

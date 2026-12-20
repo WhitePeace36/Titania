@@ -9918,6 +9918,7 @@ class MediaStreamFilterImpl final : public tt::AggCom<MediaStreamFilterImpl, IMe
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t sink_inflight_ = 0;
     FILTER_STATE state_ = State_Stopped;
     std::shared_ptr<IReferenceClock_> clock_;
     IFilterGraph_ *graph_ = nullptr;
@@ -10003,9 +10004,17 @@ public:
     /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
     void send_complete()
     {
+        IMediaEventSink_ *s = nullptr;
         pthread_mutex_lock(&sink_lock_);
-        if (sink_) sink_->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+        s = sink_;
+        if (s) __atomic_add_fetch(&sink_inflight_, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&sink_lock_);
+        if (s) {
+            s->AddRef();
+            __atomic_sub_fetch(&sink_inflight_, 1, __ATOMIC_RELEASE);
+            s->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+            s->Release();
+        }
     }
     HRESULT WINAPI Stop() override
     {
@@ -10182,13 +10191,19 @@ public:
         if (n && !safe_read_wstr(n, 128, &s)) return E_POINTER;
         IMediaEventSink_ *sink = nullptr;
         if (g && g->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+        bool had_prev_sink = false;
         pthread_mutex_lock(&lock_);
         graph_ = g;
         pthread_mutex_lock(&sink_lock_);
+        had_prev_sink = (sink_ != nullptr && sink_ != sink);
         sink_ = sink;
         pthread_mutex_unlock(&sink_lock_);
         name_[0] = 0;
         pthread_mutex_unlock(&lock_);
+        if (had_prev_sink) {
+            while (__atomic_load_n(&sink_inflight_, __ATOMIC_ACQUIRE) > 0)
+                sched_yield();
+        }
         if (sink) sink->Release();   /* weak, like graph_ */
         return S_OK;
     }

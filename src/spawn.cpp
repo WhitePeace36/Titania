@@ -2797,6 +2797,7 @@ uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 enum { JOB_MSG_ACTIVE_PROCESS_LIMIT = 3, JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
 void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)pid, 0, msg); }
+extern "C" void tt_job_iorate_destroy(const void *job_data);
 void job_destroy(void *p)
 {
     job *j = (job *)p;
@@ -2812,6 +2813,7 @@ void job_destroy(void *p)
             if ((!o->u.process.shared || tt_spawn_claim_exit(o->u.process.shared, 0)) && o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
         tt_object_release(o);
     }
+    tt_job_iorate_destroy(j);
     delete j;
 }
 }

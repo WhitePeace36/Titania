@@ -5656,6 +5656,8 @@ static uint32_t kmt_aux_alloc(uint32_t kind)
 static bool kmt_aux_free(uint32_t h)
 {
     tt::ScopedLock l(g_kmt_ext_lock);
+    g_kmt_ctx_prio.erase(h);
+    g_kmt_ctx_inproc_prio.erase(h);
     return g_kmt_aux_handles.erase(h) != 0;
 }
 static NTSTATUS kmt_probe_ok(void *p, size_t min_sz = 4)

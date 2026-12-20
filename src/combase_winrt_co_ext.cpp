@@ -962,9 +962,9 @@ struct PV_ {
 static_assert(sizeof(PV_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
 
 pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, CapturedErrorBlock *> g_thread_err_ctx;
-std::unordered_map<DWORD, ThreadCancelState> g_cancel_threads;
-std::unordered_map<DWORD, std::vector<tt::IUnknown *>> g_service_domains;
+std::unordered_map<uint64_t, CapturedErrorBlock *> g_thread_err_ctx;
+std::unordered_map<uint64_t, ThreadCancelState> g_cancel_threads;
+std::unordered_map<uint64_t, std::vector<tt::IUnknown *>> g_service_domains;
 std::unordered_set<void *> g_live_vrf_states;
 std::vector<GUID> g_allowed_unmarshalers;
 std::vector<std::u16string> g_remote_bindings;
@@ -981,28 +981,53 @@ volatile LONG g_failed_delegate_count = 0;
 volatile LONG g_cap_failure_count = 0;
 uint64_t g_next_cancel_id = 1;
 
-void maybe_prune_cancel_thread_locked(DWORD tid)
+static uint64_t serial_for_tid(DWORD tid)
 {
-    auto it = g_cancel_threads.find(tid);
+    if (!tid || tid == current_tid()) return tt_issuer();
+    uint64_t s = 0;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if ((DWORD)t->tid == tid) { s = t->serial; break; }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return s;
+}
+
+static uint64_t serial_for_teb(uintptr_t teb_addr)
+{
+    if (!teb_addr) return 0;
+    if (tt_thread_has_teb() && (uintptr_t)tt_teb() == teb_addr) return tt_issuer();
+    uint64_t s = 0;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if ((uintptr_t)t->teb == teb_addr) { s = t->serial; break; }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return s;
+}
+
+void maybe_prune_cancel_thread_locked(uint64_t serial)
+{
+    auto it = g_cancel_threads.find(serial);
     if (it != g_cancel_threads.end() && it->second.stack.empty() && it->second.dcom_hr == S_OK) {
         g_cancel_threads.erase(it);
     }
 }
 
-void maybe_prune_service_domain_locked(DWORD tid)
+void maybe_prune_service_domain_locked(uint64_t serial)
 {
-    auto it = g_service_domains.find(tid);
+    auto it = g_service_domains.find(serial);
     if (it != g_service_domains.end() && it->second.empty()) {
         g_service_domains.erase(it);
     }
 }
 
-void unpin_cancel_entry(DWORD tid, uint64_t id)
+void unpin_cancel_entry(uint64_t serial, uint64_t id)
 {
     tt::IUnknown *drop = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_cancel_threads.find(tid);
+        auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
             for (size_t i = 0; i < st.size(); i++) {
@@ -1014,22 +1039,23 @@ void unpin_cancel_entry(DWORD tid, uint64_t id)
                     break;
                 }
             }
-            maybe_prune_cancel_thread_locked(tid);
+            maybe_prune_cancel_thread_locked(serial);
         }
     }
     if (drop) drop->Release();
 }
 
-/* Returns an AddRef'd pointer to the top live cancel object on tid (0 locks held on return). */
-tt::IUnknown *acquire_top_cancel_obj(DWORD tid, uint64_t *out_id, bool *out_entry_canceled)
+/* Returns an AddRef'd pointer to the top live cancel object on serial (0 locks held on return). */
+tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *out_entry_canceled)
 {
     tt::IUnknown *obj = nullptr;
     uint64_t id = 0;
     if (out_id) *out_id = 0;
     if (out_entry_canceled) *out_entry_canceled = false;
+    if (!serial) return nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_cancel_threads.find(tid);
+        auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
             for (size_t i = st.size(); i > 0; i--) {
@@ -1046,13 +1072,13 @@ tt::IUnknown *acquire_top_cancel_obj(DWORD tid, uint64_t *out_id, bool *out_entr
     if (!obj) return nullptr;
     if (out_id) *out_id = id;
     obj->AddRef();
-    unpin_cancel_entry(tid, id);
+    unpin_cancel_entry(serial, id);
     return obj;
 }
 
-uint32_t live_cancel_depth_locked(DWORD tid)
+uint32_t live_cancel_depth_locked(uint64_t serial)
 {
-    auto it = g_cancel_threads.find(tid);
+    auto it = g_cancel_threads.find(serial);
     if (it == g_cancel_threads.end()) return 0;
     uint32_t n = 0;
     for (const auto &e : it->second.stack) if (!e.popped) n++;
@@ -1349,13 +1375,13 @@ static WINAPI HRESULT tt_RoCaptureErrorContext(HRESULT hr)
     }
     blk->frame_count = count;
 
-    uintptr_t teb = (uintptr_t)tt_teb();
+    uint64_t serial = tt_issuer();
     CapturedErrorBlock *old_blk = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_thread_err_ctx.find(teb);
+        auto it = g_thread_err_ctx.find(serial);
         if (it != g_thread_err_ctx.end()) old_blk = it->second;
-        g_thread_err_ctx[teb] = blk;
+        g_thread_err_ctx[serial] = blk;
     }
     if (old_blk) tt_heap_free(old_blk);
     return S_OK;
@@ -1365,11 +1391,11 @@ static WINAPI void tt_RoClearError(void)
 {
     /* Clear thread error slot without initializing COM or creating OLE TLS */
     tt_ole_errorinfo_clear(true);
-    uintptr_t teb = (uintptr_t)tt_teb();
+    uint64_t serial = tt_issuer();
     CapturedErrorBlock *old_blk = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_thread_err_ctx.find(teb);
+        auto it = g_thread_err_ctx.find(serial);
         if (it != g_thread_err_ctx.end()) {
             old_blk = it->second;
             g_thread_err_ctx.erase(it);
@@ -1581,10 +1607,11 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
     HRESULT hr = readMemoryCallback(context, targetTebAddress + ole_off, ptr_sz, scratch);
     if (hr < 0) { tt_heap_free(scratch); return hr; }
 
+    uint64_t target_serial = serial_for_teb((uintptr_t)targetTebAddress);
     CapturedErrorBlock *blk = nullptr;
-    {
+    if (target_serial) {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_thread_err_ctx.find((uintptr_t)targetTebAddress);
+        auto it = g_thread_err_ctx.find(target_serial);
         if (it != g_thread_err_ctx.end()) blk = it->second;
     }
     if (!blk) { tt_heap_free(scratch); return E_FAIL; }
@@ -1816,19 +1843,19 @@ static WINAPI HRESULT tt_CoAllowUnmarshalerCLSID(const GUID *clsid)
 
 static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
 {
-    DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     if (pUnk) {
         if (!probe_com_obj(pUnk)) return E_INVALIDARG;
         pUnk->AddRef();
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
         tt::ScopedLock l(g_state_lock);
-        g_cancel_threads[tid].stack.push_back({ pUnk, id, 0, false, false, 0 });
+        g_cancel_threads[serial].stack.push_back({ pUnk, id, 0, false, false, 0 });
         return S_OK;
     }
     tt::IUnknown *popped = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_cancel_threads.find(tid);
+        auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
             for (size_t i = st.size(); i > 0; i--) {
@@ -1841,7 +1868,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
                     break;
                 }
             }
-            maybe_prune_cancel_thread_locked(tid);
+            maybe_prune_cancel_thread_locked(serial);
         }
     }
     if (popped) popped->Release();
@@ -1857,8 +1884,8 @@ static WINAPI HRESULT tt_CoGetCancelObject(DWORD dwThreadId, const GUID *iid, vo
     GUID giid{};
     if (!iid || !tt_probe_read_val(iid, &giid, &st)) return E_INVALIDARG;
 
-    DWORD tid = dwThreadId ? dwThreadId : current_tid();
-    tt::IUnknown *obj = acquire_top_cancel_obj(tid, nullptr, nullptr);
+    uint64_t serial = serial_for_tid(dwThreadId);
+    tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, nullptr);
     if (!obj) return E_NOINTERFACE;
     HRESULT hr = obj->QueryInterface(giid, ppUnk);
     obj->Release();
@@ -1867,9 +1894,9 @@ static WINAPI HRESULT tt_CoGetCancelObject(DWORD dwThreadId, const GUID *iid, vo
 
 static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
 {
-    DWORD tid = dwThreadId ? dwThreadId : current_tid();
+    uint64_t serial = serial_for_tid(dwThreadId);
     uint64_t entry_id = 0;
-    tt::IUnknown *obj = acquire_top_cancel_obj(tid, &entry_id, nullptr);
+    tt::IUnknown *obj = acquire_top_cancel_obj(serial, &entry_id, nullptr);
     if (!obj) return CO_E_CANCEL_DISABLED_;
 
     ICancelMethodCalls_ *cmc = nullptr;
@@ -1881,7 +1908,7 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     cmc->Release();
     if (hr >= 0) {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_cancel_threads.find(tid);
+        auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             for (auto &e : it->second.stack) {
                 if (e.id == entry_id && !e.popped) {
@@ -1897,9 +1924,9 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
 
 static WINAPI HRESULT tt_CoTestCancel(void)
 {
-    DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     bool entry_canceled = false;
-    tt::IUnknown *obj = acquire_top_cancel_obj(tid, nullptr, &entry_canceled);
+    tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, &entry_canceled);
     if (obj) {
         ICancelMethodCalls_ *cmc = nullptr;
         HRESULT hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
@@ -2016,10 +2043,10 @@ static WINAPI HRESULT tt_DcomChannelSetHResult(void *pvReserved, ULONG *pulReser
         ULONG dummy = 0;
         if (!tt_probe_read_val(pulReserved, &dummy, &st)) return E_INVALIDARG;
     }
-    DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     tt::ScopedLock l(g_state_lock);
-    g_cancel_threads[tid].dcom_hr = appsHR;
-    maybe_prune_cancel_thread_locked(tid);
+    g_cancel_threads[serial].dcom_hr = appsHR;
+    maybe_prune_cancel_thread_locked(serial);
     return S_OK;
 }
 
@@ -2030,9 +2057,9 @@ static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
     if (!probe_com_obj(pObjContext)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
     pObjContext->AddRef();
-    DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     tt::ScopedLock l(g_state_lock);
-    g_service_domains[tid].push_back(pObjContext);
+    g_service_domains[serial].push_back(pObjContext);
     return S_OK;
 }
 
@@ -2043,15 +2070,15 @@ static WINAPI HRESULT tt_CoPopServiceDomain(tt::IUnknown **ppObjContext)
         return E_INVALIDARG;
     *ppObjContext = nullptr;
 
-    DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     tt::IUnknown *ctx = nullptr;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it = g_service_domains.find(tid);
+        auto it = g_service_domains.find(serial);
         if (it == g_service_domains.end() || it->second.empty()) return E_UNEXPECTED_;
         ctx = it->second.back();
         it->second.pop_back();
-        maybe_prune_service_domain_locked(tid);
+        maybe_prune_service_domain_locked(serial);
     }
     *ppObjContext = ctx;
     return S_OK;
@@ -2080,14 +2107,14 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
 
     if (pushed) {
         tt::IUnknown *popped = nullptr;
-        DWORD tid = current_tid();
+        uint64_t serial = tt_issuer();
         {
             tt::ScopedLock l(g_state_lock);
-            auto it = g_service_domains.find(tid);
+            auto it = g_service_domains.find(serial);
             if (it != g_service_domains.end() && !it->second.empty()) {
                 popped = it->second.back();
                 it->second.pop_back();
-                maybe_prune_service_domain_locked(tid);
+                maybe_prune_service_domain_locked(serial);
             }
         }
         if (popped) popped->Release();
@@ -2316,6 +2343,7 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
     if (!vs) return E_OUTOFMEMORY;
 
     DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     int apt_type = -1, apt_qual = 0;
     auto get_apt = cb_api<HRESULT (WINAPI *)(int *, int *)>("ole32", "CoGetApartmentType");
     if (get_apt) get_apt(&apt_type, &apt_qual);
@@ -2323,9 +2351,9 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it_sd = g_service_domains.find(tid);
+        auto it_sd = g_service_domains.find(serial);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
-        cancel_depth = live_cancel_depth_locked(tid);
+        cancel_depth = live_cancel_depth_locked(serial);
         g_live_vrf_states.insert(vs);
     }
 
@@ -2354,15 +2382,16 @@ static WINAPI HRESULT tt_CoVrfCheckThreadState(void *pvState)
         return E_INVALIDARG;
 
     DWORD tid = current_tid();
+    uint64_t serial = tt_issuer();
     if (snap.tid != tid || snap.apartment != tt_com_apartment())
         return S_FALSE;
 
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
         tt::ScopedLock l(g_state_lock);
-        auto it_sd = g_service_domains.find(tid);
+        auto it_sd = g_service_domains.find(serial);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
-        cancel_depth = live_cancel_depth_locked(tid);
+        cancel_depth = live_cancel_depth_locked(serial);
     }
     if (snap.service_domain_depth != sd_depth || snap.cancel_depth != cancel_depth)
         return S_FALSE;
@@ -2486,6 +2515,43 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
     for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
     for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
     __atomic_store_n(&g_cleanup_flags, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
+{
+    if (!serial) return;
+    CapturedErrorBlock *err_blk = nullptr;
+    std::vector<tt::IUnknown *> release_list;
+    {
+        tt::ScopedLock l(g_state_lock);
+        auto ite = g_thread_err_ctx.find(serial);
+        if (ite != g_thread_err_ctx.end()) {
+            err_blk = ite->second;
+            g_thread_err_ctx.erase(ite);
+        }
+        auto itc = g_cancel_threads.find(serial);
+        if (itc != g_cancel_threads.end()) {
+            auto &st = itc->second.stack;
+            for (size_t i = 0; i < st.size(); ) {
+                st[i].popped = true;
+                if (st[i].in_use == 0) {
+                    release_list.push_back(st[i].obj);
+                    st.erase(st.begin() + (long)i);
+                } else {
+                    i++;
+                }
+            }
+            itc->second.dcom_hr = S_OK;
+            if (st.empty()) g_cancel_threads.erase(itc);
+        }
+        auto its = g_service_domains.find(serial);
+        if (its != g_service_domains.end()) {
+            release_list.insert(release_list.end(), its->second.begin(), its->second.end());
+            g_service_domains.erase(its);
+        }
+    }
+    if (err_blk) tt_heap_free(err_blk);
+    for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
 }
 
 static WINAPI void tt_SetCleanupFlag(DWORD dwFlag)

@@ -232,6 +232,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     munmap(file, (size_t)st.st_size);
     return r;
 }
+extern "C" void tt_alt_res_unload(HMODULE h);
 /* whether h was a datafile handle (and is unmapped now) */
 static bool free_datafile(HMODULE h)
 {
@@ -241,6 +242,7 @@ static bool free_datafile(HMODULE h)
     for (datafile **p = &datafiles; *p; p = &(*p)->next)
         if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; found = true; break; }
     pthread_mutex_unlock(&datafile_lock);
+    if (found) tt_alt_res_unload(h);
     return found;
 }
 static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
@@ -521,6 +523,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
      * share hold for MEM_IMAGE), and never double-unmap an already-unmapped image or touch unrelated
      * MEM_PRIVATE allocations. */
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
+    tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
     if (c.ldr) tt_heap_free(c.ldr->DdagNode);
     tt_heap_free(c.ldr);
@@ -617,6 +620,7 @@ void tt_loader::release_module(tt_module *m)
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
             }
             notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+            tt_alt_res_unload((HMODULE)m->base);
             if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;
         }

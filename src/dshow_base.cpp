@@ -1237,12 +1237,13 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 {
     IMediaEventSink_ *sink = nullptr;
     if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
-    bool had_prev = false;
+    bool had_prev = false, had_prev_sink = false;
     {
         tt::ScopedLock l(lock_);
         had_prev = (graph_ != nullptr && graph_ != graph);
         graph_ = graph;
         pthread_mutex_lock(&sink_lock_);
+        had_prev_sink = (sink_ != nullptr && sink_ != sink);
         sink_ = sink;
         pthread_mutex_unlock(&sink_lock_);
         wcopy(name_, 128, name);
@@ -1250,6 +1251,10 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     if (had_prev) {
         size_t stripe = ((uintptr_t)this >> 6) & 63u;
         while (__atomic_load_n(&g_graph_qfi_inflight[stripe], __ATOMIC_ACQUIRE) > 0)
+            sched_yield();
+    }
+    if (had_prev_sink) {
+        while (__atomic_load_n(&sink_inflight_, __ATOMIC_ACQUIRE) > 0)
             sched_yield();
     }
     if (sink) sink->Release();   /* weak, like graph_ */

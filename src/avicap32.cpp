@@ -353,6 +353,20 @@ struct CapWindowState {
 
 static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, CapWindowState *> g_cap_windows;
+
+extern "C" void tt_avicap32_window_destroyed(HWND h)
+{
+    if (!h) return;
+    CapWindowState *st = nullptr;
+    pthread_mutex_lock(&g_cap_lock);
+    auto it = g_cap_windows.find(h);
+    if (it != g_cap_windows.end()) {
+        st = it->second;
+        g_cap_windows.erase(it);
+    }
+    pthread_mutex_unlock(&g_cap_lock);
+    delete st;
+}
 static bool g_class_registered = false;
 static const WCHAR kCapClassName[] = { 'T', 'i', 't', 'a', 'n', 'i', 'a', 'A', 'v', 'i', 'C', 'a', 'p', 0 };
 

@@ -238,29 +238,15 @@ struct LastRespState {
     DWORD err = 0;
     std::string text;
 };
-pthread_mutex_t g_last_resp_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uint64_t, LastRespState> *g_last_resp_map = nullptr;
+static thread_local LastRespState g_last_resp;
 void set_last_resp(DWORD err, const std::string &text)
 {
-    uint64_t tid = (uint64_t)(uintptr_t)pthread_self();
-    pthread_mutex_lock(&g_last_resp_mu);
-    if (!g_last_resp_map) g_last_resp_map = new std::unordered_map<uint64_t, LastRespState>();
-    if (g_last_resp_map->size() > 256 && g_last_resp_map->find(tid) == g_last_resp_map->end())
-        g_last_resp_map->clear();
-    (*g_last_resp_map)[tid] = { err, text };
-    pthread_mutex_unlock(&g_last_resp_mu);
+    g_last_resp.err = err;
+    g_last_resp.text = text;
 }
 LastRespState get_last_resp()
 {
-    uint64_t tid = (uint64_t)(uintptr_t)pthread_self();
-    LastRespState r;
-    pthread_mutex_lock(&g_last_resp_mu);
-    if (g_last_resp_map) {
-        auto it = g_last_resp_map->find(tid);
-        if (it != g_last_resp_map->end()) r = it->second;
-    }
-    pthread_mutex_unlock(&g_last_resp_mu);
-    return r;
+    return g_last_resp;
 }
 
 struct inet;

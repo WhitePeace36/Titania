@@ -2145,6 +2145,19 @@ public:
         }
     }
 
+    ITfDocumentMgr_ *erase_hwnd_focus(HWND h)
+    {
+        ITfDocumentMgr_ *ext = nullptr;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        auto it = hwnd_focus_.find(h);
+        if (it != hwnd_focus_.end()) {
+            if (it->second.first && !it->second.second) ext = it->second.first;
+            hwnd_focus_.erase(it);
+        }
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        return ext;
+    }
+
     void notify_init_dm(ITfDocumentMgr_ *dm)
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
@@ -3824,6 +3837,26 @@ struct InputScopeData {
 
 static pthread_mutex_t g_scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, InputScopeData> g_hwnd_scopes;
+
+extern "C" void tt_msctf_window_destroyed(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&g_scope_lock);
+    g_hwnd_scopes.erase(h);
+    pthread_mutex_unlock(&g_scope_lock);
+
+    std::vector<ThreadMgrImpl *> tms;
+    pthread_mutex_lock(&g_tm_lock);
+    for (auto &kv : g_thread_mgrs)
+        if (kv.second && kv.second->try_addref()) tms.push_back(kv.second);
+    pthread_mutex_unlock(&g_tm_lock);
+
+    for (ThreadMgrImpl *tm : tms) {
+        ITfDocumentMgr_ *ext = tm->erase_hwnd_focus(h);
+        if (ext) ext->Release();
+        tm->Release();
+    }
+}
 
 class InputScopeImpl final : public tt::Com<InputScopeImpl, ITfInputScope_> {
     InputScopeData data_;

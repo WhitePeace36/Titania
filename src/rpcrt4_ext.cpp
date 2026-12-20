@@ -163,8 +163,6 @@ std::unordered_map<ULONG, ServerAuthEntry> g_server_auth;
 void *g_authz_fn = nullptr;
 LONG g_cancel_timeout = -1; /* RPC_C_CANCEL_INFINITE_TIMEOUT */
 bool g_dont_serialize_ctx = false;
-struct ThreadCancelState { LONG timeout; bool cancelled; };
-std::unordered_map<void *, ThreadCancelState> g_thread_cancels;
 std::unordered_map<void *, void *> g_async_bindings;
 std::unordered_set<void *> g_live_ee;
 void *g_rpc_listen_hwnd = nullptr;
@@ -404,20 +402,31 @@ static WINAPI LONG tt_RpcBindingServerFromClient(void *client, void **server)
 
 /* ================================================================== Thread Cancellation */
 
-static std::unordered_set<DWORD> g_cancelled_tids;
+static std::unordered_set<uint64_t> g_cancelled_serials;
+
+extern "C" void tt_rpcrt4_thread_exit(uint64_t serial)
+{
+    if (!serial) return;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_cancelled_serials.erase(serial);
+}
 
 static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
 {
-    static void *gtid_slot;
-    auto pGtid = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&gtid_slot, "kernel32", "GetThreadId");
-    DWORD tid = (thread_handle && pGtid) ? pGtid(thread_handle) : 0;
-    if (!tid) {
+    (void)timeout;
+    uint64_t serial = 0;
+    if (thread_handle == (void *)(intptr_t)-2) {
+        serial = tt_issuer();
+    } else if (thread_handle) {
+        tt::Ref o = tt::handle((HANDLE)thread_handle, TT_OBJ_THREAD);
+        if (o && o->u.thread.t) serial = o->u.thread.t->serial;
+    }
+    if (!serial) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return ERROR_ACCESS_DENIED;
     }
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_thread_cancels[thread_handle] = { timeout, true };
-    g_cancelled_tids.insert(tid);
+    g_cancelled_serials.insert(serial);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
@@ -1712,12 +1721,10 @@ static WINAPI LONG tt_RpcServerInqIf(const GUID *if_uuid, const GUID *mgr_type, 
 static WINAPI LONG tt_RpcServerTestCancel(void *binding)
 {
     if (binding && tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
-    static void *gctid_slot;
-    auto pCurTid = (DWORD (WINAPI *)(void))tt_cached_builtin(&gctid_slot, "kernel32", "GetCurrentThreadId");
-    DWORD tid = pCurTid ? pCurTid() : 0;
-    if (!tid) return RPC_S_NO_CALL_ACTIVE;
+    uint64_t serial = tt_issuer();
+    if (!serial) return RPC_S_NO_CALL_ACTIVE;
     tt::ScopedLock l(g_rpc_ext_lock);
-    return g_cancelled_tids.erase(tid) ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+    return g_cancelled_serials.erase(serial) ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
 }
 static WINAPI LONG tt_RpcTestCancel(void) { return tt_RpcServerTestCancel(nullptr); }
 static WINAPI void tt_RpcServerYield(void) {}

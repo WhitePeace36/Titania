@@ -1033,6 +1033,20 @@ TT_IMAGE_PROCS("atl", wndproc_atlax, (void *)atl_ax_wndproc)
 
 } /* anonymous namespace */
 
+extern "C" void tt_atl_window_destroyed(HWND h)
+{
+    if (!h) return;
+    AxHostRecord drop;
+    {
+        tt::ScopedLock lk(g_ax_lock);
+        auto it = g_ax_hosts.find(h);
+        if (it != g_ax_hosts.end()) {
+            drop = std::move(it->second);
+            g_ax_hosts.erase(it);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ ATL Core COM Helpers */
 
 static WINAPI HRESULT tt_AtlAdvise(tt::IUnknown *pUnkCP, tt::IUnknown *pUnk, const GUID *iid, DWORD *pdw)

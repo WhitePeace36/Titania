@@ -301,6 +301,24 @@ std::unordered_map<HGDIOBJ, obj_assoc_entry>       g_obj_assoc;
 std::unordered_map<HGDIOBJ, tracked_handle_entry>  g_tracked_handles;
 std::unordered_map<HDC, dci_dc_entry>              g_dci_initialized;
 
+extern "C" void tt_gdi_ddi_local_dc_erase(HDC hdc)
+{
+    if (!hdc) return;
+    tt::ScopedLock l(g_ddi_local_lock);
+    g_dc_cache_state.erase(hdc);
+    g_dci_initialized.erase(hdc);
+    g_obj_assoc.erase((HGDIOBJ)hdc);
+    g_tracked_handles.erase((HGDIOBJ)hdc);
+}
+
+extern "C" void tt_gdi_ddi_local_obj_erase(HGDIOBJ obj)
+{
+    if (!obj) return;
+    tt::ScopedLock l(g_ddi_local_lock);
+    g_obj_assoc.erase(obj);
+    g_tracked_handles.erase(obj);
+}
+
 uint64_t g_km_gen = 0;
 uint32_t g_tex_handle_seq = 0x1000u;
 uint64_t g_track_seq = 0;

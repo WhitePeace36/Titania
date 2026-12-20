@@ -453,6 +453,8 @@ void register_class()
 }
 
 static pthread_mutex_t g_ui_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ui_cv = PTHREAD_COND_INITIALIZER;
+static bool g_ui_starting = false;
 static HWND g_quartz_ui_hwnd = nullptr;
 static DWORD g_quartz_ui_tid = 0;
 struct QuartzUiInit { HANDLE ready; };
@@ -478,22 +480,40 @@ static HWND ensure_quartz_ui_thread()
 {
     HWND h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
     if (h && w32.IsWindow(h)) return h;
-    tt::ScopedLock l(g_ui_lock);
-    h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
-    if (h && w32.IsWindow(h)) return h;
-    HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ev) return nullptr;
-    auto *init = new (std::nothrow) QuartzUiInit{ ev };
-    if (!init) { w32.CloseHandle(ev); return nullptr; }
-    HANDLE th = thread_start(quartz_ui_thread_proc, init);
-    if (th) {
-        w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
-        w32.CloseHandle(th);
-    } else {
-        delete init;
+    pthread_mutex_lock(&g_ui_lock);
+    for (;;) {
+        h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+        if (h && w32.IsWindow(h)) {
+            pthread_mutex_unlock(&g_ui_lock);
+            return h;
+        }
+        if (!g_ui_starting) {
+            g_ui_starting = true;
+            break;
+        }
+        pthread_cond_wait(&g_ui_cv, &g_ui_lock);
     }
-    w32.CloseHandle(ev);
-    return __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ui_lock);
+    HANDLE ev = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev) {
+        auto *init = new (std::nothrow) QuartzUiInit{ ev };
+        if (init) {
+            HANDLE th = thread_start(quartz_ui_thread_proc, init);
+            if (th) {
+                w32.WaitForSingleObject(ev, 0xFFFFFFFFu /* INFINITE */);
+                w32.CloseHandle(th);
+            } else {
+                delete init;
+            }
+        }
+        w32.CloseHandle(ev);
+    }
+    pthread_mutex_lock(&g_ui_lock);
+    g_ui_starting = false;
+    pthread_cond_broadcast(&g_ui_cv);
+    pthread_mutex_unlock(&g_ui_lock);
+    HWND out = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
+    return (out && w32.IsWindow(out)) ? out : nullptr;
 }
 
 class VideoWindowImpl final : public IVideoWindow_ {

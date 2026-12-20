@@ -300,6 +300,16 @@ std::unordered_map<HWND, void *> g_dwm_swapchains;
 std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
 DWORD g_dwm_last_flick_action = 0;
 
+extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock l(dwm_lock);
+    iconics.erase(h);
+    mil_attached.erase(h);
+    g_dwm_swapchains.erase(h);
+    g_dwm_surface_updates.erase(h);
+}
+
 bool dwm_is_window(HWND h)
 {
     if (!h) return false;

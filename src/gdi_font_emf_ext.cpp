@@ -386,6 +386,14 @@ std::vector<eudc_link_entry> g_eudc_links;
 std::unordered_map<std::u16string, ULONG> g_eudc_face_ts;
 std::unordered_map<HDC, form_page_state> g_form_pages;
 std::unordered_map<HDC, gls_dc_state> g_gls_state;
+
+extern "C" void tt_gdi_font_emf_dc_erase(HDC hdc)
+{
+    if (!hdc) return;
+    tt::ScopedLock l(g_font_emf_lock);
+    g_form_pages.erase(hdc);
+    g_gls_state.erase(hdc);
+}
 std::unordered_map<std::u16string, int32_t> g_driver_refs;
 std::unordered_map<HANDLE, emf_spool_doc> g_emf_spools;
 uint64_t g_emf_spool_gen = 1;

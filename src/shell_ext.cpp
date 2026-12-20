@@ -3952,6 +3952,22 @@ HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child)
     return br;
 }
 
+extern "C" {
+void tt_user32_ui_ext_window_destroyed(HWND);
+void tt_uxtheme_ext_window_destroyed(HWND);
+void tt_dwmapi_ext_window_destroyed(HWND);
+void tt_user32_more_window_destroyed(HWND);
+void tt_dde_window_destroyed(HWND);
+void tt_ui_satellites_window_destroyed(HWND);
+void tt_msctf_window_destroyed(HWND);
+void tt_comctl32_window_destroyed(HWND);
+void tt_ddraw_window_destroyed(HWND);
+void tt_p4_satellites_window_destroyed(HWND);
+void tt_p2_launcher_ui_window_destroyed(HWND);
+void tt_avicap32_window_destroyed(HWND);
+void tt_atl_window_destroyed(HWND);
+}
+
 /* Called from user32_window.cpp::destroy_window() to release per-HWND resources cleanly off-lock */
 extern "C" void tt_shell_window_destroyed(HWND h)
 {
@@ -4026,6 +4042,21 @@ extern "C" void tt_shell_window_destroyed(HWND h)
         }
     }
     for (paint_anim *a : dead_anims) paint_anim_unref(a);
+
+    /* Wave 1344: purge recycled-HWND side maps across all UI/COM modules. */
+    tt_user32_ui_ext_window_destroyed(h);
+    tt_uxtheme_ext_window_destroyed(h);
+    tt_dwmapi_ext_window_destroyed(h);
+    tt_user32_more_window_destroyed(h);
+    tt_dde_window_destroyed(h);
+    tt_ui_satellites_window_destroyed(h);
+    tt_msctf_window_destroyed(h);
+    tt_comctl32_window_destroyed(h);
+    tt_ddraw_window_destroyed(h);
+    tt_p4_satellites_window_destroyed(h);
+    tt_p2_launcher_ui_window_destroyed(h);
+    tt_avicap32_window_destroyed(h);
+    tt_atl_window_destroyed(h);
 }
 static WINAPI HANDLE tt_GetWindowTheme(HWND w)
 {

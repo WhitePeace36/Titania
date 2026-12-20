@@ -6078,6 +6078,13 @@ static WINAPI void tt_MenuHelp(UINT uMsg, WPARAM wParam, LPARAM lParam, HANDLE h
 static pthread_mutex_t g_draglist_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, bool> g_draglists;
 
+extern "C" void tt_comctl32_window_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock l(g_draglist_lock);
+    g_draglists.erase(h);
+}
+
 static WINAPI BOOL tt_MakeDragList(HWND hLB)
 {
     if (!tt_window_get(hLB)) return FALSE;

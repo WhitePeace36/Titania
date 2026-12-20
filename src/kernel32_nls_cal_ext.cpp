@@ -31,6 +31,7 @@
 
 extern int tt_console_tty_kind(HANDLE h);
 extern int tt_console_buffer_kind(HANDLE h);
+extern int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj);
 
 namespace {
 
@@ -900,9 +901,35 @@ struct SortHandleSlot {
 pthread_mutex_t g_sort_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SortHandleSlot> g_sort_slots;
 
+struct ConsoleNlsEntry {
+    DWORD mode = 0;
+    uint64_t seq = 0;
+};
 pthread_mutex_t g_console_nls_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HANDLE, DWORD> g_console_nls_modes;
+std::unordered_map<const void *, ConsoleNlsEntry> g_console_nls_modes;
+uint64_t g_console_nls_seq = 0;
 constexpr size_t MAX_CONSOLE_NLS_ENTRIES = 1024u;
+
+extern "C" void tt_console_nls_destroy(const void *key)
+{
+    if (!key) return;
+    tt::ScopedLock l(g_console_nls_lock);
+    g_console_nls_modes.erase(key);
+}
+
+static const void *console_nls_key(HANDLE hConsole, tt::Ref &pin)
+{
+    tt_object *co = nullptr;
+    if (tt_console_buffer_kind_ref(hConsole, &co) != 0 && co) {
+        pin = tt::Ref(co);
+        return co->u.custom.data ? co->u.custom.data : (const void *)co;
+    }
+    if (tt_console_tty_kind(hConsole) != 0) {
+        pin = tt::handle(hConsole, TT_OBJ_FILE);
+        return pin ? (const void *)pin.get() : (const void *)hConsole;
+    }
+    return nullptr;
+}
 
 std::atomic<DWORD> g_daylight_flag{0};
 
@@ -1660,19 +1687,27 @@ static WINAPI BOOL tt_GetConsoleNlsMode(HANDLE hConsole, DWORD *lpdwNlsMode)
         tt_set_last_error(ERR_NOACCESS_K2);
         return FALSE;
     }
-    if (tt_console_buffer_kind(hConsole) == 0 && tt_console_tty_kind(hConsole) == 0) {
+    tt::Ref pin;
+    const void *key = console_nls_key(hConsole, pin);
+    if (!key) {
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
-    tt::ScopedLock l(g_console_nls_lock);
-    auto it = g_console_nls_modes.find(hConsole);
-    *lpdwNlsMode = (it != g_console_nls_modes.end()) ? it->second : 0u;
+    DWORD mode = 0u;
+    {
+        tt::ScopedLock l(g_console_nls_lock);
+        auto it = g_console_nls_modes.find(key);
+        if (it != g_console_nls_modes.end()) mode = it->second.mode;
+    }
+    *lpdwNlsMode = mode;
     return TRUE;
 }
 
 static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
 {
-    if (tt_console_buffer_kind(hConsole) == 0 && tt_console_tty_kind(hConsole) == 0) {
+    tt::Ref pin;
+    const void *key = console_nls_key(hConsole, pin);
+    if (!key) {
         tt_set_last_error(ERR_INVALID_HANDLE_K2);
         return FALSE;
     }
@@ -1681,12 +1716,17 @@ static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
         tt_set_last_error(ERR_INVALID_PARAMETER_K2);
         return FALSE;
     }
-    tt::ScopedLock l(g_console_nls_lock);
-    if (g_console_nls_modes.size() >= MAX_CONSOLE_NLS_ENTRIES
-        && g_console_nls_modes.find(hConsole) == g_console_nls_modes.end()) {
-        g_console_nls_modes.clear();
+    {
+        tt::ScopedLock l(g_console_nls_lock);
+        if (g_console_nls_modes.size() >= MAX_CONSOLE_NLS_ENTRIES
+            && g_console_nls_modes.find(key) == g_console_nls_modes.end()) {
+            auto oldest = g_console_nls_modes.begin();
+            for (auto it = g_console_nls_modes.begin(); it != g_console_nls_modes.end(); ++it)
+                if (it->second.seq < oldest->second.seq) oldest = it;
+            if (oldest != g_console_nls_modes.end()) g_console_nls_modes.erase(oldest);
+        }
+        g_console_nls_modes[key] = { fdwNlsMode, ++g_console_nls_seq };
     }
-    g_console_nls_modes[hConsole] = fdwNlsMode;
     return TRUE;
 }
 

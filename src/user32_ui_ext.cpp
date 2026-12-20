@@ -61,6 +61,26 @@ std::unordered_set<HWND> g_print_redirected;
 std::unordered_set<HWND> g_intercept_windows;
 std::unordered_set<DWORD> g_touchpad_threads;
 std::unordered_set<HWND> g_touchpad_windows;
+
+extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock l(uext_lock);
+    g_shell_hooks.erase(h);
+    g_sys_menus.erase(h);
+    g_winnls_enabled.erase(h);
+    g_delegated_input.erase(h);
+    for (auto it = g_delegated_input.begin(); it != g_delegated_input.end(); )
+        it = (it->second == h) ? g_delegated_input.erase(it) : std::next(it);
+    g_print_redirected.erase(h);
+    g_intercept_windows.erase(h);
+    g_touchpad_windows.erase(h);
+    if (g_progman_hwnd == h) g_progman_hwnd = nullptr;
+    if (g_taskman_hwnd == h) g_taskman_hwnd = nullptr;
+    if (g_shell_hwnd == h) g_shell_hwnd = nullptr;
+    if (g_shell_lv_hwnd == h) g_shell_lv_hwnd = nullptr;
+    if (g_logon_notify_hwnd == h) g_logon_notify_hwnd = nullptr;
+}
 DWORD g_max_touchpad_sensitivity = 0;
 int32_t g_imm_entry_table_init = 0;
 HINSTANCE g_user32_hinst = nullptr;

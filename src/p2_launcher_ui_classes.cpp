@@ -3025,6 +3025,10 @@ struct IActiveIMMMessagePumpOwner_ : tt::IUnknown {
     virtual HRESULT WINAPI Resume(DWORD dwCookie) = 0;
 };
 
+class ActiveIMMAppImpl;
+static pthread_mutex_t g_aimm_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<ActiveIMMAppImpl *> g_live_aimms;
+
 class ActiveIMMAppImpl final : public IActiveIMMApp_ {
     struct PumpTearOff final : public IActiveIMMMessagePumpOwner_ {
         ActiveIMMAppImpl *owner_;
@@ -3063,10 +3067,28 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
     std::unordered_map<uintptr_t, ImcState> imcs_;
     std::unordered_map<uintptr_t, HIMC_> hwnd_imc_;
 
-    ~ActiveIMMAppImpl() { pthread_mutex_destroy(&mu_); }
+    ~ActiveIMMAppImpl()
+    {
+        pthread_mutex_lock(&g_aimm_lock);
+        g_live_aimms.erase(this);
+        pthread_mutex_unlock(&g_aimm_lock);
+        pthread_mutex_destroy(&mu_);
+    }
 
 public:
-    ActiveIMMAppImpl() : pump_(this) {}
+    ActiveIMMAppImpl() : pump_(this)
+    {
+        pthread_mutex_lock(&g_aimm_lock);
+        g_live_aimms.insert(this);
+        pthread_mutex_unlock(&g_aimm_lock);
+    }
+
+    void erase_hwnd(HWND h)
+    {
+        pthread_mutex_lock(&mu_);
+        hwnd_imc_.erase((uintptr_t)h);
+        pthread_mutex_unlock(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -13898,6 +13920,19 @@ static pthread_mutex_t g_tiptsf_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<HWND> g_tiptsf_hooks;
 static uint32_t g_tiptsf_caret_tracking = 0;
 static HWND g_tiptsf_last_caret_hwnd = nullptr;
+
+extern "C" void tt_p2_launcher_ui_window_destroyed(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&g_aimm_lock);
+    for (ActiveIMMAppImpl *a : g_live_aimms) a->erase_hwnd(h);
+    pthread_mutex_unlock(&g_aimm_lock);
+
+    pthread_mutex_lock(&g_tiptsf_lock);
+    g_tiptsf_hooks.erase(h);
+    if (g_tiptsf_last_caret_hwnd == h) g_tiptsf_last_caret_hwnd = nullptr;
+    pthread_mutex_unlock(&g_tiptsf_lock);
+}
 
 static WINAPI HRESULT tt_tiptsf_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {

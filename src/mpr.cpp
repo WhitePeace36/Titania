@@ -330,8 +330,6 @@ struct MprState {
     std::vector<WNetConn> conns;
     uintptr_t next_enum_id = 0x4D500001u;
     std::unordered_map<HANDLE, WNetEnumState> enums;
-    std::unordered_map<uintptr_t, WNetExtError> ext_errors;
-    std::unordered_map<uintptr_t, std::string> nps_custom_text;
     std::unordered_map<void *, DWORD> nps_notifies;
     std::unordered_map<std::string, DWORD> pwd_status;
     std::unordered_map<std::string, std::vector<uint8_t>> pw_cache;
@@ -419,7 +417,8 @@ static MprState &mpr_state()
     return *s;
 }
 
-static uintptr_t cur_tid_key() { return (uintptr_t)pthread_self(); }
+static thread_local WNetExtError g_tl_ext_error{};
+static thread_local std::string g_tl_nps_custom_text;
 
 /* ---- Core connection add/cancel/query ---- */
 static DWORD add_connection_core(const std::u16string &local_in, const std::u16string &remote_in,
@@ -1599,13 +1598,7 @@ static WINAPI DWORD tt_WNetGetLastErrorW(LPDWORD lpError, LPWSTR lpErrorBuf, DWO
     if (nNameBufSize > 0 && (!lpNameBuf || !tt::checked_mul<uint32_t>(nNameBufSize, sizeof(WCHAR), &nb32)))
         return wnet_ret(WN_BAD_POINTER_);
 
-    WNetExtError ex{};
-    {
-        auto &st = mpr_state();
-        tt::ScopedLock lk(st.mu);
-        auto it = st.ext_errors.find(cur_tid_key());
-        if (it != st.ext_errors.end()) ex = it->second;
-    }
+    WNetExtError ex = g_tl_ext_error;
     if (nErrorBufSize > 0) {
         size_t need = (std::min(ex.text.size(), (size_t)(nErrorBufSize - 1)) + 1) * sizeof(WCHAR);
         if (!tt_mem_writable(lpErrorBuf, need)) return wnet_ret(WN_BAD_POINTER_);
@@ -1635,13 +1628,7 @@ static WINAPI DWORD tt_WNetGetLastErrorA(LPDWORD lpError, LPSTR lpErrorBuf, DWOR
     if (nErrorBufSize > 0 && !lpErrorBuf) return wnet_ret(WN_BAD_POINTER_);
     if (nNameBufSize > 0 && !lpNameBuf) return wnet_ret(WN_BAD_POINTER_);
 
-    WNetExtError ex{};
-    {
-        auto &st = mpr_state();
-        tt::ScopedLock lk(st.mu);
-        auto it = st.ext_errors.find(cur_tid_key());
-        if (it != st.ext_errors.end()) ex = it->second;
-    }
+    WNetExtError ex = g_tl_ext_error;
     std::string t = nErrorBufSize > 0 ? tt_u16_to_acp(ex.text) : std::string();
     std::string p = nNameBufSize > 0 ? tt_u16_to_acp(ex.provider) : std::string();
     if (nErrorBufSize > 0) {
@@ -1866,12 +1853,9 @@ static WINAPI DWORD tt_NPSSetExtendedErrorA(DWORD netSpecificError, LPSTR lpExte
     std::u16string text;
     if (lpExtendedErrorText && !read_guest_astr_as_u16(lpExtendedErrorText, text, 4096))
         return wnet_ret(WN_BAD_POINTER_);
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    auto &ex = st.ext_errors[cur_tid_key()];
-    ex.code = netSpecificError;
-    ex.text = std::move(text);
-    ex.provider = u"Microsoft Windows Network";
+    g_tl_ext_error.code = netSpecificError;
+    g_tl_ext_error.text = std::move(text);
+    g_tl_ext_error.provider = u"Microsoft Windows Network";
     return WN_NO_ERROR_;
 }
 
@@ -1879,9 +1863,7 @@ static WINAPI void tt_NPSSetCustomTextA(LPSTR lpCustomErrorText)
 {
     std::string text;
     if (lpCustomErrorText && !read_guest_astr_raw(lpCustomErrorText, text, 4096)) return;
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    st.nps_custom_text[cur_tid_key()] = std::move(text);
+    g_tl_nps_custom_text = std::move(text);
 }
 
 static WINAPI DWORD tt_NPSCopyStringA(LPCSTR lpString, void *lpBuffer, LPDWORD lpdwBufferSize)
@@ -2449,9 +2431,7 @@ static WINAPI void tt_WNetSetLastErrorW(DWORD err, LPWSTR lpError, LPWSTR lpProv
     ex.code = err;
     if (lpError) read_guest_wstr(lpError, ex.text, 4096);
     if (lpProviders) read_guest_wstr(lpProviders, ex.provider, 4096);
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    st.ext_errors[cur_tid_key()] = std::move(ex);
+    g_tl_ext_error = std::move(ex);
 }
 static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProviders)
 {
@@ -2465,9 +2445,7 @@ static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProvid
         std::string s;
         if (read_guest_astr(lpProviders, s, 4096)) ex.provider = tt_acp_to_u16(s);
     }
-    auto &st = mpr_state();
-    tt::ScopedLock lk(st.mu);
-    st.ext_errors[cur_tid_key()] = std::move(ex);
+    g_tl_ext_error = std::move(ex);
 }
 static WINAPI DWORD tt_WNetGetProviderTypeW(LPCWSTR lpProvider, LPDWORD lpNetType)
 {

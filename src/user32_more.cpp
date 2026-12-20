@@ -104,6 +104,13 @@ static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
  * when the session ends while the program blocks it (Titania gets no such request; the reasons are kept) */
 static pthread_mutex_t sbr_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<HWND, std::u16string> *sbr;
+
+extern "C" void tt_user32_more_window_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock l(sbr_lock);
+    if (sbr) sbr->erase(h);
+}
 static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
 {
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }

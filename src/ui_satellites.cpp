@@ -91,6 +91,13 @@ std::set<HDC> dci_providers;
 std::set<WinWatchObj *> dci_watches;
 } /* anonymous namespace */
 
+extern "C" void tt_dci_dc_erase(HDC hdc)
+{
+    if (!hdc) return;
+    tt::ScopedLock g(dci_mu);
+    dci_providers.erase(hdc);
+}
+
 static HINSTANCE g_dci_hinst = nullptr;
 
 static WINAPI BOOL tt_DllEntryPoint(HINSTANCE hinst, DWORD reason, void *reserved)
@@ -601,6 +608,13 @@ const WCHAR MAG_CLASS[] = { 'M','a','g','n','i','f','i','e','r', 0 };
 pthread_mutex_t mag_mu = PTHREAD_MUTEX_INITIALIZER;
 int mag_refcount = 0;
 std::map<HWND, MagWindowState> mag_windows;
+
+extern "C" void tt_ui_satellites_window_destroyed(HWND h)
+{
+    if (!h) return;
+    tt::ScopedLock g(mag_mu);
+    mag_windows.erase(h);
+}
 float mag_fs_level = 1.0f;
 int mag_fs_xoff = 0, mag_fs_yoff = 0;
 MAGCOLOREFFECT_ mag_fs_color = mag_identity_color();

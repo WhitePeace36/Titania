@@ -4015,6 +4015,14 @@ static uint16_t g_twain_cc = 0; /* TWCC_SUCCESS */
 static pthread_mutex_t g_misc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<std::string, std::vector<uint8_t>> g_serial_cfg;
 static std::unordered_map<uintptr_t, BOOL> g_ime_state;
+
+extern "C" void tt_p4_satellites_window_destroyed(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&g_misc_mu);
+    g_ime_state.erase((uintptr_t)h);
+    pthread_mutex_unlock(&g_misc_mu);
+}
 static DWORD g_next_trace_id = 1;
 static std::unordered_map<DWORD, std::string> g_trace_clients;
 static std::unordered_set<DWORD> g_capi_apps;

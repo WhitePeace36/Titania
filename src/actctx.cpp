@@ -207,8 +207,15 @@ void tt_actctx_thread_init(void)
     pthread_mutex_unlock(&inherit_lock);
     if (c) act_push(c);
 }
+extern "C" void tt_combase_winrt_thread_exit(uint64_t serial);
+extern "C" void tt_rpcrt4_thread_exit(uint64_t serial);
+
 void tt_actctx_thread_exit(void)
 {
+    if (uint64_t s = tt_issuer()) {
+        tt_combase_winrt_thread_exit(s);
+        tt_rpcrt4_thread_exit(s);
+    }
     tt_RtlFreeThreadActivationContextStack();
     if (act_thread_heap) {
         act_state *h = act_thread_heap;

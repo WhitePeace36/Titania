@@ -191,6 +191,23 @@ std::unordered_map<HANDLE, HDC> g_spool_dc_map;
 std::unordered_set<HDC> g_gdi_dc_owned;
 uint32_t g_dwm_remoting_outputs = 0;
 
+extern "C" void tt_gdi_opm_dc_erase(HDC hdc)
+{
+    if (!hdc) return;
+    tt::ScopedLock l(g_opm_icm_lock);
+    g_dc_color_match.erase(hdc);
+    g_dc_layout_width.erase(hdc);
+    g_gdi_dc_owned.erase(hdc);
+}
+
+extern "C" void tt_gdi_opm_obj_erase(HGDIOBJ obj)
+{
+    if (!obj) return;
+    tt::ScopedLock l(g_opm_icm_lock);
+    g_bitmap_dpi_scale.erase(obj);
+    g_dx_surface_bitmaps.erase(obj);
+}
+
 /* ---- Helper: builtin lookup ---- */
 template <class F>
 F cached_fn(void **slot, const char *dll, const char *name)

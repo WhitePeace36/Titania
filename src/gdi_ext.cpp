@@ -276,6 +276,14 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
     dc_icm_profile.erase(key);
     dc_virt_res.erase(key);
     g_dc_pldc.erase(hdc);   /* a reused HDC value must not inherit the old DC's pointer */
+    g_obj_owners.erase((HGDIOBJ)hdc);
+}
+
+extern "C" void tt_gdi_ext_obj_erase(HGDIOBJ obj)
+{
+    if (!obj) return;
+    tt::ScopedLock l(gdi_ext_lock);
+    g_obj_owners.erase(obj);
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
