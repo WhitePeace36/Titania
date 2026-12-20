@@ -3130,8 +3130,15 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max)
             return NULL;
         }
         if (max && granted_sd) {
-            access = ((granted_sd & 0x001FFFFFu) == 0x001FFFFFu && !(raw_req & 0x01000000u))
-                   ? 0u : ((granted_sd & 0x001FFFFFu) | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED);
+            DWORD cap = (access & TT_PROCESS_ACCESS_TRACKED) ? (access & 0x001FFFFFu) : 0x001FFFFFu;
+            DWORD eff_g = granted_sd & cap;
+            if (!eff_g && !(raw_req & 0x01000000u)) {
+                tt_object_release(o);
+                tt_set_last_nt_error((NTSTATUS)0xC0000022);
+                return NULL;
+            }
+            access = (eff_g == 0x001FFFFFu && !(raw_req & 0x01000000u))
+                   ? 0u : (eff_g | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED);
         }
     }
     HANDLE h = tt_handle_alloc_access(o, access);
