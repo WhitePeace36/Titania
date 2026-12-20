@@ -126,10 +126,7 @@ int ios_sunk_with_stdio    = 0;
 crt_cs ios_static_lock     = { (void *)(LONG_PTR)-1, -1, 0, nullptr, nullptr, 4000 };
 LONG ios_maxbit            = 0x8000;
 int ios_curindex           = -1;
-LONG ios_statebuf[STATEBUF_SIZE] = { 0 };
-#ifdef __x86_64__
-void *ios_pwordbuf[STATEBUF_SIZE] = { nullptr };
-#endif
+LONG ios_statebuf[STATEBUF_SIZE + 1] = { 0 };
 static int iostream_init_refs = 0;
 
 /* Class layouts matching MSVC / Wine msvcirt.c */
@@ -352,6 +349,8 @@ static IRT_MEMBER void streambuf_setb(streambuf *self, char *ba, char *eb, int d
 static IRT_MEMBER streambuf *streambuf_setbuf(streambuf *self, char *buffer, int length);
 static IRT_MEMBER void streambuf_setg(streambuf *self, char *ek, char *gp, char *eg);
 static IRT_MEMBER void streambuf_setp(streambuf *self, char *pb, char *ep);
+static IRT_MEMBER int streambuf_sgetc(streambuf *self);
+static IRT_MEMBER int streambuf_snextc(streambuf *self);
 static IRT_MEMBER filebuf *filebuf_close(filebuf *self);
 static IRT_MEMBER ios *ios_assign(ios *self, const ios *rhs);
 static IRT_MEMBER int ios_fail(const ios *self);
@@ -819,15 +818,14 @@ static IRT_MEMBER int streambuf_xsgetn(streambuf *self, char *buffer, int count)
     if (!self || !buffer || count <= 0) return 0;
     int copied = 0;
     if (self->unbuffered) {
-        if (self->stored_char == IRT_EOF)
-            self->stored_char = call_sb_underflow(self);
-        while (copied < count && self->stored_char != IRT_EOF) {
-            buffer[copied++] = (char)self->stored_char;
-            self->stored_char = call_sb_underflow(self);
+        int ch = streambuf_sgetc(self);
+        while (copied < count && ch != IRT_EOF) {
+            buffer[copied++] = (char)ch;
+            ch = streambuf_snextc(self);
         }
     } else {
         while (copied < count) {
-            if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr && call_sb_underflow(self) == IRT_EOF)
+            if (call_sb_underflow(self) == IRT_EOF)
                 break;
             if ((uintptr_t)self->egptr <= (uintptr_t)self->gptr) break;
             uintptr_t avail = (uintptr_t)self->egptr - (uintptr_t)self->gptr;
@@ -870,7 +868,6 @@ static IRT_MEMBER int streambuf_sgetc(streambuf *self)
             self->stored_char = call_sb_underflow(self);
         return self->stored_char;
     }
-    if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) return (unsigned char)*self->gptr;
     return call_sb_underflow(self);
 }
 
@@ -899,9 +896,8 @@ static IRT_MEMBER int streambuf_snextc(streambuf *self)
         self->stored_char = call_sb_underflow(self);
         return self->stored_char;
     }
-    if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr) {
-        if (call_sb_underflow(self) == IRT_EOF) return IRT_EOF;
-    }
+    if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr)
+        call_sb_underflow(self);
     self->gptr++;
     return ((uintptr_t)self->gptr < (uintptr_t)self->egptr) ? (unsigned char)*self->gptr : call_sb_underflow(self);
 }
@@ -909,18 +905,17 @@ static IRT_MEMBER int streambuf_snextc(streambuf *self)
 static IRT_MEMBER int streambuf_sbumpc(streambuf *self)
 {
     if (!self) return IRT_EOF;
-    int ret;
     if (self->unbuffered) {
-        ret = self->stored_char;
+        int ret = self->stored_char;
         self->stored_char = IRT_EOF;
-        if (ret == IRT_EOF) ret = call_sb_underflow(self);
+        return ret == IRT_EOF ? call_sb_underflow(self) : ret;
+    }
+    int ret;
+    if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) {
+        ret = (unsigned char)*self->gptr++;
     } else {
-        if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) {
-            ret = (unsigned char)*self->gptr++;
-        } else {
-            ret = call_sb_underflow(self);
-            if (ret != IRT_EOF && (uintptr_t)self->gptr < (uintptr_t)self->egptr) self->gptr++;
-        }
+        ret = call_sb_underflow(self);
+        self->gptr++;
     }
     return ret;
 }
@@ -1055,8 +1050,10 @@ static IRT_MEMBER filebuf *filebuf_close(filebuf *self)
     streambuf_lock(&self->base);
     int sync_rc = call_sb_sync(&self->base);
     int close_rc = crt_close(self->fd);
-    self->fd = -1;
-    self->close = 0;
+    if (close_rc == 0) {
+        self->fd = -1;
+        self->close = 0;
+    }
     streambuf_unlock(&self->base);
     return (sync_rc == IRT_EOF || close_rc < 0) ? nullptr : self;
 }
@@ -1217,7 +1214,7 @@ static IRT_MEMBER strstreambuf *strstreambuf_dynamic_ctor(strstreambuf *self, in
     streambuf_ctor(&self->base);
     self->base.vtable = &strstreambuf_vtbl[1];
     self->dynamic = 1;
-    self->increase = length;
+    self->increase = length > 0 ? length : 1;
     self->unknown = 0;
     self->constant = 0;
     self->f_alloc = nullptr;
@@ -1238,12 +1235,10 @@ static IRT_MEMBER strstreambuf *strstreambuf_buffer_ctor(strstreambuf *self, cha
 {
     if (!self) return nullptr;
     char *end_buffer;
-    if (!buffer) {
-        end_buffer = nullptr;
-    } else if (length > 0) {
-        end_buffer = buffer + length;
+    if (length > 0) {
+        end_buffer = (char *)((uintptr_t)buffer + (uintptr_t)length);
     } else if (length == 0) {
-        end_buffer = buffer + strlen(buffer);
+        end_buffer = buffer ? buffer + strlen(buffer) : nullptr;
     } else {
         end_buffer = (char *)(uintptr_t)-1;
     }
@@ -1689,9 +1684,9 @@ static IRT_MEMBER ios *ios_assign(ios *self, const ios *rhs)
     if (!self->sb) self->state |= IOSTATE_badbit;
     self->tie = rhs->tie;
     self->flags = rhs->flags;
-    self->precision = rhs->precision;
+    self->precision = (signed char)rhs->precision;
     self->fill = rhs->fill;
-    self->width = rhs->width;
+    self->width = (signed char)rhs->width;
     return self;
 }
 
@@ -1840,11 +1835,7 @@ static IRT_MEMBER void **ios_pword(const ios *self, int index)
 {
     (void)self;
     if (index < 0 || index >= STATEBUF_SIZE) return &fallback_pword;
-#ifdef __x86_64__
-    return &ios_pwordbuf[index];
-#else
     return (void **)&ios_statebuf[index];
-#endif
 }
 
 static IRT_MEMBER streambuf *ios_rdbuf(const ios *self) { return self ? self->sb : nullptr; }
@@ -2235,7 +2226,30 @@ static ostream *ostream_internal_print_float(ostream *ostr, double d, bool dbl)
             fmt[5] = 0;
         }
         int prec = (base->precision >= 0 && base->precision <= max_prec) ? base->precision : max_prec;
-        int n = snprintf(number_str, sizeof number_str, fmt, prec, d);
+        int n;
+        if (isnan(d)) {
+            n = snprintf(number_str, sizeof number_str, "%s", signbit(d) ? "-1.#IND" : "1.#QNAN");
+        } else if (isinf(d)) {
+            char fc = (base->flags & FLAGS_showpoint) ? fmt[4] : fmt[3];
+            const char *inf_s = "1.#INF";
+            if ((fc == 'g' || fc == 'G') && prec < 6)
+                inf_s = prec <= 3 ? "1.#J" : (prec == 4 ? "1.#IO" : "1.#IN");
+            n = snprintf(number_str, sizeof number_str, "%s%s", d < 0 ? "-" : "", inf_s);
+        } else {
+            n = snprintf(number_str, sizeof number_str, fmt, prec, d);
+            /* MSVC msvcirt uses 3-digit exponents (e+001) instead of glibc's 2-digit (e+01) */
+            if (n >= 4 && (size_t)n + 1 < sizeof number_str) {
+                char *ep = strpbrk(number_str, "eE");
+                if (ep && (ep[1] == '+' || ep[1] == '-') &&
+                    ep[2] >= '0' && ep[2] <= '9' && ep[3] >= '0' && ep[3] <= '9' && ep[4] == '\0') {
+                    ep[5] = '\0';
+                    ep[4] = ep[3];
+                    ep[3] = ep[2];
+                    ep[2] = '0';
+                    n++;
+                }
+            }
+        }
         if (n < 0) {
             base->state |= IOSTATE_failbit;
         } else if (str_length + n > 24) {
@@ -2762,16 +2776,14 @@ static IRT_MEMBER istream *istream_get_sb(istream *self, streambuf *sb, char del
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     if (istream_ipfx(self, 1)) {
-        int d = (unsigned char)delim;
+        int d = (signed char)delim;
         for (int ch = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF; ch != d; ch = streambuf_snextc(base->sb)) {
             if (ch == IRT_EOF) {
                 base->state |= IOSTATE_eofbit;
                 break;
             }
-            if (!sb || streambuf_sputc(sb, ch) == IRT_EOF) {
+            if (!sb || streambuf_sputc(sb, ch) == IRT_EOF)
                 base->state |= IOSTATE_failbit;
-                break;
-            }
             self->count++;
         }
         istream_isfx(self);
@@ -3017,8 +3029,11 @@ static IRT_MEMBER istream *istream_read_str(istream *self, char *str)
                 str[count++] = (char)ch;
             }
         }
-        if (str) str[count] = 0;
-        if (!count) base->state |= IOSTATE_failbit;
+        if (count) {
+            if (str) str[count] = 0;
+        } else {
+            base->state |= IOSTATE_failbit;
+        }
         base->width = 0;
         istream_isfx(self);
     }
@@ -3032,12 +3047,12 @@ static LONG istream_internal_read_integer(istream *self, LONG min_value, LONG ma
     int num_base = istream_getint(self, buffer);
     errno = 0;
     long long v = strtoll(buffer, nullptr, num_base);
-    if (set_flag && (errno == ERANGE || v > INT32_MAX || v < INT32_MIN)) {
-        base->state |= IOSTATE_failbit;
-        return v < 0 ? INT32_MIN : INT32_MAX;
+    if (errno == ERANGE) {
+        if (set_flag) base->state |= IOSTATE_failbit;
+        return v < 0 ? min_value : max_value;
     }
-    if (v > max_value) { base->state |= IOSTATE_failbit; return max_value; }
-    if (v < min_value) { base->state |= IOSTATE_failbit; return min_value; }
+    if (v > max_value) { if (set_flag) base->state |= IOSTATE_failbit; return max_value; }
+    if (v < min_value) { if (set_flag) base->state |= IOSTATE_failbit; return min_value; }
     return (LONG)v;
 }
 
@@ -3049,6 +3064,11 @@ static ULONG istream_internal_read_unsigned_integer(istream *self, LONG min_valu
     errno = 0;
     bool neg = buffer[0] == '-';
     if (neg) {
+        if (max_value == UINT32_MAX) {
+            unsigned long long mag = strtoull(buffer + 1, nullptr, num_base);
+            if (errno == ERANGE || mag > (unsigned long long)UINT32_MAX) mag = UINT32_MAX;
+            return (ULONG)(0u - (uint32_t)mag);
+        }
         long long sv = strtoll(buffer, nullptr, num_base);
         if (errno == ERANGE || sv < (long long)min_value) {
             base->state |= IOSTATE_failbit;
@@ -3067,7 +3087,7 @@ static ULONG istream_internal_read_unsigned_integer(istream *self, LONG min_valu
 static IRT_MEMBER istream *istream_read_short(istream *self, short *p)
 {
     if (istream_ipfx(self, 0)) {
-        short v = (short)istream_internal_read_integer(self, SHRT_MIN, SHRT_MAX, false);
+        short v = (short)istream_internal_read_integer(self, SHRT_MIN, SHRT_MAX, true);
         if (p) *p = v;
         istream_isfx(self);
     }
@@ -3172,10 +3192,8 @@ static IRT_MEMBER istream *istream_read_streambuf(istream *self, streambuf *sb)
         if (base->sb) {
             int ch;
             while ((ch = streambuf_sbumpc(base->sb)) != IRT_EOF) {
-                if (!sb || streambuf_sputc(sb, ch) == IRT_EOF) {
+                if (!sb || streambuf_sputc(sb, ch) == IRT_EOF)
                     base->state |= IOSTATE_failbit;
-                    break;
-                }
             }
         }
         istream_isfx(self);
@@ -3713,7 +3731,6 @@ static CDECL void ios_sync_with_stdio(void)
             istream_assign_sb(&g_cin.is, nullptr);
         }
         g_cin.vbase.delbuf = 1;
-        g_cin.vbase.tie = &g_cout.os;
         ios_setf(&g_cin.vbase, FLAGS_stdio);
 
         if ((nb = (stdiobuf *)irt_alloc(sizeof(stdiobuf)))) {
@@ -3734,7 +3751,6 @@ static CDECL void ios_sync_with_stdio(void)
             ostream_assign_sb(&g_cerr.os, nullptr);
         }
         g_cerr.vbase.delbuf = 1;
-        g_cerr.vbase.tie = &g_cout.os;
         ios_setf(&g_cerr.vbase, FLAGS_unitbuf | FLAGS_stdio);
 
         if ((nb = (stdiobuf *)irt_alloc(sizeof(stdiobuf)))) {
@@ -3745,7 +3761,6 @@ static CDECL void ios_sync_with_stdio(void)
             ostream_assign_sb(&g_clog.os, nullptr);
         }
         g_clog.vbase.delbuf = 1;
-        g_clog.vbase.tie = &g_cout.os;
         ios_setf(&g_clog.vbase, FLAGS_stdio);
     }
     ios_unlockc();

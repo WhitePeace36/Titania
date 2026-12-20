@@ -1745,7 +1745,9 @@ static WINAPI HRESULT tt_RoIsApiContractMajorVersionPresent(const WCHAR *name, u
 static bool parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std::basic_string<WCHAR>> &parts, int depth)
 {
     if (depth > 32) return false;
-    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (depth > 0) {
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+    }
     if (p >= end) return false;
 
     const WCHAR *start = p;
@@ -1760,13 +1762,11 @@ static bool parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std:
             if (has_tick || !saw_ident || prev_dot) return false;
             has_tick = true;
             p++;
+            /* Win11 RoParseTypeName accepts only single-digit arity 1..9 */
             if (p >= end || *p < '1' || *p > '9') return false;
-            while (p < end && *p >= '0' && *p <= '9') {
-                arity = arity * 10 + (*p - '0');
-                if (arity > 64) return false;
-                p++;
-            }
-            /* Nothing identifier-like may follow the arity digits */
+            arity = *p - '0';
+            p++;
+            /* Nothing identifier-like may follow the arity digit */
             if (p < end && *p != '<' && *p != '>' && *p != ',' && *p != ' ' && *p != '\t') return false;
             break;
         }
@@ -1776,7 +1776,7 @@ static bool parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std:
             p++;
             continue;
         }
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
             saw_ident = true;
             prev_dot = false;
             p++;
@@ -1811,11 +1811,13 @@ static bool parse_winrt_type(const WCHAR *&p, const WCHAR *end, std::vector<std:
 static WINAPI HRESULT tt_RoParseTypeName(HSTRING typeName, DWORD *partsCount, HSTRING **typeNameParts)
 {
     if (!partsCount || !typeNameParts) return E_INVALIDARG;
+    if (!tt_mem_writable(partsCount, sizeof(*partsCount)) || !tt_mem_writable(typeNameParts, sizeof(*typeNameParts)))
+        return E_POINTER;
     *partsCount = 0;
     *typeNameParts = nullptr;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(typeName, &len);
-    if (!buf || !len) return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+    if (!buf || !len) return E_INVALIDARG;
 
     std::vector<std::basic_string<WCHAR>> parts;
     const WCHAR *p = buf;
@@ -1853,28 +1855,66 @@ static WINAPI HRESULT tt_RoResolveNamespace(HSTRING name, HSTRING windowsMetaDat
                                             const HSTRING *packageGraphDirs, DWORD *metaDataFilePathsCount,
                                             HSTRING **metaDataFilePaths, DWORD *subNamespacesCount, HSTRING **subNamespaces)
 {
+    /* Windows zeros every writable non-NULL output parameter even when returning E_INVALIDARG */
+    bool bad_out = false;
+    if (metaDataFilePathsCount) {
+        if (tt_mem_writable(metaDataFilePathsCount, sizeof(*metaDataFilePathsCount))) *metaDataFilePathsCount = 0;
+        else bad_out = true;
+    }
+    if (metaDataFilePaths) {
+        if (tt_mem_writable(metaDataFilePaths, sizeof(*metaDataFilePaths))) *metaDataFilePaths = nullptr;
+        else bad_out = true;
+    }
+    if (subNamespacesCount) {
+        if (tt_mem_writable(subNamespacesCount, sizeof(*subNamespacesCount))) *subNamespacesCount = 0;
+        else bad_out = true;
+    }
+    if (subNamespaces) {
+        if (tt_mem_writable(subNamespaces, sizeof(*subNamespaces))) *subNamespaces = nullptr;
+        else bad_out = true;
+    }
+    if (bad_out) return E_POINTER;
+
     if ((metaDataFilePathsCount == nullptr) != (metaDataFilePaths == nullptr)) return E_INVALIDARG;
     if ((subNamespacesCount == nullptr) != (subNamespaces == nullptr)) return E_INVALIDARG;
     if (!metaDataFilePathsCount && !subNamespacesCount) return E_INVALIDARG;
-    if (metaDataFilePathsCount) { *metaDataFilePathsCount = 0; *metaDataFilePaths = nullptr; }
-    if (subNamespacesCount) { *subNamespacesCount = 0; *subNamespaces = nullptr; }
-    if (packageGraphDirsCount && !packageGraphDirs) return E_INVALIDARG;
+    if (packageGraphDirsCount) {
+        if (!packageGraphDirs) return E_INVALIDARG;
+        size_t dir_bytes = 0;
+        if (!tt::checked_mul((size_t)packageGraphDirsCount, sizeof(HSTRING), &dir_bytes) ||
+            !tt_mem_readable(packageGraphDirs, dir_bytes))
+            return E_POINTER;
+    }
 
     uint32_t nlen = 0;
     const WCHAR *nbuf = tt_hstring_buffer(name, &nlen);
     if (!nbuf || !nlen) return E_INVALIDARG;
+    for (uint32_t i = 0; i < nlen; i++) {
+        if (nbuf[i] == 0) return E_INVALIDARG;
+    }
     std::basic_string<WCHAR> ns(nbuf, nlen);
+    if (ns.front() == '.' || ns.back() == '.') return RO_E_METADATA_NAME_NOT_FOUND_;
+    for (size_t i = 0; i < ns.size(); i++) {
+        if (ns[i] == '\\' || ns[i] == '/' || ns[i] == ':' || (i > 0 && ns[i] == '.' && ns[i - 1] == '.'))
+            return RO_E_METADATA_NAME_NOT_FOUND_;
+    }
 
     /* Collect candidate search directories */
     std::vector<std::basic_string<WCHAR>> dirs;
     uint32_t wlen = 0;
     const WCHAR *wbuf = tt_hstring_buffer(windowsMetaDataDir, &wlen);
-    if (wbuf && wlen) dirs.emplace_back(wbuf, wlen);
+    bool explicit_dirs = false;
+    if (wbuf && wlen) { dirs.emplace_back(wbuf, wlen); explicit_dirs = true; }
     for (DWORD i = 0; i < packageGraphDirsCount; i++) {
         uint32_t dlen = 0;
         const WCHAR *dbuf = tt_hstring_buffer(packageGraphDirs[i], &dlen);
-        if (dbuf && dlen) dirs.emplace_back(dbuf, dlen);
+        if (dbuf && dlen) { dirs.emplace_back(dbuf, dlen); explicit_dirs = true; }
     }
+    static const WCHAR kDefaultWinMdDir[] = {
+        'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\',
+        'W','i','n','M','e','t','a','d','a','t','a',0
+    };
+    if (!explicit_dirs) dirs.emplace_back(kDefaultWinMdDir);
 
     /* Search for exact or prefix-matching <Namespace>.winmd files */
     std::vector<std::basic_string<WCHAR>> found_files;
@@ -1898,6 +1938,34 @@ static WINAPI HRESULT tt_RoResolveNamespace(HSTRING name, HSTRING windowsMetaDat
         size_t dot = cur.rfind('.');
         if (dot == std::basic_string<WCHAR>::npos) break;
         cur.resize(dot);
+    }
+
+    /* Fall back to canonical Windows 11 System32\WinMetadata\.winmd map when prefix has no physical .winmd files */
+    if (found_files.empty() && !explicit_dirs) {
+        static const char *const kSystemWinMd[] = {
+            "Windows.AI", "Windows.ApplicationModel", "Windows.Data", "Windows.Devices",
+            "Windows.Foundation", "Windows.Gaming", "Windows.Globalization", "Windows.Graphics",
+            "Windows.Management", "Windows.Media", "Windows.Networking", "Windows.Perception",
+            "Windows.Security", "Windows.Services", "Windows.Storage", "Windows.System",
+            "Windows.UI", "Windows.UI.Xaml", "Windows.Web",
+        };
+        cur = ns;
+        while (!cur.empty() && found_files.empty()) {
+            for (const char *wmd : kSystemWinMd) {
+                if (wcs_eq_ascii(cur.c_str(), wmd)) {
+                    std::basic_string<WCHAR> cand(kDefaultWinMdDir);
+                    cand.push_back('\\');
+                    cand += cur;
+                    static const WCHAR ext[] = { '.','w','i','n','m','d',0 };
+                    cand += ext;
+                    found_files.push_back(std::move(cand));
+                    break;
+                }
+            }
+            size_t dot = cur.rfind('.');
+            if (dot == std::basic_string<WCHAR>::npos) break;
+            cur.resize(dot);
+        }
     }
 
     /* Known builtin Windows.* subnamespaces */

@@ -913,7 +913,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         CHECK(GetProcAddress(hcrt, M("??0ostrstream@@QEAA@XZ", "??0ostrstream@@QAE@XZ")) == NULL);
     }
 
-    /* --- M1, M2, M5: unsigned negative overflow, ios::operator= width/precision >127, width(1) NUL --- */
+    /* --- M1, M2, M5: Win11 msvcirt parity (unsigned neg overflow -> 1u no failbit, ios::operator= char trunc, width(1) untouched) --- */
     ctor0_t p_ios_ctor = (ctor0_t)gp(h, M("??0ios@@IEAA@XZ", "??0ios@@IAE@XZ"));
     width_set_t p_wset = (width_set_t)gp(h, M("?width@ios@@QEAAHH@Z", "?width@ios@@QAEHH@Z"));
     width_get_t p_wget = (width_get_t)gp(h, M("?width@ios@@QEBAHXZ", "?width@ios@@QBEHXZ"));
@@ -929,8 +929,8 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         p_wset(&a, 200);
         p_pset(&a, 150);
         p_ios_assign(&b, &a);
-        CHECK(p_wget(&b) == 200);
-        CHECK(p_pget(&b) == 150);
+        CHECK(p_wget(&b) == (signed char)200);
+        CHECK(p_pget(&b) == (signed char)150);
         p_ios_dtor(&b);
         p_ios_dtor(&a);
     }
@@ -947,7 +947,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         p_istr_ctor(is, neg_in, (int)strlen(neg_in), 1);
         unsigned int u = 0;
         p_is_uint(is, &u);
-        CHECK(p_fail(stream_get_ios(is)) != 0);
+        CHECK(u == 1u && p_fail(stream_get_ios(is)) == 0);
         p_istr_vdtor(is);
 
         char word_in[] = "hello";
@@ -956,7 +956,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         p_wset(stream_get_ios(is), 1);
         char buf[8] = "ZZZZZZZ";
         p_is_str(is, buf);
-        CHECK(buf[0] == '\0');
+        CHECK(buf[0] == 'Z');
         CHECK(p_fail(stream_get_ios(is)) != 0);
         p_istr_vdtor(is);
     }
@@ -976,7 +976,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         p_stb_dtor(stb);
     }
 
-    /* --- L1: ios::sync_with_stdio preserves cin/cerr/clog ties to cout --- */
+    /* --- L1: Win11 ios::sync_with_stdio resets cin/cerr/clog ties to NULL --- */
     void (__cdecl *p_sync_stdio)(void) = (void (__cdecl *)(void))gp(h, "?sync_with_stdio@ios@@SAXXZ");
     tie_get_t p_tie_get = (tie_get_t)gp(h, M("?tie@ios@@QEBAPEAVostream@@XZ", "?tie@ios@@QBEPAVostream@@XZ"));
     void *p_cout = gp(h, "?cout@@3Vostream_withassign@@A");
@@ -984,9 +984,9 @@ static void test_msvcirt_round2_regressions(HMODULE h)
     void *p_clog = gp(h, "?clog@@3Vostream_withassign@@A");
     if (p_sync_stdio && p_tie_get && p_cin && p_cout && p_cerr && p_clog) {
         p_sync_stdio();
-        CHECK(p_tie_get(stream_get_ios(p_cin)) == p_cout);
-        CHECK(p_tie_get(stream_get_ios(p_cerr)) == p_cout);
-        CHECK(p_tie_get(stream_get_ios(p_clog)) == p_cout);
+        CHECK(p_tie_get(stream_get_ios(p_cin)) == NULL);
+        CHECK(p_tie_get(stream_get_ios(p_cerr)) == NULL);
+        CHECK(p_tie_get(stream_get_ios(p_clog)) == NULL);
     }
 }
 

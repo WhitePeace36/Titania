@@ -525,6 +525,11 @@ void Device::build_objects()
     };
     if (d.kind == KBD) {
         for (auto &k : dik_names) {
+            /* Exclude non-PCENH Japanese / Brazilian / NEC PC-98 keys so PCENH reports 128 buttons */
+            if (k.dik == 0x66 || k.dik == 0x70 || k.dik == 0x73 || k.dik == 0x79 ||
+                k.dik == 0x7B || k.dik == 0x7D || k.dik == 0x7E || k.dik == 0x8D ||
+                (k.dik >= 0x91 && k.dik <= 0x97) || k.dik == 0xB3)
+                continue;
             kbd_index[k.dik] = (int)objs.size();
             add(GUID_Key, DIDFT_PSHBUTTON | (k.dik << 8), 0, 0, 0, k.name, k.dik, k.dik);
             n_buttons++;
@@ -692,8 +697,8 @@ void Device::fill_neutral_state(void *data, DWORD size) const
     for (DWORD ofs : unmatched_povs)
         if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + ofs, &c, 4); }
 }
-/* state when acquiring: what is held/positioned right now (di_lock and lock held; bug: a key or button held
- * before Acquire read up until pressed again) */
+/* state when acquiring: neutral POVs + currently held mouse buttons (di_lock and lock held;
+ * Windows resets keyboard state on Unacquire/Acquire rather than copying pre-Acquire keys) */
 void Device::sync_state_locked()
 {
     std::fill(state.begin(), state.end(), 0);
@@ -701,7 +706,6 @@ void Device::sync_state_locked()
         dobj &o = objs[i];
         if (o.ofs < 0) continue;
         if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = 0xFFFFFFFF;
-        else if (d.kind == KBD) state[(size_t)o.ofs] = g_keys[o.src & 0xFF];
         else if (d.kind == MOUSE && i >= 3 && i < 8) state[(size_t)o.ofs] = g_buttons[i - 3];
     }
 }

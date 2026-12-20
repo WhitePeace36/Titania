@@ -1566,11 +1566,69 @@ struct IApiInformationStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI IsApiContractPresentByMajorAndMinor(HSTRING contractName, uint16_t majorVersion, uint16_t minorVersion, uint8_t *result) = 0;
 };
 
+extern "C" {
+bool tt_winrt_check_api_contract_a(const char *name, uint16_t major, uint16_t minor);
+}
+
+static bool check_api_contract(const std::string &contract, uint16_t major, uint16_t minor)
+{
+    return tt_winrt_check_api_contract_a(contract.c_str(), major, minor);
+}
+
+/* Compact WinRT member metadata for interfaces/enums queried via ApiInformation */
+struct WinrtMethodMeta { const char *type; const char *name; uint32_t arity; };
+struct WinrtPropMeta   { const char *type; const char *name; bool writeable; };
+struct WinrtPairMeta   { const char *type; const char *name; };
+
+static const WinrtMethodMeta kApiInfoMethods[] = {
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsTypePresent", 1 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsMethodPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsMethodPresent", 3 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsEventPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsPropertyPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsReadOnlyPropertyPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsWriteablePropertyPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsEnumNamedValuePresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsApiContractPresent", 2 },
+    { "Windows.Foundation.Metadata.IApiInformationStatics", "IsApiContractPresent", 3 },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Start", 0 },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Stop", 0 },
+    { "Windows.Gaming.Input.ForceFeedback.IForceFeedbackEffect", "Start", 0 },
+    { "Windows.Gaming.Input.ForceFeedback.IForceFeedbackEffect", "Stop", 0 },
+};
+static const WinrtPairMeta kApiInfoEvents[] = {
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Added" },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Updated" },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Removed" },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "EnumerationCompleted" },
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Stopped" },
+};
+static const WinrtPropMeta kApiInfoProps[] = {
+    { "Windows.Devices.Enumeration.IDeviceWatcher", "Status", false },
+    { "Windows.Gaming.Input.ForceFeedback.IForceFeedbackEffect", "Gain", true },
+    { "Windows.Gaming.Input.ForceFeedback.IForceFeedbackEffect", "State", false },
+};
+static const WinrtPairMeta kApiInfoEnumValues[] = {
+    { "Windows.Foundation.Metadata.GCPressureAmount", "Low" },
+    { "Windows.Foundation.Metadata.GCPressureAmount", "Medium" },
+    { "Windows.Foundation.Metadata.GCPressureAmount", "High" },
+};
+
+static bool has_explicit_member_meta(const std::string &type)
+{
+    for (const auto &m : kApiInfoMethods) if (type == m.type) return true;
+    for (const auto &e : kApiInfoEvents)  if (type == e.type) return true;
+    for (const auto &p : kApiInfoProps)   if (type == p.type) return true;
+    for (const auto &v : kApiInfoEnumValues) if (type == v.type) return true;
+    return false;
+}
+
 static bool check_type_present_u16(const std::u16string &u16, HSTRING typeName)
 {
     if (u16.empty()) return false;
     std::string u8 = tt_u16_to_utf8(u16);
     if (u8.empty()) return false;
+    if (check_api_contract(u8, 0, 0) || has_explicit_member_meta(u8)) return true;
     /* Probe live activation factory registry first */
     auto ro_get = lookup_api<HRESULT (WINAPI *)(HSTRING, const GUID *, void **)>("combase", "RoGetActivationFactory");
     if (ro_get && typeName) {
@@ -1580,7 +1638,7 @@ static bool check_type_present_u16(const std::u16string &u16, HSTRING typeName)
             return true;
         }
     }
-    /* Well-known WinRT value types, interfaces, and enums present on Windows 10 22H2 */
+    /* Well-known WinRT value types, interfaces, and enums present on Windows 11 */
     static const char *const known_types[] = {
         "Windows.Foundation.IInspectable",
         "Windows.Foundation.IAsyncInfo",
@@ -1628,15 +1686,6 @@ static bool check_type_present_u16(const std::u16string &u16, HSTRING typeName)
     return false;
 }
 
-extern "C" {
-bool tt_winrt_check_api_contract_a(const char *name, uint16_t major, uint16_t minor);
-}
-
-static bool check_api_contract(const std::string &contract, uint16_t major, uint16_t minor)
-{
-    return tt_winrt_check_api_contract_a(contract.c_str(), major, minor);
-}
-
 class ApiInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IApiInformationStatics_ {
@@ -1652,59 +1701,75 @@ class ApiInformationFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_write_obj(result)) return E_POINTER;
             std::u16string tn;
-            if (!read_hstring_u16(typeName, tn)) return E_INVALIDARG;
+            if (!read_hstring_u16(typeName, tn) || tn.empty()) return E_INVALIDARG;
             *result = check_type_present_u16(tn, typeName) ? 1 : 0;
+            return S_OK;
+        }
+        template <typename MatchFn>
+        static HRESULT check_member(HSTRING typeName, HSTRING memberName, uint8_t *result, MatchFn match)
+        {
+            if (!tt_probe_write_obj(result)) return E_POINTER;
+            std::u16string tn, mn;
+            if (!read_hstring_u16(typeName, tn) || tn.empty() || !read_hstring_u16(memberName, mn)) return E_INVALIDARG;
+            if (mn.empty()) { *result = 0; return S_OK; }
+            std::string tu = tt_u16_to_utf8(tn), mu = tt_u16_to_utf8(mn);
+            *result = (has_explicit_member_meta(tu) ? match(tu, mu) : check_type_present_u16(tn, typeName)) ? 1 : 0;
             return S_OK;
         }
         HRESULT WINAPI IsMethodPresent(HSTRING typeName, HSTRING methodName, uint8_t *result) override
         {
-            if (!tt_probe_write_obj(result)) return E_POINTER;
-            std::u16string tn, mn;
-            if (!read_hstring_u16(typeName, tn) || !read_hstring_u16(methodName, mn)) return E_INVALIDARG;
-            *result = (check_type_present_u16(tn, typeName) && !mn.empty()) ? 1 : 0;
-            return S_OK;
+            return check_member(typeName, methodName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &m : kApiInfoMethods) if (t == m.type && n == m.name) return true;
+                return false;
+            });
         }
-        HRESULT WINAPI IsMethodPresentWithArity(HSTRING typeName, HSTRING methodName, uint32_t, uint8_t *result) override
+        HRESULT WINAPI IsMethodPresentWithArity(HSTRING typeName, HSTRING methodName, uint32_t paramCount, uint8_t *result) override
         {
-            return IsMethodPresent(typeName, methodName, result);
+            return check_member(typeName, methodName, result, [paramCount](const std::string &t, const std::string &n) {
+                for (const auto &m : kApiInfoMethods) if (t == m.type && n == m.name && m.arity == paramCount) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsEventPresent(HSTRING typeName, HSTRING eventName, uint8_t *result) override
         {
-            if (!tt_probe_write_obj(result)) return E_POINTER;
-            std::u16string tn, en;
-            if (!read_hstring_u16(typeName, tn) || !read_hstring_u16(eventName, en)) return E_INVALIDARG;
-            *result = (check_type_present_u16(tn, typeName) && !en.empty()) ? 1 : 0;
-            return S_OK;
+            return check_member(typeName, eventName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &e : kApiInfoEvents) if (t == e.type && n == e.name) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsPropertyPresent(HSTRING typeName, HSTRING propName, uint8_t *result) override
         {
-            if (!tt_probe_write_obj(result)) return E_POINTER;
-            std::u16string tn, pn;
-            if (!read_hstring_u16(typeName, tn) || !read_hstring_u16(propName, pn)) return E_INVALIDARG;
-            *result = (check_type_present_u16(tn, typeName) && !pn.empty()) ? 1 : 0;
-            return S_OK;
+            return check_member(typeName, propName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &p : kApiInfoProps) if (t == p.type && n == p.name) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsReadOnlyPropertyPresent(HSTRING typeName, HSTRING propName, uint8_t *result) override
         {
-            return IsPropertyPresent(typeName, propName, result);
+            return check_member(typeName, propName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &p : kApiInfoProps) if (t == p.type && n == p.name && !p.writeable) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsWriteablePropertyPresent(HSTRING typeName, HSTRING propName, uint8_t *result) override
         {
-            return IsPropertyPresent(typeName, propName, result);
+            return check_member(typeName, propName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &p : kApiInfoProps) if (t == p.type && n == p.name && p.writeable) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsEnumNamedValuePresent(HSTRING enumTypeName, HSTRING valueName, uint8_t *result) override
         {
-            if (!tt_probe_write_obj(result)) return E_POINTER;
-            std::u16string tn, vn;
-            if (!read_hstring_u16(enumTypeName, tn) || !read_hstring_u16(valueName, vn)) return E_INVALIDARG;
-            *result = (check_type_present_u16(tn, enumTypeName) && !vn.empty()) ? 1 : 0;
-            return S_OK;
+            return check_member(enumTypeName, valueName, result, [](const std::string &t, const std::string &n) {
+                for (const auto &v : kApiInfoEnumValues) if (t == v.type && n == v.name) return true;
+                return false;
+            });
         }
         HRESULT WINAPI IsApiContractPresentByMajor(HSTRING contractName, uint16_t majorVersion, uint8_t *result) override
         {
             if (!tt_probe_write_obj(result)) return E_POINTER;
             std::u16string cn;
-            if (!read_hstring_u16(contractName, cn)) return E_INVALIDARG;
+            if (!read_hstring_u16(contractName, cn) || cn.empty()) return E_INVALIDARG;
             *result = check_api_contract(tt_u16_to_utf8(cn), majorVersion, 0) ? 1 : 0;
             return S_OK;
         }
@@ -1712,7 +1777,7 @@ class ApiInformationFactory final : public tt::IActivationFactory {
         {
             if (!tt_probe_write_obj(result)) return E_POINTER;
             std::u16string cn;
-            if (!read_hstring_u16(contractName, cn)) return E_INVALIDARG;
+            if (!read_hstring_u16(contractName, cn) || cn.empty()) return E_INVALIDARG;
             *result = check_api_contract(tt_u16_to_utf8(cn), majorVersion, minorVersion) ? 1 : 0;
             return S_OK;
         }
