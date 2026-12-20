@@ -4980,3 +4980,10 @@ src/proton_ntdll.cpp      ^wave_1299_win11_ac_compliance\b
 src/kuser.cpp             ^wave_1299_win11_ac_compliance\b
 src/process.cpp           ^wave_1299_win11_ac_compliance\b
 src/services.cpp          ^wave_1299_win11_ac_compliance\b
+# wave_1296_urlmon_netsec_conformance: Win11 26100 winhttp/wininet/urlmon conformance fixes
+tests/wave_1296_urlmon_netsec_conformance.c ^wave_1296_urlmon_netsec_conformance\b
+src/winhttp.cpp           ^wave_1296_urlmon_netsec_conformance\b
+src/wininet.cpp           ^wave_1296_urlmon_netsec_conformance\b
+src/urlmon.cpp            ^wave_1296_urlmon_netsec_conformance\b
+src/p2_web_ifaces.cpp     ^wave_1296_urlmon_netsec_conformance\b
+src/p2_web_mshtml_classes.cpp ^wave_1296_urlmon_netsec_conformance\b

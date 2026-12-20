@@ -2165,7 +2165,7 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
         if (busy) TT_TRACE("WinHttpCloseHandle(%p): cancels %s %s in flight\n", hh, h->verb.c_str(), h->url.c_str());
     }
     if (h->req) tt_http_cancel(h->req);
-    if (h->ws) { ws_close_handle(h); return TRUE; }
+    if (h->ws) { ws_close_handle(h); tt_set_last_error(ERROR_SUCCESS); return TRUE; }
     pthread_mutex_lock(&h->mu);
     h->closing_worker = true;
     tt_http_worker *w = h->worker;
@@ -2178,6 +2178,7 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
         unref(h);
     };
     if (w) w->finish(release); else release();
+    tt_set_last_error(ERROR_SUCCESS);
     return TRUE;
 }
 

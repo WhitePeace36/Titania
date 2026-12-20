@@ -782,7 +782,7 @@ class WinInetHttpInfoObj final : public IWinInetHttpInfo {
 public:
     WinInetHttpInfoObj(IUnknown *owner, const WCHAR *url, DWORD status_code,
                        const WCHAR *content_type, const WCHAR *raw_headers)
-        : owner_(owner, true), status_code_(status_code ? status_code : 200)
+        : owner_(owner, true), status_code_(status_code)
     {
         if (url) safe_read_wstr(url, &url_, true);
         if (content_type) safe_read_wstr(content_type, &content_type_, true);

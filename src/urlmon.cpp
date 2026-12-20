@@ -353,6 +353,10 @@ struct IMonikerProp_um : tt::IUnknown {
     virtual HRESULT WINAPI PutProperty(DWORD mkp, const WCHAR *val) = 0;
 };
 
+struct IWindowForBindingUI_um : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(const GUID &rguidReason, HWND *phwnd) = 0;
+};
+
 struct STATSTG_um {
     WCHAR *pwcsName;
     DWORD type;
@@ -442,6 +446,16 @@ struct IMediaTypeClassBag_ : tt::IUnknown {
     virtual HRESULT WINAPI GetClass(const char *mime, GUID *clsid) = 0;
 };
 
+struct IInternetProtocolInfo_um : tt::IUnknown {
+    virtual HRESULT WINAPI ParseUrl(const WCHAR *pwzUrl, DWORD ParseAction, DWORD dwParseFlags,
+                                    WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI CombineUrl(const WCHAR *pwzBaseUrl, const WCHAR *pwzRelativeUrl, DWORD dwCombineFlags,
+                                      WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI CompareUrl(const WCHAR *pwzUrl1, const WCHAR *pwzUrl2, DWORD dwCompareFlags) = 0;
+    virtual HRESULT WINAPI QueryInfo(const WCHAR *pwzUrl, DWORD OueryOption, DWORD dwQueryFlags,
+                                     void *pBuffer, DWORD cbBuffer, DWORD *pcbBuf, DWORD dwReserved) = 0;
+};
+
 /* Forward declarations of internal exports used across sections */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -470,8 +484,12 @@ TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00,
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMarshal_um, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_HttpProtocol_um, 0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(CLSID_FtpProtocol_um, 0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HttpsProtocol_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_FileProtocol_um, 0x79EAC9E7, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(CLSID_AboutProtocol_um, 0x3050F406, 0x98B5, 0x11CF, 0xBB, 0x82, 0x00, 0xAA, 0x00, 0xBD, 0xCE, 0x0B);
+TT_GUID(IID_IBindCtx_um, 0x0000000E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAsyncBindCtx_um, 0x79EAC9D4, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IMoniker_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 TT_GUID(IID_IStream_, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -494,6 +512,7 @@ TT_GUID(IID_IInternetProtocolRoot_um, 0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x
 TT_GUID(IID_IInternetProtocol_um, 0x79EAC9E4, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IInternetProtocolSink_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IInternetPriority_um, 0x79EAC9EB, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IInternetProtocolInfo_um, 0x79EAC9EC, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IClassFactory_um, 0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IHlinkFrame_, 0x79EAC9C5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IAsyncMoniker_, 0x79EAC9D3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -530,6 +549,7 @@ constexpr HRESULT INET_E_INVALID_URL_ = (HRESULT)0x800C0002;
 constexpr HRESULT INET_E_CANNOT_CONNECT_ = (HRESULT)0x800C0004;
 constexpr HRESULT INET_E_RESOURCE_NOT_FOUND_ = (HRESULT)0x800C0005;
 constexpr HRESULT INET_E_DOWNLOAD_FAILURE_ = (HRESULT)0x800C0008;
+constexpr HRESULT INET_E_DATA_NOT_AVAILABLE_ = (HRESULT)0x800C0007;
 constexpr HRESULT INET_E_UNKNOWN_PROTOCOL_ = (HRESULT)0x800C000D;
 constexpr HRESULT INET_E_DEFAULT_ACTION_ = (HRESULT)0x800C0011;
 constexpr HRESULT INET_E_QUERYOPTION_UNKNOWN_ = (HRESULT)0x800C0013;
@@ -627,6 +647,7 @@ constexpr DWORD URL_ESCAPE_UNSAFE_ = 0x20000000;
 constexpr DWORD URL_ESCAPE_SPACES_ONLY_ = 0x04000000;
 constexpr DWORD URL_DONT_SIMPLIFY_ = 0x08000000;
 constexpr DWORD URL_DONT_ESCAPE_EXTRA_INFO_ = 0x02000000;
+constexpr DWORD URL_ESCAPE_PERCENT_ = 0x00001000;
 constexpr DWORD URL_FILE_USE_PATHURL_ = 0x00010000;
 constexpr HRESULT STRSAFE_E_INSUFFICIENT_BUFFER_ = (HRESULT)0x8007007Au;
 
@@ -1153,20 +1174,53 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
         zone = low.substr(pct);
         low.resize(pct);
     }
-    /* Keep IPv4-embedded addresses (e.g. ::13.1.68.3) lowercased as-is */
-    if (low.find('.') != std::u16string::npos) return low + zone;
+
+    bool has_v4 = false;
+    uint16_t v4_hi = 0, v4_lo = 0;
+    std::u16string hex_part = low;
+    if (low.find('.') != std::u16string::npos) {
+        size_t last_col = low.rfind(':');
+        if (last_col == std::u16string::npos) return low + zone;
+        std::u16string v4 = low.substr(last_col + 1);
+        uint32_t oct[4] = {};
+        int no = 0;
+        size_t p = 0;
+        while (p < v4.size() && no < 4) {
+            size_t dot = v4.find('.', p);
+            size_t end = (dot == std::u16string::npos) ? v4.size() : dot;
+            if (end == p) return low + zone;
+            uint32_t val = 0;
+            for (size_t k = p; k < end; k++) {
+                if (!is_ascii_digit(v4[k])) return low + zone;
+                val = val * 10 + (uint32_t)(v4[k] - '0');
+                if (val > 255) return low + zone;
+            }
+            oct[no++] = val;
+            if (dot == std::u16string::npos) break;
+            p = dot + 1;
+        }
+        if (no != 4) return low + zone;
+        v4_hi = (uint16_t)((oct[0] << 8) | oct[1]);
+        v4_lo = (uint16_t)((oct[2] << 8) | oct[3]);
+        has_v4 = true;
+        if (last_col > 0 && low[last_col - 1] == ':')
+            hex_part = low.substr(0, last_col + 1);
+        else
+            hex_part = low.substr(0, last_col);
+    }
 
     uint16_t words[8] = {};
+    int max_words = has_v4 ? 6 : 8;
     int left_cnt = 0, right_cnt = 0;
     uint16_t right_words[8] = {};
-    size_t dc = low.find(u"::");
-    auto parse_part = [](const std::u16string &s, uint16_t *arr, int &cnt) -> bool {
+    size_t dc = hex_part.find(u"::");
+    auto parse_part = [](const std::u16string &s, uint16_t *arr, int &cnt, int lim) -> bool {
         if (s.empty()) return true;
         size_t i = 0;
         while (i <= s.size()) {
             size_t col = s.find(':', i);
             size_t end = (col == std::u16string::npos) ? s.size() : col;
-            if (end == i || end - i > 4 || cnt >= 8) return false;
+            if (end == i || end - i > 4 || cnt >= lim) return false;
             uint32_t v = 0;
             for (size_t k = i; k < end; k++) {
                 int hv = hex_val(s[k]);
@@ -1180,20 +1234,31 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
         return true;
     };
     if (dc != std::u16string::npos) {
-        if (low.find(u"::", dc + 2) != std::u16string::npos) return low + zone;
-        if (!parse_part(low.substr(0, dc), words, left_cnt)) return low + zone;
-        if (!parse_part(low.substr(dc + 2), right_words, right_cnt)) return low + zone;
-        if (left_cnt + right_cnt >= 8) return low + zone;
-        for (int i = 0; i < right_cnt; i++) words[8 - right_cnt + i] = right_words[i];
+        if (hex_part.find(u"::", dc + 2) != std::u16string::npos) return low + zone;
+        if (!parse_part(hex_part.substr(0, dc), words, left_cnt, max_words)) return low + zone;
+        if (!parse_part(hex_part.substr(dc + 2), right_words, right_cnt, max_words)) return low + zone;
+        if (left_cnt + right_cnt >= max_words) return low + zone;
+        for (int i = 0; i < right_cnt; i++) words[max_words - right_cnt + i] = right_words[i];
     } else {
-        if (!parse_part(low, words, left_cnt) || left_cnt != 8) return low + zone;
+        if (!parse_part(hex_part, words, left_cnt, max_words) || left_cnt != max_words) return low + zone;
+    }
+    if (has_v4) {
+        words[6] = v4_hi;
+        words[7] = v4_lo;
     }
 
+    bool keep_v4 = has_v4 && (
+        (words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0 &&
+         (words[6] != 0 || words[7] > 1)) ||
+        (words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0xffff) ||
+        (words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && (words[4] == 0 || words[4] == 0x0200) && words[5] == 0x5efe));
+    int fmt_words = keep_v4 ? 6 : 8;
+
     int best_s = -1, best_len = 0;
-    for (int i = 0; i < 8; ) {
+    for (int i = 0; i < fmt_words; ) {
         if (words[i] != 0) { i++; continue; }
         int j = i;
-        while (j < 8 && words[j] == 0) j++;
+        while (j < fmt_words && words[j] == 0) j++;
         if (j - i > best_len) { best_s = i; best_len = j - i; }
         i = j;
     }
@@ -1201,7 +1266,7 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
 
     static const char16_t hx[] = u"0123456789abcdef";
     std::u16string out;
-    for (int i = 0; i < 8; ) {
+    for (int i = 0; i < fmt_words; ) {
         if (i == best_s) {
             out += u"::";
             i += best_len;
@@ -1214,6 +1279,13 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
         do { buf[n++] = hx[v & 0xF]; v >>= 4; } while (v);
         while (n > 0) out.push_back(buf[--n]);
         i++;
+    }
+    if (keep_v4) {
+        if (out.empty() || out.back() != ':') out.push_back(':');
+        char v4buf[32];
+        snprintf(v4buf, sizeof v4buf, "%u.%u.%u.%u",
+                 (words[6] >> 8) & 0xFFu, words[6] & 0xFFu, (words[7] >> 8) & 0xFFu, words[7] & 0xFFu);
+        out += ascii_to_u16(v4buf);
     }
     return out + zone;
 }
@@ -1310,6 +1382,9 @@ DWORD classify_host(const std::u16string &h)
     std::u16string ipv4_tmp;
     if (is_ipv4_host(h) || canonicalize_ipv4_host(h, ipv4_tmp)) return Uri_HOST_IPV4_;
     for (char16_t c : h) if (c >= 0x80) return Uri_HOST_IDN_;
+    std::u16string low = u16_lower_ascii(h);
+    if (low.find(u"xn--") != std::u16string::npos && idn_display_host(low) != low)
+        return Uri_HOST_IDN_;
     return Uri_HOST_DNS_;
 }
 
@@ -1374,12 +1449,26 @@ bool compute_domain(const std::u16string &host, DWORD host_type, std::u16string 
     if (end == 0) return false;
     size_t last_dot = host.rfind('.', end - 1);
     if (last_dot == std::u16string::npos) return false;
+    size_t tld_len = end - last_dot - 1;
     if (last_dot == 0) {
         if (end <= 1) return false;
+        if (tld_len == 2) return false;
         domain = host.substr(0, end);
         return true;
     }
     size_t prev_dot = host.rfind('.', last_dot - 1);
+    size_t sld_start = (prev_dot == std::u16string::npos) ? 0 : prev_dot + 1;
+    std::u16string sld = u16_lower_ascii(host.substr(sld_start, last_dot - sld_start));
+    bool two_level_cctld = (tld_len <= 2) &&
+        (sld == u"co" || sld == u"com" || sld == u"edu" || sld == u"gov" ||
+         sld == u"mil" || sld == u"net" || sld == u"org");
+    if (two_level_cctld) {
+        if (prev_dot == std::u16string::npos || prev_dot == 0) return false;
+        size_t third_dot = host.rfind('.', prev_dot - 1);
+        domain = (third_dot == std::u16string::npos) ? host.substr(0, end)
+                                                     : host.substr(third_dot + 1, end - third_dot - 1);
+        return !domain.empty();
+    }
     if (prev_dot == std::u16string::npos) {
         domain = host.substr(0, end);
     } else {
@@ -1395,11 +1484,45 @@ bool compute_extension(const std::u16string &path, std::u16string &ext)
     size_t seg_start = (slash == std::u16string::npos) ? 0 : slash + 1;
     if (seg_start >= path.size()) return false;
     size_t dot = path.rfind('.');
-    if (dot == std::u16string::npos || dot < seg_start || dot + 1 >= path.size()) return false;
-    if (dot == seg_start && (path.size() - seg_start == 1 || (path.size() - seg_start == 2 && path[dot + 1] == '.')))
+    if (dot == std::u16string::npos || dot < seg_start) return false;
+    if (dot + 1 >= path.size()) {
+        if (dot == seg_start) { ext = u"."; return true; }
         return false;
+    }
+    if (dot == seg_start && path.size() - seg_start == 2 && path[dot + 1] == '.') return false;
     ext = path.substr(dot);
     return true;
+}
+
+static std::u16string remove_mk_dot_segments(const std::u16string &path)
+{
+    struct Seg { std::u16string text; char16_t sep; };
+    std::vector<Seg> segs;
+    size_t i = 0;
+    while (i < path.size()) {
+        size_t sep_pos = path.find_first_of(u"/\\", i);
+        bool at_end = (sep_pos == std::u16string::npos);
+        size_t end = at_end ? path.size() : sep_pos;
+        std::u16string seg = path.substr(i, end - i);
+        char16_t sep = at_end ? 0 : path[sep_pos];
+        if (seg == u".") {
+            /* drop */
+        } else if (seg == u"..") {
+            if (!segs.empty()) segs.pop_back();
+        } else {
+            segs.push_back({ std::move(seg), sep });
+        }
+        if (at_end) break;
+        i = sep_pos + 1;
+    }
+    std::u16string out;
+    for (size_t k = 0; k < segs.size(); k++) {
+        out += segs[k].text;
+        if (k + 1 < segs.size() || segs[k].sep) {
+            if (segs[k].sep) out.push_back(segs[k].sep);
+        }
+    }
+    return out;
 }
 
 /* Normalize file:// (host, path) into a Windows DOS/UNC path */
@@ -1567,7 +1690,26 @@ enum : unsigned {
     PARSE_URI_FROM_BUILDER_   = 1u << 0,
     PARSE_URI_NO_SCHEME_      = 1u << 1,
     PARSE_URI_REL_USERINFO_   = 1u << 2,
+    PARSE_URI_BUILDER_FRAG_   = 1u << 3,
+    PARSE_URI_HAS_HOST_       = 1u << 4,
+    PARSE_URI_FROM_COMBINE_   = 1u << 5,
+    PARSE_URI_HIDE_DEF_PORT_  = 1u << 6,
 };
+
+static DWORD normalize_uri_create_flags(DWORD dwFlags)
+{
+    if (!(dwFlags & (Uri_CREATE_CANONICALIZE_ | Uri_CREATE_NO_CANONICALIZE_)))
+        dwFlags |= Uri_CREATE_CANONICALIZE_;
+    if (!(dwFlags & (Uri_CREATE_DECODE_EXTRA_INFO_ | Uri_CREATE_NO_DECODE_EXTRA_INFO_)))
+        dwFlags |= Uri_CREATE_DECODE_EXTRA_INFO_;
+    if (!(dwFlags & (Uri_CREATE_CRACK_UNKNOWN_SCHEMES_ | Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)))
+        dwFlags |= Uri_CREATE_CRACK_UNKNOWN_SCHEMES_;
+    if (!(dwFlags & (Uri_CREATE_PRE_PROCESS_HTML_URI_ | Uri_CREATE_NO_PRE_PROCESS_HTML_URI_)))
+        dwFlags |= Uri_CREATE_PRE_PROCESS_HTML_URI_;
+    if (!(dwFlags & (Uri_CREATE_IE_SETTINGS_ | Uri_CREATE_NO_IE_SETTINGS_)))
+        dwFlags |= Uri_CREATE_NO_IE_SETTINGS_;
+    return dwFlags;
+}
 
 HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsigned builder_hints = 0)
 {
@@ -1580,18 +1722,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
     if ((dwFlags & Uri_CREATE_IE_SETTINGS_) && (dwFlags & Uri_CREATE_NO_IE_SETTINGS_)) return E_INVALIDARG_;
 
     u = ParsedUri{};
-    DWORD norm_flags = dwFlags;
-    if (!(norm_flags & (Uri_CREATE_CANONICALIZE_ | Uri_CREATE_NO_CANONICALIZE_)))
-        norm_flags |= Uri_CREATE_CANONICALIZE_;
-    if (!(norm_flags & (Uri_CREATE_DECODE_EXTRA_INFO_ | Uri_CREATE_NO_DECODE_EXTRA_INFO_)))
-        norm_flags |= Uri_CREATE_DECODE_EXTRA_INFO_;
-    if (!(norm_flags & (Uri_CREATE_CRACK_UNKNOWN_SCHEMES_ | Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)))
-        norm_flags |= Uri_CREATE_CRACK_UNKNOWN_SCHEMES_;
-    if (!(norm_flags & (Uri_CREATE_PRE_PROCESS_HTML_URI_ | Uri_CREATE_NO_PRE_PROCESS_HTML_URI_)))
-        norm_flags |= Uri_CREATE_PRE_PROCESS_HTML_URI_;
-    if (!(norm_flags & (Uri_CREATE_IE_SETTINGS_ | Uri_CREATE_NO_IE_SETTINGS_)))
-        norm_flags |= Uri_CREATE_NO_IE_SETTINGS_;
-    u.flags = norm_flags;
+    u.flags = normalize_uri_create_flags(dwFlags);
     bool canon = (dwFlags & Uri_CREATE_NO_CANONICALIZE_) == 0;
     bool decode_extra = (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_) == 0;
     bool encode_forbidden = canon && (dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0;
@@ -1619,6 +1750,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             u.set_dw(Uri_PROPERTY_HOST_TYPE_, Uri_HOST_UNKNOWN_);
             u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, u"");
             u.set_str(Uri_PROPERTY_DISPLAY_URI_, u"");
+            u.set_str(Uri_PROPERTY_PATH_, u"");
+            u.set_str(Uri_PROPERTY_PATH_AND_QUERY_, u"");
             return S_OK;
         }
         return E_INVALIDARG_;
@@ -1686,7 +1819,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             if (path.empty() || path[0] != '/') path.insert(path.begin(), '/');
         }
 
-        std::u16string url_path = encode_forbidden ? percent_encode_dos_path(path) : path;
+        std::u16string url_path = ((dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0) ? percent_encode_dos_path(path) : path;
         std::u16string stored_path = url_path;
         if (use_dos) {
             if (unc) {
@@ -1786,14 +1919,16 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         rest = rest.substr(2);
     }
     std::u16string fragment, query;
-    size_t hash = (scheme_id == URL_SCHEME_FILE_ || is_opaque_script || (dwFlags & Uri_CREATE_NOFRAG_))
-                      ? std::u16string::npos : rest.find('#');
+    bool allow_file_frag = (builder_hints & PARSE_URI_BUILDER_FRAG_) != 0;
+    size_t hash = ((scheme_id == URL_SCHEME_FILE_ && !allow_file_frag) || is_opaque_script || (dwFlags & Uri_CREATE_NOFRAG_))
+                      ? std::u16string::npos : (allow_file_frag && scheme_id == URL_SCHEME_FILE_ ? rest.rfind('#') : rest.find('#'));
     if (hash != std::u16string::npos) {
         fragment = rest.substr(hash);
-        if (decode_extra && !u.is_relative && !is_unknown_scheme && scheme_id != URL_SCHEME_WILDCARD_ && has_invalid_pct(fragment))
+        if (decode_extra && !u.is_relative && !is_unknown_scheme && scheme_id != URL_SCHEME_WILDCARD_ &&
+            !(builder_hints & PARSE_URI_FROM_COMBINE_) && has_invalid_pct(fragment))
             return E_INVALIDARG_;
-        if (canon && decode_extra && !is_unknown_scheme) fragment = decode_unreserved_str(fragment);
-        if (encode_forbidden && !is_unknown_scheme) fragment = percent_encode_str(fragment, false, true);
+        if (decode_extra && !is_unknown_scheme) fragment = decode_unreserved_str(fragment);
+        if (encode_forbidden && decode_extra && !is_unknown_scheme) fragment = percent_encode_str(fragment, false, true);
         u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
         rest = rest.substr(0, hash);
     }
@@ -1902,7 +2037,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     bool v6 = !vfut && is_ipv6_host(cand);
                     if (v6 || vfut) {
                         std::u16string parsed_h = v6
-                            ? (canon ? canonicalize_ipv6_inner(cand.substr(1, cand.size() - 2)) : cand.substr(1, cand.size() - 2))
+                            ? ((canon && !is_unknown_scheme) ? canonicalize_ipv6_inner(cand.substr(1, cand.size() - 2)) : cand.substr(1, cand.size() - 2))
                             : cand;
                         if (rb + 1 == hostport.size()) {
                             host = std::move(parsed_h);
@@ -1947,7 +2082,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     std::u16string ps = hostport.substr(cpos + 1);
                     uint32_t pv = 0;
                     if (ps.empty()) {
-                        host = hostport.substr(0, cpos);
+                        host = is_unknown_scheme ? hostport : hostport.substr(0, cpos);
                     } else if (parse_port_str(ps, pv)) {
                         host = hostport.substr(0, cpos);
                         port = pv;
@@ -1967,7 +2102,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     std::u16string ipv4_canon;
                     if (canonicalize_ipv4_host(host, ipv4_canon)) host = std::move(ipv4_canon);
                     if (std::u16string uni = idn_display_host(host); uni != host) { ace_host = std::move(host); host = std::move(uni); }
-                    if (encode_forbidden) host = percent_encode_str(host, false, true);   /* Win11: "ex ample.com" -> ex%20ample.com */
+                    if (encode_forbidden) host = u16_lower_ascii(percent_encode_str(host, false, true));   /* Win11: host %XX hex is lowercase */
                 }
                 if (scheme_id == URL_SCHEME_RES_) {
                     for (char16_t ch : host) {
@@ -1978,6 +2113,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     host.clear();
                 }
                 has_host = !host.empty();
+            } else if ((builder_hints & PARSE_URI_HAS_HOST_) && u.has_slashes && hostport.empty()) {
+                has_host = true;
             }
         }
 
@@ -1986,19 +2123,25 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         if (qpos != std::u16string::npos) {
             query = pq.substr(qpos);
             if (decode_extra && !u.is_relative && !is_unknown_scheme && scheme_id != URL_SCHEME_FILE_ &&
-                scheme_id != URL_SCHEME_WILDCARD_ && has_invalid_pct(query))
+                scheme_id != URL_SCHEME_WILDCARD_ && !(builder_hints & PARSE_URI_FROM_COMBINE_) && has_invalid_pct(query))
                 return E_INVALIDARG_;
-            if (canon && decode_extra && !is_unknown_scheme) query = decode_unreserved_str(query);
-            if (encode_forbidden && !is_unknown_scheme) query = percent_encode_str(query, false, true);
+            if (decode_extra && !is_unknown_scheme) query = decode_unreserved_str(query);
+            if (encode_forbidden && decode_extra && !is_unknown_scheme) query = percent_encode_str(query, false, true);
             path = pq.substr(0, qpos);
         } else {
             path = pq;
         }
 
+        bool use_dos_file = (scheme_id == URL_SCHEME_FILE_ && (dwFlags & Uri_CREATE_FILE_USE_DOS_PATH_));
+        if ((builder_hints & PARSE_URI_FROM_COMBINE_) && canon &&
+            (scheme_id == URL_SCHEME_HTTP_ || scheme_id == URL_SCHEME_HTTPS_ || scheme_id == URL_SCHEME_FTP_) &&
+            has_invalid_pct(path)) {
+            return E_INVALIDARG_;
+        }
         if (scheme_id == URL_SCHEME_RES_ && canon && has_invalid_pct(path)) {
             return E_INVALIDARG_;
         }
-        if (scheme_id == URL_SCHEME_FILE_ && (dwFlags & Uri_CREATE_FILE_USE_DOS_PATH_)) {
+        if (use_dos_file && !(builder_hints & PARSE_URI_FROM_COMBINE_)) {
             for (char16_t ch : path) {
                 if (ch == '<' || ch == '>' || ch == '"') return E_INVALIDARG_;
             }
@@ -2012,7 +2155,30 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         }
         /* Normalize path */
         if (canon) {
-            if (!file_drive_after_slashes && !is_unknown_scheme) path = decode_unreserved_str(path);
+            if (use_dos_file) {
+                if (!file_drive_after_slashes) path = percent_decode_str(path, true);
+            } else if (scheme_id == URL_SCHEME_FILE_ && !file_drive_after_slashes) {
+                /* Win11 file: URLs decode unreserved + %23 ('#') and escape stray '%' as %25. */
+                std::u16string fp;
+                fp.reserve(path.size());
+                for (size_t i = 0; i < path.size(); i++) {
+                    if (path[i] == '%') {
+                        if (i + 2 < path.size() && hex_val(path[i + 1]) >= 0 && hex_val(path[i + 2]) >= 0) {
+                            char16_t ch = (char16_t)((hex_val(path[i + 1]) << 4) | hex_val(path[i + 2]));
+                            bool dec = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                       (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == '#';
+                            if (dec) { fp.push_back(ch); i += 2; continue; }
+                            fp.push_back('%'); fp.push_back(path[i + 1]); fp.push_back(path[i + 2]); i += 2; continue;
+                        }
+                        fp += u"%25";
+                        continue;
+                    }
+                    fp.push_back(path[i]);
+                }
+                path = std::move(fp);
+            } else if (!file_drive_after_slashes && !is_unknown_scheme) {
+                path = decode_unreserved_str(path);
+            }
             if (!is_unknown_scheme) {
                 for (char16_t &c : path) if (c == '\\') c = '/';
             }
@@ -2025,19 +2191,32 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         if (canon && u.has_slashes && has_host && path.empty() && scheme_id != URL_SCHEME_FILE_) {
             path = u"/";
         }
-        if (canon && !path.empty() && !is_wildcard_auth) {
+        bool skip_dot_removal = is_wildcard_auth ||
+            (scheme_id == URL_SCHEME_FILE_ && (!u.has_slashes || (use_dos_file && file_drive_after_slashes)));
+        if (canon && !path.empty() && !skip_dot_removal) {
             path = remove_dot_segments(path);
         }
-        if (file_drive_after_slashes && (dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0 && !path.empty()) {
-            path = percent_encode_dos_path(path);
-        } else if (encode_forbidden && !is_unknown_scheme && !path.empty()) {
-            path = percent_encode_str(path, false, scheme_id == URL_SCHEME_FILE_);
+        if (!use_dos_file && scheme_id != URL_SCHEME_RES_) {
+            if (file_drive_after_slashes && (dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0 && !path.empty()) {
+                path = percent_encode_dos_path(path);
+            } else if (encode_forbidden && !is_unknown_scheme && !path.empty()) {
+                path = percent_encode_str(path, false, scheme_id == URL_SCHEME_FILE_);
+            } else if (canon && scheme_id == URL_SCHEME_FILE_ && !path.empty()) {
+                /* Win11 still encodes '"' in canonical file: URLs even with NO_ENCODE_FORBIDDEN_CHARACTERS. */
+                std::u16string fp;
+                fp.reserve(path.size());
+                for (char16_t c : path) {
+                    if (c == '"') fp += u"%22";
+                    else fp.push_back(c);
+                }
+                path = std::move(fp);
+            }
         }
 
         /* Default port for known hierarchical schemes */
         DWORD def_port = 0;
         bool has_def_port = default_port_for_scheme(scheme_id, &def_port);
-        if (!has_port && has_def_port && has_host) {
+        if (!has_port && has_def_port && (has_host || !u.has_slashes)) {
             port = def_port;
             has_port = true;
         }
@@ -2059,7 +2238,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             std::u16string auth_out;
             if (has_user || has_pass) auth_out += userinfo + u"@";
             auth_out += host_auth;
-            if (has_port && (!has_def_port || port != def_port)) {
+            if (has_port && (!has_def_port || port != def_port || (u.has_explicit_port && !canon && !(builder_hints & PARSE_URI_HIDE_DEF_PORT_)))) {
                 auth_out.push_back(':');
                 auth_out += (!canon && !raw_port_str.empty()) ? raw_port_str : ascii_to_u16(std::to_string(port).c_str());
             }
@@ -2072,11 +2251,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
 
         /* Handle file:// DOS path option */
         std::u16string prop_path = path;
-        bool use_dos_file = (scheme_id == URL_SCHEME_FILE_ && (dwFlags & Uri_CREATE_FILE_USE_DOS_PATH_));
         if (use_dos_file) {
-            if (!host.empty()) {
-                prop_path = u"\\\\" + host + path;
-            } else if (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && path[2] == ':') {
+            if (host.empty() && path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && path[2] == ':') {
                 prop_path = path.substr(1);
             }
             for (char16_t &c : prop_path) if (c == '/') c = '\\';
@@ -2094,7 +2270,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         /* Build absolute & display URIs */
         std::u16string abs_auth, disp_auth;
         if (has_host) {
-            if (has_user || has_pass) {
+            bool nonempty_ui = !user.empty() || !pass.empty() || is_unknown_scheme || !canon;
+            if ((has_user || has_pass) && nonempty_ui) {
                 abs_auth += userinfo + u"@";
                 if (is_unknown_scheme) disp_auth += userinfo + u"@";
             }
@@ -2107,22 +2284,25 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             }
         }
         if (!u.is_relative) {
-            if (use_dos_file) {
-                std::u16string abs = u"file://" + prop_path + query + fragment;
+            if (!u.has_slashes && is_hierarchical_known_scheme(scheme_id)) {
+                /* Known hierarchical schemes without "//" (e.g. http:foo, file:c:\foo) have DisplayUri only. */
+                std::u16string disp = scheme_name + u":" + (use_dos_file ? prop_path : path) + query + fragment;
+                u.set_str(Uri_PROPERTY_DISPLAY_URI_, disp);
+            } else if (use_dos_file) {
+                std::u16string abs = !host.empty()
+                    ? (u"file://\\\\" + host + prop_path + query + fragment)
+                    : (u"file://" + prop_path + query + fragment);
                 u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, abs);
                 u.set_str(Uri_PROPERTY_DISPLAY_URI_, abs);
-            } else if (scheme_id == URL_SCHEME_FILE_ && !u.has_slashes) {
-                std::u16string disp = scheme_name + u":" + path + query + fragment;
-                u.set_str(Uri_PROPERTY_DISPLAY_URI_, disp);
             } else {
                 std::u16string abs = scheme_name + u":";
                 std::u16string disp = scheme_name + u":";
-                if (u.has_slashes) {
-                    abs += u"//";
-                    disp += u"//";
+                if (scheme_id == URL_SCHEME_WILDCARD_) {
                     abs += abs_auth;
                     disp += disp_auth;
-                } else if (is_wildcard_auth) {
+                } else if (u.has_slashes) {
+                    abs += u"//";
+                    disp += u"//";
                     abs += abs_auth;
                     disp += disp_auth;
                 }
@@ -2178,10 +2358,20 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                    has_invalid_pct(path)) {
             return E_INVALIDARG_;
         }
+        if (scheme_id == URL_SCHEME_NEWS_) {
+            path = decode_unreserved_str(path);
+            if (encode_forbidden) path = percent_encode_str(path, false, false);
+        } else if (scheme_id == URL_SCHEME_MAILTO_) {
+            if (encode_forbidden) path = percent_encode_str(path, false, false);
+        } else if (scheme_id == URL_SCHEME_MK_) {
+            if (canon) path = remove_mk_dot_segments(path);
+            if (encode_forbidden) path = percent_encode_str(path, true, false);
+        }
         u.set_dw(Uri_PROPERTY_HOST_TYPE_, Uri_HOST_UNKNOWN_);
-        if (!path.empty() || !u.is_relative) u.set_str(Uri_PROPERTY_PATH_, path);
+        bool set_empty_path = !u.is_relative && !(scheme_id == URL_SCHEME_MAILTO_ && path.empty());
+        if (!path.empty() || set_empty_path) u.set_str(Uri_PROPERTY_PATH_, path);
         if (!query.empty()) u.set_str(Uri_PROPERTY_QUERY_, query);
-        if (!path.empty() || !query.empty() || !u.is_relative) u.set_str(Uri_PROPERTY_PATH_AND_QUERY_, path + query);
+        if (!path.empty() || !query.empty() || set_empty_path) u.set_str(Uri_PROPERTY_PATH_AND_QUERY_, path + query);
         std::u16string ext;
         if (!is_opaque_script && compute_extension(path, ext)) u.set_str(Uri_PROPERTY_EXTENSION_, ext);
 
@@ -2198,6 +2388,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
 
     return S_OK;
 }
+
+static bool com_vtbl_ok(const void *obj, size_t nslots);
 
 class UriObj final : public tt::Com<UriObj, IUriPriv_> {
     class PersistStreamTearOff final : public IPersistStream_um {
@@ -2278,7 +2470,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                 out.push_back(Uri_PROPERTY_RAW_URI_);
             }
         }
-        HRESULT WINAPI Save(void *stm, BOOL) override
+        HRESULT save_impl(void *stm, bool for_marshal)
         {
             auto *s = (IStream_um *)stm;
             if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
@@ -2287,6 +2479,9 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
             std::vector<DWORD> props;
             collect_save_props(props);
+            DWORD scheme = owner_->u_.has(Uri_PROPERTY_SCHEME_) ? owner_->u_.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
+            bool extra_empty_path = for_marshal && !owner_->u_.has(Uri_PROPERTY_PATH_) &&
+                (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_FTP_ || scheme == URL_SCHEME_HTTPS_);
             uint64_t total = 8 * sizeof(DWORD);
             for (DWORD p : props) {
                 if (p <= Uri_PROPERTY_USER_NAME_) {
@@ -2297,9 +2492,10 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                     total += 3 * sizeof(DWORD);
                 }
             }
+            if (extra_empty_path) total += 3 * sizeof(DWORD);
             if (total > 0x7ffffffdu) return E_OUTOFMEMORY_;
             DWORD hdr[7] = { (DWORD)total + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
-            DWORD count = (DWORD)props.size();
+            DWORD count = (DWORD)props.size() + (extra_empty_path ? 1u : 0u);
             ULONG wr = 0;
             HRESULT hr = s->Write(hdr, sizeof(hdr), &wr);
             if (hr < 0) return hr;
@@ -2320,13 +2516,24 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                     if (hr < 0) return hr;
                 }
             }
+            if (extra_empty_path) {
+                static const WCHAR kSlash[2] = { '/', 0 };
+                DWORD ph[2] = { Uri_PROPERTY_PATH_, (DWORD)sizeof(kSlash) };
+                hr = s->Write(ph, sizeof(ph), &wr);
+                if (hr < 0) return hr;
+                hr = s->Write(kSlash, (DWORD)sizeof(kSlash), &wr);
+                if (hr < 0) return hr;
+            }
             return S_OK;
         }
-        HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+        HRESULT WINAPI Save(void *stm, BOOL) override { return save_impl(stm, false); }
+        uint64_t size_max_impl(bool for_marshal) const
         {
-            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
             std::vector<DWORD> props;
             collect_save_props(props);
+            DWORD scheme = owner_->u_.has(Uri_PROPERTY_SCHEME_) ? owner_->u_.dw[Uri_PROPERTY_SCHEME_ - 15] : URL_SCHEME_UNKNOWN_;
+            bool extra_empty_path = for_marshal && !owner_->u_.has(Uri_PROPERTY_PATH_) &&
+                (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_FTP_ || scheme == URL_SCHEME_HTTPS_);
             uint64_t written = 8 * sizeof(DWORD);
             for (DWORD p : props) {
                 if (p <= Uri_PROPERTY_USER_NAME_)
@@ -2334,7 +2541,13 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                 else
                     written += 3 * sizeof(DWORD);
             }
-            *pcbSize = written + 2;
+            if (extra_empty_path) written += 3 * sizeof(DWORD);
+            return written + 2;
+        }
+        HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+        {
+            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
+            *pcbSize = size_max_impl(false);
             return S_OK;
         }
     };
@@ -2363,9 +2576,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             (void)riid; (void)pv; (void)pvDestContext;
             if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
-            uint64_t psize = 0;
-            HRESULT hr = owner_->pstm_.GetSizeMax(&psize);
-            if (FAILED(hr)) return hr;
+            uint64_t psize = owner_->pstm_.size_max_impl(true);
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
             *pSize = (DWORD)(psize + 2 * sizeof(DWORD));
             return S_OK;
@@ -2379,15 +2590,13 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
             memcpy(&vtbl, s, sizeof(void *));
             if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
-            uint64_t psize = 0;
-            HRESULT hr = owner_->pstm_.GetSizeMax(&psize);
-            if (FAILED(hr)) return hr;
+            uint64_t psize = owner_->pstm_.size_max_impl(true);
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
             ULONG wr = 0;
-            hr = s->Write(mhdr, sizeof(mhdr), &wr);
+            HRESULT hr = s->Write(mhdr, sizeof(mhdr), &wr);
             if (FAILED(hr)) return hr;
-            return owner_->pstm_.Save(pStm, FALSE);
+            return owner_->pstm_.save_impl(pStm, true);
         }
         HRESULT WINAPI UnmarshalInterface(void *pStm, const GUID &riid, void **ppv) override
         {
@@ -2542,8 +2751,12 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
                     size_t sl = abs.find(u"://");
                     if (sl != std::u16string::npos) {
                         size_t hpos = abs.find(host, sl + 3);
-                        if (hpos != std::u16string::npos)
+                        if (hpos != std::u16string::npos) {
                             abs.replace(hpos, host.size(), phost);
+                            if ((dwFlags & Uri_PUNYCODE_IDN_HOST_) && u_.has(Uri_PROPERTY_USER_INFO_) && hpos == sl + 3) {
+                                abs.insert(sl + 3, u_.str[Uri_PROPERTY_USER_INFO_] + u"@");
+                            }
+                        }
                     }
                     return abs;
                 }
@@ -2584,8 +2797,7 @@ public:
 
     HRESULT WINAPI GetPropertyBSTR(DWORD uriProp, BSTR *pbstrProperty, DWORD dwFlags) override
     {
-        if (!pbstrProperty) return E_INVALIDARG_;
-        if (!tt_mem_writable(pbstrProperty, sizeof(BSTR))) return E_POINTER;
+        if (!pbstrProperty || !tt_mem_writable(pbstrProperty, sizeof(BSTR))) return E_POINTER;
         *pbstrProperty = nullptr;
         /* a number property has no string: S_FALSE and "" for the zone and one the URI lacks (Win11: the port of
          * file:, javascript: and *: URIs), E_INVALIDARG otherwise */
@@ -2615,11 +2827,17 @@ public:
     {
         if (!pcchProperty) return E_INVALIDARG_;
         if (!tt_mem_writable(pcchProperty, sizeof(DWORD))) return E_POINTER;
-        DWORD zero = 0;
-        memcpy(pcchProperty, &zero, sizeof zero);
         if (uriProp > Uri_PROPERTY_USER_NAME_) return E_INVALIDARG_;
-        if (!valid_str_prop_flags(uriProp, dwFlags)) return E_INVALIDARG_;
-        if (!u_.has(uriProp)) return S_FALSE;
+        if (!valid_str_prop_flags(uriProp, dwFlags)) {
+            DWORD zero = 0;
+            memcpy(pcchProperty, &zero, sizeof zero);
+            return E_INVALIDARG_;
+        }
+        if (!u_.has(uriProp)) {
+            DWORD zero = 0;
+            memcpy(pcchProperty, &zero, sizeof zero);
+            return S_FALSE;
+        }
         std::u16string val = get_str_val(uriProp, dwFlags);
         DWORD len = (DWORD)val.size();
         memcpy(pcchProperty, &len, sizeof len);
@@ -2688,27 +2906,51 @@ public:
         BOOL eq = FALSE;
         if (!pUri) { memcpy(pfEqual, &eq, sizeof eq); return S_OK; }
         if (pUri == static_cast<IUri_ *>(this)) { eq = TRUE; memcpy(pfEqual, &eq, sizeof eq); return S_OK; }
+        if (!com_vtbl_ok(pUri, 25)) return E_INVALIDARG_;
 
-        /* Compare via IUri COM methods so guest IUri implementations work too */
-        BSTR a = nullptr, b = nullptr;
-        HRESULT ha = GetAbsoluteUri(&a);
-        HRESULT hb = pUri->GetAbsoluteUri(&b);
-        if (ha == S_OK && hb == S_OK) {
-            UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
-            eq = (la == lb && (la == 0 || memcmp(a, b, la * sizeof(WCHAR)) == 0)) ? TRUE : FALSE;
-        } else if (ha == S_FALSE && hb == S_FALSE) {
-            if (a) tt_SysFreeString(a);
-            if (b) tt_SysFreeString(b);
-            a = b = nullptr;
-            ha = GetDisplayUri(&a);
-            hb = pUri->GetDisplayUri(&b);
-            if (ha == S_OK && hb == S_OK) {
-                UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
-                eq = (la == lb && (la == 0 || memcmp(a, b, la * sizeof(WCHAR)) == 0)) ? TRUE : FALSE;
+        /* Canonicalize both URIs to default canonical form for Win11 IsEqual parity
+         * (handles NO_CANONICALIZE, FILE_USE_DOS_PATH, default port, and file: case insensitivity). */
+        auto canon_str = [](IUri_ *u_if, DWORD &scheme_out) -> std::pair<bool, std::u16string> {
+            scheme_out = URL_SCHEME_UNKNOWN_;
+            u_if->GetScheme(&scheme_out);
+            BSTR raw = nullptr;
+            std::u16string s;
+            if (u_if->GetRawUri(&raw) == S_OK && raw) {
+                s.assign((const char16_t *)raw, tt_SysStringLen(raw));
+                tt_SysFreeString(raw);
+                ParsedUri cp;
+                if (SUCCEEDED(parse_uri(s, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, cp))) {
+                    if (cp.has(Uri_PROPERTY_SCHEME_)) scheme_out = cp.dw[Uri_PROPERTY_SCHEME_ - 15];
+                    if (cp.has(Uri_PROPERTY_ABSOLUTE_URI_)) return { true, cp.str[Uri_PROPERTY_ABSOLUTE_URI_] };
+                    if (cp.has(Uri_PROPERTY_DISPLAY_URI_)) return { true, cp.str[Uri_PROPERTY_DISPLAY_URI_] };
+                }
+            } else if (raw) {
+                tt_SysFreeString(raw);
             }
+            BSTR b = nullptr;
+            if (u_if->GetAbsoluteUri(&b) == S_OK && b) {
+                s.assign((const char16_t *)b, tt_SysStringLen(b));
+                tt_SysFreeString(b);
+                return { true, s };
+            }
+            if (b) { tt_SysFreeString(b); b = nullptr; }
+            if (u_if->GetDisplayUri(&b) == S_OK && b) {
+                s.assign((const char16_t *)b, tt_SysStringLen(b));
+                tt_SysFreeString(b);
+                return { true, s };
+            }
+            if (b) tt_SysFreeString(b);
+            return { false, {} };
+        };
+        DWORD sa = URL_SCHEME_UNKNOWN_, sb = URL_SCHEME_UNKNOWN_;
+        auto ca = canon_str(static_cast<IUri_ *>(this), sa);
+        auto cb = canon_str(pUri, sb);
+        if (ca.first && cb.first) {
+            if (sa == URL_SCHEME_FILE_ && sb == URL_SCHEME_FILE_)
+                eq = (u16_lower_ascii(ca.second) == u16_lower_ascii(cb.second)) ? TRUE : FALSE;
+            else
+                eq = (ca.second == cb.second) ? TRUE : FALSE;
         }
-        if (a) tt_SysFreeString(a);
-        if (b) tt_SysFreeString(b);
         memcpy(pfEqual, &eq, sizeof eq);
         return S_OK;
     }
@@ -2884,7 +3126,12 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
 
     HRESULT get_field(bool has, const std::u16string &val, DWORD *pcch, const WCHAR **ppwz)
     {
-        if (!pcch || !ppwz || !tt_mem_writable(pcch, sizeof(DWORD)) || !tt_mem_writable(ppwz, sizeof(const WCHAR *)))
+        if (!pcch || !ppwz) {
+            if (pcch && tt_mem_writable(pcch, sizeof(DWORD))) { DWORD z = 0; memcpy(pcch, &z, sizeof z); }
+            if (ppwz && tt_mem_writable(ppwz, sizeof(const WCHAR *))) { const WCHAR *n = nullptr; memcpy(ppwz, &n, sizeof n); }
+            return E_POINTER;
+        }
+        if (!tt_mem_writable(pcch, sizeof(DWORD)) || !tt_mem_writable(ppwz, sizeof(const WCHAR *)))
             return E_POINTER;
         if (!has) {
             DWORD z = 0;
@@ -2928,18 +3175,24 @@ public:
     HRESULT WINAPI CreateUriWithFlags(DWORD dwCreateFlags, DWORD dwUriBuilderFlags, DWORD dwAllowEncodingPropertyMask,
                                       ULONG_PTR dwReserved, IUri_ **ppIUri) override
     {
-        (void)dwAllowEncodingPropertyMask;
         if (!ppIUri || !tt_mem_writable(ppIUri, sizeof(IUri_ *))) return E_POINTER;
         *ppIUri = nullptr;
         if (dwReserved != 0) return E_INVALIDARG_;
 
         pthread_mutex_lock(&lock_);
-        if (!modified_ && base_ && (dwUriBuilderFlags & UriBuilder_USE_ORIGINAL_FLAGS_)) {
+        bool reuse_base = !modified_ && base_ &&
+            ((dwUriBuilderFlags & UriBuilder_USE_ORIGINAL_FLAGS_) ||
+             (has_orig_flags_ && normalize_uri_create_flags(dwCreateFlags) == orig_flags_));
+        if (reuse_base) {
             std::shared_ptr<IUri_> keep = base_;
             pthread_mutex_unlock(&lock_);
             keep->AddRef();
             *ppIUri = keep.get();
             return S_OK;
+        }
+        if (dwAllowEncodingPropertyMask != 0) {
+            pthread_mutex_unlock(&lock_);
+            return E_NOTIMPL;
         }
         bool hs = has_scheme_, hh = has_host_, hp = has_port_, hu = has_user_, hpw = has_pass_, hpa = has_path_, hq = has_query_, hf = has_frag_;
         std::u16string s = scheme_, h = host_, u = user_, pw = pass_, pa = path_, q = query_, f = frag_;
@@ -3021,6 +3274,8 @@ public:
         unsigned hints = PARSE_URI_FROM_BUILDER_;
         if (!hs) hints |= PARSE_URI_NO_SCHEME_;
         if (!use_slashes && (hu || hpw)) hints |= PARSE_URI_REL_USERINFO_;
+        if (hf) hints |= PARSE_URI_BUILDER_FRAG_;
+        if (hh) hints |= PARSE_URI_HAS_HOST_;
         ParsedUri pu;
         HRESULT hr = parse_uri(out, flags, pu, hints);
         if (FAILED(hr)) return hr;
@@ -3043,6 +3298,13 @@ public:
 
     HRESULT WINAPI SetIUri(IUri_ *pIUri) override
     {
+        if (pIUri && !com_vtbl_ok(pIUri, 25)) return E_INVALIDARG_;
+        pthread_mutex_lock(&lock_);
+        if (pIUri == base_.get()) {
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        pthread_mutex_unlock(&lock_);
         std::shared_ptr<IUri_> next = make_com_ref(pIUri);
         Fields f = extract_fields(next.get());
         pthread_mutex_lock(&lock_);
@@ -3084,7 +3346,12 @@ public:
     }
     HRESULT WINAPI GetPort(BOOL *pfHasPort, DWORD *pdwPort) override
     {
-        if (!pfHasPort || !pdwPort || !tt_mem_writable(pfHasPort, sizeof(BOOL)) || !tt_mem_writable(pdwPort, sizeof(DWORD)))
+        if (!pfHasPort || !pdwPort) {
+            if (pfHasPort && tt_mem_writable(pfHasPort, sizeof(BOOL))) { BOOL f = FALSE; memcpy(pfHasPort, &f, sizeof f); }
+            if (pdwPort && tt_mem_writable(pdwPort, sizeof(DWORD))) { DWORD z = 0; memcpy(pdwPort, &z, sizeof z); }
+            return E_POINTER;
+        }
+        if (!tt_mem_writable(pfHasPort, sizeof(BOOL)) || !tt_mem_writable(pdwPort, sizeof(DWORD)))
             return E_POINTER;
         pthread_mutex_lock(&lock_);
         BOOL hp = has_port_val_;
@@ -3208,14 +3475,15 @@ public:
 
     HRESULT WINAPI RemoveProperties(DWORD dwPropertyMask) override
     {
-        if (dwPropertyMask & ~0x000167E0u) return E_INVALIDARG_;
+        /* Valid mask: all properties in [0..18] except ABSOLUTE_URI, DISPLAY_URI, RAW_URI, SCHEME_NAME, HOST_TYPE, SCHEME, ZONE. */
+        if (dwPropertyMask & ~0x000167FAu) return E_INVALIDARG_;
         pthread_mutex_lock(&lock_);
         if (dwPropertyMask & (1u << Uri_PROPERTY_HOST_)) { has_host_ = false; host_.clear(); modified_ = true; }
         if (dwPropertyMask & (1u << Uri_PROPERTY_PORT_)) { has_port_ = false; has_port_val_ = FALSE; port_ = 0; modified_ = true; }
-        if (dwPropertyMask & ((1u << Uri_PROPERTY_USER_NAME_) | (1u << Uri_PROPERTY_USER_INFO_))) { has_user_ = false; user_.clear(); modified_ = true; }
-        if (dwPropertyMask & ((1u << Uri_PROPERTY_PASSWORD_) | (1u << Uri_PROPERTY_USER_INFO_))) { has_pass_ = false; pass_.clear(); modified_ = true; }
-        if (dwPropertyMask & ((1u << Uri_PROPERTY_PATH_) | (1u << Uri_PROPERTY_PATH_AND_QUERY_))) { has_path_ = false; path_.clear(); modified_ = true; }
-        if (dwPropertyMask & ((1u << Uri_PROPERTY_QUERY_) | (1u << Uri_PROPERTY_PATH_AND_QUERY_))) { has_query_ = false; query_.clear(); modified_ = true; }
+        if (dwPropertyMask & (1u << Uri_PROPERTY_USER_NAME_)) { has_user_ = false; user_.clear(); modified_ = true; }
+        if (dwPropertyMask & (1u << Uri_PROPERTY_PASSWORD_)) { has_pass_ = false; pass_.clear(); modified_ = true; }
+        if (dwPropertyMask & (1u << Uri_PROPERTY_PATH_)) { has_path_ = false; path_.clear(); modified_ = true; }
+        if (dwPropertyMask & (1u << Uri_PROPERTY_QUERY_)) { has_query_ = false; query_.clear(); modified_ = true; }
         if (dwPropertyMask & (1u << Uri_PROPERTY_FRAGMENT_)) { has_frag_ = false; frag_.clear(); modified_ = true; }
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -4469,7 +4737,11 @@ public:
         (void)pv; (void)cb; (void)pcbWritten;
         return (HRESULT)0x80030005 /* STG_E_ACCESSDENIED */;
     }
-    HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override { return inner_->Seek(dlibMove, dwOrigin, plibNewPosition); }
+    HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override
+    {
+        if (dwOrigin > 2 /* STREAM_SEEK_END */) return E_FAIL_;
+        return inner_->Seek(dlibMove, dwOrigin, plibNewPosition);
+    }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override { return inner_->SetSize(libNewSize); }
     HRESULT WINAPI CopyTo(IStream_um *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override { return inner_->CopyTo(pstm, cb, pcbRead, pcbWritten); }
     HRESULT WINAPI Commit(DWORD grfCommitFlags) override { (void)grfCommitFlags; return E_NOTIMPL; }
@@ -4517,7 +4789,9 @@ public:
 
 TT_GUID(IID_SimpleBindingInternal_um, 0x91B2C3D4, 0xE5F6, 0x47A8, 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x40, 0x51, 0x62);
 TT_GUID(IID_IPersistMoniker_um, 0x79EAC9C9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
-TT_GUID(IID_IMonikerProp_um, 0x79EAC9CA, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IMonikerProp_um, 0xA5CA5F7F, 0x1847, 0x4D87, 0x9C, 0x5B, 0x91, 0x85, 0x09, 0xF7, 0x51, 0x1D);
+TT_GUID(IID_IWindowForBindingUI_um, 0x79EAC9D5, 0xBAFA, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_ICodeInstall_um, 0x79EAC9D1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HTMLDocument_um, 0x25336920, 0x03F9, 0x11CF, 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13);
 
 class NsBindSink;
@@ -4527,35 +4801,40 @@ class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     LONG prio_ = 0;
     int aborted_ = 0;
     int allow_http_info_ = 0;
+    DWORD http_status_ = 0;
     GUID proto_clsid_ = {};
     DWORD result_ = 0;
     bool has_cached_body_ = false;
     std::vector<BYTE> cached_body_;
-    NsBindSink *active_sink_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<NsBindSink> active_sink_;
+    std::shared_ptr<IInternetProtocol_um> proto_;
+
+    struct BindingSinkTearOff final : IInternetProtocolSink_um {
+        SimpleBinding *p;
+        explicit BindingSinkTearOff(SimpleBinding *b) : p(b) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI Switch(PROTOCOLDATA_um *pd) override { (void)pd; return E_FAIL_; }
+        HRESULT WINAPI ReportProgress(ULONG ulStatusCode, const WCHAR *szStatusText) override;
+        HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) override;
+        HRESULT WINAPI ReportResult(HRESULT hrResult, DWORD dwError, const WCHAR *szResult) override;
+    } sink_to_{ this };
 public:
+    ~SimpleBinding();
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
     void enable_http_info() { __atomic_store_n(&allow_http_info_, 1, __ATOMIC_RELEASE); }
+    void set_http_status(DWORD s) { __atomic_store_n(&http_status_, s, __ATOMIC_RELEASE); }
     void set_result(const GUID &clsid, DWORD res) { proto_clsid_ = clsid; result_ = res; }
     void set_cached_body(std::vector<BYTE> &&b) { cached_body_ = std::move(b); has_cached_body_ = true; }
     bool has_cached_body() const { return has_cached_body_; }
     const std::vector<BYTE> &cached_body() const { return cached_body_; }
-    void set_active_sink(NsBindSink *s) { active_sink_ = s; }
-    NsBindSink *active_sink() const { return active_sink_; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (out && tt_mem_writable(out, sizeof(void *))) {
-            const GUID *piid = tt_refiid_ptr(iid);
-            if (piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_SimpleBindingInternal_um) {
-                AddRef(); *out = this; return S_OK;
-            }
-        }
-        HRESULT hr = qi(iid, out, { &IID_IBinding_ });
-        if (hr == E_NOINTERFACE && __atomic_load_n(&allow_http_info_, __ATOMIC_ACQUIRE) != 0 &&
-            out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
-            return tt_p2_web_binding_qi(this, nullptr, 200, nullptr, nullptr, iid, out);
-        return hr;
-    }
-    HRESULT WINAPI Abort() override { __atomic_store_n(&aborted_, 1, __ATOMIC_RELEASE); return S_OK; }
+    void set_active_sink(NsBindSink *s);
+    std::shared_ptr<NsBindSink> get_active_sink();
+    void set_proto(IInternetProtocol_um *p);
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI Abort() override;
     HRESULT WINAPI Suspend() override { return S_OK; }
     HRESULT WINAPI Resume() override { return S_OK; }
     HRESULT WINAPI SetPriority(LONG nPriority) override { __atomic_store_n(&prio_, nPriority, __ATOMIC_RELEASE); return S_OK; }
@@ -4575,7 +4854,6 @@ public:
         *pszResult = nullptr;
         memcpy(pclsidProtocol, &proto_clsid_, sizeof(GUID));
         memcpy(pdwResult, &result_, sizeof(result_));
-        *pszResult = nullptr;
         return S_OK;
     }
 };
@@ -4593,14 +4871,15 @@ public:
 };
 
 /* Helper: obtain IBindStatusCallback registered on a bind context */
+static IBindStatusCallback_ *snapshot_bsc_holder(tt::IUnknown *unk);
+
 IBindStatusCallback_ *get_bsc_from_bc(ttcom::IBindCtx *pbc)
 {
     if (!pbc) return nullptr;
     tt::IUnknown *unk = nullptr;
     char16_t key[] = u"_BSCB_Holder_";
     if (FAILED(pbc->GetObjectParam((WCHAR *)key, &unk)) || !unk) return nullptr;
-    IBindStatusCallback_ *bsc = nullptr;
-    if (FAILED(unk->QueryInterface(IID_IBindStatusCallback_, (void **)&bsc))) bsc = nullptr;
+    IBindStatusCallback_ *bsc = snapshot_bsc_holder(unk);
     unk->Release();
     return bsc;
 }
@@ -4778,6 +5057,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     DWORD bindf_;
     pthread_t main_tid_;
     bool in_continue_ = false;
+    bool in_callback_ = false;
     bool began_ = false;
     bool locked_ = false;
     bool stopped_ = false;
@@ -4785,6 +5065,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     bool aborted_ = false;
     bool done_ = false;
     bool obj_mode_ = false;
+    bool want_file_ = false;
     bool obj_started_ = false;
     bool obj_created_ = false;
     DWORD last_bscf_ = 0;
@@ -4820,8 +5101,14 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             memcpy(&pbindinfo->cbSize, &cb, sizeof cb);
             if (p->obj_mode_ && cb >= offsetof(BINDINFO_, dwOptions) + sizeof(DWORD))
                 pbindinfo->dwOptions = 0x100000u;
-            DWORD nf = ((p->bindf_ & 0x00000002u /* BINDF_ASYNCSTORAGE */) &&
-                        (p->bindf_ & 0x00000080u /* BINDF_PULLDATA */)) ? 0u : 0x00000040u /* BINDF_NEEDFILE */;
+            bool std_stream_scheme =
+                (p->url_.size() >= 7 && ascii_lower((const WCHAR *)p->url_.c_str(), 7) == "http://") ||
+                (p->url_.size() >= 8 && ascii_lower((const WCHAR *)p->url_.c_str(), 8) == "https://") ||
+                (p->url_.size() >= 7 && ascii_lower((const WCHAR *)p->url_.c_str(), 7) == "file://");
+            DWORD nf = (p->want_file_ || !std_stream_scheme ||
+                        !((p->bindf_ & 0x00000002u /* BINDF_ASYNCSTORAGE */) &&
+                          (p->bindf_ & 0x00000080u /* BINDF_PULLDATA */)))
+                ? 0x00000040u /* BINDF_NEEDFILE */ : 0u;
             *grfBINDF = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | nf;
             return S_OK;
         }
@@ -4884,29 +5171,37 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders) override
         {
-            if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *))) *pszAdditionalHeaders = nullptr;
+            WCHAR *local_hdrs = nullptr;
+            HRESULT hr = S_OK;
             if (p->bsc_) {
                 IHttpNegotiate_um *hn = nullptr;
                 if (SUCCEEDED(p->bsc_->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                    HRESULT hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, pszAdditionalHeaders);
+                    hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, &local_hdrs);
                     hn->Release();
-                    return hr;
                 }
             }
-            return S_OK;
+            if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *)))
+                *pszAdditionalHeaders = local_hdrs;
+            else if (local_hdrs)
+                tt_heap_free(local_hdrs);
+            return hr;
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
         {
-            if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *))) *pszAdditionalRequestHeaders = nullptr;
+            WCHAR *local_hdrs = nullptr;
+            HRESULT hr = S_OK;
             if (p->bsc_) {
                 IHttpNegotiate_um *hn = nullptr;
                 if (SUCCEEDED(p->bsc_->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                    HRESULT hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, pszAdditionalRequestHeaders);
+                    hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, &local_hdrs);
                     hn->Release();
-                    return hr;
                 }
             }
-            return S_OK;
+            if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
+                *pszAdditionalRequestHeaders = local_hdrs;
+            else if (local_hdrs)
+                tt_heap_free(local_hdrs);
+            return hr;
         }
         HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
         {
@@ -4933,6 +5228,16 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     void exec_progress(ULONG code, const std::u16string &text)
     {
         if (stopped_) return;
+        if (code == 20 /* BINDSTATUS_PROTOCOLCLASSID */) {
+            if (!text.empty()) {
+                auto cfs = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+                GUID g = {};
+                if (cfs && SUCCEEDED(cfs((const WCHAR *)text.c_str(), &g))) clsid_ = g;
+            }
+            return;
+        }
+        if (code == 30 /* BINDSTATUS_DIRECTBIND */ || code == 33 /* BINDSTATUS_ACCEPTRANGES */)
+            return;
         if ((code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ || code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) && !text.empty())
             mime_ = text;
         if (code == 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */ && !text.empty())
@@ -4940,10 +5245,15 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         IBindStatusCallback_ *target = (obj_mode_ && obj_started_) ? storage_bsc_ : bsc_;
         if (!target) return;
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
-        target->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
-        if (bind_->is_aborted() && !aborted_ && proto_) {
+        bool prev_cb = in_callback_;
+        in_callback_ = true;
+        HRESULT phr = target->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
+        in_callback_ = prev_cb;
+        if (phr == (HRESULT)0x80004004 /* E_ABORT */ && !bind_->is_aborted()) {
             aborted_ = true;
-            proto_->Abort((HRESULT)0x80004004, 0);
+            bind_->Abort();
+        } else if (bind_->is_aborted()) {
+            aborted_ = true;
         }
     }
 
@@ -4965,7 +5275,29 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last)
     {
         if (!target) return;
-        DWORD sz = 0;
+        DWORD sz = (DWORD)body_.size();
+        bool prev_cb = in_callback_;
+        in_callback_ = true;
+        if (want_file_ && !cache_file_.empty()) {
+            if (is_last)
+                target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+            else
+                target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
+            FORMATETC_ fe = {};
+            fe.cfFormat = mime_clipformat(mime_);
+            fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_FILE_;
+            STGMEDIUM_ stg = {};
+            stg.tymed = TYMED_FILE_;
+            stg.h = tt_co_wcsdup((const WCHAR *)cache_file_.c_str());
+            bind_->AddRef();
+            stg.pUnkForRelease = bind_;
+            target->OnDataAvailable(bscf, sz, &fe, &stg);
+            if (stg.h) tt_heap_free(stg.h);
+            bind_->Release();
+            in_callback_ = prev_cb;
+            if (bind_->is_aborted()) aborted_ = true;
+            return;
+        }
         IStream_um *stm = build_delivery_stream(&sz);
         if (is_last)
             target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
@@ -4984,10 +5316,8 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             stm->Release();
             stm->Release();
         }
-        if (bind_->is_aborted() && !aborted_ && proto_) {
-            aborted_ = true;
-            proto_->Abort((HRESULT)0x80004004, 0);
-        }
+        in_callback_ = prev_cb;
+        if (bind_->is_aborted()) aborted_ = true;
     }
 
     void start_object_binding(DWORD bscf, ULONG maxp)
@@ -5004,30 +5334,35 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             std::u16string clsid_s = format_guid_braces_um(clsid);
             if (bsc_) {
                 bsc_->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
-                bsc_->OnProgress(0, 0, 23 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr);
+                bsc_->OnProgress(0, 0, 15 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr);
             }
             auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-            IPersistMoniker_um *pm = nullptr;
-            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IPersistMoniker_um, (void **)&pm)
+            tt::IUnknown *unk = nullptr;
+            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IUnknown, (void **)&unk)
                      : (HRESULT)0x80040154;
-            if (SUCCEEDED(hr) && pm) {
+            if (SUCCEEDED(hr) && unk) {
                 IMonikerProp_um *mp = nullptr;
-                if (SUCCEEDED(pm->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
+                if (SUCCEEDED(unk->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
                     if (!mime_.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime_.c_str());
-                    mp->PutProperty(3 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
+                    mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
                     mp->Release();
                 }
-                bind_->set_active_sink(this);
-                char16_t cb_key[] = u"CBinding Context";
-                if (pbc_) pbc_->RegisterObjectParam((WCHAR *)cb_key, bind_);
-                BOOL fully_avail = (scheme_ != URL_SCHEME_HTTP_ && scheme_ != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
-                hr = pm->Load(fully_avail, moniker_, pbc_, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
-                if (pbc_) pbc_->RevokeObjectParam((WCHAR *)cb_key);
-                bind_->set_active_sink(nullptr);
-                if (SUCCEEDED(hr)) hr = pm->QueryInterface(riid_, (void **)&obj_);
-                pm->Release();
+                IPersistMoniker_um *pm = nullptr;
+                hr = unk->QueryInterface(IID_IPersistMoniker_um, (void **)&pm);
+                if (SUCCEEDED(hr) && pm) {
+                    bind_->set_active_sink(this);
+                    char16_t cb_key[] = u"CBinding Context";
+                    if (pbc_) pbc_->RegisterObjectParam((WCHAR *)cb_key, bind_);
+                    BOOL fully_avail = (scheme_ != URL_SCHEME_HTTP_ && scheme_ != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
+                    hr = pm->Load(fully_avail, moniker_, pbc_, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
+                    if (pbc_) pbc_->RevokeObjectParam((WCHAR *)cb_key);
+                    bind_->set_active_sink(nullptr);
+                    if (SUCCEEDED(hr)) hr = pm->QueryInterface(riid_, (void **)&obj_);
+                    pm->Release();
+                }
+                unk->Release();
             }
-            if (bsc_) bsc_->OnProgress(0, 0, 24 /* BINDSTATUS_ENDSYNCOPERATION */, nullptr);
+            if (bsc_) bsc_->OnProgress(0, 0, 16 /* BINDSTATUS_ENDSYNCOPERATION */, nullptr);
         }
         obj_hr_ = hr;
         obj_created_ = true;
@@ -5124,9 +5459,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
 public:
     NsBindSink(IBindStatusCallback_ *bsc, SimpleBinding *bind, IInternetProtocol_um *proto,
-               const GUID &clsid, const std::u16string &url, DWORD bindf, bool obj_mode = false)
+               const GUID &clsid, const std::u16string &url, DWORD bindf, bool obj_mode = false, bool want_file = false)
         : bsc_(bsc), bind_(bind), proto_(proto), clsid_(clsid), url_(url), bindf_(bindf),
-          main_tid_(pthread_self()), obj_mode_(obj_mode)
+          main_tid_(pthread_self()), obj_mode_(obj_mode), want_file_(want_file)
     {
         if (bsc_) bsc_->AddRef();
         if (bind_) bind_->AddRef();
@@ -5175,6 +5510,7 @@ public:
         return S_OK;
     }
     const std::u16string &mime() const { return mime_; }
+    const std::u16string &cache_file() const { return cache_file_; }
     std::vector<BYTE> take_body() { return std::move(body_); }
     ~NsBindSink()
     {
@@ -5264,6 +5600,7 @@ public:
     }
     HRESULT WINAPI Switch(PROTOCOLDATA_um *pd) override
     {
+        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && pthread_equal(pthread_self(), main_tid_)) return E_FAIL_;
         if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_um))) return E_INVALIDARG_;
         Task t{};
         t.kind = TK_SWITCH;
@@ -5275,7 +5612,7 @@ public:
     {
         std::u16string s;
         if (szStatusText) read_guest_wstr(szStatusText, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
             Task t{};
             t.kind = TK_PROGRESS;
             t.code = ulStatusCode;
@@ -5288,7 +5625,7 @@ public:
     }
     HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) override
     {
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
             Task t{};
             t.kind = TK_DATA;
             t.bscf = grfBSCF;
@@ -5304,7 +5641,7 @@ public:
     {
         std::u16string s;
         if (szResult) read_guest_wstr(szResult, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_) {
             Task t{};
             t.kind = TK_RESULT;
             t.hr = hrResult;
@@ -5318,10 +5655,88 @@ public:
     }
 };
 
+SimpleBinding::~SimpleBinding()
+{
+    proto_.reset();
+    active_sink_.reset();
+    pthread_mutex_destroy(&mu_);
+}
+void SimpleBinding::set_active_sink(NsBindSink *s)
+{
+    auto next = make_com_ref(s);
+    std::shared_ptr<NsBindSink> old;
+    pthread_mutex_lock(&mu_);
+    old = std::move(active_sink_);
+    active_sink_ = std::move(next);
+    pthread_mutex_unlock(&mu_);
+}
+std::shared_ptr<NsBindSink> SimpleBinding::get_active_sink()
+{
+    pthread_mutex_lock(&mu_);
+    auto s = active_sink_;
+    pthread_mutex_unlock(&mu_);
+    return s;
+}
+void SimpleBinding::set_proto(IInternetProtocol_um *p)
+{
+    auto next = make_com_ref(p);
+    std::shared_ptr<IInternetProtocol_um> old;
+    pthread_mutex_lock(&mu_);
+    old = std::move(proto_);
+    proto_ = std::move(next);
+    pthread_mutex_unlock(&mu_);
+}
+HRESULT WINAPI SimpleBinding::Abort()
+{
+    if (__atomic_exchange_n(&aborted_, 1, __ATOMIC_ACQ_REL) != 0) return E_FAIL_;
+    std::shared_ptr<IInternetProtocol_um> p;
+    pthread_mutex_lock(&mu_);
+    p = proto_;
+    pthread_mutex_unlock(&mu_);
+    if (p) p->Abort((HRESULT)0x80004004 /* E_ABORT */, 0);
+    return S_OK;
+}
+
+HRESULT WINAPI SimpleBinding::BindingSinkTearOff::ReportProgress(ULONG ulStatusCode, const WCHAR *szStatusText)
+{
+    auto s = p->get_active_sink();
+    return s ? s->ReportProgress(ulStatusCode, szStatusText) : E_FAIL_;
+}
+HRESULT WINAPI SimpleBinding::BindingSinkTearOff::ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax)
+{
+    auto s = p->get_active_sink();
+    return s ? s->ReportData(grfBSCF, ulProgress, ulProgressMax) : E_FAIL_;
+}
+HRESULT WINAPI SimpleBinding::BindingSinkTearOff::ReportResult(HRESULT hrResult, DWORD dwError, const WCHAR *szResult)
+{
+    auto s = p->get_active_sink();
+    return s ? s->ReportResult(hrResult, dwError, szResult) : E_FAIL_;
+}
+
+HRESULT WINAPI SimpleBinding::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_SimpleBindingInternal_um) {
+        AddRef(); *out = this; return S_OK;
+    }
+    if (*piid == IID_IInternetProtocolSink_um && get_active_sink()) {
+        AddRef(); *out = static_cast<IInternetProtocolSink_um *>(&sink_to_); return S_OK;
+    }
+    HRESULT hr = qi(*piid, out, { &IID_IBinding_ });
+    if (hr == E_NOINTERFACE && __atomic_load_n(&allow_http_info_, __ATOMIC_ACQUIRE) != 0)
+        return tt_p2_web_binding_qi(this, nullptr, __atomic_load_n(&http_status_, __ATOMIC_ACQUIRE), nullptr, nullptr, *piid, out);
+    return hr;
+}
+
 static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallback_ *bsc,
                                  DWORD bindf, bool have_bindinfo,
-                                 IInternetProtocol_um *proto, const GUID &proto_clsid, void **ppvObj)
+                                 IInternetProtocol_um *proto, const GUID &proto_clsid, bool want_file, void **ppvObj)
 {
+    if (!bsc && !have_bindinfo)
+        bindf |= 0x80u /* BINDF_PULLDATA */;
     if (bsc && !have_bindinfo) {
         BINDINFO_ bi = {};
         bi.cbSize = sizeof(bi);
@@ -5334,24 +5749,29 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
         proto->Release();
         return E_OUTOFMEMORY_;
     }
+    auto *sink = new (std::nothrow) NsBindSink(bsc, bind, proto, proto_clsid, url_str, bindf, false, want_file);
+    if (!sink) {
+        if (bsc) bsc->Release();
+        bind->Release();
+        proto->Release();
+        return E_OUTOFMEMORY_;
+    }
+    bind->set_active_sink(sink);
+    bind->set_proto(proto);
     if (bsc) {
         HRESULT sh = bsc->OnStartBinding(0xff, bind);
         if (FAILED(sh) || bind->is_aborted()) {
             HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
             bind->set_result(GUID{}, (DWORD)err);
             bsc->OnStopBinding(err, nullptr);
+            bind->set_active_sink(nullptr);
+            bind->set_proto(nullptr);
+            sink->Release();
             bind->Release();
             bsc->Release();
             proto->Release();
             return err;
         }
-    }
-    auto *sink = new (std::nothrow) NsBindSink(bsc, bind, proto, proto_clsid, url_str, bindf);
-    if (!sink) {
-        if (bsc) bsc->Release();
-        bind->Release();
-        proto->Release();
-        return E_OUTOFMEMORY_;
     }
 
     HRESULT shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
@@ -5366,13 +5786,20 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
         }
     }
 
+    bind->set_active_sink(nullptr);
+    bind->set_proto(nullptr);
     HRESULT final_hr = sink->result_hr();
-    IStream_um *stm = SUCCEEDED(final_hr) ? sink->build_stream_from_body() : nullptr;
+    bool has_cache = !sink->cache_file().empty();
+    IStream_um *stm = ((!want_file || !has_cache) && SUCCEEDED(final_hr)) ? sink->build_stream_from_body() : nullptr;
     sink->Release();
     bind->Release();
     if (bsc) bsc->Release();
     proto->Release();
     if (FAILED(final_hr)) return final_hr;
+    if (want_file && has_cache) {
+        *ppvObj = nullptr;
+        return (bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : S_OK;
+    }
     if (!stm) return E_OUTOFMEMORY_;
     *ppvObj = stm;
     return S_OK;
@@ -5482,20 +5909,32 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
             hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
         } else {
             auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-            IPersistMoniker_um *pm = nullptr;
-            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IPersistMoniker_um, (void **)&pm)
+            tt::IUnknown *unk = nullptr;
+            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IUnknown, (void **)&unk)
                      : (HRESULT)0x80040154;
-            if (SUCCEEDED(hr) && pm) {
-                bind->set_cached_body(std::move(body));
-                char16_t cb_key[] = u"CBinding Context";
-                pbc->RegisterObjectParam((WCHAR *)cb_key, bind);
-                BOOL fully_avail = (scheme != URL_SCHEME_HTTP_ && scheme != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
-                hr = pm->Load(fully_avail, moniker, pbc, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
-                pbc->RevokeObjectParam((WCHAR *)cb_key);
-                if (SUCCEEDED(hr)) {
-                    hr = pm->QueryInterface(riid, (void **)&obj);
+            if (SUCCEEDED(hr) && unk) {
+                IMonikerProp_um *mp = nullptr;
+                if (SUCCEEDED(unk->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
+                    if (!mime.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime.c_str());
+                    std::u16string clsid_s = format_guid_braces_um(clsid);
+                    mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
+                    mp->Release();
                 }
-                pm->Release();
+                IPersistMoniker_um *pm = nullptr;
+                hr = unk->QueryInterface(IID_IPersistMoniker_um, (void **)&pm);
+                if (SUCCEEDED(hr) && pm) {
+                    bind->set_cached_body(std::move(body));
+                    char16_t cb_key[] = u"CBinding Context";
+                    pbc->RegisterObjectParam((WCHAR *)cb_key, bind);
+                    BOOL fully_avail = (scheme != URL_SCHEME_HTTP_ && scheme != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
+                    hr = pm->Load(fully_avail, moniker, pbc, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
+                    pbc->RevokeObjectParam((WCHAR *)cb_key);
+                    if (SUCCEEDED(hr)) {
+                        hr = pm->QueryInterface(riid, (void **)&obj);
+                    }
+                    pm->Release();
+                }
+                unk->Release();
             }
         }
     }
@@ -5524,19 +5963,46 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
     return ret_hr;
 }
 
+class NsAggOuter final : public tt::Com<NsAggOuter, tt::IUnknown> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, {});
+    }
+};
+
 static HRESULT bind_via_namespace(IBindStatusCallback_ *bsc, DWORD bindf, bool have_bindinfo,
                                   const std::u16string &url_str,
-                                  tt::IUnknown *ns_cf_unk, const GUID &ns_clsid, void **ppvObj)
+                                  tt::IUnknown *ns_cf_unk, const GUID &ns_clsid, bool want_file, void **ppvObj)
 {
     auto *cf = reinterpret_cast<IClassFactory_um *>(ns_cf_unk);
     IInternetProtocol_um *proto = nullptr;
-    HRESULT hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&proto);
+    auto *outer = new (std::nothrow) NsAggOuter();
+    tt::IUnknown *agg_unk = nullptr;
+    HRESULT hr = E_OUTOFMEMORY_;
+    if (outer) {
+        hr = cf->CreateInstance(outer, IID_IUnknown, (void **)&agg_unk);
+        if (SUCCEEDED(hr) && agg_unk) {
+            hr = agg_unk->QueryInterface(IID_IInternetProtocol_um, (void **)&proto);
+            if (FAILED(hr) || !proto) {
+                agg_unk->Release();
+                agg_unk = nullptr;
+            }
+        } else if (hr == (HRESULT)0x80040110 /* CLASS_E_NOAGGREGATION */) {
+            hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&proto);
+        }
+    }
     cf->Release();
     if (FAILED(hr) || !proto) {
+        if (agg_unk) agg_unk->Release();
+        if (outer) outer->Release();
         if (bsc) bsc->Release();
         return FAILED(hr) ? hr : E_FAIL_;
     }
-    return bind_via_protocol(url_str, bsc, bindf, have_bindinfo, proto, ns_clsid, ppvObj);
+    HRESULT ret = bind_via_protocol(url_str, bsc, bindf, have_bindinfo, proto, ns_clsid, want_file, ppvObj);
+    if (agg_unk) agg_unk->Release();
+    if (outer) outer->Release();
+    return ret;
 }
 
 class UrlMoniker final : public tt::Com<UrlMoniker, ttcom::IMoniker> {
@@ -5667,7 +6133,7 @@ public:
         if (riid == IID_IStream_) return BindToStorage(pbc, pmkToLeft, riid, ppvResult);
 
         IUri_ *u = get_uri_ref();
-        if (!u) return INET_E_INVALID_URL_;
+        if (!u) return MK_E_SYNTAX_;
         DWORD scheme = URL_SCHEME_UNKNOWN_;
         u->GetScheme(&scheme);
         std::u16string url_str;
@@ -5716,6 +6182,156 @@ public:
             }
         }
 
+        if (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_) {
+            std::u16string dos, mime = u"text/html";
+            std::vector<BYTE> body;
+            const GUID &proto_clsid = (scheme == URL_SCHEME_FILE_) ? CLSID_FileProtocol_um : CLSID_AboutProtocol_um;
+            if (scheme == URL_SCHEME_FILE_) {
+                std::u16string path, host;
+                IUri_ *u2 = get_uri_ref();
+                if (u2) {
+                    iuri_get_str(u2, Uri_PROPERTY_PATH_, path);
+                    iuri_get_str(u2, Uri_PROPERTY_HOST_, host);
+                    u2->Release();
+                }
+                dos = file_uri_to_dos_path(host, path);
+                if (!read_file_to_vec(dos, body)) {
+                    if (bsc) {
+                        SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                        if (bind) {
+                            bsc->OnStartBinding(0xff, bind);
+                            bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
+                            bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
+                            bind->Release();
+                        }
+                        bsc->Release();
+                    }
+                    return INET_E_RESOURCE_NOT_FOUND_;
+                }
+                mime = u"application/octet-stream";
+                if (url_str.size() >= 4) {
+                    std::string tail = ascii_lower((const WCHAR *)url_str.c_str() + (url_str.size() >= 5 ? url_str.size() - 5 : 0),
+                                                   url_str.size() >= 5 ? 5 : url_str.size());
+                    if (tail == ".html" || (tail.size() >= 4 && tail.compare(tail.size() - 4, 4, ".htm") == 0))
+                        mime = u"text/html";
+                    else if (tail.size() >= 4 && tail.compare(tail.size() - 4, 4, ".txt") == 0)
+                        mime = u"text/plain";
+                }
+                WCHAR *found_mime = nullptr;
+                if (SUCCEEDED(tt_FindMimeFromData(nullptr, (const WCHAR *)url_str.c_str(),
+                                                  body.empty() ? nullptr : body.data(), (DWORD)body.size(),
+                                                  nullptr, 0, &found_mime, 0)) && found_mime) {
+                    std::u16string fm;
+                    if (read_guest_wstr(found_mime, fm) && !fm.empty()) mime = fm;
+                    tt_heap_free(found_mime);
+                }
+            } else {
+                std::u16string after;
+                size_t col = url_str.find(':');
+                if (col != std::u16string::npos) after = url_str.substr(col + 1);
+                std::string lo = ascii_lower((const WCHAR *)after.c_str(), after.size());
+                std::string txt = (lo == "blank" || lo.empty()) ? "<HTML></HTML>" : std::string(after.begin(), after.end());
+                body.assign(txt.begin(), txt.end());
+            }
+
+            SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+            if (!bind) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+            if (bsc) {
+                HRESULT sh = bsc->OnStartBinding(0xff, bind);
+                if (FAILED(sh) || bind->is_aborted()) {
+                    HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+                    bind->set_result(GUID{}, (DWORD)err);
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                    return err;
+                }
+                if (scheme == URL_SCHEME_FILE_)
+                    bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
+                bsc->OnProgress(0, (ULONG)body.size(), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                if (scheme == URL_SCHEME_FILE_ && !dos.empty())
+                    bsc->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)dos.c_str());
+            }
+            GUID clsid = {};
+            HRESULT hr = S_OK;
+            tt::IUnknown *obj = nullptr;
+            if (bsc) bsc->OnProgress(0, 0, 15 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr);
+            if (!clsid_from_mime(mime, &clsid)) {
+                if (bsc) {
+                    IWindowForBindingUI_um *wui = nullptr;
+                    if (FAILED(bsc->QueryInterface(IID_IWindowForBindingUI_um, (void **)&wui)) || !wui) {
+                        IServiceProvider_um *sp = nullptr;
+                        if (SUCCEEDED(bsc->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
+                            if (FAILED(sp->QueryService(&IID_IWindowForBindingUI_um, &IID_IWindowForBindingUI_um, (void **)&wui)))
+                                wui = nullptr;
+                            sp->Release();
+                        }
+                    }
+                    if (wui) {
+                        HWND hwnd = nullptr;
+                        wui->GetWindow(IID_ICodeInstall_um, &hwnd);
+                        wui->Release();
+                    }
+                }
+                hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
+            } else {
+                std::u16string clsid_s = format_guid_braces_um(clsid);
+                if (bsc) bsc->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
+                auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+                tt::IUnknown *unk = nullptr;
+                hr = cci ? cci(&clsid, nullptr, 5, &IID_IUnknown, (void **)&unk) : (HRESULT)0x80040154;
+                if (SUCCEEDED(hr) && unk) {
+                    IMonikerProp_um *mp = nullptr;
+                    if (SUCCEEDED(unk->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
+                        if (!mime.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime.c_str());
+                        mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
+                        mp->Release();
+                    }
+                    IPersistMoniker_um *pm = nullptr;
+                    hr = unk->QueryInterface(IID_IPersistMoniker_um, (void **)&pm);
+                    if (SUCCEEDED(hr) && pm) {
+                        bind->set_cached_body(std::move(body));
+                        char16_t cb_key[] = u"CBinding Context";
+                        pbc->RegisterObjectParam((WCHAR *)cb_key, bind);
+                        hr = pm->Load(TRUE, this, pbc, 0x12);
+                        pbc->RevokeObjectParam((WCHAR *)cb_key);
+                        if (SUCCEEDED(hr)) hr = pm->QueryInterface(riid, (void **)&obj);
+                        pm->Release();
+                    }
+                    unk->Release();
+                }
+            }
+            if (bsc) bsc->OnProgress(0, 0, 16 /* BINDSTATUS_ENDSYNCOPERATION */, nullptr);
+            HRESULT ret_hr = hr;
+            if (SUCCEEDED(hr) && obj) {
+                bind->set_result(GUID{}, S_OK);
+                if (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) {
+                    if (bsc) {
+                        bsc->OnObjectAvailable(&riid, obj);
+                        bsc->OnStopBinding(S_OK, nullptr);
+                    }
+                    obj->Release();
+                    *ppvResult = nullptr;
+                    ret_hr = (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
+                } else {
+                    *ppvResult = obj;
+                    if (bsc) {
+                        bsc->OnObjectAvailable(&riid, obj);
+                        bsc->OnStopBinding(S_OK, nullptr);
+                    }
+                    ret_hr = S_OK;
+                }
+            } else {
+                if (obj) obj->Release();
+                bind->set_result(hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */ ? GUID{} : proto_clsid, (DWORD)hr);
+                if (bsc) bsc->OnStopBinding(hr, nullptr);
+            }
+            bind->Release();
+            if (bsc) bsc->Release();
+            return ret_hr;
+        }
+
         HRESULT err = MK_E_UNAVAILABLE_;
         if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
             auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
@@ -5756,13 +6372,15 @@ public:
     HRESULT WINAPI BindToStorage(ttcom::IBindCtx *pbc, ttcom::IMoniker *pmkToLeft, const GUID &riid, void **ppvObj) override
     {
         (void)pmkToLeft;
-        if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER;
+        if (!ppvObj) return E_INVALIDARG_;
+        if (!tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER;
         *ppvObj = nullptr;
         if (!pbc) return E_INVALIDARG_;
         if (!(riid == IID_IStream_ || riid == IID_IUnknown)) return E_NOINTERFACE;
+        bool want_file = (riid == IID_IUnknown);
 
         IUri_ *u = get_uri_ref();
-        if (!u) return INET_E_INVALID_URL_;
+        if (!u) return MK_E_SYNTAX_;
         DWORD scheme = URL_SCHEME_UNKNOWN_;
         u->GetScheme(&scheme);
         std::u16string url_str;
@@ -5785,7 +6403,7 @@ public:
             if (SUCCEEDED(pbc->GetObjectParam((WCHAR *)cb_key, &cb_unk)) && cb_unk) {
                 SimpleBinding *cb_bind = nullptr;
                 if (SUCCEEDED(cb_unk->QueryInterface(IID_SimpleBindingInternal_um, (void **)&cb_bind)) && cb_bind) {
-                    if (NsBindSink *active = cb_bind->active_sink()) {
+                    if (auto active = cb_bind->get_active_sink()) {
                         cb_unk->Release();
                         u->Release();
                         IStream_um *stm = nullptr;
@@ -5845,7 +6463,9 @@ public:
             }
             if (custom_proto) {
                 u->Release();
-                return bind_via_protocol(url_str, bsc, pre_bindf, true, custom_proto, GUID{}, ppvObj);
+                /* Win11 26100 urlmon sets m_clsidProtocol = IID_IInternetProtocolRoot (0x79EAC9E3, identical to
+                 * CLSID_FtpProtocol) when binding via BSC::QI(IID_IInternetProtocol); verified by url.c:1853. */
+                return bind_via_protocol(url_str, bsc, pre_bindf, true, custom_proto, CLSID_FtpProtocol_um, want_file, ppvObj);
             }
         }
 
@@ -5856,7 +6476,7 @@ public:
             GUID ns_clsid = {};
             if (g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid)) {
                 u->Release();
-                return bind_via_namespace(bsc, pre_bindf, have_bindinfo, url_str, ns_cf, ns_clsid, ppvObj);
+                return bind_via_namespace(bsc, pre_bindf, have_bindinfo, url_str, ns_cf, ns_clsid, want_file, ppvObj);
             }
         }
 
@@ -5938,7 +6558,8 @@ public:
                     stm->Release();
                     return err;
                 }
-                bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                if (bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"") == (HRESULT)0x80004004)
+                    bind->Abort();
                 std::u16string mime = u"application/octet-stream";
                 if (url_str.size() >= 4) {
                     std::string tail = ascii_lower((const WCHAR *)url_str.c_str() + (url_str.size() >= 5 ? url_str.size() - 5 : 0),
@@ -5946,9 +6567,14 @@ public:
                     if (tail == ".html" || (tail.size() >= 4 && tail.compare(tail.size() - 4, 4, ".htm") == 0))
                         mime = u"text/html";
                 }
-                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
-                bsc->OnProgress(0, got, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                bsc->OnProgress(got, got, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                if (!bind->is_aborted() && bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str()) == (HRESULT)0x80004004)
+                    bind->Abort();
+                if (!bind->is_aborted() && bsc->OnProgress(0, got, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str()) == (HRESULT)0x80004004)
+                    bind->Abort();
+                if (!bind->is_aborted() && bsc->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)dos.c_str()) == (HRESULT)0x80004004)
+                    bind->Abort();
+                if (!bind->is_aborted() && bsc->OnProgress(got, got, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str()) == (HRESULT)0x80004004)
+                    bind->Abort();
                 if (bind->is_aborted()) {
                     bind->set_result(CLSID_FileProtocol_um, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004 /* E_ABORT */, nullptr);
@@ -5958,17 +6584,37 @@ public:
                     return (HRESULT)0x80004004;
                 }
                 FORMATETC_ fe = {};
-                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                fe.cfFormat = mime_clipformat(mime);
+                fe.dwAspect = 1; fe.lindex = -1;
                 STGMEDIUM_ stg = {};
-                stg.tymed = TYMED_ISTREAM_;
-                stg.h = stm;
-                bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
+                if (want_file) {
+                    fe.tymed = TYMED_FILE_;
+                    stg.tymed = TYMED_FILE_;
+                    stg.h = tt_co_wcsdup((const WCHAR *)dos.c_str());
+                    bind->AddRef();
+                    stg.pUnkForRelease = bind;
+                    bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
+                    if (stg.h) tt_heap_free(stg.h);
+                    bind->Release();
+                } else {
+                    fe.tymed = TYMED_ISTREAM_;
+                    stg.tymed = TYMED_ISTREAM_;
+                    stg.h = stm;
+                    stm->AddRef();
+                    stg.pUnkForRelease = stm;
+                    bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
+                    stm->Release();
+                }
                 bind->set_result(GUID{}, S_OK);
                 bsc->OnStopBinding(S_OK, nullptr);
                 bind->Release();
                 bsc->Release();
             }
 
+            if (want_file) {
+                stm->Release();
+                return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : S_OK;
+            }
             *ppvObj = stm;
             return S_OK;
         }
@@ -6002,7 +6648,31 @@ public:
                     return err;
                 }
                 bind->enable_http_info();
+                IHttpNegotiate_um *hn = nullptr;
+                if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                    WCHAR *extra_hdrs = nullptr;
+                    HRESULT bthr = hn->BeginningTransaction((const WCHAR *)url_str.c_str(), (const WCHAR *)u"", 0, &extra_hdrs);
+                    if (extra_hdrs) tt_heap_free(extra_hdrs);
+                    hn->Release();
+                    if (FAILED(bthr) || bind->is_aborted()) {
+                        HRESULT err = FAILED(bthr) ? bthr : (HRESULT)0x80004004;
+                        bind->set_result(proto_clsid, (DWORD)err);
+                        bsc->OnStopBinding(err, nullptr);
+                        bind->Release();
+                        bsc->Release();
+                        return err;
+                    }
+                }
+                IHttpNegotiate2_um *hn2 = nullptr;
+                if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate2_um, (void **)&hn2)) && hn2) {
+                    BYTE sec_id[512] = {};
+                    DWORD sec_len = sizeof(sec_id);
+                    hn2->GetRootSecurityId(sec_id, &sec_len, 0);
+                    hn2->Release();
+                }
                 bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                if (!bind->is_aborted())
+                    bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
                 if (bind->is_aborted()) {
                     bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
@@ -6026,31 +6696,38 @@ public:
             HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0,
                                    0x80000000u /* INTERNET_FLAG_RELOAD */, 0);
             if (!hUrl) {
+                DWORD le = tt_get_last_error();
                 iclose(hInet);
+                HRESULT err = (le == 12007 /* ERROR_INTERNET_NAME_NOT_RESOLVED */)
+                    ? (HRESULT)0x80072EE7 /* HRESULT_FROM_WIN32(ERROR_INTERNET_NAME_NOT_RESOLVED) */
+                    : INET_E_RESOURCE_NOT_FOUND_;
                 if (bsc) {
-                    bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
-                    bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
+                    bind->set_result(proto_clsid, (DWORD)err);
+                    bsc->OnStopBinding(err, nullptr);
                     bind->Release();
                     bsc->Release();
                 }
-                return INET_E_RESOURCE_NOT_FOUND_;
+                return err;
             }
-
             if (hquery) {
                 DWORD status = 0, cb = sizeof status;
-                if (hquery(hUrl, 0x20000013u /* HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER */, &status, &cb, nullptr) &&
-                    status >= 400) {
-                    iclose(hUrl);
-                    iclose(hInet);
-                    HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
-                    if (bsc) {
-                        bind->set_result(proto_clsid, (DWORD)err);
-                        bsc->OnStopBinding(err, nullptr);
-                        bind->Release();
-                        bsc->Release();
+                if (hquery(hUrl, 0x20000013u /* HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER */, &status, &cb, nullptr)) {
+                    if (bind) bind->set_http_status(status);
+                    if (status >= 400) {
+                        iclose(hUrl);
+                        iclose(hInet);
+                        HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
+                        if (bsc) {
+                            bind->set_result(proto_clsid, (DWORD)err);
+                            bsc->OnStopBinding(err, nullptr);
+                            bind->Release();
+                            bsc->Release();
+                        }
+                        return err;
                     }
-                    return err;
                 }
+            } else if (bind) {
+                bind->set_http_status(200);
             }
 
             SpillBody body;   /* large bodies go to a temp file: no size cap */
@@ -6122,8 +6799,75 @@ public:
             *ppvObj = stm;
             return S_OK;
         }
+        if (scheme == URL_SCHEME_ABOUT_) {
+            std::u16string after;
+            size_t col = url_str.find(':');
+            if (col != std::u16string::npos) after = url_str.substr(col + 1);
+            u->Release();
+            if (after.empty() || !bsc) {
+                if (bsc) {
+                    SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                    if (bind) {
+                        bsc->OnStartBinding(0xff, bind);
+                        bind->set_result(CLSID_AboutProtocol_um, (DWORD)INET_E_DATA_NOT_AVAILABLE_);
+                        bsc->OnStopBinding(INET_E_DATA_NOT_AVAILABLE_, nullptr);
+                        bind->Release();
+                    }
+                    bsc->Release();
+                }
+                return INET_E_DATA_NOT_AVAILABLE_;
+            }
+            if (want_file) {
+                SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                if (bind) {
+                    bsc->OnStartBinding(0xff, bind);
+                    bind->set_result(CLSID_AboutProtocol_um, (DWORD)INET_E_DATA_NOT_AVAILABLE_);
+                    bsc->OnStopBinding(INET_E_DATA_NOT_AVAILABLE_, nullptr);
+                    bind->Release();
+                }
+                bsc->Release();
+                return INET_E_DATA_NOT_AVAILABLE_;
+            }
+            std::string lo = ascii_lower((const WCHAR *)after.c_str(), after.size());
+            std::string txt = (lo == "blank") ? "<HTML></HTML>" : std::string(after.begin(), after.end());
+            std::vector<BYTE> body(txt.begin(), txt.end());
+            IStream_um *stm = build_stream_from_bytes(body);
+            if (!stm) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+            if (bsc) {
+                SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                if (!bind) { stm->Release(); bsc->Release(); return E_OUTOFMEMORY_; }
+                HRESULT sh = bsc->OnStartBinding(0xff, bind);
+                if (FAILED(sh) || bind->is_aborted()) {
+                    HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+                    bind->set_result(GUID{}, (DWORD)err);
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release(); bsc->Release(); stm->Release();
+                    return err;
+                }
+                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)u"text/html");
+                bsc->OnProgress(0, (ULONG)body.size(), 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                FORMATETC_ fe = {};
+                fe.cfFormat = mime_clipformat(u"text/html");
+                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                STGMEDIUM_ stg = {};
+                stg.tymed = TYMED_ISTREAM_;
+                stg.h = stm;
+                stm->AddRef();
+                stg.pUnkForRelease = stm;
+                bsc->OnDataAvailable(0x1 | 0x4 | 0x8, (DWORD)body.size(), &fe, &stg);
+                stm->Release();
+                bind->set_result(GUID{}, S_OK);
+                bsc->OnStopBinding(S_OK, nullptr);
+                bind->Release();
+                bsc->Release();
+            }
+            *ppvObj = stm;
+            return S_OK;
+        }
         if (bsc) bsc->Release();
         u->Release();
+        if (scheme == URL_SCHEME_UNKNOWN_ && scheme_u16.empty()) return INET_E_UNKNOWN_PROTOCOL_;
         return INET_E_CANNOT_CONNECT_;
     }
 
@@ -6259,7 +7003,11 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         (void)pbc; (void)pmkToLeft;
         if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_INVALIDARG_;
         *ppszDisplayName = nullptr;
-        std::u16string s = get_url_string();
+        IUri_ *u = get_uri_ref();
+        if (!u) return E_OUTOFMEMORY_;
+        std::u16string s;
+        if (!iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, s)) iuri_get_str(u, Uri_PROPERTY_RAW_URI_, s);
+        u->Release();
         WCHAR *dup = tt_co_wcsdup((const WCHAR *)s.c_str());
         if (!dup) return E_OUTOFMEMORY_;
         *ppszDisplayName = dup;
@@ -6316,7 +7064,7 @@ HRESULT WINAPI UrlMonikerUriContainer::GetIUri(IUri_ **ppIUri)
 {
     if (!ppIUri || !tt_mem_writable(ppIUri, sizeof(IUri_ *))) return E_POINTER;
     *ppIUri = owner_ ? owner_->get_uri_ref() : nullptr;
-    return S_OK;
+    return *ppIUri ? S_OK : S_FALSE;
 }
 
 /* Helper: extract IUri from a context moniker (either via IUriContainer or GetDisplayName) */
@@ -6353,11 +7101,52 @@ bool com_same_object(tt::IUnknown *a, tt::IUnknown *b)
 }
 
 /* Helper: RFC 3986 relative resolution */
+static IInternetProtocolInfo_um *find_protocol_info(const std::u16string &scheme)
+{
+    if (scheme.empty()) return nullptr;
+    std::string key = ascii_lower((const WCHAR *)scheme.c_str(), scheme.size());
+    tt::IUnknown *cf = nullptr;
+    GUID clsid = {};
+    if (!g_session.find_namespace(key, &cf, &clsid) || !cf) return nullptr;
+    IInternetProtocolInfo_um *info = nullptr;
+    if (FAILED(cf->QueryInterface(IID_IInternetProtocolInfo_um, (void **)&info)) || !info) {
+        IClassFactory_um *icf = nullptr;
+        if (SUCCEEDED(cf->QueryInterface(IID_IClassFactory_um, (void **)&icf)) && icf) {
+            icf->CreateInstance(nullptr, IID_IInternetProtocolInfo_um, (void **)&info);
+            icf->Release();
+        }
+    }
+    cf->Release();
+    return info;
+}
+
 HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ **ppOut)
 {
-    if (!ppOut || !tt_mem_writable(ppOut, sizeof(IUri_ *))) return E_POINTER;
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(IUri_ *))) return E_INVALIDARG_;
     *ppOut = nullptr;
     if (!base || !rel) return E_INVALIDARG_;
+
+    std::u16string b_scheme, b_host, b_user, b_pass, b_path, b_query;
+    bool b_has_scheme = iuri_get_str(base, Uri_PROPERTY_SCHEME_NAME_, b_scheme);
+    if (b_has_scheme) {
+        if (IInternetProtocolInfo_um *pinfo = find_protocol_info(b_scheme)) {
+            std::u16string b_url, r_url;
+            if (!iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_url)) iuri_get_str(base, Uri_PROPERTY_RAW_URI_, b_url);
+            if (!iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, r_url)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, r_url);
+            WCHAR cbuf[2085];
+            cbuf[0] = 0;
+            DWORD clen = 0;
+            HRESULT phr = pinfo->CombineUrl((const WCHAR *)b_url.c_str(), (const WCHAR *)r_url.c_str(),
+                                            dwCombineFlags, cbuf, 2085 /* INTERNET_MAX_URL_LENGTH + 1 */, &clen, 0);
+            pinfo->Release();
+            if (phr == S_OK) {
+                cbuf[2084] = 0;
+                DWORD cf = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;
+                return tt_CreateUri(cbuf, cf | Uri_CREATE_ALLOW_RELATIVE_, 0, ppOut);
+            }
+            if (phr != INET_E_DEFAULT_ACTION_ && FAILED(phr)) return phr;
+        }
+    }
 
     std::u16string r_scheme, r_host, r_user, r_pass, r_path, r_query, r_frag;
     bool r_has_scheme = iuri_get_str(rel, Uri_PROPERTY_SCHEME_NAME_, r_scheme);
@@ -6373,21 +7162,29 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     if (r_has_port) rel->GetPort(&r_port);
 
     DWORD create_flags = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;
+    if (dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_) create_flags |= Uri_CREATE_NO_DECODE_EXTRA_INFO_;
     if ((dwCombineFlags & URL_UNESCAPE_) && !(dwCombineFlags & (URL_ESCAPE_UNSAFE_ | URL_ESCAPE_SPACES_ONLY_)))
         create_flags |= Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_;
 
     /* If rel has a scheme, it overrides base */
     if (r_has_scheme) {
-        std::u16string abs;
+        std::u16string abs, raw;
         if (!iuri_get_str(rel, Uri_PROPERTY_ABSOLUTE_URI_, abs)) iuri_get_str(rel, Uri_PROPERTY_DISPLAY_URI_, abs);
+        bool have_raw = iuri_get_str(rel, Uri_PROPERTY_RAW_URI_, raw);
         if (dwCombineFlags & URL_UNESCAPE_) abs = percent_decode_str(abs, !(dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
         if (dwCombineFlags & URL_ESCAPE_UNSAFE_) abs = percent_encode_str(abs, false, !(dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
         else if (dwCombineFlags & URL_ESCAPE_SPACES_ONLY_) abs = percent_encode_str(abs, true, !(dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
-        return tt_CreateUri((const WCHAR *)abs.c_str(), create_flags, 0, ppOut);
+        ParsedUri pu;
+        HRESULT hr = parse_uri(abs, create_flags, pu);
+        if (FAILED(hr)) return hr;
+        if (have_raw && !(dwCombineFlags & (URL_UNESCAPE_ | URL_ESCAPE_UNSAFE_ | URL_ESCAPE_SPACES_ONLY_)))
+            pu.set_str(Uri_PROPERTY_RAW_URI_, raw);
+        auto *obj = new (std::nothrow) UriObj(std::move(pu));
+        if (!obj) return E_OUTOFMEMORY_;
+        *ppOut = obj;
+        return S_OK;
     }
 
-    std::u16string b_scheme, b_host, b_user, b_pass, b_path, b_query;
-    bool b_has_scheme = iuri_get_str(base, Uri_PROPERTY_SCHEME_NAME_, b_scheme);
     bool b_has_host = iuri_get_str(base, Uri_PROPERTY_HOST_, b_host);
     bool b_has_user = iuri_get_str(base, Uri_PROPERTY_USER_NAME_, b_user);
     bool b_has_pass = iuri_get_str(base, Uri_PROPERTY_PASSWORD_, b_pass);
@@ -6398,17 +7195,26 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     base->HasProperty(Uri_PROPERTY_PORT_, &b_has_port);
     if (b_has_port) base->GetPort(&b_port);
 
+    DWORD sid = b_has_scheme ? scheme_id_from_name(u16_lower_ascii(b_scheme)) : URL_SCHEME_UNKNOWN_;
     std::u16string t_scheme = b_scheme;
     std::u16string t_host, t_user, t_pass, t_path, t_query, t_frag = r_frag;
     bool t_has_host = false, t_has_user = false, t_has_pass = false, t_has_port = false;
     DWORD t_port = 0;
+
+    auto simplify_for_scheme = [&](const std::u16string &p) -> std::u16string {
+        if (dwCombineFlags & URL_DONT_SIMPLIFY_) return p;
+        if (sid == URL_SCHEME_FILE_ && !t_has_host && p.size() >= 3 && p[0] == '/' && is_ascii_alpha(p[1]) && p[2] == ':') {
+            return p.substr(0, 3) + remove_dot_segments(p.substr(3));
+        }
+        return remove_dot_segments(p);
+    };
 
     if (r_has_host) {
         t_host = r_host; t_has_host = true;
         t_user = r_user; t_has_user = r_has_user;
         t_pass = r_pass; t_has_pass = r_has_pass;
         t_port = r_port; t_has_port = (r_has_port != FALSE);
-        t_path = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? r_path : remove_dot_segments(r_path);
+        t_path = simplify_for_scheme(r_path);
         t_query = r_query;
     } else {
         t_host = b_host; t_has_host = b_has_host;
@@ -6421,32 +7227,55 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
             t_query = r_has_query ? r_query : (b_has_query ? b_query : std::u16string());
         } else {
             std::u16string rp = r_path;
+            if (sid != URL_SCHEME_FILE_ && !(dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_))
+                rp = decode_unreserved_str(rp);
             for (char16_t &c : rp) if (c == '\\') c = '/';
             if (rp[0] == '/') {
-                if (b_has_scheme && scheme_id_from_name(u16_lower_ascii(b_scheme)) == URL_SCHEME_FILE_ &&
+                if (b_has_scheme && sid == URL_SCHEME_FILE_ &&
                     !b_has_host && b_path.size() >= 3 && b_path[0] == '/' && is_ascii_alpha(b_path[1]) && b_path[2] == ':') {
                     std::u16string drv = b_path.substr(0, 3);
                     t_path = drv + ((dwCombineFlags & URL_DONT_SIMPLIFY_) ? rp : remove_dot_segments(rp));
+                } else if (sid == URL_SCHEME_MK_) {
+                    size_t cc = b_path.find(u"::");
+                    if (cc != std::u16string::npos) {
+                        t_path = b_path.substr(0, cc + 2) + rp;
+                    } else {
+                        size_t col = (!b_path.empty() && b_path[0] == '@') ? b_path.find(':') : std::u16string::npos;
+                        t_path = (col != std::u16string::npos) ? (b_path.substr(0, col + 1) + rp) : rp;
+                    }
+                    if (!(dwCombineFlags & URL_DONT_SIMPLIFY_)) t_path = remove_mk_dot_segments(t_path);
                 } else {
-                    t_path = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? rp : remove_dot_segments(rp);
+                    t_path = simplify_for_scheme(rp);
                 }
             } else {
                 /* Merge relative path with base path */
                 std::u16string merged;
                 if (b_has_host && (!b_has_path || b_path.empty())) {
                     merged = u"/" + rp;
+                } else if (sid == URL_SCHEME_MK_) {
+                    std::u16string bp = b_path;
+                    size_t cc = bp.find(u"::");
+                    if (cc != std::u16string::npos) {
+                        for (size_t k = cc + 2; k < bp.size(); k++) if (bp[k] == '\\') bp[k] = '/';
+                    }
+                    size_t slash = bp.find_last_of(u"/\\");
+                    if (slash != std::u16string::npos) {
+                        merged = bp.substr(0, slash) + u"/" + rp;
+                    } else {
+                        merged = rp;
+                    }
+                    t_path = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? merged : remove_mk_dot_segments(merged);
                 } else {
                     size_t slash = b_path.rfind('/');
                     if (slash != std::u16string::npos) merged = b_path.substr(0, slash + 1) + rp;
                     else merged = rp;
                 }
-                t_path = (dwCombineFlags & URL_DONT_SIMPLIFY_) ? merged : remove_dot_segments(merged);
+                if (sid != URL_SCHEME_MK_) t_path = simplify_for_scheme(merged);
             }
             t_query = r_query;
         }
     }
 
-    DWORD sid = b_has_scheme ? scheme_id_from_name(u16_lower_ascii(t_scheme)) : URL_SCHEME_UNKNOWN_;
     DWORD def_port = 0;
     bool has_def_port = default_port_for_scheme(sid, &def_port);
 
@@ -6460,6 +7289,7 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     std::u16string out;
     if (b_has_scheme) { out += t_scheme; out.push_back(':'); }
     bool use_slashes = t_has_host || b_has_slashes || (b_has_scheme && sid == URL_SCHEME_FILE_);
+    bool keep_explicit_port = false;
     if (use_slashes) {
         out += u"//";
         if (t_has_user || t_has_pass) {
@@ -6477,12 +7307,14 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
         /* Windows CoInternetCombineIUri with URL_DONT_SIMPLIFY preserves the base/rel URI's
          * port (including default port like :80) in ABSOLUTE_URI/DISPLAY_URI/RAW_URI while
          * omitting it from AUTHORITY (verified against Wine urlmon/tests/uri.c:7194-7256). */
-        bool keep_explicit_port = t_has_port && t_has_host && ((dwCombineFlags & URL_DONT_SIMPLIFY_) != 0);
+        keep_explicit_port = t_has_port && t_has_host && ((dwCombineFlags & URL_DONT_SIMPLIFY_) != 0);
         if (t_has_port && t_has_host && (!has_def_port || t_port != def_port || keep_explicit_port)) {
             out.push_back(':');
             out += ascii_to_u16(std::to_string(t_port).c_str());
         }
     }
+    if (use_slashes && t_has_host && t_path.empty() && !t_query.empty() && sid != URL_SCHEME_FILE_)
+        t_path = u"/";
     if (use_slashes && !t_path.empty() && t_path[0] != '/') out.push_back('/');
     out += t_path + t_query + t_frag;
 
@@ -6501,7 +7333,14 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
         }
     }
     if (!b_has_scheme) create_flags |= Uri_CREATE_ALLOW_RELATIVE_;
-    return tt_CreateUri((const WCHAR *)out.c_str(), create_flags, 0, ppOut);
+    unsigned hints = PARSE_URI_FROM_COMBINE_ | (keep_explicit_port ? PARSE_URI_HIDE_DEF_PORT_ : 0u);
+    ParsedUri pu;
+    HRESULT hr = parse_uri(out, create_flags, pu, hints);
+    if (FAILED(hr)) return hr;
+    auto *obj = new (std::nothrow) UriObj(std::move(pu));
+    if (!obj) return E_OUTOFMEMORY_;
+    *ppOut = obj;
+    return S_OK;
 }
 
 /* Builtin COM factories for CoCreateInstance */
@@ -6614,11 +7453,9 @@ static WINAPI HRESULT tt_CreateUriWithFragment(const WCHAR *pwzURI, const WCHAR 
     if (pwzFragment) {
         std::u16string f;
         if (!read_guest_wstr(pwzFragment, f)) return E_INVALIDARG_;
-        if (!f.empty()) {
-            if (u.find('#') != std::u16string::npos) return E_INVALIDARG_;
-            if (f[0] != '#') u.push_back('#');
-            u += f;
-        }
+        if (u.find('#') != std::u16string::npos) return E_INVALIDARG_;
+        if (f.empty() || f[0] != '#') u.push_back('#');
+        u += f;
     }
     return tt_CreateUri((const WCHAR *)u.c_str(), dwFlags, 0, ppURI);
 }
@@ -6649,6 +7486,12 @@ static WINAPI HRESULT tt_CreateIUriBuilder(IUri_ *pIUri, DWORD dwFlags, ULONG_PT
     if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(IUriBuilder_ *))) return E_POINTER;
     *ppIUriBuilder = nullptr;
     if (dwFlags != 0 || dwReserved != 0) return E_INVALIDARG_;
+    if (pIUri) {
+        if (!com_vtbl_ok(pIUri, 25)) return E_INVALIDARG_;
+        DWORD props = 0;
+        HRESULT hr = pIUri->GetProperties(&props);
+        if (hr == (HRESULT)0x8000FFFFu /* E_UNEXPECTED */) return hr;
+    }
     auto *obj = new (std::nothrow) UriBuilderObj(pIUri);
     if (!obj) return E_OUTOFMEMORY_;
     *ppIUriBuilder = obj;
@@ -6691,12 +7534,26 @@ static WINAPI HRESULT tt_CoInternetGetSession(DWORD dwSessionMode, IInternetSess
 
 /* ---- CoInternet* URL / Security / Query / Feature Control APIs ---- */
 
-static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR *pwzResult,
-                                 DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved)
+static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR *pwzResult,
+                          DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved, bool from_parse_iuri = false)
 {
     if (!pcchResult || !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
     *pcchResult = 0;
     if (!pIUri || !tt_mem_readable(pIUri, sizeof(void *)) || dwReserved != 0) return E_INVALIDARG_;
+
+    if (from_parse_iuri) {
+        std::u16string scheme;
+        if (iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme)) {
+            if (IInternetProtocolInfo_um *pinfo = find_protocol_info(scheme)) {
+                std::u16string ustr;
+                if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, ustr)) iuri_get_str(pIUri, Uri_PROPERTY_RAW_URI_, ustr);
+                HRESULT phr = pinfo->ParseUrl((const WCHAR *)ustr.c_str(), ParseAction, dwFlags,
+                                              pwzResult, cchResult, pcchResult, 0);
+                pinfo->Release();
+                if (phr != INET_E_DEFAULT_ACTION_) return phr;
+            }
+        }
+    }
 
     std::u16string out;
     switch (ParseAction) {
@@ -6708,9 +7565,39 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
                 pu.has(Uri_PROPERTY_ABSOLUTE_URI_) && !pu.str[Uri_PROPERTY_ABSOLUTE_URI_].empty())
                 out = std::move(pu.str[Uri_PROPERTY_ABSOLUTE_URI_]);
         }
-        if (dwFlags & URL_UNESCAPE_) out = percent_decode_str(out, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
-        if (dwFlags & URL_ESCAPE_UNSAFE_) out = percent_encode_str(out, false, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
-        else if (dwFlags & URL_ESCAPE_SPACES_ONLY_) out = percent_encode_str(out, true, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
+        if ((dwFlags & URL_UNESCAPE_) && !(from_parse_iuri && (dwFlags & URL_ESCAPE_UNSAFE_)))
+            out = percent_decode_str(out, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
+        if (dwFlags & URL_ESCAPE_PERCENT_) {
+            std::u16string ep;
+            ep.reserve(out.size());
+            for (char16_t c : out) {
+                if (c == '%') ep += u"%25";
+                else ep.push_back(c);
+            }
+            out = std::move(ep);
+        }
+        if (dwFlags & URL_ESCAPE_UNSAFE_) {
+            if (from_parse_iuri) {
+                /* Win11 CoInternetParseIUri(PARSE_CANONICALIZE, URL_ESCAPE_UNSAFE) encodes unsafe chars except space. */
+                static const char16_t hx[] = u"0123456789ABCDEF";
+                std::u16string ep;
+                ep.reserve(out.size());
+                bool in_extra = false;
+                bool enc_extra = !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_);
+                for (char16_t c : out) {
+                    if (!enc_extra && (c == '?' || c == '#')) in_extra = true;
+                    bool need = !in_extra && (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
+                                              c == '{' || c == '}' || c == '|' || c == '^' || c == '`');
+                    if (need) { ep.push_back('%'); ep.push_back(hx[(c >> 4) & 0xF]); ep.push_back(hx[c & 0xF]); }
+                    else ep.push_back(c);
+                }
+                out = std::move(ep);
+            } else {
+                out = percent_encode_str(out, false, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
+            }
+        } else if (dwFlags & URL_ESCAPE_SPACES_ONLY_) {
+            out = percent_encode_str(out, true, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
+        }
         break;
     case 2: /* PARSE_FRIENDLY */
         if (!iuri_get_str(pIUri, Uri_PROPERTY_DISPLAY_URI_, out)) iuri_get_str(pIUri, Uri_PROPERTY_RAW_URI_, out);
@@ -6733,12 +7620,24 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
         DWORD sid = URL_SCHEME_UNKNOWN_;
         pIUri->GetScheme(&sid);
         if ((sid != URL_SCHEME_HTTP_ && sid != URL_SCHEME_HTTPS_ && sid != URL_SCHEME_FTP_ && sid != URL_SCHEME_GOPHER_) ||
-            !iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme) || !iuri_get_str(pIUri, Uri_PROPERTY_AUTHORITY_, auth))
+            !iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme) || !iuri_get_str(pIUri, Uri_PROPERTY_AUTHORITY_, auth)) {
+            if (from_parse_iuri) { out.clear(); break; }
             return E_FAIL_;
+        }
         out = scheme + u"://" + auth + u"/";
         break;
     }
     case 5: /* PARSE_DOCUMENT */ {
+        if (from_parse_iuri) {
+            DWORD sid = URL_SCHEME_UNKNOWN_;
+            pIUri->GetScheme(&sid);
+            std::u16string auth;
+            if ((sid != URL_SCHEME_HTTP_ && sid != URL_SCHEME_HTTPS_ && sid != URL_SCHEME_FTP_ && sid != URL_SCHEME_GOPHER_) ||
+                !iuri_get_str(pIUri, Uri_PROPERTY_AUTHORITY_, auth)) {
+                out.clear();
+                break;
+            }
+        }
         if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, out) &&
             !iuri_get_str(pIUri, Uri_PROPERTY_DISPLAY_URI_, out))
             return E_FAIL_;
@@ -6771,7 +7670,10 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
         break;
     }
     case 10: /* PARSE_URL_FROM_PATH */
-        if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, out)) return E_FAIL_;
+        if (!iuri_get_str(pIUri, Uri_PROPERTY_ABSOLUTE_URI_, out)) {
+            if (from_parse_iuri) out.clear();
+            else return E_FAIL_;
+        }
         break;
     case 11: /* PARSE_MIME */ {
         std::u16string url;
@@ -6784,8 +7686,22 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
         break;
     }
     case 12: /* PARSE_SERVER */
-    case 14: /* PARSE_SITE */
+        if (from_parse_iuri) return E_FAIL_;
+        [[fallthrough]];
+    case 14: /* PARSE_SITE */ {
+        DWORD sid = URL_SCHEME_UNKNOWN_;
+        pIUri->GetScheme(&sid);
+        if (!iuri_get_str(pIUri, Uri_PROPERTY_HOST_, out)) {
+            if (sid == URL_SCHEME_FILE_ || from_parse_iuri) out.clear();
+            else return E_FAIL_;
+        }
+        break;
+    }
     case 15: /* PARSE_DOMAIN */ {
+        if (from_parse_iuri) {
+            if (!iuri_get_str(pIUri, Uri_PROPERTY_DOMAIN_, out)) out.clear();
+            break;
+        }
         DWORD sid = URL_SCHEME_UNKNOWN_;
         pIUri->GetScheme(&sid);
         if (!iuri_get_str(pIUri, Uri_PROPERTY_HOST_, out)) {
@@ -6798,6 +7714,7 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
         if (!iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, out)) out.clear();
         break;
     case 17: /* PARSE_SECURITY_DOMAIN */ {
+        if (from_parse_iuri) return E_FAIL_;
         std::u16string scheme, host;
         if (!iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme)) return E_FAIL_;
         if (iuri_get_str(pIUri, Uri_PROPERTY_HOST_, host) && !host.empty())
@@ -6813,6 +7730,10 @@ static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags,
     if (out.size() >= (size_t)UINT32_MAX) return E_OUTOFMEMORY_;
     DWORD len = (DWORD)out.size();
     if (!pwzResult || cchResult <= len) {
+        if (from_parse_iuri && ParseAction == 1 && (dwFlags & URL_UNESCAPE_) && !(dwFlags & URL_ESCAPE_UNSAFE_) && pwzResult && cchResult > 0) {
+            *pcchResult = 0;
+            return S_OK;
+        }
         *pcchResult = len;
         return STRSAFE_E_INSUFFICIENT_BUFFER_;
     }
@@ -6831,7 +7752,7 @@ static WINAPI HRESULT tt_CoInternetParseIUri(IUri_ *pIUri, DWORD ParseAction, DW
                                              DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved)
 {
     if (pcchResult && tt_mem_writable(pcchResult, sizeof(DWORD)) && (!pwzResult || !cchResult)) { *pcchResult = 0; return E_INVALIDARG_; }
-    return parse_iuri(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved);
+    return parse_iuri(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved, true);
 }
 
 static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseAction, DWORD dwFlags, WCHAR *pszResult,
@@ -6905,7 +7826,7 @@ static WINAPI HRESULT tt_CoInternetCombineIUri(IUri_ *pBaseUri, IUri_ *pRelative
         if (ppCombinedUri && tt_mem_writable(ppCombinedUri, sizeof(IUri_ *))) *ppCombinedUri = nullptr;
         return E_INVALIDARG_;
     }
-    if (!ppCombinedUri || !tt_mem_writable(ppCombinedUri, sizeof(IUri_ *))) return E_POINTER;
+    if (!ppCombinedUri || !tt_mem_writable(ppCombinedUri, sizeof(IUri_ *))) return E_INVALIDARG_;
     *ppCombinedUri = nullptr;
     return combine_uris_impl(pBaseUri, pRelativeUri, dwCombineFlags, ppCombinedUri);
 }
@@ -6915,14 +7836,12 @@ static WINAPI HRESULT tt_CoInternetCombineUrlEx(IUri_ *pBaseUri, const WCHAR *pw
 {
     if (!ppCombinedUri || !tt_mem_writable(ppCombinedUri, sizeof(IUri_ *))) return E_POINTER;
     *ppCombinedUri = nullptr;
+    if (!pwzRelativeUrl) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
     if (!pBaseUri || dwReserved != 0) return E_INVALIDARG_;
-    if (!pwzRelativeUrl) {
-        pBaseUri->AddRef();
-        *ppCombinedUri = pBaseUri;
-        return S_OK;
-    }
     IUri_ *rel = nullptr;
-    DWORD rflags = Uri_CREATE_ALLOW_RELATIVE_ | ((dwCombineFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_);
+    DWORD rflags = Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_ |
+                   ((dwCombineFlags & URL_DONT_SIMPLIFY_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_) |
+                   ((dwCombineFlags & URL_DONT_ESCAPE_EXTRA_INFO_) ? Uri_CREATE_NO_DECODE_EXTRA_INFO_ : 0u);
     HRESULT hr = tt_CreateUri(pwzRelativeUrl, rflags, 0, &rel);
     if (FAILED(hr) || !rel) return FAILED(hr) ? hr : E_FAIL_;
     hr = combine_uris_impl(pBaseUri, rel, dwCombineFlags, ppCombinedUri);
@@ -7514,19 +8433,26 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
 namespace {
 
 class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, IBindStatusCallbackHolder_um> {
-    IBindStatusCallback_ *cb_ = nullptr;
-    IServiceProvider_um *sp_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<IBindStatusCallback_> cb_;
+    std::shared_ptr<IServiceProvider_um> sp_;
 
     HRESULT query_target(const GUID &sid, const GUID &iid, void **ppv)
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
-        if (!cb_) return E_NOINTERFACE;
-        HRESULT hr = cb_->QueryInterface(iid, ppv);
+        std::shared_ptr<IBindStatusCallback_> cb;
+        std::shared_ptr<IServiceProvider_um> sp;
+        pthread_mutex_lock(&mu_);
+        cb = cb_;
+        sp = sp_;
+        pthread_mutex_unlock(&mu_);
+        if (!cb) return E_NOINTERFACE;
+        HRESULT hr = cb->QueryInterface(iid, ppv);
         if (SUCCEEDED(hr) && *ppv) return hr;
         *ppv = nullptr;
-        if (sp_) {
-            hr = sp_->QueryService(&sid, &iid, ppv);
+        if (sp) {
+            hr = sp->QueryService(&sid, &iid, ppv);
             if (SUCCEEDED(hr) && *ppv) return hr;
             *ppv = nullptr;
         }
@@ -7562,25 +8488,33 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders) override
         {
+            WCHAR *local_hdrs = nullptr;
+            HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                HRESULT hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, pszAdditionalHeaders);
+                hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, &local_hdrs);
                 hn->Release();
-                return hr;
             }
-            if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *))) *pszAdditionalHeaders = nullptr;
-            return S_OK;
+            if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *)))
+                *pszAdditionalHeaders = local_hdrs;
+            else if (local_hdrs)
+                tt_heap_free(local_hdrs);
+            return hr;
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
         {
+            WCHAR *local_hdrs = nullptr;
+            HRESULT hr = S_OK;
             IHttpNegotiate_um *hn = nullptr;
             if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
-                HRESULT hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, pszAdditionalRequestHeaders);
+                hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, &local_hdrs);
                 hn->Release();
-                return hr;
             }
-            if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *))) *pszAdditionalRequestHeaders = nullptr;
-            return S_OK;
+            if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
+                *pszAdditionalRequestHeaders = local_hdrs;
+            else if (local_hdrs)
+                tt_heap_free(local_hdrs);
+            return hr;
         }
         HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
         {
@@ -7621,8 +8555,9 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
         HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override { return p->GetBindInfo(grfBINDF, pbindinfo); }
         HRESULT WINAPI GetBindString(ULONG ulStringType, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) override
         {
+            auto cb = p->get_cb();
             IInternetBindInfo_um *bi = nullptr;
-            if (SUCCEEDED(p->query_target(IID_IInternetBindInfo_um, IID_IInternetBindInfo_um, (void **)&bi)) && bi) {
+            if (cb && SUCCEEDED(cb->QueryInterface(IID_IInternetBindInfo_um, (void **)&bi)) && bi) {
                 HRESULT hr = bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched);
                 bi->Release();
                 return hr;
@@ -7632,20 +8567,60 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
     } bindinfo_tearoff_{ this };
 
 public:
-    explicit BindStatusCallbackHolder(IBindStatusCallback_ *cb) : cb_(cb)
+    explicit BindStatusCallbackHolder(IBindStatusCallback_ *cb) : cb_(make_com_ref(cb))
     {
         if (cb_) {
-            cb_->AddRef();
-            if (FAILED(cb_->QueryInterface(IID_IServiceProvider_um, (void **)&sp_)))
-                sp_ = nullptr;
+            IServiceProvider_um *sp = nullptr;
+            if (SUCCEEDED(cb_->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp)
+                sp_ = make_com_ref(sp, false);
         }
     }
+    BindStatusCallbackHolder(std::shared_ptr<IBindStatusCallback_> cb, std::shared_ptr<IServiceProvider_um> sp)
+        : cb_(std::move(cb)), sp_(std::move(sp)) {}
     ~BindStatusCallbackHolder()
     {
-        if (sp_) sp_->Release();
-        if (cb_) cb_->Release();
+        sp_.reset();
+        cb_.reset();
+        pthread_mutex_destroy(&mu_);
     }
-    IBindStatusCallback_ *callback() const { return cb_; }
+    std::shared_ptr<IBindStatusCallback_> get_cb()
+    {
+        pthread_mutex_lock(&mu_);
+        auto cb = cb_;
+        pthread_mutex_unlock(&mu_);
+        return cb;
+    }
+    std::pair<std::shared_ptr<IBindStatusCallback_>, std::shared_ptr<IServiceProvider_um>> snapshot_ptrs()
+    {
+        pthread_mutex_lock(&mu_);
+        auto res = std::make_pair(cb_, sp_);
+        pthread_mutex_unlock(&mu_);
+        return res;
+    }
+
+    IBindStatusCallback_ *replace_callback(IBindStatusCallback_ *next)
+    {
+        auto new_cb = make_com_ref(next);
+        std::shared_ptr<IServiceProvider_um> new_sp;
+        if (new_cb) {
+            IServiceProvider_um *sp = nullptr;
+            if (SUCCEEDED(new_cb->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp)
+                new_sp = make_com_ref(sp, false);
+        }
+        std::shared_ptr<IBindStatusCallback_> old_cb;
+        std::shared_ptr<IServiceProvider_um> old_sp;
+        pthread_mutex_lock(&mu_);
+        old_cb = std::move(cb_);
+        old_sp = std::move(sp_);
+        cb_ = std::move(new_cb);
+        sp_ = std::move(new_sp);
+        pthread_mutex_unlock(&mu_);
+        old_sp.reset();
+        IBindStatusCallback_ *ret = old_cb.get();
+        if (ret) ret->AddRef();
+        old_cb.reset();
+        return ret;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7663,49 +8638,103 @@ public:
         }
         if (*piid == IID_IAuthenticate_um) { AddRef(); *out = static_cast<IAuthenticate_um *>(&auth_tearoff_); return S_OK; }
         if (*piid == IID_IInternetBindInfo_um) { AddRef(); *out = static_cast<IInternetBindInfo_um *>(&bindinfo_tearoff_); return S_OK; }
+        if (*piid == IID_IInternetProtocol_um) return query_target(IID_IInternetProtocol_um, IID_IInternetProtocol_um, out);
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { return cb_ ? cb_->OnStartBinding(dwReserved, pib) : S_OK; }
-    HRESULT WINAPI GetPriority(LONG *pnPriority) override { return cb_ ? cb_->GetPriority(pnPriority) : S_OK; }
-    HRESULT WINAPI OnLowResource(DWORD reserved) override { return cb_ ? cb_->OnLowResource(reserved) : S_OK; }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { auto cb = get_cb(); return cb ? cb->OnStartBinding(dwReserved, pib) : S_OK; }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override { auto cb = get_cb(); return cb ? cb->GetPriority(pnPriority) : S_OK; }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override { auto cb = get_cb(); return cb ? cb->OnLowResource(reserved) : S_OK; }
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
-        return cb_ ? cb_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
+        auto cb = get_cb();
+        return cb ? cb->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
     }
-    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override { return cb_ ? cb_->OnStopBinding(hresult, szError) : S_OK; }
+    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override { auto cb = get_cb(); return cb ? cb->OnStopBinding(hresult, szError) : S_OK; }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
-        if (!cb_) return S_OK;
+        auto cb = get_cb();
+        if (!cb) return S_OK;
         IBindStatusCallbackEx_ *ex = nullptr;
-        if (SUCCEEDED(cb_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
+        if (SUCCEEDED(cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
             DWORD bindf2 = 0, res = 0;
             HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, &bindf2, &res);
             ex->Release();
             return hr;
         }
-        return cb_->GetBindInfo(grfBINDF, pbindinfo);
+        return cb->GetBindInfo(grfBINDF, pbindinfo);
     }
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
-        return cb_ ? cb_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
+        auto cb = get_cb();
+        return cb ? cb->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
     {
-        return cb_ ? cb_->OnObjectAvailable(riid, punk) : S_OK;
+        auto cb = get_cb();
+        return cb ? cb->OnObjectAvailable(riid, punk) : S_OK;
     }
     HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
     {
-        if (!cb_) return S_OK;
+        auto cb = get_cb();
+        if (!cb) return S_OK;
         IBindStatusCallbackEx_ *ex = nullptr;
-        if (SUCCEEDED(cb_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
+        if (SUCCEEDED(cb->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
             HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, grfBINDF2, pdwReserved);
             ex->Release();
             return hr;
         }
-        return cb_->GetBindInfo(grfBINDF, pbindinfo);
+        return cb->GetBindInfo(grfBINDF, pbindinfo);
     }
 };
+
+class AsyncBindCtxObj final : public tt::Com<AsyncBindCtxObj, ttcom::IBindCtx> {
+    ttcom::IBindCtx *inner_;
+public:
+    explicit AsyncBindCtxObj(ttcom::IBindCtx *inner) : inner_(inner)
+    {
+        if (inner_) inner_->AddRef();
+    }
+    ~AsyncBindCtxObj() { if (inner_) inner_->Release(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IBindCtx_um || *piid == IID_IAsyncBindCtx_um) {
+            AddRef(); *out = static_cast<ttcom::IBindCtx *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override { return inner_->RegisterObjectBound(obj); }
+    HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override { return inner_->RevokeObjectBound(obj); }
+    HRESULT WINAPI ReleaseBoundObjects() override { return inner_->ReleaseBoundObjects(); }
+    HRESULT WINAPI SetBindOptions(ttcom::BIND_OPTS3 *opts) override { return inner_->SetBindOptions(opts); }
+    HRESULT WINAPI GetBindOptions(ttcom::BIND_OPTS3 *opts) override { return inner_->GetBindOptions(opts); }
+    HRESULT WINAPI GetRunningObjectTable(ttcom::IRunningObjectTable **out) override { return inner_->GetRunningObjectTable(out); }
+    HRESULT WINAPI RegisterObjectParam(WCHAR *key, tt::IUnknown *obj) override { return inner_->RegisterObjectParam(key, obj); }
+    HRESULT WINAPI GetObjectParam(WCHAR *key, tt::IUnknown **out) override { return inner_->GetObjectParam(key, out); }
+    HRESULT WINAPI EnumObjectParam(ttcom::IEnumString **out) override { return inner_->EnumObjectParam(out); }
+    HRESULT WINAPI RevokeObjectParam(WCHAR *key) override { return inner_->RevokeObjectParam(key); }
+};
+
+static IBindStatusCallback_ *snapshot_bsc_holder(tt::IUnknown *unk)
+{
+    if (!unk) return nullptr;
+    IBindStatusCallbackHolder_um *holder = nullptr;
+    if (SUCCEEDED(unk->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&holder)) && holder) {
+        auto *h = static_cast<BindStatusCallbackHolder *>(holder);
+        auto [cb, sp] = h->snapshot_ptrs();
+        auto *snap = new (std::nothrow) BindStatusCallbackHolder(std::move(cb), std::move(sp));
+        holder->Release();
+        return snap ? static_cast<IBindStatusCallback_ *>(snap) : nullptr;
+    }
+    IBindStatusCallback_ *bsc = nullptr;
+    if (FAILED(unk->QueryInterface(IID_IBindStatusCallback_, (void **)&bsc))) bsc = nullptr;
+    return bsc;
+}
 
 } /* namespace */
 
@@ -7724,12 +8753,19 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
     if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)key, &prev)) && prev) {
         IBindStatusCallbackHolder_um *prev_holder = nullptr;
         if (SUCCEEDED(prev->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&prev_holder)) && prev_holder) {
-            if (ppBSCBPrev) {
-                auto *h = static_cast<BindStatusCallbackHolder *>(prev_holder);
-                if (h->callback()) { h->callback()->AddRef(); prev_bsc = h->callback(); }
-            }
+            auto *h = static_cast<BindStatusCallbackHolder *>(prev_holder);
+            IBindStatusCallback_ *old_cb = h->replace_callback(pBSCb);
             prev_holder->Release();
-        } else if (ppBSCBPrev) {
+            prev->Release();
+            if (ppBSCBPrev) *ppBSCBPrev = old_cb;
+            else if (old_cb) old_cb->Release();
+            return S_OK;
+        }
+        tt::IUnknown *guest_holder = nullptr;
+        if (SUCCEEDED(prev->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&guest_holder)) && guest_holder) {
+            guest_holder->Release();
+        }
+        if (ppBSCBPrev) {
             if (FAILED(prev->QueryInterface(IID_IBindStatusCallback_, (void **)&prev_bsc)))
                 prev_bsc = nullptr;
         }
@@ -7761,7 +8797,8 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     IBindStatusCallbackHolder_um *holder = nullptr;
     if (SUCCEEDED(cur->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&holder)) && holder) {
         auto *h = static_cast<BindStatusCallbackHolder *>(holder);
-        match = (h->callback() && com_same_object(h->callback(), pBSCb)) || com_same_object(cur, pBSCb);
+        auto cb = h->get_cb();
+        match = (cb && com_same_object(cb.get(), pBSCb)) || com_same_object(cur, pBSCb);
         holder->Release();
     } else {
         match = com_same_object(cur, pBSCb);
@@ -7777,48 +8814,41 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
     (void)dwOptions;
     if (!ppBC || !tt_mem_writable(ppBC, sizeof(ttcom::IBindCtx *))) return E_INVALIDARG_;
     if (reserved != 0) return E_INVALIDARG_;
+    if (pbc && !com_vtbl_ok(pbc, 13)) return E_INVALIDARG_;
     *ppBC = nullptr;
 
-    auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
-    if (!cbc) return E_FAIL_;
-    ttcom::IBindCtx *bc = nullptr;
-    HRESULT hr = cbc(0, &bc);
-    if (FAILED(hr) || !bc) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
-
-    ttcom::BIND_OPTS3 opts = {};
-    opts.cbStruct = sizeof opts;
+    ttcom::IBindCtx *inner = nullptr;
+    bool owned_inner = false;
     if (pbc) {
-        if (SUCCEEDED(pbc->GetBindOptions(&opts))) bc->SetBindOptions(&opts);
-        ttcom::IEnumString *en = nullptr;
-        if (SUCCEEDED(pbc->EnumObjectParam(&en)) && en) {
-            WCHAR *key = nullptr;
-            ULONG got = 0;
-            while (en->Next(1, &key, &got) == S_OK && got == 1 && key) {
-                tt::IUnknown *val = nullptr;
-                if (SUCCEEDED(pbc->GetObjectParam(key, &val)) && val) {
-                    bc->RegisterObjectParam(key, val);
-                    val->Release();
-                }
-                tt_heap_free(key);
-                key = nullptr;
-            }
-            en->Release();
-        }
+        inner = pbc;
+        inner->AddRef();
+        owned_inner = true;
     } else {
+        auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+        if (!cbc) return E_FAIL_;
+        HRESULT hr = cbc(0, &inner);
+        if (FAILED(hr) || !inner) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
+        owned_inner = true;
+        ttcom::BIND_OPTS3 opts = {};
+        opts.cbStruct = sizeof opts;
         opts.grfFlags = 1;    /* BIND_MAYBOTHERUSER */
         opts.grfMode  = 0x12; /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
-        bc->SetBindOptions(&opts);
+        inner->SetBindOptions(&opts);
     }
 
+    auto *async_bc = new (std::nothrow) AsyncBindCtxObj(inner);
+    if (owned_inner) inner->Release();
+    if (!async_bc) return E_OUTOFMEMORY_;
+
     if (pBSCb) {
-        hr = tt_RegisterBindStatusCallback(bc, pBSCb, nullptr, 0);
-        if (FAILED(hr)) { bc->Release(); return hr; }
+        HRESULT hr = tt_RegisterBindStatusCallback(async_bc, pBSCb, nullptr, 0);
+        if (FAILED(hr)) { async_bc->Release(); return hr; }
     }
     if (pEnum) {
-        hr = tt_RegisterFormatEnumerator(bc, pEnum, 0);
-        if (FAILED(hr)) { bc->Release(); return hr; }
+        HRESULT hr = tt_RegisterFormatEnumerator(async_bc, pEnum, 0);
+        if (FAILED(hr)) { async_bc->Release(); return hr; }
     }
-    *ppBC = bc;
+    *ppBC = async_bc;
     return S_OK;
 }
 
@@ -7827,7 +8857,25 @@ static WINAPI HRESULT tt_CreateAsyncBindCtx(DWORD reserved, IBindStatusCallback_
 {
     if (!ppBC || !tt_mem_writable(ppBC, sizeof(ttcom::IBindCtx *))) return E_INVALIDARG_;
     if (reserved != 0 || !pBSCb) return E_INVALIDARG_;
-    return tt_CreateAsyncBindCtxEx(nullptr, 0, pBSCb, pEFetc, ppBC, 0);
+    *ppBC = nullptr;
+    auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+    if (!cbc) return E_FAIL_;
+    ttcom::IBindCtx *bc = nullptr;
+    HRESULT hr = cbc(0, &bc);
+    if (FAILED(hr) || !bc) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
+    ttcom::BIND_OPTS3 opts = {};
+    opts.cbStruct = sizeof opts;
+    opts.grfFlags = 1;    /* BIND_MAYBOTHERUSER */
+    opts.grfMode  = 0x12; /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
+    bc->SetBindOptions(&opts);
+    hr = tt_RegisterBindStatusCallback(bc, pBSCb, nullptr, 0);
+    if (FAILED(hr)) { bc->Release(); return hr; }
+    if (pEFetc) {
+        hr = tt_RegisterFormatEnumerator(bc, pEFetc, 0);
+        if (FAILED(hr)) { bc->Release(); return hr; }
+    }
+    *ppBC = bc;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR *szURL, ttcom::IMoniker **ppmk, DWORD dwFlags)
@@ -7841,7 +8889,9 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
     std::u16string url_s;
     if (szURL && !read_guest_wstr(szURL, url_s)) return E_INVALIDARG_;
 
-    DWORD uri_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? Uri_CREATE_NO_CANONICALIZE_ : Uri_CREATE_CANONICALIZE_;
+    DWORD uri_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? Uri_CREATE_NO_CANONICALIZE_
+                      : (dwFlags == URL_MK_LEGACY_ ? (Uri_CREATE_CANONICALIZE_ | Uri_CREATE_FILE_USE_DOS_PATH_)
+                                                   : Uri_CREATE_CANONICALIZE_);
     IUri_ *final_uri = nullptr;
     HRESULT hr = S_OK;
 
@@ -7852,7 +8902,8 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
         if (!szURL || url_s.empty()) {
             final_uri = base;
         } else {
-            DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_ : 0;
+            DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_
+                                  : (dwFlags == URL_MK_LEGACY_ ? URL_FILE_USE_PATHURL_ : 0u);
             hr = tt_CoInternetCombineUrlEx(base, (const WCHAR *)url_s.c_str(), combine_flags, &final_uri, 0);
             base->Release();
             if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
@@ -7887,7 +8938,8 @@ static WINAPI HRESULT tt_CreateURLMonikerEx2(ttcom::IMoniker *pMkCtx, IUri_ *pUr
         IUri_ *base = nullptr;
         HRESULT hr = uri_from_moniker(pMkCtx, &base);
         if (FAILED(hr) || !base) return FAILED(hr) ? hr : MK_E_SYNTAX_;
-        DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_ : 0;
+        DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_
+                              : (dwFlags == URL_MK_LEGACY_ ? URL_FILE_USE_PATHURL_ : 0u);
         hr = tt_CoInternetCombineIUri(base, pUri, combine_flags, &final_uri, 0);
         base->Release();
         if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
@@ -8642,18 +9694,24 @@ static WINAPI HRESULT tt_GetIUriPriv(IUri_ *pIUri, void **ppIUriPriv)
     return pIUri->QueryInterface(IID_IUriPriv_, ppIUriPriv);
 }
 
-/* Proxy IBindStatusCallback used by URLOpenBlockingStream / URLOpenStream / URLOpenPullStream */
+/* Proxy IBindStatusCallback used by URLOpenBlockingStream / URLOpenStream / URLOpenPullStream / URLDownloadToFile */
 class ProxyUrlBsc final : public tt::Com<ProxyUrlBsc, IBindStatusCallback_> {
     IBindStatusCallback_ *inner_;
+    IBinding_ *binding_ = nullptr;
     DWORD bindf_;
     bool blocking_;
+    bool download_file_;
 public:
-    ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf, bool blocking)
-        : inner_(inner), bindf_(bindf), blocking_(blocking)
+    ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf, bool blocking, bool download_file = false)
+        : inner_(inner), bindf_(bindf), blocking_(blocking), download_file_(download_file)
     {
         if (inner_) inner_->AddRef();
     }
-    ~ProxyUrlBsc() { if (inner_) inner_->Release(); }
+    ~ProxyUrlBsc()
+    {
+        if (binding_) binding_->Release();
+        if (inner_) inner_->Release();
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8664,14 +9722,25 @@ public:
         if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_) {
             AddRef(); *out = static_cast<IBindStatusCallback_ *>(this); return S_OK;
         }
-        if (*piid == IID_IServiceProvider_um || *piid == IID_IBindStatusCallbackEx_) {
+        if (*piid == IID_IBindStatusCallbackEx_) {
+            if (download_file_) return E_NOINTERFACE;
+            return inner_ ? inner_->QueryInterface(iid, out) : E_NOINTERFACE;
+        }
+        if (*piid == IID_IServiceProvider_um ||
+            *piid == IID_IInternetProtocol_um || *piid == IID_IHttpNegotiate_um ||
+            *piid == IID_IHttpNegotiate2_um || *piid == IID_IAuthenticate_um) {
             return inner_ ? inner_->QueryInterface(iid, out) : E_NOINTERFACE;
         }
         return tt_p2_web_bsc_qi(this, bindf_, nullptr, iid, out);
     }
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
     {
-        return inner_ ? inner_->OnStartBinding(dwReserved, pib) : S_OK;
+        if (binding_) { binding_->Release(); binding_ = nullptr; }
+        if (pib) { pib->AddRef(); binding_ = pib; }
+        if (!inner_) return S_OK;
+        HRESULT hr = inner_->OnStartBinding(dwReserved, pib);
+        if (download_file_ && hr == E_NOTIMPL) return S_OK;
+        return hr;
     }
     HRESULT WINAPI GetPriority(LONG *pnPriority) override
     {
@@ -8683,20 +9752,30 @@ public:
     }
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
-        return inner_ ? inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
+        if (!inner_) return S_OK;
+        HRESULT hr = inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText);
+        if (download_file_ && hr == (HRESULT)0x80004004 /* E_ABORT */ && binding_)
+            binding_->Abort();
+        return hr;
     }
     HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override
     {
-        return inner_ ? inner_->OnStopBinding(hresult, szError) : S_OK;
+        HRESULT hr = inner_ ? inner_->OnStopBinding(hresult, szError) : S_OK;
+        if (binding_) { binding_->Release(); binding_ = nullptr; }
+        return hr;
     }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
         if (inner_) {
             HRESULT hr = inner_->GetBindInfo(grfBINDF, pbindinfo);
-            if (blocking_ && grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
+            if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
                 DWORD f = 0;
                 memcpy(&f, grfBINDF, sizeof f);
-                f &= ~(DWORD)(0x1 | 0x2 | 0x80); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA */
+                if (blocking_) f &= ~(DWORD)(0x1 | 0x2 | 0x80); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA */
+                if (download_file_) {
+                    f &= ~(DWORD)(0x1 | 0x2); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE */
+                    f |= 0x80u /* BINDF_PULLDATA */;
+                }
                 memcpy(grfBINDF, &f, sizeof f);
             }
             return hr;
@@ -8716,7 +9795,7 @@ public:
     }
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
-        if (blocking_) return S_OK;
+        if (blocking_ || download_file_) return S_OK;
         return inner_ ? inner_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
@@ -8739,7 +9818,7 @@ static bool acp_to_u16_um(const char *s, std::u16string &out)
     return true;
 }
 
-static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatusCallback_ *lpfnCB, IStream_um **ppStream, bool blocking = false)
+static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatusCallback_ *lpfnCB, IStream_um **ppStream, bool blocking = false, bool download_file = false)
 {
     *ppStream = nullptr;
     std::u16string url_s;
@@ -8755,7 +9834,7 @@ static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatus
     hr = cbc(0, &pbc);
     if (FAILED(hr) || !pbc) { mk->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
 
-    ProxyUrlBsc *proxy = new (std::nothrow) ProxyUrlBsc(lpfnCB, bindf, blocking);
+    ProxyUrlBsc *proxy = new (std::nothrow) ProxyUrlBsc(lpfnCB, bindf, blocking, download_file);
     if (!proxy) {
         pbc->Release();
         mk->Release();
@@ -9095,7 +10174,7 @@ static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *
     if (!read_guest_wstr(szFileName, file_s) || file_s.empty()) return E_INVALIDARG_;
 
     IStream_um *stm = nullptr;
-    HRESULT hr = url_open_stream_impl((const WCHAR *)url_s.c_str(), 0, lpfnCB, &stm);
+    HRESULT hr = url_open_stream_impl((const WCHAR *)url_s.c_str(), 0, lpfnCB, &stm, false, true);
     if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL_;
 
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");

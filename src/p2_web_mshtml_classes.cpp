@@ -3415,6 +3415,17 @@ class CUriObj final : public IUri_m {
                         }
                     }
                 }
+                if (prop_count == 0) {
+                    std::shared_ptr<IUri_m> old;
+                    std::shared_ptr<IUriBuilder_m> old_builder;
+                    pthread_mutex_lock(&o_->mu_);
+                    old = std::move(o_->inner_);
+                    old_builder = std::move(o_->builder_);
+                    o_->create_flags_ = flags;
+                    o_->loaded_ = true;
+                    pthread_mutex_unlock(&o_->mu_);
+                    return S_OK;
+                }
                 if (!have_raw) return E_FAIL;
             }
 
@@ -3435,47 +3446,36 @@ class CUriObj final : public IUri_m {
             pthread_mutex_unlock(&o_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI Save(IStream_m *pStm, BOOL) override
+        HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
             if (!probe_com_obj(pStm)) return E_INVALIDARG;
-            BSTR raw = nullptr;
-            std::u16string s;
             auto u = o_->acquire_inner();
             if (u) {
-                if (ok_hr(u->GetRawUri(&raw)) && raw) {
-                    read_wstr((const WCHAR *)raw, s);
-                    tt_SysFreeString(raw);
+                IPersistStream_m *ps = nullptr;
+                if (ok_hr(u->QueryInterface(IID_IPersistStream_m, (void **)&ps)) && ps) {
+                    HRESULT hr = ps->Save(pStm, fClearDirty);
+                    ps->Release();
+                    return hr;
                 }
             }
-            if (s.size() > (0x7fffffffu / sizeof(WCHAR)) - 1u) return E_OUTOFMEMORY;
-            DWORD flags = 0;
-            pthread_mutex_lock(&o_->mu_);
-            flags = o_->create_flags_;
-            pthread_mutex_unlock(&o_->mu_);
-            DWORD str_bytes = (DWORD)((s.size() + 1) * sizeof(WCHAR));
-            DWORD total_written = 10 * sizeof(DWORD) + str_bytes;
-            DWORD hdr[7] = { total_written + 2, 0, 0, flags, 0, 0, 0 };
-            DWORD prop_hdr[3] = { 1, 11 /* Uri_PROPERTY_RAW_URI */, str_bytes };
+            /* Uninitialized CUri: 7-DWORD header + 0 property count (size 34 = 8*4 + 2). */
+            DWORD hdr[8] = { 34, 0, 0, 0, 0, 0, 0, 0 };
             ULONG written = 0;
-            HRESULT hr = pStm->Write(hdr, sizeof hdr, &written);
-            if (err_hr(hr)) return hr;
-            hr = pStm->Write(prop_hdr, sizeof prop_hdr, &written);
-            if (err_hr(hr)) return hr;
-            return pStm->Write(s.c_str(), str_bytes, &written);
+            return pStm->Write(hdr, sizeof hdr, &written);
         }
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
             if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
-            BSTR raw = nullptr;
-            size_t len = 0;
             auto u = o_->acquire_inner();
             if (u) {
-                if (ok_hr(u->GetRawUri(&raw)) && raw) {
-                    len = tt_SysStringLen(raw);
-                    tt_SysFreeString(raw);
+                IPersistStream_m *ps = nullptr;
+                if (ok_hr(u->QueryInterface(IID_IPersistStream_m, (void **)&ps)) && ps) {
+                    HRESULT hr = ps->GetSizeMax(pcbSize);
+                    ps->Release();
+                    return hr;
                 }
             }
-            *pcbSize = (ULONGLONG)(10 * sizeof(DWORD)) + (ULONGLONG)(len + 1) * sizeof(WCHAR) + 2ULL;
+            *pcbSize = 34ULL;
             return S_OK;
         }
     };
@@ -3498,10 +3498,19 @@ class CUriObj final : public IUri_m {
             *pCid = CLSID_CUri;
             return S_OK;
         }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD dwDestContext, void *, DWORD mshlflags, DWORD *pSize) override
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize) override
         {
             if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
+            auto u = o_->acquire_inner();
+            if (u) {
+                IMarshal_m *m = nullptr;
+                if (ok_hr(u->QueryInterface(IID_IMarshal_m, (void **)&m)) && m) {
+                    HRESULT hr = m->GetMarshalSizeMax(riid, pv, dwDestContext, pvDestContext, mshlflags, pSize);
+                    m->Release();
+                    return hr;
+                }
+            }
             ULONGLONG psize = 0;
             HRESULT hr = o_->persist_.GetSizeMax(&psize);
             if (err_hr(hr)) return hr;
@@ -3509,10 +3518,19 @@ class CUriObj final : public IUri_m {
             *pSize = (DWORD)(psize + 2 * sizeof(DWORD));
             return S_OK;
         }
-        HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &, void *, DWORD dwDestContext, void *, DWORD mshlflags) override
+        HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) override
         {
             if (!probe_com_obj(pStm)) return E_INVALIDARG;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
+            auto u = o_->acquire_inner();
+            if (u) {
+                IMarshal_m *m = nullptr;
+                if (ok_hr(u->QueryInterface(IID_IMarshal_m, (void **)&m)) && m) {
+                    HRESULT hr = m->MarshalInterface(pStm, riid, pv, dwDestContext, pvDestContext, mshlflags);
+                    m->Release();
+                    return hr;
+                }
+            }
             ULONGLONG psize = 0;
             HRESULT hr = o_->persist_.GetSizeMax(&psize);
             if (err_hr(hr)) return hr;
@@ -3590,16 +3608,7 @@ class CUriObj final : public IUri_m {
     MarshalSub       marshal_sub_;
 
 public:
-    CUriObj() : persist_(this), builder_sub_(this), marshal_sub_(this)
-    {
-        auto create_u = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>("urlmon", "CreateUri");
-        if (create_u) {
-            static const WCHAR kEmpty[] = { 0 };
-            IUri_m *raw = nullptr;
-            if (ok_hr(create_u(kEmpty, Uri_CREATE_ALLOW_RELATIVE_m, 0, &raw)) && raw)
-                inner_ = make_com_ref(raw, false);
-        }
-    }
+    CUriObj() : persist_(this), builder_sub_(this), marshal_sub_(this) {}
     ~CUriObj()
     {
         builder_.reset();
@@ -3634,7 +3643,7 @@ public:
         return (ULONG)r;
     }
 
-#define CURI_FWD(ret_stmt) do { auto u = acquire_inner(); if (!u) return E_FAIL; return (ret_stmt); } while (0)
+#define CURI_FWD(ret_stmt) do { auto u = acquire_inner(); if (!u) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */; return (ret_stmt); } while (0)
     HRESULT WINAPI GetPropertyBSTR(DWORD p, BSTR *out, DWORD f) override     { CURI_FWD(u->GetPropertyBSTR(p, out, f)); }
     HRESULT WINAPI GetPropertyLength(DWORD p, DWORD *out, DWORD f) override  { CURI_FWD(u->GetPropertyLength(p, out, f)); }
     HRESULT WINAPI GetPropertyDWORD(DWORD p, DWORD *out, DWORD f) override   { CURI_FWD(u->GetPropertyDWORD(p, out, f)); }
@@ -3663,7 +3672,9 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(BOOL))) return E_POINTER;
         if (other && !probe_com_obj(other)) return E_INVALIDARG;
-        CURI_FWD(u->IsEqual(other, out));
+        auto u = acquire_inner();
+        if (!u) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+        return u->IsEqual(other, out);
     }
 #undef CURI_FWD
 };

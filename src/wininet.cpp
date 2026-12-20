@@ -281,7 +281,8 @@ struct inet {
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD_PTR ctx = 0; DWORD flags = 0;
     long connect_ms = 60000, recv_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;   /* INTERNET_OPTION_*_TIMEOUT */
-    DWORD sec_flags = 0, error_mask = 0; bool decoding = false;
+    std::atomic<DWORD> sec_flags{0};
+    DWORD error_mask = 0; bool decoding = false;
     std::string agent, proxy, bypass; DWORD access = 0;            /* session */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
@@ -462,7 +463,7 @@ inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
         pthread_mutex_unlock(&parent->mu);
         h->async = parent->async;
         for (int i = 0; i < 5; i++) *tmo_slot(h, i) = *tmo_slot(parent, i);
-        h->sec_flags = parent->sec_flags; h->decoding = parent->decoding;
+        h->sec_flags.store(parent->sec_flags.load(std::memory_order_acquire), std::memory_order_relaxed); h->decoding = parent->decoding;
     } else {
         pthread_mutex_lock(&g_opt_mu);
         for (int i = 0; i < 5; i++) *tmo_slot(h, i) = g_tmo[i];
@@ -486,9 +487,18 @@ void *publish(inet *h)
 }
 void created(inet *h)
 {
-    if (!h->async) return;
-    async_result r{ (DWORD_PTR)h->self, 0 };
-    notify(h, 60 /* INTERNET_STATUS_HANDLE_CREATED */, &r, (DWORD)sizeof(void *));
+    pthread_mutex_lock(&h->mu);
+    status_cb cb = h->cb;
+    DWORD_PTR ctx = h->ctx;
+    pthread_mutex_unlock(&h->mu);
+    if (cb && ctx) {
+        /* Win11 delivers INTERNET_STATUS_HANDLE_CREATED on both sync and async sessions,
+         * passing the parent handle as hInternet and the newly created handle in lpvStatusInformation. */
+        void *parent_h = h->parent ? h->parent->self : h->self;
+        async_result r{ (DWORD_PTR)h->self, 0 };
+        tt::AppCall app;
+        cb(parent_h, ctx, 60 /* INTERNET_STATUS_HANDLE_CREATED */, &r, (DWORD)sizeof(void *));
+    }
 }
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
@@ -538,7 +548,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (h->parent && h->parent->kind == K_CONNECT) { r->user = h->parent->user; r->pass = h->parent->pass; }
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
-    tt_http_apply_sec_flags(r, h->sec_flags | (h->flags & 0x00003000u));
+    tt_http_apply_sec_flags(r, h->sec_flags.load(std::memory_order_acquire) | (h->flags & 0x00003000u));
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
     r->share = tt_http_share_global();
@@ -1645,6 +1655,12 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         }
         return ok;
     }
+    if (!reqh && !received && (level & 0xFFFF) == 21 /* HTTP_QUERY_RAW_HEADERS */ && !(level & 0x68000000u)) {
+        if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        return put_string<C>("", buf, len);
+    }
     if (!reqh && !received) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     std::string custom;
     if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
@@ -2138,7 +2154,10 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
     case IQ_H_INVAL: return fail0(ERROR_INVALID_PARAMETER);
     case IQ_REQ_0:
         if (h->kind != K_REQUEST) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
-        if (opt == 31) return dword((h->secure ? 1u | 0x20000000u : 0u) | h->sec_flags);
+        if (opt == 31 || opt == 98) {
+            DWORD base = (h->secure && h->received.load(std::memory_order_acquire)) ? (1u | 0x20000000u) : 0u;
+            return dword(base | h->sec_flags.load(std::memory_order_acquire));
+        }
         return fail0(ERROR_INTERNET_INVALID_OPTION);
     case IQ_REQ_4:
         if (h->kind != K_REQUEST) { *len = 4; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -2186,6 +2205,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto dword_arg = [&](DWORD &v) -> bool {
         if (!buf || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return false; }
+        if (!tt_mem_readable(buf, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         memcpy(&v, buf, sizeof v);
         return true;
     };
@@ -2221,9 +2241,18 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         tt_set_last_error(0);
         return TRUE;
     }
-    if (buf && len >= 4) memcpy(&v, buf, sizeof v);
+    if (buf && len >= 4 && tt_mem_readable(buf, sizeof v)) memcpy(&v, buf, sizeof v);
     switch (opt) {
-    case 31: h->sec_flags = v; break;
+    case 31:
+        if (!dword_arg(v)) return FALSE;
+        h->sec_flags.fetch_or(v & 0x0001F380u, std::memory_order_acq_rel);
+        break;
+    case 99:
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!dword_arg(v)) return FALSE;
+        if (v & ~0x0001F380u) { tt_set_last_error(12011 /* ERROR_INTERNET_OPTION_NOT_SETTABLE */); return FALSE; }
+        h->sec_flags.fetch_or(v, std::memory_order_acq_rel);
+        break;
     case 45: if (buf) {
         DWORD_PTR nc = len >= sizeof(DWORD_PTR) ? *(DWORD_PTR *)buf : v;
         pthread_mutex_lock(&h->mu);
