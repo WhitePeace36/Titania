@@ -514,7 +514,7 @@ static WINAPI HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
 }
 /* v * 10000 as Windows' x87 fmul + fistp computes it (64-bit mantissa, then round half to even), in integers:
  * host long double math would run at the program's x87 precision (53 bits from 0x27F, 24 under Direct3D). */
-HRESULT tt_ole_cy_from_r8(double v, CY_ *out)
+WINAPI HRESULT tt_ole_cy_from_r8(double v, CY_ *out)
 {
     if (!out) return E_INVALIDARG;
     if (!isfinite(v)) return DISP_E_OVERFLOW;
@@ -543,7 +543,7 @@ HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o) { return tt_VarDat
 HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o) { return tt_VarBstrFromDate(v, l, flags, o); }
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o) { return tt_VarBstrFromDec(x, l, 0, o); }
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o) { return tt_VarBstrFromCy(c, l, 0, o); }
-HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }
+WINAPI HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o) { return tt_VarDecFromI8(v, o); }
 HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o) { return tt_VarDecFromCy(c, o); }
 

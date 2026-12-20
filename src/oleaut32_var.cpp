@@ -97,7 +97,8 @@ WINAPI UINT tt_SysStringByteLen(BSTR s);
 WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
 }
 
-HRESULT tt_ole_cy_from_r8(double v, CY_ *out);   /* oleaut32_num.cpp */
+WINAPI HRESULT tt_ole_cy_from_r8(double v, CY_ *out);   /* oleaut32_num.cpp */
+WINAPI HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);   /* oleaut32_num.cpp */
 namespace {
 
 constexpr double DATE_MIN_EXCL = -657435.0;  /* 100-01-01 is -657434.0; -657434.999.. is valid */
@@ -118,25 +119,20 @@ WCHAR get_locale_char(LCID lcid, DWORD lctype, WCHAR fallback)
 bool is_ws(WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' || c == 0x00A0 || c == 0x202F; }
 
 /* Banker's rounding (round half to even) of a finite double */
-double bank_round(double v)
+WINAPI double bank_round(double v)
 {
-    double ip = trunc(v);
-    double fr = v - ip;
-    if (fr > 0.5) return ip + 1.0;
-    if (fr < -0.5) return ip - 1.0;
-    if (fr == 0.5) {
-        double rem = fmod(ip, 2.0);
-        return (rem != 0.0) ? (ip + 1.0) : ip;
-    }
-    if (fr == -0.5) {
-        double rem = fmod(ip, 2.0);
-        return (rem != 0.0) ? (ip - 1.0) : ip;
-    }
-    return ip;
+    if (!(v > -4503599627370496.0 && v < 4503599627370496.0)) return v;
+    int64_t ip = (int64_t)v;
+    double fr = v - (double)ip;
+    if (fr > 0.5) return (double)(ip + 1);
+    if (fr < -0.5) return (double)(ip - 1);
+    if (fr == 0.5) return (ip & 1) ? (double)(ip + 1) : (double)ip;
+    if (fr == -0.5) return (ip & 1) ? (double)(ip - 1) : (ip ? (double)ip : -0.0);
+    return ip ? (double)ip : (v < 0.0 ? -0.0 : (v == 0.0 ? v : 0.0));
 }
 
 /* Safe double -> signed integer [lo, hi] with banker's rounding */
-HRESULT dbl_to_signed(double v, int64_t lo, int64_t hi, int64_t *out)
+WINAPI HRESULT dbl_to_signed(double v, int64_t lo, int64_t hi, int64_t *out)
 {
     if (!isfinite(v)) return DISP_E_OVERFLOW;
     double r = bank_round(v);
@@ -152,7 +148,7 @@ HRESULT dbl_to_signed(double v, int64_t lo, int64_t hi, int64_t *out)
 }
 
 /* Safe double -> unsigned integer [0, hi] with banker's rounding */
-HRESULT dbl_to_unsigned(double v, uint64_t hi, uint64_t *out)
+WINAPI HRESULT dbl_to_unsigned(double v, uint64_t hi, uint64_t *out)
 {
     if (!isfinite(v)) return DISP_E_OVERFLOW;
     double r = bank_round(v);
@@ -381,7 +377,7 @@ HRESULT dec_pack(u192 m, int scale, bool neg, DECIMAL_ *out)
 }
 
 /* Convert DECIMAL_ to scaled integer count of 10^-k units with banker's rounding (signed or unsigned) */
-HRESULT dec_to_u64_scaled(const DECIMAL_ *d, int k, uint64_t *mag_out, bool *neg_out)
+[[gnu::noipa]] WINAPI HRESULT dec_to_u64_scaled(const DECIMAL_ *d, int k, uint64_t *mag_out, bool *neg_out)
 {
     if (!dec_valid(d)) return E_INVALIDARG;
     u192 m = u192::from_dec(*d);
@@ -492,7 +488,7 @@ HRESULT cy_from_u64(uint64_t v, CY_ *out)
     return S_OK;
 }
 
-HRESULT cy_from_r8(double v, CY_ *out) { return tt_ole_cy_from_r8(v, out); }
+WINAPI HRESULT cy_from_r8(double v, CY_ *out) { return tt_ole_cy_from_r8(v, out); }
 
 /* Extract default property (DISPID_VALUE) from IDispatch into VARIANT */
 HRESULT disp_get_default(IDispatch *pdisp, LCID lcid, VARIANT *out)
@@ -605,7 +601,7 @@ HRESULT variant_resolve(const VARIANT *src, ResolvedVar &out, bool deref_byref =
 
 /* ================================================================== VarParseNumFromStr / VarNumFromParseNum */
 
-static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig);
+static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig);
 static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
 {
     if (!pnumprs || !rgbDig) return E_INVALIDARG;
@@ -615,7 +611,7 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((dwFlags & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
+static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
 {
     ULONG inFlags = pnumprs->dwInFlags;
     ULONG outFlags = 0;
@@ -1248,7 +1244,7 @@ static WINAPI HRESULT tt_VarDecRound(const DECIMAL_ *pdecIn, int cDecimals, DECI
     return dec_pack(m, cDecimals, dec_is_neg(pdecIn), pdecResult);
 }
 
-static HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, DECIMAL_ *out)
+static WINAPI HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, DECIMAL_ *out)
 {
     if (!dec_valid(a) || !dec_valid(b) || !out) return E_INVALIDARG;
     /* zero operands take the general path too: Win11 aligns their scale (0.0000 - -1 = 1.0000) and keeps the signs */
@@ -1898,7 +1894,7 @@ static WINAPI HRESULT tt_VarDateFromDec(const DECIMAL_ *v, DATE *o)
 static WINAPI HRESULT tt_VarDateFromDisp(IDispatch *d, LCID lcid, DATE *o) { return var_from_disp_impl<VT_DATE>(d, lcid, 0, o); }
 
 /* --- VarDecFrom* (8; Str/Cy/I4/I8/UI8/R4/R8 in oleaut32_num.cpp) --- */
-static HRESULT dec_from_i64_helper(int64_t v, DECIMAL_ *o)
+static WINAPI HRESULT dec_from_i64_helper(int64_t v, DECIMAL_ *o)
 {
     if (!o) return E_INVALIDARG;
     o->wReserved = 0; o->scale = 0;
@@ -1907,7 +1903,7 @@ static HRESULT dec_from_i64_helper(int64_t v, DECIMAL_ *o)
     o->Lo64 = v < 0 ? (0ull - (uint64_t)v) : (uint64_t)v;
     return S_OK;
 }
-static HRESULT dec_from_u64_helper(uint64_t v, DECIMAL_ *o)
+static WINAPI HRESULT dec_from_u64_helper(uint64_t v, DECIMAL_ *o)
 {
     if (!o) return E_INVALIDARG;
     o->wReserved = 0; o->scale = 0; o->sign = 0; o->Hi32 = 0; o->Lo64 = v;
@@ -1922,8 +1918,7 @@ static WINAPI HRESULT tt_VarDecFromUI4(ULONG v, DECIMAL_ *o) { return dec_from_u
 static WINAPI HRESULT tt_VarDecFromBool(VARIANT_BOOL v, DECIMAL_ *o) { return dec_from_i64_helper(v ? -1 : 0, o); }
 static WINAPI HRESULT tt_VarDecFromDate(DATE v, DECIMAL_ *o)
 {
-    auto vdr8 = oa_api<HRESULT (WINAPI *)(double, DECIMAL_ *)>("oleaut32", "VarDecFromR8");
-    return vdr8 ? vdr8(v, o) : E_FAIL;
+    return tt_ole_dec_from_r8(v, o);
 }
 static WINAPI HRESULT tt_VarDecFromDisp(IDispatch *d, LCID lcid, DECIMAL_ *o) { return var_from_disp_impl<VT_DECIMAL>(d, lcid, 0, o); }
 
@@ -3083,7 +3078,7 @@ static WINAPI HRESULT tt_VarNot(VARIANT *pvarIn, VARIANT *pvarResult)
 
 enum BitOp { BIT_AND, BIT_OR, BIT_XOR, BIT_EQV, BIT_IMP };
 
-static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarResult, BitOp op)
+static WINAPI HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarResult, BitOp op)
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     ResolvedVar rl, rr;

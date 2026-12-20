@@ -1381,8 +1381,11 @@ static ustr collapse_dotdot(const ustr &p)
 static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!path) return MK_E_SYNTAX;
+    size_t plen = 0;
+    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_POINTER;
     FileMoniker *m = new (std::nothrow) FileMoniker();
     if (!m) return E_OUTOFMEMORY;
     ustr p = wz(path);
@@ -1396,8 +1399,12 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
 static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!item) return E_INVALIDARG;
+    size_t ilen = 0, dlen = 0;
+    if (!tt_safe_cwcsnlen(item, 32768, &ilen)) return E_POINTER;
+    if (delim && !tt_safe_cwcsnlen(delim, 32768, &dlen)) return E_POINTER;
     ItemMoniker *m = new (std::nothrow) ItemMoniker();
     if (!m) return E_OUTOFMEMORY;
     m->delim = wz(delim); m->item = wz(item);
@@ -1409,6 +1416,7 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
 static WINAPI HRESULT tt_CreateAntiMoniker(IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     return anti_create(1, out);
 }
 
@@ -1565,6 +1573,9 @@ public:
 static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (obj && !tt_mem_readable(obj, sizeof(void *))) return E_POINTER;
     *out = new (std::nothrow) PointerMoniker(obj);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -1581,7 +1592,10 @@ TT_COM_CLASS(pointer_moniker, CLSID_PointerMoniker, make_pointer_moniker)
 static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    if (first && !tt_mem_readable(first, sizeof(void *))) return E_POINTER;
+    if (rest && !tt_mem_readable(rest, sizeof(void *))) return E_POINTER;
     if (!first && !rest) return S_OK;
     if (!first || !rest) { *out = first ? first : rest; (*out)->AddRef(); return S_OK; }
     return make_composite(first, rest, out);
@@ -1590,8 +1604,10 @@ static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest,
 static WINAPI HRESULT tt_BindMoniker(IMoniker *mk, DWORD opt, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!mk || !iid || opt) return E_INVALIDARG;
+    if (!tt_mem_readable(mk, sizeof(void *)) || !tt_mem_readable(iid, sizeof(*iid))) return E_POINTER;
     IBindCtx *bc = nullptr;
     HRESULT hr = api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
     if (hr < 0) return hr;
@@ -1604,8 +1620,11 @@ static WINAPI HRESULT tt_BindMoniker(IMoniker *mk, DWORD opt, const GUID *iid, v
 static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
 {
     if (!clsid) return E_INVALIDARG;
+    if (!tt_mem_writable(clsid, sizeof(*clsid))) return E_POINTER;
     *clsid = CLSID_NULL_;
     if (!path) return E_INVALIDARG;
+    size_t plen = 0;
+    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_POINTER;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     if (api<gfa_t>("kernel32", "GetFileAttributesW")(path) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
     typedef HRESULT (WINAPI *isf_t)(const WCHAR *);
@@ -1642,7 +1661,12 @@ HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMonike
  * otherwise a file path with optional "!item" parts. */
 static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULONG *eaten, IMoniker **out)
 {
-    if (!bc || !name || !name[0] || !eaten || !out) return E_INVALIDARG;   /* the outputs stay as they are */
+    if (!bc || !name || !eaten || !out) return E_INVALIDARG;   /* the outputs stay as they are */
+    if (!tt_mem_readable(bc, sizeof(void *)) || !tt_mem_writable(eaten, sizeof(*eaten)) || !tt_mem_writable(out, sizeof(*out)))
+        return E_POINTER;
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 1u << 22, &nlen)) return E_POINTER;
+    if (!nlen) return E_INVALIDARG;
     *out = nullptr; *eaten = 0;
     ustr s = wz(name);
     if (s.size() > 6 && s[5] == u':' && (s[0] | 32) == u'c' && (s[1] | 32) == u'l' && (s[2] | 32) == u's' && (s[3] | 32) == u'i' && (s[4] | 32) == u'd')

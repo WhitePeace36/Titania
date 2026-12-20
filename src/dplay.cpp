@@ -19,7 +19,9 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/str_conv.h"
 #include "com.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -165,54 +167,23 @@ static std::string to_lower_ascii(const std::string &s) { return tt_ascii_lower_
 
 static bool read_safe_wstr(const WCHAR *ws, size_t max_chars, std::string &out)
 {
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, max_chars, &len)) return false;
-    out.clear();
-    out.reserve(len);
-    for (size_t i = 0; i < len; i++) {
-        uint16_t ch = ws[i];
-        if (ch < 0x80) out.push_back((char)ch);
-        else if (ch < 0x800) {
-            out.push_back((char)(0xC0 | (ch >> 6)));
-            out.push_back((char)(0x80 | (ch & 0x3F)));
-        } else {
-            out.push_back((char)(0xE0 | (ch >> 12)));
-            out.push_back((char)(0x80 | ((ch >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (ch & 0x3F)));
-        }
-    }
+    std::u16string u16;
+    if (!tt_read_guest_wstr(ws, u16, max_chars)) return false;
+    out = tt_u16_to_utf8(u16);
     return true;
 }
 
 static bool read_safe_astr(const char *s, size_t max_chars, std::string &out)
 {
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &len)) return false;
-    out.assign(s, len);
-    return true;
+    return tt_read_guest_astr(s, out, max_chars);
 }
 
 static std::vector<WCHAR> utf8_to_wvec(const std::string &s)
 {
-    std::vector<WCHAR> out;
-    out.reserve(s.size() + 1);
-    for (size_t i = 0; i < s.size();) {
-        uint8_t c = (uint8_t)s[i];
-        if (c < 0x80) { out.push_back(c); i++; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-            out.push_back((WCHAR)(((c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F)));
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            out.push_back((WCHAR)(((c & 0x0F) << 12) | (((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F)));
-            i += 3;
-        } else {
-            out.push_back('?');
-            i++;
-        }
-    }
-    out.push_back(0);
+    std::u16string u16 = tt_utf8_to_u16(s);
+    std::vector<WCHAR> out(u16.size() + 1);
+    if (!u16.empty()) memcpy(out.data(), u16.data(), u16.size() * sizeof(WCHAR));
+    out[u16.size()] = 0;
     return out;
 }
 
@@ -359,14 +330,11 @@ static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
             memcpy(&g, c.data.data(), sizeof(GUID));
             url += url_escape(tt_guid_format_a(g, true, true));
         } else if (c.type == DPNA_DATATYPE_STRING_ && c.data.size() >= 2) {
-            std::string s;
             size_t wc = c.data.size() / 2;
             const WCHAR *wp = (const WCHAR *)c.data.data();
-            for (size_t i = 0; i < wc && wp[i]; i++) {
-                if (wp[i] < 0x80) s.push_back((char)wp[i]);
-                else s.push_back('?');
-            }
-            url += url_escape(s);
+            size_t n = 0;
+            while (n < wc && wp[n]) n++;
+            url += url_escape(tt_u16_to_utf8(wp, n));
         } else {
             std::string raw((const char *)c.data.data(), c.data.size());
             url += url_escape(raw);

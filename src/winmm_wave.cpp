@@ -151,6 +151,7 @@ struct wave_out {
     WFX_EXT wfx{};
     DWORD cb_type = 0;
     DWORD_PTR cb = 0, inst = 0;
+    pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<WAVEHDR_ *> queue;            /* written, not yet completed (WHDR_INQUEUE) */
@@ -700,8 +701,13 @@ static WINAPI MMRESULT tt_waveOutPause(HANDLE h)
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    tt::ScopedLock l(w->lock);
-    if (!w->paused) { w->paused = true; w->client->Stop(); }
+    tt::ScopedLock cl_guard(w->ctrl_lock);
+    IAudioClient_ *cl = nullptr;
+    {
+        tt::ScopedLock l(w->lock);
+        if (!w->paused) { w->paused = true; cl = w->client; }
+    }
+    if (cl) cl->Stop();
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
@@ -709,8 +715,13 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    tt::ScopedLock l(w->lock);
-    if (w->paused) { w->paused = false; w->client->Start(); }
+    tt::ScopedLock cl_guard(w->ctrl_lock);
+    IAudioClient_ *cl = nullptr;
+    {
+        tt::ScopedLock l(w->lock);
+        if (w->paused) { w->paused = false; cl = w->client; }
+    }
+    if (cl) cl->Start();
     return MMSYSERR_NOERROR;
 }
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
@@ -723,15 +734,23 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         wave_out *w = u.get();
         if (!w) return MMSYSERR_INVALHANDLE;
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock l(w->lock);
-        w->client->Stop();
-        w->client->Reset();
-        for (auto *hd : w->queue) { __atomic_store_n(&hd->dwFlags, (hd->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE, __ATOMIC_RELEASE); done.push_back(hd); }
-        w->queue.clear(); w->pending.clear();
-        w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->loop_start = (size_t)-1; w->break_loop = false;
-        w->dec_pos = w->dec_frames = 0;
-        w->paused = false;
-        w->client->Start();
+        tt::ScopedLock cl_guard(w->ctrl_lock);
+        IAudioClient_ *cl = nullptr;
+        {
+            tt::ScopedLock l(w->lock);
+            w->paused = true;
+            cl = w->client;
+        }
+        if (cl) { cl->Stop(); cl->Reset(); }
+        {
+            tt::ScopedLock l(w->lock);
+            for (auto *hd : w->queue) { __atomic_store_n(&hd->dwFlags, (hd->dwFlags & ~WHDR_INQUEUE) | WHDR_DONE, __ATOMIC_RELEASE); done.push_back(hd); }
+            w->queue.clear(); w->pending.clear();
+            w->cur = 0; w->cur_off = 0; w->copied_bytes = 0; w->loop_start = (size_t)-1; w->break_loop = false;
+            w->dec_pos = w->dec_frames = 0;
+            w->paused = false;
+        }
+        if (cl) cl->Start();
     }
     for (auto *hd : done) fire_cb(cb, WOM_DONE, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
@@ -872,6 +891,7 @@ struct wave_in {
     WFX_EXT wfx{};
     DWORD cb_type = 0;
     DWORD_PTR cb = 0, inst = 0;
+    pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     std::deque<WAVEHDR_ *> queue;  /* added, not yet returned (WHDR_INQUEUE), filled in order */
@@ -1210,8 +1230,13 @@ static WINAPI MMRESULT tt_waveInStart(HANDLE h)
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    tt::ScopedLock l(w->lock);
-    if (!w->started) { w->started = true; w->client->Start(); }
+    tt::ScopedLock cl_guard(w->ctrl_lock);
+    IAudioClient_ *cl = nullptr;
+    {
+        tt::ScopedLock l(w->lock);
+        if (!w->started) { w->started = true; cl = w->client; }
+    }
+    if (cl) cl->Start();
     return MMSYSERR_NOERROR;
 }
 /* stops recording; the header being filled is returned with what it holds, empty ones stay queued */
@@ -1224,13 +1249,18 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
         wave_in *w = u.get();
         if (!w) return MMSYSERR_INVALHANDLE;
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock l(w->lock);
-        if (w->started) {
-            in_pump(w, done);
-            w->started = false;
-            w->client->Stop();
+        tt::ScopedLock cl_guard(w->ctrl_lock);
+        IAudioClient_ *cl = nullptr;
+        {
+            tt::ScopedLock l(w->lock);
+            if (w->started) {
+                in_pump(w, done);
+                w->started = false;
+                cl = w->client;
+            }
+            if (!w->queue.empty() && w->queue.front()->dwBytesRecorded) { WAVEHDR_ *f = w->queue.front(); w->queue.pop_front(); in_complete(f, done); }
         }
-        if (!w->queue.empty() && w->queue.front()->dwBytesRecorded) { WAVEHDR_ *f = w->queue.front(); w->queue.pop_front(); in_complete(f, done); }
+        if (cl) cl->Stop();
     }
     for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
@@ -1245,12 +1275,21 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
         wave_in *w = u.get();
         if (!w) return MMSYSERR_INVALHANDLE;
         cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
-        tt::ScopedLock l(w->lock);
-        if (w->started) { in_pump(w, done); w->started = false; w->client->Stop(); }
-        w->client->Reset();
-        for (auto *hd : w->queue) in_complete(hd, done);
-        w->queue.clear();
-        w->bytes = 0;
+        tt::ScopedLock cl_guard(w->ctrl_lock);
+        IAudioClient_ *cl = nullptr;
+        bool need_stop = false;
+        {
+            tt::ScopedLock l(w->lock);
+            if (w->started) { in_pump(w, done); w->started = false; need_stop = true; }
+            cl = w->client;
+            for (auto *hd : w->queue) in_complete(hd, done);
+            w->queue.clear();
+            w->bytes = 0;
+        }
+        if (cl) {
+            if (need_stop) cl->Stop();
+            cl->Reset();
+        }
     }
     for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;

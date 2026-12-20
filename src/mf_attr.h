@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <vector>
 
+extern "C" WINAPI HRESULT tt_mf_attr_lock(pthread_mutex_t *m);
+extern "C" WINAPI HRESULT tt_mf_attr_unlock(pthread_mutex_t *m);
+
 namespace tt_mfattr {
 inline void *co_alloc(size_t n) { return tt_heap_alloc(n, false); }
 inline bool guid_eq(const GUID &a, const GUID &b) { return tt_guid_eq(a, b); }
@@ -370,8 +373,8 @@ public:
         }
         return set(k, v);
     }
-    HRESULT WINAPI LockStore() override { pthread_mutex_lock(&lock_); return S_OK; }
-    HRESULT WINAPI UnlockStore() override { pthread_mutex_unlock(&lock_); return S_OK; }
+    HRESULT WINAPI LockStore() override { return tt_mf_attr_lock(&lock_); }
+    HRESULT WINAPI UnlockStore() override { return tt_mf_attr_unlock(&lock_); }
     HRESULT WINAPI GetCount(UINT *count) override { if (!count) return E_POINTER; tt::ScopedLock l(lock_); *count = (UINT)items_.size(); return S_OK; }
     HRESULT WINAPI GetItemByIndex(UINT index, GUID *key, PROPVARIANT *value) override
     {

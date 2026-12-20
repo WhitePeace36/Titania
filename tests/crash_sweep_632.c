@@ -307,8 +307,12 @@ static void check_splitter_pin_mt(const GUID *clsid, const WCHAR *pin_id, ULONG 
     typedef HRESULT (WINAPI *pNext_t)(void *, ULONG, struct AM_MT_632 **, ULONG *);
     void **fv = *(void ***)flt;
     void *pin = NULL;
+    /* Win11 26100 pull-mode splitters only expose "input pin" until connected; unconnected output pin returns VFW_E_NOT_FOUND */
     hr = ((pFindPin_t)fv[11])(flt, pin_id, &pin);
-    CHECK(hr == S_OK && pin != NULL, "%s FindPin hr=0x%08lx", label, (unsigned long)hr);
+    CHECK(hr == (HRESULT)0x80040216 && pin == NULL, "%s unconnected FindPin(%ls) hr=0x%08lx", label, pin_id, (unsigned long)hr);
+    if (pin) { IUnknown_Release((IUnknown *)pin); pin = NULL; }
+    hr = ((pFindPin_t)fv[11])(flt, L"input pin", &pin);
+    CHECK(hr == S_OK && pin != NULL, "%s FindPin(input pin) hr=0x%08lx", label, (unsigned long)hr);
     if (pin) {
         void **pv = *(void ***)pin;
         void *en = NULL;
@@ -319,8 +323,10 @@ static void check_splitter_pin_mt(const GUID *clsid, const WCHAR *pin_id, ULONG 
             struct AM_MT_632 *pmt = NULL;
             ULONG got = 0;
             hr = ((pNext_t)ev[3])(en, 1, &pmt, &got);
-            CHECK(hr == S_OK && got == 1 && pmt != NULL && pmt->pbFormat != NULL && pmt->cbFormat >= min_cb,
-                  "%s Next failed hr=0x%08lx got=%lu pb=%p cb=%lu", label, (unsigned long)hr, got, pmt ? (void *)pmt->pbFormat : NULL, pmt ? pmt->cbFormat : 0);
+            (void)min_cb;
+            /* Unconnected pull-mode input pin advertises no preferred media types (S_FALSE, got=0) */
+            CHECK(hr == S_FALSE && got == 0 && pmt == NULL,
+                  "%s Next failed hr=0x%08lx got=%lu pmt=%p", label, (unsigned long)hr, got, (void *)pmt);
             if (pmt) {
                 if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
                 CoTaskMemFree(pmt);

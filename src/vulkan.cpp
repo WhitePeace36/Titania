@@ -1122,7 +1122,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhys
 static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, uint32_t *n, VkExtensionProperties *out, bool add_win32)
 {
     uint32_t k = 0;
-    VkExtensionProperties *res = ((VkExtensionProperties*)malloc(sizeof *res * (total + 12)));
+    if (total > (1u << 20)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkExtensionProperties *res = ((VkExtensionProperties*)malloc(sizeof *res * ((size_t)total + 12)));
     if (!res) return VK_ERROR_OUT_OF_HOST_MEMORY;
     bool had_wayland = false;
     bool had_ext_mem_caps = false, has_nv_ext_mem_caps = false;
@@ -1186,7 +1187,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceExtensionProperties(
     uint32_t total = 0;
     VkResult r = fn(NULL, &total, NULL);
     if (r != VK_SUCCESS) return r;
-    VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
+    VkExtensionProperties *all = ((VkExtensionProperties*)calloc((size_t)total + 1, sizeof *all));
     if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = fn(NULL, &total, all);   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
     if (r < 0) { free(all); return r; }
@@ -1201,7 +1202,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(Vk
     uint32_t total = 0;
     VkResult r = fn(pd, NULL, &total, NULL);
     if (r != VK_SUCCESS) return r;
-    VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
+    VkExtensionProperties *all = ((VkExtensionProperties*)calloc((size_t)total + 1, sizeof *all));
     if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
     r = fn(pd, NULL, &total, all);   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
     if (r < 0) { free(all); return r; }
@@ -1254,15 +1255,17 @@ static __attribute__((noinline)) void vk_log_exts(const char *what, VkResult r, 
 static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
 {
     (void)a;
+    if (!ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
     if (ci->enabledLayerCount) {
         TT_TRACE("vkCreateInstance: explicit layers not supported (%u requested) -> VK_ERROR_LAYER_NOT_PRESENT\n", ci->enabledLayerCount);
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
+    if (ci->enabledExtensionCount > (1u << 20)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     bool wayland = tt_wl_available();
     VkInstanceCreateInfo c = *ci;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
-    const char **exts = ((const char**)calloc(ci->enabledExtensionCount + 2, sizeof(char *)));
+    const char **exts = ((const char**)calloc((size_t)ci->enabledExtensionCount + 2, sizeof(char *)));
     if (!exts) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t n = 0;
     bool need_surface = false;
@@ -1687,8 +1690,8 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
 {
     *want_mem = *want_nv_mem = *want_sem = *want_fence = false;
     exts->clear();
-    if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames) return;
-    exts->reserve(ci->enabledExtensionCount + 3);
+    if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames || ci->enabledExtensionCount > (1u << 20)) return;
+    exts->reserve((size_t)ci->enabledExtensionCount + 3);
     auto push_unique = [&](const char *name) {
         for (const char *e : *exts) if (!strcmp(e, name)) return;
         exts->push_back(name);
@@ -3217,7 +3220,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSe
     PFN_vkWaitSemaphores fn = __atomic_load_n(&tt_real_vkWaitSemaphores, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!tt_debug, 1)) return fn(d, wi, timeout);
     VkResult r = fn(d, wi, timeout);
-    if (tt_debug > 2 || r != VK_SUCCESS)
+    if (__builtin_expect(tt_debug > 2 || r != VK_SUCCESS, 0))
         tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;
@@ -3402,7 +3405,8 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     }
     if (r == VK_SUCCESS && wls) {
         tt_window *w = tt_window_get(hwnd);
-        if (w && w->wl) tt_wl_vulkan_set_opaque(w->wl, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        if (ww) tt_wl_vulkan_set_opaque(ww, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     }
     if (__builtin_expect(tt_debug, 0)) {   /* a recreation loop shows as a stream of these: the extent against the window's client size and state */
         tt_window *w = tt_window_get(hwnd);
@@ -3486,7 +3490,8 @@ static __attribute__((noinline)) void wsi_presenting(const VkPresentInfoKHR *pi)
         HWND hwnd = NULL; void *wls = NULL;
         for (auto &c : wsi_chains) if (c.sc == scs[i]) { hwnd = c.hwnd; wls = c.wls; break; }
         tt_window *w = wls ? tt_window_get(hwnd) : NULL;
-        if (w && w->wl) tt_wl_vulkan_presented(w->wl, wls);
+        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        if (ww) tt_wl_vulkan_presented(ww, wls);
     }
     if (n == 1) __atomic_store_n(&wsi_top_sc, scs[0], __ATOMIC_RELAXED);
 }
@@ -4587,7 +4592,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
                 VkResult ir = VK_ERROR_DEVICE_LOST;
                 if (r->d->import_semaphore_fd) { vk_nosuspend ns; ir = r->d->import_semaphore_fd(dev, &si); }
-                if (ir || tt_debug > 1) {
+                if (__builtin_expect(ir || tt_debug > 1, 0)) {
                     extern bool tt_trace_budget(unsigned *n, const char *what);
                     static unsigned acq_sem_n;
                     if (ir || tt_trace_budget(&acq_sem_n, "remote swapchain acquire"))
@@ -4604,7 +4609,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                 VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 };
                 VkResult ir = VK_ERROR_DEVICE_LOST;
                 if (r->d->import_fence_fd) { vk_nosuspend ns; ir = r->d->import_fence_fd(dev, &fi); }
-                if (ir || tt_debug > 1) {
+                if (__builtin_expect(ir || tt_debug > 1, 0)) {
                     extern bool tt_trace_budget(unsigned *n, const char *what);
                     static unsigned acq_fence_n;
                     if (ir || tt_trace_budget(&acq_fence_n, "remote swapchain acquire fence"))
@@ -4639,7 +4644,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             }
             asked = spent;
         }
-        if (tt_debug > 1) {
+        if (__builtin_expect(tt_debug > 1, 0)) {
             extern bool tt_trace_budget(unsigned *n, const char *what);
             static unsigned acq_wait_n;
             if (tt_trace_budget(&acq_wait_n, "remote swapchain acquire wait"))
@@ -4864,7 +4869,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                     if (m.id < r->images.size()) r->images[m.id].point = m.point;
                 }
             }
-            if (tt_debug > 1) {
+            if (__builtin_expect(tt_debug > 1, 0)) {
                 extern bool tt_trace_budget(unsigned *n, const char *what);
                 static unsigned pres_n;
                 if (tt_trace_budget(&pres_n, "remote swapchain present"))
@@ -4979,8 +4984,9 @@ static uint64_t rswap_refresh_ns(rswap *r)
     int mon = 0;
     if (r->hwnd) {
         tt_window *w = tt_window_get(r->hwnd);
-        if (w && w->wl) {
-            int m = tt_wl_window_monitor(w->wl);
+        tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+        if (ww) {
+            int m = tt_wl_window_monitor(ww);
             if (m >= 0) mon = m;
         }
     }
@@ -5076,7 +5082,8 @@ static VkResult wsi_local_wait_present(VkDevice dev, VkSwapchainKHR s, uint64_t 
         if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return -1;
         tt_window *w = tt_window_get(hwnd);
         if (!w) return -1;
-        return (w->wl && tt_wl_shown_state(w->wl) == 0) ? 1 : 0;
+        tt_wl_window *ww = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
+        return (ww && tt_wl_shown_state(ww) == 0) ? 1 : 0;
     };
     int st = check_win();
     if (st < 0) return VK_ERROR_SURFACE_LOST_KHR;

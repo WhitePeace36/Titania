@@ -456,6 +456,8 @@ struct W32 {
     LONG (WINAPI *ChangeDisplaySettingsExW)(const WCHAR *, DEVMODEW_ *, HWND, DWORD, void *);
     BOOL (WINAPI *EnumDisplaySettingsW)(const WCHAR *, DWORD, DEVMODEW_ *);
     HGDIOBJ (WINAPI *CreateDIBSection)(HDC, const BMI *, UINT, void **, HANDLE, DWORD);
+    NTSTATUS (WINAPI *D3DKMTCreateDCFromMemory)(void *);
+    NTSTATUS (WINAPI *D3DKMTDestroyDCFromMemory)(const void *);
     HDC (WINAPI *CreateCompatibleDC)(HDC);
     HGDIOBJ (WINAPI *SelectObject)(HDC, HGDIOBJ);
     BOOL (WINAPI *DeleteDC)(HDC);
@@ -467,6 +469,7 @@ struct W32 {
     BOOL (WINAPI *SetEvent)(HANDLE);
     DWORD (WINAPI *WaitForSingleObject)(HANDLE, DWORD);
     BOOL (WINAPI *CloseHandle)(HANDLE);
+    void *(WINAPI *VirtualAlloc)(void *, SIZE_T, DWORD, DWORD);
     SIZE_T (WINAPI *VirtualQuery)(const void *, void *, SIZE_T);
 };
 W32 w32;
@@ -484,13 +487,45 @@ void w32_load()
     U(SetWindowPos); U(SetForegroundWindow); U(GetForegroundWindow); U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow);
     w32.DefWindowProcW = tt_builtin_lookup("user32", "DefWindowProcW");
     U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
-    G(CreateDIBSection); G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
+    G(CreateDIBSection); G(D3DKMTCreateDCFromMemory); G(D3DKMTDestroyDCFromMemory);
+    G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
     G(GdiEntry13);
-    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualQuery); K(GetCurrentThreadId);
+    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualAlloc); K(VirtualQuery); K(GetCurrentThreadId);
 #undef U
 #undef G
 #undef K
     __atomic_store_n(&done, true, __ATOMIC_RELEASE);
+}
+
+/* Real Windows ddraw.dll keeps COM vtables in writable .data; copy each class vtable once into a PAGE_READWRITE page. */
+void patch_rw_vtbl(void *obj, size_t nslots)
+{
+    w32_load();
+    if (!w32.VirtualAlloc) return;
+    void *ro = *(void **)obj;
+    if (!ro) return;
+    static pthread_mutex_t vt_lock = PTHREAD_MUTEX_INITIALIZER;
+    static void **page = nullptr;
+    static size_t used = 0;
+    struct Entry { void *ro, *rw; };
+    static Entry map[16];
+    static int nmap = 0;
+    tt::ScopedLock l(vt_lock);
+    for (int i = 0; i < nmap; i++) {
+        if (map[i].ro == ro) { *(void **)obj = map[i].rw; return; }
+    }
+    if (!page) {
+        page = (void **)w32.VirtualAlloc(nullptr, 4096, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+        if (!page) return;
+    }
+    size_t need = nslots + 2;
+    if (used + need > 4096 / sizeof(void *) || nmap >= 16) return;
+    void **dst = page + used + 2;
+    page[used] = nullptr; page[used + 1] = nullptr;
+    memcpy(dst, ro, nslots * sizeof(void *));
+    used += need;
+    map[nmap++] = { ro, dst };
+    *(void **)obj = dst;
 }
 
 bool dd_code_ptr_ok(const void *p)
@@ -647,21 +682,42 @@ struct Palette;
 struct Clipper;
 void dd_internal_release(DirectDraw *d);
 
-/* surface memory: a DIB section (GDI formats) or plain memory; shared by DuplicateSurface, rotated by Flip */
+/* surface memory: plain memory wrapped on demand via D3DKMTCreateDCFromMemory (or DIB section fallback);
+ * shared by DuplicateSurface, rotated by Flip */
+struct KmtCreateDc { void *pMemory; UINT Format, Width, Height, Pitch; HDC hDeviceDc; const uint8_t *pColorTable; HDC hDc; HGDIOBJ hBitmap; };
+struct KmtDestroyDc { HDC hDc; HGDIOBJ hBitmap; };
 struct Storage {
     LONG refs = 1;
     uint8_t *bits = nullptr;
     LONG pitch = 0;
     size_t size = 0;
     HGDIOBJ bmp = nullptr;
-    uint8_t *dib_bits = nullptr;   /* non-null when bmp is a shadow DIB separate from bits (odd-pitch or client_mem) */
+    uint8_t *dib_bits = nullptr;   /* non-null when bmp is a shadow DIB separate from bits (fallback path) */
     LONG dib_pitch = 0;
     DWORD dib_h = 0;
     HDC dc = nullptr;
     HGDIOBJ old_bmp = nullptr;
     unsigned pal_applied = 0;      /* palette version the DIB's colour table has (8-bit) */
     bool client = false;           /* SetSurfaceDesc's memory: not ours to free */
+    bool kmt = false;              /* dc+bmp created via D3DKMTCreateDCFromMemory directly over bits */
 };
+UINT kmt_format_for(const Fmt &f)
+{
+    if (f.kind == K_PAL8) return 41; /* D3DDDIFMT_P8 */
+    if (f.kind != K_RGB) return 0;
+    DWORD r = f.masks[0], g = f.masks[1], b = f.masks[2], a = f.masks[3];
+    if (f.bpp == 24 && r == 0xFF0000u && g == 0xFF00u && b == 0xFFu) return 20;
+    if (f.bpp == 32) {
+        if (r == 0x000000FFu && g == 0x0000FF00u && b == 0x00FF0000u) return a ? 32 : 33;
+        return a ? 21 : 22;   /* Win11 GetDC wraps 32-bit RGB (X8R8G8B8, A8R8G8B8, A2R10G10B10) as BI_RGB KMT */
+    }
+    if (f.bpp == 16) {
+        if (r == 0xF800u && g == 0x07E0u && b == 0x001Fu) return 23;
+        if (r == 0x7C00u && g == 0x03E0u && b == 0x001Fu) return a ? 25 : 24;
+        if (r == 0x0F00u && g == 0x00F0u && b == 0x000Fu) return a ? 26 : 30;
+    }
+    return 0;
+}
 HGDIOBJ make_dib(const Fmt &f, DWORD w, DWORD h, void **out_bits)
 {
     w32_load();
@@ -683,7 +739,7 @@ Storage *storage_new(const Fmt &f, DWORD w, DWORD h, bool align8 = false)
     LONG base_pitch = fmt_pitch(f, w);
     s->pitch = (f.kind != K_BLOCK && align8) ? ((base_pitch + 7) & ~7L) : base_pitch;
     s->size = (size_t)s->pitch * fmt_rows(f, h);
-    if (f.dib && s->pitch == base_pitch) {
+    if (f.dib && !kmt_format_for(f) && s->pitch == base_pitch) {
         void *bits = nullptr;
         s->bmp = make_dib(f, w, h, &bits);
         if (!s->bmp || !bits) { delete s; return nullptr; }
@@ -697,9 +753,16 @@ Storage *storage_new(const Fmt &f, DWORD w, DWORD h, bool align8 = false)
 void storage_release(Storage *s)
 {
     if (!s || --s->refs > 0) return;
-    if (s->dc) { w32.SelectObject(s->dc, s->old_bmp); w32.DeleteDC(s->dc); }
-    if (s->bmp) w32.DeleteObject(s->bmp);
-    if ((!s->bmp || s->dib_bits) && !s->client) free(s->bits);
+    if (s->kmt) {
+        if (s->dc && s->bmp && w32.D3DKMTDestroyDCFromMemory) {
+            KmtDestroyDc kd = { s->dc, s->bmp };
+            w32.D3DKMTDestroyDCFromMemory(&kd);
+        }
+    } else {
+        if (s->dc) { w32.SelectObject(s->dc, s->old_bmp); w32.DeleteDC(s->dc); }
+        if (s->bmp) w32.DeleteObject(s->bmp);
+    }
+    if ((!s->bmp || s->dib_bits || s->kmt) && !s->client) free(s->bits);
     delete s;
 }
 HDC storage_dc(Storage *s)
@@ -1248,6 +1311,28 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     if (w32.SetWindowPos) w32.SetWindowPos(h, nullptr, 0, 0, (int)dw, (int)dh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
                     deliver_or_drain_display_change(h, true, dw, dh, dbpp);
                 }
+            } else if (!((wp >> 16) & 0xFFFF)) {
+                /* Window activated (not minimized): restore fullscreen rect if resized while exclusive */
+                bool do_resize = false;
+                DWORD sw = 0, sh = 0, sbpp = 32;
+                {
+                    Guard g;
+                    SubclassEntry *e = find_subclass_locked(h);
+                    if (e && e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE) && !e->in_focus_change) {
+                        current_mode(e->dd, &sw, &sh, &sbpp);
+                        RECT cur = {};
+                        if (sw && sh && (!w32.GetWindowRect || !w32.GetWindowRect(h, &cur) ||
+                                         cur.left != 0 || cur.top != 0 || cur.right != (LONG)sw || cur.bottom != (LONG)sh)) {
+                            e->in_focus_change = true;
+                            do_resize = true;
+                        }
+                    }
+                }
+                if (do_resize) {
+                    if (w32.SetWindowPos) w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
+                }
             }
         }
         return res;
@@ -1605,11 +1690,28 @@ HWND present_window(DirectDraw *d, RECT *client)
     *client = { o.x, o.y, o.x + c.right, o.y + c.bottom };
     return w;
 }
-/* ensure a DIB section exists for s and reflects s->st->bits (handles odd-pitch / client_mem shadow DIBs) */
+/* ensure a GDI DC+bitmap exists for s and reflects s->st->bits (D3DKMTCreateDCFromMemory directly over bits, or shadow DIB fallback) */
 bool ensure_dib_synced(Surface *s)
 {
     if (!s->st->bmp) {
         if (!s->fmt.dib) return false;
+        w32_load();
+        UINT kfmt = kmt_format_for(s->fmt);
+        if (kfmt && w32.D3DKMTCreateDCFromMemory && w32.CreateCompatibleDC && s->st->bits &&
+            s->st->pitch >= fmt_pitch(s->fmt, s->desc.dwWidth)) {
+            HDC ref = w32.CreateCompatibleDC(nullptr);
+            if (ref) {
+                KmtCreateDc kd = { s->st->bits, kfmt, s->desc.dwWidth, s->desc.dwHeight, (UINT)s->st->pitch, ref, nullptr, nullptr, nullptr };
+                NTSTATUS st = w32.D3DKMTCreateDCFromMemory(&kd);
+                w32.DeleteDC(ref);
+                if (st == 0 && kd.hDc && kd.hBitmap) {
+                    s->st->dc = kd.hDc;
+                    s->st->bmp = kd.hBitmap;
+                    s->st->kmt = true;
+                    return true;
+                }
+            }
+        }
         void *dbits = nullptr;
         HGDIOBJ bmp = make_dib(s->fmt, s->desc.dwWidth, s->desc.dwHeight, &dbits);
         if (!bmp || !dbits) return false;
@@ -1983,10 +2085,11 @@ void surface_destroy(Surface *root, std::vector<std::pair<Surface *, int>> &out_
 Surface *surface_new(DirectDraw *d, int ver)
 {
     Surface *s = new Surface();
-    for (int i = 0; i < 5; i++) { s->ifs[i].s = s; s->ifs[i].ver = VERS[i]; }
-    s->ex_inner_ifs[0].s = s; s->ex_inner_ifs[0].ver = 1;
-    s->ex_inner_ifs[1].s = s; s->ex_inner_ifs[1].ver = 4;
+    for (int i = 0; i < 5; i++) { s->ifs[i].s = s; s->ifs[i].ver = VERS[i]; patch_rw_vtbl(&s->ifs[i], 49); }
+    s->ex_inner_ifs[0].s = s; s->ex_inner_ifs[0].ver = 1; patch_rw_vtbl(&s->ex_inner_ifs[0], 49);
+    s->ex_inner_ifs[1].s = s; s->ex_inner_ifs[1].ver = 4; patch_rw_vtbl(&s->ex_inner_ifs[1], 49);
     s->tex1.s = s; s->tex2.s = s;
+    patch_rw_vtbl(&s->tex1, 8); patch_rw_vtbl(&s->tex2, 6);
     if (!g_surf_vptr) { g_surf_vptr = *(void **)&s->ifs[0]; g_tex1_vptr = *(void **)&s->tex1; g_tex2_vptr = *(void **)&s->tex2; }
     s->dd = d; s->root = s; s->creator_ver = ver;
     s->iface_refs[ver_index(ver < 4 ? 1 : ver)] = 1;
@@ -3798,6 +3901,7 @@ Clipper *clipper_new()
 {
     Clipper *c = new (std::nothrow) Clipper();
     if (!c) return nullptr;
+    patch_rw_vtbl(c, 9);
     if (!g_clip_vptr) g_clip_vptr = *(void **)c;
     return c;
 }
@@ -3864,6 +3968,7 @@ template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e
     if ((flags & DDPCAPS_8BITENTRIES) && (flags & DDPCAPS_8BIT)) return DDERR_INVALIDPARAMS;
     if (flags & ~(size | DDPCAPS_8BITENTRIES | DDPCAPS_INITIALIZE | DDPCAPS_PRIMARYSURFACE | DDPCAPS_ALLOW256 | DDPCAPS_VSYNC | DDPCAPS_ALPHA)) return DDERR_INVALIDPARAMS;
     Palette *p = new Palette();
+    patch_rw_vtbl(p, 7);
     if (!g_pal_vptr) g_pal_vptr = *(void **)p;
     p->dd = d; dd_internal_addref(d);
     if (ver == 4 || ver == 7) { p->dd_ref_ver = ver; dd_iface_addref(d, ver); }
@@ -4295,27 +4400,28 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
     if (excl && g_exclusive && g_exclusive != d) return DDERR_EXCLUSIVEMODEALREADYSET;
     if (ver == 1) d->ddraw1_coop = true;
     bool was_excl = d->coop & DDSCL_EXCLUSIVE;
-    if (was_excl && h != d->hwnd && excl) ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
+    HWND old_hwnd = d->hwnd;
+    if (was_excl && h != old_hwnd && excl) ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
     if (was_excl && !excl) {
         ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
         if (g_exclusive == d) g_exclusive = nullptr;
         if (!d->ddraw1_coop && !(flags & DDSCL_FULLSCREEN))
             for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
-        if (!d->ddraw1_coop && d->mode_set) {
-            DWORD nw = 0, nh = 0, nbpp = 32;
-            if (restore_mode(d, &nw, &nh, &nbpp)) {
-                HWND target = h ? h : d->hwnd;
-                if (target && !(flags & DDSCL_NOWINDOWCHANGES))
-                    ops.add(resize_screen(d, target, true, nw, nh, nbpp, false));
-                else if (target)
-                    ops.add(notify_display_change(target, nw, nh, nbpp));
-            }
-        }
     }
     if (!was_excl && excl)
         for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
     d->hwnd = h;
     d->coop = flags;
+    if (was_excl && !excl && !d->ddraw1_coop && d->mode_set) {
+        DWORD nw = 0, nh = 0, nbpp = 32;
+        if (restore_mode(d, &nw, &nh, &nbpp)) {
+            HWND target = h ? h : old_hwnd;
+            if (target && !(flags & DDSCL_NOWINDOWCHANGES))
+                ops.add(resize_screen(d, target, true, nw, nh, nbpp, false));
+            else if (target)
+                ops.add(notify_display_change(target, nw, nh, nbpp));
+        }
+    }
     if (excl) { g_exclusive = d; ops.add(cover_screen(d, !was_excl)); }
     return DD_OK;
 }
@@ -4447,11 +4553,11 @@ HRESULT DD7Iface::GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags)
 DirectDraw *dd_new(int init_ver = 1)
 {
     DirectDraw *d = new DirectDraw();
-    d->i1.d = d; d->i1.ver = 1;
-    d->i2.d = d; d->i2.ver = 2;
-    d->i3.d = d; d->i3.ver = 3;
-    d->i4.d = d; d->i4.ver = 4;
-    d->i7.d = d; d->i7.ver = 7;
+    d->i1.d = d; d->i1.ver = 1; patch_rw_vtbl(&d->i1, 23);
+    d->i2.d = d; d->i2.ver = 2; patch_rw_vtbl(&d->i2, 30);
+    d->i3.d = d; d->i3.ver = 3; patch_rw_vtbl(&d->i3, 30);
+    d->i4.d = d; d->i4.ver = 4; patch_rw_vtbl(&d->i4, 30);
+    d->i7.d = d; d->i7.ver = 7; patch_rw_vtbl(&d->i7, 30);
     d->d3d1.d = d; d->d3d2.d = d;
     d->d3d3.d = d; d->d3d7.d = d;
     d->is_dd7 = (init_ver == 7);

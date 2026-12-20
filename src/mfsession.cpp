@@ -60,8 +60,9 @@ struct INamedPropertyStore_mf : tt::IUnknown {
     virtual HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) = 0;
 };
 
-static LONGLONG system_time(void) { return (LONGLONG)tt_qpc_100ns(); }   /* MFGetSystemTime is QueryPerformanceCounter in 100 ns: it counts host suspend (bug: CLOCK_MONOTONIC) */
-static WINAPI LONGLONG tt_MFGetSystemTime(void) { return system_time(); }
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+static LONGLONG system_time(void) { return (LONGLONG)tt_qpc_fast_100ns(); }   /* MFGetSystemTime is QueryPerformanceCounter in 100 ns: it counts host suspend (bug: CLOCK_MONOTONIC) */
+static WINAPI LONGLONG tt_MFGetSystemTime(void) { return (LONGLONG)tt_qpc_fast_100ns(); }
 
 /* ================================================================== topologies */
 

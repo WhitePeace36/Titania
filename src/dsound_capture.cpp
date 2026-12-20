@@ -17,6 +17,7 @@ public:
 class CaptureBuffer final : public IDirectSoundCaptureBuffer {
 public:
     LONG ref_ = 1, ifaces_ = 1;
+    pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     IAudioClient_ *client = nullptr;
     IAudioCaptureClient_ *cap = nullptr;
@@ -48,15 +49,11 @@ public:
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
     void queue(HANDLE h) { if (!h) return; if (npend < 64) pend[npend++] = h; else k32().SetEvent(h); }
-    void flush()   /* lock held: signals unlocked */
+    unsigned take_pend_locked(HANDLE hs[64])
     {
-        HANDLE hs[64];
         unsigned n = npend;
-        memcpy(hs, pend, n * sizeof *hs);
-        npend = 0;
-        pthread_mutex_unlock(&lock);
-        for (unsigned i = 0; i < n; i++) k32().SetEvent(hs[i]);
-        pthread_mutex_lock(&lock);
+        if (n) { memcpy(hs, pend, n * sizeof *hs); npend = 0; }
+        return n;
     }
     void stop_locked()
     {
@@ -89,6 +86,9 @@ public:
         HANDLE hs[2] = { quit, event };
         for (;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, 100) == 0) break;
+            bool need_stop = false;
+            HANDLE hs_out[64];
+            unsigned n_out = 0;
             pthread_mutex_lock(&lock);
             for (;;) {
                 BYTE *d = nullptr;
@@ -98,10 +98,25 @@ public:
                 if (capturing) store(d, n * block, f & 0x2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
                 cap->ReleaseBuffer(n);
                 /* Non-looping capture ended: stop WASAPI after ReleaseBuffer so Reset() sees no pending packet */
-                if (!capturing && running) { client->Stop(); client->Reset(); running = false; break; }
+                if (!capturing && running) { need_stop = true; break; }
             }
-            if (npend) flush();
+            if (!need_stop) n_out = take_pend_locked(hs_out);
             pthread_mutex_unlock(&lock);
+            if (need_stop) {
+                tt::ScopedLock cl_guard(ctrl_lock);
+                IAudioClient_ *cl = nullptr;
+                {
+                    tt::ScopedLock l(lock);
+                    if (!capturing && running) cl = client;
+                }
+                if (cl) { cl->Stop(); cl->Reset(); }
+                {
+                    tt::ScopedLock l(lock);
+                    if (cl) running = false;
+                    n_out = take_pend_locked(hs_out);
+                }
+            }
+            for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);
         }
     }
 
@@ -179,22 +194,42 @@ public:
     }
     HRESULT WINAPI Start(DWORD sflags) override
     {
-        tt::ScopedLock l(lock);
-        looping = sflags & DSCBSTART_LOOPING;
-        if (capturing) return DS_OK_;
-        if (!running) {
-            if (client->Start() != S_OK) return DSERR_NODRIVER;
-            running = true;
+        tt::ScopedLock cl_guard(ctrl_lock);
+        IAudioClient_ *cl = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            looping = sflags & DSCBSTART_LOOPING;
+            if (capturing) return DS_OK_;
+            if (running) { capturing = true; return DS_OK_; }
+            cl = client;
         }
+        HRESULT hr = cl ? cl->Start() : E_FAIL;
+        if (hr != S_OK) return DSERR_NODRIVER;
+        tt::ScopedLock l(lock);
+        running = true;
         capturing = true;
         return DS_OK_;
     }
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock l(lock);
-        if (running) { client->Stop(); client->Reset(); running = false; }
-        stop_locked();
-        if (npend) flush();
+        HANDLE hs_out[64];
+        unsigned n_out = 0;
+        {
+            tt::ScopedLock cl_guard(ctrl_lock);
+            IAudioClient_ *cl = nullptr;
+            {
+                tt::ScopedLock l(lock);
+                if (running) cl = client;
+                stop_locked();
+            }
+            if (cl) { cl->Stop(); cl->Reset(); }
+            {
+                tt::ScopedLock l(lock);
+                if (cl) running = false;
+                n_out = take_pend_locked(hs_out);
+            }
+        }
+        for (unsigned i = 0; i < n_out; i++) k32().SetEvent(hs_out[i]);
         return DS_OK_;
     }
     HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) override

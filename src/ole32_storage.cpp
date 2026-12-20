@@ -1411,16 +1411,19 @@ HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
 
 static WINAPI HRESULT tt_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, IStorage **out)
 {
-    if (!out) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
+    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     return create_docfile(name, mode, 3, out);
 }
 
 static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
-    if (!out) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
+    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (priority && !tt_mem_readable(priority, sizeof(void *))) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     if (!priority) return open_docfile(name, mode, exclude, out);
     /* the file of an earlier STGM_PRIORITY open, which is closed by this */
@@ -1435,8 +1438,13 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
 
 static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
 {
-    if (!out || !iid) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
+    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (opt) {
+        if (!tt_mem_readable(opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
+        if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
+    }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
     if (attrs & ~0x04000000u /* FILE_FLAG_NO_BUFFERING */) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return fmt == STGFMT_FILE ? cfb::STG_E_INVALIDPARAMETER : cfb::STG_E_INVALIDPARAMETER;
@@ -1456,8 +1464,13 @@ static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD
 
 static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
 {
-    if (!out || !iid) return cfb::STG_E_INVALIDPOINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
+    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (opt) {
+        if (!tt_mem_readable(opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
+        if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
+    }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
     if (attrs & ~0x04000000u) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return cfb::STG_E_INVALIDPARAMETER;
@@ -1472,6 +1485,8 @@ static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD f
 static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 {
     if (!name) return cfb::STG_E_INVALIDNAME;
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER;
     HRESULT hr;
     HANDLE h = open_file(name, false, 3, 3, &hr);
     if (!h) return hr;

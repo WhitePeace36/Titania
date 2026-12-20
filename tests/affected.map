@@ -5306,3 +5306,18 @@ src/richedit.cpp          ^(wave_1323_richedit_conformance|richedit|wave_1184_s9
 src/richedit_rtf.cpp      ^(wave_1323_richedit_conformance|richedit)\b
 src/user32_window.cpp     ^wave_1323_richedit_conformance\b
 src/user32_xlate.cpp      ^wave_1323_richedit_conformance\b
+# wave_1324_track4_pass3_ddraw: Track 4 Pass-3 P0/P1/P2 audit fixes + ddraw Wave 1313 closure
+tests/wave_1324_track4_pass3_ddraw.c ^wave_1324_track4_pass3_ddraw\b
+src/vulkan.cpp            ^wave_1324_track4_pass3_ddraw\b
+src/ole32_storage.cpp     ^wave_1324_track4_pass3_ddraw\b
+src/ole32_moniker.cpp     ^wave_1324_track4_pass3_ddraw\b
+src/dplay.cpp             ^wave_1324_track4_pass3_ddraw\b
+src/oleaut32.cpp          ^wave_1324_track4_pass3_ddraw\b
+src/oleaut32_num.cpp      ^wave_1324_track4_pass3_ddraw\b
+src/oleaut32_var.cpp      ^wave_1324_track4_pass3_ddraw\b
+src/mfsession.cpp         ^wave_1324_track4_pass3_ddraw\b
+src/mf_attr.h             ^wave_1324_track4_pass3_ddraw\b
+src/mfplat.cpp            ^wave_1324_track4_pass3_ddraw\b
+src/winmm_wave.cpp        ^wave_1324_track4_pass3_ddraw\b
+src/dsound_capture.cpp    ^wave_1324_track4_pass3_ddraw\b
+src/ddraw.cpp             ^wave_1324_track4_pass3_ddraw\b

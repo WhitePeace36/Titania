@@ -372,7 +372,7 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
     return S_OK;
 }
 /* VariantCopyInd: like VariantCopy, but a VT_BYREF source is dereferenced */
-static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
+static WINAPI HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src) return E_INVALIDARG;
     if (!(src->vt & VT_BYREF)) return tt_VariantCopy(dst, src);
@@ -558,12 +558,12 @@ extern "C" WINAPI HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src,
 /* exact DECIMAL/CY/DATE text paths (src/oleaut32_num.cpp) */
 HRESULT tt_ole_dec_from_str(const WCHAR *s, LCID l, DECIMAL_ *o);
 HRESULT tt_ole_cy_from_str(const WCHAR *s, LCID l, CY_ *o);
-HRESULT tt_ole_cy_from_r8(double v, CY_ *o);
+WINAPI HRESULT tt_ole_cy_from_r8(double v, CY_ *o);
 HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o);
 HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o);
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o);
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o);
-HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
+WINAPI HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o);
 HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o);
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt)
@@ -1063,8 +1063,23 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateVectorEx(VARTYPE vt, LONG lbound, ULO
     if (sa) sa->fFeatures |= FADF_CREATEVECTOR_;
     return sa;
 }
-static WINAPI UINT tt_SafeArrayGetDim(SAFEARRAY *psa) { return (psa && tt_mem_readable(psa, sizeof(SAFEARRAY))) ? psa->cDims : 0; }
-static WINAPI UINT tt_SafeArrayGetElemsize(SAFEARRAY *psa) { return (psa && tt_mem_readable(psa, sizeof(SAFEARRAY))) ? psa->cbElements : 0; }
+static WINAPI UINT tt_SafeArrayGetDim(SAFEARRAY *psa)
+{
+    uint16_t dims = 0, tail = 0;
+    if (!psa || !tt_peek_u16(&psa->cDims, &dims) ||
+        !tt_peek_u16((const uint8_t *)psa + sizeof(SAFEARRAY) - 2, &tail))
+        return 0;
+    return dims;
+}
+static WINAPI UINT tt_SafeArrayGetElemsize(SAFEARRAY *psa)
+{
+    uint16_t head = 0, tail = 0;
+    uint32_t cb = 0;
+    if (!psa || !tt_peek_u16(&psa->cDims, &head) || !tt_peek_u32(&psa->cbElements, &cb) ||
+        !tt_peek_u16((const uint8_t *)psa + sizeof(SAFEARRAY) - 2, &tail))
+        return 0;
+    return cb;
+}
 static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
 {
     if (!sa_probe_desc(psa) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;

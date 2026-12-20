@@ -32,6 +32,9 @@ static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
+extern "C" [[gnu::noinline]] WINAPI HRESULT tt_mf_attr_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); return S_OK; }
+extern "C" [[gnu::noinline]] WINAPI HRESULT tt_mf_attr_unlock(pthread_mutex_t *m) { pthread_mutex_unlock(m); return S_OK; }
+
 /* ================================================================== attributes */
 
 #include "mf_attr.h"
