@@ -85,7 +85,7 @@ struct imc {
     uint32_t refs = 1;   /* under imm_lock (live_imcs holds 1 until ImmDestroyContext) */
     DWORD tid = 0;
     uint32_t lock_count = 0;
-    bool open = true, composing = false;
+    bool open = true, composing = false, app_comp = false;
     bool ti_opt_in = false;   /* explicit ImmSetOpenStatus(TRUE)/Composition/Candidate/StatusWindow opt-in for Wayland text-input-v3 */
     bool has_status_pos = false;
     bool used = false;   /* an Imm* call took it (Windows locked it): ImmDestroyContext then clears the last error */
@@ -352,6 +352,7 @@ void apply(void *p)
                 if (had_result) c->result = e->commit;
                 size_t old = c->comp.size();
                 c->comp = e->preedit;
+                c->app_comp = false;
                 size_t common = 0; while (common < old && common < c->comp.size()) common++;
                 c->delta = (int)common;
                 c->cursor = e->cbegin >= 0 ? e->cbegin : (int)c->comp.size();
@@ -799,7 +800,7 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, bool
     while (!s.empty() && !s.back()) s.pop_back();
     {
         tt::ScopedLock l(imm_lock);
-        c->comp = s; c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
+        c->comp = s; c->app_comp = !s.empty(); c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
     }
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     composition_changed(owner_of(c.get()), c.get(), false);
@@ -821,13 +822,14 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
         tt::ScopedLock l(imm_lock);
         if (c->comp.empty()) return FALSE;
         c->result = c->comp; c->comp.clear(); c->cursor = 0;
+        if (c->app_comp) { c->composing = false; c->app_comp = false; }
         had_result = true;
         break;
     }
     case CPS_CANCEL: {
         tt::ScopedLock l(imm_lock);
         if (c->comp.empty()) return FALSE;
-        c->comp.clear(); c->cursor = 0;
+        c->comp.clear(); c->app_comp = false; c->cursor = 0;
         break;
     }
     case CPS_CONVERT: case CPS_REVERT: return FALSE;   /* the input method converts, not the program */

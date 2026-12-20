@@ -818,6 +818,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (cur == h) return h;
     if (hooked(WH_CBT_) && nw && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
     if (nw) {
+        nw = tt_window_get(h);
+        if (!nw || nw->destroyed) return NULL;
         /* If h's top-level ancestor is not active, activate it first (Win11: SetFocus on child activates parent) */
         tt_window *top = nw;
         for (int d = 0; d < 64 && top->parent && tt_is_child(top); d++) {
@@ -826,16 +828,34 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             top = p;
         }
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-        if (top && top->hwnd != cur_act && top->visible && !top->message_only && !top->minimized && own_input_queue(top)) {
+        if (top && top->hwnd != cur_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
             HWND orig_cur = cur;
-            set_active(top);
-            nw = tt_window_get(h);
-            if (!nw || nw->destroyed) return NULL;
-            if (__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h) {
-                tt_window *ow = tt_window_get(orig_cur);
-                return ow ? (own_input_queue(ow) ? orig_cur : NULL) : (orig_cur && tt_xembed_owns_child(orig_cur) ? orig_cur : NULL);
+            HWND top_h = top->hwnd;
+            bool refused = hooked(WH_CBT_) && cbt_refuses_activation(top_h, false);
+            top = tt_window_get(top_h);
+            if (!refused && top && !top->destroyed) {
+                if (cur_act && cur_act != top_h) {
+                    if (tt_window *pw = tt_window_get(cur_act); pw && !pw->destroyed && (!pw->thread || pw->thread == tt_ensure_thread())) {
+                        send_notify(cur_act, WM_NCACTIVATE, FALSE, (LPARAM)top_h);
+                        if (tt_window *pw2 = tt_window_get(cur_act); pw2 && !pw2->destroyed) send_notify(cur_act, WM_ACTIVATE, 0, (LPARAM)top_h);
+                    }
+                }
+                top = tt_window_get(top_h);
+                if (!top || top->destroyed) return NULL;
+                set_active(top);
+                send_notify(top_h, WM_NCACTIVATE, TRUE, 0);
+                if (tt_window *tw = tt_window_get(top_h); tw && !tw->destroyed)
+                    send_notify(top_h, WM_ACTIVATE, tw->minimized ? 0x10001 : 1, (LPARAM)cur_act);
+                nw = tt_window_get(h);
+                if (!nw || nw->destroyed) return NULL;
+                if (__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h) {
+                    tt_window *ow = tt_window_get(orig_cur);
+                    return ow ? (own_input_queue(ow) ? orig_cur : NULL) : (orig_cur && tt_xembed_owns_child(orig_cur) ? orig_cur : NULL);
+                }
             }
         }
+        nw = tt_window_get(h);
+        if (!nw || nw->destroyed) return NULL;
     }
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */

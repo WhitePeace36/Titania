@@ -490,11 +490,11 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     if (spf) {
         for (const fmt_map &m : fmts)
             if (*m.wic == g && m.gp != PF_16bppGrayScale) fmt = m.gp;
-        if (trns && ((spf->flags & PF_INDEXED) || (spf->flags & PF_GRAY))) {
+        if (trns && ((spf->flags & PF_INDEXED) || (spf->flags & PF_GRAY) || spf->id == PFI_RGB24 || spf->id == PFI_BGR24)) {
             fmt = PF_32bppARGB; want = nullptr;
         } else if (b->raw == ImageFormatTIFF && g == GUID_WICPixelFormat8bppGray) {
             fmt = PF_8bppIndexed; want = spf; gray8_idx = true;
-        } else if (b->raw == ImageFormatTIFF && (g == GUID_WICPixelFormat48bppRGB || g == GUID_WICPixelFormat64bppRGBA)) {
+        } else if (b->raw == ImageFormatTIFF && (g == GUID_WICPixelFormat48bppRGB || g == GUID_WICPixelFormat64bppRGBA || g == GUID_WICPixelFormat64bppCMYK)) {
             fmt = PF_48bppRGB;
         } else if (fmt != PF_32bppARGB || g == GUID_WICPixelFormat32bppBGRA) {
             want = spf;
@@ -629,7 +629,7 @@ static WINAPI void tt_GdipFree(void *p) { tt_heap_free(p); }
 static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, PixelFormat fmt, BYTE *scan0, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     if (scan0 && !stride) return InvalidParameter;   /* Win11: zero stride with non-NULL scan0 leaves *out untouched */
     *out = nullptr;
     if (w <= 0 || h <= 0) return InvalidParameter;
@@ -713,7 +713,7 @@ static GpBitmap *clone_bitmap(GpBitmap *s)
 }
 static WINAPI GpStatus tt_GdipCloneImage(GpImage *img, GpImage **out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!img) return InvalidParameter;
     GpBitmap *b = clone_bitmap((GpBitmap *)img);
@@ -723,7 +723,7 @@ static WINAPI GpStatus tt_GdipCloneImage(GpImage *img, GpImage **out)
 }
 static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, PixelFormat fmt, GpBitmap *src, GpBitmap **out)
 {
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!src) return InvalidParameter;
     if (x < 0 || y < 0 || w <= 0 || h <= 0 || (UINT)x + (uint64_t)w > src->w || (UINT)y + (uint64_t)h > src->h || !known_format(fmt))
@@ -1035,7 +1035,7 @@ bool bitmap_bgra(GpBitmap *b, ARGB bg, BYTE *d)
 static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, ARGB bg)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!b || b->fmt == PF_16bppGrayScale || b->fmt == PF_32bppCMYK) return InvalidParameter;
     void *bits = nullptr;
@@ -1081,7 +1081,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
 static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!b) return InvalidParameter;
     void *bits = nullptr;
@@ -1106,19 +1106,20 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
     *out = nullptr;
     if (!icon) return InvalidParameter;
     ICONINFO_ ii = {};
     if (!api<BOOL (WINAPI *)(HICON, ICONINFO_ *)>("user32", "GetIconInfo")(icon, &ii)) return InvalidParameter;
     auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-    if (!ii.hbmColor) {
+    if (!ii.fIcon || !ii.hbmColor) {
+        if (ii.hbmColor) del(ii.hbmColor);
         if (ii.hbmMask) del(ii.hbmMask);
         return InvalidParameter;
     }
     BITMAP_ bm = {};
     if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(ii.hbmColor, sizeof bm, &bm) < (int)sizeof bm ||
-        bm.bmWidth <= 0 || !bm.bmHeight || (!ii.fIcon && bm.bmBitsPixel == 1)) {
+        bm.bmWidth <= 0 || !bm.bmHeight) {
         del(ii.hbmColor); if (ii.hbmMask) del(ii.hbmMask);
         return InvalidParameter;
     }

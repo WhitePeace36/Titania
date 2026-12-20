@@ -28,7 +28,7 @@ static void state_init(gdi_dcstate &s)
 {
     ensure_stock();
     s = gdi_dcstate();
-    s.pen = stock[7]; s.brush = stock[0]; s.font = stock[13]; s.palette = stock[15]; s.bitmap = stock[21];
+    s.pen = stock[7]; s.brush = stock[0]; s.font = stock[13]; s.palette = stock[15]; s.bitmap = stock[20];
     for (HGDIOBJ h : { s.pen, s.brush, s.font, s.palette }) select_ref(h);
 }
 static void state_release(gdi_dcstate &s)

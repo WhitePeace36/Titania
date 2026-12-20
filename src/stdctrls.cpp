@@ -1051,9 +1051,12 @@ struct edit : ctl_base {
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
     bool modified = false, can_undo = false, focused = false, mouse = false;
+    bool created = false, in_dialog = false;
+    UINT ime_status = 0;
     WCHAR password = 0;
     HANDLE font = nullptr;
     HANDLE hloc = nullptr;              /* EM_GETHANDLE / EM_SETHANDLE backing LMEM_MOVEABLE buffer (owned until WM_NCDESTROY) */
+    bool v6 = false;                    /* true when created under comctl32 v6 */
     bool hloc_unicode = false;          /* true for Unicode windows or comctl32 v6 Edit controls */
     int lmargin = 0, rmargin = 0, scroll_x = 0, top_line = 0;
     RECT fmt_rect = {};
@@ -1142,20 +1145,16 @@ void edit_sync_from_hloc(HWND h, edit *e)
     tt_set_last_error(saved);
     if (cur != e->text) {
         e->text = std::move(cur);
+        e->anchor = std::min(e->anchor, (int)e->text.size());
+        e->caret = std::min(e->caret, (int)e->text.size());
         e->lines_dirty = true;
-        FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
-        DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
     }
 }
 
 bool multiline(HWND h) { return style_of(h) & ES_MULTILINE; }
 int sel_lo(const edit *e) { return e->anchor < e->caret ? e->anchor : e->caret; }
 int sel_hi(const edit *e) { return e->anchor < e->caret ? e->caret : e->anchor; }
-void sync_title(HWND h, edit *e)
-{
-    FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
-    DefWindowProcW_(h, WM_SETTEXT_, 0, (LPARAM)e->text.c_str());
-}
+HANDLE edit_sys_font() { FN("gdi32", HANDLE (WINAPI *)(int), GetStockObject); return GetStockObject_(13 /* SYSTEM_FONT */); }
 /* line starts of a multi-line text: only "\r\n" separates lines, a lone '\n' or '\r' is text (Win11 26100) */
 const std::vector<int> &ensure_lines(edit *e)
 {
@@ -1187,7 +1186,7 @@ struct measure {
     measure(HWND h, edit *e) : dc(nullptr), g(nullptr), old(nullptr)
     {
         FN("user32", HDC (WINAPI *)(HWND), GetDC);
-        dc = GetDC_(h); g.dc = dc; old = g.select(e->font ? e->font : default_font()); hwnd = h;
+        dc = GetDC_(h); g.dc = dc; old = g.select(e->font ? e->font : edit_sys_font()); hwnd = h;
     }
     ~measure() { FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC); g.select(old); ReleaseDC_(hwnd, dc); }
     HWND hwnd;
@@ -1207,7 +1206,7 @@ int char_at(gdi &g, const edit *e, HWND h, int ls, int le, int x)
         if (w <= x) { lo = mid; wlo = w; }
         else { hi = mid; whi = w; }
     }
-    return x < (wlo + whi) / 2 ? ls + lo : ls + hi;
+    return x < wlo + (whi - wlo + 1) / 2 ? ls + lo : ls + hi;
 }
 int text_origin(HWND h, edit *e, gdi &g)
 {
@@ -1285,11 +1284,12 @@ void caret_update(HWND h, edit *e)
 void changed(HWND h, edit *e, bool notify_change)
 {
     e->modified = true;
-    sync_title(h, e);
     edit_sync_to_hloc(e);
     scroll_to_caret(h, e);
     caret_update(h, e);
     invalidate(h);
+    win_event(h, 0x800Eu /* EVENT_OBJECT_VALUECHANGE */);
+    if (e->dead) return;
     if (notify_change) { notify(h, EN_UPDATE); if (e->dead) return; notify(h, EN_CHANGE); }
 }
 /* replace the selection; false (EN_MAXTEXT) if the limit left no room */
@@ -1302,6 +1302,25 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
     size_t keep = e->text.size() - (size_t)(hi - lo);
     bool truncated = false;
     if (keep + ins.size() > e->limit) { ins.resize(keep >= e->limit ? 0 : e->limit - keep); truncated = true; }
+    if (multiline(h) && !(st & 0x0040u /* ES_AUTOVSCROLL */) && !ins.empty()) {
+        RECT cr; client(h, &cr);
+        if (cr.bottom > cr.top) {
+            int vis = visible_lines(h, e);
+            int cur_lines = (int)ensure_lines(e).size();
+            std::u16string cand = e->text;
+            cand.replace(lo, hi - lo, ins);
+            int cand_lines = 1;
+            for (size_t i = 0; i + 1 < cand.size(); i++)
+                if (cand[i] == u'\r' && cand[i + 1] == u'\n') { cand_lines++; i++; }
+            if (cand_lines > vis && cand_lines > cur_lines) {
+                if (notify_change) { notify(h, EN_UPDATE); if (e->dead) return false; }
+                notify(h, EN_MAXTEXT);
+                if (e->dead) return false;
+                if (notify_change) notify(h, EN_CHANGE);
+                return false;
+            }
+        }
+    }
     if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
     if (undoable) { e->undo_text = e->text; e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true; }
     size_t old_sz = e->text.size();
@@ -1403,7 +1422,7 @@ void edit_paint(HWND h, edit *e)
     HANDLE bg = ctl_brush(h, p.dc, dis || ro ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, dis || ro ? COLOR_BTNFACE : COLOR_WINDOW);
     if (e->dead) return;
     g.fill(c, bg);
-    HANDLE old = g.select(e->font ? e->font : default_font());
+    HANDLE old = g.select(e->font ? e->font : edit_sys_font());
     int lh = g.line_height();
     bool show_sel = sel_lo(e) != sel_hi(e) && (e->focused || (st & ES_NOHIDESEL));
     auto run = [&](int x, int y, int from, int to, bool sel) {
@@ -1476,6 +1495,35 @@ void edit_key(HWND h, edit *e, WPARAM vk)
         if (sel_lo(e) == sel_hi(e)) { if (c >= n) return; e->anchor = c + ((c + 1 < n && e->text[c] == u'\r' && e->text[c + 1] == u'\n') ? 2 : 1); }
         replace_sel(h, e, u"", true, true);
         return;
+    case 0x09: /* VK_TAB in multiline dialog edit */
+        if (ml && e->in_dialog && !ctrl) {
+            if (HWND p = parent_of(h)) send(p, 0x0028 /* WM_NEXTDLGCTL */, shift ? 1 : 0, 0);
+        }
+        return;
+    case 0x1B: /* VK_ESCAPE in multiline dialog edit */
+        if (ml && e->in_dialog) {
+            if (HWND p = parent_of(h)) {
+                FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
+                if (PostMessageW_) PostMessageW_(p, 0x0010 /* WM_CLOSE */, 0, 0);
+            }
+        }
+        return;
+    case 0x0D: /* VK_RETURN in multiline dialog edit without ES_WANTRETURN */
+        if (ml && e->in_dialog && !(style_of(h) & ES_WANTRETURN) && !ctrl) {
+            if (HWND p = parent_of(h)) {
+                LRESULT dr = send(p, 0x0400 /* DM_GETDEFID */, 0, 0);
+                if (HIWORD_(dr) == 0x534B /* DC_HASDEFID */) {
+                    FN("user32", HWND (WINAPI *)(HWND, int), GetDlgItem);
+                    FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
+                    HWND btn = GetDlgItem_ ? GetDlgItem_(p, LOWORD_(dr)) : nullptr;
+                    if (btn) {
+                        send(p, 0x0028 /* WM_NEXTDLGCTL */, (WPARAM)btn, TRUE);
+                        if (PostMessageW_) PostMessageW_(p, 0x0111 /* WM_COMMAND */, MAKELONG_(LOWORD_(dr), 0), (LPARAM)btn);
+                    }
+                }
+            }
+        }
+        return;
     case 0x2D:                                                                                                          /* VK_INSERT */
         if (ctrl) send(h, WM_COPY_, 0, 0); else if (shift) send(h, WM_PASTE_, 0, 0);
         return;
@@ -1505,11 +1553,33 @@ void edit_char(HWND h, edit *e, WPARAM ch)
         replace_sel(h, e, u"", true, true);
         return;
     }
-    if (ch == '\r' || ch == '\n') { if (ml) replace_sel(h, e, u"\r\n", true, true); return; }
-    if (ch == '\t') { if (ml) replace_sel(h, e, u"\t", true, true); return; }
+    if (ch == '\r') { if (ml && (!e->in_dialog || (st & ES_WANTRETURN))) replace_sel(h, e, u"\r\n", true, true); return; }
+    if (ch == '\n') { if (ml) replace_sel(h, e, u"\r\n", true, true); return; }
+    if (ch == '\t') { if (ml && !e->in_dialog) replace_sel(h, e, u"\t", true, true); return; }
     if (ch < 0x20) return;
     if ((st & ES_NUMBER) && !(ch >= '0' && ch <= '9')) { beep(); return; }
     replace_sel(h, e, std::u16string(1, (char16_t)ch), true, true);
+}
+void edit_update_font_margins(HWND h, edit *e, UINT flags)
+{
+    if (!e->font) {
+        if (flags & 1) e->lmargin = 0;
+        if (flags & 2) e->rmargin = 0;
+        return;
+    }
+    measure mm(h, e);
+    FN("gdi32", BOOL (WINAPI *)(HDC, const WCHAR *, int, SIZE *), GetTextExtentPoint32W);
+    SIZE sz = {};
+    static const char16_t alpha[] = u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    int cx = 8;
+    if (GetTextExtentPoint32W_ && GetTextExtentPoint32W_(mm.g.dc, (const WCHAR *)alpha, 52, &sz) && sz.cx > 0)
+        cx = (sz.cx / 26 + 1) / 2;
+    int lm = cx / 2, rm = cx / 2;
+    RECT cr; client(h, &cr);
+    int cw = (cr.right > cr.left) ? (cr.right - cr.left) : 80;
+    if (cw < lm + rm + cx * 2) return;
+    if (flags & 1) e->lmargin = lm;
+    if (flags & 2) e->rmargin = rm;
 }
 LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -1523,11 +1593,22 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((e = attach<edit>(h))) {
             e->text = title(h);
             tt_window *w = tt_window_get(h);
-            e->hloc_unicode = (w && w->unicode) || comctl_v6_active();
+            e->v6 = comctl_v6_active();
+            e->hloc_unicode = (w && w->unicode) || e->v6;
             if (style_of(h) & ES_PASSWORD) e->password = '*';
         }
         return r;
     }
+    case 0x0001: /* WM_CREATE */
+        e->created = true;
+        return 0;
+    case 0x0002: /* WM_DESTROY */
+        return e->v6 ? 1 : 0;
+    case 0x0083: /* WM_NCCALCSIZE */
+        if ((style_of(h) & 0x00800000u /* WS_BORDER */) && !(exstyle_of(h) & 0x200u /* WS_EX_CLIENTEDGE */) &&
+            !(style_of(h) & (0x00200000u | 0x00100000u | 0x00400000u /* WS_DLGFRAME */ | 0x00040000u)))
+            return 0;
+        return def(h, m, wp, lp);
     case WM_NCDESTROY_:
         if (e->hloc) {
             DWORD saved = tt_get_last_error();
@@ -1536,23 +1617,27 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             tt_set_last_error(saved);
             e->hloc = nullptr;
         }
+        if (!e->v6) def(h, WM_SETTEXT_, 0, (LPARAM)u"");
         detach<edit>(h);
         return def(h, m, wp, lp);
     case WM_GETDLGCODE_: {
         LRESULT code = DLGC_WANTCHARS | DLGC_HASSETSEL | DLGC_WANTARROWS;
         if (multiline(h)) {
             code |= DLGC_WANTALLKEYS;
-            const MSG *msg = (const MSG *)lp;
-            if (msg && msg->message == WM_KEYDOWN_ &&
-                (msg->wParam == 0x1B || msg->wParam == 0x09 || (msg->wParam == 0x0D && !(style_of(h) & ES_WANTRETURN))))
-                code &= ~(LRESULT)DLGC_WANTALLKEYS;                        /* Escape, Tab and plain Return belong to the dialog */
+            if (lp) e->in_dialog = true;
         }
         return code;
     }
     case WM_ERASEBKGND_: return 1;
     case WM_PAINT_: edit_paint(h, e); return 0;
     case WM_ENABLE_: invalidate(h); return 0;
-    case WM_SETFONT_: e->font = (HANDLE)wp; scroll_to_caret(h, e); caret_update(h, e); if (lp) invalidate(h); return 0;
+    case WM_SETFONT_:
+        e->font = (HANDLE)wp;
+        if (e->font) edit_update_font_margins(h, e, 3);
+        scroll_to_caret(h, e);
+        caret_update(h, e);
+        if (lp) invalidate(h);
+        return 0;
     case WM_GETFONT_: return (LRESULT)e->font;
     case WM_SETTEXT_: {
         e->text = from_lparam(h, lp);
@@ -1561,8 +1646,6 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         e->scroll_x = 0; e->top_line = 0;
         e->can_undo = false;
         edit_sync_to_hloc(e);
-        def(h, m, wp, lp);
-        if (e->dead) return TRUE;
         e->modified = false;
         vscroll_update(h, e);
         caret_update(h, e);
@@ -1570,9 +1653,39 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) { notify(h, EN_UPDATE); if (!e->dead) notify(h, EN_CHANGE); }
         return TRUE;
     }
-    case 0x000D: case 0x000E:                                                                /* WM_GETTEXT, WM_GETTEXTLENGTH */
+    case 0x000D: {                                                                           /* WM_GETTEXT */
         if (e->hloc) edit_sync_from_hloc(h, e);
-        return def(h, m, wp, lp);
+        int cap = (int)wp;
+        if (!lp || cap <= 0) return 0;
+        tt_window *w = tt_window_get(h);
+        if (w && w->unicode) {
+            int n = (int)e->text.size();
+            if (n >= cap) n = cap - 1;
+            if (!tt_mem_writable((void *)lp, (size_t)(n + 1) * 2)) return 0;
+            if (n) memcpy((void *)lp, e->text.c_str(), (size_t)n * 2);
+            WCHAR z = 0; memcpy((BYTE *)lp + (size_t)n * 2, &z, 2);
+            return n;
+        }
+        char *a = tt_w2acp((const WCHAR *)e->text.c_str(), -1);
+        if (!a) return 0;
+        int n = (int)strlen(a);
+        if (n >= cap) n = cap - 1;
+        if (!tt_mem_writable((void *)lp, (size_t)n + 1)) { free(a); return 0; }
+        if (n) memcpy((void *)lp, a, (size_t)n);
+        ((char *)lp)[n] = 0;
+        free(a);
+        return n;
+    }
+    case 0x000E: {                                                                           /* WM_GETTEXTLENGTH */
+        if (e->hloc) edit_sync_from_hloc(h, e);
+        tt_window *w = tt_window_get(h);
+        if (w && w->unicode) return (LRESULT)e->text.size();
+        char *a = tt_w2acp((const WCHAR *)e->text.c_str(), -1);
+        if (!a) return 0;
+        LRESULT n = (LRESULT)strlen(a);
+        free(a);
+        return n;
+    }
     case WM_SETFOCUS_: {
         e->focused = true;
         FN("user32", BOOL (WINAPI *)(HWND, HANDLE, int, int), CreateCaret);
@@ -1589,12 +1702,47 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         e->focused = false;
         FN("user32", BOOL (WINAPI *)(void), DestroyCaret);
         DestroyCaret_();
-        invalidate(h);
+        FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
+        if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
         notify(h, EN_KILLFOCUS);
         return 0;
     }
     case WM_KEYDOWN_: edit_key(h, e, wp); return 1;   /* Win11 26100: TRUE */
-    case WM_CHAR_: edit_char(h, e, wp); return 0;
+    case WM_CHAR_: edit_char(h, e, wp); return 1;     /* Win11 26100: TRUE */
+    case 0x007B: {                                                                           /* WM_CONTEXTMENU */
+        if (!e->focused) { set_focus(h); if (e->dead) return 0; }
+        FN("user32", HMENU (WINAPI *)(void), CreatePopupMenu);
+        FN("user32", BOOL (WINAPI *)(HMENU, UINT, UINT_PTR, const WCHAR *), AppendMenuW);
+        FN("user32", BOOL (WINAPI *)(HMENU, UINT, int, int, int, HWND, const RECT *), TrackPopupMenu);
+        FN("user32", BOOL (WINAPI *)(HMENU), DestroyMenu);
+        if (!CreatePopupMenu_ || !AppendMenuW_ || !TrackPopupMenu_ || !DestroyMenu_) return 0;
+        HMENU hm = CreatePopupMenu_();
+        if (!hm) return 0;
+        DWORD st = style_of(h);
+        bool ro = (st & ES_READONLY) != 0, pw = (st & ES_PASSWORD) != 0;
+        bool has_sel = sel_lo(e) != sel_hi(e);
+        AppendMenuW_(hm, e->can_undo && !ro ? 0u : 1u, WM_UNDO_, (const WCHAR *)u"&Undo");
+        AppendMenuW_(hm, 0x800u, 0, nullptr);
+        AppendMenuW_(hm, has_sel && !ro && !pw ? 0u : 1u, WM_CUT_, (const WCHAR *)u"Cu&t");
+        AppendMenuW_(hm, has_sel && !pw ? 0u : 1u, WM_COPY_, (const WCHAR *)u"&Copy");
+        AppendMenuW_(hm, !ro ? 0u : 1u, WM_PASTE_, (const WCHAR *)u"&Paste");
+        AppendMenuW_(hm, has_sel && !ro ? 0u : 1u, WM_CLEAR_, (const WCHAR *)u"&Delete");
+        AppendMenuW_(hm, 0x800u, 0, nullptr);
+        AppendMenuW_(hm, (sel_lo(e) == 0 && sel_hi(e) == (int)e->text.size()) || e->text.empty() ? 1u : 0u, 0x00B1 /* EM_SETSEL */, (const WCHAR *)u"Select &All");
+        int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp);
+        if (x == -1 && y == -1) {
+            RECT wr = {};
+            FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
+            if (GetWindowRect_) GetWindowRect_(h, &wr);
+            x = wr.left; y = wr.top;
+        }
+        UINT cmd = (UINT)TrackPopupMenu_(hm, 0x0100u /* TPM_RETURNCMD */ | 0x0002u, x, y, 0, h, nullptr);
+        DestroyMenu_(hm);
+        if (e->dead) return 0;
+        if (cmd == 0x00B1) send(h, 0x00B1, 0, -1);
+        else if (cmd) send(h, cmd, 0, 0);
+        return 0;
+    }
     case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
         if (m != WM_MOUSEMOVE_) {
@@ -1618,7 +1766,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONUP_: if (e->mouse) { e->mouse = false; release_capture(); } return 0;
     case WM_CAPTURECHANGED_: if ((HWND)lp != h) e->mouse = false; return 0;
-    case WM_CUT_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) { send(h, WM_COPY_, 0, 0); if (!e->dead) replace_sel(h, e, u"", true, true); } return 0;
+    case WM_CUT_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & (ES_READONLY | ES_PASSWORD))) { send(h, WM_COPY_, 0, 0); if (!e->dead) replace_sel(h, e, u"", true, true); } return 0;
     case WM_COPY_:
         if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_PASSWORD)) clipboard_set(h, e->text.substr(sel_lo(e), sel_hi(e) - sel_lo(e)));
         return 0;
@@ -1627,7 +1775,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             std::u16string s = clipboard_get(h);
             if (e->dead) return 0;
             if (!multiline(h)) { size_t cut = s.find_first_of(u"\r\n"); if (cut != std::u16string::npos) s.resize(cut); }
-            if (!s.empty()) replace_sel(h, e, s, true, true);
+            if (!s.empty() || sel_lo(e) != sel_hi(e)) replace_sel(h, e, s, true, true);
         }
         return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
@@ -1646,9 +1794,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00B1: {                                                                           /* EM_SETSEL */
         /* both ends unsigned, clamped to the text: -5 is its end (Win11 26100); a start of -1 deselects */
         UINT a = (UINT)wp, c = (UINT)lp, n = (UINT)e->text.size();
-        if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret); return 0; }
+        if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret); return 1; }
         set_sel(h, e, (int)(a < n ? a : n), (int)(c < n ? c : n));
-        return 0;
+        return 1;
     }
     case 0x00B7: scroll_to_caret(h, e); caret_update(h, e); invalidate(h); return TRUE;    /* EM_SCROLLCARET */
     case 0x00B6:                                                                             /* EM_LINESCROLL: lp lines down */
@@ -1659,7 +1807,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) return FALSE;
         int vis = visible_lines(h, e), d;
         switch (wp) { case 0: d = -1; break; case 1: d = 1; break; case 2: d = -vis; break; case 3: d = vis; break; default: return FALSE; }
-        return MAKELONG_((WORD)(short)scroll_lines(h, e, d), TRUE);
+        int moved = scroll_lines(h, e, d);
+        return moved ? MAKELONG_((WORD)(short)moved, TRUE) : 0;
     }
     case 0x0115: {                                                                           /* WM_VSCROLL */
         if (!multiline(h)) return 0;
@@ -1681,7 +1830,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) return def(h, m, wp, lp);
         scroll_lines(h, e, -(short)HIWORD_(wp) / 120 * 3);
         return 0;
-    case 0x0005: vscroll_update(h, e); return 0;                                             /* WM_SIZE */
+    case 0x0005: vscroll_update(h, e); return 1;                                             /* WM_SIZE */
     case 0x00B8: return e->modified;                                                         /* EM_GETMODIFY */
     case 0x00B9: e->modified = wp != 0; return 0;                                            /* EM_SETMODIFY */
     case 0x00BA: return multiline(h) ? (LRESULT)ensure_lines(e).size() : 1;             /* EM_GETLINECOUNT */
@@ -1759,18 +1908,19 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00CE: return multiline(h) ? e->top_line : 0;                                      /* EM_GETFIRSTVISIBLELINE */
     case 0x00CF: set_style(h, wp ? style_of(h) | ES_READONLY : style_of(h) & ~ES_READONLY); invalidate(h); return TRUE;   /* EM_SETREADONLY */
     case 0x00CC:                                                                             /* EM_SETPASSWORDCHAR */
-        if (multiline(h)) return 0;
         e->password = (WCHAR)wp;
         set_style(h, wp ? style_of(h) | ES_PASSWORD : style_of(h) & ~ES_PASSWORD);
         invalidate(h);
-        return 0;
+        return 1;
     case 0x00D0: e->wordbreak = (void *)lp; return 1;                                         /* EM_SETWORDBREAKPROC (NULL: the default) */
     case 0x00D1: return (LRESULT)e->wordbreak;                                                /* EM_GETWORDBREAKPROC */
     case 0x00D2: return (style_of(h) & ES_PASSWORD) ? e->password : 0;                        /* EM_GETPASSWORDCHAR */
     case 0x00B2: {                                                                           /* EM_GETRECT */
         if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) {
             RECT r = {};
-            if (e->has_fmt_rect) {
+            if (!e->created) {
+                r = {};
+            } else if (e->has_fmt_rect) {
                 r = e->fmt_rect;
             } else {
                 client(h, &r);
@@ -1792,7 +1942,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     if (!multiline(h)) {
                         r.bottom = top + (ch < lh ? ch : lh);
                     } else {
-                        int h_out = (incr >= 2 * by) ? (ch - 2 * by) : (ch > lh ? ch : lh);
+                        int avail = (incr >= 2 * by) ? (ch - 2 * by) : ch;
+                        int h_out = avail >= lh ? (avail / lh) * lh : lh;
                         r.bottom = top + h_out;
                     }
                     if (r.right < r.left) r.right = r.left;
@@ -1829,18 +1980,47 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x00D3: {                                                                           /* EM_SETMARGINS */
-        auto font_margin = [&]() -> int {
-            if (!e->font) return 0;
-            measure mm(h, e);
-            int w = mm.g.width(u"x", 1);
-            return w > 2 ? (w / 2) : 1;
-        };
-        if (wp & 1) e->lmargin = (wp == 0xFFFF || LOWORD_(lp) == 0xFFFF) ? font_margin() : LOWORD_(lp);
-        if (wp & 2) e->rmargin = (wp == 0xFFFF || HIWORD_(lp) == 0xFFFF) ? font_margin() : HIWORD_(lp);
+        UINT font_bits = 0;
+        if (wp & 1) {
+            if (wp == 0xFFFF || LOWORD_(lp) == 0xFFFF) font_bits |= 1;
+            else e->lmargin = LOWORD_(lp);
+        }
+        if (wp & 2) {
+            if (wp == 0xFFFF || HIWORD_(lp) == 0xFFFF) font_bits |= 2;
+            else e->rmargin = HIWORD_(lp);
+        }
+        if (font_bits) edit_update_font_margins(h, e, font_bits);
         invalidate(h);
         return 0;
     }
     case 0x00D4: return MAKELONG_(e->lmargin, e->rmargin);                                   /* EM_GETMARGINS */
+    case 0x00D8:                                                                             /* EM_SETIMESTATUS */
+        if (wp == 1 /* EMSIS_COMPOSITIONSTRING */) e->ime_status = (UINT)lp & 0xFFFFu;
+        return 1;
+    case 0x00D9:                                                                             /* EM_GETIMESTATUS */
+        return wp == 1 /* EMSIS_COMPOSITIONSTRING */ ? (LRESULT)e->ime_status : 1;
+    case 0x010F: {                                                                           /* WM_IME_COMPOSITION */
+        if ((e->ime_status & 1u /* EIMES_GETCOMPSTRATONCE */) && (lp & 0x0800 /* GCS_RESULTSTR */)) {
+            FN("imm32", HANDLE (WINAPI *)(HWND), ImmGetContext);
+            FN("imm32", LONG (WINAPI *)(HANDLE, DWORD, void *, DWORD), ImmGetCompositionStringW);
+            FN("imm32", BOOL (WINAPI *)(HWND, HANDLE), ImmReleaseContext);
+            if (ImmGetContext_ && ImmGetCompositionStringW_ && ImmReleaseContext_) {
+                if (HANDLE himc = ImmGetContext_(h)) {
+                    LONG cb = ImmGetCompositionStringW_(himc, 0x0800, nullptr, 0);
+                    std::u16string s;
+                    if (cb > 0) {
+                        s.resize((size_t)cb / 2);
+                        LONG got = ImmGetCompositionStringW_(himc, 0x0800, s.data(), (DWORD)(s.size() * 2));
+                        s.resize(got > 0 ? (size_t)got / 2 : 0);
+                    }
+                    ImmReleaseContext_(h, himc);
+                    if (!s.empty() && !(style_of(h) & ES_READONLY)) replace_sel(h, e, std::move(s), true, true);
+                    return 0;
+                }
+            }
+        }
+        return def(h, m, wp, lp);
+    }
     case 0x00D6: {                                                                           /* EM_POSFROMCHAR */
         int pos = (int)wp;
         if (pos < 0 || pos >= (int)e->text.size()) return -1;

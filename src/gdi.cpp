@@ -249,9 +249,9 @@ static void init_stock()
     stock[18] = add_stock(new_brush(0, 0xFFFFFF, 0));   /* DC_BRUSH: the DC's colour */
     stock[19] = add_stock(new_pen(0, 0, 0));             /* DC_PEN */
     default_bitmap = new_bitmap(1, 1, 1);
-    stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
+    stock[20] = add_stock(default_bitmap);               /* STOCK_LAST + 1 (20): 1x1 monochrome default bitmap */
     gdi_obj *cs = new gdi_obj(); cs->type = G_COLORSPACE;
-    stock[20] = add_stock(cs);                           /* stock sRGB color space (OBJ_COLORSPACE) */
+    stock[21] = add_stock(cs);                           /* stock sRGB color space (OBJ_COLORSPACE) */
     __atomic_store_n(&stock_ready, 1, __ATOMIC_RELEASE);
 }
 void tt_gdi::ensure_stock() { if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock); }
@@ -746,7 +746,7 @@ typedef struct { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bm
 static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const void *bits)
 {
     ensure_stock();
-    if (!w || !h) return stock[21];
+    if (!w || !h) return stock[20];
     if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
     gdi_bitmap *bm = new_bitmap(w, h, b);
@@ -771,7 +771,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     gdi_dc *dc = gdi_get_dc(hdc);
     if (!dc) return nullptr;
     if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
-    if (w == 0 || h == 0) return stock[21];
+    if (w == 0 || h == 0) return stock[20];
     /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
     if (dc->kind == 0 && dc->surface && dc->surface->dib) {
         gdi_bitmap *src = dc->surface;
@@ -1042,7 +1042,7 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
     }
     else return nullptr;
     if (w < 0) return nullptr;
-    if (!w || !h) { ensure_stock(); return stock[21]; }
+    if (!w || !h) { ensure_stock(); return stock[20]; }
     HGDIOBJ hb = hdc ? tt_CreateCompatibleBitmap(hdc, (int)w, (int)h) : tt_CreateBitmap((int)w, (int)h, 1, 1, nullptr);
     if (!hb) return nullptr;
     if ((init & 4 /* CBM_INIT */) && bits && bi) {

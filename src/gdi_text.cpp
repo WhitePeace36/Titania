@@ -244,7 +244,8 @@ const char *generic_for(int pitch)
 const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *const metric_serif[] = { "Liberation Serif", "Tinos", nullptr },
     *const metric_mono[] = { "Liberation Mono", "Cousine", nullptr }, *const carlito[] = { "Carlito", nullptr },
     *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
-    *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr };
+    *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr },
+    *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr };
 const char *const *metric_family(const std::string &lface)   /* constant tables: no function-local statics to construct */
 {
     const char *const *sans = metric_sans, *const *serif = metric_serif, *const *mono = metric_mono;
@@ -253,7 +254,7 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
         { "times new roman", serif }, { "times", serif }, { "ms serif", serif },
         { "courier new", mono }, { "courier", mono },
         { "calibri", carlito }, { "cambria", caladea }, { "segoe ui", selawik }, { "arial narrow", narrow },
-        { "georgia", gelasio }, { "tahoma", dejavu }, { "verdana", dejavu }, { "system", dejavu },
+        { "georgia", gelasio }, { "tahoma", metric_tahoma }, { "verdana", dejavu }, { "system", dejavu },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
     return nullptr;
@@ -1727,6 +1728,20 @@ static WINAPI DWORD tt_GetGlyphOutlineA(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
 /* ------------------------------------------------------------------ drawing text */
 
 namespace {
+/* Windows GDI ANTIALIASED_QUALITY 16-level grayscale gamma-ramp blending (matches GGO_GRAY4_BITMAP) */
+static inline uint32_t gdi_aa_comp(uint32_t dst, uint32_t text, uint32_t alpha)
+{
+    static constexpr uint8_t ramp[17] = {
+        0, 0x4d, 0x68, 0x7c, 0x8c, 0x9a, 0xa7, 0xb2,
+        0xbd, 0xc7, 0xd0, 0xd9, 0xe1, 0xe9, 0xf0, 0xf8, 0xff
+    };
+    if (alpha >= 16) return text;
+    if (alpha <= 1 || text == dst) return dst;
+    uint32_t min_c = (ramp[alpha] * text) / 0xffu;
+    uint32_t max_c = ramp[16 - alpha] + ((0xffu - ramp[16 - alpha]) * text) / 0xffu;
+    if (dst > text) return text + ((dst - text) * (max_c - text)) / (0xffu - text);
+    return text - ((text - dst) * (text - min_c)) / text;
+}
 void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, int y, uint32_t color, RECT &touched)
 {
     if (!gl.w || !gl.h) return;
@@ -1741,11 +1756,13 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
             for (int xx = x0; xx < x1; xx++) {
                 uint32_t a = m[xx];
                 if (!a) continue;
-                if (a == 255) { row[xx] = color; continue; }
+                uint32_t alpha = (a * 16u + 127u) / 255u;
+                if (alpha <= 1) continue;
+                if (alpha >= 16) { row[xx] = color; continue; }
                 uint32_t d = row[xx];
-                uint32_t r = ((d >> 16) & 0xFF) + (((int)cr - (int)((d >> 16) & 0xFF)) * (int)a) / 255;
-                uint32_t gg = ((d >> 8) & 0xFF) + (((int)cg - (int)((d >> 8) & 0xFF)) * (int)a) / 255;
-                uint32_t bb = (d & 0xFF) + (((int)cb - (int)(d & 0xFF)) * (int)a) / 255;
+                uint32_t r = gdi_aa_comp((d >> 16) & 0xFF, cr, alpha);
+                uint32_t gg = gdi_aa_comp((d >> 8) & 0xFF, cg, alpha);
+                uint32_t bb = gdi_aa_comp(d & 0xFF, cb, alpha);
                 row[xx] = (r << 16) | (gg << 8) | bb;
             }
         }

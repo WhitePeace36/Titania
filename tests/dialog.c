@@ -728,7 +728,7 @@ int main(int argc, char **argv)
         *(WORD *)line = 15;
         CHECK(SendMessageW(ml, EM_GETLINE, 9, (LPARAM)line) == 0);
         MSG ret = { ml, WM_KEYDOWN, VK_RETURN, 0 };
-        CHECK(!(SendMessageW(ml, WM_GETDLGCODE, VK_RETURN, (LPARAM)&ret) & DLGC_WANTALLKEYS));   /* plain Return: the dialog's */
+        CHECK(SendMessageW(ml, WM_GETDLGCODE, VK_RETURN, (LPARAM)&ret) & DLGC_WANTALLKEYS);      /* Win11: ES_MULTILINE always returns DLGC_WANTALLKEYS */
         CHECK(SendMessageW(ml, WM_GETDLGCODE, 0, 0) & DLGC_WANTALLKEYS);
         DestroyWindow(num); DestroyWindow(ml);
     }

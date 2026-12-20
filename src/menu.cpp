@@ -1542,9 +1542,15 @@ void menu_select(tracker *t, menu *m, int idx, bool mouse)
 void select_item(tracker *t, size_t lv, int idx, bool mouse)
 {
     if (menu_aborted || lv >= t->pops.size()) return;
-    if (t->pops[lv].sel == idx) return;
+    int prev = t->pops[lv].sel;
+    if (prev == idx) return;
     t->pops[lv].sel = idx;
     level l = t->pops[lv];
+    {
+        tt::ScopedLock lk(menu_lock);
+        if (prev >= 0 && (size_t)prev < l.m->items.size()) l.m->items[(size_t)prev].state &= ~MFS_HILITE_;
+        if (idx >= 0 && (size_t)idx < l.m->items.size()) l.m->items[(size_t)idx].state |= MFS_HILITE_;
+    }
     redraw_popup(t, l);
     if (!menu_aborted && idx >= 0 && lv < t->pops.size() && t->pops[lv].m.get() == l.m.get())
         menu_select(t, l.m.get(), idx, mouse);
@@ -1555,7 +1561,11 @@ void close_from(tracker *t, size_t lv)
     while (t->pops.size() > lv) {
         level l = t->pops.back();
         t->pops.pop_back();
-        { tt::ScopedLock lk(menu_lock); l.m->wnd = nullptr; }
+        {
+            tt::ScopedLock lk(menu_lock);
+            if (l.sel >= 0 && (size_t)l.sel < l.m->items.size()) l.m->items[(size_t)l.sel].state &= ~MFS_HILITE_;
+            l.m->wnd = nullptr;
+        }
         HMENU hm = menu_handle(l.m.get());
         if (l.wnd) { guarded_destroy_window(l.wnd); any = true; }
         /* Windows keeps hwndMenu visible to GetMenuBarInfo during WM_UNINITMENUPOPUP (Wine user32:menu) */
@@ -2205,17 +2215,17 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        if (!mbi || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return FALSE;
     }
-    if (!mbi || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!mbi || !tt_mem_writable(mbi, sizeof *mbi) || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (id < 0) return FALSE;
     menu_hold hold;
     bool prev = menu_aborted; menu_aborted = false;
     BOOL ret = FALSE;
     MenuRef m; HWND mwnd = nullptr;
     if (obj == -3 /* OBJID_MENU */) m = (w->style & 0x40000000) ? MenuRef{} : get_menu(w->menu);
-    else if (obj == -4 /* OBJID_CLIENT */) { m = get_menu((HMENU)guarded_send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); mwnd = h; }
+    else if (obj == -4 /* OBJID_CLIENT */) { m = get_menu((HMENU)guarded_send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); }
     else if (obj != -1 /* OBJID_SYSMENU */) goto out;
     if (menu_aborted) goto out;
     if (!m) { if (obj == -4) tt_set_last_error(1401); goto out; }
@@ -2244,9 +2254,14 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
         mbi->rcBar = r; mbi->hMenu = menu_handle(m.get());
         item mi; MenuRef sub;
         bool has_mi = (id > 0) && copy_item(m.get(), (int)(id - 1), &mi, &sub);
-        if (obj == -3 && id > 0 && cur && cur->barwnd == h && has_mi && sub) {
-            if (!cur->pops.empty() && cur->pops[0].m.get() == sub.get()) mwnd = cur->pops[0].wnd;
-            else if (cur->uninit_m.get() == sub.get()) mwnd = cur->uninit_wnd;
+        if (id > 0 && cur && has_mi && sub) {
+            if (obj == -3 && cur->barwnd == h) {
+                if (!cur->pops.empty() && cur->pops[0].m.get() == sub.get()) mwnd = cur->pops[0].wnd;
+                else if (cur->uninit_m.get() == sub.get()) mwnd = cur->uninit_wnd;
+            } else if (obj == -4) {
+                for (size_t k = 0; k + 1 < cur->pops.size(); k++)
+                    if (cur->pops[k].wnd == h && cur->pops[k + 1].m.get() == sub.get()) { mwnd = cur->pops[k + 1].wnd; break; }
+            }
         }
         mbi->hwndMenu = mwnd;
         bool bar_focus = cur && ((obj == -3 && cur->barwnd == h) || obj == -4);

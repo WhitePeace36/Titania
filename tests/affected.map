@@ -5098,3 +5098,15 @@ src/msi_api.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
 src/msi_package.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
 src/msi_product.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
 src/msi_ext.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
+
+# wave_1305_edit_gdi_conformance: Win11 26100 gdi32 dib/gdiobj, gdiplus graphics/image, shared Edit v5/v6, Menu, IMM, SetFocus parity
+tests/wave_1305_edit_gdi_conformance.c ^wave_1305_edit_gdi_conformance\b
+src/gdi.cpp               ^wave_1305_edit_gdi_conformance\b
+src/gdi_dc.cpp            ^wave_1305_edit_gdi_conformance\b
+src/gdi_text.cpp          ^wave_1305_edit_gdi_conformance\b
+src/gdiplus.cpp           ^wave_1305_edit_gdi_conformance\b
+src/wic_codecs.cpp        ^wave_1305_edit_gdi_conformance\b
+src/stdctrls.cpp          ^wave_1305_edit_gdi_conformance\b
+src/menu.cpp              ^wave_1305_edit_gdi_conformance\b
+src/imm.cpp               ^wave_1305_edit_gdi_conformance\b
+src/user32_geom.cpp       ^wave_1305_edit_gdi_conformance\b

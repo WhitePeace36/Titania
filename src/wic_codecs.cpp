@@ -564,7 +564,13 @@ void png_read_mem(png_structp png, png_bytep out, png_size_t len)
     memcpy(out, s->p + s->pos, len);
     s->pos += len;
 }
-void png_err_cb(png_structp png, png_const_charp) { tt_real_siglongjmp(png_jmpbuf(png), 1); }
+struct png_err_ctx { volatile bool short_idat; };
+void png_err_cb(png_structp png, png_const_charp msg)
+{
+    if (png_err_ctx *e = (png_err_ctx *)png_get_error_ptr(png))
+        e->short_idat = msg && (strstr(msg, "Not enough image data") || strstr(msg, "Too few"));
+    tt_real_siglongjmp(png_jmpbuf(png), 1);
+}
 void png_warn_cb(png_structp, png_const_charp) {}
 
 static const BYTE png_sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
@@ -657,11 +663,19 @@ public:
         BYTE *volatile scratch = y0 ? (BYTE *)malloc(scratch_size) : nullptr;   /* freed after a longjmp too */
         if (y0 && !scratch) return E_OUTOFMEMORY;
         png_src src = { data->p, data->n, 0 };
-        png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_err_cb, png_warn_cb);
+        png_err_ctx err_ctx = { false };
+        png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &err_ctx, png_err_cb, png_warn_cb);
         if (!png) { free(scratch); return E_OUTOFMEMORY; }
         png_infop info = png_create_info_struct(png);
         if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); free(scratch); return E_OUTOFMEMORY; }
-        if (setjmp(png_jmpbuf(png))) { png_destroy_read_struct(&png, &info, nullptr); free(scratch); return WINCODEC_ERR_BADIMAGE; }
+        volatile bool in_rows = false;
+        volatile UINT cur_y = 0;
+        if (setjmp(png_jmpbuf(png))) {
+            bool short_idat = in_rows && cur_y >= y0 && err_ctx.short_idat;
+            png_destroy_read_struct(&png, &info, nullptr);
+            free(scratch);
+            return short_idat ? S_OK : WINCODEC_ERR_BADIMAGE;
+        }
         png_set_read_fn(png, &src, png_read_mem);
         png_set_crc_action(png, PNG_CRC_QUIET_USE, PNG_CRC_QUIET_USE);
         png_set_user_limits(png, 0x7fffffff, 0x7fffffff);
@@ -680,9 +694,12 @@ public:
         else if (depth == 16) png_set_swap(png);
         int passes = png_set_interlace_handling(png);
         png_read_update_info(png, info);
-        if (png_get_rowbytes(png, info) > stride) { png_destroy_read_struct(&png, &info, nullptr); free(scratch); return WINCODEC_ERR_BADIMAGE; }
+        size_t rb = png_get_rowbytes(png, info);
+        if (rb > stride) { png_destroy_read_struct(&png, &info, nullptr); free(scratch); return WINCODEC_ERR_BADIMAGE; }
+        for (UINT i = 0; i < rows; i++) memset(dst + (size_t)i * stride, 0, rb);
+        in_rows = true;
         for (int pass = 0; pass < passes; pass++)
-            for (UINT y = 0; y < y0 + rows; y++) png_read_row(png, y < y0 ? scratch : dst + (size_t)(y - y0) * stride, nullptr);
+            for (UINT y = 0; y < y0 + rows; y++) { cur_y = y; png_read_row(png, y < y0 ? scratch : dst + (size_t)(y - y0) * stride, nullptr); }
         png_destroy_read_struct(&png, &info, nullptr);
         free(scratch);
         return S_OK;
