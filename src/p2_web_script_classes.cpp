@@ -19188,7 +19188,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             if (!pUrl || !pSize || !tt_mem_writable(pUrl, sizeof(void *)) || !tt_mem_writable(pSize, sizeof(int32_t))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pUrl = nullptr; *pSize = 0; } return E_INVALIDARG; }
             const auto &s = p_->attrs_[(size_t)i].uri;
             *pUrl = reinterpret_cast<const WCHAR *>(s.c_str());
             *pSize = (int32_t)s.size();
@@ -19199,7 +19199,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             if (!pLn || !pSize || !tt_mem_writable(pLn, sizeof(void *)) || !tt_mem_writable(pSize, sizeof(int32_t))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pLn = nullptr; *pSize = 0; } return E_INVALIDARG; }
             const auto &s = p_->attrs_[(size_t)i].local;
             *pLn = reinterpret_cast<const WCHAR *>(s.c_str());
             *pSize = (int32_t)s.size();
@@ -19210,7 +19210,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             if (!pQn || !pSize || !tt_mem_writable(pQn, sizeof(void *)) || !tt_mem_writable(pSize, sizeof(int32_t))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pQn = nullptr; *pSize = 0; } return E_INVALIDARG; }
             const auto &s = p_->attrs_[(size_t)i].qname;
             *pQn = reinterpret_cast<const WCHAR *>(s.c_str());
             *pSize = (int32_t)s.size();
@@ -19240,7 +19240,8 @@ class SAXAttributesObj final : public IMXAttributes_ {
         }
         HRESULT WINAPI getIndexFromName(const WCHAR *pUri, int32_t cUri, const WCHAR *pLn, int32_t cLn, int32_t *index) override
         {
-            if (!index || !tt_mem_writable(index, sizeof(int32_t))) return E_POINTER;
+            if (!index || !tt_mem_writable(index, sizeof(int32_t))) return p_->is_v6_ ? E_INVALIDARG : E_POINTER;
+            if (!pUri || !pLn) return E_INVALIDARG;
             std::u16string u, l;
             if (!safe_read_wstr_len(pUri, cUri, &u) || !safe_read_wstr_len(pLn, cLn, &l)) return E_INVALIDARG;
             pthread_mutex_lock(&p_->mu_);
@@ -19252,7 +19253,8 @@ class SAXAttributesObj final : public IMXAttributes_ {
         }
         HRESULT WINAPI getIndexFromQName(const WCHAR *pQn, int32_t nQn, int32_t *index) override
         {
-            if (!index || !tt_mem_writable(index, sizeof(int32_t))) return E_POINTER;
+            if (!index || !tt_mem_writable(index, sizeof(int32_t))) return p_->is_v6_ ? E_INVALIDARG : E_POINTER;
+            if (!pQn) return E_INVALIDARG;
             std::u16string q;
             if (!safe_read_wstr_len(pQn, nQn, &q)) return E_INVALIDARG;
             pthread_mutex_lock(&p_->mu_);
@@ -19266,7 +19268,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             if (!pType || !pSize || !tt_mem_writable(pType, sizeof(void *)) || !tt_mem_writable(pSize, sizeof(int32_t))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pType = nullptr; *pSize = 0; } return E_INVALIDARG; }
             const auto &s = p_->attrs_[(size_t)i].type;
             *pType = reinterpret_cast<const WCHAR *>(s.c_str());
             *pSize = (int32_t)s.size();
@@ -19292,7 +19294,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             if (!pVal || !nVal || !tt_mem_writable(pVal, sizeof(void *)) || !tt_mem_writable(nVal, sizeof(int32_t))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pVal = nullptr; *nVal = 0; } return E_INVALIDARG; }
             const auto &s = p_->attrs_[(size_t)i].value;
             *pVal = reinterpret_cast<const WCHAR *>(s.c_str());
             *nVal = (int32_t)s.size();
@@ -19318,6 +19320,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
 
     LONG refs_ = 1;
     bool reader_owned_ = false;
+    bool is_v6_ = false;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Attr> attrs_;
     SaxTearOff sax_{ this };
@@ -19325,7 +19328,8 @@ class SAXAttributesObj final : public IMXAttributes_ {
     ~SAXAttributesObj() { pthread_mutex_destroy(&mu_); }
 
 public:
-    explicit SAXAttributesObj(bool reader_owned = false) : reader_owned_(reader_owned) {}
+    explicit SAXAttributesObj(bool reader_owned = false, bool is_v6 = false)
+        : reader_owned_(reader_owned), is_v6_(is_v6) {}
     ISAXAttributes_ *sax_iface() { return &sax_; }
     void push_attr(std::u16string uri, std::u16string local, std::u16string qname, std::u16string type, std::u16string value)
     {
@@ -19369,9 +19373,9 @@ public:
     HRESULT WINAPI addAttribute(BSTR uri, BSTR localName, BSTR QName, BSTR type, BSTR value) override
     {
         Attr a;
-        if (!safe_read_wstr(uri, &a.uri, false) || !safe_read_wstr(localName, &a.local, false) ||
-            !safe_read_wstr(QName, &a.qname, false) || !safe_read_wstr(type, &a.type, false) ||
-            !safe_read_wstr(value, &a.value, false)) return E_INVALIDARG;
+        if (!safe_read_wstr(uri, &a.uri, is_v6_) || !safe_read_wstr(localName, &a.local, is_v6_) ||
+            !safe_read_wstr(QName, &a.qname, is_v6_) || !safe_read_wstr(type, &a.type, is_v6_) ||
+            !safe_read_wstr(value, &a.value, is_v6_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         attrs_.push_back(std::move(a));
         pthread_mutex_unlock(&mu_);
@@ -19716,6 +19720,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     bool feat_prohibit_dtd_ = false;
     bool feat_normalize_lb_ = true;
     bool feat_exhaustive_errors_ = false;
+    bool feat_schema_val_ = false;
+    int32_t max_xml_size_ = 0;
+    int32_t max_elem_depth_ = 5000;
     bool is_msxml6_ = false;
     LONG aborted_ = 0;
     LiveSAXLocatorObj *active_loc_ = nullptr;
@@ -19768,6 +19775,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         bool prohibit_dtd = false;
         bool normalize_lb = true;
         bool is_v6 = false;
+        int32_t max_depth = 5000;
         bool raw_utf8_input = true;
         LONG *aborted = nullptr;
         HRESULT hr = S_OK;
@@ -19785,11 +19793,13 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                    xmlStrcasecmp(ctxt->encoding, BAD_CAST "ASCII") == 0;
         }
 
+        bool cb_failed(HRESULT r) const { return is_v6 ? FAILED(r) : (r != S_OK); }
+
         void pos_at(size_t off, int32_t *out_line, int32_t *out_col)
         {
             if (!raw_utf8()) {
                 *out_line = (ctxt && ctxt->input && ctxt->input->line > 0) ? ctxt->input->line : 1;
-                *out_col = (ctxt && ctxt->input && ctxt->input->col > 0) ? ctxt->input->col : 1;
+                *out_col = (ctxt && ctxt->input && ctxt->input->col > 0) ? (ctxt->input->col + (is_v6 ? 0 : 1)) : 1;
                 return;
             }
             const size_t total = bytes->size();
@@ -19870,17 +19880,18 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             return false;
         }
 
-        void emit_chars_with_lb(size_t raw_start, size_t raw_end, const xmlChar *ch_utf8, int len)
+        void emit_chars_with_lb(size_t raw_start, size_t raw_end, const xmlChar *ch_utf8, int len, size_t final_pos_off = (size_t)-1)
         {
             if (check_abort() || !ch || len <= 0) return;
             static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+            size_t end_off = (final_pos_off != (size_t)-1) ? final_pos_off : raw_end;
             auto emit_one = [&](const std::u16string &txt) {
                 if (txt.empty()) return;
                 int32_t sl = 1, sc = 1;
-                pos_at(is_v6 ? raw_end : raw_start, &sl, &sc);
+                pos_at(is_v6 ? end_off : raw_start, &sl, &sc);
                 loc->set_pos(sl, sc);
                 HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                if (r != S_OK) fail_parse(r, kCb);
+                if (cb_failed(r)) fail_parse(r, kCb);
             };
             bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
             if (!can_slice) {
@@ -19897,20 +19908,53 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     : tt_utf8_to_u16(std::string(raw, raw_len)));
                 return;
             }
-            bool has_crlf = false;
+            bool has_cr = false;
             if (!has_ent) {
-                for (size_t i = 0; i + 1 < raw_len; i++) {
-                    if (raw[i] == '\r' && raw[i + 1] == '\n') { has_crlf = true; break; }
+                for (size_t i = 0; i < raw_len; i++) {
+                    if (raw[i] == '\r') { has_cr = true; break; }
                 }
             }
-            if (!has_crlf) {
+            if (!has_cr) {
                 emit_one(tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len)));
                 return;
             }
-            /* Split on \r\n to match MSXML SAX chunking and column advancement */
+            if (is_v6) {
+                /* MSXML6 splits before \r or \r\n and delivers \n alone at (next_line, col=0) */
+                size_t p = 0;
+                while (p < raw_len) {
+                    if (raw[p] == '\r') {
+                        size_t step = (p + 1 < raw_len && raw[p + 1] == '\n') ? 2u : 1u;
+                        int32_t el = 1, ec = 1;
+                        pos_at(raw_start + p + step, &el, &ec);
+                        loc->set_pos(el, 0);
+                        static const WCHAR kLf = '\n';
+                        HRESULT r = ch->characters(&kLf, 1);
+                        if (cb_failed(r)) { fail_parse(r, kCb); return; }
+                        p += step;
+                        continue;
+                    }
+                    size_t q = p;
+                    std::string chunk;
+                    while (q < raw_len && raw[q] != '\r') {
+                        chunk.push_back(raw[q++]);
+                    }
+                    std::u16string txt = tt_utf8_to_u16(chunk);
+                    if (!txt.empty()) {
+                        int32_t el = 1, ec = 1;
+                        size_t pos_off = (q == raw_len) ? end_off : (raw_start + q);
+                        pos_at(pos_off, &el, &ec);
+                        loc->set_pos(el, ec);
+                        HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                        if (cb_failed(r)) { fail_parse(r, kCb); return; }
+                    }
+                    p = q;
+                }
+                return;
+            }
+            /* Split on \r\n to match MSXML3 SAX chunking and column advancement */
             size_t p = 0;
             int32_t cur_sl = 1, col = 1;
-            if (!is_v6) pos_at(raw_start, &cur_sl, &col);
+            pos_at(raw_start, &cur_sl, &col);
             while (p < raw_len) {
                 size_t q = p;
                 int32_t adv = 0;
@@ -19935,15 +19979,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
                 std::u16string txt = tt_utf8_to_u16(chunk);
                 if (!txt.empty()) {
-                    if (is_v6) {
-                        int32_t el = 1, ec = 1;
-                        pos_at(raw_start + q, &el, &ec);
-                        loc->set_pos(el, ec);
-                    } else {
-                        loc->set_pos(cur_sl, col);
-                    }
+                    loc->set_pos(cur_sl, col);
                     HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                    if (r != S_OK) { fail_parse(r, kCb); return; }
+                    if (cb_failed(r)) { fail_parse(r, kCb); return; }
                 }
                 col += adv;
                 p = q;
@@ -19968,10 +20006,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                                      int nb_attributes, int /*nb_defaulted*/, const xmlChar **attributes)
     {
         auto *ctx = static_cast<SaxParseCtx *>(vctx);
-        if (ctx->check_abort() || !ctx->ch) return;
-        if (ctx->stack.size() > 512) {
+        if (ctx->check_abort()) return;
+        if (ctx->max_depth > 0 && (int32_t)ctx->stack.size() >= ctx->max_depth) {
             static const WCHAR kDep[] = { 'M','a','x',' ','d','e','p','t','h',0 };
-            ctx->fail_parse(E_FAIL, kDep);
+            ctx->fail_parse(ctx->is_v6 ? (HRESULT)0xC00CEE92u : (HRESULT)0x80004004u, kDep);
+            return;
+        }
+        if (!ctx->ch) {
+            ctx->stack.push_back({});
             return;
         }
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
@@ -20000,7 +20042,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 frame.prefixes.push_back(pfx);
                 HRESULT r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
                                                         reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
-                if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                 if (ctx->check_abort()) return;
             }
         }
@@ -20021,7 +20063,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
             }
         };
-        if (!ctx->is_v6) push_ns_attrs();
+        bool ns_first = (!ctx->is_v6 || !ctx->use_ns);
+        if (ns_first) push_ns_attrs();
         for (int i = 0; i < nb_attributes; i++) {
             const xmlChar *al_c = attributes[i * 5 + 0];
             const xmlChar *ap_c = attributes[i * 5 + 1];
@@ -20074,7 +20117,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (!ctx->use_ns) { au.clear(); al.clear(); }
             ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", tt_utf8_to_u16(norm));
         }
-        if (ctx->is_v6) push_ns_attrs();
+        if (!ns_first) push_ns_attrs();
 
         std::u16string eu = (ctx->use_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
         std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
@@ -20084,20 +20127,21 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                                           reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
                                           reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size(),
                                           ctx->is_v6 ? ctx->loc->attrs_iface() : ctx->atts->sax_iface());
-        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         ctx->prev_end_off = off;
     }
 
     static void sax_cb_end_elem_ns(void *vctx, const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri)
     {
         auto *ctx = static_cast<SaxParseCtx *>(vctx);
-        if (ctx->check_abort() || !ctx->ch) return;
+        if (ctx->check_abort()) return;
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
         SaxParseCtx::ElemFrame frame;
         if (!ctx->stack.empty()) {
             frame = std::move(ctx->stack.back());
             ctx->stack.pop_back();
         }
+        if (!ctx->ch) return;
         size_t off = ctx->cur_offset();
         if (frame.self_close) {
             ctx->loc->set_pos(frame.line, frame.col);
@@ -20123,13 +20167,22 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         HRESULT r = ctx->ch->endElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
                                         reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
                                         reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size());
-        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         if (ctx->check_abort()) return;
-        for (size_t i = frame.prefixes.size(); i > 0; i--) {
-            const std::u16string &pfx = frame.prefixes[i - 1];
-            r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
-            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
-            if (ctx->check_abort()) return;
+        if (ctx->is_v6) {
+            for (size_t i = 0; i < frame.prefixes.size(); i++) {
+                const std::u16string &pfx = frame.prefixes[i];
+                r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
+                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
+                if (ctx->check_abort()) return;
+            }
+        } else {
+            for (size_t i = frame.prefixes.size(); i > 0; i--) {
+                const std::u16string &pfx = frame.prefixes[i - 1];
+                r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
+                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
+                if (ctx->check_abort()) return;
+            }
         }
         ctx->prev_end_off = off;
     }
@@ -20161,11 +20214,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ctx->loc->set_pos(sl, sc);
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
             HRESULT r = ctx->lex->startCDATA();
-            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+            if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
             if (ctx->check_abort()) return;
         }
         if (ctx->ch && len > 0) {
-            ctx->emit_chars_with_lb(data_start, data_end, val, len);
+            ctx->emit_chars_with_lb(data_start, data_end, val, len, (ctx->is_v6 && off > 0) ? (off - 1) : data_end);
             if (ctx->check_abort()) return;
         }
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
@@ -20175,7 +20228,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 ctx->loc->set_pos(el, ec);
             }
             HRESULT r = ctx->lex->endCDATA();
-            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+            if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         }
         ctx->prev_end_off = off;
     }
@@ -20201,7 +20254,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         }
         HRESULT r = ctx->ch->processingInstruction(reinterpret_cast<const WCHAR *>(tgt.c_str()), (int32_t)tgt.size(),
                                                    reinterpret_cast<const WCHAR *>(dat.c_str()), (int32_t)dat.size());
-        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         ctx->prev_end_off = off;
     }
 
@@ -20217,7 +20270,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx->loc->set_pos(line, col);
             std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
             HRESULT r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+            if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         }
         ctx->prev_end_off = off;
     }
@@ -20232,6 +20285,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ComBox<SAXAttributesObj> atts_box;
         std::u16string sys_id;
         bool use_ns = true, ns_pfx = true, prohibit_dtd = false, normalize_lb = true, is_v6 = false;
+        int32_t max_xml_kb = 0, max_depth = 5000;
         pthread_mutex_lock(&mu_);
         ch = content_;
         eh = error_;
@@ -20249,11 +20303,25 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         prohibit_dtd = feat_prohibit_dtd_;
         normalize_lb = feat_normalize_lb_;
         is_v6 = is_msxml6_;
+        max_xml_kb = max_xml_size_;
+        max_depth = max_elem_depth_;
         atts_box = reader_attrs_;
         pthread_mutex_unlock(&mu_);
 
+        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
+        if (max_xml_kb > 0 && (uint64_t)bytes.size() > (uint64_t)max_xml_kb * 1024ull) {
+            HRESULT sz_hr = is_v6 ? (HRESULT)0xC00CEE91u : E_FAIL;
+            static const WCHAR kSz[] = { 'M','a','x',' ','X','M','L',' ','s','i','z','e',' ','e','x','c','e','e','d','e','d',0 };
+            if (eh && probe_com_vtable(eh->ptr, 6)) {
+                auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, nullptr);
+                if (loc) { eh->ptr->fatalError(loc, kSz, sz_hr); loc->Release(); }
+            }
+            if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kSz, sz_hr);
+            return sz_hr;
+        }
+
         if (!atts_box) {
-            auto *na = new (std::nothrow) SAXAttributesObj(true);
+            auto *na = new (std::nothrow) SAXAttributesObj(true, is_v6);
             if (!na) return E_OUTOFMEMORY;
             ComBox<SAXAttributesObj> nb = adopt_com(na);
             if (!nb) return E_OUTOFMEMORY;
@@ -20263,11 +20331,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             pthread_mutex_unlock(&mu_);
         }
 
-        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
         HRESULT hr = S_OK;
         bool ran_sax_stream = false;
 
-        if (ch && probe_com_vtable(ch->ptr, 14)) {
+        if ((ch && probe_com_vtable(ch->ptr, 14)) || (!vb_ch && !vb_lex && !sax_decl && !vb_decl && !dtd && !vb_dtd)) {
             ran_sax_stream = true;
             auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, is_v6 ? static_cast<IUnknown *>(this) : nullptr);
             if (!loc) return E_OUTOFMEMORY;
@@ -20282,11 +20349,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             static const WCHAR kCbErr[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
             static const WCHAR kXmlErr[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
 
-            HRESULT phr = ch->ptr->putDocumentLocator(loc);
-            if (FAILED(phr)) {
-                if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
-                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
-                return phr;
+            ISAXContentHandler_ *ch_raw = (ch && probe_com_vtable(ch->ptr, 14)) ? ch->ptr : nullptr;
+            if (ch_raw) {
+                HRESULT phr = ch_raw->putDocumentLocator(loc);
+                if (FAILED(phr)) {
+                    if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
+                    if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
+                    return phr;
+                }
             }
             if (is_v6) {
                 size_t p0 = 0;
@@ -20305,16 +20375,18 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     }
                 }
             }
-            phr = ch->ptr->startDocument();
-            if (phr != S_OK) {
-                if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
-                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
-                return phr;
+            if (ch_raw) {
+                HRESULT phr = ch_raw->startDocument();
+                if (is_v6 ? FAILED(phr) : (phr != S_OK)) {
+                    if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
+                    if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
+                    return phr;
+                }
             }
 
             SaxParseCtx ctx;
             ctx.bytes = &bytes;
-            ctx.ch = ch->ptr;
+            ctx.ch = ch_raw;
             ctx.eh = eh ? eh->ptr : nullptr;
             ctx.lex = sax_lex ? static_cast<ISAXLexicalHandler_ *>(sax_lex->ptr) : nullptr;
             ctx.loc = loc;
@@ -20324,6 +20396,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx.prohibit_dtd = prohibit_dtd;
             ctx.normalize_lb = normalize_lb;
             ctx.is_v6 = is_v6;
+            ctx.max_depth = max_depth;
             if (bytes.size() >= 2 &&
                 (((unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ||
                  ((unsigned char)bytes[0] == 0xFE && (unsigned char)bytes[1] == 0xFF) ||
@@ -20369,13 +20442,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             }
             xmlFreeParserCtxt(ctxt);
             hr = ctx.hr;
-            if (hr == S_OK && !ctx.err_reported) {
+            if (hr == S_OK && !ctx.err_reported && ch_raw) {
                 if (!is_v6) loc->set_pos(0, 0);
-                hr = ch->ptr->endDocument();
-                if (hr != S_OK && eh && probe_com_vtable(eh->ptr, 6))
+                hr = ch_raw->endDocument();
+                if ((is_v6 ? FAILED(hr) : (hr != S_OK)) && eh && probe_com_vtable(eh->ptr, 6))
                     eh->ptr->fatalError(loc, kCbErr, hr);
+                if (is_v6 && SUCCEEDED(hr)) hr = S_OK;
             }
-            if (hr != S_OK) return hr;
+            if (is_v6 ? FAILED(hr) : (hr != S_OK)) return hr;
         }
 
         if (!ran_sax_stream || vb_ch || vb_lex || sax_decl || vb_decl || dtd || vb_dtd) {
@@ -20425,7 +20499,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
 public:
     explicit SAXXMLReaderObj(bool default_prohibit_dtd = false)
-        : feat_prohibit_dtd_(default_prohibit_dtd), is_msxml6_(default_prohibit_dtd) {}
+        : feat_prohibit_dtd_(default_prohibit_dtd), max_elem_depth_(default_prohibit_dtd ? 256 : 5000), is_msxml6_(default_prohibit_dtd) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -20460,8 +20534,9 @@ public:
         if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) *pValue = feat_namespaces_ ? VARIANT_TRUE : VARIANT_FALSE;
         else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) *pValue = feat_ns_prefixes_ ? VARIANT_TRUE : VARIANT_FALSE;
         else if (ascii_ieq_cstr(f, "prohibit-dtd")) *pValue = feat_prohibit_dtd_ ? VARIANT_TRUE : VARIANT_FALSE;
-        else if (ascii_ieq_cstr(f, "normalize-line-breaks")) *pValue = feat_normalize_lb_ ? VARIANT_TRUE : VARIANT_FALSE;
-        else if (ascii_ieq_cstr(f, "exhaustive-errors")) *pValue = feat_exhaustive_errors_ ? VARIANT_TRUE : VARIANT_FALSE;
+        else if (!is_msxml6_ && ascii_ieq_cstr(f, "normalize-line-breaks")) *pValue = feat_normalize_lb_ ? VARIANT_TRUE : VARIANT_FALSE;
+        else if (is_msxml6_ && ascii_ieq_cstr(f, "exhaustive-errors")) *pValue = feat_exhaustive_errors_ ? VARIANT_TRUE : VARIANT_FALSE;
+        else if (is_msxml6_ && ascii_ieq_cstr(f, "schema-validation")) *pValue = feat_schema_val_ ? VARIANT_TRUE : VARIANT_FALSE;
         else { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -20470,12 +20545,14 @@ public:
     {
         std::u16string f;
         if (!safe_read_wstr(pFeature, &f, false)) return E_INVALIDARG;
+        bool val = is_msxml6_ ? (vfValue != VARIANT_FALSE) : (vfValue == VARIANT_TRUE);
         pthread_mutex_lock(&mu_);
-        if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) feat_namespaces_ = (vfValue == VARIANT_TRUE);
-        else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) feat_ns_prefixes_ = (vfValue == VARIANT_TRUE);
-        else if (ascii_ieq_cstr(f, "prohibit-dtd")) feat_prohibit_dtd_ = (vfValue == VARIANT_TRUE);
-        else if (ascii_ieq_cstr(f, "normalize-line-breaks")) feat_normalize_lb_ = (vfValue == VARIANT_TRUE);
-        else if (ascii_ieq_cstr(f, "exhaustive-errors")) feat_exhaustive_errors_ = (vfValue == VARIANT_TRUE);
+        if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) feat_namespaces_ = val;
+        else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) feat_ns_prefixes_ = val;
+        else if (ascii_ieq_cstr(f, "prohibit-dtd")) feat_prohibit_dtd_ = val;
+        else if (!is_msxml6_ && ascii_ieq_cstr(f, "normalize-line-breaks")) feat_normalize_lb_ = val;
+        else if (is_msxml6_ && ascii_ieq_cstr(f, "exhaustive-errors")) feat_exhaustive_errors_ = val;
+        else if (is_msxml6_ && ascii_ieq_cstr(f, "schema-validation")) feat_schema_val_ = val;
         else { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -20488,15 +20565,24 @@ public:
         tt_VariantInit(pValue);
         ComBox<IUnknown> got;
         bool known = true;
+        bool is_unk_prop = false;
+        bool is_i4_prop = false;
+        int32_t i4_val = 0;
         bool is_bstr_prop = false;
         bool has_bstr = false;
         std::u16string bstr_val;
         pthread_mutex_lock(&mu_);
-        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler"))
+        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) {
+            is_unk_prop = true;
             got = sax_lexical_ ? sax_lexical_ : vb_lexical_;
-        else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler"))
+        } else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler")) {
+            is_unk_prop = true;
             got = sax_decl_ ? sax_decl_ : vb_decl_;
-        else if (ascii_ieq_cstr(p, "xmldecl-version")) {
+        } else if (ascii_ieq_cstr(p, "max-xml-size")) {
+            is_i4_prop = true; i4_val = max_xml_size_;
+        } else if (ascii_ieq_cstr(p, "max-element-depth")) {
+            is_i4_prop = true; i4_val = max_elem_depth_;
+        } else if (ascii_ieq_cstr(p, "xmldecl-version")) {
             is_bstr_prop = true; has_bstr = has_xmldecl_ver_; bstr_val = xmldecl_ver_;
         } else if (ascii_ieq_cstr(p, "xmldecl-encoding")) {
             is_bstr_prop = true; has_bstr = has_xmldecl_enc_; bstr_val = xmldecl_enc_;
@@ -20512,10 +20598,21 @@ public:
             known = false;
         pthread_mutex_unlock(&mu_);
         if (!known) return E_INVALIDARG;
+        if (is_i4_prop) {
+            pValue->vt = VT_I4;
+            pValue->lVal = i4_val;
+            return S_OK;
+        }
         if (is_bstr_prop) {
             pValue->vt = VT_BSTR;
             pValue->bstrVal = has_bstr ? alloc_bstr(bstr_val) : nullptr;
             if (has_bstr && !pValue->bstrVal) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (is_unk_prop) {
+            pValue->vt = VT_UNKNOWN;
+            pValue->punkVal = got ? got->ptr : nullptr;
+            if (got) got->ptr->AddRef();
             return S_OK;
         }
         if (got) {
@@ -20531,6 +20628,23 @@ public:
         if (!safe_read_wstr(pProp, &p, false)) return E_INVALIDARG;
         VARIANT v;
         if (unwrap_byref_readonly(&val, &v) < 0) return E_INVALIDARG;
+
+        if (ascii_ieq_cstr(p, "max-xml-size") || ascii_ieq_cstr(p, "max-element-depth")) {
+            if (v.vt == VT_UI4 && v.ulVal > (ULONG)INT32_MAX) return E_INVALIDARG;
+            VARIANT conv; tt_VariantInit(&conv);
+            HRESULT chr = tt_VariantChangeType(&conv, &v, 0, VT_I4);
+            if (FAILED(chr)) return chr;
+            int32_t iv = conv.lVal;
+            if (iv < 0) return E_INVALIDARG;
+            if (ascii_ieq_cstr(p, "max-xml-size")) {
+                if (iv > (is_msxml6_ ? 4194304 : 4194303)) return E_INVALIDARG;
+                pthread_mutex_lock(&mu_); max_xml_size_ = iv; pthread_mutex_unlock(&mu_);
+            } else {
+                pthread_mutex_lock(&mu_); max_elem_depth_ = iv; pthread_mutex_unlock(&mu_);
+            }
+            return S_OK;
+        }
+
         IUnknown *raw = ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) ? v.punkVal : nullptr;
         if (raw && !probe_com_ptr(raw)) return E_INVALIDARG;
 
@@ -20540,15 +20654,18 @@ public:
         static const GUID kIID_IVBDecl  = { 0xE8917260, 0x7579, 0x4BE1, { 0xB5,0xDD,0x7A,0xFB,0xFA,0x6F,0x07,0x7B } };
 
         if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) {
+            if (v.vt != VT_EMPTY && v.vt != VT_UNKNOWN && v.vt != VT_DISPATCH) return E_INVALIDARG;
             ComBox<IUnknown> ns, nv, os, ov;
             if (raw) {
                 IUnknown *q = nullptr;
                 if (raw->QueryInterface(kIID_ISAXLex, (void **)&q) >= 0 && q) {
                     if (probe_com_vtable(q, 10)) ns = adopt_com(q);
-                    else if (probe_com_ptr(q)) q->Release();
+                    else { if (probe_com_ptr(q)) q->Release(); return E_NOINTERFACE; }
                 } else if (raw->QueryInterface(kIID_IVBLex, (void **)&q) >= 0 && q) {
                     if (probe_com_vtable(q, 14)) nv = adopt_com(q);
-                    else if (probe_com_ptr(q)) q->Release();
+                    else { if (probe_com_ptr(q)) q->Release(); return E_NOINTERFACE; }
+                } else {
+                    return E_NOINTERFACE;
                 }
             }
             pthread_mutex_lock(&mu_);
@@ -20558,15 +20675,18 @@ public:
             return S_OK;
         }
         if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler")) {
+            if (v.vt != VT_EMPTY && v.vt != VT_UNKNOWN && v.vt != VT_DISPATCH) return E_INVALIDARG;
             ComBox<IUnknown> ns, nv, os, ov;
             if (raw) {
                 IUnknown *q = nullptr;
                 if (raw->QueryInterface(kIID_ISAXDecl, (void **)&q) >= 0 && q) {
                     if (probe_com_vtable(q, 7)) ns = adopt_com(q);
-                    else if (probe_com_ptr(q)) q->Release();
+                    else { if (probe_com_ptr(q)) q->Release(); return E_NOINTERFACE; }
                 } else if (raw->QueryInterface(kIID_IVBDecl, (void **)&q) >= 0 && q) {
                     if (probe_com_vtable(q, 11)) nv = adopt_com(q);
-                    else if (probe_com_ptr(q)) q->Release();
+                    else { if (probe_com_ptr(q)) q->Release(); return E_NOINTERFACE; }
+                } else {
+                    return E_NOINTERFACE;
                 }
             }
             pthread_mutex_lock(&mu_);
@@ -20590,7 +20710,7 @@ public:
             pthread_mutex_unlock(&mu_);
             return S_OK;
         }
-        return S_OK;
+        return E_INVALIDARG;
     }
     HRESULT WINAPI getEntityResolver(IUnknown **pp) override
     {
@@ -20761,8 +20881,31 @@ public:
             from_bstr = true;
         } else if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
             if (!probe_com_ptr(v.punkVal)) return E_INVALIDARG;
-            HRESULT hr = tt_msxml_read_stream(v.punkVal, &bytes);
-            if (hr < 0) return hr;
+            /* Read sequentially without calling IStream::Seek (MSXML never seeks input streams). */
+            ISequentialStream_ *stm = nullptr;
+            void *pv = nullptr;
+            if (v.punkVal->QueryInterface(IID_ISequentialStream_, &pv) >= 0 && pv)
+                stm = static_cast<ISequentialStream_ *>(pv);
+            else if (v.punkVal->QueryInterface(IID_IStream_, &pv) >= 0 && pv)
+                stm = static_cast<ISequentialStream_ *>(pv);
+            if (!stm) return E_INVALIDARG;
+            if (!probe_com_vtable(stm, 4)) {
+                if (probe_com_ptr(stm)) stm->Release();
+                return E_INVALIDARG;
+            }
+            char buf[4096];
+            for (;;) {
+                ULONG got = 0;
+                HRESULT rhr = stm->Read(buf, sizeof(buf), &got);
+                if (got > sizeof(buf)) got = (ULONG)sizeof(buf);
+                if (got > 0) {
+                    if (got > kMaxXmlBytes - bytes.size()) { stm->Release(); return E_OUTOFMEMORY; }
+                    bytes.append(buf, got);
+                }
+                if (FAILED(rhr)) { stm->Release(); return rhr; }
+                if (rhr == S_FALSE || got == 0) break;
+            }
+            stm->Release();
         } else if (v.vt == (VT_ARRAY | VT_UI1) && v.parray && tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
             SAFEARRAY *sa = v.parray;
             if (sa->cDims != 1 || sa->cbElements != 1) return E_INVALIDARG;
@@ -20818,6 +20961,66 @@ public:
 
 /* --- MXXMLWriter / MXHTMLWriter (IMXWriter + tear-off ISAXContentHandler) --- */
 
+struct ISAXDeclHandler_ : IUnknown {
+    virtual HRESULT WINAPI elementDecl(const WCHAR *pName, int32_t nName, const WCHAR *pModel, int32_t nModel) = 0;
+    virtual HRESULT WINAPI attributeDecl(const WCHAR *pElementName, int32_t nElementName,
+                                         const WCHAR *pAttributeName, int32_t nAttributeName,
+                                         const WCHAR *pType, int32_t nType,
+                                         const WCHAR *pValueDefault, int32_t nValueDefault,
+                                         const WCHAR *pValue, int32_t nValue) = 0;
+    virtual HRESULT WINAPI internalEntityDecl(const WCHAR *pName, int32_t nName, const WCHAR *pValue, int32_t nValue) = 0;
+    virtual HRESULT WINAPI externalEntityDecl(const WCHAR *pName, int32_t nName,
+                                              const WCHAR *pPublicId, int32_t nPublicId,
+                                              const WCHAR *pSystemId, int32_t nSystemId) = 0;
+};
+
+struct ISAXDTDHandler_ : IUnknown {
+    virtual HRESULT WINAPI notationDecl(const WCHAR *pName, int32_t nName,
+                                        const WCHAR *pPublicId, int32_t nPublicId,
+                                        const WCHAR *pSystemId, int32_t nSystemId) = 0;
+    virtual HRESULT WINAPI unparsedEntityDecl(const WCHAR *pName, int32_t nName,
+                                              const WCHAR *pPublicId, int32_t nPublicId,
+                                              const WCHAR *pSystemId, int32_t nSystemId,
+                                              const WCHAR *pNotationName, int32_t nNotationName) = 0;
+};
+
+struct IVBSAXContentHandler_ : IDispatch {
+    virtual HRESULT WINAPI putref_documentLocator(IUnknown *oLocator) = 0;
+    virtual HRESULT WINAPI startDocument() = 0;
+    virtual HRESULT WINAPI endDocument() = 0;
+    virtual HRESULT WINAPI startPrefixMapping(BSTR *prefix, BSTR *uri) = 0;
+    virtual HRESULT WINAPI endPrefixMapping(BSTR *prefix) = 0;
+    virtual HRESULT WINAPI startElement(BSTR *namespaceURI, BSTR *localName, BSTR *QName, IUnknown *oAttributes) = 0;
+    virtual HRESULT WINAPI endElement(BSTR *namespaceURI, BSTR *localName, BSTR *strQName) = 0;
+    virtual HRESULT WINAPI characters(BSTR *chars) = 0;
+    virtual HRESULT WINAPI ignorableWhitespace(BSTR *chars) = 0;
+    virtual HRESULT WINAPI processingInstruction(BSTR *target, BSTR *data) = 0;
+    virtual HRESULT WINAPI skippedEntity(BSTR *name) = 0;
+};
+
+struct IVBSAXLexicalHandler_ : IDispatch {
+    virtual HRESULT WINAPI startDTD(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+    virtual HRESULT WINAPI endDTD() = 0;
+    virtual HRESULT WINAPI startEntity(BSTR *name) = 0;
+    virtual HRESULT WINAPI endEntity(BSTR *name) = 0;
+    virtual HRESULT WINAPI startCDATA() = 0;
+    virtual HRESULT WINAPI endCDATA() = 0;
+    virtual HRESULT WINAPI comment(BSTR *chars) = 0;
+};
+
+struct IVBSAXDeclHandler_ : IDispatch {
+    virtual HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) = 0;
+    virtual HRESULT WINAPI attributeDecl(BSTR *elementName, BSTR *attributeName, BSTR *type,
+                                         BSTR *valueDefault, BSTR *value) = 0;
+    virtual HRESULT WINAPI internalEntityDecl(BSTR *name, BSTR *value) = 0;
+    virtual HRESULT WINAPI externalEntityDecl(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+};
+
+struct IVBSAXDTDHandler_ : IDispatch {
+    virtual HRESULT WINAPI notationDecl(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+    virtual HRESULT WINAPI unparsedEntityDecl(BSTR *name, BSTR *publicId, BSTR *systemId, BSTR *notationName) = 0;
+};
+
 class MXWriterObj final : public IMXWriter_ {
     class ContentTearOff final : public ISAXContentHandler_ {
         MXWriterObj *p_;
@@ -20841,8 +21044,8 @@ class MXWriterObj final : public IMXWriter_ {
         {
             return p_->on_end_elem(uri, nUri, ln, nLn, qn, nQn);
         }
-        HRESULT WINAPI characters(const WCHAR *c, int32_t n) override { return p_->on_chars(c, n); }
-        HRESULT WINAPI ignorableWhitespace(const WCHAR *c, int32_t n) override { return p_->on_chars(c, n); }
+        HRESULT WINAPI characters(const WCHAR *c, int32_t n) override { return p_->on_chars(c, n, false); }
+        HRESULT WINAPI ignorableWhitespace(const WCHAR *c, int32_t n) override { return p_->on_ignorable_ws(c, n); }
         HRESULT WINAPI processingInstruction(const WCHAR *t, int32_t nt, const WCHAR *d, int32_t nd) override
         {
             return p_->on_pi(t, nt, d, nd);
@@ -20850,41 +21053,402 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI skippedEntity(const WCHAR *, int32_t) override { return S_OK; }
     };
 
+    class LexicalTearOff final : public ISAXLexicalHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit LexicalTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI startDTD(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                const WCHAR *sys, int32_t nsys) override
+        {
+            return p_->on_start_dtd(n, nn, pub, npub, sys, nsys);
+        }
+        HRESULT WINAPI endDTD() override { return p_->on_end_dtd(); }
+        HRESULT WINAPI startEntity(const WCHAR *, int32_t) override { return S_OK; }
+        HRESULT WINAPI endEntity(const WCHAR *, int32_t) override { return S_OK; }
+        HRESULT WINAPI startCDATA() override { return p_->on_start_cdata(); }
+        HRESULT WINAPI endCDATA() override { return p_->on_end_cdata(); }
+        HRESULT WINAPI comment(const WCHAR *c, int32_t n) override { return p_->on_comment(c, n); }
+    };
+
+    class DeclTearOff final : public ISAXDeclHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit DeclTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI elementDecl(const WCHAR *n, int32_t nn, const WCHAR *m, int32_t nm) override
+        {
+            return p_->on_element_decl(n, nn, m, nm);
+        }
+        HRESULT WINAPI attributeDecl(const WCHAR *en, int32_t nen, const WCHAR *an, int32_t nan,
+                                     const WCHAR *ty, int32_t nty, const WCHAR *vd, int32_t nvd,
+                                     const WCHAR *v, int32_t nv) override
+        {
+            return p_->on_attr_decl(en, nen, an, nan, ty, nty, vd, nvd, v, nv);
+        }
+        HRESULT WINAPI internalEntityDecl(const WCHAR *n, int32_t nn, const WCHAR *v, int32_t nv) override
+        {
+            return p_->on_internal_entity_decl(n, nn, v, nv);
+        }
+        HRESULT WINAPI externalEntityDecl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                          const WCHAR *sys, int32_t nsys) override
+        {
+            return p_->on_external_entity_decl(n, nn, pub, npub, sys, nsys);
+        }
+    };
+
+    class DtdTearOff final : public ISAXDTDHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit DtdTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI notationDecl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                    const WCHAR *sys, int32_t nsys) override
+        {
+            return p_->on_notation_decl(n, nn, pub, npub, sys, nsys);
+        }
+        HRESULT WINAPI unparsedEntityDecl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                          const WCHAR *sys, int32_t nsys, const WCHAR *notn, int32_t nnotn) override
+        {
+            return p_->on_unparsed_entity_decl(n, nn, pub, npub, sys, nsys, notn, nnotn);
+        }
+    };
+
+    static bool read_bstr_ptr(BSTR *pb, bool allow_null_val, const WCHAR **out_p, int32_t *out_len, bool use_syslen = true)
+    {
+        if (!pb || !tt_mem_readable(pb, sizeof(BSTR))) return false;
+        BSTR b = *pb;
+        if (!b) {
+            if (!allow_null_val) return false;
+            *out_p = nullptr; *out_len = 0;
+            return true;
+        }
+        *out_p = b;
+        if (use_syslen) {
+            if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4)) return false;
+            *out_len = (int32_t)tt_SysStringLen(b);
+        } else {
+            if (!tt_mem_readable(b, sizeof(WCHAR))) return false;
+            size_t l = 0;
+            while (l < kMaxGuestStr && tt_mem_readable(b + l, sizeof(WCHAR)) && b[l] != 0) l++;
+            *out_len = (int32_t)l;
+        }
+        return true;
+    }
+
+    class VbContentTearOff final : public IVBSAXContentHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit VbContentTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI putref_documentLocator(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI startDocument() override { return p_->on_start_doc(); }
+        HRESULT WINAPI endDocument() override { return p_->on_end_doc(); }
+        HRESULT WINAPI startPrefixMapping(BSTR *, BSTR *) override { return S_OK; }
+        HRESULT WINAPI endPrefixMapping(BSTR *) override { return S_OK; }
+        HRESULT WINAPI startElement(BSTR *uri, BSTR *ln, BSTR *qn, IUnknown *oAttrs) override
+        {
+            if (!uri || !ln || !qn) return E_POINTER;
+            const WCHAR *up = nullptr, *lp = nullptr, *qp = nullptr;
+            int32_t ul = 0, ll = 0, ql = 0;
+            if (!read_bstr_ptr(uri, p_->is_v6_, &up, &ul) ||
+                !read_bstr_ptr(ln, p_->is_v6_, &lp, &ll) ||
+                !read_bstr_ptr(qn, p_->is_v6_, &qp, &ql)) return E_INVALIDARG;
+            ISAXAttributes_ *sa = nullptr;
+            if (oAttrs && probe_com_ptr(oAttrs)) {
+                void *pv = nullptr;
+                if (oAttrs->QueryInterface(IID_ISAXAttributes_, &pv) >= 0 && pv)
+                    sa = static_cast<ISAXAttributes_ *>(pv);
+            }
+            HRESULT hr = p_->on_start_elem(up, ul, lp, ll, qp, ql, sa);
+            if (sa) sa->Release();
+            return hr;
+        }
+        HRESULT WINAPI endElement(BSTR *uri, BSTR *ln, BSTR *qn) override
+        {
+            if (!uri || !ln || !qn) return E_POINTER;
+            const WCHAR *up = nullptr, *lp = nullptr, *qp = nullptr;
+            int32_t ul = 0, ll = 0, ql = 0;
+            if (!read_bstr_ptr(uri, p_->is_v6_, &up, &ul) ||
+                !read_bstr_ptr(ln, p_->is_v6_, &lp, &ll) ||
+                !read_bstr_ptr(qn, p_->is_v6_, &qp, &ql)) return E_INVALIDARG;
+            return p_->on_end_elem(up, ul, lp, ll, qp, ql);
+        }
+        HRESULT WINAPI characters(BSTR *chars) override
+        {
+            if (!chars) return E_POINTER;
+            const WCHAR *cp = nullptr; int32_t cl = 0;
+            if (!read_bstr_ptr(chars, true, &cp, &cl, !p_->is_v6_)) return E_INVALIDARG;
+            return p_->on_chars(cp, cl, false);
+        }
+        HRESULT WINAPI ignorableWhitespace(BSTR *chars) override
+        {
+            if (!chars) return E_POINTER;
+            const WCHAR *cp = nullptr; int32_t cl = 0;
+            if (!read_bstr_ptr(chars, p_->is_v6_, &cp, &cl)) return E_INVALIDARG;
+            return p_->on_ignorable_ws(cp, cl);
+        }
+        HRESULT WINAPI processingInstruction(BSTR *target, BSTR *data) override
+        {
+            if (!target || !data) return E_POINTER;
+            const WCHAR *tp = nullptr, *dp = nullptr; int32_t tl = 0, dl = 0;
+            if (!read_bstr_ptr(target, p_->is_v6_, &tp, &tl) || !read_bstr_ptr(data, true, &dp, &dl)) return E_INVALIDARG;
+            return p_->on_pi(tp, tl, dp, dl);
+        }
+        HRESULT WINAPI skippedEntity(BSTR *) override { return S_OK; }
+    };
+
+    class VbLexicalTearOff final : public IVBSAXLexicalHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit VbLexicalTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI startDTD(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            if (!name || !pub || !sys) return E_POINTER;
+            const WCHAR *np = nullptr, *pp = nullptr, *sp = nullptr;
+            int32_t nl = 0, pl = 0, sl = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) ||
+                !read_bstr_ptr(pub, true, &pp, &pl) ||
+                !read_bstr_ptr(sys, true, &sp, &sl)) return E_INVALIDARG;
+            return p_->on_start_dtd(np, nl, pp, pl, sp, sl);
+        }
+        HRESULT WINAPI endDTD() override { return p_->on_end_dtd(); }
+        HRESULT WINAPI startEntity(BSTR *) override { return S_OK; }
+        HRESULT WINAPI endEntity(BSTR *) override { return S_OK; }
+        HRESULT WINAPI startCDATA() override { return p_->on_start_cdata(); }
+        HRESULT WINAPI endCDATA() override { return p_->on_end_cdata(); }
+        HRESULT WINAPI comment(BSTR *chars) override
+        {
+            if (!chars) return E_POINTER;
+            const WCHAR *cp = nullptr; int32_t cl = 0;
+            if (!read_bstr_ptr(chars, p_->is_v6_, &cp, &cl)) return E_INVALIDARG;
+            return p_->on_comment(cp, cl);
+        }
+    };
+
+    class VbDeclTearOff final : public IVBSAXDeclHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit VbDeclTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) override
+        {
+            if (!name || !model) return E_POINTER;
+            const WCHAR *np = nullptr, *mp = nullptr; int32_t nl = 0, ml = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) || !read_bstr_ptr(model, p_->is_v6_, &mp, &ml)) return E_INVALIDARG;
+            return p_->on_element_decl(np, nl, mp, ml);
+        }
+        HRESULT WINAPI attributeDecl(BSTR *en, BSTR *an, BSTR *ty, BSTR *vd, BSTR *v) override
+        {
+            if (!en || !an || !ty || !vd || !v) return E_POINTER;
+            const WCHAR *ep = nullptr, *ap = nullptr, *tp = nullptr, *dp = nullptr, *vp = nullptr;
+            int32_t el = 0, al = 0, tl = 0, dl = 0, vl = 0;
+            if (!read_bstr_ptr(en, p_->is_v6_, &ep, &el) || !read_bstr_ptr(an, p_->is_v6_, &ap, &al) ||
+                !read_bstr_ptr(ty, p_->is_v6_, &tp, &tl) || !read_bstr_ptr(vd, true, &dp, &dl) ||
+                !read_bstr_ptr(v, true, &vp, &vl)) return E_INVALIDARG;
+            return p_->on_attr_decl(ep, el, ap, al, tp, tl, dp, dl, vp, vl);
+        }
+        HRESULT WINAPI internalEntityDecl(BSTR *name, BSTR *value) override
+        {
+            if (!name || !value) return E_POINTER;
+            const WCHAR *np = nullptr, *vp = nullptr; int32_t nl = 0, vl = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) || !read_bstr_ptr(value, p_->is_v6_, &vp, &vl)) return E_INVALIDARG;
+            return p_->on_internal_entity_decl(np, nl, vp, vl);
+        }
+        HRESULT WINAPI externalEntityDecl(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            if (!name || !pub || !sys) return E_POINTER;
+            const WCHAR *np = nullptr, *pp = nullptr, *sp = nullptr; int32_t nl = 0, pl = 0, sl = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) || !read_bstr_ptr(pub, true, &pp, &pl) ||
+                !read_bstr_ptr(sys, true, &sp, &sl)) return E_INVALIDARG;
+            return p_->on_external_entity_decl(np, nl, pp, pl, sp, sl);
+        }
+    };
+
+    class VbDtdTearOff final : public IVBSAXDTDHandler_ {
+        MXWriterObj *p_;
+    public:
+        explicit VbDtdTearOff(MXWriterObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI notationDecl(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            if (!name || !pub || !sys) return E_POINTER;
+            const WCHAR *np = nullptr, *pp = nullptr, *sp = nullptr; int32_t nl = 0, pl = 0, sl = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) || !read_bstr_ptr(pub, true, &pp, &pl) ||
+                !read_bstr_ptr(sys, true, &sp, &sl)) return E_INVALIDARG;
+            return p_->on_notation_decl(np, nl, pp, pl, sp, sl);
+        }
+        HRESULT WINAPI unparsedEntityDecl(BSTR *name, BSTR *pub, BSTR *sys, BSTR *notn) override
+        {
+            if (!name || !pub || !sys || !notn) return E_POINTER;
+            const WCHAR *np = nullptr, *pp = nullptr, *sp = nullptr, *ntp = nullptr;
+            int32_t nl = 0, pl = 0, sl = 0, ntl = 0;
+            if (!read_bstr_ptr(name, p_->is_v6_, &np, &nl) || !read_bstr_ptr(pub, true, &pp, &pl) ||
+                !read_bstr_ptr(sys, true, &sp, &sl) || !read_bstr_ptr(notn, p_->is_v6_, &ntp, &ntl)) return E_INVALIDARG;
+            return p_->on_unparsed_entity_decl(np, nl, pp, pl, sp, sl, ntp, ntl);
+        }
+    };
+
     LONG refs_ = 1;
     bool html_;
     bool is_v6_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string encoding_ = u"UTF-16";
+    std::u16string active_encoding_;
+    bool encoding_explicit_ = false;
     std::u16string version_ = u"1.0";
     bool bom_ = true;
+    bool bom_written_ = false;
+    bool stream_started_ = false;
     bool indent_ = false;
     bool standalone_ = false;
     bool omit_decl_ = false;
     bool disable_esc_ = false;
     bool open_tag_ = false;
+    bool seen_root_ = false;
+    bool in_cdata_ = false;
+    bool after_chars_ = false;
+    std::vector<bool> elem_had_child_;
     std::u16string buf_;
     ComBox<ISequentialStream_> out_stream_;
+    ComBox<IUnknown> out_unk_;
     ContentTearOff ch_{ this };
+    LexicalTearOff lex_{ this };
+    DeclTearOff decl_{ this };
+    DtdTearOff dtd_{ this };
+    VbContentTearOff vb_ch_{ this };
+    VbLexicalTearOff vb_lex_{ this };
+    VbDeclTearOff vb_decl_{ this };
+    VbDtdTearOff vb_dtd_{ this };
     SaxDispExTearOff<MXWriterObj> dispex_{ this };
 
     ~MXWriterObj()
     {
+        if (out_stream_ && stream_started_ && !is_utf16_enc(active_encoding_.empty() ? encoding_ : active_encoding_)) {
+            ULONG wr = 0;
+            out_stream_->ptr->Write("", 0, &wr);
+        }
         ComBox<ISequentialStream_> s; s.swap(out_stream_);
+        ComBox<IUnknown> u; u.swap(out_unk_);
         pthread_mutex_destroy(&mu_);
     }
 
-    static void append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr)
+    static bool is_utf16_enc(const std::u16string &e)
     {
-        for (char16_t c : src) {
-            if (c == '&') dst.append(u"&amp;");
-            else if (c == '<') dst.append(u"&lt;");
-            else if (c == '>') dst.append(u"&gt;");
-            else if (for_attr && c == '"') dst.append(u"&quot;");
-            else if (for_attr && c == '\n') dst.append(u"&#xA;");
-            else if (for_attr && c == '\r') dst.append(u"&#xD;");
-            else if (for_attr && c == '\t') dst.append(u"&#x9;");
-            else dst.push_back(c);
+        return ascii_ieq_cstr(e, "UTF-16") || ascii_ieq_cstr(e, "UTF-16LE") || ascii_ieq_cstr(e, "UCS-2");
+    }
+
+    static bool is_valid_encoding(const std::u16string &e)
+    {
+        static const char *const kKnown[] = {
+            "UTF-8", "UTF-16", "UTF-16LE", "UTF-16BE", "UCS-2", "US-ASCII", "ASCII",
+            "ISO-8859-1", "ISO-8859-2", "ISO-8859-3", "ISO-8859-4", "ISO-8859-5",
+            "ISO-8859-6", "ISO-8859-7", "ISO-8859-8", "ISO-8859-9", "ISO-8859-13", "ISO-8859-15",
+            "WINDOWS-1250", "WINDOWS-1251", "WINDOWS-1252", "WINDOWS-1253", "WINDOWS-1254",
+            "WINDOWS-1255", "WINDOWS-1256", "WINDOWS-1257", "WINDOWS-1258",
+            "CP1250", "CP1251", "CP1252", "CP1253", "CP1254", "CP1255", "CP1256", "CP1257", "CP1258",
+            "SHIFT_JIS", "EUC-JP", "ISO-2022-JP", "GB2312", "GBK", "BIG5", "EUC-KR", "KOI8-R", "KOI8-U"
+        };
+        for (const char *k : kKnown) {
+            if (ascii_ieq_cstr(e, k)) return true;
         }
+        return false;
+    }
+
+    bool read_sax_str(const WCHAR *s, int32_t n, bool allow_null_in_v6, std::u16string *out) const
+    {
+        if (n < 0) {
+            if (is_v6_ || n != -1) return false;
+            return safe_read_wstr(s, out, false);
+        }
+        if (!s) {
+            if (n > 0) return false;
+            if (!is_v6_ && !allow_null_in_v6) return false;
+            out->clear();
+            return true;
+        }
+        return tt_read_guest_wstr_n(s, (size_t)n, *out, kMaxGuestStr);
+    }
+
+    static void append_escaped(std::u16string &dst, const std::u16string &src, bool for_attr, bool is_v6)
+    {
+        for (size_t i = 0; i < src.size(); i++) {
+            char16_t c = src[i];
+            if (for_attr) {
+                if (c == '&') dst.append(u"&amp;");
+                else if (c == '<') dst.append(u"&lt;");
+                else if (c == '>') dst.append(u"&gt;");
+                else if (c == '"') dst.append(u"&quot;");
+                else if (c == '\r') {
+                    if (i + 1 < src.size() && src[i + 1] == '\n') i++;
+                    dst.append(is_v6 ? u"&#xA;" : u"\r\n");
+                } else if (c == '\n') dst.append(is_v6 ? u"&#xA;" : u"\r\n");
+                else if (c == '\t') dst.append(u"&#x9;");
+                else dst.push_back(c);
+            } else {
+                if (c == '&') dst.append(u"&amp;");
+                else if (c == '<') dst.append(u"&lt;");
+                else if (c == '>') dst.append(u"&gt;");
+                else if (c == '\r') {
+                    if (i + 1 < src.size() && src[i + 1] == '\n') i++;
+                    dst.append(u"\r\n");
+                } else if (c == '\n') dst.append(u"\r\n");
+                else dst.push_back(c);
+            }
+        }
+    }
+
+    static void append_raw_norm_lb(std::u16string &dst, const std::u16string &src)
+    {
+        for (size_t i = 0; i < src.size(); i++) {
+            char16_t c = src[i];
+            if (c == '\r') {
+                if (i + 1 < src.size() && src[i + 1] == '\n') i++;
+                dst.append(u"\r\n");
+            } else if (c == '\n') {
+                dst.append(u"\r\n");
+            } else {
+                dst.push_back(c);
+            }
+        }
+    }
+
+    void append_indent_locked(size_t tabs)
+    {
+        if (!buf_.empty() && (buf_.size() < 2 || buf_[buf_.size() - 2] != '\r' || buf_[buf_.size() - 1] != '\n'))
+            buf_.append(u"\r\n");
+        for (size_t i = 0; i < tabs; i++) buf_.push_back('\t');
     }
 
     void close_open_tag_locked()
@@ -20895,20 +21459,90 @@ class MXWriterObj final : public IMXWriter_ {
         }
     }
 
+    void latch_stream_encoding_locked()
+    {
+        if (out_stream_ && !stream_started_) {
+            active_encoding_ = encoding_;
+            stream_started_ = true;
+        }
+    }
+
+    HRESULT flush_internal(bool force)
+    {
+        ComBox<ISequentialStream_> stm;
+        std::u16string chunk_u16, enc;
+        bool write_bom = false;
+        pthread_mutex_lock(&mu_);
+        if (out_stream_ && (force || buf_.size() >= 1024)) {
+            if (!buf_.empty()) {
+                stm = out_stream_;
+                chunk_u16.swap(buf_);
+                latch_stream_encoding_locked();
+                enc = active_encoding_;
+                if (!bom_written_) {
+                    bom_written_ = true;
+                    write_bom = bom_ && is_utf16_enc(enc);
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (stm && !chunk_u16.empty()) {
+            if (write_bom) {
+                static const unsigned char kBom[2] = { 0xFF, 0xFE };
+                ULONG wr = 0;
+                (void)stm->ptr->Write(kBom, 2, &wr);
+            }
+            std::string data;
+            if (is_utf16_enc(enc)) {
+                data.append(reinterpret_cast<const char *>(chunk_u16.data()), chunk_u16.size() * sizeof(char16_t));
+            } else {
+                data = tt_u16_to_utf8(chunk_u16);
+            }
+            if (!data.empty()) {
+                ULONG wr = 0;
+                return stm->ptr->Write(data.data(), (ULONG)data.size(), &wr);
+            }
+        }
+        return S_OK;
+    }
+
     HRESULT on_start_doc()
     {
+        ComBox<ISequentialStream_> bom_stm;
+        bool write_bom_now = false;
         pthread_mutex_lock(&mu_);
         close_open_tag_locked();
+        latch_stream_encoding_locked();
+        if (out_stream_ && !bom_written_) {
+            std::u16string enc = active_encoding_.empty() ? encoding_ : active_encoding_;
+            if (bom_ && is_utf16_enc(enc)) {
+                bom_written_ = true;
+                bom_stm = out_stream_;
+                write_bom_now = true;
+            }
+        }
         if (!html_ && !omit_decl_) {
             buf_.append(u"<?xml version=\"");
             buf_.append(version_);
-            buf_.append(u"\" encoding=\"");
-            buf_.append(encoding_);
+            if (out_stream_) {
+                buf_.append(u"\" encoding=\"");
+                buf_.append(encoding_);
+            } else if (!is_v6_) {
+                buf_.append(u"\" encoding=\"UTF-16");
+            } else if (!encoding_explicit_) {
+                buf_.append(u"\" encoding=\"");
+                buf_.append(encoding_);
+            }
             buf_.append(u"\" standalone=\"");
             buf_.append(standalone_ ? u"yes" : u"no");
             buf_.append(u"\"?>\r\n");
         }
         pthread_mutex_unlock(&mu_);
+        if (write_bom_now && bom_stm) {
+            static const unsigned char kBom[2] = { 0xFF, 0xFE };
+            ULONG wr = 0;
+            (void)bom_stm->ptr->Write(kBom, 2, &wr);
+        }
         return S_OK;
     }
 
@@ -20917,15 +21551,14 @@ class MXWriterObj final : public IMXWriter_ {
         pthread_mutex_lock(&mu_);
         close_open_tag_locked();
         pthread_mutex_unlock(&mu_);
-        return flush();
+        return flush_internal(true);
     }
 
     HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                           const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
     {
-        if (!is_v6_ && (!uri || !ln || !qn)) return E_INVALIDARG;
         std::u16string u, l, q;
-        if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
+        if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
             return E_INVALIDARG;
         const std::u16string &name = q;
 
@@ -20948,63 +21581,320 @@ class MXWriterObj final : public IMXWriter_ {
 
         pthread_mutex_lock(&mu_);
         close_open_tag_locked();
+        latch_stream_encoding_locked();
+        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+            append_indent_locked(elem_had_child_.size());
+        seen_root_ = true;
+        after_chars_ = false;
+        elem_had_child_.push_back(false);
         buf_.push_back('<');
         buf_.append(name);
         for (const auto &kv : attrs) {
             buf_.push_back(' ');
             buf_.append(kv.first);
             buf_.append(u"=\"");
-            append_escaped(buf_, kv.second, true);
+            if (!is_v6_ && disable_esc_) append_raw_norm_lb(buf_, kv.second);
+            else append_escaped(buf_, kv.second, true, is_v6_);
             buf_.push_back('"');
         }
         open_tag_ = true;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return flush_internal(false);
     }
 
     HRESULT on_end_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                         const WCHAR *qn, int32_t nQn)
     {
-        if (!is_v6_ && (!uri || !ln || !qn)) return E_INVALIDARG;
         std::u16string u, l, q;
-        if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
+        if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
             return E_INVALIDARG;
         const std::u16string &name = q;
         pthread_mutex_lock(&mu_);
+        bool had_child = false;
+        if (!elem_had_child_.empty()) {
+            had_child = elem_had_child_.back();
+            elem_had_child_.pop_back();
+        }
         if (open_tag_) {
             buf_.append(u"/>");
             open_tag_ = false;
         } else {
+            if (indent_ && had_child) append_indent_locked(elem_had_child_.size());
             buf_.append(u"</");
             buf_.append(name);
             buf_.push_back('>');
         }
+        after_chars_ = false;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return flush_internal(false);
     }
 
-    HRESULT on_chars(const WCHAR *c, int32_t n)
+    HRESULT on_chars(const WCHAR *c, int32_t n, bool raw_no_norm)
     {
         std::u16string s;
-        if (!safe_read_wstr_len(c, n, &s)) return E_INVALIDARG;
+        if (!read_sax_str(c, n, true, &s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         close_open_tag_locked();
-        if (disable_esc_) buf_.append(s);
-        else append_escaped(buf_, s, false);
+        latch_stream_encoding_locked();
+        after_chars_ = true;
+        if (raw_no_norm) buf_.append(s);
+        else if (in_cdata_ || disable_esc_) append_raw_norm_lb(buf_, s);
+        else append_escaped(buf_, s, false, is_v6_);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return flush_internal(false);
+    }
+
+    HRESULT on_ignorable_ws(const WCHAR *c, int32_t n)
+    {
+        std::u16string s;
+        if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
+        latch_stream_encoding_locked();
+        if (disable_esc_) append_raw_norm_lb(buf_, s);
+        else append_escaped(buf_, s, false, is_v6_);
+        pthread_mutex_unlock(&mu_);
+        return flush_internal(false);
     }
 
     HRESULT on_pi(const WCHAR *t, int32_t nt, const WCHAR *d, int32_t nd)
     {
         std::u16string tgt, dat;
-        if (!safe_read_wstr_len(t, nt, &tgt) || !safe_read_wstr_len(d, nd, &dat)) return E_INVALIDARG;
+        if (!read_sax_str(t, nt, false, &tgt) || !read_sax_str(d, nd, true, &dat)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         close_open_tag_locked();
+        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+            append_indent_locked(elem_had_child_.size());
+        after_chars_ = false;
         buf_.append(u"<?");
         buf_.append(tgt);
         if (!dat.empty()) { buf_.push_back(' '); buf_.append(dat); }
         buf_.append(u"?>");
+        if (!indent_ && !seen_root_) buf_.append(u"\r\n");
+        pthread_mutex_unlock(&mu_);
+        return flush_internal(false);
+    }
+
+    HRESULT on_comment(const WCHAR *c, int32_t n)
+    {
+        std::u16string s;
+        if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
+        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+            append_indent_locked(elem_had_child_.size());
+        after_chars_ = false;
+        buf_.append(u"<!--");
+        buf_.append(s);
+        buf_.append(u"-->");
+        if (!indent_ && !seen_root_) buf_.append(u"\r\n");
+        pthread_mutex_unlock(&mu_);
+        return flush_internal(false);
+    }
+
+    HRESULT on_start_cdata()
+    {
+        pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
+        buf_.append(u"<![CDATA[");
+        in_cdata_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_end_cdata()
+    {
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"]]>");
+        in_cdata_ = false;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_start_dtd(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                         const WCHAR *sys, int32_t nsys)
+    {
+        std::u16string name, pub_s, sys_s;
+        if (!read_sax_str(n, nn, false, &name) ||
+            !read_sax_str(pub, npub, true, &pub_s) ||
+            !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
+        buf_.append(u"<!DOCTYPE ");
+        buf_.append(name);
+        if (!pub_s.empty()) {
+            buf_.append(u" PUBLIC \"");
+            buf_.append(pub_s);
+            buf_.push_back('"');
+            if (sys_s.empty()) {
+                pthread_mutex_unlock(&mu_);
+                return E_INVALIDARG;
+            }
+            buf_.append(u" \"");
+            buf_.append(sys_s);
+            buf_.push_back('"');
+        } else if (!sys_s.empty()) {
+            buf_.append(u" SYSTEM \"");
+            buf_.append(sys_s);
+            buf_.push_back('"');
+        }
+        buf_.append(u" [\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_end_dtd()
+    {
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"]>\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_element_decl(const WCHAR *n, int32_t nn, const WCHAR *m, int32_t nm)
+    {
+        std::u16string name, model;
+        if (!read_sax_str(n, nn, false, &name) || !read_sax_str(m, nm, false, &model)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!ELEMENT ");
+        buf_.append(name);
+        buf_.push_back(' ');
+        buf_.append(model);
+        buf_.append(u">\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_attr_decl(const WCHAR *en, int32_t nen, const WCHAR *an, int32_t nan,
+                         const WCHAR *ty, int32_t nty, const WCHAR *vd, int32_t nvd,
+                         const WCHAR *v, int32_t nv)
+    {
+        std::u16string e_s, a_s, t_s, d_s, v_s;
+        if (!read_sax_str(en, nen, false, &e_s) || !read_sax_str(an, nan, false, &a_s) ||
+            !read_sax_str(ty, nty, false, &t_s) || !read_sax_str(vd, nvd, true, &d_s) ||
+            !read_sax_str(v, nv, true, &v_s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!ATTLIST ");
+        buf_.append(e_s);
+        buf_.push_back(' ');
+        buf_.append(a_s);
+        if (!t_s.empty()) { buf_.push_back(' '); buf_.append(t_s); }
+        if (!d_s.empty()) { buf_.push_back(' '); buf_.append(d_s); }
+        bool omit_val = is_v6_ && (d_s == u"#REQUIRED" || d_s == u"#IMPLIED");
+        if (!omit_val && !v_s.empty()) {
+            buf_.append(u" \"");
+            buf_.append(v_s);
+            buf_.push_back('"');
+        }
+        buf_.append(u">\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_internal_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *v, int32_t nv)
+    {
+        std::u16string name, val;
+        if (!read_sax_str(n, nn, false, &name) || !read_sax_str(v, nv, false, &val)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!ENTITY ");
+        buf_.append(name);
+        buf_.append(u" \"");
+        buf_.append(val);
+        buf_.append(u"\">\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_external_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                    const WCHAR *sys, int32_t nsys)
+    {
+        std::u16string name, pub_s, sys_s;
+        if (!is_v6_) {
+            if (!read_sax_str(n, nn, false, &name) || name.empty() ||
+                !read_sax_str(pub, npub, true, &pub_s) ||
+                !read_sax_str(sys, nsys, true, &sys_s) || sys_s.empty()) return E_INVALIDARG;
+        } else {
+            if (nn < 0) return E_INVALIDARG;
+            if (!read_sax_str(n, nn, false, &name) ||
+                !read_sax_str(pub, npub, true, &pub_s) ||
+                !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
+            if (sys_s.empty()) {
+                pthread_mutex_lock(&mu_);
+                buf_.append(u"<!ENTITY ");
+                buf_.append(name);
+                if (!pub_s.empty()) { buf_.append(u" PUBLIC \""); buf_.append(pub_s); buf_.push_back('"'); }
+                pthread_mutex_unlock(&mu_);
+                return E_INVALIDARG;
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!ENTITY ");
+        buf_.append(name);
+        if (!pub_s.empty()) {
+            buf_.append(u" PUBLIC \"");
+            buf_.append(pub_s);
+            buf_.append(u"\" \"");
+            buf_.append(sys_s);
+            buf_.push_back('"');
+        } else {
+            buf_.append(u" SYSTEM \"");
+            buf_.append(sys_s);
+            buf_.push_back('"');
+        }
+        buf_.append(u">\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_notation_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                             const WCHAR *sys, int32_t nsys)
+    {
+        std::u16string name, pub_s, sys_s;
+        if (!read_sax_str(n, nn, false, &name) ||
+            !read_sax_str(pub, npub, true, &pub_s) ||
+            !read_sax_str(sys, nsys, true, &sys_s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!NOTATION ");
+        buf_.append(name);
+        if (pub_s.empty() && sys_s.empty()) {
+            pthread_mutex_unlock(&mu_);
+            return E_INVALIDARG;
+        }
+        if (!pub_s.empty()) {
+            buf_.append(u" PUBLIC \"");
+            buf_.append(pub_s);
+            buf_.push_back('"');
+            if (!sys_s.empty()) {
+                buf_.append(u" \"");
+                buf_.append(sys_s);
+                buf_.push_back('"');
+            }
+        } else {
+            buf_.append(u" SYSTEM \"");
+            buf_.append(sys_s);
+            buf_.push_back('"');
+        }
+        buf_.append(u">\r\n");
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT on_unparsed_entity_decl(const WCHAR *n, int32_t nn, const WCHAR *pub, int32_t npub,
+                                    const WCHAR *sys, int32_t nsys, const WCHAR *notn, int32_t nnotn)
+    {
+        std::u16string name, pub_s, sys_s, not_s;
+        if (!read_sax_str(n, nn, false, &name) || !read_sax_str(pub, npub, true, &pub_s) ||
+            !read_sax_str(sys, nsys, true, &sys_s) || !read_sax_str(notn, nnotn, false, &not_s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        buf_.append(u"<!ENTITY ");
+        buf_.append(name);
+        if (!pub_s.empty()) { buf_.append(u" PUBLIC \""); buf_.append(pub_s); buf_.append(u"\" \""); buf_.append(sys_s); buf_.push_back('"'); }
+        else { buf_.append(u" SYSTEM \""); buf_.append(sys_s); buf_.push_back('"'); }
+        if (!not_s.empty()) { buf_.append(u" NDATA "); buf_.append(not_s); }
+        buf_.append(u">\r\n");
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -21017,15 +21907,25 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
+        static const GUID kIID_ISAXLex   = { 0x7F85D5F5, 0x47A8, 0x4497, { 0xBD,0xA5,0x84,0xBA,0x04,0x81,0x9E,0xA6 } };
+        static const GUID kIID_ISAXDecl  = { 0x862629AC, 0x771A, 0x47B2, { 0x83,0x37,0x4E,0x68,0x43,0xC1,0xBE,0x90 } };
+        static const GUID kIID_ISAXDTD   = { 0xE15C1BAF, 0xAFB3, 0x4D60, { 0x8C,0x36,0x19,0xA8,0xC4,0x5D,0xEF,0xED } };
+        static const GUID kIID_IVBCh     = { 0x2ED7290A, 0x4DD5, 0x4B46, { 0xBB,0x26,0x4E,0x41,0x55,0xE7,0x7F,0xAA } };
+        static const GUID kIID_IVBLex    = { 0x032AAC35, 0x8C0E, 0x4D9D, { 0x97,0x9F,0xE3,0xB7,0x02,0x93,0x55,0x76 } };
+        static const GUID kIID_IVBDecl   = { 0xE8917260, 0x7579, 0x4BE1, { 0xB5,0xDD,0x7A,0xFB,0xFA,0x6F,0x07,0x7B } };
+        static const GUID kIID_IVBDTD    = { 0x24FB3297, 0x302D, 0x4620, { 0xBA,0x39,0x3A,0x73,0x2D,0x85,0x05,0x58 } };
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IMXWriter_) {
             AddRef(); *out = static_cast<IMXWriter_ *>(this); return S_OK;
         }
-        if (*riid == IID_IDispatchEx_) {
-            AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK;
-        }
-        if (*riid == IID_ISAXContentHandler_) {
-            AddRef(); *out = static_cast<ISAXContentHandler_ *>(&ch_); return S_OK;
-        }
+        if (*riid == IID_IDispatchEx_) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK; }
+        if (*riid == IID_ISAXContentHandler_) { AddRef(); *out = static_cast<ISAXContentHandler_ *>(&ch_); return S_OK; }
+        if (*riid == kIID_ISAXLex) { AddRef(); *out = static_cast<ISAXLexicalHandler_ *>(&lex_); return S_OK; }
+        if (*riid == kIID_ISAXDecl) { AddRef(); *out = static_cast<ISAXDeclHandler_ *>(&decl_); return S_OK; }
+        if (*riid == kIID_ISAXDTD) { AddRef(); *out = static_cast<ISAXDTDHandler_ *>(&dtd_); return S_OK; }
+        if (*riid == kIID_IVBCh) { AddRef(); *out = static_cast<IVBSAXContentHandler_ *>(&vb_ch_); return S_OK; }
+        if (*riid == kIID_IVBLex) { AddRef(); *out = static_cast<IVBSAXLexicalHandler_ *>(&vb_lex_); return S_OK; }
+        if (*riid == kIID_IVBDecl) { AddRef(); *out = static_cast<IVBSAXDeclHandler_ *>(&vb_decl_); return S_OK; }
+        if (*riid == kIID_IVBDTD) { AddRef(); *out = static_cast<IVBSAXDTDHandler_ *>(&vb_dtd_); return S_OK; }
         return tt_p2_web_mx_writer_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -21042,7 +21942,8 @@ public:
     {
         VARIANT v;
         if (deref_variant(&Destination, &v) < 0) return E_INVALIDARG;
-        ComBox<ISequentialStream_> new_stm, old;
+        ComBox<ISequentialStream_> new_stm, old_stm;
+        ComBox<IUnknown> new_unk, old_unk;
         if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
             if (!probe_com_ptr(v.punkVal)) return E_INVALIDARG;
             void *pv = nullptr;
@@ -21058,14 +21959,27 @@ public:
                 new_stm = adopt_com(static_cast<ISequentialStream_ *>(pv));
             else
                 return E_INVALIDARG;
+            v.punkVal->AddRef();
+            new_unk = adopt_com(v.punkVal);
         } else if (v.vt != VT_EMPTY && v.vt != VT_BSTR) {
             return E_INVALIDARG;
         }
+        /* Flush any buffered output to the previous stream before detaching it */
+        flush_internal(true);
         pthread_mutex_lock(&mu_);
-        old.swap(out_stream_);
+        old_stm.swap(out_stream_);
+        old_unk.swap(out_unk_);
         out_stream_ = std::move(new_stm);
+        out_unk_ = std::move(new_unk);
         buf_.clear();
+        active_encoding_.clear();
+        bom_written_ = false;
+        stream_started_ = false;
         open_tag_ = false;
+        seen_root_ = false;
+        in_cdata_ = false;
+        after_chars_ = false;
+        elem_had_child_.clear();
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -21073,17 +21987,17 @@ public:
     {
         if (!Destination || !tt_mem_writable(Destination, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(Destination);
-        ComBox<ISequentialStream_> stm;
+        ComBox<IUnknown> unk;
         std::u16string b;
         pthread_mutex_lock(&mu_);
-        stm = out_stream_;
+        close_open_tag_locked();
+        unk = out_unk_;
         b = buf_;
-        if (open_tag_) b.push_back('>');
         pthread_mutex_unlock(&mu_);
-        if (stm) {
-            stm->ptr->AddRef();
+        if (unk) {
+            unk->ptr->AddRef();
             Destination->vt = VT_UNKNOWN;
-            Destination->punkVal = stm->ptr;
+            Destination->punkVal = unk->ptr;
             return S_OK;
         }
         Destination->vt = VT_BSTR;
@@ -21093,8 +22007,19 @@ public:
     HRESULT WINAPI put_encoding(BSTR enc) override
     {
         std::u16string s;
-        if (!safe_read_wstr(enc, &s, false) || s.empty()) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); encoding_ = std::move(s); pthread_mutex_unlock(&mu_);
+        if (!safe_read_wstr(enc, &s, is_v6_)) return E_INVALIDARG;
+        if (s.empty()) {
+            if (!is_v6_) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            encoding_ = u"UTF-16";
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (!is_valid_encoding(s)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        encoding_ = std::move(s);
+        encoding_explicit_ = true;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI get_encoding(BSTR *enc) override
@@ -21115,8 +22040,10 @@ public:
     HRESULT WINAPI put_version(BSTR ver) override
     {
         std::u16string s;
-        if (!safe_read_wstr(ver, &s, false) || s.empty()) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); version_ = std::move(s); pthread_mutex_unlock(&mu_);
+        if (!safe_read_wstr(ver, &s, is_v6_)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        version_ = (is_v6_ && s.empty()) ? std::u16string(u"1.0") : std::move(s);
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI get_version(BSTR *ver) override
@@ -21130,31 +22057,7 @@ public:
     HRESULT WINAPI get_disableOutputEscaping(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = disable_esc_ ? VARIANT_TRUE : VARIANT_FALSE; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI flush() override
     {
-        ComBox<ISequentialStream_> stm;
-        std::u16string chunk_u16, enc;
-        bool want_bom = false;
-        pthread_mutex_lock(&mu_);
-        if (out_stream_ && !buf_.empty()) {
-            stm = out_stream_;
-            chunk_u16.swap(buf_);
-            enc = encoding_;
-            want_bom = bom_;
-        }
-        pthread_mutex_unlock(&mu_);
-        if (stm && !chunk_u16.empty()) {
-            std::string data;
-            if (ascii_ieq_cstr(enc, "UTF-16") || ascii_ieq_cstr(enc, "UTF-16LE")) {
-                if (want_bom) { data.push_back((char)0xFF); data.push_back((char)0xFE); }
-                data.append(reinterpret_cast<const char *>(chunk_u16.data()), chunk_u16.size() * sizeof(char16_t));
-            } else {
-                data = tt_u16_to_utf8(chunk_u16);
-            }
-            if (!data.empty()) {
-                ULONG wr = 0;
-                return stm->ptr->Write(data.data(), (ULONG)data.size(), &wr);
-            }
-        }
-        return S_OK;
+        return flush_internal(true);
     }
 };
 
@@ -22806,6 +23709,15 @@ static HRESULT create_jscript9(const GUID &iid, void **out)
     obj->Release();
     return hr;
 }
+template <bool IsV6>
+static HRESULT create_sax_attributes(const GUID &iid, void **out)
+{
+    SAXAttributesObj *obj = new (std::nothrow) SAXAttributesObj(false, IsV6);
+    if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
 template <bool IsHtml, bool IsV6>
 static HRESULT create_mx_writer(const GUID &iid, void **out)
 {
@@ -22907,7 +23819,7 @@ TT_COM_CLASS(msxml6_FTXMLHTTP60,       CLSID_FreeThreadedXMLHTTP60_, create_simp
 TT_COM_CLASS(msxml6_MXHTMLWriter60,    CLSID_MXHTMLWriter60_,        (create_mx_writer<true, true>));
 TT_COM_CLASS(msxml6_MXNamespaceMgr60,  CLSID_MXNamespaceManager60_,  create_simple<MXNamespaceManagerObj>);
 TT_COM_CLASS(msxml6_MXXMLWriter60,     CLSID_MXXMLWriter60_,         (create_mx_writer<false, true>));
-TT_COM_CLASS(msxml6_SAXAttributes60,   CLSID_SAXAttributes60_,       create_simple<SAXAttributesObj>);
+TT_COM_CLASS(msxml6_SAXAttributes60,   CLSID_SAXAttributes60_,       create_sax_attributes<true>);
 TT_COM_CLASS(msxml6_SAXXMLReader60,    CLSID_SAXXMLReader60_,        create_sax_reader<true>);
 
 /* itss (4) */

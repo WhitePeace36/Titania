@@ -430,7 +430,11 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
     if (!r) return;
 
     hr = r->lpVtbl->putFeature(r, L"normalize-line-breaks", normalize_lb ? VARIANT_TRUE : VARIANT_FALSE);
-    CHECK(hr == S_OK, "%s: putFeature(normalize-line-breaks=%d) failed: 0x%08lx", label, normalize_lb, (unsigned long)hr);
+    if (is_v6) {
+        CHECK(hr == E_INVALIDARG, "%s: v6 putFeature(normalize-line-breaks) expected E_INVALIDARG, got 0x%08lx", label, (unsigned long)hr);
+    } else {
+        CHECK(hr == S_OK, "%s: putFeature(normalize-line-breaks=%d) failed: 0x%08lx", label, normalize_lb, (unsigned long)hr);
+    }
 
     RecHandler h;
     init_handler(&h, 1, is_v6, 0);
@@ -454,9 +458,9 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
         size_t end_start = find_off(kXml, "end</a1>");
         size_t a1_txt_end = find_off(kXml, "</a1>");
         check_ev_pos(&h, EV_CHARS, "hi", 0, kXml, is_v6 ? crlf_start : hi_start, label);
-        if (normalize_lb) {
+        if (normalize_lb || is_v6) {
             if (is_v6) {
-                check_ev_pos(&h, EV_CHARS, "mid\\n", 0, kXml, mid_start + 5, label);
+                check_ev_pos(&h, EV_CHARS, "mid", 0, kXml, mid_start + 3, label);
                 check_ev_pos(&h, EV_CHARS, "end", 0, kXml, end_start + 3, label);
             } else {
                 /* v3 reports initial line of the CRLF chunk + running col advance */
@@ -521,9 +525,9 @@ static void test_locator_parity(const GUID *clsid, int is_v6, int normalize_lb, 
         check_ev_pos(&h, EV_END_CD, NULL, 0, kXml, cd_end - 1, label);
     }
     if (normalize_lb && is_v6) {
-        check_ev_pos(&h, EV_CHARS, "c1\\n", 0, kXml, cd_data + 4, label);
-        check_ev_pos(&h, EV_CHARS, "c2\\n", 0, kXml, cd_data + 8, label);
-        check_ev_pos(&h, EV_CHARS, "c3", 0, kXml, cd_data + 10, label);
+        check_ev_pos(&h, EV_CHARS, "c1", 0, kXml, cd_data + 2, label);
+        check_ev_pos(&h, EV_CHARS, "c2", 0, kXml, cd_data + 6, label);
+        check_ev_pos(&h, EV_CHARS, "c3", 0, kXml, cd_end - 1, label);
     }
 
     /* 8. Self-closing <sc/> followed immediately by <!--after_sc--> */

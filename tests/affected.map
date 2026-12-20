@@ -4941,3 +4941,7 @@ src/loader.cpp            ^wave_1298_sid_dosdev_reg\b
 tests/wave_1298_wait_monotonic.c ^wave_1298_wait_monotonic\b
 src/iocp.cpp              ^wave_1298_wait_monotonic\b
 src/ntdll_obj.cpp         ^wave_1298_wait_monotonic\b
+# wave_1297_msxml_conformance: Win11 26100 msxml3 + msxml6 DOMDocument / SAXXMLReader / MXXMLWriter / SAXAttributes parity
+tests/wave_1297_msxml_conformance.c ^wave_1297_msxml_conformance\b
+src/msxml.cpp             ^wave_1297_msxml_conformance\b
+src/p2_web_script_classes.cpp ^wave_1297_msxml_conformance\b

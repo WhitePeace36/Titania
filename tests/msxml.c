@@ -97,7 +97,7 @@ static void test_properties(void)
     CHECK(get_prop(d3, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
     CHECK(get_prop(d6, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
     CHECK(get_prop(d6, L"AllowXsltScript", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
-    CHECK(get_prop(d3, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 0);
+    CHECK(get_prop(d3, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 5000);
     CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 256);
     CHECK(get_prop(d6, L"NormalizeAttributeValues", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
     CHECK(get_prop(d6, L"maxelementdepth", &v) == E_FAIL);   /* Win11 10.0.26100: MaxElementDepth is case-sensitive */
@@ -2155,10 +2155,11 @@ static void test_conformance_regressions(void)
             CHECK(ISAXContentHandler_startElement(ch, NULL, 0, NULL, 0, NULL, 0, NULL) == S_OK);
             CHECK(ISAXContentHandler_startElement(ch, L"u", 1, NULL, 0, L"q", 1, NULL) == S_OK);
             CHECK(ISAXContentHandler_endElement(ch, NULL, 0, NULL, 0, NULL, 0) == S_OK);
-            CHECK(ISAXContentHandler_startElement(ch, L"", 0, L"", 0, L"a", -1, NULL) == S_OK);
-            CHECK(ISAXContentHandler_endElement(ch, L"", 0, L"", 0, L"b", -1) == S_OK);
+            /* Win11 10.0.26100 MXXMLWriter60 rejects negative lengths (-1 included) with E_INVALIDARG */
+            CHECK(ISAXContentHandler_startElement(ch, L"", 0, L"", 0, L"a", -1, NULL) == E_INVALIDARG);
+            CHECK(ISAXContentHandler_endElement(ch, L"", 0, L"", 0, L"b", -1) == E_INVALIDARG);
             VARIANT out; VariantInit(&out);
-            CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<><q/><a/>"));
+            CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<><q/>"));
             VariantClear(&out);
             /* negative lengths other than -1 must be rejected with E_INVALIDARG */
             CHECK(ISAXContentHandler_characters(ch, L"abc", -2) == E_INVALIDARG);
