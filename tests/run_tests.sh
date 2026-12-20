@@ -3075,6 +3075,7 @@ run "wave_1387_conf_msi_shell (Wave 1387: Win11 26100 msi/shell32/shlwapi confor
 run "wave_1386_conf_gdi_dwrite (Wave 1386: Win11 26100 GDI32/GDI+ conformance — D3DKMTCreateDCFromMemory formats, Arial/Times VDMX, core font OTM/name-table parity)" "WAVE_1386_CONF_GDI_DWRITE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1386_conf_gdi_dwrite.exe
 run "wave_1388_conf_crt_crypto (Wave 1388: Win11 Conformance CRT & Crypto OCSP/AIA/I10_OUTPUT)" "WAVE_1388_CONF_CRT_CRYPTO OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1388_conf_crt_crypto.exe
 run "wave_1390_vk_child_wsi (Wave 1390: Vulkan WS_CHILD WSI subsurface lifecycle, resize, minimize, reparent & teardown)" "WAVE_1390_VK_CHILD_WSI OK\|WAVE_1390_VK_CHILD_WSI SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1390_vk_child_wsi.exe
+run "wave_1391_h3b_core_locks (Wave 1391: Hunt-3B multi-core lock sharding, rwlocks, per-thread BSTR cache, off-lock I/O, per-inode/per-fence futex)" "WAVE_1391_H3B_CORE_LOCKS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1391_h3b_core_locks.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

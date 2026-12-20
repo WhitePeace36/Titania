@@ -117,7 +117,35 @@ struct whandle {
         pthread_mutex_destroy(&mu);
     }
 };
-pthread_mutex_t hmap_mu = PTHREAD_MUTEX_INITIALIZER;
+struct WhRdLock {
+    pthread_rwlock_t *l_;
+    explicit WhRdLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_rdlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~WhRdLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
+    WhRdLock(const WhRdLock &) = delete;
+    WhRdLock &operator=(const WhRdLock &) = delete;
+};
+struct WhWrLock {
+    pthread_rwlock_t *l_;
+    explicit WhWrLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_wrlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~WhWrLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
+    WhWrLock(const WhWrLock &) = delete;
+    WhWrLock &operator=(const WhWrLock &) = delete;
+};
+pthread_rwlock_t hmap_mu = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<uintptr_t, whandle *> *hmap;
 uintptr_t hnext = 0x10000;
 
@@ -139,17 +167,19 @@ struct href {
 href get_quiet(void *hh, int kind, DWORD *out_err)
 {
     whandle *w = nullptr;
-    pthread_mutex_lock(&hmap_mu);
-    bool inited = hmap != nullptr;
-    if (hmap) {
-        auto it = hmap->find((uintptr_t)hh);
-        if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
-            w = it->second;
-            if (!kind || w->kind == kind) ref(w);
-            else { pthread_mutex_unlock(&hmap_mu); if (out_err) *out_err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE; return {}; }
+    bool inited = false;
+    {
+        WhRdLock l(hmap_mu);
+        inited = hmap != nullptr;
+        if (hmap) {
+            auto it = hmap->find((uintptr_t)hh);
+            if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
+                w = it->second;
+                if (!kind || w->kind == kind) ref(w);
+                else { if (out_err) *out_err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE; return {}; }
+            }
         }
     }
-    pthread_mutex_unlock(&hmap_mu);
     /* before the first WinHttpOpen Windows has no handle table yet: ERROR_WINHTTP_NOT_INITIALIZED */
     if (!w) { if (out_err) *out_err = inited ? 6u /* ERROR_INVALID_HANDLE */ : ERROR_WINHTTP(172); return {}; }
     return href(w);
@@ -164,17 +194,19 @@ href get(void *hh, int kind = 0)
 whandle *detach(void *hh)
 {
     whandle *w = nullptr;
-    pthread_mutex_lock(&hmap_mu);
-    bool inited = (hmap != nullptr);
-    if (hmap) {
-        auto it = hmap->find((uintptr_t)hh);
-        if (it != hmap->end()) {
-            w = it->second;
-            hmap->erase(it);
-            __atomic_store_n(&w->closed, true, __ATOMIC_SEQ_CST);
+    bool inited = false;
+    {
+        WhWrLock l(hmap_mu);
+        inited = (hmap != nullptr);
+        if (hmap) {
+            auto it = hmap->find((uintptr_t)hh);
+            if (it != hmap->end()) {
+                w = it->second;
+                hmap->erase(it);
+                __atomic_store_n(&w->closed, true, __ATOMIC_SEQ_CST);
+            }
         }
     }
-    pthread_mutex_unlock(&hmap_mu);
     if (!w) tt_set_last_error(inited ? 6 /* ERROR_INVALID_HANDLE */ : 5023 /* ERROR_INVALID_STATE */);
     return w;
 }
@@ -206,12 +238,11 @@ href create(int kind, whandle *parent)
 }
 void *publish(whandle *h)
 {
-    pthread_mutex_lock(&hmap_mu);
+    WhWrLock l(hmap_mu);
     if (!hmap) hmap = new std::unordered_map<uintptr_t, whandle *>();
     uintptr_t id = ++hnext;
     h->self = (void *)id;
     (*hmap)[id] = h;
-    pthread_mutex_unlock(&hmap_mu);
     return h->self;
 }
 whandle *session_of(whandle *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
@@ -423,9 +454,10 @@ static WINAPI DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
 {
     if (!session) return ERROR_INVALID_HANDLE;
     bool inited = false;
-    pthread_mutex_lock(&hmap_mu);
-    inited = (hmap != nullptr);
-    pthread_mutex_unlock(&hmap_mu);
+    {
+        WhRdLock l(hmap_mu);
+        inited = (hmap != nullptr);
+    }
     if (!inited) return ERROR_WINHTTP(172) /* ERROR_WINHTTP_NOT_INITIALIZED */;
     DWORD err = 0;
     href s = get_quiet(session, K_SESSION, &err);
@@ -2475,16 +2507,17 @@ struct ws_use {
 static href get_socket(void *hh, DWORD *err)
 {
     whandle *w = nullptr;
-    pthread_mutex_lock(&hmap_mu);
-    if (hmap) {
-        auto it = hmap->find((uintptr_t)hh);
-        if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
-            w = it->second;
-            if (w->kind == K_SOCKET) ref(w);
-            else { pthread_mutex_unlock(&hmap_mu); *err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE; return {}; }
+    {
+        WhRdLock l(hmap_mu);
+        if (hmap) {
+            auto it = hmap->find((uintptr_t)hh);
+            if (it != hmap->end() && !__atomic_load_n(&it->second->closed, __ATOMIC_ACQUIRE)) {
+                w = it->second;
+                if (w->kind == K_SOCKET) ref(w);
+                else { *err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE; return {}; }
+            }
         }
     }
-    pthread_mutex_unlock(&hmap_mu);
     if (!w) { *err = 6 /* ERROR_INVALID_HANDLE */; return {}; }
     return href(w);
 }

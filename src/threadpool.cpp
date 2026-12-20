@@ -74,13 +74,51 @@ static inline uint64_t tp_magic_val(const void *p, uint8_t kind)
     /* Both 32-bit halves forced non-zero so a torn i386 read during zeroing can never match. */
     return ((uint64_t)(uintptr_t)p ^ c ^ ((uint64_t)kind * 0x9e3779b97f4a7c15ULL)) | 0x0000000100000001ULL;
 }
-pthread_mutex_t tp_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+struct TpRdLock {
+    pthread_rwlock_t *l_;
+    explicit TpRdLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_rdlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~TpRdLock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); } }
+    void unlock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); l_ = nullptr; } }
+    TpRdLock(const TpRdLock &) = delete;
+    TpRdLock &operator=(const TpRdLock &) = delete;
+};
+struct TpWrLock {
+    pthread_rwlock_t *l_;
+    explicit TpWrLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_wrlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~TpWrLock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); } }
+    void unlock() { if (l_) { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); l_ = nullptr; } }
+    TpWrLock(const TpWrLock &) = delete;
+    TpWrLock &operator=(const TpWrLock &) = delete;
+};
+struct alignas(64) TpRegShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+};
+TpRegShard tp_reg_shards[64];
+static inline pthread_rwlock_t &tp_reg_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return tp_reg_shards[h & 63].lock;
+}
 void tp_reg(void *p, uint8_t kind)
 {
     if (!p) return;
-    pthread_mutex_lock(&tp_reg_lock);
+    TpWrLock l(tp_reg_shard(p));
     __atomic_store_n((uint64_t *)p, tp_magic_val(p, kind), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&tp_reg_lock);
 }
 bool tp_valid_locked(const void *p, uint8_t kind)
 {
@@ -93,11 +131,10 @@ bool tp_unreg(void *p, uint8_t kind)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     uint64_t expected = tp_magic_val(p, kind);
-    pthread_mutex_lock(&tp_reg_lock);
+    TpWrLock l(tp_reg_shard(p));
     int64_t m = 0;
     bool ok = tt_peek_i64(p, &m) && (uint64_t)m == expected &&
               __atomic_compare_exchange_n((uint64_t *)p, &expected, (uint64_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    pthread_mutex_unlock(&tp_reg_lock);
     return ok;
 }
 bool tp_valid(const void *p, uint8_t kind)
@@ -201,13 +238,12 @@ inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __A
 item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
     if (!tp_valid(p, kind)) return nullptr;
-    pthread_mutex_lock(&tp_reg_lock);
+    TpRdLock l(tp_reg_shard(p));
     item_owner *o = nullptr;
     if (tp_valid_locked(p, kind)) {
         o = (item_owner *)p;
         owner_ref(o);
     }
-    pthread_mutex_unlock(&tp_reg_lock);
     return o;
 }
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
@@ -1561,8 +1597,8 @@ struct tp_iosb { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Informatio
 static_assert(sizeof(tp_iosb) == 2 * sizeof(void *), "IO_STATUS_BLOCK: 16 bytes on x64, 8 on i386");
 typedef void (WINAPI *TP_NATIVE_IO_CALLBACK)(instance *, void *, void *, tp_iosb *, tp_io *);
 typedef void (WINAPI *OVERLAPPED_COMPLETION)(DWORD, DWORD, void *);
-static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock */
+static pthread_rwlock_t io_lock = PTHREAD_RWLOCK_INITIALIZER;
+static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock (lock order: io_lock -> o->lock) */
 static uint64_t io_next_id = 1;
 static tt_object *io_port;
 
@@ -1597,40 +1633,57 @@ static item_owner make_legacy_io_owner(void) { item_owner o; o.kind = 'S'; o.run
 static item_owner legacy_io_owner = make_legacy_io_owner();
 
 /* a completion of a bound handle (any thread, also a native one) */
+static void io_erase_if_drained(tp_io *io)
+{
+    TpWrLock wl(io_lock);
+    if (!io_bindings) return;
+    auto eit = io_bindings->find(io->id);
+    if (eit != io_bindings->end() && eit->second.io == io) {
+        pthread_mutex_lock(&io->owner.lock);
+        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(eit);
+        pthread_mutex_unlock(&io->owner.lock);
+    }
+}
 static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
-    pthread_mutex_lock(&io_lock);
-    auto it = io_bindings->find((uint64_t)key);   /* (set up before the port exists) */
-    if (it == io_bindings->end()) { pthread_mutex_unlock(&io_lock); return; }
-    io_binding b = it->second;
-    if (b.legacy_fn) {
-        pthread_mutex_unlock(&io_lock);
-        if (auto *pkt = new (std::nothrow) legacy_io_packet{ { ov, status, bytes }, b.legacy_fn })
-            submit(&legacy_io_owner, pkt);
-        return;
-    }
-    /* the TP_IO lives while io_lock is held: its destroy takes it off the map first */
-    tp_io *io = b.io;
-    item_owner *o = &io->owner;
-    pthread_mutex_lock(&o->lock);
-    bool run = false;
-    /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
-     * back (bug: its completion was eaten by the skip of a start that never issued I/O, and the next wait hung) */
-    uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
-    while (st_started(cur) > 0) {
-        if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-            run = true;   /* stays outstanding: started -> queued */
-            break;
+    tp_io *io = nullptr;
+    item_owner *o = nullptr;
+    bool run = false, drop_op_ref = false, need_erase = false;
+    {
+        TpRdLock rl(io_lock);
+        auto it = io_bindings->find((uint64_t)key);   /* (set up before the port exists) */
+        if (it == io_bindings->end()) return;
+        io_binding b = it->second;
+        if (b.legacy_fn) {
+            rl.unlock();
+            if (auto *pkt = new (std::nothrow) legacy_io_packet{ { ov, status, bytes }, b.legacy_fn })
+                submit(&legacy_io_owner, pkt);
+            return;
         }
+        /* the TP_IO lives while io_lock is held: destroy_io/io_unbind take wrlock to erase it */
+        io = b.io;
+        o = &io->owner;
+        pthread_mutex_lock(&o->lock);
+        /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
+         * back (bug: its completion was eaten by the skip of a start that never issued I/O, and the next wait hung) */
+        uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+        while (st_started(cur) > 0) {
+            if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+                run = true;   /* stays outstanding: started -> queued */
+                break;
+            }
+        }
+        if (io->pending_ops > 0) {
+            io->pending_ops--;
+            drop_op_ref = true;
+            if (io->destroyed && io->pending_ops == 0) need_erase = true;
+        } else if (run) {
+            owner_ref(o);
+            drop_op_ref = true;
+        }
+        pthread_mutex_unlock(&o->lock);
     }
-    pthread_mutex_unlock(&o->lock);
-    bool drop_op_ref = false;
-    if (io->pending_ops > 0) {
-        io->pending_ops--;
-        drop_op_ref = true;
-        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(it);
-    }
-    pthread_mutex_unlock(&io_lock);
+    if (need_erase) io_erase_if_drained(io);
     if (run) {
         if (auto *pkt = new (std::nothrow) io_packet{ ov, status, bytes }) submit(o, pkt, nullptr, true);
         else owner_done(o, DONE_QUEUED);
@@ -1644,19 +1697,25 @@ static void io_unbind(ULONG_PTR key)
 {
     tp_io *unref_io = nullptr;
     int unref_n = 0;
-    pthread_mutex_lock(&io_lock);
-    auto it = io_bindings->find((uint64_t)key);
-    if (it != io_bindings->end()) {
-        if (it->second.legacy_fn) {
-            io_bindings->erase(it);
-        } else if (it->second.io && it->second.io->destroyed) {
-            unref_io = it->second.io;
-            unref_n = unref_io->pending_ops;
-            unref_io->pending_ops = 0;
-            io_bindings->erase(it);
+    {
+        TpWrLock wl(io_lock);
+        auto it = io_bindings->find((uint64_t)key);
+        if (it != io_bindings->end()) {
+            if (it->second.legacy_fn) {
+                io_bindings->erase(it);
+            } else if (it->second.io) {
+                tp_io *io = it->second.io;
+                pthread_mutex_lock(&io->owner.lock);
+                if (io->destroyed) {
+                    unref_io = io;
+                    unref_n = io->pending_ops;
+                    io->pending_ops = 0;
+                    io_bindings->erase(it);
+                }
+                pthread_mutex_unlock(&io->owner.lock);
+            }
         }
     }
-    pthread_mutex_unlock(&io_lock);
     while (unref_n-- > 0) owner_unref(&unref_io->owner);
 }
 /* test hook (TITANIA_TEST_HOOKS=1): the number of thread-pool I/O bindings; -1 without the hook */
@@ -1664,23 +1723,23 @@ static WINAPI LONG tt_TitaniaTestIoBindings(void)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
-    pthread_mutex_lock(&io_lock);
-    LONG n = io_bindings ? (LONG)io_bindings->size() : 0;
-    pthread_mutex_unlock(&io_lock);
-    return n;
+    TpRdLock rl(io_lock);
+    return io_bindings ? (LONG)io_bindings->size() : 0;
 }
 /* binds h to the thread-pool port: 0 or the Win32 error */
 static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 {
-    pthread_mutex_lock(&io_lock);
-    if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
-    if (!io_port) { pthread_mutex_unlock(&io_lock); return ERROR_NOT_ENOUGH_MEMORY; }   /* the next bind tries again */
-    if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
-    uint64_t id = io_next_id++;
-    (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
-    pthread_mutex_unlock(&io_lock);
+    uint64_t id;
+    {
+        TpWrLock wl(io_lock);
+        if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
+        if (!io_port) return ERROR_NOT_ENOUGH_MEMORY;   /* the next bind tries again */
+        if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
+        id = io_next_id++;
+        (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
+    }
     DWORD err = tt_iocp_bind(h, io_port, (ULONG_PTR)id);
-    if (err) { pthread_mutex_lock(&io_lock); io_bindings->erase(id); pthread_mutex_unlock(&io_lock); }
+    if (err) { TpWrLock wl(io_lock); io_bindings->erase(id); }
     else if (id_out) *id_out = id;
     return err;
 }
@@ -1694,10 +1753,13 @@ static void destroy_io(item_owner *o)
 {
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
     tp_unreg(io, TP_KIND_IO);
-    pthread_mutex_lock(&io_lock);
-    if (io->pending_ops > 0) io->destroyed = true;
-    else io_bindings->erase(io->id);
-    pthread_mutex_unlock(&io_lock);
+    {
+        TpWrLock wl(io_lock);
+        pthread_mutex_lock(&o->lock);
+        io->destroyed = true;
+        if (io->pending_ops == 0) io_bindings->erase(io->id);
+        pthread_mutex_unlock(&o->lock);
+    }
     destroy_common(o);
     owner_unref(o);
 }
@@ -1728,11 +1790,18 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
     if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    pthread_mutex_lock(&io_lock);
-    io->pending_ops++;
-    owner_ref(o);
-    pthread_mutex_unlock(&io_lock);
-    __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
+    bool started = false;
+    {
+        TpRdLock rl(io_lock);
+        pthread_mutex_lock(&o->lock);
+        if (!io->destroyed) {
+            io->pending_ops++;
+            owner_ref(o);
+            started = true;
+        }
+        pthread_mutex_unlock(&o->lock);
+    }
+    if (started) __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
     owner_unref(o);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
@@ -1743,14 +1812,18 @@ static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
     if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    bool drop_op_ref = false;
-    pthread_mutex_lock(&io_lock);
-    if (io->pending_ops > 0) {
-        io->pending_ops--;
-        drop_op_ref = true;
-        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(io->id);
+    bool drop_op_ref = false, need_erase = false;
+    {
+        TpRdLock rl(io_lock);
+        pthread_mutex_lock(&o->lock);
+        if (io->pending_ops > 0) {
+            io->pending_ops--;
+            drop_op_ref = true;
+            if (io->destroyed && io->pending_ops == 0) need_erase = true;
+        }
+        pthread_mutex_unlock(&o->lock);
     }
-    pthread_mutex_unlock(&io_lock);
+    if (need_erase) io_erase_if_drained(io);
     owner_done(o, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
     if (drop_op_ref) owner_unref(o);
     owner_unref(o);
@@ -1971,13 +2044,12 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 static cleanup_group *tp_pin_group(cleanup_group *g)
 {
     if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
-    pthread_mutex_lock(&tp_reg_lock);
+    TpRdLock l(tp_reg_shard(g));
     cleanup_group *res = nullptr;
     if (tp_valid_locked(g, TP_KIND_GROUP)) {
         res = g;
         group_ref(res);
     }
-    pthread_mutex_unlock(&tp_reg_lock);
     return res;
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
@@ -2179,25 +2251,23 @@ static inline void lt_unref(legacy_timer *l) { if (__atomic_sub_fetch(&l->refs, 
 static timer_queue *tp_pin_tqueue(HANDLE queue)
 {
     if (!tp_valid(queue, TP_KIND_TQUEUE)) return nullptr;
-    pthread_mutex_lock(&tp_reg_lock);
+    TpRdLock l(tp_reg_shard(queue));
     timer_queue *q = nullptr;
     if (tp_valid_locked(queue, TP_KIND_TQUEUE)) { q = (timer_queue *)queue; tq_ref(q); }
-    pthread_mutex_unlock(&tp_reg_lock);
     return q;
 }
 static legacy_timer *tp_pin_ltimer(HANDLE timer, timer_queue **q_out, tp_timer **tp_out)
 {
     if (!tp_valid(timer, TP_KIND_LTIMER)) return nullptr;
-    pthread_mutex_lock(&tp_reg_lock);
-    legacy_timer *l = nullptr;
+    TpRdLock l(tp_reg_shard(timer));
+    legacy_timer *l_res = nullptr;
     if (tp_valid_locked(timer, TP_KIND_LTIMER)) {
-        l = (legacy_timer *)timer;
-        lt_ref(l);
-        if (q_out) { *q_out = l->q; tq_ref(l->q); }
-        if (tp_out) { *tp_out = l->tp; owner_ref(&l->tp->owner); }
+        l_res = (legacy_timer *)timer;
+        lt_ref(l_res);
+        if (q_out) { *q_out = l_res->q; tq_ref(l_res->q); }
+        if (tp_out) { *tp_out = l_res->tp; owner_ref(&l_res->tp->owner); }
     }
-    pthread_mutex_unlock(&tp_reg_lock);
-    return l;
+    return l_res;
 }
 static bool legacy_claim(legacy_timer *l)
 {

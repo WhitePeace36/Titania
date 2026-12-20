@@ -282,12 +282,15 @@ std::string trim(const std::string &s)
 
 /* ---- share: cookies, DNS, TLS sessions, connections ---- */
 constexpr size_t SHARE_LOCK_SLOTS = 32;
+struct alignas(64) ShareLock {
+    pthread_mutex_t m;
+};
 struct tt_http_share_box {
     std::atomic<int> refs{ 1 };
     unsigned trust_gen = 0;
     CURLSH *sh = nullptr;
     CURL *jar = nullptr;   /* easy handle bound to sh; accessed only under owner share's jar_mu */
-    pthread_mutex_t locks[SHARE_LOCK_SLOTS];
+    ShareLock locks[SHARE_LOCK_SLOTS];
 };
 struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
 struct tt_http_share {
@@ -304,18 +307,18 @@ struct tt_http_share {
 static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p)
 {
     size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
-    pthread_mutex_lock(&((tt_http_share_box *)p)->locks[idx]);
+    pthread_mutex_lock(&((tt_http_share_box *)p)->locks[idx].m);
 }
 static void share_unlock(CURL *, curl_lock_data d, void *p)
 {
     size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
-    pthread_mutex_unlock(&((tt_http_share_box *)p)->locks[idx]);
+    pthread_mutex_unlock(&((tt_http_share_box *)p)->locks[idx].m);
 }
 static tt_http_share_box *box_new(unsigned trust_gen)
 {
     tt_http_share_box *b = new tt_http_share_box;
     b->trust_gen = trust_gen;
-    for (auto &m : b->locks) pthread_mutex_init(&m, nullptr);
+    for (auto &s : b->locks) pthread_mutex_init(&s.m, nullptr);
     if (!cu_ready()) return b;
     b->sh = cu.share_init();
     if (!b->sh) return b;
@@ -339,7 +342,7 @@ static void box_unref(tt_http_share_box *b)
     if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (b->jar) cu.easy_cleanup(b->jar);
     if (b->sh) cu.share_cleanup(b->sh);
-    for (auto &m : b->locks) pthread_mutex_destroy(&m);
+    for (auto &s : b->locks) pthread_mutex_destroy(&s.m);
     delete b;
 }
 /* Must be called under s->jar_mu. */

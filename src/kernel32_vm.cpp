@@ -2645,13 +2645,23 @@ static bool reset_writable(const region &r)
 }
 /* MEM_RESET: like Windows the kernel takes the pages only when it needs memory (MADV_FREE; a write cancels that).
  * Without MADV_FREE the data simply stays. Bug: MADV_DONTNEED zeroed them at once, and put an image's written pages
- * back to the file's. */
-static void vm_reset(region_node *n, uint8_t *a, size_t size)
+ * back to the file's. Collect writable ranges under mem_lock and run madvise() after dropping mem_lock so concurrent
+ * VirtualAlloc/VirtualProtect/fault handlers never stall behind page-table walks. */
+struct vm_reset_range { uint8_t *s; size_t len; };
+static size_t vm_reset_collect(region_node *n, uint8_t *a, size_t size,
+                               vm_reset_range *stack_buf, size_t stack_cap,
+                               std::vector<vm_reset_range> &overflow)
 {
+    size_t cnt = 0;
     for (uint8_t *end = a + size; n && n->r.base < end; n = region_next(n)) {
         uint8_t *s = n->r.base > a ? n->r.base : a, *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
-        if (e > s && reset_writable(n->r)) madvise(s, (size_t)(e - s), MADV_FREE);
+        if (e > s && reset_writable(n->r)) {
+            vm_reset_range rr = { s, (size_t)(e - s) };
+            if (cnt < stack_cap) stack_buf[cnt++] = rr;
+            else overflow.push_back(rr);
+        }
     }
+    return cnt;
 }
 /* MEM_RESET_UNDO: success means every page kept its data. A page counts as kept when it holds a nonzero word that a
  * compare-exchange writes back unchanged: the write cancels the lazy free, and a page the kernel took reads as zeroes
@@ -2819,7 +2829,15 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             }
             goto commit_again;
         }
-        if (type & MEM_RESET) { vm_reset(n, a, size); res = a; }
+        if (type & MEM_RESET) {
+            vm_reset_range stack_r[8];
+            std::vector<vm_reset_range> extra_r;
+            size_t n_stack = vm_reset_collect(n, a, size, stack_r, 8, extra_r);
+            mem_lock_leave();
+            for (size_t i = 0; i < n_stack; i++) madvise(stack_r[i].s, stack_r[i].len, MADV_FREE);
+            for (const auto &rr : extra_r) madvise(rr.s, rr.len, MADV_FREE);
+            return a;
+        }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
             if (DWORD e = vm_reset_undo(a, size)) { mem_lock_leave(); *err = e; return NULL; }
             res = a;

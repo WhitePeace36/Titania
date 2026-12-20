@@ -42,6 +42,7 @@
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
+#include <memory>
 #include <wctype.h>
 #include <string>
 #include <vector>
@@ -350,9 +351,17 @@ std::u16string win_name(const std::string &unix_path)
 }
 
 /* directory enumeration state per file object (shared across duplicated handles, freed on TT_OBJ_FILE destroy) */
-struct dir_cursor { std::vector<std::string> names; std::vector<std::pair<uint32_t, uint32_t>> pipe_inst; size_t pos = 0; std::u16string mask; bool started = false; };
+struct dir_cursor {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::string> names;
+    std::vector<std::pair<uint32_t, uint32_t>> pipe_inst;
+    size_t pos = 0;
+    std::u16string mask;
+    bool started = false;
+    ~dir_cursor() { pthread_mutex_destroy(&mu); }
+};
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<tt_object *, dir_cursor> *dirs;
+std::unordered_map<tt_object *, std::shared_ptr<dir_cursor>> *dirs;
 uint32_t dir_cursor_count = 0;
 
 /* \Device\DeviceApi\CMApi file objects (freed on TT_OBJ_FILE destroy) */
@@ -1084,8 +1093,18 @@ void tt_nt_dir_object_destroyed(tt_object *o)
 {
     if (!o) return;
     if (__atomic_load_n(&dir_cursor_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(dir_lock);
-        if (dirs && dirs->erase(o)) __atomic_sub_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+        std::shared_ptr<dir_cursor> victim;
+        {
+            tt::ScopedLock l(dir_lock);
+            if (dirs) {
+                auto it = dirs->find(o);
+                if (it != dirs->end()) {
+                    victim = std::move(it->second);
+                    dirs->erase(it);
+                    __atomic_sub_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+                }
+            }
+        }
     }
     if (__atomic_load_n(&cmapi_count, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock l(cmapi_lock);
@@ -2269,26 +2288,39 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     ULONG res_info = 0;
     bool write_iosb = true, signal_ev = false;
     [&]() {
-        tt::ScopedLock l(dir_lock);
-        if (!dirs) {
-            dirs = new (std::nothrow) std::unordered_map<tt_object *, dir_cursor>();
-            if (!dirs) { res_st = ST_NO_MEMORY; return; }
+        std::shared_ptr<dir_cursor> cur;
+        {
+            tt::ScopedLock l(dir_lock);
+            if (!dirs) {
+                dirs = new (std::nothrow) std::unordered_map<tt_object *, std::shared_ptr<dir_cursor>>();
+                if (!dirs) { res_st = ST_NO_MEMORY; return; }
+            }
+            auto it = dirs->find(o.get());
+            if (it == dirs->end()) {
+                dir_cursor *raw = new (std::nothrow) dir_cursor();
+                if (!raw) { res_st = ST_NO_MEMORY; return; }
+                cur.reset(raw);
+                dirs->emplace(o.get(), cur);
+                __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+            } else {
+                cur = it->second;
+            }
         }
-        auto ins = dirs->emplace(o.get(), dir_cursor{});
-        if (ins.second) __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
-        dir_cursor *cp = &ins.first->second;
+        tt::ScopedLock cl(cur->mu);
+        dir_cursor *cp = cur.get();
         bool first = !cp->started;
         if (!cp->started || restart) {
-            std::u16string prev_mask = cp->mask;
-            *cp = dir_cursor(); cp->started = true;
-            cp->mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
+            std::u16string next_mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(cp->mask);
+            cp->names.clear();
+            cp->pipe_inst.clear();
+            cp->pos = 0;
+            cp->started = true;
+            cp->mask = std::move(next_mask);
             if (is_pipe_dir) {
-                std::u16string snap_mask = cp->mask;
-                pthread_mutex_unlock(&dir_lock);
                 struct pe { std::string name; uint32_t cur, max; };
                 struct pctx { const std::u16string *mask; std::vector<pe> *out; };
                 std::vector<pe> entries;
-                pctx pc = { &snap_mask, &entries };
+                pctx pc = { &cp->mask, &entries };
                 tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t mx, void *v) {
                     pctx *p = (pctx *)v;
                     if (wild_match(*p->mask, nm)) p->out->push_back({ nm, cur, mx });
@@ -2296,13 +2328,6 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 std::sort(entries.begin(), entries.end(), [](const pe &a, const pe &b) {
                     return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
                 });
-                pthread_mutex_lock(&dir_lock);
-                cp = &(*dirs)[o.get()];
-                cp->names.clear();
-                cp->pipe_inst.clear();
-                cp->pos = 0;
-                cp->started = true;
-                cp->mask = std::move(snap_mask);
                 for (pe &e : entries) {
                     cp->names.push_back(std::move(e.name));
                     cp->pipe_inst.push_back({ e.cur, e.max });

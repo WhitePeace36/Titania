@@ -43,11 +43,23 @@ static tt_object *handles[MAX_HANDLES];
 static uint8_t handle_flags[MAX_HANDLES];   /* low 2 bits: HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2; upper bits: internal per-slot flags (ws2_32) */
 static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
 static uint16_t handle_free_ring[MAX_HANDLES];   /* FIFO ring of closed indices < handle_next_fresh (handle_lock) */
-static uint32_t handle_free_head, handle_free_tail;
-static uint32_t handle_next_fresh = 1;
-static uint32_t handle_high_water = 1;   /* max(handle_next_fresh, max installed inherited idx + 1) */
-static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t own_handle_count, *handle_count = &own_handle_count;   /* handle_lock; open handles (proclist.cpp: in the page other processes read) */
+/* Separate handle-table allocator state and object free-list state onto distinct cache lines
+ * so concurrent handle alloc/close and object recycling never false-share. */
+struct alignas(64) HandleAllocState {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t free_head = 0, free_tail = 0;
+    uint32_t next_fresh = 1;
+    uint32_t high_water = 1;   /* max(next_fresh, max installed inherited idx + 1) */
+    uint32_t own_count = 0;
+    uint32_t *count = &own_count;   /* handle_lock; open handles (proclist.cpp: in the page other processes read) */
+};
+static HandleAllocState g_halloc;
+#define handle_lock       (g_halloc.lock)
+#define handle_free_head  (g_halloc.free_head)
+#define handle_free_tail  (g_halloc.free_tail)
+#define handle_next_fresh (g_halloc.next_fresh)
+#define handle_high_water (g_halloc.high_water)
+#define handle_count      (g_halloc.count)
 void tt_handle_count_at(uint32_t *p)
 {
     pthread_mutex_lock(&handle_lock);
@@ -67,8 +79,13 @@ static inline DWORD grant(const tt_object *o, DWORD access)
  * back to malloc. tt_handle_get reads handle slots without a lock, so it can race with a close;
  * a stale pointer still points at a tt_object, whose reference count it only increments when
  * non-zero, and it re-checks the slot afterwards. */
-static tt_object *free_objects;
-static pthread_mutex_t free_objects_lock = PTHREAD_MUTEX_INITIALIZER;
+struct alignas(64) FreeObjectsState {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt_object *head = nullptr;
+};
+static FreeObjectsState g_free_objs;
+#define free_objects      (g_free_objs.head)
+#define free_objects_lock (g_free_objs.lock)
 tt_object *tt_object_new(int type)
 {
     pthread_mutex_lock(&free_objects_lock);
@@ -382,6 +399,12 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
 {
     uintptr_t v = (uintptr_t)h;
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
+    uint8_t fl = (uint8_t)(flags & 3u);
+    if (o->type == TT_OBJ_SOCKET) fl |= 4u;
+    else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
+        if (o->u.file.sock) fl |= 4u;
+        else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
+    }
     pthread_mutex_lock(&handle_lock);
     uint32_t idx = (uint32_t)(v / 4);
     bool ok = !handles[idx];
@@ -398,12 +421,6 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
                     break;
                 }
             }
-        }
-        uint8_t fl = (uint8_t)(flags & 3u);
-        if (o->type == TT_OBJ_SOCKET) fl |= 4u;
-        else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
-            if (o->u.file.sock) fl |= 4u;
-            else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
         }
         __atomic_store_n(&handle_flags[idx], fl, __ATOMIC_RELAXED); __atomic_store_n(&handle_access[idx], grant(o, 0), __ATOMIC_RELAXED); count_handle(1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);

@@ -24,8 +24,36 @@ extern "C" void tt_com_safe_release(void *);
  * the characters, and use a 4-bucket (32/64/128/256 byte, 6-slot lowest-index) cache unless OANOCACHE is set. */
 static constexpr size_t BSTR_HDR = sizeof(void *);
 static constexpr size_t BSTR_BUCKETS[4] = { 32, 64, 128, 256 };
-static pthread_mutex_t g_bstr_cache_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *g_bstr_cache[4][6];
+/* Per-thread 4x6 BSTR cache stored via pthread_key_t (0 static .tbss bloat, freed on thread exit). */
+struct BstrTlsCache {
+    uint8_t *slots[4][6];
+};
+static pthread_key_t g_bstr_tls_key;
+static pthread_once_t g_bstr_tls_once = PTHREAD_ONCE_INIT;
+static bool g_bstr_tls_ok = false;
+static void bstr_tls_dtor(void *p)
+{
+    auto *c = (BstrTlsCache *)p;
+    for (int bi = 0; bi < 4; bi++)
+        for (int k = 0; k < 6; k++)
+            if (c->slots[bi][k]) tt_heap_free(c->slots[bi][k]);
+    free(c);
+}
+static void bstr_tls_init(void)
+{
+    g_bstr_tls_ok = (pthread_key_create(&g_bstr_tls_key, bstr_tls_dtor) == 0);
+}
+static inline BstrTlsCache *bstr_tls_get(bool create)
+{
+    pthread_once(&g_bstr_tls_once, bstr_tls_init);
+    if (__builtin_expect(!g_bstr_tls_ok, 0)) return nullptr;
+    auto *c = (BstrTlsCache *)pthread_getspecific(g_bstr_tls_key);
+    if (!c && create) {
+        c = (BstrTlsCache *)calloc(1, sizeof *c);
+        if (c && pthread_setspecific(g_bstr_tls_key, c) != 0) { free(c); c = nullptr; }
+    }
+    return c;
+}
 static bool bstr_cache_enabled()
 {
     static int cached = -1;
@@ -56,12 +84,13 @@ extern "C" WINAPI BSTR tt_SysAllocStringByteLen(const char *s, UINT bytes)
     uint8_t *p = NULL;
     int bi = bstr_cache_enabled() ? bstr_bucket_for_alloc(need) : -1;
     if (bi >= 0) {
-        tt::ScopedLock l(g_bstr_cache_lock);
-        for (int k = 0; k < 6; k++) {
-            if (g_bstr_cache[bi][k]) {
-                p = g_bstr_cache[bi][k];
-                g_bstr_cache[bi][k] = nullptr;
-                break;
+        if (BstrTlsCache *c = bstr_tls_get(false)) {
+            for (int k = 0; k < 6; k++) {
+                if (c->slots[bi][k]) {
+                    p = c->slots[bi][k];
+                    c->slots[bi][k] = nullptr;
+                    break;
+                }
             }
         }
     }
@@ -108,15 +137,16 @@ extern "C" WINAPI void tt_SysFreeString(BSTR s)
         size_t hsz = tt_heap_size(base);
         int bi = bstr_bucket_for_free(hsz);
         if (bi >= 0) {
-            tt::ScopedLock l(g_bstr_cache_lock);
-            int empty = -1;
-            for (int k = 0; k < 6; k++) {
-                if (g_bstr_cache[bi][k] == base) return;   /* already cached */
-                if (!g_bstr_cache[bi][k] && empty < 0) empty = k;
-            }
-            if (empty >= 0) {
-                g_bstr_cache[bi][empty] = base;
-                return;
+            if (BstrTlsCache *c = bstr_tls_get(true)) {
+                int empty = -1;
+                for (int k = 0; k < 6; k++) {
+                    if (c->slots[bi][k] == base) return;   /* already cached */
+                    if (!c->slots[bi][k] && empty < 0) empty = k;
+                }
+                if (empty >= 0) {
+                    c->slots[bi][empty] = base;
+                    return;
+                }
             }
         }
     }
