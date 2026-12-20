@@ -21132,7 +21132,11 @@ class MXWriterObj final : public IMXWriter_ {
         *out_p = b;
         if (use_syslen) {
             if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4)) return false;
-            *out_len = (int32_t)tt_SysStringLen(b);
+            UINT len = tt_SysStringLen(b);
+            if (len > kMaxGuestStr) return false;
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || (bytes && !tt_mem_readable(b, bytes))) return false;
+            *out_len = (int32_t)len;
         } else {
             if (!tt_mem_readable(b, sizeof(WCHAR))) return false;
             size_t l = 0;

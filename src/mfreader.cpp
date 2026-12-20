@@ -111,9 +111,8 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     std::deque<ReadRequest> requests_;
     bool worker_ = false, in_flight_ = false;
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
-    pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards dxgi_handle_ and pool_ outside lock_ */
+    pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards pool_ outside lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
-    HANDLE dxgi_handle_ = nullptr;
     TtTexturePool *pool_ = nullptr;
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
     struct TexSpec { AVPixelFormat pix; int w, h; UINT bind; bool want; };
@@ -251,29 +250,32 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) return;
         if (mem->Lock(&p, nullptr, &len) < 0) { mem->Release(); return; }
         void *dev = nullptr;
-        {
-            tt::ScopedLock tl(tex_lock_);
-            if (!dxgi_handle_ && dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) goto unlock_mem;
-            HRESULT hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
-            if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
-                dxgi_->CloseDeviceHandle(dxgi_handle_);
-                dxgi_handle_ = nullptr;
-                if (dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) goto unlock_mem;
-                hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
-            }
-            if (hr >= 0) {
-                /* the reader writes through the application's immediate context from its own thread, while the
-                 * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
-                 * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
-                 * safeguard: on every lock, because the application may turn it off again or reset the device. */
-                tt_d3d::protect(dev);
-                UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
-                if (!pool_) pool_ = tt_mf_texture_pool_create();
-                UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
-                tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
-                dxgi_->UnlockDevice(dxgi_handle_, FALSE);
-            }
+        HANDLE h = nullptr;
+        HRESULT hr = S_OK;
+        if (dxgi_->OpenDeviceHandle(&h) < 0 || !h) goto unlock_mem;
+        hr = dxgi_->LockDevice(h, IID_ID3D11Device, &dev, TRUE);
+        if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
+            dxgi_->CloseDeviceHandle(h);
+            h = nullptr;
+            if (dxgi_->OpenDeviceHandle(&h) < 0 || !h) goto unlock_mem;
+            hr = dxgi_->LockDevice(h, IID_ID3D11Device, &dev, TRUE);
         }
+        if (hr >= 0) {
+            /* the reader writes through the application's immediate context from its own thread, while the
+             * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
+             * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
+             * safeguard: on every lock, because the application may turn it off again or reset the device. */
+            tt_d3d::protect(dev);
+            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
+            UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+            {
+                tt::ScopedLock tl(tex_lock_);
+                if (!pool_) pool_ = tt_mf_texture_pool_create();
+                tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+            }
+            dxgi_->UnlockDevice(h, FALSE);
+        }
+        dxgi_->CloseDeviceHandle(h);
     unlock_mem:
         mem->Unlock();
         mem->Release();
@@ -344,7 +346,7 @@ public:
         if (callback2_) callback2_->Release();
         if (callback_) callback_->Release();
         tt_mf_texture_pool_release(pool_);
-        if (dxgi_) { if (dxgi_handle_) dxgi_->CloseDeviceHandle(dxgi_handle_); dxgi_->Release(); }
+        if (dxgi_) dxgi_->Release();
         pthread_mutex_destroy(&tex_lock_);
     }
     HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)

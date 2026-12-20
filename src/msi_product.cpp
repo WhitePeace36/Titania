@@ -3316,7 +3316,7 @@ static UINT enum_patches(const ustr &code, DWORD idx, ustr &patch, ustr &transfo
 static WINAPI UINT tt_MsiEnumPatchesW(const WCHAR *code, DWORD idx, WCHAR *patch, WCHAR *transforms, DWORD *len)
 {
     ustr cw;
-    if (!probe_wstr(code, cw) || !patch || !transforms || !len) return ERROR_INVALID_PARAMETER;
+    if (!probe_wstr(code, cw) || !patch || !transforms || !len || !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     ustr p, t;
     UINT r = enum_patches(cw, idx, p, t);
     if (r) return r;
@@ -3327,7 +3327,7 @@ static WINAPI UINT tt_MsiEnumPatchesW(const WCHAR *code, DWORD idx, WCHAR *patch
 static WINAPI UINT tt_MsiEnumPatchesA(const char *code, DWORD idx, char *patch, char *transforms, DWORD *len)
 {
     std::string ca;
-    if (!probe_astr(code, ca) || !patch || !transforms || !len) return ERROR_INVALID_PARAMETER;
+    if (!probe_astr(code, ca) || !patch || !transforms || !len || !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     ustr p, t;
     UINT r = enum_patches(ansi_to_u16(ca.c_str()), idx, p, t);
     if (r) return r;

@@ -23,6 +23,7 @@
 #include <string>
 #include <sys/random.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 TT_GUID(IID_IMarshal_,        0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -357,8 +358,31 @@ struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
 std::vector<Entry> table;
+std::unordered_map<uint64_t, size_t> cookie_idx;
 std::vector<Pinner> active_pinners;
 uint64_t next_cookie = 1;
+static void table_push(const Entry &e)
+{
+    cookie_idx[e.cookie] = table.size();
+    table.push_back(e);
+}
+static void table_erase_at(size_t i)
+{
+    cookie_idx.erase(table[i].cookie);
+    size_t last = table.size() - 1;
+    if (i != last) {
+        table[i] = table[last];
+        cookie_idx[table[i].cookie] = i;
+    }
+    table.pop_back();
+}
+static Entry *table_find(uint64_t cookie, size_t *out_idx = nullptr)
+{
+    auto it = cookie_idx.find(cookie);
+    if (it == cookie_idx.end()) return nullptr;
+    if (out_idx) *out_idx = it->second;
+    return &table[it->second];
+}
 struct StdData { DWORD magic, pid; uint64_t cookie; };
 constexpr DWORD STD_MAGIC = 0x4d535454 /* 'TTSM' */, REMOTE_MAGIC = 0x52535454 /* 'TTSR' */;
 #pragma pack(push, 4)
@@ -440,7 +464,7 @@ static void disconnect_weak_if_unreferenced(tt::IUnknown *identity)
         if ((table[i].flags & MSHLFLAGS_TABLEWEAK) && table[i].identity == identity) {
             table[i].removed = true;
             if (table[i].in_use == 0) {
-                table.erase(table.begin() + (long)i);
+                table_erase_at(i);
                 continue;
             }
         }
@@ -578,7 +602,7 @@ public:
                 uint64_t raw_cookie = next_cookie++;
                 d.cookie = strong ? raw_cookie : (raw_cookie | (1ULL << 63));
                 /* a weak table entry does not keep the object alive */
-                table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false, orig_vtbl, 1 });
+                table_push({ d.cookie, itf, id, iid, flags, apt, 0, false, orig_vtbl, 1 });
             }
         }
         if (reused) {
@@ -592,18 +616,17 @@ public:
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(table_lock);
-                for (size_t i = 0; i < table.size(); i++) {
-                    if (table[i].cookie != d.cookie || table[i].removed) continue;
-                    if (table[i].flags == MSHLFLAGS_NORMAL && table[i].marshals > 1) {
-                        table[i].marshals--;
-                        break;
+                size_t idx = 0;
+                if (Entry *e = table_find(d.cookie, &idx); e && !e->removed) {
+                    if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) {
+                        e->marshals--;
+                    } else {
+                        e->removed = true;
+                        if (e->in_use == 0) {
+                            if (!(e->flags & MSHLFLAGS_TABLEWEAK)) drop = e->itf;
+                            table_erase_at(idx);
+                        }
                     }
-                    table[i].removed = true;
-                    if (table[i].in_use == 0) {
-                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
-                        table.erase(table.begin() + (long)i);
-                    }
-                    break;
                 }
             }
             if (drop) {
@@ -641,35 +664,34 @@ public:
         pthread_t self = pthread_self();
         {
             tt::ScopedLock l(table_lock);
-            for (size_t i = 0; i < table.size(); i++) {
-                if (table[i].cookie != d.cookie || table[i].removed) continue;
-                itf = table[i].itf;
-                entry_id = table[i].identity;
-                entry_iid = table[i].iid;
-                src_apt = table[i].apt;
-                if (table[i].flags == MSHLFLAGS_NORMAL) {
-                    if (table[i].marshals > 1) {
-                        table[i].marshals--;
-                        table[i].in_use++;
+            size_t idx = 0;
+            if (Entry *e = table_find(d.cookie, &idx); e && !e->removed) {
+                itf = e->itf;
+                entry_id = e->identity;
+                entry_iid = e->iid;
+                src_apt = e->apt;
+                if (e->flags == MSHLFLAGS_NORMAL) {
+                    if (e->marshals > 1) {
+                        e->marshals--;
+                        e->in_use++;
                         active_pinners.push_back({ d.cookie, self });
                         pinned = true;
-                    } else if (table[i].in_use > 0) {
-                        table[i].marshals = 0;
-                        table[i].removed = true;
-                        table[i].in_use++;
+                    } else if (e->in_use > 0) {
+                        e->marshals = 0;
+                        e->removed = true;
+                        e->in_use++;
                         active_pinners.push_back({ d.cookie, self });
                         pinned = true;
                     } else {
                         /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
                         release_ec = true;
-                        table.erase(table.begin() + (long)i);
+                        table_erase_at(idx);
                     }
                 } else {
-                    table[i].in_use++;
+                    e->in_use++;
                     active_pinners.push_back({ d.cookie, self });
                     pinned = true;
                 }
-                break;
             }
         }
         if (!itf) return (d.cookie & (1ULL << 63)) ? (HRESULT)0x800401FB /* CO_E_OBJNOTREG */ : CO_E_OBJNOTCONNECTED;
@@ -682,19 +704,19 @@ public:
                 tt::ScopedLock l(table_lock);
                 for (size_t i = 0; i < active_pinners.size(); i++) {
                     if (active_pinners[i].cookie == d.cookie && pthread_equal(active_pinners[i].tid, self)) {
-                        active_pinners.erase(active_pinners.begin() + (long)i);
+                        active_pinners[i] = active_pinners.back();
+                        active_pinners.pop_back();
                         break;
                     }
                 }
-                for (size_t i = 0; i < table.size(); i++) {
-                    if (table[i].cookie != d.cookie) continue;
-                    bool wake = table[i].removed;
-                    if (--table[i].in_use == 0 && table[i].removed) {
-                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) { drop = table[i].itf; drop_id = table[i].identity; drop_iid = table[i].iid; }
-                        table.erase(table.begin() + (long)i);
+                size_t idx = 0;
+                if (Entry *e = table_find(d.cookie, &idx)) {
+                    bool wake = e->removed;
+                    if (--e->in_use == 0 && e->removed) {
+                        if (!(e->flags & MSHLFLAGS_TABLEWEAK)) { drop = e->itf; drop_id = e->identity; drop_iid = e->iid; }
+                        table_erase_at(idx);
                     }
                     if (wake) pthread_cond_broadcast(&table_cv);
-                    break;
                 }
             }
             if (drop) {
@@ -729,24 +751,19 @@ public:
         GUID release_iid{};
         {
             tt::ScopedLock l(table_lock);
-            for (size_t i = 0; i < table.size(); i++) {
-                if (table[i].cookie != d.cookie || table[i].removed) continue;
-                if (table[i].flags == MSHLFLAGS_NORMAL && table[i].marshals > 1) {
-                    table[i].marshals--;
-                    hr = S_OK;
-                    goto found;
+            size_t idx = 0;
+            Entry *e = table_find(d.cookie, &idx);
+            if (!e || e->removed) return S_OK;   /* Windows: data of a released or disconnected object releases nothing and succeeds */
+            if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) {
+                e->marshals--;
+            } else {
+                e->removed = true;
+                if (e->in_use == 0) {
+                    if (!(e->flags & MSHLFLAGS_TABLEWEAK)) { release = e->itf; release_id = e->identity; release_iid = e->iid; }
+                    table_erase_at(idx);
                 }
-                table[i].removed = true;
-                if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) { release = table[i].itf; release_id = table[i].identity; release_iid = table[i].iid; }
-                    table.erase(table.begin() + (long)i);
-                }
-                hr = S_OK;
-                goto found;
             }
-            return S_OK;   /* Windows: data of a released or disconnected object releases nothing and succeeds */
         }
-    found:
         if (release) {
             tt_extconn_release(release_id, release_iid);
             safe_release(release);
@@ -1098,7 +1115,7 @@ void disconnect(tt::IUnknown *identity)
                     table[i].removed = true;
                     if (table[i].in_use == 0) {
                         if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid });
-                        table.erase(table.begin() + (long)i);
+                        table_erase_at(i);
                         continue;
                     }
                     if (table[i].flags & MSHLFLAGS_TABLEWEAK) {
@@ -1135,7 +1152,7 @@ void tt_marshal_revoke_apartment(long apt)
                     table[i].removed = true;
                     if (table[i].in_use == 0) {
                         if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid, table[i].orig_vtbl });
-                        table.erase(table.begin() + (long)i);
+                        table_erase_at(i);
                         continue;
                     }
                     if (table[i].flags & MSHLFLAGS_TABLEWEAK) {

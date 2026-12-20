@@ -326,7 +326,7 @@ struct ComBoxQ {
         }
     }
 };
-struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; IMediaSeeking_ *seek = nullptr; /* cached on first use, kept until removal (Windows) */ };
+struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; ComBoxQ *seek = nullptr; /* cached on first use, kept until removal (Windows) */ };
 struct Event { LONG code; LONG_PTR p1, p2; };
 struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
 
@@ -500,7 +500,7 @@ public:
         for (auto &e : filters_) disconnect_all(e.f);
         for (auto &e : filters_) {
             e.f->JoinFilterGraph(nullptr, nullptr);
-            if (e.seek) e.seek->Release();
+            if (e.seek) e.seek->unpin();
             if (e.box) e.box->unpin();
         }
         if (mapper_unk_) mapper_unk_->Release();
@@ -569,51 +569,71 @@ public:
         filter->AddRef();
         HRESULT ret = S_OK;
         bool adopted = false;
+        bool already = false;
+        bool rename = false;
+        bool set_clk = false;
+        ComBoxQ *clk = nullptr;
+        WCHAR chosen[128] = {};
         {
             tt::ScopedLock l(lock_);
             if (find(filter)) {
-                /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
-                 * it by that; one entry still (a single RemoveFilter takes it out) */
+                already = true;
                 if (name && *name && !name_taken(name)) {
-                    WCHAR nn[128];
-                    wcopy(nn, 128, name);
-                    if (filter->JoinFilterGraph(this, nn) >= 0) {
-                        if (Entry *cur = find(filter)) wcopy(cur->name, 128, nn);
-                    }
+                    wcopy(chosen, 128, name);
+                    rename = true;
                 }
             } else {
-                Entry e;
-                e.f = filter;
                 if (name && *name) {
-                    wcopy(e.name, 128, name);
-                    if (name_taken(e.name)) {   /* "name 0001" */
-                        size_t n = 0; while (n < 122 && e.name[n]) n++;
+                    wcopy(chosen, 128, name);
+                    if (name_taken(chosen)) {   /* "name 0001" */
+                        size_t n = 0; while (n < 122 && chosen[n]) n++;
                         for (int i = 1; i < 10000; i++) {
                             WCHAR suffix[6] = { ' ', (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
-                            memcpy(e.name + n, suffix, sizeof suffix);
-                            if (!name_taken(e.name)) break;
+                            memcpy(chosen + n, suffix, sizeof suffix);
+                            if (!name_taken(chosen)) break;
                         }
                         ret = VFW_S_DUPLICATE_NAME;
                     }
                 } else {
                     for (int i = 1; i < 10000; i++) {
                         WCHAR gen[5] = { (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
-                        wcopy(e.name, 128, gen);
-                        if (!name_taken(e.name)) break;
+                        wcopy(chosen, 128, gen);
+                        if (!name_taken(chosen)) break;
                     }
                 }
-                HRESULT hr = filter->JoinFilterGraph(this, e.name);
-                if (hr < 0) {
-                    ret = hr;
+                set_clk = (clock_chosen_ || clock_);
+                clk = clock_;
+                if (clk) clk->pin();
+            }
+        }
+        if (already) {
+            /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
+             * it by that; one entry still (a single RemoveFilter takes it out) */
+            if (rename && filter->JoinFilterGraph(this, chosen) >= 0) {
+                tt::ScopedLock l(lock_);
+                if (Entry *cur = find(filter)) wcopy(cur->name, 128, chosen);
+            }
+        } else {
+            HRESULT hr = filter->JoinFilterGraph(this, chosen);
+            if (hr < 0) {
+                ret = hr;
+            } else {
+                if (set_clk) filter->SetSyncSource(clk ? static_cast<IReferenceClock_ *>(clk->p) : nullptr);
+                tt::ScopedLock l(lock_);
+                if (Entry *cur = find(filter)) {
+                    wcopy(cur->name, 128, chosen);
                 } else {
+                    Entry e;
+                    e.f = filter;
                     e.box = box;
-                    if (clock_chosen_ || clock_) filter->SetSyncSource(clock_ ? static_cast<IReferenceClock_ *>(clock_->p) : nullptr);
+                    wcopy(e.name, 128, chosen);
                     filters_.push_back(e);
                     __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
                     adopted = true;
                 }
             }
         }
+        if (clk) clk->unpin();
         if (!adopted) box->unpin();
         return ret;
     }
@@ -638,25 +658,36 @@ public:
     HRESULT WINAPI RemoveFilter(IBaseFilter_ *filter) override
     {
         if (!filter) return E_POINTER;
-        FilterBox *drop = nullptr;
-        IMediaSeeking_ *seek = nullptr;
+        FilterBox *pin_box = nullptr;
         {
             tt::ScopedLock l(lock_);
             Entry *e = find(filter);
             if (!e) return S_OK;
-            /* Windows leaves the filter's state alone, and keeps it in the graph when a pin cannot be disconnected
-             * (bug: it was stopped first, so a paused graph lost a running filter's state) */
-            if (HRESULT hr = disconnect_all(filter, true); hr < 0) return hr;
-            filter->JoinFilterGraph(nullptr, nullptr);
-            /* the guest callbacks above may have added or removed filters (filters_ reallocated) */
-            e = find(filter);
-            if (!e) return S_OK;
-            drop = e->box;
-            seek = e->seek;
-            filters_.erase(filters_.begin() + (e - filters_.data()));
-            __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+            pin_box = e->box;
+            if (pin_box) pin_box->pin();
         }
-        if (seek) seek->Release();
+        /* Windows leaves the filter's state alone, and keeps it in the graph when a pin cannot be disconnected
+         * (bug: it was stopped first, so a paused graph lost a running filter's state) */
+        if (HRESULT hr = disconnect_all(filter, true); hr < 0) {
+            if (pin_box) pin_box->unpin();
+            return hr;
+        }
+        filter->JoinFilterGraph(nullptr, nullptr);
+        FilterBox *drop = nullptr;
+        ComBoxQ *seek = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            /* the guest callbacks above may have added or removed filters (filters_ reallocated) */
+            Entry *e = find(filter);
+            if (e) {
+                drop = e->box;
+                seek = e->seek;
+                filters_.erase(filters_.begin() + (e - filters_.data()));
+                __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (pin_box) pin_box->unpin();
+        if (seek) seek->unpin();
         if (drop) drop->unpin();
         return S_OK;
     }
@@ -705,12 +736,15 @@ public:
     HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
     {
         if (!out || !in) return E_POINTER;
-        tt::ScopedLock l(lock_);
         PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
         if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0) return VFW_E_INVALID_DIRECTION;
         if (d1 == d2) return VFW_E_INVALID_DIRECTION;
         IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
-        if (!fo || !fi || !find(fo) || !find(fi)) return VFW_E_NOT_IN_GRAPH;
+        if (!fo || !fi) return VFW_E_NOT_IN_GRAPH;
+        {
+            tt::ScopedLock l(lock_);
+            if (!find(fo) || !find(fi)) return VFW_E_NOT_IN_GRAPH;
+        }
         if (flows_to(in, out, 0)) return VFW_E_CIRCULAR_GRAPH_;
         return out->Connect(in, mt);
     }
@@ -743,27 +777,25 @@ public:
     HRESULT WINAPI ReconnectEx(IPin_ *pin, const AM_MEDIA_TYPE *mt) override
     {
         if (!pin) return E_POINTER;
-        IPin_ *peer = nullptr;
-        HRESULT hr;
         {
             tt::ScopedLock l(lock_);
             if (state_ != State_Stopped) return VFW_E_WRONG_STATE;
-            if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
-            PIN_DIRECTION d;
-            pin->QueryDirection(&d);
-            IPin_ *out = d == PINDIR_OUTPUT ? pin : peer, *in = d == PINDIR_OUTPUT ? peer : pin;
-            /* Windows passes the caller's type as is: Reconnect (NULL) lets the pins negotiate again
-             * (bug: the old connection type was forced) */
-            out->Disconnect(); in->Disconnect();
-            hr = out->Connect(in, mt);
         }
+        IPin_ *peer = nullptr;
+        if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
+        PIN_DIRECTION d;
+        pin->QueryDirection(&d);
+        IPin_ *out = d == PINDIR_OUTPUT ? pin : peer, *in = d == PINDIR_OUTPUT ? peer : pin;
+        /* Windows passes the caller's type as is: Reconnect (NULL) lets the pins negotiate again
+         * (bug: the old connection type was forced) */
+        out->Disconnect(); in->Disconnect();
+        HRESULT hr = out->Connect(in, mt);
         peer->Release();
         return hr;
     }
     HRESULT WINAPI Disconnect(IPin_ *pin) override
     {
         if (!pin) return E_POINTER;
-        tt::ScopedLock l(lock_);
         return pin->Disconnect();
     }
     HRESULT WINAPI SetDefaultSyncSource() override
@@ -1309,53 +1341,62 @@ public:
         for (auto *b : all) V::visit(b, all, seen, out);
         return out;
     }
-    /* the filter's IMediaSeeking, if it supports media time: queried when first needed, then kept (Windows) */
-    IMediaSeeking_ *entry_seek(Entry &e)
+    /* the filter's IMediaSeeking, if it supports media time: queried when first needed, then kept (Windows).
+     * Runs strictly outside lock_ so guest COM calls never happen under lock_. */
+    ComBoxQ *filter_seek_box(IBaseFilter_ *f)
     {
-        if (!e.seek) {
-            IMediaSeeking_ *s = nullptr;
-            if (e.f->QueryInterface(IID_IMediaSeeking, (void **)&s) >= 0 && s) {
-                if (s->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) == S_OK) e.seek = s;
-                else s->Release();
+        ComBoxQ *cached = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (Entry *e = find(f)) {
+                cached = e->seek;
+                if (cached) cached->pin();
             }
         }
-        return e.seek;
-    }
-    /* a renderer: IAMFilterMiscFlags says so, or no output pins and IMediaSeeking (media time) or IMediaPosition */
-    bool is_renderer(Entry &e)
-    {
-        IAMFilterMiscFlags_ *m = nullptr;
-        if (e.f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
-            ULONG fl = m->GetMiscFlags();
-            m->Release();
-            return (fl & 1) != 0;
+        if (cached) return cached;
+        IMediaSeeking_ *s = nullptr;
+        if (f->QueryInterface(IID_IMediaSeeking, (void **)&s) < 0 || !s) return nullptr;
+        if (s->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) != S_OK) { s->Release(); return nullptr; }
+        ComBoxQ *nb = new (std::nothrow) ComBoxQ(s);
+        if (!nb) { s->Release(); return nullptr; }
+        ComBoxQ *ret = nb;
+        bool drop_nb = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (Entry *e = find(f)) {
+                if (e->seek) {
+                    ret = e->seek;
+                    ret->pin();
+                    drop_nb = true;
+                } else {
+                    e->seek = nb;
+                    nb->pin();   /* one ref for Entry, one returned to caller */
+                }
+            }
         }
-        bool seeks = entry_seek(e) != nullptr;
-        std::vector<IPin_ *> outs = filter_pins(e.f, PINDIR_OUTPUT);
-        bool has_out = !outs.empty();
-        release_all(outs);
-        if (has_out) return false;
-        if (seeks) return true;
-        IMediaPosition_ *mp = nullptr;
-        if (e.f->QueryInterface(IID_IMediaPosition, (void **)&mp) >= 0 && mp) {
-            mp->Release();
-            return true;
-        }
-        return false;
+        if (drop_nb) nb->unpin();
+        return ret;
     }
-    /* the renderers' IMediaSeeking (referenced), the most recently added first like Windows */
+    /* the renderers' IMediaSeeking (referenced), the most recently added first like Windows.
+     * Runs strictly outside lock_. */
     std::vector<IMediaSeeking_ *> seekers()
     {
         std::vector<IMediaSeeking_ *> v;
-        for (size_t i = filters_.size(); i-- > 0;) {
-            Entry &e = filters_[i];
-            if (!is_renderer(e) || !entry_seek(e)) continue;
-            e.seek->AddRef();
-            v.push_back(e.seek);
+        BoxList boxes;
+        LONG ver = 0;
+        snapshot_filter_boxes(boxes.v, &ver);
+        for (auto *b : boxes.v) {
+            if (!is_renderer_filter(b->f)) continue;
+            ComBoxQ *sb = filter_seek_box(b->f);
+            if (!sb) continue;
+            IMediaSeeking_ *s = static_cast<IMediaSeeking_ *>(sb->p);
+            s->AddRef();
+            sb->unpin();
+            v.push_back(s);
         }
         return v;
     }
-    static bool is_renderer_filter(IBaseFilter_ *f)
+    bool is_renderer_filter(IBaseFilter_ *f)
     {
         IAMFilterMiscFlags_ *m = nullptr;
         if (f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
@@ -1363,12 +1404,9 @@ public:
             m->Release();
             return (fl & 1) != 0;
         }
-        IMediaSeeking_ *s = nullptr;
-        bool seeks = false;
-        if (f->QueryInterface(IID_IMediaSeeking, (void **)&s) >= 0 && s) {
-            seeks = s->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) == S_OK;
-            s->Release();
-        }
+        ComBoxQ *sb = filter_seek_box(f);
+        bool seeks = sb != nullptr;
+        if (sb) sb->unpin();
         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
         bool has_out = !outs.empty();
         release_all(outs);
@@ -2039,14 +2077,10 @@ HRESULT Seeking::GetCapabilities(DWORD *caps)
 {
     if (!caps) return null_arg_fault(1);
     if (!tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s;
-    {
-        tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-        DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
-        for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; }
-        *caps = c;
-    }
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
+    for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; }
+    *caps = c;
     for (auto *x : s) x->Release();
     return S_OK;
 }
@@ -2084,11 +2118,7 @@ static HRESULT seek_longest(Graph *g, LONGLONG *out, HRESULT (*get)(IMediaSeekin
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = 0;   /* Windows zeroes it even when no filter can answer (wave_982) */
-    std::vector<IMediaSeeking_ *> s;
-    {
-        tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-    }
+    std::vector<IMediaSeeking_ *> s = g->seekers();
     HRESULT ret = E_NOTIMPL;
     LONGLONG best = 0;
     for (auto *x : s) {
@@ -2114,27 +2144,46 @@ HRESULT Seeking::GetStopPosition(LONGLONG *stop)
 HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
 {
     if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s;
+    LONGLONG pos = 0;
+    double rate = 1.0;
+    bool use_clock = false;
+    bool run_clock = false;
+    REFERENCE_TIME start_t = 0, pause_st = 0;
+    ComBoxQ *clk = nullptr;
     {
         tt::ScopedLock l(g->lock_);
         if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
-        LONGLONG pos = g->seg_start_;
-        if (g->clock_ || g->state_ == State_Stopped) {   /* (stream time is negative until the start a run schedules slightly ahead) */
-            REFERENCE_TIME st = g->stream_time();
-            if (st > 0) pos += (LONGLONG)(st * g->rate_);
+        pos = g->seg_start_;
+        rate = g->rate_;
+        pause_st = g->pause_stream_;
+        start_t = g->start_;
+        use_clock = (g->clock_ != nullptr || g->state_ == State_Stopped);
+        if (use_clock && g->running_now() && g->clock_) {
+            run_clock = true;
+            clk = g->clock_;
+            clk->pin();
         }
-        else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
-            s = g->seekers();
-            for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; }
-        }
-        LONGLONG stop = 0;
-        bool complete;
-        { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
-        if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
-        if (pos < 0) pos = 0;
-        *cur = pos;
     }
-    for (auto *x : s) x->Release();
+    if (use_clock) {   /* (stream time is negative until the start a run schedules slightly ahead) */
+        REFERENCE_TIME st = pause_st;
+        if (run_clock && clk) {
+            REFERENCE_TIME now = now_100ns();
+            static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
+            st = now - start_t;
+        }
+        if (clk) clk->unpin();
+        if (st > 0) pos += (LONGLONG)(st * rate);
+    } else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
+        std::vector<IMediaSeeking_ *> s = g->seekers();
+        for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; }
+        for (auto *x : s) x->Release();
+    }
+    LONGLONG stop = 0;
+    bool complete;
+    { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
+    if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
+    if (pos < 0) pos = 0;
+    *cur = pos;
     return S_OK;
 }
 HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf)
@@ -2157,54 +2206,57 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
     DWORD cpos = cf & AM_SEEKING_PositioningBitsMask, spos = sf & AM_SEEKING_PositioningBitsMask;
     if ((cpos && !cur) || (spos && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
     if (cpos == AM_SEEKING_IncrementalPositioning) return E_INVALIDARG;
-    std::vector<IMediaSeeking_ *> s;
-    HRESULT ret = E_NOTIMPL;
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
+    LONGLONG newcur = 0;
+    if (cpos) {
+        LONGLONG now = 0;
+        if (cpos == AM_SEEKING_RelativePositioning) GetCurrentPosition(&now);
+        newcur = cpos == AM_SEEKING_RelativePositioning ? now + *cur : *cur;
+        if (newcur < 0) newcur = 0;
+    }
+    LONGLONG newstop = 0;
+    if (spos) {
+        LONGLONG st = 0;
+        if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
+        newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
+    }
+    /* running: paused around the seek; not while the filters still cue after Run (they are paused) */
+    bool was_running = false;
     {
         tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-        if (s.empty()) return E_NOTIMPL;
-        LONGLONG newcur = 0;
-        if (cpos) {
-            LONGLONG now = 0;
-            if (cpos == AM_SEEKING_RelativePositioning) GetCurrentPosition(&now);
-            newcur = cpos == AM_SEEKING_RelativePositioning ? now + *cur : *cur;
-            if (newcur < 0) newcur = 0;
-        }
-        LONGLONG newstop = 0;
-        if (spos) {
-            LONGLONG st = 0;
-            if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
-            newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
-        }
-        /* running: paused around the seek; not while the filters still cue after Run (they are paused) */
-        bool was_running = g->running_now();
-        if (cpos && was_running) g->pause();
-        /* Windows: each renderer, newest first, gets the caller's flags; a time it returns is what the next
-         * one gets only with AM_SEEKING_ReturnTime; E_NOTIMPL is skipped, another failure ends the seek */
-        DWORD cfl = (cf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (cpos ? (DWORD)(AM_SEEKING_AbsolutePositioning | AM_SEEKING_ReturnTime) : 0);
-        DWORD sfl = (sf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
-        LONGLONG rc = newcur, rs = newstop, got = newcur;
-        for (auto *x : s) {
-            LONGLONG c = rc, st = rs;
-            HRESULT hr = x->SetPositions(&c, cfl, &st, sfl);
-            if (hr == E_NOTIMPL) continue;
-            if (hr < 0) { ret = hr; break; }
-            ret = S_OK;
-            got = c;
-            if (cf & AM_SEEKING_ReturnTime) rc = c;
-            if (sf & AM_SEEKING_ReturnTime) rs = st;
-        }
-        if (cpos && ret >= 0) {   /* the position is where the renderers say they went */
-            g->seg_start_ = got;
-            g->pause_stream_ = 0;
-            if (g->state_ == State_Stopped) g->resume_pos_ = got;
-            else g->reset_completion();
-        }
-        if (cpos && was_running) g->run();
-        if (ret >= 0) {
-            if (cur && (cf & AM_SEEKING_ReturnTime)) *cur = rc;
-            if (stop && (sf & AM_SEEKING_ReturnTime)) *stop = rs;
-        }
+        was_running = g->running_now();
+    }
+    if (cpos && was_running) g->pause();
+    /* Windows: each renderer, newest first, gets the caller's flags; a time it returns is what the next
+     * one gets only with AM_SEEKING_ReturnTime; E_NOTIMPL is skipped, another failure ends the seek */
+    DWORD cfl = (cf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (cpos ? (DWORD)(AM_SEEKING_AbsolutePositioning | AM_SEEKING_ReturnTime) : 0);
+    DWORD sfl = (sf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
+    LONGLONG rc = newcur, rs = newstop, got = newcur;
+    HRESULT ret = E_NOTIMPL;
+    for (auto *x : s) {
+        LONGLONG c = rc, st = rs;
+        HRESULT hr = x->SetPositions(&c, cfl, &st, sfl);
+        if (hr == E_NOTIMPL) continue;
+        if (hr < 0) { ret = hr; break; }
+        ret = S_OK;
+        got = c;
+        if (cf & AM_SEEKING_ReturnTime) rc = c;
+        if (sf & AM_SEEKING_ReturnTime) rs = st;
+    }
+    bool need_reset_completion = false;
+    if (cpos && ret >= 0) {   /* the position is where the renderers say they went */
+        tt::ScopedLock l(g->lock_);
+        g->seg_start_ = got;
+        g->pause_stream_ = 0;
+        if (g->state_ == State_Stopped) g->resume_pos_ = got;
+        else need_reset_completion = true;
+    }
+    if (need_reset_completion) g->reset_completion();
+    if (cpos && was_running) g->run();
+    if (ret >= 0) {
+        if (cur && (cf & AM_SEEKING_ReturnTime)) *cur = rc;
+        if (stop && (sf & AM_SEEKING_ReturnTime)) *stop = rs;
     }
     for (auto *x : s) x->Release();
     return ret;
@@ -2219,26 +2271,22 @@ HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
 HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 {
     if ((early && !tt_mem_writable(early, sizeof(*early))) || (late && !tt_mem_writable(late, sizeof(*late)))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s;
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
     HRESULT ret = E_NOTIMPL;
-    {
-        tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-        if (s.empty()) return E_NOTIMPL;
-        LONGLONG e = 0, lt = 0;
-        bool have = false;
-        for (auto *x : s) {
-            LONGLONG xe = 0, xl = 0;
-            if (x->GetAvailable(early ? &xe : nullptr, late ? &xl : nullptr) >= 0) {
-                if (!have) { e = xe; lt = xl; have = true; }
-                else { if (xe > e) e = xe; if (xl < lt) lt = xl; }
-                ret = S_OK;
-            }
+    LONGLONG e = 0, lt = 0;
+    bool have = false;
+    for (auto *x : s) {
+        LONGLONG xe = 0, xl = 0;
+        if (x->GetAvailable(early ? &xe : nullptr, late ? &xl : nullptr) >= 0) {
+            if (!have) { e = xe; lt = xl; have = true; }
+            else { if (xe > e) e = xe; if (xl < lt) lt = xl; }
+            ret = S_OK;
         }
-        if (ret >= 0) {
-            if (early) *early = e;
-            if (late) *late = lt;
-        }
+    }
+    if (ret >= 0) {
+        if (early) *early = e;
+        if (late) *late = lt;
     }
     for (auto *x : s) x->Release();
     return ret;
@@ -2246,40 +2294,49 @@ HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 HRESULT Seeking::GetPreroll(LONGLONG *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    std::vector<IMediaSeeking_ *> s;
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
     HRESULT ret = E_NOTIMPL;
-    {
-        tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-        if (s.empty()) return E_NOTIMPL;
-        LONGLONG best = 0;
-        for (auto *x : s) { LONGLONG v = 0; if (x->GetPreroll(&v) >= 0) { if (ret < 0 || v > best) best = v; ret = S_OK; } }
-        if (ret >= 0) *p = best;
-    }
+    LONGLONG best = 0;
+    for (auto *x : s) { LONGLONG v = 0; if (x->GetPreroll(&v) >= 0) { if (ret < 0 || v > best) best = v; ret = S_OK; } }
+    if (ret >= 0) *p = best;
     for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::SetRate(double rate)
 {
     if (rate == 0.0) return E_INVALIDARG;
-    std::vector<IMediaSeeking_ *> s, s2;
-    HRESULT ret = S_OK;
+    std::vector<IMediaSeeking_ *> s = g->seekers(), s2;
+    if (s.empty()) {
+        tt::ScopedLock l(g->lock_);
+        return rate == g->rate_ ? S_OK : E_NOTIMPL;
+    }
+    FILTER_STATE was = State_Stopped;
+    bool was_running = false;
     {
         tt::ScopedLock l(g->lock_);
-        s = g->seekers();
-        if (s.empty()) return rate == g->rate_ ? S_OK : E_NOTIMPL;
-        FILTER_STATE was = g->state_;
-        bool was_running = g->running_now();
-        LONGLONG pos = 0;
-        GetCurrentPosition(&pos);
-        if (was_running) g->pause();
-        for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; }
-        if (ret >= 0) {
-            g->rate_ = rate;
-            if (was != State_Stopped) { s2 = g->seekers(); for (auto *x : s2) { LONGLONG p = pos, st = 0; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, 0); } g->seg_start_ = pos; g->pause_stream_ = 0; }
-        }
-        if (was_running) g->run();
+        was = g->state_;
+        was_running = g->running_now();
     }
+    LONGLONG pos = 0;
+    GetCurrentPosition(&pos);
+    if (was_running) g->pause();
+    HRESULT ret = S_OK;
+    for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; }
+    if (ret >= 0) {
+        {
+            tt::ScopedLock l(g->lock_);
+            g->rate_ = rate;
+        }
+        if (was != State_Stopped) {
+            s2 = g->seekers();
+            for (auto *x : s2) { LONGLONG p = pos, st = 0; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, 0); }
+            tt::ScopedLock l(g->lock_);
+            g->seg_start_ = pos;
+            g->pause_stream_ = 0;
+        }
+    }
+    if (was_running) g->run();
     for (auto *x : s) x->Release();
     for (auto *x : s2) x->Release();
     return ret;

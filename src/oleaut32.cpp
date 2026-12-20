@@ -841,9 +841,23 @@ static SaRefState &sa_ref_state()
     return *s;
 }
 } // namespace
+static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false)
+{
+    if (!psa) return false;
+    if (writable ? !tt_mem_writable(psa, sizeof(SAFEARRAY)) : !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
+    USHORT dims = psa->cDims;
+    if (dims > 1) {
+        size_t extra = 0, total = 0;
+        if (!tt::checked_mul((size_t)(dims - 1), sizeof(SAFEARRAYBOUND), &extra) ||
+            !tt::checked_add(sizeof(SAFEARRAY), extra, &total))
+            return false;
+        if (writable ? !tt_mem_writable(psa, total) : !tt_mem_readable(psa, total)) return false;
+    }
+    return true;
+}
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 {
-    if (!out || !dims || dims > 65535) return E_INVALIDARG;
+    if (!out || !dims || dims > 65535 || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1);
     uint8_t *p = (uint8_t *)tt_heap_alloc(sz, true);
     if (!p) return E_OUTOFMEMORY;
@@ -855,7 +869,7 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
     if (!dims || dims > 65535) return E_INVALIDARG;
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     HRESULT hr = tt_SafeArrayAllocDescriptor(dims, out);
     if (hr < 0) return hr;
     if (vt == VT_RECORD) (*out)->fFeatures = FADF_RECORD;
@@ -871,7 +885,7 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEA
 }
 static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
 {
-    if (!psa) return E_INVALIDARG;
+    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     size_t bytes = 0;
     if (psa->cDims && !sa_bytes(psa, psa->rgsabound[0].cElements, &bytes)) return E_OUTOFMEMORY;
     psa->pvData = tt_heap_alloc(bytes ? bytes : 1, true);
@@ -882,6 +896,7 @@ static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
 static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
+    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     if (g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
@@ -912,6 +927,7 @@ static void sa_clear_elements(SAFEARRAY *psa)
 static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
+    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     sa_clear_elements(psa);
     if (!(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) {
@@ -999,6 +1015,7 @@ static WINAPI void tt_SafeArrayReleaseData(void *pData)
 static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
+    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     tt_SafeArrayDestroyData(psa);
     return tt_SafeArrayDestroyDescriptor(psa);
@@ -1007,11 +1024,16 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEA
 {
     ULONG rsize = 0;
     if (vt == VT_RECORD) {   /* records: Win32 ignores GetSize's HRESULT and uses the returned size */
-        if (!extra) return NULL;
+        if (!extra || !tt_mem_readable(extra, sizeof(void *))) return NULL;
         ((IRecordInfo *)extra)->GetSize(&rsize);
         if (!rsize) return NULL;
     }
-    if (!bounds || (!vt_elemsize(vt) && !rsize)) return NULL;
+    size_t bbytes = 0;
+    if (!bounds || !dims || dims > 65535 || (!vt_elemsize(vt) && !rsize) ||
+        !tt::checked_mul((size_t)dims, sizeof(SAFEARRAYBOUND), &bbytes) ||
+        !tt_mem_readable(bounds, bbytes))
+        return NULL;
+    if ((vt == VT_UNKNOWN || vt == VT_DISPATCH) && extra && !tt_mem_readable(extra, 16)) return NULL;
     DWORD saved_gle = tt_get_last_error();
     SAFEARRAY *psa;
     if (tt_SafeArrayAllocDescriptorEx(vt, dims, &psa) < 0) return NULL;
@@ -1041,11 +1063,11 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateVectorEx(VARTYPE vt, LONG lbound, ULO
     if (sa) sa->fFeatures |= FADF_CREATEVECTOR_;
     return sa;
 }
-static WINAPI UINT tt_SafeArrayGetDim(SAFEARRAY *psa) { return psa ? psa->cDims : 0; }
-static WINAPI UINT tt_SafeArrayGetElemsize(SAFEARRAY *psa) { return psa ? psa->cbElements : 0; }
+static WINAPI UINT tt_SafeArrayGetDim(SAFEARRAY *psa) { return (psa && tt_mem_readable(psa, sizeof(SAFEARRAY))) ? psa->cDims : 0; }
+static WINAPI UINT tt_SafeArrayGetElemsize(SAFEARRAY *psa) { return (psa && tt_mem_readable(psa, sizeof(SAFEARRAY))) ? psa->cbElements : 0; }
 static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
 {
-    if (!psa || !out) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (!dim || dim > psa->cDims) return DISP_E_BADINDEX;
     const SAFEARRAYBOUND &b = psa->rgsabound[psa->cDims - dim];
     *out = (LONG)((ULONG)b.lLbound + b.cElements - 1);   /* wraps as Windows' LONG + ULONG (was signed overflow) */
@@ -1053,36 +1075,40 @@ static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
 }
 static WINAPI HRESULT tt_SafeArrayGetLBound(SAFEARRAY *psa, UINT dim, LONG *out)
 {
-    if (!psa || !out) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (!dim || dim > psa->cDims) return DISP_E_BADINDEX;
     *out = psa->rgsabound[psa->cDims - dim].lLbound;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetVartype(SAFEARRAY *psa, VARTYPE *vt)
 {
-    if (!psa || !vt) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !vt || !tt_mem_writable(vt, sizeof(*vt))) return E_INVALIDARG;
     if (psa->fFeatures & FADF_RECORD) *vt = VT_RECORD;
     /* Windows (Wine safearray.c:740): FADF_HAVEIID without FADF_DISPATCH reports VT_UNKNOWN even when IID is IID_IDispatch */
     else if (psa->fFeatures & FADF_HAVEIID) *vt = (psa->fFeatures & FADF_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
-    else if (psa->fFeatures & FADF_HAVEVARTYPE) *vt = (VARTYPE)((DWORD *)psa)[-1];
-    else return E_INVALIDARG;
+    else if (psa->fFeatures & FADF_HAVEVARTYPE) {
+        if ((uintptr_t)psa < 4 || !tt_mem_readable((const uint8_t *)psa - 4, 4)) return E_INVALIDARG;
+        *vt = (VARTYPE)((DWORD *)psa)[-1];
+    } else return E_INVALIDARG;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetIID(SAFEARRAY *psa, GUID *iid)
 {
-    if (!psa || !iid || !(psa->fFeatures & FADF_HAVEIID)) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !iid || !tt_mem_writable(iid, 16) || !(psa->fFeatures & FADF_HAVEIID)) return E_INVALIDARG;
+    if ((uintptr_t)psa < 16 || !tt_mem_readable((const uint8_t *)psa - 16, 16)) return E_INVALIDARG;
     memcpy(iid, (uint8_t *)psa - 16, 16);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArraySetIID(SAFEARRAY *psa, const GUID *iid)
 {
-    if (!psa || !iid || !(psa->fFeatures & FADF_HAVEIID)) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !iid || !tt_mem_readable(iid, 16) || !(psa->fFeatures & FADF_HAVEIID)) return E_INVALIDARG;
+    if ((uintptr_t)psa < 16 || !tt_mem_writable((uint8_t *)psa - 16, 16)) return E_INVALIDARG;
     memcpy((uint8_t *)psa - 16, iid, 16);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayLock(SAFEARRAY *psa)
 {
-    if (!psa) return E_INVALIDARG;
+    if (!psa || !tt_mem_writable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     ULONG cur = __atomic_load_n(&psa->cLocks, __ATOMIC_RELAXED);
     for (;;) {
         if (cur >= 0xffff) return E_UNEXPECTED_;
@@ -1091,7 +1117,7 @@ static WINAPI HRESULT tt_SafeArrayLock(SAFEARRAY *psa)
 }
 static WINAPI HRESULT tt_SafeArrayUnlock(SAFEARRAY *psa)
 {
-    if (!psa) return E_INVALIDARG;
+    if (!psa || !tt_mem_writable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     ULONG cur = __atomic_load_n(&psa->cLocks, __ATOMIC_RELAXED);
     for (;;) {
         if (!cur) return E_UNEXPECTED_;
@@ -1100,7 +1126,7 @@ static WINAPI HRESULT tt_SafeArrayUnlock(SAFEARRAY *psa)
 }
 static WINAPI HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
 {
-    if (!psa || !data) return E_INVALIDARG;
+    if (!psa || !data || !tt_mem_writable(data, sizeof(*data))) return E_INVALIDARG;
     HRESULT hr = tt_SafeArrayLock(psa);
     *data = hr >= 0 ? psa->pvData : NULL;
     return hr;
@@ -1109,7 +1135,9 @@ static WINAPI HRESULT tt_SafeArrayUnaccessData(SAFEARRAY *psa) { return tt_SafeA
 /* leftmost index varies fastest; its bound is the last stored one */
 static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off)
 {
-    if (!psa || !idx || !psa->cDims || !psa->pvData || !psa->cbElements) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !idx || !psa->cDims || !psa->pvData || !psa->cbElements) return E_INVALIDARG;
+    size_t ibytes = 0;
+    if (!tt::checked_mul((size_t)psa->cDims, sizeof(LONG), &ibytes) || !tt_mem_readable(idx, ibytes)) return E_INVALIDARG;
     ULONG64 cell = 0, mul = 1;
     for (USHORT d = 0; d < psa->cDims; d++) {
         const SAFEARRAYBOUND &b = psa->rgsabound[psa->cDims - 1 - d];
@@ -1126,7 +1154,7 @@ static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **o
     if (!psa) return E_INVALIDARG;
     ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
     if (hr < 0) return hr;
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = (uint8_t *)psa->pvData + off;
     return S_OK;
 }
@@ -1136,7 +1164,10 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
     ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
     if (hr < 0) return hr;
     uint8_t *cell = (uint8_t *)psa->pvData + off;
-    if (psa->fFeatures & FADF_VARIANT) return tt_VariantCopy((VARIANT *)cell, (VARIANT *)val);
+    if (psa->fFeatures & FADF_VARIANT) {
+        if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
+        return tt_VariantCopy((VARIANT *)cell, (VARIANT *)val);
+    }
     if (psa->fFeatures & FADF_RECORD) return sa_rec(psa) ? sa_rec(psa)->RecordCopy(val, cell) : E_INVALIDARG;
     if (psa->fFeatures & FADF_BSTR) {
         BSTR s = (BSTR)val, n = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
@@ -1151,7 +1182,7 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
         *(IUnknown **)cell = u;
         return S_OK;
     }
-    if (!val) return E_INVALIDARG;
+    if (!val || !tt_mem_readable(val, psa->cbElements)) return E_INVALIDARG;
     memcpy(cell, val, psa->cbElements);
     return S_OK;
 }
@@ -1162,28 +1193,35 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
     if (hr < 0) return hr;
     if (!out) return E_INVALIDARG;
     uint8_t *cell = (uint8_t *)psa->pvData + off;
-    if (psa->fFeatures & FADF_VARIANT) { tt_VariantInit((VARIANT *)out); return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell); }
+    if (psa->fFeatures & FADF_VARIANT) {
+        if (!tt_mem_writable(out, sizeof(VARIANT))) return E_INVALIDARG;
+        tt_VariantInit((VARIANT *)out);
+        return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell);
+    }
     if (psa->fFeatures & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
         if (!sa_rec(psa)) return E_INVALIDARG;
         return sa_rec(psa)->RecordCopy(cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
     if (psa->fFeatures & FADF_BSTR) {
+        if (!tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         BSTR s = *(BSTR *)cell;   /* a NULL cell comes back as an empty BSTR, not NULL (Win11 26100) */
         *(BSTR *)out = tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s));
         return *(BSTR *)out ? S_OK : E_OUTOFMEMORY;
     }
     if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
+        if (!tt_mem_writable(out, sizeof(IUnknown *))) return E_INVALIDARG;
         IUnknown *u = *(IUnknown **)cell;
         if (u) u->AddRef();
         *(IUnknown **)out = u;
         return S_OK;
     }
+    if (!tt_mem_writable(out, psa->cbElements)) return E_INVALIDARG;
     memcpy(out, cell, psa->cbElements);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
 {
-    if (!src || !dst || !src->cDims || src->cDims != dst->cDims || src->cbElements != dst->cbElements) return E_INVALIDARG;
+    if (!sa_probe_desc(src) || !sa_probe_desc(dst, true) || !src->cDims || src->cDims != dst->cDims || src->cbElements != dst->cbElements) return E_INVALIDARG;
     for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
     size_t bytes = 0;
     if (!sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
@@ -1217,10 +1255,10 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
 }
 static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
     if (!psa) return S_OK;
-    if (!psa->cbElements) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !psa->cbElements) return E_INVALIDARG;
     SAFEARRAY *n;
     HRESULT hr = tt_SafeArrayAllocDescriptor(psa->cDims, &n);
     if (hr < 0) return hr;
@@ -1240,7 +1278,7 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
 /* only the rightmost (most significant, stored first) bound can change */
 static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
 {
-    if (!psa || !nb || !psa->cDims) return E_INVALIDARG;
+    if (!sa_probe_desc(psa, true) || !nb || !tt_mem_readable(nb, sizeof(*nb)) || !psa->cDims) return E_INVALIDARG;
     if (psa->cLocks || (psa->fFeatures & FADF_FIXEDSIZE)) return DISP_E_ARRAYISLOCKED;
     /* cells per index of the rightmost dimension: the product of the others (not the total count divided by
      * this one's, which is 0 for an empty array and left its data at 1 byte) */
@@ -1293,7 +1331,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
 }
 static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
 {
-    if (!psa || !(psa->fFeatures & FADF_RECORD)) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !(psa->fFeatures & FADF_RECORD) || (uintptr_t)psa < sizeof(IUnknown *) || !tt_mem_writable((IUnknown **)psa - 1, sizeof(IUnknown *))) return E_INVALIDARG;
     IUnknown **slot = (IUnknown **)psa - 1;
     if (ri) ri->AddRef();
     if (*slot) (*slot)->Release();
@@ -1302,7 +1340,7 @@ static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
 }
 static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)
 {
-    if (!psa || !ri || !(psa->fFeatures & FADF_RECORD)) return E_INVALIDARG;
+    if (!sa_probe_desc(psa) || !ri || !tt_mem_writable(ri, sizeof(*ri)) || !(psa->fFeatures & FADF_RECORD) || (uintptr_t)psa < sizeof(IUnknown *) || !tt_mem_readable((IUnknown **)psa - 1, sizeof(IUnknown *))) return E_INVALIDARG;
     *ri = ((IUnknown **)psa)[-1];
     if (*ri) (*ri)->AddRef();
     return S_OK;

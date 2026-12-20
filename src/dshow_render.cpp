@@ -720,7 +720,7 @@ public:
     ApBox *alloc9_box_ = nullptr;
     ApBox *presenter_box_ = nullptr;
     DWORD_PTR alloc_id_ = 0;
-    IDirect3DDevice9_ *dev_ = nullptr;
+    ApBox *dev_box_ = nullptr;
     IVMRSurfaceAllocator7_ *alloc7_ = nullptr;
     tt::IUnknown *ddraw7_ = nullptr;
     DWORD_PTR alloc7_id_ = 0;
@@ -892,7 +892,7 @@ public:
         if (staging_) staging_->Release();
         if (presenter_box_) presenter_box_->unpin();
         if (alloc9_box_) alloc9_box_->unpin();
-        if (dev_) dev_->Release();
+        if (dev_box_) dev_box_->unpin();
         if (alloc7_) alloc7_->Release();
         if (ddraw7_) ddraw7_->Release();
     }
@@ -1346,7 +1346,7 @@ public:
         {
             tt::ScopedLock p(present_lock_);
             DWORD n = surfaces_;
-            if (!alloc9_box_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
+            if (!alloc9_box_ || !n || !dev_box_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
             idx = next_surface_++ % n;
             id = alloc_id_;
             alloc_b = alloc9_box_; alloc_b->pin();
@@ -1361,14 +1361,19 @@ public:
         VMR9PresentationInfo pi = {};
         pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
         pi.lpSurf = surf;
+        std::vector<uint8_t> pixels;
+        LONG fw = 0, fh = 0;
         {
-            tt::ScopedLock p(present_lock_);
-            old_staging = upload(surf);
             tt::ScopedLock l(frame_lock_);
             pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
             pi.szAspectRatio = { arx_, ary_ };
             pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
+            if (!frame_.empty()) {
+                pixels = frame_;
+                fw = w_; fh = h_;
+            }
         }
+        if (!pixels.empty()) old_staging = upload(surf, pixels, fw, fh);
         if (pres_b) static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi);
         if (old_staging) old_staging->Release();
         surf->Release();
@@ -1384,40 +1389,53 @@ public:
             else memcpy(d, s, (size_t)w * 4);
         }
     }
-    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf)
+    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels, LONG fw, LONG fh)
     {
         D3DSURFACE_DESC_ d = {};
         if (surf->GetDesc(&d) < 0) return nullptr;
         if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) return nullptr;
-        IDirect3DSurface9_ *old_staging = nullptr;
+        LONG w = (LONG)d.Width < fw ? (LONG)d.Width : fw, h = (LONG)d.Height < fh ? (LONG)d.Height : fh;
+        if (w <= 0 || h <= 0) return nullptr;
+        D3DLOCKED_RECT_ lr;
+        /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
+        if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
+            copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
+            surf->UnlockRect();
+            return nullptr;
+        }
+        ApBox *dev_b = nullptr;
+        IDirect3DSurface9_ *stg = nullptr;
         {
-            tt::ScopedLock l(frame_lock_);
-            if (frame_.empty()) return nullptr;
-            LONG w = (LONG)d.Width < w_ ? (LONG)d.Width : w_, h = (LONG)d.Height < h_ ? (LONG)d.Height : h_;
-            D3DLOCKED_RECT_ lr;
-            /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
-            if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
-                copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
+            tt::ScopedLock p(present_lock_);
+            dev_b = dev_box_;
+            if (!dev_b) return nullptr;
+            dev_b->pin();
+            stg = staging_;
+            staging_ = nullptr;
+        }
+        IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
+        IDirect3DSurface9_ *old_staging = nullptr;
+        if (stg) {
+            D3DSURFACE_DESC_ sd = {};
+            stg->GetDesc(&sd);
+            if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { old_staging = stg; stg = nullptr; }
+        }
+        if (!stg && dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &stg, nullptr) < 0) stg = nullptr;
+        if (stg && stg->LockRect(&lr, nullptr, 0) >= 0) {
+            copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
+            stg->UnlockRect();
+            if (dev->UpdateSurface(stg, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
+                /* a surface UpdateSurface cannot write (not in the default pool): lock it */
+                copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
                 surf->UnlockRect();
-                return nullptr;
-            }
-            if (!dev_) return nullptr;
-            if (staging_) {
-                D3DSURFACE_DESC_ sd = {};
-                staging_->GetDesc(&sd);
-                if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { old_staging = staging_; staging_ = nullptr; }
-            }
-            if (!staging_ && dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &staging_, nullptr) < 0) staging_ = nullptr;
-            if (staging_ && staging_->LockRect(&lr, nullptr, 0) >= 0) {
-                copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
-                staging_->UnlockRect();
-                if (dev_->UpdateSurface(staging_, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
-                    /* a surface UpdateSurface cannot write (not in the default pool): lock it */
-                    copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
-                    surf->UnlockRect();
-                }
             }
         }
+        if (stg) {
+            tt::ScopedLock p(present_lock_);
+            if (dev_box_ == dev_b && !staging_) { staging_ = stg; stg = nullptr; }
+        }
+        if (stg) stg->Release();
+        dev_b->unpin();
         return old_staging;
     }
     bool connected_() { return in_->connected(); }
@@ -2045,7 +2063,9 @@ HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
     struct { UINT adapter, type; HWND focus; DWORD behavior; } cp = {};
     bool warn_mt = (d->GetCreationParameters(&cp) >= 0 && !(cp.behavior & 0x4 /* D3DCREATE_MULTITHREADED */));
     d->AddRef();
-    IDirect3DDevice9_ *old_dev = nullptr;
+    VideoRenderer::ApBox *new_dev = VideoRenderer::ApBox::adopt(d);
+    if (!new_dev) return E_OUTOFMEMORY;
+    VideoRenderer::ApBox *old_dev = nullptr;
     IDirect3DSurface9_ *old_staging = nullptr;
     {
         tt::ScopedLock p(r->present_lock_);   /* not lock_: see present_lock_ */
@@ -2053,13 +2073,13 @@ HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
             r->warned_mt_ = true;
             tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
         }
-        old_dev = r->dev_;
-        r->dev_ = d;
+        old_dev = r->dev_box_;
+        r->dev_box_ = new_dev;
         old_staging = r->staging_;
         r->staging_ = nullptr;
     }
     if (old_staging) old_staging->Release();
-    if (old_dev) old_dev->Release();
+    if (old_dev) old_dev->unpin();
     return S_OK;
 }
 HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
@@ -2069,7 +2089,9 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     struct { UINT adapter, type; HWND focus; DWORD behavior; } cp = {};
     bool warn_mt = (d->GetCreationParameters(&cp) >= 0 && !(cp.behavior & 0x4 /* D3DCREATE_MULTITHREADED */));
     d->AddRef();
-    IDirect3DDevice9_ *old_dev = nullptr;
+    VideoRenderer::ApBox *new_dev = VideoRenderer::ApBox::adopt(d);
+    if (!new_dev) return E_OUTOFMEMORY;
+    VideoRenderer::ApBox *old_dev = nullptr;
     IDirect3DSurface9_ *old_staging = nullptr;
     HRESULT hr = S_OK;
     VideoRenderer::ApBox *reinit_alloc = nullptr;
@@ -2080,8 +2102,8 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
             r->warned_mt_ = true;
             tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
         }
-        old_dev = r->dev_;
-        r->dev_ = d;
+        old_dev = r->dev_box_;
+        r->dev_box_ = new_dev;
         old_staging = r->staging_;
         r->staging_ = nullptr;
         if (r->ap_connected_ && r->alloc9_box_) {
@@ -2097,7 +2119,7 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
         hr = r->init_device();
     }
     if (old_staging) old_staging->Release();
-    if (old_dev) old_dev->Release();
+    if (old_dev) old_dev->unpin();
     return hr;
 }
 HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s)
@@ -2108,35 +2130,39 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     if ((info->dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
     std::vector<tt::IUnknown *> to_release;
     HRESULT res = S_OK;
+    VideoRenderer::ApBox *dev_b = nullptr;
     {
         tt::ScopedLock p(r->present_lock_);
-        IDirect3DDevice9_ *dev = r->dev_;
-        if (!dev) return E_FAIL;
-        /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
-        if (*n < info->MinBuffers) { *n = 0; return S_OK; }
-        if (!info->Format) info->Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
-        UINT fmt = info->Format;
-        for (DWORD i = 0; i < *n; i++) {
-            HRESULT hr;
+        dev_b = r->dev_box_;
+        if (dev_b) dev_b->pin();
+    }
+    if (!dev_b) return E_FAIL;
+    IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
+    /* Win11: fewer buffers than MinBuffers allocates none and succeeds */
+    if (*n < info->MinBuffers) { *n = 0; dev_b->unpin(); return S_OK; }
+    if (!info->Format) info->Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
+    UINT fmt = info->Format;
+    for (DWORD i = 0; i < *n; i++) {
+        HRESULT hr;
+        s[i] = nullptr;
+        if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
+            IDirect3DTexture9_ *t = nullptr;
+            /* Win11: a plain texture is D3DUSAGE_DYNAMIC (the VMR writes it from the CPU) */
+            DWORD usage = (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0x200 /* D3DUSAGE_DYNAMIC */;
+            hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, usage, fmt, info->Pool, &t, nullptr);
+            if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); to_release.push_back(t); }
+        } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
+            hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
+        else hr = dev->CreateOffscreenPlainSurface(info->dwWidth, info->dwHeight, fmt, info->Pool, &s[i], nullptr);
+        if (hr < 0) {
+            for (DWORD j = 0; j < i; j++) { to_release.push_back(s[j]); s[j] = nullptr; }
             s[i] = nullptr;
-            if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
-                IDirect3DTexture9_ *t = nullptr;
-                /* Win11: a plain texture is D3DUSAGE_DYNAMIC (the VMR writes it from the CPU) */
-                DWORD usage = (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0x200 /* D3DUSAGE_DYNAMIC */;
-                hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, usage, fmt, info->Pool, &t, nullptr);
-                if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); to_release.push_back(t); }
-            } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
-                hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
-            else hr = dev->CreateOffscreenPlainSurface(info->dwWidth, info->dwHeight, fmt, info->Pool, &s[i], nullptr);
-            if (hr < 0) {
-                for (DWORD j = 0; j < i; j++) { to_release.push_back(s[j]); s[j] = nullptr; }
-                s[i] = nullptr;
-                *n = 0;   /* Win11: no surfaces on failure */
-                res = hr;
-                break;
-            }
+            *n = 0;   /* Win11: no surfaces on failure */
+            res = hr;
+            break;
         }
     }
+    dev_b->unpin();
     for (tt::IUnknown *u : to_release) u->Release();
     return res;
 }

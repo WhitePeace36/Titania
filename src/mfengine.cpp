@@ -331,9 +331,9 @@ public:
     tt_mf_ifaces::ComRef<IMFMediaSession_> *session_ = nullptr;
     tt_mf_ifaces::ComRef<IMFMediaSource_> *source_ = nullptr;
     tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ = nullptr;
-    IMFPresentationClock_ *clock_ = nullptr;
-    IMFSimpleAudioVolume_ *vol_ = nullptr;
-    IMFRateControl_ *ratectl_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFPresentationClock_> *clock_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *vol_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFRateControl_> *ratectl_ = nullptr;
     SessionState ss_ = SS_NONE;
     bool playing_ = false;       /* the session runs for the application (not a scrub) */
     bool want_playing_ = false, play_pending_ = false, scrub_ = false, step_ = false;
@@ -455,7 +455,7 @@ public:
     double current_time_locked()
     {
         if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
-        if (playing_ && clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) return (double)t / 1e7; }
+        if (playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) return (double)t / 1e7; }
         return (double)pos_ / 1e7;
     }
 
@@ -482,32 +482,52 @@ public:
 
     void apply_volume()
     {
-        tt::ScopedLock l(lock_);
-        if (!vol_) return;
-        vol_->SetMasterVolume((float)(volume_ < 0 ? 0 : volume_ > 1 ? 1 : volume_));
-        vol_->SetMute(muted_ || scrub_);
+        tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *v = nullptr;
+        float vol = 1.0f;
+        BOOL mute = FALSE;
+        {
+            tt::ScopedLock l(lock_);
+            if (!vol_) return;
+            v = vol_;
+            v->grab();
+            vol = (float)(volume_ < 0 ? 0 : volume_ > 1 ? 1 : volume_);
+            mute = (muted_ || scrub_) ? TRUE : FALSE;
+        }
+        v->ptr->SetMasterVolume(vol);
+        v->ptr->SetMute(mute);
+        v->drop();
     }
     void apply_rate()
     {
-        tt::ScopedLock l(lock_);
-        if (ratectl_ && rate_ > 0) ratectl_->SetRate(FALSE, (float)rate_);
+        tt_mf_ifaces::ComRef<IMFRateControl_> *rc = nullptr;
+        float r = 0.0f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!ratectl_ || !(rate_ > 0)) return;
+            rc = ratectl_;
+            rc->grab();
+            r = (float)rate_;
+        }
+        rc->ptr->SetRate(FALSE, r);
+        rc->drop();
     }
     void teardown()
     {
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
         tt_mf_ifaces::ComRef<IMFMediaSource_> *src;
         tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd;
-        IMFPresentationClock_ *clk;
-        IMFSimpleAudioVolume_ *v; IMFRateControl_ *rc;
+        tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk;
+        tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *v;
+        tt_mf_ifaces::ComRef<IMFRateControl_> *rc;
         {
             tt::ScopedLock l(lock_);
             s = session_; src = source_; pd = pd_; clk = clock_; v = vol_; rc = ratectl_;
             session_ = nullptr; source_ = nullptr; pd_ = nullptr; clock_ = nullptr; vol_ = nullptr; ratectl_ = nullptr;
             ss_ = SS_NONE; playing_ = false; scrub_ = false; loaded_ = false;
         }
-        if (v) v->Release();
-        if (rc) rc->Release();
-        if (clk) clk->Release();
+        if (v) v->drop();
+        if (rc) rc->drop();
+        if (clk) clk->drop();
         if (s) { s->ptr->Shutdown(); s->drop(); }
         if (src) { src->ptr->Shutdown(); src->drop(); }
         if (pd) pd->drop();
@@ -808,30 +828,35 @@ public:
         src_ref->drop(); pd_ref->drop();
         if (hr < 0) { if (s) { s->Shutdown(); s->Release(); } if (pc) pc->Release(); return hr; }
         auto *s_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSession_>(s, false);
-        if (!s_ref) { s->Shutdown(); s->Release(); if (pc) pc->Release(); return E_OUTOFMEMORY; }
+        auto *clk_ref = pc ? new (std::nothrow) tt_mf_ifaces::ComRef<IMFPresentationClock_>(pc, false) : nullptr;
+        if (!s_ref || (pc && !clk_ref)) {
+            if (s_ref) { s_ref->ptr->Shutdown(); s_ref->drop(); } else { s->Shutdown(); s->Release(); }
+            if (clk_ref) clk_ref->drop(); else if (pc) pc->Release();
+            return E_OUTOFMEMORY;
+        }
         tt::ScopedLock l(lock_);
-        session_ = s_ref; clock_ = pc; ss_ = SS_STOPPED;
+        session_ = s_ref; clock_ = clk_ref; ss_ = SS_STOPPED;
         return S_OK;
     }
     void apply_streams()
     {
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s; bool was_playing; unsigned gen;
-        IMFPresentationClock_ *old_clock = nullptr;
-        IMFSimpleAudioVolume_ *old_vol = nullptr;
-        IMFRateControl_ *old_ratectl = nullptr;
+        tt_mf_ifaces::ComRef<IMFPresentationClock_> *old_clock = nullptr;
+        tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *old_vol = nullptr;
+        tt_mf_ifaces::ComRef<IMFRateControl_> *old_ratectl = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (!loaded_ || !source_) return;
             was_playing = playing_;
-            if (playing_ && clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
+            if (playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) pos_ = t; }
             s = session_; session_ = nullptr; ss_ = SS_NONE; playing_ = false; gen = ++gen_;
             old_clock = clock_; clock_ = nullptr;
             old_vol = vol_; vol_ = nullptr;
             old_ratectl = ratectl_; ratectl_ = nullptr;
         }
-        if (old_clock) old_clock->Release();
-        if (old_vol) old_vol->Release();
-        if (old_ratectl) old_ratectl->Release();
+        if (old_clock) old_clock->drop();
+        if (old_vol) old_vol->drop();
+        if (old_ratectl) old_ratectl->drop();
         if (s) { s->ptr->Shutdown(); s->drop(); }
         if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
         if (was_playing) start_session(true);
@@ -839,14 +864,20 @@ public:
 
     void start_session(bool at_pos)
     {
-        tt::ScopedLock l(lock_);
-        if (!session_) { play_pending_ = true; return; }
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
-        if (ss_ != SS_PAUSED || at_pos || resume_at_pos_) { pv.vt = VT_I8; pv.hVal = pos_; }
-        resume_at_pos_ = false;
-        want_playing_ = true;
-        ss_ = SS_RUNNING;
-        session_->ptr->Start(&GUID_NULL_, &pv);
+        {
+            tt::ScopedLock l(lock_);
+            if (!session_) { play_pending_ = true; return; }
+            if (ss_ != SS_PAUSED || at_pos || resume_at_pos_) { pv.vt = VT_I8; pv.hVal = pos_; }
+            resume_at_pos_ = false;
+            want_playing_ = true;
+            ss_ = SS_RUNNING;
+            s = session_;
+            s->grab();
+        }
+        s->ptr->Start(&GUID_NULL_, &pv);
+        s->drop();
     }
     void do_play()
     {
@@ -876,38 +907,64 @@ public:
     void do_pause()
     {
         notify(EV_PAUSE);
-        tt::ScopedLock l(lock_);
-        if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
-        if (scrub_) { playing_ = want_playing_ = false; return; }   /* a paused seek runs (muted) and pauses itself */
-        /* with a start still pending the clock is not there yet: pos_ is */
-        if (clock_ && !want_playing_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
-        playing_ = false; want_playing_ = false;
-        ss_ = SS_PAUSED;
-        session_->ptr->Pause();
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
+        tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
+            if (scrub_) { playing_ = want_playing_ = false; return; }   /* a paused seek runs (muted) and pauses itself */
+            /* with a start still pending the clock is not there yet: pos_ is */
+            if (clock_ && !want_playing_) { clk = clock_; clk->grab(); }
+            playing_ = false; want_playing_ = false;
+            ss_ = SS_PAUSED;
+            s = session_;
+            s->grab();
+        }
+        if (clk) {
+            LONGLONG t = 0;
+            if (clk->ptr->GetTime(&t) >= 0) {
+                tt::ScopedLock l(lock_);
+                pos_ = t;
+            }
+            clk->drop();
+        }
+        s->ptr->Pause();
+        s->drop();
     }
     void do_seek(LONGLONG pos)
     {
-        tt::ScopedLock l(lock_);
-        if (!session_) return;
-        resume_at_pos_ = false;
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_I8; pv.hVal = pos;
-        if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
-            seeking_ = true;
-            ss_ = SS_RUNNING;
-            session_->ptr->Start(&GUID_NULL_, &pv);
-            return;
+        bool need_vol = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (!session_) return;
+            resume_at_pos_ = false;
+            if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
+                seeking_ = true;
+                ss_ = SS_RUNNING;
+                s = session_;
+                s->grab();
+            } else {
+                /* paused: run the session just long enough to present the frame at the new position (muted) */
+                scrub_ = true;
+                scrub_starts_++;
+                scrub_target_ = pos; scrub_seq_++;
+                scrub_started_ = scrub_done_ = false;
+                ss_ = SS_RUNNING;
+                need_vol = true;
+            }
         }
-        /* paused: run the session just long enough to present the frame at the new position (muted) */
-        scrub_ = true;
-        scrub_starts_++;
-        scrub_target_ = pos; scrub_seq_++;
-        scrub_started_ = scrub_done_ = false;
-        ss_ = SS_RUNNING;
-        l.unlock();
-        apply_volume();
-        tt::ScopedLock l2(lock_);
-        if (session_) session_->ptr->Start(&GUID_NULL_, &pv);
+        if (need_vol) {
+            apply_volume();
+            tt::ScopedLock l2(lock_);
+            if (session_) { s = session_; s->grab(); }
+        }
+        if (s) {
+            s->ptr->Start(&GUID_NULL_, &pv);
+            s->drop();
+        }
     }
 
     void session_event(IMFMediaEvent_ *ev)
@@ -934,15 +991,19 @@ public:
             get_service(s->ptr, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
             get_service(s->ptr, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
             s->drop();
-            IMFSimpleAudioVolume_ *old_v = nullptr;
-            IMFRateControl_ *old_rc = nullptr;
+            auto *v_ref = v ? new (std::nothrow) tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_>(v, false) : nullptr;
+            if (v && !v_ref) v->Release();
+            auto *rc_ref = rc ? new (std::nothrow) tt_mf_ifaces::ComRef<IMFRateControl_>(rc, false) : nullptr;
+            if (rc && !rc_ref) rc->Release();
+            tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *old_v = nullptr;
+            tt_mf_ifaces::ComRef<IMFRateControl_> *old_rc = nullptr;
             {
                 tt::ScopedLock l(lock_);
                 old_v = vol_; old_rc = ratectl_;
-                vol_ = v; ratectl_ = rc;
+                vol_ = v_ref; ratectl_ = rc_ref;
             }
-            if (old_v) old_v->Release();
-            if (old_rc) old_rc->Release();
+            if (old_v) old_v->drop();
+            if (old_rc) old_rc->drop();
             apply_volume();
             bool r1;
             { tt::ScopedLock l(lock_); r1 = rate_ != 1.0; }
@@ -980,11 +1041,18 @@ public:
             if (scrub) { if (!later) finish_scrub(true); break; }   /* later: an older start's end, a newer start follows */
             if (loop) {
                 notify(EV_SEEKING);
-                tt::ScopedLock l(lock_);
-                pos_ = 0; seeking_ = true;
-                PROPVARIANT pv; memset(&pv, 0, sizeof pv);
-                pv.vt = VT_I8; pv.hVal = 0;
-                if (session_) { ss_ = SS_RUNNING; session_->ptr->Start(&GUID_NULL_, &pv); }
+                tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    pos_ = 0; seeking_ = true;
+                    if (session_) { ss_ = SS_RUNNING; s = session_; s->grab(); }
+                }
+                if (s) {
+                    PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+                    pv.vt = VT_I8; pv.hVal = 0;
+                    s->ptr->Start(&GUID_NULL_, &pv);
+                    s->drop();
+                }
                 break;
             }
             {
@@ -1005,6 +1073,7 @@ public:
     void finish_scrub(bool ended, bool timeout = false)
     {
         bool step;
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (!scrub_) return;   /* Play took the scrub over */
@@ -1016,8 +1085,9 @@ public:
             step = step_; step_ = false;
             resume_at_pos_ = timeout && !scrub_done_;   /* the clock ran on past the target */
             if (ended) ss_ = SS_STOPPED;   /* the session stopped itself; a Pause now would fail */
-            else if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->ptr->Pause(); }
+            else if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; s = session_; s->grab(); }
         }
+        if (s) { s->ptr->Pause(); s->drop(); }
         apply_volume();
         if (step) notify(EV_FRAMESTEPCOMPLETED);
     }
@@ -1469,7 +1539,15 @@ public:
         double bx = (double)dl, by = (double)dt, bw = dw, bh = dh;
         if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
         else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
-        img_.resize((size_t)W * H * 4);
+        static constexpr UINT kMaxFrameDim = 16384;
+        static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
+        size_t px_n = 0, img_bytes = 0;
+        if (!W || !H || W > kMaxFrameDim || H > kMaxFrameDim ||
+            !tt::checked_mul((size_t)W, (size_t)H, &px_n) ||
+            !tt::checked_mul(px_n, (size_t)4, &img_bytes) ||
+            img_bytes > kMaxFrameBytes)
+            return E_INVALIDARG;
+        img_.resize(img_bytes);
         uint32_t *px = (uint32_t *)img_.data();
         long long vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
         bool has_pic = bw >= 1 && bh >= 1;
@@ -1657,17 +1735,25 @@ public:
                     HRESULT hr = S_OK;
                     {
                         tt::ScopedLock x(xfer_lock_);
-                        SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
-                        if (!c) hr = E_FAIL;
-                        else {
-                            img2_.resize((size_t)d.Width * d.Height * 3 / 2);
+                        static constexpr UINT kMaxFrameDim = 16384;
+                        static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
+                        size_t px_n = 0, nv12_bytes = 0;
+                        if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
+                            !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
+                            !tt::checked_add(px_n, px_n / 2, &nv12_bytes) ||
+                            nv12_bytes > kMaxFrameBytes) {
+                            hr = E_INVALIDARG;
+                        } else if (SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12); !c) {
+                            hr = E_FAIL;
+                        } else {
+                            img2_.resize(nv12_bytes);
                             const uint8_t *in[4] = {
                                 f->px.data() + (size_t)sy * f->w + (size_t)sx,
                                 f->px.data() + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
                                 nullptr, nullptr
                             };
                             int inl[4] = { (int)f->w, (int)f->w, 0, 0 };
-                            uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
+                            uint8_t *outp[4] = { img2_.data(), img2_.data() + px_n, nullptr, nullptr };
                             int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
                             av.sws_scale(c, in, inl, 0, sh, outp, outl);
                             if (mirror) {
@@ -1675,7 +1761,7 @@ public:
                                     uint8_t *yrow = img2_.data() + (size_t)y * d.Width;
                                     for (UINT ix = 0; ix < d.Width / 2; ix++) std::swap(yrow[ix], yrow[d.Width - 1 - ix]);
                                 }
-                                uint8_t *uv = img2_.data() + (size_t)d.Width * d.Height;
+                                uint8_t *uv = img2_.data() + px_n;
                                 UINT uv_w = d.Width / 2;
                                 for (UINT y = 0; y < d.Height / 2; y++) {
                                     uint8_t *uvrow = uv + (size_t)y * d.Width;
@@ -1709,12 +1795,20 @@ public:
             if (!nv12) pic.swap(img_);
             else {
 #ifdef TT_HAVE_FFMPEG
-                img2_.resize((size_t)d.Width * d.Height * 3 / 2);
+                static constexpr UINT kMaxFrameDim = 16384;
+                static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
+                size_t px_n = 0, nv12_bytes = 0;
+                if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
+                    !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
+                    !tt::checked_add(px_n, px_n / 2, &nv12_bytes) ||
+                    nv12_bytes > kMaxFrameBytes)
+                    return E_INVALIDARG;
+                img2_.resize(nv12_bytes);
                 SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
                 if (!c) return E_FAIL;
                 const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };
                 int inl[4] = { (int)d.Width * 4, 0, 0, 0 };
-                uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
+                uint8_t *outp[4] = { img2_.data(), img2_.data() + px_n, nullptr, nullptr };
                 int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
                 av.sws_scale(c, in, inl, 0, (int)d.Height, outp, outl);
                 pic.swap(img2_);

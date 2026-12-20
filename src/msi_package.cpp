@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <map>
+#include <new>
 #include <set>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -358,18 +359,23 @@ int Package::message(int type, Record *rec)
     return 0;
 }
 
+static inline Ptr<Record> make_rec(int n) { return Ptr<Record>(new (std::nothrow) Record(n)); }
+
 static int action_message(Package *p, const ustr &action)
 {
-    Ptr<Record> r(new Record(3));
+    Ptr<Record> r = make_rec(3);
+    if (!r) return 0;
     r->f[1] = Field::of(action);
     r->f[0] = Field::of(S("Action [Time]: [1]. [2]"));
     if (p->db && p->db->has_table(u"ActionText")) {
-        Ptr<Record> prm(new Record(1));
-        prm->f[1] = Field::of(action);
-        std::vector<Ptr<Record>> rows;
-        if (!p->db->run(u"SELECT `Description`, `Template` FROM `ActionText` WHERE `Action` = ?", prm.get(), &rows) && !rows.empty()) {
-            if (!rows[0]->null(1)) r->f[2] = Field::of(rows[0]->str(1));
-            if (!rows[0]->null(2)) r->f[3] = Field::of(rows[0]->str(2));
+        Ptr<Record> prm = make_rec(1);
+        if (prm) {
+            prm->f[1] = Field::of(action);
+            std::vector<Ptr<Record>> rows;
+            if (!p->db->run(u"SELECT `Description`, `Template` FROM `ActionText` WHERE `Action` = ?", prm.get(), &rows) && !rows.empty()) {
+                if (!rows[0]->null(1)) r->f[2] = Field::of(rows[0]->str(1));
+                if (!rows[0]->null(2)) r->f[3] = Field::of(rows[0]->str(2));
+            }
         }
     }
     p->log("Action start: %s.", u8(action).c_str());
@@ -377,9 +383,11 @@ static int action_message(Package *p, const ustr &action)
 }
 static UINT fail(Package *p, const ustr &msg)
 {
-    Ptr<Record> r(new Record(1));
-    r->f[0] = Field::of(msg);
-    p->message(0x01000000 /* INSTALLMESSAGE_ERROR */, r.get());
+    Ptr<Record> r = make_rec(1);
+    if (r) {
+        r->f[0] = Field::of(msg);
+        p->message(0x01000000 /* INSTALLMESSAGE_ERROR */, r.get());
+    }
     return E_INSTALL_FAILURE;
 }
 
@@ -1171,7 +1179,8 @@ static UINT install_medium(Package *p, const InstallJob &job)
              * installation fails (1311) */
             ustr prompt = job.prompt, tmpl = p->prop(u"DiskPrompt");
             if (!tmpl.empty()) { Record t(1); t.f[0] = Field::of(tmpl); t.f[1] = Field::of(job.prompt); prompt = format_record(p, t); }
-            Ptr<Record> r(new Record(2));
+            Ptr<Record> r = make_rec(2);
+            if (!r) return 14 /* ERROR_OUTOFMEMORY */;
             r->f[0] = Field::of(S("Please insert the disk: [2]"));
             r->f[1] = Field::of(1302);
             r->f[2] = Field::of(prompt);
@@ -2668,7 +2677,8 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
 static ustr find_signature_file(Package *p, const ustr &sig, const ustr &dir, int depth)
 {
     std::vector<Ptr<Record>> rows;
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm = make_rec(1);
+    if (!prm) return ustr();
     prm->f[1] = Field::of(sig);
     if (p->db->run(u"SELECT `FileName`, `MinVersion`, `MaxVersion` FROM `Signature` WHERE `Signature` = ?", prm.get(), &rows) || rows.empty()) return ustr();
     ustr name = long_name(rows[0]->str(1));
@@ -2717,7 +2727,8 @@ static bool is_file_signature(Package *p, const ustr &sig)
 {
     if (!has_table(p, "Signature")) return false;
     std::vector<Ptr<Record>> rows;
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm = make_rec(1);
+    if (!prm) return false;
     prm->f[1] = Field::of(sig);
     return !p->db->run(u"SELECT `Signature` FROM `Signature` WHERE `Signature` = ?", prm.get(), &rows) && !rows.empty();
 }
@@ -2726,7 +2737,8 @@ static bool check_signature_file(Package *p, const ustr &sig, const ustr &path)
 {
     if (!file_exists(path)) return false;
     std::vector<Ptr<Record>> rows;
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm = make_rec(1);
+    if (!prm) return false;
     prm->f[1] = Field::of(sig);
     if (p->db->run(u"SELECT `FileName`, `MinVersion`, `MaxVersion` FROM `Signature` WHERE `Signature` = ?", prm.get(), &rows) || rows.empty())
         return true;
@@ -2744,7 +2756,8 @@ static ustr app_search_one(Package *p, const ustr &sig, int depth = 0)
 {
     if (depth >= 16) return ustr();
     std::vector<Ptr<Record>> rows;
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm = make_rec(1);
+    if (!prm) return ustr();
     prm->f[1] = Field::of(sig);
     bool filesig = is_file_signature(p, sig);
     auto resolve_locator_path = [&](const ustr &v, int type) -> ustr {
@@ -3051,7 +3064,8 @@ static ustr binary_to_temp(Package *p, const ustr &key, const char *ext)
     std::shared_ptr<Blob> b;
     {
         std::vector<Ptr<Record>> rows;
-        Ptr<Record> prm(new Record(1));
+        Ptr<Record> prm = make_rec(1);
+        if (!prm) return ustr();
         prm->f[1] = Field::of(key);
         if (p->db->run(u"SELECT `Data` FROM `Binary` WHERE `Name` = ?", prm.get(), &rows) || rows.empty()) return ustr();
         b = rows[0]->f[1].blob;
@@ -3169,7 +3183,8 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled)
     handled = false;
     if (!has_table(p, "CustomAction")) return ERROR_SUCCESS;
     std::vector<Ptr<Record>> rows;
-    Ptr<Record> prm(new Record(1));
+    Ptr<Record> prm = make_rec(1);
+    if (!prm) return 14 /* ERROR_OUTOFMEMORY */;
     prm->f[1] = Field::of(action);
     if (p->db->run(u"SELECT `Type`, `Source`, `Target` FROM `CustomAction` WHERE `Action` = ?", prm.get(), &rows) || rows.empty()) return ERROR_SUCCESS;
     handled = true;
@@ -3676,11 +3691,13 @@ UINT Package::do_action(const ustr &a)
         commit_script.clear();
         if (rb.undo.empty()) return ERROR_SUCCESS;
         /* its ActionStart, as Windows' (bug, review 182 F11: none was sent; WiX/Burn UIs show it) */
-        Ptr<Record> r(new Record(3));
-        r->f[0] = Field::of(S("Action [Time]: [1]. [2]"));
-        r->f[1] = Field::of(a);
-        r->f[2] = Field::of(S("Rolling back action:"));
-        message(0x08000000 /* INSTALLMESSAGE_ACTIONSTART */, r.get());
+        Ptr<Record> r = make_rec(3);
+        if (r) {
+            r->f[0] = Field::of(S("Action [Time]: [1]. [2]"));
+            r->f[1] = Field::of(a);
+            r->f[2] = Field::of(S("Rolling back action:"));
+            message(0x08000000 /* INSTALLMESSAGE_ACTIONSTART */, r.get());
+        }
         log("Rollback: undoing %zu changes", rb.undo.size());
         rb_replay(rb, this);
         return ERROR_SUCCESS;
@@ -3813,7 +3830,8 @@ UINT Package::do_action(const ustr &a)
     if (handled) return r;
     /* a dialog (UI sequence) or an unknown action: notify external UI SHOWDIALOG if UI is not silent */
     if ((ui_level & 0xF) != 2) {
-        Ptr<Record> dr(new Record(0));
+        Ptr<Record> dr = make_rec(0);
+        if (!dr) return 14 /* ERROR_OUTOFMEMORY */;
         dr->f[0] = Field::of(a);
         int sr = message(0x0E000000 /* INSTALLMESSAGE_SHOWDIALOG */, dr.get());
         if (sr == 1 || sr == -1) return ERROR_SUCCESS;
@@ -3823,7 +3841,8 @@ UINT Package::do_action(const ustr &a)
     }
     if (has_table(this, "Dialog")) {
         std::vector<Ptr<Record>> rows;
-        Ptr<Record> prm(new Record(1));
+        Ptr<Record> prm = make_rec(1);
+        if (!prm) return 14 /* ERROR_OUTOFMEMORY */;
         prm->f[1] = Field::of(a);
         if (!db->run(u"SELECT `Dialog` FROM `Dialog` WHERE `Dialog` = ?", prm.get(), &rows) && !rows.empty()) { log("Dialog %s skipped (no internal dialogs)", u8(a).c_str()); return ERROR_SUCCESS; }
     }
@@ -3873,10 +3892,12 @@ UINT Package::sequence(const ustr &table)
         JournalScope none(nullptr);
         int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
         std::vector<Ptr<Record>> fin;
-        Ptr<Record> prm(new Record(1));
-        prm->f[1] = Field::of(term);
-        if (!db->run(u"SELECT `Action`, `Condition` FROM `" + table + u"` WHERE `Sequence` = ?", prm.get(), &fin))
-            for (auto &r : fin) if (eval_condition(r->str(2)) != 0) do_action(r->str(1));
+        Ptr<Record> prm = make_rec(1);
+        if (prm) {
+            prm->f[1] = Field::of(term);
+            if (!db->run(u"SELECT `Action`, `Condition` FROM `" + table + u"` WHERE `Sequence` = ?", prm.get(), &fin))
+                for (auto &r : fin) if (eval_condition(r->str(2)) != 0) do_action(r->str(1));
+        }
     }
     script_mode = false;
     return result;
@@ -4057,7 +4078,8 @@ static WORD ca_machine(Package *p)
     for (auto &r : rows) {
         if ((r->integer(1) & 0x3F) != 1) continue;
         std::vector<Ptr<Record>> b;
-        Ptr<Record> prm(new Record(1));
+        Ptr<Record> prm = make_rec(1);
+        if (!prm) continue;
         prm->f[1] = Field::of(r->str(2));
         if (p->db->run(u"SELECT `Data` FROM `Binary` WHERE `Name` = ?", prm.get(), &b) || b.empty() || !b[0]->f[1].blob) continue;
         const std::vector<uint8_t> &d = b[0]->f[1].blob->data;
@@ -4589,38 +4611,42 @@ static UINT set_state(DWORD h, const ustr &c, int state, bool feature)
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (state == IS_DEFAULT) state = IS_LOCAL;
-    tt::ScopedLock l(p->lock);
-    if (feature) {
-        auto it = p->features.find(c);
-        if (it == p->features.end()) return E_UNKNOWN_FEATURE;
-        it->second.request = state;
-        if (p->costed) {
-            p->costing();
-        } else {
-            it->second.action = state;
-            for (auto &ckv : p->comps) {
-                Comp &comp = ckv.second;
-                if (comp.request != IS_UNKNOWN) continue;
-                bool wl = false, ws = false, wa = false;
-                for (const auto &fn : comp.features) {
-                    auto fit = p->features.find(fn);
-                    if (fit == p->features.end()) continue;
-                    if (fit->second.action == IS_LOCAL) wl = true;
-                    else if (fit->second.action == IS_SOURCE) ws = true;
-                    else if (fit->second.action == IS_ADVERTISED) wa = true;
+    bool run_costing = false;
+    {
+        tt::ScopedLock l(p->lock);
+        if (feature) {
+            auto it = p->features.find(c);
+            if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+            it->second.request = state;
+            if (p->costed) {
+                run_costing = true;
+            } else {
+                it->second.action = state;
+                for (auto &ckv : p->comps) {
+                    Comp &comp = ckv.second;
+                    if (comp.request != IS_UNKNOWN) continue;
+                    bool wl = false, ws = false, wa = false;
+                    for (const auto &fn : comp.features) {
+                        auto fit = p->features.find(fn);
+                        if (fit == p->features.end()) continue;
+                        if (fit->second.action == IS_LOCAL) wl = true;
+                        else if (fit->second.action == IS_SOURCE) ws = true;
+                        else if (fit->second.action == IS_ADVERTISED) wa = true;
+                    }
+                    comp.action = wl ? IS_LOCAL : ws ? IS_SOURCE : wa ? IS_ADVERTISED : IS_UNKNOWN;
                 }
-                comp.action = wl ? IS_LOCAL : ws ? IS_SOURCE : wa ? IS_ADVERTISED : IS_UNKNOWN;
             }
+        } else {
+            auto it = p->comps.find(c);
+            if (it == p->comps.end()) return E_UNKNOWN_COMPONENT;
+            it->second.request = state;
+            if (state == IS_ABSENT && (it->second.id.empty() || it->second.installed == IS_UNKNOWN || it->second.installed == IS_ABSENT))
+                it->second.action = IS_UNKNOWN;
+            else
+                it->second.action = state;
         }
-    } else {
-        auto it = p->comps.find(c);
-        if (it == p->comps.end()) return E_UNKNOWN_COMPONENT;
-        it->second.request = state;
-        if (state == IS_ABSENT && (it->second.id.empty() || it->second.installed == IS_UNKNOWN || it->second.installed == IS_ABSENT))
-            it->second.action = IS_UNKNOWN;
-        else
-            it->second.action = state;
     }
+    if (run_costing) p->costing();
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSetComponentStateW(DWORD h, const WCHAR *c, int s) { if (!c) return in_custom_action() ? E_UNKNOWN_COMPONENT : ERROR_INVALID_PARAMETER; return set_state(h, wz(c), s, false); }
@@ -4966,11 +4992,13 @@ static ustr read_product_property_val(Package *p, const ustr &name)
     if (p->db) {
         tt::ScopedLock dl(p->db->lock);
         if (p->db->has_table(u"Property")) {
-            Ptr<Record> prm(new Record(1));
-            prm->f[1] = Field::of(name);
-            std::vector<Ptr<Record>> rows;
-            if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
-                val = rows[0]->str(1);
+            Ptr<Record> prm = make_rec(1);
+            if (prm) {
+                prm->f[1] = Field::of(name);
+                std::vector<Ptr<Record>> rows;
+                if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
+                    val = rows[0]->str(1);
+            }
         }
     }
     return val;

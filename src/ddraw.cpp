@@ -1760,7 +1760,7 @@ struct DdPin {
     ~DdPin() { dd_internal_release(d); }
 };
 /* the application released its last reference: as Windows, the display mode and the window come back */
-void dd_last_release(DirectDraw *d)
+void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
 {
     WinOps ops;
     HWND dev_h = nullptr;
@@ -1785,7 +1785,7 @@ void dd_last_release(DirectDraw *d)
     if (dev_h && w32.DestroyWindow) w32.DestroyWindow(dev_h);
     dd_internal_release(d);
 }
-LONG *dd_ref_ptr(DirectDraw *d, int ver)
+static inline LONG *dd_ref_ptr(DirectDraw *d, int ver)
 {
     switch (ver) {
     case 1: return &d->ref1;
@@ -1795,13 +1795,13 @@ LONG *dd_ref_ptr(DirectDraw *d, int ver)
     default: return &d->ref7;
     }
 }
-ULONG dd_iface_addref(DirectDraw *d, int ver)
+ULONG WINAPI dd_iface_addref(DirectDraw *d, int ver)
 {
     LONG tr = __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
     LONG ir = __atomic_add_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
     return (ULONG)(d->ex ? tr : ir);
 }
-ULONG dd_iface_release(DirectDraw *d, int ver)
+ULONG WINAPI dd_iface_release(DirectDraw *d, int ver)
 {
     bool ex = d->ex;
     LONG ir = __atomic_sub_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);

@@ -1161,43 +1161,66 @@ class SinkActivate final : public Attributes<SinkActivate, IMFActivate_> {
     sink_factory create_;
     bool is_grabber_ = false;
     bool shut_down_ = false;
-    IMFMediaSink_ *sink_ = nullptr;
+    ComRef<IMFMediaSink_> sink_;
 public:
     explicit SinkActivate(sink_factory f, bool is_grabber = false) : create_(f), is_grabber_(is_grabber) {}
-    ~SinkActivate() { if (sink_) sink_->Release(); }
+    ~SinkActivate() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (is_grabber_ && shut_down_) return MF_E_SHUTDOWN;
-        if (!sink_) { HRESULT hr = create_(this, &sink_); if (hr < 0) { sink_ = nullptr; return hr; } }
-        return sink_->QueryInterface(iid, out);
+        ComRef<IMFMediaSink_> s;
+        {
+            tt::ScopedLock l(lock_);
+            if (is_grabber_ && shut_down_) return MF_E_SHUTDOWN;
+            s = sink_;
+        }
+        if (!s) {
+            IMFMediaSink_ *created = nullptr;
+            HRESULT hr = create_(this, &created);
+            if (hr < 0) return hr;
+            ComRef<IMFMediaSink_> nb;
+            if (!ComRef<IMFMediaSink_>::adopt(created, nb)) return E_OUTOFMEMORY;
+            ComRef<IMFMediaSink_> discard;
+            bool shut = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (is_grabber_ && shut_down_) {
+                    discard = std::move(nb);
+                    shut = true;
+                } else if (sink_) {
+                    discard = std::move(nb);
+                    s = sink_;
+                } else {
+                    sink_ = std::move(nb);
+                    s = sink_;
+                }
+            }
+            if (discard && !is_grabber_) discard.get()->Shutdown();
+            if (shut) return MF_E_SHUTDOWN;
+        }
+        return s.get()->QueryInterface(iid, out);
     }
     HRESULT WINAPI ShutdownObject() override
     {
-        IMFMediaSink_ *s = nullptr;
+        ComRef<IMFMediaSink_> s;
         {
             tt::ScopedLock l(lock_);
             if (is_grabber_) shut_down_ = true;
-            s = sink_; sink_ = nullptr;
+            s.swap(sink_);
         }
-        if (s) {
-            if (!is_grabber_) s->Shutdown();
-            s->Release();
-        }
+        if (s && !is_grabber_) s.get()->Shutdown();
         return S_OK;
     }
     HRESULT WINAPI DetachObject() override
     {
         if (!is_grabber_) return E_NOTIMPL;
-        IMFMediaSink_ *s = nullptr;
+        ComRef<IMFMediaSink_> s;
         {
             tt::ScopedLock l(lock_);
-            s = sink_; sink_ = nullptr;
+            s.swap(sink_);
         }
-        if (s) s->Release();
         return S_OK;
     }
 };

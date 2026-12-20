@@ -5200,3 +5200,22 @@ src/taskschd.cpp          ^wave_1314_track3_pass2_audit\b
 src/winhttp.cpp           ^wave_1314_track3_pass2_audit\b
 src/wininet.cpp           ^wave_1314_track3_pass2_audit\b
 src/cryptnet.cpp          ^wave_1314_track3_pass2_audit\b
+# wave_1315_track4_pass2_audit: Track 4 Pass-2 P0/P1 deadlocks, safety/probing/overflow, 0-XMM hot paths, O(1) marshal table
+tests/wave_1315_track4_pass2_audit.c ^wave_1315_track4_pass2_audit\b
+src/msi_package.cpp       ^wave_1315_track4_pass2_audit\b
+src/msi_product.cpp       ^wave_1315_track4_pass2_audit\b
+src/quartz.cpp            ^wave_1315_track4_pass2_audit\b
+src/dshow_render.cpp      ^wave_1315_track4_pass2_audit\b
+src/dshow_classes.cpp     ^wave_1315_track4_pass2_audit\b
+src/mfsession.cpp         ^wave_1315_track4_pass2_audit\b
+src/mfengine.cpp          ^wave_1315_track4_pass2_audit\b
+src/mfreader.cpp          ^wave_1315_track4_pass2_audit\b
+src/mfsinks.cpp           ^wave_1315_track4_pass2_audit\b
+src/p2_web_script_classes.cpp ^wave_1315_track4_pass2_audit\b
+src/shlwapi_int.h         ^wave_1315_track4_pass2_audit\b
+src/shlwapi_misc.cpp      ^wave_1315_track4_pass2_audit\b
+src/shlwapi_str.cpp       ^wave_1315_track4_pass2_audit\b
+src/shlwapi_path.cpp      ^wave_1315_track4_pass2_audit\b
+src/oleaut32.cpp          ^wave_1315_track4_pass2_audit\b
+src/ddraw.cpp             ^wave_1315_track4_pass2_audit\b
+src/marshal.cpp           ^wave_1315_track4_pass2_audit\b

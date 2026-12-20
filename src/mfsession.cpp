@@ -1643,12 +1643,14 @@ class Session final : public EventGen<Session, IMFMediaSession_> {
 public:
     LONG srefs_ = 1;
     SessionAnchor *anchor_ = nullptr;
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t drain_cond_ = PTHREAD_COND_INITIALIZER;
     enum State { NONE, STOPPED, STARTED, PAUSED, CLOSED, SHUTDOWN } state_ = NONE;
+    State exec_state_ = NONE;
     PresentationClock *clock_;
     Topology *topo_ = nullptr;
     std::vector<Branch> branches_;
-    std::vector<IMFMediaSource_ *> sources_;
+    std::vector<ComRef<IMFMediaSource_>> sources_;
     std::vector<ComRef<IMFMediaSink_>> sinks_;
     std::vector<EventListener *> listeners_;
     std::vector<EventListener *> parked_;   /* stopped source listeners still pending BeginGetEvent */
@@ -1661,8 +1663,14 @@ public:
     bool seek_ = false, first_start_ = true, ended_ = false;
     float rate_ = 1.0f;
     struct Command { int op; IMFTopology_ *topo; DWORD flags; PROPVARIANT pos; float rate; };
+    struct EventItem { EventListener *l; uint64_t ev_gen; IMFMediaEvent_ *e; };
     std::deque<Command> commands_;
-    bool busy_ = false;
+    std::deque<EventItem> pending_events_;
+    bool draining_ = false;
+    bool shutdown_requested_ = false;
+    bool shutdown_done_ = false;
+    pthread_t drain_tid_ = {};
+    bool drain_tid_set_ = false;
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&srefs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -1706,8 +1714,17 @@ public:
         clock_->Release();
         attrs_->Release();
         if (custom_loader_) custom_loader_->Release();
-        for (auto &c : commands_) if (c.topo) c.topo->Release();
+        for (auto &ev : pending_events_) { ev.e->Release(); ev.l->Release(); }
+        for (auto &c : commands_) { if (c.topo) c.topo->Release(); prop_clear(&c.pos); }
         tt_mf_ifaces::delete_session_ext_state(ext_);
+        pthread_cond_destroy(&drain_cond_);
+        pthread_mutex_destroy(&lock_);
+    }
+    void set_exec_state(State st)
+    {
+        exec_state_ = st;
+        tt::ScopedLock l(lock_);
+        if (state_ != SHUTDOWN) state_ = st;
     }
     tt_mf_ifaces::SessionExtState *ext_ = nullptr;
 
@@ -1784,17 +1801,26 @@ public:
             if (b.source) b.source->Release();
         }
         branches_.clear();
-        for (auto *s : sources_) s->Release();
-        sources_.clear();
-        for (auto &s : sinks_) {
+        std::vector<ComRef<IMFMediaSource_>> old_sources;
+        std::vector<ComRef<IMFMediaSink_>> old_sinks;
+        Topology *old_topo = nullptr;
+        {
+            tt::ScopedLock lk(lock_);
+            old_sources.swap(sources_);
+            old_sinks.swap(sinks_);
+            old_topo = topo_;
+            topo_ = nullptr;
+        }
+        old_sources.clear();
+        for (auto &s : old_sinks) {
             IMFClockStateSink_ *cs = nullptr;
             if (s && s.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
                 clock_->RemoveClockStateSink(cs);
                 cs->Release();
             }
         }
-        sinks_.clear();
-        if (topo_) { topo_->Release(); topo_ = nullptr; }
+        old_sinks.clear();
+        if (old_topo) old_topo->Release();
     }
     /* Close/Shutdown: the media sinks go down with the session (activated ones through their activate) */
     void shutdown_sinks()
@@ -1864,13 +1890,23 @@ public:
                 continue;
             }
             bool have = false;
-            for (auto *s : sources_) if (s == b.source) have = true;
-            if (!have) { sources_.push_back(b.source); b.source->AddRef(); listen(b.source, 0); }
+            for (const auto &s : sources_) if (s.get() == b.source) have = true;
+            if (!have) {
+                ComRef<IMFMediaSource_> sr;
+                if (ComRef<IMFMediaSource_>::retain(b.source, sr)) {
+                    tt::ScopedLock lk(lock_);
+                    sources_.push_back(std::move(sr));
+                }
+                listen(b.source, 0);
+            }
             have = false;
             for (const auto &s : sinks_) if (s.get() == b.media_sink) have = true;
             if (!have && b.media_sink) {
                 ComRef<IMFMediaSink_> sr;
-                if (ComRef<IMFMediaSink_>::retain(b.media_sink, sr)) sinks_.push_back(std::move(sr));
+                if (ComRef<IMFMediaSink_>::retain(b.media_sink, sr)) {
+                    tt::ScopedLock lk(lock_);
+                    sinks_.push_back(std::move(sr));
+                }
                 b.media_sink->SetPresentationClock(clock_);   /* the sink registers as a clock state sink */
             }
             listen(b.sink, 2);
@@ -1964,7 +2000,7 @@ public:
     }
     void pump(Branch &b)
     {
-        if (state_ != STARTED && state_ != PAUSED) return;
+        if (exec_state_ != STARTED && exec_state_ != PAUSED) return;
         while (b.sink_requests > 0 && !b.marker_sent) {
             IMFSample_ *s = nullptr;
             Pull p = pull(b, b.transforms.size(), &s);
@@ -1984,19 +2020,19 @@ public:
     }
     void check_end()
     {
-        if (ended_ || state_ != STARTED || branches_.empty()) return;
+        if (ended_ || exec_state_ != STARTED || branches_.empty()) return;
         for (auto &b : branches_) if (!b.done) return;
         ended_ = true;
         session_event(MEEndOfPresentation, S_OK);
         topology_status(MF_TOPOSTATUS_ENDED);
         clock_->Stop();
-        for (auto *s : sources_) s->Stop();
+        for (const auto &s : sources_) s.get()->Stop();
         for (auto &b : branches_) {
             for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
             b.reset();
             b.sink_requests = 0;
         }
-        state_ = STOPPED;
+        set_exec_state(STOPPED);
         first_start_ = true;
         session_event(MESessionEnded, S_OK);
     }
@@ -2004,6 +2040,23 @@ public:
     /* ---- events from sources, streams, sinks ---- */
     void on_event(EventListener *l, uint64_t ev_gen, IMFMediaEvent_ *e)
     {
+        l->AddRef();
+        e->AddRef();
+        bool drop = false, kick = false;
+        {
+            tt::ScopedLock lk(lock_);
+            if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stopped_or_stale(ev_gen)) drop = true;
+            else {
+                pending_events_.push_back({ l, ev_gen, e });
+                kick = claim_drain_locked();
+            }
+        }
+        if (drop) { e->Release(); l->Release(); }
+        else if (kick) tt_mf_queue_work(run_drain, this);
+    }
+    void handle_event(EventListener *l, uint64_t ev_gen, IMFMediaEvent_ *e)
+    {
+        if (l->is_stopped_or_stale(ev_gen)) return;
         MediaEventType type = 0; HRESULT status = S_OK;
         PROPVARIANT v; memset(&v, 0, sizeof v);
         e->GetType(&type); e->GetStatus(&status);
@@ -2020,113 +2073,170 @@ public:
                 ComRef<IMFMediaStream_>::adopt(raw, new_stream);
             }
         }
-        std::vector<tt::IUnknown *> to_release;
-        std::vector<ComRef<IMFMediaStream_>> dropped_streams;
-        {
-            tt::ScopedLock lk(lock_);
-            if (state_ == SHUTDOWN || l->is_stopped_or_stale(ev_gen)) {
-                lk.unlock();
-                if (stream_src) stream_src->Release();
-                prop_clear(&v);
-                return;
+        switch (type) {
+        case MENewStream: case MEUpdatedStream: {
+            if (!new_stream || !stream_src) break;
+            for (auto &b : branches_) {
+                if (b.stream_id != stream_id || stream_src != b.source) continue;
+                if (b.stream.get() == new_stream.get()) continue;
+                b.stream = new_stream;
+                if (type == MENewStream) listen(new_stream.get(), 1);
             }
-            switch (type) {
-            case MENewStream: case MEUpdatedStream: {
-                if (!new_stream || !stream_src) break;
-                for (auto &b : branches_) {
-                    if (b.stream_id != stream_id || stream_src != b.source) continue;
-                    if (b.stream.get() == new_stream.get()) continue;
-                    if (b.stream) {
-                        dropped_streams.emplace_back();
-                        dropped_streams.back().swap(b.stream);
-                    }
-                    b.stream = new_stream;
-                    if (type == MENewStream) listen(new_stream.get(), 1);
-                }
-                break;
-            }
-            case MESourceStarted: case MESourceSeeked:
-                if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
-                break;
-            case MESourcePaused:
-                if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
-                break;
-            case MESourceStopped:
-                if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
-                break;
-            case MEStreamStarted: case MEStreamSeeked:
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && b.await_start) b.await_start--;
-                break;
-            case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen) b.await_start = 0;
-                break;
-            case MEMediaSample: {
-                Branch *b = nullptr;
-                for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream.get()) == l->gen) b = &x;
-                IMFSample_ *s = nullptr;
-                if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
-                /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
-                if (b && (b->await_start || (state_ == STOPPED && pending_ != P_START))) { if (s) to_release.push_back(s); break; }
-                if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
-                if (b && s) {
-                    if (b->source_pending) b->source_pending--;
-                    b->queued.push_back(s);
-                    pump(*b);
-                } else if (s) to_release.push_back(s);
-                break;
-            }
-            case MEEndOfStream: {
-                if (state_ == STOPPED && pending_ != P_START) break;   /* from before a Stop */
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
-                break;
-            }
-            case MEStreamSinkRequestSample: {
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen) { b.sink_requests++; pump(b); }
-                break;
-            }
-            case MEStreamSinkMarker: {
-                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.marker_sent && status >= 0) b.done = true;
-                check_end();
-                break;
-            }
-            case MEError_:
-                session_event(MEError_, status);
-                break;
-            default: break;
-            }
+            break;
+        }
+        case MESourceStarted: case MESourceSeeked:
+            if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MESourcePaused:
+            if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MESourceStopped:
+            if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MEStreamStarted: case MEStreamSeeked:
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && b.await_start) b.await_start--;
+            break;
+        case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen) b.await_start = 0;
+            break;
+        case MEMediaSample: {
+            Branch *b = nullptr;
+            for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream.get()) == l->gen) b = &x;
+            IMFSample_ *s = nullptr;
+            if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
+            /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
+            if (b && (b->await_start || (exec_state_ == STOPPED && pending_ != P_START))) { if (s) s->Release(); break; }
+            if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
+            if (b && s) {
+                if (b->source_pending) b->source_pending--;
+                b->queued.push_back(s);
+                pump(*b);
+            } else if (s) s->Release();
+            break;
+        }
+        case MEEndOfStream: {
+            if (exec_state_ == STOPPED && pending_ != P_START) break;   /* from before a Stop */
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
+            break;
+        }
+        case MEStreamSinkRequestSample: {
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen) { b.sink_requests++; pump(b); }
+            break;
+        }
+        case MEStreamSinkMarker: {
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.marker_sent && status >= 0) b.done = true;
+            check_end();
+            break;
+        }
+        case MEError_:
+            session_event(MEError_, status);
+            break;
+        default: break;
         }
         if (stream_src) stream_src->Release();
         prop_clear(&v);
-        for (auto *u : to_release) u->Release();
     }
 
     /* ---- commands ---- */
     enum { C_SETTOPO, C_START, C_PAUSE, C_STOP, C_CLOSE, C_CLEAR, C_RATE };
-    void submit(const Command &c)
+    bool claim_drain_locked()
     {
-        commands_.push_back(c);
-        if (!busy_) { busy_ = true; AddRef(); tt_mf_queue_work(run_commands, this); }
+        if (draining_) return false;
+        draining_ = true;
+        AddRef();
+        return true;
     }
-    static void run_commands(void *p)
+    HRESULT submit_cmd(const Command &c)
+    {
+        bool kick = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            commands_.push_back(c);
+            kick = claim_drain_locked();
+        }
+        if (kick) tt_mf_queue_work(run_drain, this);
+        return S_OK;
+    }
+    static void run_drain(void *p)
     {
         Session *s = (Session *)p;
-        {
-            tt::ScopedLock l(s->lock_);
-            s->next_command();
-        }
+        s->drain();
         s->Release();
     }
-    /* runs commands until one waits for its sources (lock held) */
-    void next_command()
+    void finish_shutdown_unlocked()
     {
-        while (pending_ == P_NONE) {
-            if (commands_.empty() || state_ == SHUTDOWN) { busy_ = false; return; }
-            Command c = commands_.front();
-            commands_.pop_front();
-            execute(c);
-            if (c.topo) c.topo->Release();
-            prop_clear(&c.pos);
+        if (exec_state_ == STARTED || exec_state_ == PAUSED) {
+            clock_->Stop();
+            for (const auto &s : sources_) s.get()->Stop();
+        }
+        shutdown_sinks();
+        exec_state_ = SHUTDOWN;
+    }
+    /* serializes all event/command/shutdown execution via draining_ strictly outside lock_ */
+    void drain()
+    {
+        {
+            tt::ScopedLock lk(lock_);
+            drain_tid_ = pthread_self();
+            drain_tid_set_ = true;
+        }
+        for (;;) {
+            EventItem ev = { nullptr, 0, nullptr };
+            Command cmd = {};
+            bool have_ev = false, have_cmd = false, do_shutdown = false;
+            {
+                tt::ScopedLock lk(lock_);
+                if (shutdown_requested_) {
+                    do_shutdown = !shutdown_done_;
+                    if (!do_shutdown) {
+                        draining_ = false;
+                        drain_tid_set_ = false;
+                        pthread_cond_broadcast(&drain_cond_);
+                        return;
+                    }
+                } else if (!pending_events_.empty()) {
+                    ev = pending_events_.front();
+                    pending_events_.pop_front();
+                    have_ev = true;
+                } else if (pending_ == P_NONE && !commands_.empty()) {
+                    cmd = commands_.front();
+                    commands_.pop_front();
+                    have_cmd = true;
+                } else {
+                    draining_ = false;
+                    drain_tid_set_ = false;
+                    pthread_cond_broadcast(&drain_cond_);
+                    return;
+                }
+            }
+            if (do_shutdown) {
+                finish_shutdown_unlocked();
+                std::deque<EventItem> leftover_ev;
+                std::deque<Command> leftover_cmd;
+                {
+                    tt::ScopedLock lk(lock_);
+                    shutdown_done_ = true;
+                    leftover_ev.swap(pending_events_);
+                    leftover_cmd.swap(commands_);
+                    draining_ = false;
+                    drain_tid_set_ = false;
+                    pthread_cond_broadcast(&drain_cond_);
+                }
+                for (auto &x : leftover_ev) { x.e->Release(); x.l->Release(); }
+                for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
+                return;
+            }
+            if (have_ev) {
+                handle_event(ev.l, ev.ev_gen, ev.e);
+                ev.e->Release();
+                ev.l->Release();
+            } else if (have_cmd) {
+                execute(cmd);
+                if (cmd.topo) cmd.topo->Release();
+                prop_clear(&cmd.pos);
+            }
         }
     }
     void complete_pending(HRESULT status)
@@ -2151,7 +2261,7 @@ public:
                 for (auto &b : branches_) for (auto *t : b.transforms) t->ProcessMessage(0x10000003 /* NOTIFY_START_OF_STREAM */, 0);
                 topology_status(MF_TOPOSTATUS_STARTED_SOURCE);
             }
-            state_ = STARTED;
+            set_exec_state(STARTED);
             ended_ = false;
             clock_->Start(seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
             first_start_ = false;
@@ -2174,16 +2284,15 @@ public:
             first_start_ = true;
             session_event(MESessionStopped, status);
         }
-        next_command();
     }
     void execute(const Command &c)
     {
         switch (c.op) {
         case C_SETTOPO: {
             if (!c.topo && (c.flags & 4 /* MFSESSION_SETTOPOLOGY_CLEAR_CURRENT */)) {
-                if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+                if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) s.get()->Stop(); }
                 teardown();
-                state_ = NONE;
+                set_exec_state(NONE);
                 pending_ = P_NONE;
                 pending_count_ = 0;
                 first_start_ = true;
@@ -2216,9 +2325,10 @@ public:
             Topology *t = resolved ? Topology::from(resolved) : nullptr;
             if (hr >= 0 && !t) hr = MF_E_TOPO_UNSUPPORTED;
             if (hr >= 0) {
-                if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+                if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) s.get()->Stop(); }
                 teardown();
-                topo_ = t; t->AddRef();
+                t->AddRef();
+                { tt::ScopedLock lk(lock_); topo_ = t; }
                 hr = build(t);
                 if (hr < 0) teardown();
             }
@@ -2227,7 +2337,7 @@ public:
             session_event(MESessionTopologySet, hr, &pv);
             if (resolved) resolved->Release();
             if (hr >= 0) {
-                state_ = STOPPED;
+                set_exec_state(STOPPED);
                 first_start_ = true;
                 topology_status(MF_TOPOSTATUS_READY);
                 IMFMediaEvent_ *e;
@@ -2242,57 +2352,57 @@ public:
             break;
         }
         case C_START: {
-            if (!topo_ || state_ == CLOSED) { session_event(MESessionStarted, MF_E_INVALIDREQUEST); break; }
+            if (!topo_ || exec_state_ == CLOSED) { session_event(MESessionStarted, MF_E_INVALIDREQUEST); break; }
             bool has_pos = c.pos.vt == VT_I8;
-            seek_ = has_pos && (state_ == STARTED || state_ == PAUSED);
+            seek_ = has_pos && (exec_state_ == STARTED || exec_state_ == PAUSED);
             start_pos_ = has_pos ? c.pos.hVal : 0;
-            if (state_ == STARTED && !has_pos) { session_event(MESessionStarted, S_OK); break; }
+            if (exec_state_ == STARTED && !has_pos) { session_event(MESessionStarted, S_OK); break; }
             pending_ = P_START;
             pending_count_ = (int)sources_.size();
-            for (auto *s : sources_) {
+            for (const auto &s : sources_) {
                 IMFPresentationDescriptor_ *pd = nullptr;
-                for (auto &b : branches_) if (b.source == s && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
+                for (auto &b : branches_) if (b.source == s.get() && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
                 static const GUID null_fmt = {};
-                HRESULT hr = pd ? s->Start(pd, &null_fmt, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
+                HRESULT hr = pd ? s.get()->Start(pd, &null_fmt, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
                 if (pd) pd->Release();
                 if (hr < 0) { pending_ = P_NONE; session_event(MESessionStarted, hr); return; }
-                /* a seek, or a restart after Stop, can leave old samples queued (events wait for lock_, held here) */
-                for (auto &b : branches_) if (b.source == s && (seek_ || (state_ == STOPPED && b.stream))) b.await_start++;
+                /* a seek, or a restart after Stop, can leave old samples queued (events queue in pending_events_ until drain resumes) */
+                for (auto &b : branches_) if (b.source == s.get() && (seek_ || (exec_state_ == STOPPED && b.stream))) b.await_start++;
             }
             break;
         }
         case C_PAUSE: {
-            if (state_ != STARTED) { session_event(MESessionPaused, state_ == PAUSED ? S_OK : topo_ ? MF_E_SESSION_PAUSEWHILESTOPPED : MF_E_INVALIDREQUEST); break; }
+            if (exec_state_ != STARTED) { session_event(MESessionPaused, exec_state_ == PAUSED ? S_OK : topo_ ? MF_E_SESSION_PAUSEWHILESTOPPED : MF_E_INVALIDREQUEST); break; }
             clock_->Pause();
-            state_ = PAUSED;
+            set_exec_state(PAUSED);
             pending_ = P_PAUSE;
             pending_count_ = (int)sources_.size();
-            for (auto *s : sources_) if (s->Pause() < 0) pending_count_--;
+            for (const auto &s : sources_) if (s.get()->Pause() < 0) pending_count_--;
             if (pending_count_ <= 0) complete_pending(S_OK);
             break;
         }
         case C_STOP: {
-            if (state_ != STARTED && state_ != PAUSED) { session_event(MESessionStopped, topo_ ? S_OK : MF_E_INVALIDREQUEST); break; }
+            if (exec_state_ != STARTED && exec_state_ != PAUSED) { session_event(MESessionStopped, topo_ ? S_OK : MF_E_INVALIDREQUEST); break; }
             clock_->Stop();
-            state_ = STOPPED;
+            set_exec_state(STOPPED);
             pending_ = P_STOP;
             pending_count_ = (int)sources_.size();
-            for (auto *s : sources_) if (s->Stop() < 0) pending_count_--;
+            for (const auto &s : sources_) if (s.get()->Stop() < 0) pending_count_--;
             if (pending_count_ <= 0) complete_pending(S_OK);
             break;
         }
         case C_CLOSE: {
-            if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+            if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) s.get()->Stop(); }
             shutdown_sinks();
-            state_ = CLOSED;
+            set_exec_state(CLOSED);
             session_event(MESessionClosed, S_OK);
             break;
         }
         case C_CLEAR:
-            session_event(MESessionTopologiesCleared, state_ == CLOSED ? MF_E_INVALIDREQUEST : S_OK);
+            session_event(MESessionTopologiesCleared, exec_state_ == CLOSED ? MF_E_INVALIDREQUEST : S_OK);
             break;
         case C_RATE: {
-            rate_ = c.rate;
+            { tt::ScopedLock lk(lock_); rate_ = c.rate; }
             clock_->set_rate(c.rate);
             PROPVARIANT pv; memset(&pv, 0, sizeof pv);
             pv.vt = VT_R4; pv.fltVal = c.rate;
@@ -2308,12 +2418,9 @@ public:
     {
         if (!topo) {
             if (!(flags & 4 /* MFSESSION_SETTOPOLOGY_CLEAR_CURRENT */)) return E_INVALIDARG;
-            {
-                tt::ScopedLock l(lock_);
-                if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-                Command c = {}; c.op = C_SETTOPO; c.topo = nullptr; c.flags = flags;
-                submit(c);
-            }
+            Command c = {}; c.op = C_SETTOPO; c.topo = nullptr; c.flags = flags;
+            HRESULT hr = submit_cmd(c);
+            if (hr < 0) return hr;
             tt_mf_ifaces::session_ext_set_topology(ext_, nullptr);
             return S_OK;
         }
@@ -2344,26 +2451,15 @@ public:
             if (!selected) return MF_E_TOPO_STREAM_DESCRIPTOR_NOT_SELECTED;
         }
         topo->AddRef();
-        bool shut = false;
-        {
-            tt::ScopedLock l(lock_);
-            if (state_ == SHUTDOWN) shut = true;
-            else {
-                Command c = {}; c.op = C_SETTOPO; c.topo = topo; c.flags = flags;
-                submit(c);
-            }
-        }
-        if (shut) { topo->Release(); return MF_E_SHUTDOWN; }
+        Command c = {}; c.op = C_SETTOPO; c.topo = topo; c.flags = flags;
+        if (HRESULT hr = submit_cmd(c); hr < 0) { topo->Release(); return hr; }
         tt_mf_ifaces::session_ext_set_topology(ext_, topo);
         return S_OK;
     }
     HRESULT WINAPI ClearTopologies() override
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         Command c = {}; c.op = C_CLEAR;
-        submit(c);
-        return S_OK;
+        return submit_cmd(c);
     }
     HRESULT WINAPI Start(const GUID *format, const PROPVARIANT *pos) override
     {
@@ -2371,20 +2467,14 @@ public:
         if (!pos) return E_POINTER;
         if (format && !guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         if (pos->vt != VT_EMPTY && pos->vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         Command c = {}; c.op = C_START;
         c.pos.vt = pos->vt; c.pos.hVal = pos->hVal;
-        submit(c);
-        return S_OK;
+        return submit_cmd(c);
     }
     HRESULT simple(int op)
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         Command c = {}; c.op = op;
-        submit(c);
-        return S_OK;
+        return submit_cmd(c);
     }
     HRESULT WINAPI Pause() override { return simple(C_PAUSE); }
     HRESULT WINAPI Stop() override { return simple(C_STOP); }
@@ -2392,14 +2482,42 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         PresentationClock *clk = nullptr;
+        bool run_here = false;
+        bool wait_drain = false;
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
-            if (clock_) { clk = clock_; clk->grab_ref(); }
-            shutdown_sinks();
             state_ = SHUTDOWN;
-            queue_->Shutdown();
+            shutdown_requested_ = true;
+            if (clock_) { clk = clock_; clk->grab_ref(); }
+            if (!draining_) {
+                draining_ = true;
+                drain_tid_ = pthread_self();
+                drain_tid_set_ = true;
+                run_here = true;
+            } else if (!(drain_tid_set_ && pthread_equal(drain_tid_, pthread_self()))) {
+                wait_drain = true;
+            }
+        }
+        queue_->Shutdown();
+        if (run_here) {
+            finish_shutdown_unlocked();
+            std::deque<EventItem> leftover_ev;
+            std::deque<Command> leftover_cmd;
+            {
+                tt::ScopedLock l(lock_);
+                shutdown_done_ = true;
+                leftover_ev.swap(pending_events_);
+                leftover_cmd.swap(commands_);
+                draining_ = false;
+                drain_tid_set_ = false;
+                pthread_cond_broadcast(&drain_cond_);
+            }
+            for (auto &x : leftover_ev) { x.e->Release(); x.l->Release(); }
+            for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
+        } else if (wait_drain) {
+            tt::ScopedLock l(lock_);
+            while (!shutdown_done_ && draining_) pthread_cond_wait(&drain_cond_, &lock_);
         }
         if (clk) { clk->shutdown(); clk->Release(); }
         return S_OK;
@@ -2417,12 +2535,18 @@ public:
     HRESULT WINAPI GetSessionCapabilities(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        bool has_topo = false;
+        std::vector<ComRef<IMFMediaSource_>> srcs;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            has_topo = (topo_ != nullptr);
+            if (has_topo) srcs = sources_;
+        }
         *caps = 1 /* START */ | 0x40 /* DOES_NOT_USE_NETWORK */;
-        if (topo_) {
+        if (has_topo) {
             DWORD all = 6, c = 0;
-            for (auto *s : sources_) if (s->GetCharacteristics(&c) >= 0) { if (!(c & 2)) all &= ~2u; if (!(c & 4)) all &= ~4u; }
+            for (const auto &s : srcs) if (s.get()->GetCharacteristics(&c) >= 0) { if (!(c & 2)) all &= ~2u; if (!(c & 4)) all &= ~4u; }
             *caps |= (all & 2 ? 2 /* SEEK */ : 0) | (all & 4 ? 4 /* PAUSE */ : 0) | 0x10 /* RATE_FORWARD */;
         }
         return S_OK;
@@ -2508,16 +2632,14 @@ public:
         if (thin) return MF_E_THINNING_UNSUPPORTED;
         if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
         if (rate > 8.0f) return MF_E_UNSUPPORTED_RATE;
-        tt::ScopedLock l(s->lock_);
-        if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
         Session::Command c = {}; c.op = Session::C_RATE; c.rate = rate;
-        s->submit(c);
-        return S_OK;
+        return s->submit_cmd(c);
     }
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
     {
         if (!rate) return E_POINTER;
         if (thin) *thin = FALSE;
+        tt::ScopedLock l(s->lock_);
         *rate = s->rate_;
         return S_OK;
     }
@@ -4139,9 +4261,21 @@ WCHAR *mf_bstr_alloc_len(const WCHAR *s, UINT len)
 }
 
 class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedPropertyStore_mf> {
+    struct PropBox {
+        LONG refs = 1;
+        PROPVARIANT val = {};
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                prop_clear(&val);
+                delete this;
+            }
+        }
+    };
     struct Entry {
         std::u16string name;
-        PROPVARIANT val;
+        PropBox *val;
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> entries_;
@@ -4155,7 +4289,7 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
 public:
     ~NamedPropertyStore()
     {
-        for (auto &e : entries_) prop_clear(&e.val);
+        for (auto &e : entries_) if (e.val) e.val->unpin();
         entries_.clear();
         pthread_mutex_destroy(&lock_);
     }
@@ -4168,11 +4302,18 @@ public:
         if (!ppropvar) return E_POINTER;
         memset(ppropvar, 0, sizeof *ppropvar);
         if (!pszName) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        Entry *e = find_locked(pszName);
-        if (!e) return S_OK;   /* missing property returns S_OK + VT_EMPTY */
+        PropBox *box = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Entry *e = find_locked(pszName);
+            if (!e) return S_OK;   /* missing property returns S_OK + VT_EMPTY */
+            box = e->val;
+            if (box) box->pin();
+        }
+        if (!box) return S_OK;
         PROPVARIANT tmp = {};
-        HRESULT hr = prop_copy(&tmp, &e->val);
+        HRESULT hr = prop_copy(&tmp, &box->val);
+        box->unpin();
         if (hr < 0) return hr;
         memcpy(ppropvar, &tmp, sizeof tmp);
         return S_OK;
@@ -4181,32 +4322,32 @@ public:
     {
         if (!propvar) return E_POINTER;
         if (!pszName) return E_INVALIDARG;
-        PROPVARIANT src = {}, tmp = {};
+        PROPVARIANT src = {};
         memcpy(&src, propvar, sizeof src);
+        PropBox *nb = nullptr;
         if (src.vt != VT_EMPTY) {
-            HRESULT hr = prop_copy(&tmp, &src);
-            if (hr < 0) return hr;
+            nb = new (std::nothrow) PropBox();
+            if (!nb) return E_OUTOFMEMORY;
+            HRESULT hr = prop_copy(&nb->val, &src);
+            if (hr < 0) { delete nb; return hr; }
         }
-        PROPVARIANT old = {};
-        bool has_old = false;
+        PropBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             Entry *e = find_locked(pszName);
             if (src.vt == VT_EMPTY) {
                 if (e) {
                     old = e->val;
-                    has_old = true;
                     entries_.erase(entries_.begin() + (e - entries_.data()));
                 }
             } else if (e) {
                 old = e->val;
-                has_old = true;
-                e->val = tmp;
+                e->val = nb;
             } else {
-                entries_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), tmp });
+                entries_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), nb });
             }
         }
-        if (has_old) prop_clear(&old);
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetNameCount(DWORD *pdwCount) override

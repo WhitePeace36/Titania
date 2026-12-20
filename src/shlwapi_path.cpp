@@ -25,7 +25,7 @@ template <class C> std::basic_string<C> L(const char *s) { std::basic_string<C> 
 
 /* ------------------------------------------------------------------ pure string functions */
 
-template <class C> static C *find_file_name(const C *p)
+template <class C> static C *WINAPI find_file_name(const C *p)
 {
     if (!p) return nullptr;
     const C *last = p;
@@ -33,7 +33,7 @@ template <class C> static C *find_file_name(const C *p)
         if ((*p == '\\' || *p == '/' || *p == ':') && p[1] && p[1] != '\\' && p[1] != '/') last = p + 1;
     return (C *)last;
 }
-template <class C> static C *find_extension(const C *p)
+template <class C> static C *WINAPI find_extension(const C *p)
 {
     if (!p) return nullptr;
     const C *dot = nullptr;
@@ -43,7 +43,7 @@ template <class C> static C *find_extension(const C *p)
     }
     return (C *)(dot ? dot : p);
 }
-template <class C> static C *find_next_component(const C *p)
+template <class C> static C *WINAPI find_next_component(const C *p)
 {
     if (!p || !*p) return nullptr;
     const C *s = schr(p, '\\');
@@ -51,7 +51,7 @@ template <class C> static C *find_next_component(const C *p)
     if (s[1] == '\\') s++;
     return (C *)s + 1;
 }
-template <class C> static C *get_args(const C *p)
+template <class C> static C *WINAPI get_args(const C *p)
 {
     if (!p) return nullptr;
     bool quoted = false;
@@ -61,28 +61,28 @@ template <class C> static C *get_args(const C *p)
     }
     return (C *)p;
 }
-template <class C> static void remove_args(C *p)
+template <class C> static void WINAPI remove_args(C *p)
 {
     if (!p) return;
     C *a = get_args(p);
     if (*a) a[-1] = 0;                               /* the space before the arguments */
     else if (a > p && a[-1] == ' ') a[-1] = 0;       /* a trailing space and nothing after it */
 }
-template <class C> static BOOL is_root(const C *p)
+template <class C> static BOOL WINAPI is_root(const C *p)
 {
     return tt_win_path_is_root<C, (sizeof(C) > 1)>(p) ? TRUE : FALSE;
 }
-template <class C> static BOOL is_relative(const C *p)
+template <class C> static BOOL WINAPI is_relative(const C *p)
 {
     if (!p || !*p) return TRUE;
     return !(p[0] == '\\' || p[1] == ':');
 }
-template <class C> static BOOL is_unc_server(const C *p)
+template <class C> static BOOL WINAPI is_unc_server(const C *p)
 {
     if (!is_unc(p)) return FALSE;
     return !schr(p + 2, '\\');
 }
-template <class C> static BOOL is_unc_server_share(const C *p)
+template <class C> static BOOL WINAPI is_unc_server_share(const C *p)
 {
     if (!is_unc(p)) return FALSE;
     int seps = 0;
@@ -92,7 +92,7 @@ template <class C> static BOOL is_unc_server_share(const C *p)
 /* PathRemoveFileSpec: cut at the last '\' (keeping the root's own '\' and collapsing one
  * duplicate preceding '\' unless followed by '?'), or empty a bare name. Wide recognizes
  * "\\?\Volume{GUID}[\]" and "\\?\X:[\]" roots; ANSI does not (Win11 26100). */
-template <class C> static BOOL remove_file_spec(C *p)
+template <class C> static BOOL WINAPI remove_file_spec(C *p)
 {
     if (!p || !*p) return FALSE;
     C *base = p;
@@ -138,7 +138,7 @@ template <class C> static BOOL remove_file_spec(C *p)
     *cut = 0;
     return TRUE;
 }
-template <class C> static BOOL strip_to_root(C *p)
+template <class C> static BOOL WINAPI strip_to_root(C *p)
 {
     if (!p) return FALSE;
     ptrdiff_t r = tt_win_path_strip_root_len<C, (sizeof(C) > 1)>(p);
@@ -146,7 +146,7 @@ template <class C> static BOOL strip_to_root(C *p)
     p[r] = 0;
     return TRUE;
 }
-template <class C> static C *skip_root(const C *p)
+template <class C> static C *WINAPI skip_root(const C *p)
 {
     if (!p || !*p) return nullptr;
     if (p[0] == '\\' && p[1] == '\\') {              /* skip "\\server\share\" */
@@ -158,7 +158,7 @@ template <class C> static C *skip_root(const C *p)
     if (p[0] && p[1] == ':' && p[2] == '\\') return (C *)p + 3;
     return nullptr;
 }
-template <class C> static C *add_backslash(C *p)
+template <class C> static C *WINAPI add_backslash(C *p)
 {
     if (!p) return nullptr;
     size_t n = slen(p);
@@ -169,7 +169,7 @@ template <class C> static C *add_backslash(C *p)
     }
     return p + n;
 }
-template <class C> static C *remove_backslash(C *p)
+template <class C> static C *WINAPI remove_backslash(C *p)
 {
     if (!p) return nullptr;
     size_t n = slen(p);
@@ -181,7 +181,7 @@ template <class C> static C *remove_backslash(C *p)
 /* PathAddExtension: NULL or an empty extension adds ".exe" (the documentation: "If pszExtension
  * points to a NULL string, an .exe extension will be added", where a "NULL string" is an empty one,
  * as for pszPath in the same paragraph; Wine fails NULL and appends nothing for "") */
-template <class C> static BOOL add_extension(C *p, const C *ext)
+template <class C> static BOOL WINAPI add_extension(C *p, const C *ext)
 {
     if (!p || *find_extension(p)) return FALSE;
     std::basic_string<C> e = ext && *ext ? std::basic_string<C>(ext) : L<C>(".exe");
@@ -190,7 +190,7 @@ template <class C> static BOOL add_extension(C *p, const C *ext)
     put(p + n, e.c_str(), e.size(), e.size() + 1);
     return TRUE;
 }
-template <class C> static BOOL rename_extension(C *p, const C *ext)
+template <class C> static BOOL WINAPI rename_extension(C *p, const C *ext)
 {
     if (!p || !ext) return FALSE;
     C *e = find_extension(p);
@@ -199,15 +199,15 @@ template <class C> static BOOL rename_extension(C *p, const C *ext)
     put(e, ext, n, n + 1);
     return TRUE;
 }
-template <class C> static void remove_extension(C *p) { if (p) *find_extension(p) = 0; }
-template <class C> static void strip_path(C *p)
+template <class C> static void WINAPI remove_extension(C *p) { if (p) *find_extension(p) = 0; }
+template <class C> static void WINAPI strip_path(C *p)
 {
     if (!p) return;
     C *f = find_file_name(p);
     if (f != p) { size_t n = slen(f); for (size_t i = 0; i <= n; i++) p[i] = f[i]; }
 }
 /* TRUE when the quotes were removed (Win10+: BOOL, before: void) */
-template <class C> static BOOL unquote_spaces(C *p)
+template <class C> static BOOL WINAPI unquote_spaces(C *p)
 {
     if (!p || *p != '"') return FALSE;
     size_t n = slen(p) - 1;                          /* index of the last character */
@@ -216,7 +216,7 @@ template <class C> static BOOL unquote_spaces(C *p)
     for (size_t i = 0; i < n; i++) p[i] = p[i + 1];
     return TRUE;
 }
-template <class C> static BOOL quote_spaces(C *p)
+template <class C> static BOOL WINAPI quote_spaces(C *p)
 {
     if (!p || !schr(p, ' ')) return FALSE;
     size_t n = slen(p);
@@ -225,7 +225,7 @@ template <class C> static BOOL quote_spaces(C *p)
     p[0] = '"'; p[n + 1] = '"'; p[n + 2] = 0;
     return TRUE;
 }
-template <class C> static void remove_blanks(C *p)
+template <class C> static void WINAPI remove_blanks(C *p)
 {
     if (!p) return;
     C *s = p;
@@ -235,14 +235,14 @@ template <class C> static void remove_blanks(C *p)
     for (size_t i = 0; i < n; i++) p[i] = s[i];
     p[n] = 0;
 }
-template <class C> static BOOL is_file_spec(const C *p)
+template <class C> static BOOL WINAPI is_file_spec(const C *p)
 {
     if (!p) return FALSE;
     for (; *p; p = nx(p)) if (*p == '\\' || *p == ':') return FALSE;
     return TRUE;
 }
 /* a name that does not fit 8.3: longer than 8.3, a space, or a second dot */
-template <class C> static BOOL is_lfn_file_spec(const C *p)
+template <class C> static BOOL WINAPI is_lfn_file_spec(const C *p)
 {
     if (!p) return FALSE;
     unsigned name = 0, ext = 0;
@@ -254,7 +254,7 @@ template <class C> static BOOL is_lfn_file_spec(const C *p)
     }
     return FALSE;
 }
-template <class C> static int get_drive_number(const C *p)
+template <class C> static int WINAPI get_drive_number(const C *p)
 {
     if (!p) return -1;
     if (sizeof(C) == 2 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;   /* W only */
@@ -264,14 +264,14 @@ template <class C> static int get_drive_number(const C *p)
     }
     return -1;
 }
-template <class C> static C *build_root(C *p, int drive)
+template <class C> static C *WINAPI build_root(C *p, int drive)
 {
     if (p && drive >= 0 && drive < 26) { p[0] = (C)('A' + drive); p[1] = ':'; p[2] = '\\'; p[3] = 0; }
     return p;
 }
 /* PathCommonPrefix: the length of the leading components both paths share; a length of 2 is
  * reported as 3, so "C:" counts with its '\' (and "ab\x"/"ab\y" give "ab\") */
-template <class C> static int common_prefix(const C *a, const C *b, C *out)
+template <class C> static int WINAPI common_prefix(const C *a, const C *b, C *out)
 {
     if (!a || !b) return 0;
     if (out) *out = 0;
@@ -287,11 +287,11 @@ template <class C> static int common_prefix(const C *a, const C *b, C *out)
     if (len && out) put(out, a, (size_t)len, (size_t)len + 1);
     return len;
 }
-template <class C> static BOOL is_prefix(const C *prefix, const C *path)
+template <class C> static BOOL WINAPI is_prefix(const C *prefix, const C *path)
 {
     return prefix && path && common_prefix(path, prefix, (C *)nullptr) == (int)slen(prefix);
 }
-template <class C> static BOOL is_same_root(const C *a, const C *b)
+template <class C> static BOOL WINAPI is_same_root(const C *a, const C *b)
 {
     if (!a || !b) return FALSE;
     const C *start = skip_root(a);
@@ -303,7 +303,7 @@ template <class C> static BOOL is_same_root(const C *a, const C *b)
  * climbs out of a relative path, or removes its first component, leaves it rooted ("..\a" -> "\a",
  * "b\..\c" -> "\c"). As PathCchCanonicalize (Windows 10+): a "\\?\" prefix goes, and so does one
  * trailing dot of the last component ("C:\a\b." -> "C:\a\b"). */
-template <class C> static BOOL canonicalize(C *out, const C *in)
+template <class C> static BOOL WINAPI canonicalize(C *out, const C *in)
 {
     if (!out || !in) { if (out) *out = 0; tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     size_t n = slen(in);
@@ -350,7 +350,7 @@ template <class C> static BOOL canonicalize(C *out, const C *in)
     put(out, r.c_str(), r.size(), r.size() + 1);
     return TRUE;
 }
-template <class C> static C *combine(C *dest, const C *dir, const C *file)
+template <class C> static C *WINAPI combine(C *dest, const C *dir, const C *file)
 {
     if (!dest) return nullptr;
     if (!dir && !file) { *dest = 0; return nullptr; }
@@ -378,7 +378,7 @@ template <class C> static C *combine(C *dest, const C *dir, const C *file)
     put(dest, res, slen(res), MAXP);
     return dest;
 }
-template <class C> static BOOL append(C *p, const C *more)
+template <class C> static BOOL WINAPI append(C *p, const C *more)
 {
     if (!p || !more) return FALSE;
     if (!is_unc(more)) while (*more == '\\') more++;
@@ -387,7 +387,7 @@ template <class C> static BOOL append(C *p, const C *more)
     put(tmp, p, slen(p), MAXP);
     return combine(p, tmp, more) ? TRUE : FALSE;
 }
-template <class C> static BOOL make_pretty(C *p)
+template <class C> static BOOL WINAPI make_pretty(C *p)
 {
     if (!p) return FALSE;
     for (C *c = p; *c; c = nx(c)) if (lwc(*c) == *c && upc(*c) != *c) return FALSE;   /* has a lower-case letter */
@@ -395,7 +395,7 @@ template <class C> static BOOL make_pretty(C *p)
     return TRUE;
 }
 /* PathRelativePathTo: "..\" per component of 'from' below the common prefix, then the rest of 'to' */
-template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fattr, const C *to, DWORD tattr)
+template <class C> static BOOL WINAPI relative_path_to(C *out, const C *from, DWORD fattr, const C *to, DWORD tattr)
 {
     if (!out || !from || !to) return FALSE;
     *out = 0;
@@ -426,7 +426,7 @@ template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fat
  * mask that does not match may be left out: Windows matches "* .ext" and "*. ext" against
  * "x.ext", but neither "* . ext" nor "*.ext " (Wine's path.c records these results). Spaces count
  * as written with PMSF_DONT_STRIP_SPACES. */
-template <class C> static bool match_one(const C *name, const C *mask, const C *mend, bool skip_space = true)
+template <class C> static bool WINAPI match_one(const C *name, const C *mask, const C *mend, bool skip_space = true)
 {
     const C *star1 = nullptr, *back1 = nullptr;   /* last '*' reached with skip_space == true */
     const C *star0 = nullptr, *back0 = nullptr;   /* last '*' reached with skip_space == false */
@@ -463,14 +463,14 @@ template <class C> static bool match_one(const C *name, const C *mask, const C *
         return false;
     }
 }
-template <class C> static bool match_mask(const C *name, const C *mask, const C *mend, bool spaces)
+template <class C> static bool WINAPI match_mask(const C *name, const C *mask, const C *mend, bool spaces)
 {
     static const char all[] = "*.*";
     if (mend - mask == 3 && mask[0] == all[0] && mask[1] == all[1] && mask[2] == all[2]) return true;
     return match_one(name, mask, mend, spaces);
 }
 enum { PMSF_MULTIPLE = 1, PMSF_DONT_STRIP_SPACES = 0x10000 };
-template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DWORD flags)
+template <class C> static HRESULT WINAPI match_spec_ex(const C *name, const C *spec, DWORD flags)
 {
     if (!name && !spec) return S_FALSE;
     if (!name || !spec) return E_INVALIDARG;
@@ -488,12 +488,12 @@ template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DW
     }
     return S_FALSE;
 }
-template <class C> static BOOL match_spec(const C *name, const C *spec)
+template <class C> static BOOL WINAPI match_spec(const C *name, const C *spec)
 {
     return name && spec && match_spec_ex(name, spec, PMSF_MULTIPLE) == S_OK;
 }
 /* PathUndecorate: "name[n].ext" -> "name.ext" (ASCII digits only, at least nothing else in the brackets) */
-template <class C> static void undecorate(C *p)
+template <class C> static void WINAPI undecorate(C *p)
 {
     if (!p) return;
     C *ext = find_extension(p), *name = find_file_name(p);
@@ -504,7 +504,7 @@ template <class C> static void undecorate(C *p)
     size_t n = slen(ext);
     for (size_t i = 0; i <= n; i++) b[i] = ext[i];
 }
-template <class C> static C *find_suffix_array(const C *path, const C **suffixes, int count)
+template <class C> static C *WINAPI find_suffix_array(const C *path, const C **suffixes, int count)
 {
     if (!path || !suffixes || count <= 0) return nullptr;
     size_t n = slen(path);
@@ -515,7 +515,7 @@ template <class C> static C *find_suffix_array(const C *path, const C **suffixes
     }
     return nullptr;
 }
-template <class C> static int parse_icon_location(C *p)
+template <class C> static int WINAPI parse_icon_location(C *p)
 {
     if (!p) return 0;
     int idx = 0;

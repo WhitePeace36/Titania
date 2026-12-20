@@ -18,12 +18,12 @@ constexpr HRESULT E_NOT_SUFFICIENT_BUFFER_ = (HRESULT)0x8007007A;
  * an exception handler, these check up front */
 inline bool bad_ptr(const void *p) { return (ULONG_PTR)p < 0x10000; }
 
-int compare_w(DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
+int WINAPI compare_w(DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 {
     return SHL_API("kernel32", CompareStringW, int, DWORD, DWORD, const WCHAR *, int, const WCHAR *, int)(LOCALE_USER_DEFAULT_, flags, a, la, b, lb);
 }
 /* CompareString on at most n characters of each NUL-terminated string (n < 0: all) */
-template <class C> int locale_cmp(const C *a, const C *b, int n, bool ci)
+template <class C> int WINAPI locale_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     size_t max = n < 0 ? SIZE_MAX : (size_t)n, la = 0, lb = 0;   /* nothing behind the n characters is read */
@@ -37,20 +37,20 @@ template <class C> int locale_cmp(const C *a, const C *b, int n, bool ci)
     return r ? r - 2 : 0;
 }
 /* StrCmpN*: a missing string is an invalid parameter (CompareString's 0, less 2) */
-template <class C> int bounded_cmp(const C *a, const C *b, int n, bool ci)
+template <class C> int WINAPI bounded_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (a && b) return locale_cmp(a, b, n, ci);
     tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
     return -2;
 }
-template <class C> BOOL intl_equal(bool cs, const C *a, const C *b, int n)
+template <class C> BOOL WINAPI intl_equal(bool cs, const C *a, const C *b, int n)
 {
     if (a && b) return !locale_cmp(a, b, n, !cs);
     tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
     return FALSE;
 }
 /* code-unit comparison ("C" collation), optionally ASCII/Unicode upper-cased */
-template <class C> int ordinal_cmp(const C *a, const C *b, int n, bool ci)
+template <class C> int WINAPI ordinal_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     for (int i = 0; n < 0 || i < n; i++, a++, b++) {
@@ -60,7 +60,7 @@ template <class C> int ordinal_cmp(const C *a, const C *b, int n, bool ci)
     }
     return 0;
 }
-template <class C> bool ceq(C a, C b, bool ci) { return ci ? upc(a) == upc(b) : a == b; }
+template <class C> inline bool ceq(C a, C b, bool ci) { return ci ? upc(a) == upc(b) : a == b; }
 /* StrChrA & co. walk ANSI strings by character: a DBCS lead byte and its trail are one character,
  * read as a WORD (lead | trail << 8, the bytes as they lie in memory) as Windows' shlwapi does. The
  * WORD a caller passes is a double-byte character when its low byte is a lead byte, otherwise only
@@ -73,17 +73,17 @@ inline unsigned ch_at(const WCHAR *p, int *n) { *n = 1; return *p; }
 inline unsigned ch_at(const char *p, int *n)
 {
     unsigned char b = (unsigned char)*p;
-    if (b >= 0x80 && p[1] && tt_acp_lead(b)) { *n = 2; return b | (unsigned)(unsigned char)p[1] << 8; }
+    if (acp_lead_fast(b) && p[1]) { *n = 2; return b | (unsigned)(unsigned char)p[1] << 8; }
     *n = 1; return b;
 }
-inline unsigned ansi_char(unsigned c) { return tt_acp_lead((unsigned char)c) ? c & 0xFFFF : c & 0xFF; }
-template <class C> unsigned fold(unsigned c, bool ci)
+inline unsigned ansi_char(unsigned c) { return acp_lead_fast((unsigned char)c) ? c & 0xFFFF : c & 0xFF; }
+template <class C> inline unsigned fold(unsigned c, bool ci)
 {
     if (!ci) return c;
     if constexpr (sizeof(C) == 2) return upc((WCHAR)c);
-    else return c < 0x100 ? tt_acp_upper((unsigned char)c) : c;
+    else return c < 0x100 ? acp_upper_fast((unsigned char)c) : c;
 }
-template <class C> C *chr(const C *s, unsigned c, bool ci, size_t max = (size_t)-1)
+template <class C> C *WINAPI chr(const C *s, unsigned c, bool ci, size_t max = (size_t)-1)
 {
     if (!s || bad_ptr(s)) return nullptr;
     if (sizeof(C) == 1) c = ansi_char(c);
@@ -92,7 +92,7 @@ template <class C> C *chr(const C *s, unsigned c, bool ci, size_t max = (size_t)
     for (size_t i = 0; i < max && s[i]; i += (size_t)n) if (fold<C>(ch_at(s + i, &n), ci) == c) return (C *)s + i;
     return nullptr;
 }
-template <class C> C *rchr(const C *s, const C *end, unsigned c, bool ci)
+template <class C> C *WINAPI rchr(const C *s, const C *end, unsigned c, bool ci)
 {
     if (!s || bad_ptr(s)) return nullptr;
     if (sizeof(C) == 1) c = ansi_char(c);
@@ -103,7 +103,7 @@ template <class C> C *rchr(const C *s, const C *end, unsigned c, bool ci)
     return r;
 }
 /* find matches at p (character by character) */
-template <class C> bool match_at(const C *p, const C *find, bool ci)
+template <class C> bool WINAPI match_at(const C *p, const C *find, bool ci)
 {
     while (*find) {
         int a, b;
@@ -112,7 +112,7 @@ template <class C> bool match_at(const C *p, const C *find, bool ci)
     }
     return true;
 }
-template <class C> C *str_str(const C *s, const C *find, bool ci, size_t max = (size_t)-1)
+template <class C> C *WINAPI str_str(const C *s, const C *find, bool ci, size_t max = (size_t)-1)
 {
     if (!s || !find || !*find || bad_ptr(s) || bad_ptr(find)) return nullptr;
     if (max != (size_t)-1 && max < slen(find)) return nullptr;
@@ -124,7 +124,7 @@ template <class C> C *str_str(const C *s, const C *find, bool ci, size_t max = (
     return nullptr;
 }
 /* StrRStrI: the last match that starts before end (it may run past end) */
-template <class C> C *rstr(const C *s, const C *end, const C *find)
+template <class C> C *WINAPI rstr(const C *s, const C *end, const C *find)
 {
     if (!s || !find || !*find) return nullptr;
     if (!end) end = s + slen(s);
@@ -133,20 +133,20 @@ template <class C> C *rstr(const C *s, const C *end, const C *find)
     return r;
 }
 /* the character at p is one of set's */
-template <class C> bool in_set(const C *p, const C *set, bool ci)
+template <class C> bool WINAPI in_set(const C *p, const C *set, bool ci)
 {
     int n; unsigned c = fold<C>(ch_at(p, &n), ci);
     for (const C *t = set; *t; t += n) if (fold<C>(ch_at(t, &n), ci) == c) return true;
     return false;
 }
-template <class C> int spn(const C *s, const C *set, bool ci, bool in)
+template <class C> int WINAPI spn(const C *s, const C *set, bool ci, bool in)
 {
     if (!s || !set) return 0;
     const C *p = s; int n;
     for (; *p; p += n) { ch_at(p, &n); if (in_set(p, set, ci) != in) break; }
     return (int)(p - s);
 }
-template <class C> C *pbrk(const C *s, const C *set)
+template <class C> C *WINAPI pbrk(const C *s, const C *set)
 {
     if (!s || !set) return nullptr;
     int n;
@@ -154,14 +154,14 @@ template <class C> C *pbrk(const C *s, const C *set)
     return nullptr;
 }
 /* StrCpyN: at most n-1 characters and a NUL; StrCpyNX returns the NUL's address */
-template <class C> C *cpyn(C *d, const C *s, int n)
+template <class C> C *WINAPI cpyn(C *d, const C *s, int n)
 {
     if (!d || bad_ptr(d) || n <= 0) return d;
     if (s && !bad_ptr(s)) while (--n && *s) *d++ = *s++;
     *d = 0;
     return d;
 }
-template <class C> C *dup(const C *s)
+template <class C> C *WINAPI dup(const C *s)
 {
     if (!s) return nullptr;
     size_t n = slen(s);
@@ -171,7 +171,7 @@ template <class C> C *dup(const C *s)
     d[n] = 0;
     return d;
 }
-template <class C> BOOL trim(C *s, const C *set)
+template <class C> BOOL WINAPI trim(C *s, const C *set)
 {
     if (!s || !set || !*set) return FALSE;
     size_t n = slen(s), b = 0, e;
@@ -185,7 +185,7 @@ template <class C> BOOL trim(C *s, const C *set)
     return TRUE;
 }
 /* StrToInt: an optional '-' and decimal digits, nothing else */
-template <class C> int to_int(const C *s)
+template <class C> int WINAPI to_int(const C *s)
 {
     if (!s) return 0;
     bool neg = *s == '-'; if (neg) s++;
@@ -195,7 +195,7 @@ template <class C> int to_int(const C *s)
 }
 /* StrToInt(64)Ex: spaces, tabs and newlines, a sign, decimal digits or with STIF_SUPPORT_HEX "0x" and
  * hex digits (the sign does not apply to hex) */
-template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
+template <class C> BOOL WINAPI to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 {
     if (!s) return FALSE;   /* Win11 26100: a NULL string leaves the output alone (StrToIntEx still zeroes it) */
     if (out) *out = 0;      /* ...but a parse failure zeroes it */
@@ -216,7 +216,7 @@ template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
     if (out) *out = neg ? -(LONGLONG)v : (LONGLONG)v;
     return TRUE;
 }
-template <class C> BOOL to_int_ex(const C *s, DWORD flags, int *out)
+template <class C> BOOL WINAPI to_int_ex(const C *s, DWORD flags, int *out)
 {
     if (out) *out = 0;
     LONGLONG v;
@@ -225,7 +225,7 @@ template <class C> BOOL to_int_ex(const C *s, DWORD flags, int *out)
     return TRUE;
 }
 /* StrCatChainW: append at 'at' (-1: the end), stop one short of cch, return the new end */
-DWORD cat_chain(WCHAR *d, DWORD cch, DWORD at, const WCHAR *s)
+DWORD WINAPI cat_chain(WCHAR *d, DWORD cch, DWORD at, const WCHAR *s)
 {
     if (at == (DWORD)-1) at = d ? (DWORD)slen(d) : 0;
     if (!cch || !d) return at;
@@ -255,7 +255,7 @@ wstr time_interval(DWORD ms, int digits)
 }
 /* SHStripMneumonic: drop the first '&' that marks a mnemonic ("&&" is a literal '&'); a CJK-style
  * "(&X)" goes as a whole. Returns the mnemonic character. */
-template <class C> C strip_mnemonic(C *s)
+template <class C> C WINAPI strip_mnemonic(C *s)
 {
     if (!s) return 0;
     for (C *p = s; *p; p++) {
@@ -272,7 +272,7 @@ template <class C> C strip_mnemonic(C *s)
     return s[0];
 }
 /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" exactly */
-template <class C> BOOL guid_from_string(const C *s, GUID *g)
+template <class C> BOOL WINAPI guid_from_string(const C *s, GUID *g)
 {
     if (!s || !g) return FALSE;
     static const char pat[] = "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}";
@@ -292,7 +292,7 @@ template <class C> BOOL guid_from_string(const C *s, GUID *g)
     return TRUE;
 }
 /* SHStringFromGUID: 39 (the length with the NUL), or 0 when the buffer is shorter */
-template <class C> int string_from_guid(const GUID *g, C *out, int cch)
+template <class C> int WINAPI string_from_guid(const GUID *g, C *out, int cch)
 {
     if (!g || !out || cch < 39) return 0;
     char s[40];
@@ -345,7 +345,7 @@ bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
     return false;
 }
 
-int char_type(WCHAR c)
+int WINAPI char_type(WCHAR c)
 {
     WORD t = 0;
     SHL_API("kernel32", GetStringTypeW, BOOL, DWORD, const WCHAR *, int, WORD *)(1 /* CT_CTYPE1 */, &c, 1, &t);

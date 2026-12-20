@@ -133,7 +133,7 @@ static WINAPI HANDLE tt_SHMapHandle(HANDLE h, DWORD from, DWORD to, DWORD access
 struct FDSA_info_ { DWORD num_items; void *mem; DWORD blocks_alloced; BYTE inc, block_size, flags; };
 static WINAPI BOOL tt_FDSA_Initialize(DWORD block_size, DWORD inc, FDSA_info_ *info, void *mem, DWORD init_blocks)
 {
-    if (!info) return FALSE;
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return FALSE;
     info->num_items = 0;
     info->mem = mem;
     info->blocks_alloced = init_blocks;
@@ -144,37 +144,56 @@ static WINAPI BOOL tt_FDSA_Initialize(DWORD block_size, DWORD inc, FDSA_info_ *i
 }
 static WINAPI BOOL tt_FDSA_Destroy(FDSA_info_ *info)
 {
-    if (!info || !(info->flags & 1)) return TRUE;
+    if (!info || !tt_mem_readable(info, sizeof(*info)) || !(info->flags & 1)) return TRUE;
     SHL_API("kernel32", LocalFree, void *, void *)(info->mem);
     return FALSE;
 }
 static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void *block)
 {
-    if (!info || !block) return (DWORD)-1;
-    if (where > info->num_items) where = info->num_items;
+    if (!info || !block || !tt_mem_writable(info, sizeof(*info))) return (DWORD)-1;
     size_t bs = info->block_size;
+    if (bs && !tt_mem_readable(block, bs)) return (DWORD)-1;
+    DWORD new_count = 0;
+    if (!tt::checked_add(info->num_items, (DWORD)1, &new_count)) return (DWORD)-1;
+    if (where > info->num_items) where = info->num_items;
     if (info->num_items >= info->blocks_alloced) {
-        DWORD blocks = info->blocks_alloced + info->inc;
-        BYTE *mem = (BYTE *)tt_local_alloc(blocks * bs + 1, true);
+        DWORD step = info->inc ? info->inc : 1;
+        DWORD blocks = 0;
+        if (!tt::checked_add(info->blocks_alloced, step, &blocks) || blocks < new_count) blocks = new_count;
+        size_t alloc_bytes = 0, alloc_total = 0, copy_bytes = 0;
+        if (!tt::checked_mul((size_t)blocks, bs, &alloc_bytes) ||
+            !tt::checked_add(alloc_bytes, (size_t)1, &alloc_total) ||
+            !tt::checked_mul((size_t)info->num_items, bs, &copy_bytes))
+            return (DWORD)-1;
+        if (copy_bytes && (!info->mem || !tt_mem_readable(info->mem, copy_bytes))) return (DWORD)-1;
+        BYTE *mem = (BYTE *)tt_local_alloc(alloc_total, true);
         if (!mem) return (DWORD)-1;
-        if (info->num_items) memcpy(mem, info->mem, info->num_items * bs);
+        if (copy_bytes) memcpy(mem, info->mem, copy_bytes);
         if (info->flags & 1) SHL_API("kernel32", LocalFree, void *, void *)(info->mem);
         info->mem = mem;
         info->blocks_alloced = blocks;
         info->flags |= 1;
     }
+    size_t need_bytes = 0;
+    if (!tt::checked_mul((size_t)new_count, bs, &need_bytes)) return (DWORD)-1;
+    if (need_bytes && (!info->mem || !tt_mem_writable(info->mem, need_bytes))) return (DWORD)-1;
     BYTE *m = (BYTE *)info->mem;
-    memmove(m + (where + 1) * bs, m + where * bs, (info->num_items - where) * bs);
-    memcpy(m + where * bs, block, bs);
-    info->num_items++;
+    if (bs) {
+        memmove(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, (size_t)(info->num_items - where) * bs);
+        memcpy(m + (size_t)where * bs, block, bs);
+    }
+    info->num_items = new_count;
     return where;
 }
 static WINAPI BOOL tt_FDSA_DeleteItem(FDSA_info_ *info, DWORD where)
 {
-    if (!info || where >= info->num_items) return FALSE;
+    if (!info || !tt_mem_writable(info, sizeof(*info)) || where >= info->num_items) return FALSE;
     size_t bs = info->block_size;
+    size_t total_bytes = 0;
+    if (!tt::checked_mul((size_t)info->num_items, bs, &total_bytes)) return FALSE;
+    if (total_bytes && (!info->mem || !tt_mem_writable(info->mem, total_bytes))) return FALSE;
     BYTE *m = (BYTE *)info->mem;
-    memmove(m + where * bs, m + (where + 1) * bs, (info->num_items - where - 1) * bs);
+    if (bs) memmove(m + (size_t)where * bs, m + (size_t)(where + 1) * bs, (size_t)(info->num_items - where - 1) * bs);
     info->num_items--;
     return TRUE;
 }
