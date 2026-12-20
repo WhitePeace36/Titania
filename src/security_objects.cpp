@@ -1,5 +1,6 @@
 /* security_objects.cpp: the security of files and directories, kernel objects and registry keys (split from security.cpp) */
 #include "security_internal.h"
+#include "util/base64.h"
 
 /* ---- files and directories */
 static std::string parent_dir(const std::string &p)
@@ -214,6 +215,15 @@ static const GENERIC_MAPPING_ *pseudo_mapping(HANDLE h, const tt_object *o)
 /* Shared-page SD slot: bytes [2048..4096) of shobj's 4096-byte page hold [uint32_t len, uint8_t sd[<=2044]]
  * (tt_shared_page uses bytes [0..64), identical layout on x86-64 and i386). */
 static constexpr size_t SHOBJ_SD_OFF_ = 2048, SHOBJ_SD_MAX_ = 2044;
+static constexpr const char *MAP_SD_XATTR_ = "user.titania.sd";
+static int mapping_sd_xattr_fd(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_MAPPING) return -1;
+    if (o->u.mapping.held) return o->u.mapping.hold;
+    /* Named/anonymous pagefile sections (shobj s.<name> or memfd) never alias a user file;
+     * user-file-backed (SEC_FILE) and SEC_IMAGE sections never touch xattrs on the backing file. */
+    return !(o->u.mapping.prot & (0x800000u /* SEC_FILE */ | 0x1000000u /* SEC_IMAGE */)) ? o->u.mapping.fd : -1;
+}
 static std::vector<BYTE> kobj_read_sd(tt_object *o)
 {
     std::vector<BYTE> st;
@@ -221,6 +231,14 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o)
     if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out);
         if (tt_pipe_get_sd(o, &st)) return st;
+    }
+    if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0) {
+        BYTE buf[SHOBJ_SD_MAX_];
+        ssize_t r = fgetxattr(sfd, MAP_SD_XATTR_, buf, sizeof buf);
+        if (r >= 20 && (size_t)r <= SHOBJ_SD_MAX_) {
+            st.assign(buf, buf + r);
+            return st;
+        }
     }
     tt_obj_lock(o);
     if (o->sh && o->sh->p) {
@@ -264,6 +282,10 @@ static void kobj_put(tt_object *o, const sd_view &v)
         extern void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
         tt_pipe_set_sd(o, b);
     }
+    if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0) {
+        if (b.size() < 20 || b.size() > SHOBJ_SD_MAX_ || fsetxattr(sfd, MAP_SD_XATTR_, b.data(), b.size(), 0) != 0)
+            fremovexattr(sfd, MAP_SD_XATTR_);
+    }
     BYTE *n = (BYTE *)malloc(4 + b.size());   /* the length, then the descriptor */
     if (!n) return;
     DWORD sz = (DWORD)b.size(); memcpy(n, &sz, 4); memcpy(n + 4, b.data(), b.size());
@@ -301,6 +323,37 @@ void tt_object_sd_mirror_to_page(tt_object *o, void *page)
         memcpy(slot + 4, (BYTE *)o->sd + 4, n);
         __atomic_store_n((uint32_t *)slot, (uint32_t)n, __ATOMIC_RELEASE);
     }
+}
+/* Serialize/restore a kernel object's self-relative SD across CreateProcess inheritance and hbroker
+ * DuplicateHandle (TT_OBJ_MAPPING, TT_OBJ_IOCP, TT_OBJ_CUSTOM 'J'). 750 raw bytes -> 1000 base64 chars
+ * (fits hb_msg::path[1024] with room to spare; arch-independent self-relative SD layout). */
+bool tt_object_sd_export(tt_object *o, std::string *out)
+{
+    if (!o || !out) return false;
+    std::vector<BYTE> st = kobj_read_sd(o);
+    if (st.size() < 20 || st.size() > 750) return false;
+    *out = tt_base64_encode(st.data(), st.size());
+    return !out->empty();
+}
+void tt_object_sd_import(tt_object *o, const char *b64)
+{
+    if (!o || !b64 || !*b64) return;
+    std::vector<uint8_t> raw;
+    if (!tt_base64_decode(b64, strlen(b64), raw, TT_B64_STRICT) || raw.size() < 20) return;
+    sd_view v;
+    if (!view_sd((const SD_ *)raw.data(), raw.size(), v)) return;
+    BYTE *n = (BYTE *)malloc(4 + raw.size());
+    if (!n) return;
+    DWORD sz = (DWORD)raw.size();
+    memcpy(n, &sz, 4);
+    memcpy(n + 4, raw.data(), raw.size());
+    void *old_sd = nullptr;
+    {
+        tt::ScopedLock l(objsd_lock);
+        old_sd = o->sd;
+        o->sd = n;
+    }
+    free(old_sd);
 }
 static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd)
 {

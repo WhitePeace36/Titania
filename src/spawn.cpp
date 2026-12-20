@@ -247,6 +247,8 @@ void tt_pipe_shared(tt_object *o);           /* pipe.cpp */
 void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
 static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
 static tt_object *job_import_state(uint64_t a, uint64_t b);
+extern bool tt_object_sd_export(tt_object *o, std::string *out);
+extern void tt_object_sd_import(tt_object *o, const char *b64);
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -278,16 +280,18 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         if (tt_share_info(o, &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
         break;
     }
-    case TT_OBJ_MAPPING:
+    case TT_OBJ_MAPPING: {
         /* a SEC_RESERVE section: the receiver's views all committed, this process's from now on too (kernel32_vm.cpp) */
         e->a = o->u.mapping.size; e->b = o->u.mapping.prot & ~0x4000000u;
         tt_memory_section_shared(o->u.mapping.rsec);
+        if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
             int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
-            if (b >= 0) { e->flags = 0x20; *fd_out = export_dup(b); close(b); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
+            if (b >= 0) { e->flags |= 0x20u; *fd_out = export_dup(b); close(b); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
         }
         src = o->u.mapping.fd;
         break;
+    }
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER: {
         tt_obj_lock(o);
         errno = 0;
@@ -377,16 +381,19 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         e->a = (uint64_t)view;
         return true;
     }
-    case TT_OBJ_IOCP:
+    case TT_OBJ_IOCP: {
         /* shortcut: cross-process IOCP handle export/import creates an independent port;
          * upgrade to a shared memfd/eventfd queue if cross-process PostQueuedCompletionStatus is needed */
+        if (tt_object_sd_export(o, path)) e->flags |= 0x40u;
         return true;
+    }
     case TT_OBJ_CUSTOM:
         if (o->u.custom.kind == 'J') {
             /* shortcut: cross-process Job handle export/import carries limits and id;
              * upgrade to shared state if cross-process AssignProcessToJobObject tracking is needed */
             e->flags = (uint32_t)'J';
             job_export_state(o->u.custom.data, &e->a, &e->b);
+            tt_object_sd_export(o, path);
             return true;
         }
         if (o->u.custom.kind == 'K') {
@@ -482,18 +489,20 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
         break;
     case TT_OBJ_MAPPING:
-        if (e->flags & 0x20) {   /* a file-backed named section: the file and our hold (tt_named_section_bundle) */
+        if (e->flags & 0x20u) {   /* a file-backed named section: the file and our hold (tt_named_section_bundle) */
             int data, hold, slot;
             if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) return NULL;   /* (took the fd) */
             o = tt_object_new(TT_OBJ_MAPPING);
             if (!o) { tt_named_section_unhold(hold, slot, NULL); close(hold); close(data); return NULL; }   /* as the object's destroy */
             o->u.mapping.fd = data; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
             o->u.mapping.hold = hold; o->u.mapping.slot = slot; o->u.mapping.held = true;
-            break;
+        } else {
+            o = tt_object_new(TT_OBJ_MAPPING);
+            if (!o) break;
+            o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
         }
-        o = tt_object_new(TT_OBJ_MAPPING);
-        if (!o) break;
-        o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
+        if ((e->flags & 0x40u) && path && *path)
+            tt_object_sd_import(o, path);
         break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER:
         o = tt_shobj_attach(fd);
@@ -645,12 +654,16 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         extern tt_object *tt_iocp_import(void);
         if (fd >= 0) { close(fd); fd = -1; }
         o = tt_iocp_import();
+        if (o && (e->flags & 0x40u) && path && *path)
+            tt_object_sd_import(o, path);
         break;
     }
     case TT_OBJ_CUSTOM:
         if (e->flags == (uint32_t)'J') {
             if (fd >= 0) { close(fd); fd = -1; }
             o = job_import_state(e->a, e->b);
+            if (o && path && *path)
+                tt_object_sd_import(o, path);
         } else if (e->flags == (uint32_t)'K') {
             extern tt_object *tt_token_import_fd(int fd, uint32_t size);
             o = tt_token_import_fd(fd, (uint32_t)e->a);

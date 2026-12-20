@@ -5773,3 +5773,7 @@ src/hid.cpp                    ^wave_1354_arc_imm_apc_final\b
 src/kernel32_p3_ext.cpp        ^wave_1354_arc_imm_apc_final\b
 src/iocp.cpp                   ^wave_1354_arc_imm_apc_final\b
 src/sync.cpp                   ^wave_1354_arc_imm_apc_final\b
+src/security_objects.cpp       ^wave_1361_xproc_section_sd\b
+src/spawn.cpp                  ^wave_1361_xproc_section_sd\b
+src/file_map.cpp               ^wave_1361_xproc_section_sd\b
+src/sync.cpp                   ^wave_1361_xproc_section_sd\b

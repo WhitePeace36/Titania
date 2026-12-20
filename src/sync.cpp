@@ -556,6 +556,27 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = req | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
         return true;
     }
+    auto dup_checked = [&](DWORD (*map_fn)(DWORD), DWORD all_mask) -> bool {
+        DWORD m = map_fn(access);
+        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
+        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : all_mask;
+        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+            DWORD explicit_req = map_fn(access & ~0x02000000u) & ~TT_ACCESS_TRACKED_;
+            DWORD granted_sd = 0;
+            if (!tt_object_access_check(o, explicit_req | 0x02000000u | (access & 0x01000000u), thread_only, &granted_sd))
+                *want = (granted_sd ? (granted_sd | have) : (m & ~TT_ACCESS_TRACKED_)) | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+            else if (!(explicit_req & ~have) && have)
+                *want = have | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
+            else
+                return false;
+            return true;
+        }
+        DWORD req = m & ~TT_ACCESS_TRACKED_;
+        if ((req & ~have) && tt_object_access_check(o, req | (access & 0x01000000u), thread_only, nullptr)) return false;
+        *want = m | (access & 0x01000000u);
+        return true;
+    };
     if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
             extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
@@ -565,10 +586,8 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             else { DWORD r = tt_token_rights(access) | (access & 0x01000000u); *want = r ? r : 0x80000000u; }
             return true;
         }
-        if (o->u.custom.kind == 'J') {
-            *want = (opts & 2) ? granted : (job_rights(access) | (access & 0x01000000u));
-            return true;
-        }
+        if (o->u.custom.kind == 'J')
+            return dup_checked(job_rights, 0x001F003Fu);
         {
             extern bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out); /* ntdll_ktm_syscalls.cpp */
             DWORD mapped = 0;
@@ -668,25 +687,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
                      : o->type == TT_OBJ_MUTEX ? mutex_rights
                      : o->type == TT_OBJ_SEMAPHORE ? sem_rights
                      : o->type == TT_OBJ_TIMER ? timer_rights : iocp_rights;
-        DWORD m = sync_fn(access);
-        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
-        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001FFFFFu;
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
-        if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
-            DWORD explicit_req = sync_fn(access & ~0x02000000u) & ~TT_ACCESS_TRACKED_;
-            DWORD granted_sd = 0;
-            if (!tt_object_access_check(o, explicit_req | 0x02000000u | (access & 0x01000000u), thread_only, &granted_sd))
-                *want = (granted_sd ? (granted_sd | have) : (m & ~TT_ACCESS_TRACKED_)) | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
-            else if (!(explicit_req & ~have) && have)
-                *want = have | (access & 0x01000000u) | TT_ACCESS_TRACKED_;
-            else
-                return false;
-            return true;
-        }
-        DWORD req = m & ~TT_ACCESS_TRACKED_;
-        if ((req & ~have) && tt_object_access_check(o, req | (access & 0x01000000u), thread_only, nullptr)) return false;
-        *want = m | (access & 0x01000000u);
-        return true;
+        return dup_checked(sync_fn, 0x001FFFFFu);
     }
     if (o->type != TT_OBJ_MAPPING) return true;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
