@@ -630,10 +630,25 @@ static void dead_tid_record(DWORD tid, DWORD code)
     pthread_mutex_unlock(&dead_tid_lock);
 }
 
+static constexpr size_t LIVE_TEB_MAX = 4096;
+static struct { uintptr_t teb; tt_thread *t; } live_tebs[LIVE_TEB_MAX];
+static size_t live_teb_hwm;
+
 void tt_thread_list_add(tt_thread *t)
 {
+    uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&tt_threads_lock);
     t->next = tt_threads; tt_threads = t;
+    if (teb) {
+        for (size_t i = 0; i < LIVE_TEB_MAX; i++) {
+            if (!live_tebs[i].teb) {
+                __atomic_store_n(&live_tebs[i].t, t, __ATOMIC_RELAXED);
+                __atomic_store_n(&live_tebs[i].teb, teb, __ATOMIC_RELEASE);
+                if (i + 1 > live_teb_hwm) __atomic_store_n(&live_teb_hwm, i + 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
     pthread_mutex_unlock(&tt_threads_lock);
 }
 
@@ -644,6 +659,7 @@ static tt_thread *ended_threads;   /* tt_threads_lock */
 void tt_process::thread_list_remove(tt_thread *t)
 {
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     dead_tid_record(tid, t->exit_code);
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
@@ -651,6 +667,16 @@ void tt_process::thread_list_remove(tt_thread *t)
         t->next = NULL;
         if (t->handle_obj) { t->next = ended_threads; ended_threads = t; }
         break;
+    }
+    if (teb) {
+        for (size_t i = 0; i < live_teb_hwm; i++) {
+            if (live_tebs[i].teb == teb && live_tebs[i].t == t) {
+                __atomic_store_n(&live_tebs[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        while (live_teb_hwm > 0 && !live_tebs[live_teb_hwm - 1].teb)
+            __atomic_store_n(&live_teb_hwm, live_teb_hwm - 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&tt_threads_lock);
 }
@@ -1012,7 +1038,59 @@ void tt_process_update_wow64_transition(void *fn)
 }
 #endif
 
-/* Foreign host threads (driver/audio threads) that call into PE code get a TEB on demand. */
+/* Foreign host threads (driver/audio threads) that call into PE code get a TEB on demand, and
+ * detach cleanly via a pthread_key destructor when the raw pthread exits so TEB/slots never leak. */
+static pthread_key_t ensure_thread_key;
+static pthread_once_t ensure_thread_key_once = PTHREAD_ONCE_INIT;
+extern void tt_stack_guard_disarm(tt_thread *t);
+extern void tt_loader_unlock_for_thread_exit(void);
+extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
+static void ensure_thread_dtor(void *p)
+{
+    tt_thread *t = (tt_thread *)p;
+    if (!t || t == main_thread || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    t->exit_code = 0;
+    tt_nosuspend = tt_ns_blocked = 0;
+    { extern void tt_fls_thread_free(tt_thread *t); tt_fls_thread_free(t); }
+    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+    { extern void tt_actctx_thread_exit(void); tt_actctx_thread_exit(); }
+    tt_dbg_thread_teardown(t);
+    if (t->dr7) tt_dr_clear(t);
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
+    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
+    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
+    if (t->msgq) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
+    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+    tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
+    thread_list_remove(t);
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+    pthread_sigmask(SIG_BLOCK, &m, NULL);
+    tt_suspend_pending = 0;
+    tt_stack_guard_disarm(t);
+    tt_loader_unlock_for_thread_exit();
+    tt_object *o = t->handle_obj;
+    tt_thread_finished(t);
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
+    if (o) tt_object_release(o);   /* drop creator ref that tt_ensure_thread never handed to a HANDLE */
+    stack_t ss = {}; ss.ss_flags = SS_DISABLE;
+    sigaltstack(&ss, NULL);
+#ifdef __x86_64__
+    prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 0 /* PR_SYS_DISPATCH_OFF */, 0, 0, 0);
+    tt_syscall_stack_init(NULL, NULL);
+    syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
+#else
+    unsigned short zero = 0;
+    __asm__ volatile("movw %0, %%fs" : : "r"(zero));
+#endif
+    bound_thread = NULL;
+    tt_nosuspend_enter();
+    thread_free_memory(t);
+    tt_thread_unref(t);
+    tt_nosuspend_leave();
+}
+static void ensure_thread_key_init(void) { pthread_key_create(&ensure_thread_key, ensure_thread_dtor); }
+
 tt_thread *tt_ensure_thread(void)
 {
     if (tt_thread_has_teb()) return tt_current();
@@ -1020,6 +1098,8 @@ tt_thread *tt_ensure_thread(void)
     extern tt_object *tt_thread_object_new(tt_thread *t);
     t->handle_obj = tt_thread_object_new(t);
     if (!t->handle_obj) { tt_log("out of memory for a thread's object\n"); abort(); }   /* (no failure path: the host thread is already in PE code) */
+    pthread_once(&ensure_thread_key_once, ensure_thread_key_init);
+    pthread_setspecific(ensure_thread_key, t);
     return t;
 }
 
@@ -1294,16 +1374,17 @@ static void thread_init_calls(void *p)
 /* fn(arg) with the stack pointer at sp (16-byte aligned) */
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
 #ifdef __x86_64__
-__asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
+__asm__(".pushsection .text\n.globl tt_call_at_sp\n.hidden tt_call_at_sp\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
         "    pushq %rbp\n    .cfi_def_cfa_offset 16\n    .cfi_offset %rbp, -16\n    movq %rsp, %rbp\n    .cfi_def_cfa_register %rbp\n"
         "    movq %rdx, %rsp\n    movq %rdi, %rax\n    movq %rsi, %rdi\n    call *%rax\n"
         "    movq %rbp, %rsp\n    popq %rbp\n    .cfi_def_cfa %rsp, 8\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
 #else
-__asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
+__asm__(".pushsection .text\n.globl tt_call_at_sp\n.hidden tt_call_at_sp\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    .cfi_startproc\n"
         "    pushl %ebp\n    .cfi_def_cfa_offset 8\n    .cfi_offset %ebp, -8\n    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
         "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n    movl 16(%ebp), %esp\n    subl $12, %esp\n    pushl %ecx\n    call *%eax\n"
         "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
 #endif
+__thread sigjmp_buf *tt_teardown_exit_jmp;
 /* A thread's start routine (and the program's entry point): x86-64 calls it as any call (rsp = 8 mod 16 at its
  * entry, as on Windows). x86 enters it with esp = 4 mod 16, Wine's layout (RtlUserThreadStart aligns to 16 and
  * BaseThreadInitThunk pushes ebp, ebx, its return address twice and the argument; Proton 11's i386 kernel32), not
@@ -1590,7 +1671,9 @@ static void *thread_trampoline(void *p)
                 tt_crt_thread_module_release(t);
 #endif
             }
+            t->exit_jmp = nullptr;
         } else if (jret == 2) {
+            t->exit_jmp = nullptr;
 #ifdef __x86_64__
             guest_entry_host_rsp = 0;
 #endif
@@ -1613,6 +1696,7 @@ static void *thread_trampoline(void *p)
             reap_threads(t);
             return NULL;
         } else {
+            t->exit_jmp = nullptr;
 #ifdef __x86_64__
             guest_entry_host_rsp = 0;
 #endif
@@ -1627,6 +1711,7 @@ static void *thread_trampoline(void *p)
             code = t->exit_code;
         }
     }
+    t->exit_jmp = nullptr;
     if (st == START_KILLED) {
         /* to the program it ended when TerminateThread returned (handle signalled with the exit code, no
          * DLL_THREAD_DETACH); holding no lock, the host thread really ends: a mutex its DllMain code took is
@@ -1634,6 +1719,7 @@ static void *thread_trampoline(void *p)
         /* TerminateThread holds suspend_lock until the exit code is stored: nobody is told that the thread
          * ended (tt_thread_finished signals the handle again) while it still reads STILL_ACTIVE */
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
+        { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
         tt_dbg_thread_teardown(t);
@@ -1658,31 +1744,39 @@ static void *thread_trampoline(void *p)
         return NULL;
     }
     t->exit_code = code;
+    {
+        sigjmp_buf td_jb;
+        tt_teardown_exit_jmp = &td_jb;
+        if (!sigsetjmp(td_jb, 0)) {
 #ifdef __x86_64__
-    /* Run guest-invoking teardown on t->win_stack so TEB stack bounds match RSP for SEH/unwinding. */
-    win_stack_call(t, [](void *p) {
-        tt_thread *th = (tt_thread *)p;
-        drop_live(th, th->exit_code);
-        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-        { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
-    });
+            /* Run guest-invoking teardown (including last-thread DLL_PROCESS_DETACH in drop_live)
+             * on t->win_stack so TEB stack bounds match RSP for SEH/unwinding. */
+            win_stack_call(t, [](void *p) {
+                tt_thread *th = (tt_thread *)p;
+                drop_live(th, th->exit_code);
+                { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+                { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
+            });
 #else
-    drop_live(t, code);
-    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-    { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+            drop_live(t, code);
+            { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+            { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
 #endif
-    if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
+            if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
+#ifdef __x86_64__
+            win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); });
+#else
+            { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
+#endif
+        }
+        tt_teardown_exit_jmp = nullptr;
+    }
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
-#ifdef __x86_64__
-    win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); });
-#else
-    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
-#endif
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
@@ -1716,6 +1810,7 @@ static void *thread_trampoline(void *p)
 struct off_stack_park_arg {
     tt_thread *t;
     tt_fiber_park *park;
+    thread_exit_frame *ef;
     bool killed;
 };
 
@@ -1727,12 +1822,14 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     if (!a.killed && __atomic_load_n(&a.t->susp_count, __ATOMIC_SEQ_CST) > 0)
         tt_futex_wake(&a.t->susp_ack, INT32_MAX);
     tt_fiber_park_wait_and_release(a.park);
-    if (a.t->exit_jmp) tt_real_siglongjmp(((thread_exit_frame *)a.t->exit_jmp)->jb, 2);
+    if (a.ef) tt_real_siglongjmp(a.ef->jb, 2);
     for (;;) pause();
 }
 
-extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park)
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
 {
+    thread_exit_frame *ef = (thread_exit_frame *)exit_jmp;
+    t->exit_jmp = nullptr;
     tt_loader_unlock_for_thread_exit();
     extern void tt_syscall_pc_set(uintptr_t pc);
     tt_syscall_pc_set(0);
@@ -1745,6 +1842,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
     bool killed = (st == START_KILLED);
     if (killed) {
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
+        { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
         tt_dbg_thread_teardown(t);
@@ -1752,16 +1850,21 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
     } else {
         t->exit_code = code;
         drop_live(t, code);
-        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-        { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
-        if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+        sigjmp_buf td_jb;
+        tt_teardown_exit_jmp = &td_jb;
+        if (!sigsetjmp(td_jb, 0)) {
+            { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+            { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+            if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+            { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
+        }
+        tt_teardown_exit_jmp = nullptr;
         tt_dbg_thread_teardown(t);
         if (t->dr7) tt_dr_clear(t);
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
         { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
-        { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
         thread_list_remove(t);
     }
@@ -1772,16 +1875,17 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
     constexpr size_t SCRATCH_SZ = 32768;
     void *scratch = malloc(SCRATCH_SZ);
     if (scratch) {
-        if (t->exit_jmp) ((thread_exit_frame *)t->exit_jmp)->off_stack_buf = scratch;
+        if (ef) ef->off_stack_buf = scratch;
         auto *arg = (off_stack_park_arg *)(((uintptr_t)scratch + SCRATCH_SZ - sizeof(off_stack_park_arg)) & ~(uintptr_t)15);
         arg->t = t;
         arg->park = park;
+        arg->ef = ef;
         arg->killed = killed;
         uintptr_t sp = ((uintptr_t)arg - 16) & ~(uintptr_t)15;
         tt_call_at_sp((void (*)(void *))off_stack_finish_and_park, arg, sp);
         __builtin_unreachable();
     }
-    off_stack_park_arg fallback = { t, park, killed };
+    off_stack_park_arg fallback = { t, park, ef, killed };
     off_stack_finish_and_park(&fallback);
 }
 
@@ -2925,26 +3029,30 @@ static WINAPI NTSTATUS tt_NtSetTimerResolution(ULONG want, BOOLEAN set, ULONG *c
 TT_EXPORTS("ntdll", ntdll_misc, TT_X(RtlUserThreadStart), TT_X(RtlDllShutdownInProgress), TT_X(NtQueryTimerResolution), TT_X(NtSetTimerResolution))
 
 /* TITANIA_DEBUG: catch unmaps (from Titania code: libc's internal ones are not interposed) that
- * would take a live thread's TEB with them */
+ * would take a live thread's TEB with them (lock-free atomic scan: safe in signal/munmap paths) */
 extern "C" int munmap(void *addr, size_t len)
 {
-    if (tt_debug) {
-        uint8_t *a = (uint8_t *)addr, *e = a + len;
-        if (pthread_mutex_trylock(&tt_threads_lock) == 0) {
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-                if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && teb && teb < e && teb + TEB_SIZE > a) {
-                    pthread_mutex_unlock(&tt_threads_lock);
-                    void *c0 = __builtin_return_address(0);
-                    Dl_info di = {};
-                    dladdr(c0, &di);
-                    tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len, (int)t->tid, c0,
-                           di.dli_sname ? di.dli_sname : "titania", (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
-                    errno = EINVAL;
-                    return -1;
-                }
+    if (__builtin_expect(tt_debug && len, 0)) {
+        uintptr_t a = (uintptr_t)addr;
+        uintptr_t e = (len > ~(uintptr_t)0 - a) ? ~(uintptr_t)0 : a + len;
+        size_t hwm = __atomic_load_n(&live_teb_hwm, __ATOMIC_ACQUIRE);
+        if (hwm > LIVE_TEB_MAX) hwm = LIVE_TEB_MAX;
+        for (size_t i = 0; i < hwm; i++) {
+            uintptr_t teb = __atomic_load_n(&live_tebs[i].teb, __ATOMIC_ACQUIRE);
+            if (!teb || teb >= e || teb + TEB_SIZE <= a) continue;
+            tt_thread *t = __atomic_load_n(&live_tebs[i].t, __ATOMIC_RELAXED);
+            if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) == (uint8_t *)teb) {
+                void *c0 = __builtin_return_address(0);
+                Dl_info di = {};
+                dladdr(c0, &di);
+                tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len,
+                       (int)__atomic_load_n(&t->tid, __ATOMIC_RELAXED), c0,
+                       di.dli_sname ? di.dli_sname : "titania",
+                       (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
+                errno = EINVAL;
+                return -1;
             }
-            pthread_mutex_unlock(&tt_threads_lock);
         }
     }
     return (int)syscall(SYS_munmap, addr, len);

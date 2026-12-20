@@ -489,9 +489,11 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     pe_unload_info pe = has_view ? read_pe_unload_info(m->base, vsize) : pe_unload_info{};
     record_unload(m, pe);
     drop_refs_to(m);
-    std::vector<tt_module *> deps, held;   /* not the unit's members: they are going too, possibly freed already */
+    struct dep_ref { tt_module *m; void *base; };
+    std::vector<dep_ref> deps;
+    std::vector<tt_module *> held;   /* not the unit's members: they are going too, possibly freed already */
     module_refs(m, held);
-    for (tt_module *d : held) if (std::find(unit.begin(), unit.end(), d) == unit.end()) deps.push_back(d);
+    for (tt_module *d : held) if (std::find(unit.begin(), unit.end(), d) == unit.end()) deps.push_back({ d, d->base });
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
@@ -515,7 +517,10 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     }
     tt_module c = *m;   /* the struct goes now; the rest works on a copy */
     module_free(m);
-    for (tt_module *dep : deps) release_and_collect(dep);
+    for (const dep_ref &dep : deps) {
+        if (tt::find_module_by_addr_locked(dep.base) == dep.m)
+            release_and_collect(dep.m);
+    }
     free(c.import_deps);
     free(c.fwd_deps);
     /* Match Windows LdrUnloadDll -> NtUnmapViewOfSection(NtCurrentProcess(), DllBase): unmap whatever
@@ -603,7 +608,17 @@ unsigned tt_loader::module_releases;
 void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0)
 {
     bool collect = module_releases != rel0;
-    for (tt_module *m : snap) collect ? release_and_collect(m) : release_module(m);
+    if (!collect) {
+        for (tt_module *m : snap) release_module(m);
+        return;
+    }
+    std::vector<void *> bases;
+    bases.reserve(snap.size());
+    for (tt_module *m : snap) bases.push_back(m->base);
+    for (size_t i = 0; i < snap.size(); i++) {
+        if (tt::find_module_by_addr_locked(bases[i]) == snap[i])
+            release_and_collect(snap[i]);
+    }
 }
 void tt_loader::release_module(tt_module *m)
 {

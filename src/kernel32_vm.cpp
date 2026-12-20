@@ -1,5 +1,6 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "seh_diag.h"
 #include "util/pe_view.h"
 #include "util/endian.h"
 #include "module_lookup.h"
@@ -447,12 +448,12 @@ template <typename T> static inline T rget(const T &f) { return __atomic_load_n(
 template <typename T> static inline void rput(T &f, T v) { __atomic_store_n(&f, v, __ATOMIC_RELAXED); }
 static inline region rload(const region &s)
 {
-    return { rget(s.base), rget(s.alloc_base), rget(s.size), rget(s.prot), rget(s.type), rget(s.alloc_prot), rget(s.state), rget(s.flags) };
+    return { rget(s.base), rget(s.alloc_base), rget(s.size), rget(s.prot), rget(s.type), rget(s.alloc_prot), rget(s.state), rget(s.flags), rget(s.awe_gen) };
 }
 static inline void rstore(region &d, const region &s)
 {
     rput(d.base, s.base); rput(d.alloc_base, s.alloc_base); rput(d.size, s.size); rput(d.prot, s.prot);
-    rput(d.type, s.type); rput(d.alloc_prot, s.alloc_prot); rput(d.state, s.state); rput(d.flags, s.flags);
+    rput(d.type, s.type); rput(d.alloc_prot, s.alloc_prot); rput(d.state, s.state); rput(d.flags, s.flags); rput(d.awe_gen, s.awe_gen);
 }
 static inline void region_node_free(region_node *n)
 {
@@ -1220,7 +1221,7 @@ static bool cow_fault_locked(void *addr)
         int prot = win_to_prot(np);
         void *tmp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (tmp == MAP_FAILED) return false;
-        memcpy(tmp, page, 4096);
+        if (!tt_seh_safe_read((uintptr_t)page, tmp, 4096)) { munmap(tmp, 4096); return false; }
         if (prot != (PROT_READ | PROT_WRITE) && mprotect(tmp, 4096, prot) != 0) { munmap(tmp, 4096); return false; }
         if (mremap(tmp, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, page) != page) { munmap(tmp, 4096); return false; }
     }
@@ -1393,32 +1394,42 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
     }
 }
 /* Active file-backed view tracking for tt_vm_file_is_mapped (O(1) fast path, zero /proc/self/maps scan
- * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock). */
+ * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock).
+ * Backed by vm_table_grow() mmap arrays so adding views under mem_lock never calls malloc/new. */
 struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; };
 struct vm_mapped_file_ref { dev_t dev; ino_t ino; uint32_t refs; bool approx_dev; };
+static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz);
 static pthread_mutex_t mapped_files_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<vm_mapped_view> vm_mapped_views;
-static std::vector<vm_mapped_file_ref> vm_mapped_refs;
+static vm_mapped_view *vm_mapped_views;
+static size_t vm_mapped_views_n, vm_mapped_views_cap;
+static vm_mapped_file_ref *vm_mapped_refs;
+static size_t vm_mapped_refs_n, vm_mapped_refs_cap;
 static size_t vm_mapped_unresolved;
 static uint64_t vm_mapped_next_gen;
 
 static void vm_mapped_ref_inc_locked(dev_t dev, ino_t ino, bool approx_dev = false)
 {
     if (!ino) return;
-    for (auto &r : vm_mapped_refs) {
+    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
+        auto &r = vm_mapped_refs[i];
         if (r.dev == dev && r.ino == ino && r.approx_dev == approx_dev) { r.refs++; return; }
     }
-    vm_mapped_refs.push_back({ dev, ino, 1, approx_dev });
+    if (vm_mapped_refs_n == vm_mapped_refs_cap) {
+        size_t ncap = vm_mapped_refs_cap ? vm_mapped_refs_cap * 2 : 64;
+        void *nv = vm_table_grow(vm_mapped_refs, vm_mapped_refs_cap, ncap, sizeof(vm_mapped_file_ref));
+        if (!nv) return;
+        vm_mapped_refs = (vm_mapped_file_ref *)nv;
+        vm_mapped_refs_cap = ncap;
+    }
+    vm_mapped_refs[vm_mapped_refs_n++] = { dev, ino, 1, approx_dev };
 }
 static void vm_mapped_ref_dec_locked(dev_t dev, ino_t ino, bool approx_dev = false)
 {
     if (!ino) return;
-    for (size_t i = 0; i < vm_mapped_refs.size(); i++) {
+    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
         if (vm_mapped_refs[i].dev == dev && vm_mapped_refs[i].ino == ino && vm_mapped_refs[i].approx_dev == approx_dev) {
-            if (--vm_mapped_refs[i].refs == 0) {
-                vm_mapped_refs[i] = vm_mapped_refs.back();
-                vm_mapped_refs.pop_back();
-            }
+            if (--vm_mapped_refs[i].refs == 0)
+                vm_mapped_refs[i] = vm_mapped_refs[--vm_mapped_refs_n];
             return;
         }
     }
@@ -1427,38 +1438,51 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
 {
     if (!alloc_base || !ino) return;
     tt::ScopedLock l(mapped_files_lock);
-    for (auto &v : vm_mapped_views) {
-        if (v.base == (uint8_t *)alloc_base) {
-            if (size > v.size) v.size = size;
+    for (size_t i = 0; i < vm_mapped_views_n; i++) {
+        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
+            if (size > vm_mapped_views[i].size) vm_mapped_views[i].size = size;
             return;
         }
     }
-    vm_mapped_views.push_back({ (uint8_t *)alloc_base, size, dev, ino, ++vm_mapped_next_gen, true, false });
+    if (vm_mapped_views_n == vm_mapped_views_cap) {
+        size_t ncap = vm_mapped_views_cap ? vm_mapped_views_cap * 2 : 64;
+        void *nv = vm_table_grow(vm_mapped_views, vm_mapped_views_cap, ncap, sizeof(vm_mapped_view));
+        if (!nv) return;
+        vm_mapped_views = (vm_mapped_view *)nv;
+        vm_mapped_views_cap = ncap;
+    }
+    vm_mapped_views[vm_mapped_views_n++] = { (uint8_t *)alloc_base, size, dev, ino, ++vm_mapped_next_gen, true, false };
     vm_mapped_ref_inc_locked(dev, ino, false);
 }
 static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
 {
     if (!alloc_base || !size) return;
     tt::ScopedLock l(mapped_files_lock);
-    for (auto &v : vm_mapped_views) {
-        if (v.base == (uint8_t *)alloc_base) {
-            if (size > v.size) v.size = size;
+    for (size_t i = 0; i < vm_mapped_views_n; i++) {
+        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
+            if (size > vm_mapped_views[i].size) vm_mapped_views[i].size = size;
             return;
         }
     }
-    vm_mapped_views.push_back({ (uint8_t *)alloc_base, size, 0, 0, ++vm_mapped_next_gen, false, false });
+    if (vm_mapped_views_n == vm_mapped_views_cap) {
+        size_t ncap = vm_mapped_views_cap ? vm_mapped_views_cap * 2 : 64;
+        void *nv = vm_table_grow(vm_mapped_views, vm_mapped_views_cap, ncap, sizeof(vm_mapped_view));
+        if (!nv) return;
+        vm_mapped_views = (vm_mapped_view *)nv;
+        vm_mapped_views_cap = ncap;
+    }
+    vm_mapped_views[vm_mapped_views_n++] = { (uint8_t *)alloc_base, size, 0, 0, ++vm_mapped_next_gen, false, false };
     vm_mapped_unresolved++;
 }
 static void vm_mapped_view_remove(void *alloc_base)
 {
     if (!alloc_base) return;
     tt::ScopedLock l(mapped_files_lock);
-    for (size_t i = 0; i < vm_mapped_views.size(); i++) {
+    for (size_t i = 0; i < vm_mapped_views_n; i++) {
         if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
             if (vm_mapped_views[i].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[i].dev, vm_mapped_views[i].ino, vm_mapped_views[i].approx_dev);
             else if (vm_mapped_unresolved) vm_mapped_unresolved--;
-            vm_mapped_views[i] = vm_mapped_views.back();
-            vm_mapped_views.pop_back();
+            vm_mapped_views[i] = vm_mapped_views[--vm_mapped_views_n];
             return;
         }
     }
@@ -2376,7 +2400,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             return NULL;
         }
         uint8_t rflags = (type & 0x400000) ? 2 : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4 : 0;   /* 2: AWE, 4: placeholder */
-        uint64_t agen = (rflags & 2) ? g_awe_region_gen++ : 0;
+        uint64_t agen = (rflags & 2) ? __atomic_fetch_add(&g_awe_region_gen, 1, __ATOMIC_RELAXED) : 0;
         region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags, agen });
     }
     return res;
@@ -2465,10 +2489,11 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
     std::vector<pending_view> pending;
     {
         tt::ScopedLock l(mapped_files_lock);
-        if (vm_mapped_views.empty()) return false;
+        if (!vm_mapped_views_n) return false;
         if (vm_mapped_unresolved > 0) {
             pending.reserve(vm_mapped_unresolved);
-            for (const auto &v : vm_mapped_views) {
+            for (size_t i = 0; i < vm_mapped_views_n; i++) {
+                const auto &v = vm_mapped_views[i];
                 if (!v.resolved) pending.push_back({ v.base, v.size, 0, 0, v.gen, false, false });
             }
         }
@@ -2518,7 +2543,8 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
             fclose(f);
             tt::ScopedLock l(mapped_files_lock);
             for (const auto &p : pending) {
-                for (auto &v : vm_mapped_views) {
+                for (size_t i = 0; i < vm_mapped_views_n; i++) {
+                    auto &v = vm_mapped_views[i];
                     if (v.gen == p.gen && !v.resolved) {
                         v.resolved = true;
                         if (vm_mapped_unresolved) vm_mapped_unresolved--;
@@ -2532,14 +2558,16 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                     }
                 }
             }
-            for (const auto &r : vm_mapped_refs) {
+            for (size_t i = 0; i < vm_mapped_refs_n; i++) {
+                const auto &r = vm_mapped_refs[i];
                 if (r.refs > 0 && r.ino == ino && (r.dev == dev || (r.approx_dev && major(dev) == 0))) return true;
             }
             return false;
         }
     }
     tt::ScopedLock l(mapped_files_lock);
-    for (const auto &r : vm_mapped_refs) {
+    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
+        const auto &r = vm_mapped_refs[i];
         if (r.refs > 0 && r.ino == ino && (r.dev == dev || (r.approx_dev && major(dev) == 0))) return true;
     }
     return false;
@@ -2951,7 +2979,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         for (region_node *k = first; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
-            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = n->r.awe_gen; }
+            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
             if (__builtin_expect(tt_debug > 1, 0)) {
                 vf_tr_kind = 1; vf_tr_ab = ab; vf_tr_total = total;
                 vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
@@ -2968,7 +2996,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
             if (!range_in_allocation(n, a_pg, sz, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
             if (a_pg == ab && sz == total) {
-                if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = n->r.awe_gen; }
+                if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
@@ -3059,7 +3087,7 @@ static bool vm_awe_validate_range_locked(const void *addr, size_t size, uint64_t
     region_node *n = region_find(addr);
     bool ok = n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
               range_in_allocation(n, (uint8_t *)addr, size, false);
-    if (ok && gen_out) *gen_out = n->r.awe_gen;
+    if (ok && gen_out) *gen_out = rget(n->r.awe_gen);
     return ok;
 }
 bool tt_vm_awe_validate_range(const void *addr, size_t size)
@@ -3845,7 +3873,12 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                     return true;
                 };
 #endif
-                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget, int max_depth) {
+#ifdef __x86_64__
+                uintptr_t mm_lo = (tt_main_module && tt_main_module->base && tt_main_module->size) ? (uintptr_t)tt_main_module->base : 0;
+                uintptr_t mm_hi = mm_lo ? mm_lo + tt_main_module->size : 0;
+                uintptr_t bo4_test_g = 0;
+#endif
+                auto run_bfs = [&](const char *tag, uintptr_t root_pc, int root_hops, int budget, int max_depth, uintptr_t *cap_test_g = nullptr) {
                     uintptr_t visited[256];
                     int nvis = 0;
                     int used_hops = 0;
@@ -3899,8 +3932,18 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                                     stop_kind = VP_DEC_UNK;
                                     break;
                                 }
+                                const uint8_t *ib = blk + pos;
                                 pos += ilen;
                                 uintptr_t fall = (UINTPTR_MAX - cur >= pos) ? cur + pos : 0;
+#ifdef __x86_64__
+                                if (cap_test_g && !*cap_test_g && mm_lo && ilen == 7u &&
+                                    (ib[0] == 0x48u || ib[0] == 0x4Cu) && ib[1] == 0x85u && (ib[2] & 0xC7u) == 0x05u && fall) {
+                                    uintptr_t g = fall + (uintptr_t)(intptr_t)(int32_t)tt_rd32_le(ib + 3);
+                                    if (g >= mm_lo && g < mm_hi) *cap_test_g = g;
+                                }
+#else
+                                (void)ib;
+#endif
 #ifdef __x86_64__
                                 if (d.has_rip && nrip < 4 && fall) {
                                     uintptr_t raddr = fall + (uintptr_t)(intptr_t)d.rip_disp;
@@ -4004,8 +4047,68 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
                 for (int s = 0; s < ndist; s++) {
                     char tag[32];
                     snprintf(tag, sizeof tag, "vp sleep-chain[%d]", s);
+#ifdef __x86_64__
+                    run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 24, s == 0 ? 96 : 48, s == 0 ? 6 : 5, s == 0 ? &bo4_test_g : nullptr);
+#else
                     run_bfs(tag, (uintptr_t)distinct[s], s == 0 ? 32 : 24, s == 0 ? 96 : 48, s == 0 ? 6 : 5);
+#endif
                 }
+#ifdef __x86_64__
+                static uintptr_t bo4_last_g;
+                if (bo4_test_g && mm_lo && __atomic_exchange_n(&bo4_last_g, bo4_test_g, __ATOMIC_ACQ_REL) != bo4_test_g) {
+                    uintptr_t sites[64];
+                    int nsites = 0;
+                    if (uint8_t *cbuf = (uint8_t *)malloc(65536u + 8u)) {
+                        for (uintptr_t a = mm_lo; a < mm_hi && nsites < 64; ) {
+                            MEMORY_BASIC_INFORMATION mbi = {};
+                            DWORD err = 0;
+                            if (!tt_virtual_query((const void *)a, &mbi, sizeof mbi, &err) || !mbi.RegionSize) break;
+                            uintptr_t rend = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                            if (rend <= a) break;
+                            if (rend > mm_hi) rend = mm_hi;
+                            if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x101u)) {
+                                for (uintptr_t p = a; p < rend && nsites < 64; ) {
+                                    size_t n = (rend - p > 65536u) ? 65536u : (size_t)(rend - p);
+                                    size_t extra = (rend - p > n) ? ((rend - p - n < 6u) ? (size_t)(rend - p - n) : 6u) : 0u;
+                                    struct iovec lv = { cbuf, n + extra }, rv = { (void *)p, n + extra };
+                                    ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+                                    if (got >= 7) {
+                                        size_t lim = (size_t)got - 6u;
+                                        if (lim > n) lim = n;
+                                        for (size_t i = 0; i < lim && nsites < 64; i++) {
+                                            if ((cbuf[i] == 0x48u || cbuf[i] == 0x4Cu) &&
+                                                (cbuf[i + 1] == 0x8Bu || cbuf[i + 1] == 0x89u || cbuf[i + 1] == 0x8Du ||
+                                                 cbuf[i + 1] == 0x09u || cbuf[i + 1] == 0x0Bu || cbuf[i + 1] == 0x31u || cbuf[i + 1] == 0x33u) &&
+                                                (cbuf[i + 2] & 0xC7u) == 0x05u) {
+                                                uintptr_t site = p + i;
+                                                if ((site + 7u) + (uintptr_t)(intptr_t)(int32_t)tt_rd32_le(cbuf + i + 3) == bo4_test_g)
+                                                    sites[nsites++] = site;
+                                            }
+                                        }
+                                    }
+                                    p += n;
+                                }
+                            }
+                            a = rend;
+                        }
+                        free(cbuf);
+                    }
+                    tt_log("  vp sleep-g-scan G=0x%lx (RVA +0x%lx): %d loads in main\n",
+                           (unsigned long)bo4_test_g, (unsigned long)(bo4_test_g - mm_lo), nsites);
+                    for (int idx = 0; idx < nsites; idx++) {
+                        unsigned char pre[64];
+                        uintptr_t pbase = 0;
+                        size_t pg = read_code_window(sites[idx], 64u, 0u, pre, sizeof pre, &pbase);
+                        char lhex[sizeof pre * 2 + 1], ltag[40];
+                        for (size_t k = 0; k < pg; k++) { lhex[k * 2] = hx[pre[k] >> 4]; lhex[k * 2 + 1] = hx[pre[k] & 0xF]; }
+                        lhex[pg * 2] = '\0';
+                        tt_log("  vp sleep-g-load[%d] RVA +0x%lx (0x%lx) [-0x%zx..+0]: %s\n",
+                               idx, (unsigned long)(sites[idx] - mm_lo), (unsigned long)sites[idx], pg, lhex);
+                        snprintf(ltag, sizeof ltag, "vp sleep-g-load[%d]", idx);
+                        run_bfs(ltag, sites[idx], 8, 24, 3);
+                    }
+                }
+#endif
                 if (have_enumwin)
                     run_bfs("vp enumwin-chain", (uintptr_t)enumwin_pc, 48, 160, 8);
             }

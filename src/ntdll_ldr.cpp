@@ -66,7 +66,7 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
     HMODULE out;
     return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
-namespace tt_loader { void *module_base_by_addr(const void *addr); void release_module(tt_module *m); void release_and_collect(tt_module *m); extern unsigned module_releases; }   /* loader.cpp, loader_api.cpp */
+namespace tt_loader { void *module_base_by_addr(const void *addr); void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0); extern unsigned module_releases; }   /* loader.cpp, loader_api.cpp */
 static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
     NTSTATUS pst = 0;
@@ -110,8 +110,10 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     BOOLEAN stop = FALSE;
     unsigned rel0 = tt_loader::module_releases;
     for (const enum_item &it : all) { tt::AppCall app; cb(it.entry, ctx, &stop); if (stop) break; }
-    bool collect = tt_loader::module_releases != rel0;   /* cb gave a reference back: our refs may be all that holds a cycle */
-    for (const enum_item &it : all) if (it.mod) collect ? tt_loader::release_and_collect(it.mod) : tt_loader::release_module(it.mod);
+    std::vector<tt_module *> snap;
+    snap.reserve(all.size());
+    for (const enum_item &it : all) if (it.mod) snap.push_back(it.mod);
+    tt_loader::release_snapshot(snap, rel0);
     return ST_SUCCESS;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */

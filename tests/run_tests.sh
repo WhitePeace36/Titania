@@ -2985,6 +2985,22 @@ run "wave_1349_reg_pipe_net_dshow (Wave 1349: REG1-2 pipe_conn/FIFO/Ex, REG3-1 S
 run "wave_1348_core_handles_iocp_siblings (Wave 1348: BDO/CEF 0x12019f ValidAccessMask + DuplicateHandle/Open* parity, xproc file/job/AFD, wait_multi/MWMO_WAITALL/FLS/IOCP/mailslot/HID/scatter-gather, DDraw lock-inversion + Win32u/IMM recycled handle cleanup)" "WAVE_1348_CORE_HANDLES_IOCP_SIBLINGS OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I ../../tests/fake_hid.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE HID READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.1; i=$((i+1)); done; WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT="$D" ../titania wave_1348_core_handles_iocp_siblings.exe --hid; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 run "wave_1351_media_tls_p5_siblings (Wave 1351: Pass-5 Media/ACM/MF/MSVFW + Schannel QueryContextAttributes + ComCtl32 IPAddr/DTP lifetime)" "WAVE_1351_MEDIA_TLS_P5_SIBLINGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1351_media_tls_p5_siblings.exe
 run "wave_1351_media_tls_p5_siblings no-ffmpeg (Wave 1351: MP3 ACM + MPEG DirectShow clean fail under TITANIA_FFMPEG=0)" "WAVE_1351_MEDIA_TLS_P5_SIBLINGS_NOFFMPEG OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_FFMPEG=0 TITANIA_STRICT=1 ../titania wave_1351_media_tls_p5_siblings.exe --no-ffmpeg
+run "wave_1350_core_pass5c_siblings (Wave 1350: Pass-5C signal/stack/fiber/VM/loader + remaining core siblings + BO4 cold-path diag)" "WAVE_1350_CORE_PASS5C_SIBLINGS OK" sh -c '
+    rm -f w1350_0_$$.log w1350_1_$$.log
+    ok=1
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1350_0_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1350_core_pass5c_siblings.exe 2>/dev/null | tr -d "\015")
+    echo "$o0" | grep -q "^WAVE_1350_CORE_PASS5C_SIBLINGS OK$" || ok=0
+    [ ! -s w1350_0_$$.log ] || ok=0
+    env TITANIA_LOADER_POISON=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1350_core_pass5c_siblings.exe --loader-uaf >/dev/null 2>&1 || ok=0
+    env TITANIA_DEBUG=1 TITANIA_LOG=w1350_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1350_core_pass5c_siblings.exe --debug-bo4 >/dev/null 2>&1 || ok=0
+    if file ../titania | grep -q "64-bit"; then
+        grep -q "  vp sleep-g-scan G=0x" w1350_1_$$.log || ok=0
+        grep -q "  vp sleep-g-load\[0\] RVA +0x" w1350_1_$$.log || ok=0
+        grep -q "  vp sleep-g-load\[1\] RVA +0x" w1350_1_$$.log || ok=0
+    fi
+    if [ "$ok" = 1 ]; then echo "WAVE_1350_CORE_PASS5C_SIBLINGS OK"; else echo "o0=$o0"; cat w1350_0_$$.log w1350_1_$$.log 2>/dev/null; fi
+    rm -f w1350_0_$$.log w1350_1_$$.log
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

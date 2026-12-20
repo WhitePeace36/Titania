@@ -5727,3 +5727,14 @@ src/mftransform.cpp       ^wave_1351_media_tls_p5_siblings\b
 src/msvfw32.cpp           ^wave_1351_media_tls_p5_siblings\b
 src/schannel.cpp          ^wave_1351_media_tls_p5_siblings\b
 src/comctl32.cpp          ^wave_1351_media_tls_p5_siblings\b
+# wave_1350: Pass-5C signal/stack/fiber/VM/loader + remaining core siblings + BO4 cold-path diag
+tests/wave_1350_core_pass5c_siblings.c ^wave_1350_core_pass5c_siblings\b
+src/writewatch.cpp        ^wave_1350_core_pass5c_siblings\b
+src/fiber.cpp             ^wave_1350_core_pass5c_siblings\b
+src/process_suspend.cpp   ^wave_1350_core_pass5c_siblings\b
+src/process.cpp           ^wave_1350_core_pass5c_siblings\b
+src/kernel32_vm.cpp       ^wave_1350_core_pass5c_siblings\b
+src/seh.cpp               ^wave_1350_core_pass5c_siblings\b
+src/seh32.cpp             ^wave_1350_core_pass5c_siblings\b
+src/loader_api.cpp        ^wave_1350_core_pass5c_siblings\b
+src/ntdll_ldr.cpp         ^wave_1350_core_pass5c_siblings\b

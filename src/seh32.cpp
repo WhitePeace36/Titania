@@ -1998,7 +1998,7 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
 {
     ULONG skip = flags >> 8;
     if (!ctxp || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
-    ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+    ULONG_PTR lo = (ULONG_PTR)stack_low(), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     ULONG_PTR *r = (ULONG_PTR *)ctxp;
     ULONG_PTR ebp = r[0], pc = r[1];
     ULONG got = 0;

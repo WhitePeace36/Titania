@@ -1312,7 +1312,11 @@ static void pe_arm(tt_thread *t, void *uc)
     pe_rec *r;
     if (t->susp_pe_resv) { r = &tab[t->susp_pe_resv - 1]; gen = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE); t->susp_pe_resv = 0; }
     else r = pe_rec_claim(t, slot, UC_SP(uc), &gen);
-    if (!r) { tt_log("SetThreadContext: more than %d pending at returns to the program, this one is dropped\n", (int)PE_RECS); return; }
+    if (!r) {
+        static const char msg[] = "SetThreadContext: pending return table full, dropping context change\n";
+        susp_fatal_log(msg, sizeof msg - 1);
+        return;
+    }
     r->slot = slot; r->ra = t->susp_pe_ra;
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
@@ -1344,7 +1348,8 @@ extern "C" bool tt_pe_ret_apply(void *uc)
         /* after a "ret N": the nearest below sp on this stack that still holds the trampoline */
         if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF || (best >= 0 && s < (uintptr_t)tab[best].slot)) continue;
 #endif
-        uintptr_t held = *(const uintptr_t *)s;   /* (a stack overflow raised at this return took the slot: kernel32.cpp) */
+        size_t held = 0;
+        if (!tt_peek_word((const size_t *)s, &held)) continue;   /* (a stack overflow raised at this return took the slot: kernel32.cpp) */
         if (held != (uintptr_t)tt_pe_ret_tramp && (!held || held != tt_stack_overflow_magic())) continue;
         best = i; bv = v;
     }
@@ -1476,17 +1481,27 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
         tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(UC_PC(ucv), (uintptr_t)term_deferred_entry); }
+        uintptr_t safe_top = 0;
 #ifdef __x86_64__
-        uintptr_t sp = (UC_SP(ucv) - 128) & ~(uintptr_t)15;   /* skip SysV red zone, 16-byte align */
-        sp -= 8;
-        *(uintptr_t *)sp = 0;
+        uintptr_t slo = 0, stop = 0;
+        if (tt_syscall_stack_bounds(&slo, &stop) && stop - slo >= 0x8000u)
+            safe_top = stop;
+#endif
+        if (!safe_top) {
+            void *stk = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (stk != MAP_FAILED) { tt_vm_hide_range(stk, 32768); safe_top = (uintptr_t)stk + 32768u; }
+        }
+#ifdef __x86_64__
+        uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 8u) : (((UC_SP(ucv) - 128u) & ~(uintptr_t)15u) - 8u);
+        if (safe_top) *(uintptr_t *)sp = 0;
+        else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
         uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)term_deferred_entry;
         tt_ucontext_force_cs64(ucv);
 #else
-        uintptr_t sp = (UC_SP(ucv) - 16) & ~(uintptr_t)15;
-        sp -= 4;
-        *(uintptr_t *)sp = 0;
+        uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 4u) : (((UC_SP(ucv) - 16u) & ~(uintptr_t)15u) - 4u);
+        if (safe_top) *(uintptr_t *)sp = 0;
+        else if (tt_touch_write_byte((void *)sp) && tt_touch_write_byte((char *)sp + sizeof(uintptr_t) - 1)) *(uintptr_t *)sp = 0;
         uc->uc_mcontext.gregs[REG_ESP] = (greg_t)sp;
         uc->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)term_deferred_entry;
 #endif
@@ -2311,29 +2326,77 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
 
 struct tt_fiber_park;
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
+extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
+extern __thread sigjmp_buf *tt_teardown_exit_jmp;
+struct main_exit_park_arg { tt_thread *t; DWORD code; };
+static void __attribute__((noreturn)) main_thread_finish_and_park(void *p)
+{
+    main_exit_park_arg a = *(main_exit_park_arg *)p;
+    tt_fiber_thread_exiting(a.t, (uintptr_t)__builtin_frame_address(0));
+    thread_list_remove(a.t);
+    tt_thread_finished(a.t);
+    tt_spawn_main_ended(a.code);   /* the parent's handle of it */
+    for (;;) pause();   /* main() joins this pthread: it never returns */
+}
 /* The main thread may end before the others (Windows): it detaches like any thread and stays parked;
  * the process ends with the last thread */
 static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
 {
+    t->exit_code = code;
     drop_live(t, code);
-    { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
-    if (tt_dbg_on) tt_dbg_thread_exit(t, code);
-    tt_dbg_thread_teardown(t);
-    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
-    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
-    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
-    tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
-    thread_list_remove(t);
-    tt_thread_finished(t);
-    tt_spawn_main_ended(code);   /* the parent's handle of it */
-    for (;;) pause();   /* main() joins this pthread: it never returns */
+    sigjmp_buf td_jb;
+    tt_teardown_exit_jmp = &td_jb;
+    if (!sigsetjmp(td_jb, 0)) {
+        { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+        if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);
+        tt_dbg_thread_teardown(t);
+        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
+        { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
+        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
+    } else {
+        tt_dbg_thread_teardown(t);
+        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
+        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+    }
+    tt_teardown_exit_jmp = nullptr;
+    DWORD ec = t->exit_code;
+    /* If exiting while executing on a CreateFiber (or foreign) stack, pivot onto a dedicated scratch
+     * stack before tt_fiber_thread_exiting / tt_thread_finished / pause() so unmapping that fiber stack
+     * cannot pull the rug out from under main_thread. */
+    uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
+    bool off_orig_stack = true;
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void *lo = nullptr; size_t sz = 0;
+        if (pthread_attr_getstack(&a, &lo, &sz) == 0 && lo && sz &&
+            cur_sp >= (uintptr_t)lo && cur_sp < (uintptr_t)lo + sz)
+            off_orig_stack = false;
+        pthread_attr_destroy(&a);
+    }
+    if (off_orig_stack) {
+        constexpr size_t SCRATCH_SZ = 32768;
+        void *scratch = malloc(SCRATCH_SZ);
+        if (scratch) {
+            auto *arg = (main_exit_park_arg *)(((uintptr_t)scratch + SCRATCH_SZ - sizeof(main_exit_park_arg)) & ~(uintptr_t)15);
+            arg->t = t;
+            arg->code = ec;
+            uintptr_t sp = ((uintptr_t)arg - 16) & ~(uintptr_t)15;
+            tt_call_at_sp((void (*)(void *))main_thread_finish_and_park, arg, sp);
+            __builtin_unreachable();
+        }
+    }
+    main_exit_park_arg fallback = { t, ec };
+    main_thread_finish_and_park(&fallback);
 }
 extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
-extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park);
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp);
+extern bool tt_process_is_shutting_down(void);
+extern void __attribute__((noreturn)) tt_process_shutdown(UINT code);
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
 {
+    if (tt_process_is_shutting_down()) tt_process_shutdown((UINT)code);
     tt_thread *t = tt_current();
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
@@ -2342,10 +2405,15 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
     tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
-    if (t->exit_jmp) {
+    if (void *ej = t->exit_jmp) {
+        t->exit_jmp = nullptr;
         if (struct tt_fiber_park *park = tt_fiber_thread_exiting_off_stack(t, (uintptr_t)__builtin_frame_address(0)))
-            tt_thread_exit_off_stack(t, code, park);
-        tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+            tt_thread_exit_off_stack(t, code, park, ej);
+        tt_real_siglongjmp(*(sigjmp_buf *)ej, 1);
+    }
+    if (sigjmp_buf *td = tt_teardown_exit_jmp) {
+        tt_teardown_exit_jmp = nullptr;
+        tt_real_siglongjmp(*td, 1);
     }
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */

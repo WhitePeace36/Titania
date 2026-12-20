@@ -13,6 +13,7 @@
  * The allocation itself is kernel32.cpp's; it calls tt_write_watch_add/remove/rearm.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
@@ -261,12 +262,18 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
     if (!tt_probe_write_range(gran, sizeof(ULONG), &pst)) return pst;
     if (NTSTATUS st = ww_check_process(process)) return st;
     ULONG_PTR want = 0;
-    memcpy(&want, count, sizeof want);
+    if (!tt_poke_copy(&want, count, sizeof want)) return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
     if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
     if (want > SIZE_MAX / sizeof(void *)) return ST_ACC_VIOL;
     if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
+    size_t max_out = (size_t)((e - a) >> 12);
+    if (want < max_out) max_out = (size_t)want;
+    void *sbuf[256];
+    void **staged = max_out <= 256 ? sbuf : (void **)malloc(max_out * sizeof(void *));
+    if (!staged) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    struct StagedGuard { void **p, **s; ~StagedGuard() { if (p && p != s) free(p); } } sg{ staged, sbuf };
     std::vector<struct page_region> out(64);   /* (before ww_lock: mem_lock's holders take it, see watches) */
     ww_pretouch_stack();
     ULONG_PTR got = 0;
@@ -276,35 +283,33 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
         if (!w) return ST_BAD_PARAM;
         bool reset = (flags & 1) != 0;
         auto emit_page = [&](uintptr_t p) {
-            void *vp = (void *)p;
-            memcpy((char *)addrs + got * sizeof(void *), &vp, sizeof vp);
-            got++;
+            staged[got++] = (void *)p;
             if (reset && w->latched) latched_clear_range(w, p, p + 0x1000);
         };
         uintptr_t lat_cur = a;
         auto flush_latched_before = [&](uintptr_t limit) {
             if (!w->latched) return;
-            while (lat_cur < limit && got < want) {
+            while (lat_cur < limit && got < max_out) {
                 if (latched_test(w, lat_cur)) emit_page(lat_cur);
                 lat_cur += 0x1000;
             }
         };
         uintptr_t at = a;
-        while (got < want && at < e) {
+        while (got < max_out && at < e) {
             struct pm_scan_arg s = {};
             s.size = sizeof s;
             s.flags = reset ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : 0;
             s.start = at; s.end = e;
             s.vec = (uintptr_t)out.data(); s.vec_len = out.size();
-            s.max_pages = want - got;
+            s.max_pages = max_out - got;
             s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
             long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
             if (n < 0) return ST_BAD_PARAM;
             for (long i = 0; i < n; i++)
                 for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000) {
-                    if (got < want) {
+                    if (got < max_out) {
                         flush_latched_before(p);
-                        if (got < want) {
+                        if (got < max_out) {
                             if (lat_cur == p) lat_cur += 0x1000;
                             emit_page(p);
                             continue;
@@ -324,8 +329,10 @@ done_scan:
         flush_latched_before(e);
     }
     ULONG g = 0x1000;
-    memcpy(count, &got, sizeof got);
-    memcpy(gran, &g, sizeof g);
+    if ((got && !tt_poke_copy(addrs, staged, got * sizeof(void *))) ||
+        !tt_poke_copy(count, &got, sizeof got) ||
+        !tt_poke_copy(gran, &g, sizeof g))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
     return 0;
 }
 

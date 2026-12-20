@@ -1325,6 +1325,7 @@ extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);            
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
 /* Pop tt_ntb_bridge host frames left by unwinding to sp FIRST so tt_ntb_stack_cur reflects the exact
  * floor of still-live host frames for frame_left() in unwind_calls_left (before __finally) and tt_seh_frames_left. */
+extern "C" void tt_fiber_reclaim_parked(tt_thread *t);
 static void tt_ntb_frames_left(uintptr_t sp)
 {
     uintptr_t nlo = 0, nhi = 0;
@@ -1339,6 +1340,7 @@ static void tt_ntb_frames_left(uintptr_t sp)
         tt_ntb_host_frame *prev_h = tt_ntb_host_rec->prev_host;
         tt_ntb_frame = tt_ntb_host_rec->prev_ntb_frame;
         tt_ntb_host_rec = prev_h;
+        tt_fiber_reclaim_parked(tt_current());
         if (!tt_ntb_fiber_parked)
             tt_ntb_stack_cur = prev_h ? prev_cur : tt_ntb_stack_top;
     }
@@ -3615,7 +3617,9 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const
         }
     }
     }
-    tt_diag_dump_flight_recorder("icb_fault");
+    static uint32_t icb_fr_dumps;
+    if (tt_debug >= 3 || __atomic_fetch_add(&icb_fr_dumps, 1, __ATOMIC_RELAXED) < 2u)
+        tt_diag_dump_flight_recorder("icb_fault");
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
 /* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:
@@ -4679,7 +4683,10 @@ static ULONG walk_frame_chain_from_impl(CONTEXT *ctx, void **callers, ULONG coun
 {
     ULONG skip = flags >> 8;
     if (!ctx || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
-    ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+    ULONG_PTR sl = TEB_FIELD(ULONG_PTR, TEB_StackLimit);
+    ULONG_PTR dealloc = TEB_FIELD(ULONG_PTR, TEB_DeallocationStack);
+    ULONG_PTR lo = (dealloc && (!sl || dealloc < sl)) ? dealloc : sl;
+    ULONG_PTR hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     ULONG got = 0;
     for (ULONG i = 0; i < count; i++) {
         DWORD64 pc = ctx->Rip;
