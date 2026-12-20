@@ -5250,3 +5250,10 @@ src/gdiplus_draw.cpp      ^wave_1313_track2_pass2_ddraw_ui\b
 src/d2d1_svg.cpp          ^wave_1313_track2_pass2_ddraw_ui\b
 src/d2d1_target.cpp       ^wave_1313_track2_pass2_ddraw_ui\b
 src/dwrite_fontset.cpp    ^wave_1313_track2_pass2_ddraw_ui\b
+
+# wave_1317_track3_conformance_closure: webservices reader/writer & inetcomm mimeole Win11 26100 conformance closure
+tests/wave_1317_track3_conformance_closure.c ^wave_1317_track3_conformance_closure\b
+src/webservices.cpp       ^wave_1317_track3_conformance_closure\b
+src/webservices_xml.cpp   ^wave_1317_track3_conformance_closure\b
+src/webservices_internal.h ^wave_1317_track3_conformance_closure\b
+src/p4_satellites.cpp     ^wave_1317_track3_conformance_closure\b

@@ -1747,6 +1747,7 @@ struct WS_HEAP {
     struct Block {
         void *ptr;
         SIZE_T size;
+        SIZE_T used;
     };
     std::vector<Block> blocks;
     std::vector<WS_XML_BUFFER *> ownedBuffers;
@@ -1785,7 +1786,12 @@ struct XmlNode {
     WS_XML_STRING nsWs{};
     const WS_XML_DICTIONARY *localNameDict = nullptr;
     ULONG localNameId = 0;
+    bool hasLocalDictRaw = false;
+    uint32_t localDictRaw = 0;
+    bool hasNsDictRaw = false;
+    uint32_t nsDictRaw = 0;
     bool explicitEndStart = false;
+    WS_XML_NODE endPosMarker{ WS_XML_NODE_TYPE_END_ELEMENT };
 
     struct OwnedAttr {
         WS_XML_ATTRIBUTE pub{};
@@ -1800,6 +1806,10 @@ struct XmlNode {
         const WS_XML_DICTIONARY *nsDict = nullptr;
         ULONG localNameId = 0;
         ULONG nsId = 0;
+        bool hasLocalDictRaw = false;
+        uint32_t localDictRaw = 0;
+        bool hasNsDictRaw = false;
+        uint32_t nsDictRaw = 0;
         WS_XML_UTF8_TEXT valText{};
         bool isBinaryVal = false;
         std::vector<uint8_t> binData;
@@ -1868,6 +1878,7 @@ struct WS_XML_BUFFER {
     XmlNode *bof = nullptr;  /* root container node (WS_XML_NODE_TYPE_BOF) */
     XmlNode *eof = nullptr;  /* sentinel WS_XML_NODE_TYPE_EOF */
     std::unordered_set<XmlNode *> ownedNodes;
+    std::unordered_map<WS_XML_NODE *, XmlNode *> endPosMap;
 };
 
 constexpr ULONG kHardMaxXmlDepth   = 512;

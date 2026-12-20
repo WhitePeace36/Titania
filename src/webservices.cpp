@@ -370,17 +370,36 @@ void *heap_alloc(WS_HEAP *heap, SIZE_T size) {
         return nullptr;
     }
     SIZE_T allocSz = align_up_8(size);
+    if (allocSz == 0) {
+        pthread_mutex_unlock(&heap->lock);
+        return nullptr;
+    }
+    for (auto &blk : heap->blocks) {
+        if (blk.size >= blk.used && blk.size - blk.used >= allocSz) {
+            void *p = (BYTE *)blk.ptr + blk.used;
+            blk.used += allocSz;
+            heap->requestedSize = req;
+            pthread_mutex_unlock(&heap->lock);
+            return p;
+        }
+    }
+    SIZE_T chunkSz = 128u;
+    if (!heap->blocks.empty()) {
+        SIZE_T prev = heap->blocks.back().size;
+        chunkSz = (prev <= (SIZE_T)-1 / 2u) ? std::max<SIZE_T>(prev * 2u, 128u) : prev;
+    }
+    if (chunkSz < allocSz) chunkSz = allocSz;
     SIZE_T newActual = 0;
-    if (allocSz == 0 || !tt::checked_add(heap->actualSize, allocSz, &newActual)) {
+    if (!tt::checked_add(heap->actualSize, chunkSz, &newActual)) {
         pthread_mutex_unlock(&heap->lock);
         return nullptr;
     }
     void *p = nullptr;
-    if (posix_memalign(&p, 16, allocSz) != 0) {
+    if (posix_memalign(&p, 16, chunkSz) != 0) {
         pthread_mutex_unlock(&heap->lock);
         return nullptr;
     }
-    heap->blocks.push_back({ p, allocSz });
+    heap->blocks.push_back({ p, chunkSz, allocSz });
     heap->requestedSize = req;
     heap->actualSize = newActual;
     pthread_mutex_unlock(&heap->lock);
@@ -485,11 +504,33 @@ void WINAPI WsFreeHeap(WS_HEAP *heap) {
 HRESULT WINAPI WsResetHeap(WS_HEAP *heap, WS_ERROR *error) {
     if (!valid_heap(heap)) return E_INVALIDARG;
     pthread_mutex_lock(&heap->lock);
-    SIZE_T retained = (heap->trimSize > 0 && heap->actualSize > 0)
-                          ? std::min(heap->actualSize, heap->trimSize)
-                          : 0;
-    heap_clear_locked(heap);
-    heap->actualSize = retained;
+    for (WS_XML_BUFFER *b : heap->ownedBuffers) {
+        xmlbuf_destroy_internal(b);
+    }
+    heap->ownedBuffers.clear();
+    heap->requestedSize = 0;
+    if (!heap->blocks.empty()) {
+        /* WWSAPI retains the initial chunk (or up to trimSize) across WsResetHeap */
+        SIZE_T keepLimit = heap->trimSize > 0 ? heap->trimSize : heap->blocks[0].size;
+        SIZE_T keptBytes = 0;
+        size_t keepCount = 0;
+        for (size_t i = 0; i < heap->blocks.size(); ++i) {
+            if (keptBytes + heap->blocks[i].size <= keepLimit) {
+                heap->blocks[i].used = 0;
+                keptBytes += heap->blocks[i].size;
+                keepCount = i + 1;
+            } else {
+                break;
+            }
+        }
+        for (size_t i = keepCount; i < heap->blocks.size(); ++i) {
+            free(heap->blocks[i].ptr);
+        }
+        heap->blocks.resize(keepCount);
+        heap->actualSize = keptBytes;
+    } else {
+        heap->actualSize = 0;
+    }
     pthread_mutex_unlock(&heap->lock);
     return S_OK;
 }
@@ -515,7 +556,6 @@ HRESULT WINAPI WsGetHeapProperty(WS_HEAP *heap, WS_HEAP_PROPERTY_ID id, void *va
 
 HRESULT WINAPI WsAlloc(WS_HEAP *heap, SIZE_T size, void **ptr, WS_ERROR *error) {
     if (!valid_heap(heap) || !probe_write_t(ptr)) return E_INVALIDARG;
-    *ptr = nullptr;
     void *p = heap_alloc(heap, size);
     if (!p) return WS_E_QUOTA_EXCEEDED;
     *ptr = p;
@@ -1054,7 +1094,7 @@ HRESULT WINAPI WsDateTimeToFileTime(const WS_DATETIME *dateTime, FILETIME *fileT
     if (!probe_read_t(dateTime) || !probe_write_t(fileTime)) return E_INVALIDARG;
     if (dateTime->format > WS_DATETIME_FORMAT_NONE) return WS_E_INVALID_FORMAT;
     uint64_t ticks = dateTime->ticks;
-    if (ticks > kMaxDateTimeTicks || ticks < kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
+    if (ticks < kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
     uint64_t ft = ticks - kFileTimeEpochTicks;
     fileTime->dwLowDateTime = (DWORD)(ft & 0xFFFFFFFFu);
     fileTime->dwHighDateTime = (DWORD)(ft >> 32);
@@ -1064,6 +1104,7 @@ HRESULT WINAPI WsDateTimeToFileTime(const WS_DATETIME *dateTime, FILETIME *fileT
 HRESULT WINAPI WsFileTimeToDateTime(const FILETIME *fileTime, WS_DATETIME *dateTime, WS_ERROR *error) {
     if (!probe_read_t(fileTime) || !probe_write_t(dateTime)) return E_INVALIDARG;
     uint64_t ft = ((uint64_t)fileTime->dwHighDateTime << 32) | (uint64_t)fileTime->dwLowDateTime;
+    if (ft > UINT64_MAX - kFileTimeEpochTicks) return WS_E_NUMERIC_OVERFLOW;
     if (ft > kMaxDateTimeTicks - kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
     dateTime->ticks = ft + kFileTimeEpochTicks;
     dateTime->format = WS_DATETIME_FORMAT_UTC;

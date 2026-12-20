@@ -256,7 +256,7 @@ struct VirtualStreamImpl final : IStream_sat {
         if (n) { memcpy(pv, buf_.data() + pos_, n); pos_ += n; }
         pthread_mutex_unlock(&mu_);
         if (pcbRead) *pcbRead = (ULONG)n;
-        return n < cb ? S_FALSE : S_OK;
+        return S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
@@ -343,8 +343,127 @@ struct VirtualStreamImpl final : IStream_sat {
     }
 };
 
-constexpr HRESULT MIME_E_NOT_FOUND_ = (HRESULT)0x800CCE05;
-constexpr HRESULT MIME_E_NO_DATA_   = (HRESULT)0x800CCE05;
+constexpr HRESULT MIME_E_NOT_FOUND_         = (HRESULT)0x800CCE05;
+constexpr HRESULT MIME_E_NO_DATA_           = (HRESULT)0x800CCE05;
+constexpr HRESULT MIME_E_INVALID_OPTION_ID_ = (HRESULT)0x800CCE20;
+
+struct MIMEPROPINFO_ {
+    DWORD dwMask;
+    HANDLE hCharset;
+    DWORD ietEncoding;
+    DWORD dwRowNumber;
+    DWORD dwFlags;
+    DWORD dwPropId;
+    DWORD cValues;
+    WORD vtDefault;
+    WORD vtCurrent;
+};
+
+struct MimePidEntry {
+    DWORD pid;
+    const char *name;
+};
+static const MimePidEntry kMimePids[] = {
+    { 2,  "Newsgroups" },
+    { 3,  "Newsgroups" },
+    { 4,  "References" },
+    { 5,  "Subject" },
+    { 6,  "From" },
+    { 7,  "Message-ID" },
+    { 8,  "Return-Path" },
+    { 9,  "Return-Receipt-To" },
+    { 10, "Return-Receipt-To" },
+    { 11, "Apparently-To" },
+    { 12, "Date" },
+    { 13, "Received" },
+    { 14, "Reply-To" },
+    { 15, "X-Mailer" },
+    { 16, "Bcc" },
+    { 17, "MIME-Version" },
+    { 18, "Content-Type" },
+    { 19, "Content-Transfer-Encoding" },
+    { 20, "Content-ID" },
+    { 21, "Content-Description" },
+    { 22, "Content-Disposition" },
+    { 23, "Content-Base" },
+    { 24, "Content-Location" },
+    { 25, "To" },
+    { 26, "Path" },
+    { 27, "Followup-To" },
+    { 28, "Expires" },
+    { 29, "Cc" },
+    { 30, "Control" },
+    { 31, "Distribution" },
+    { 32, "Keywords" },
+    { 33, "Summary" },
+    { 34, "Approved" },
+    { 35, "Lines" },
+    { 36, "Xref" },
+    { 37, "Organization" },
+    { 38, "X-Newsreader" },
+    { 39, "X-Priority" },
+    { 40, "X-MSMail-Priority" },
+    { 41, "par:content-disposition:filename" },
+    { 42, "par:content-type:boundary" },
+    { 43, "par:content-type:charset" },
+    { 44, "par:content-type:name" },
+    { 45, "att:filename" },
+    { 46, "att:generated-filename" },
+    { 47, "att:pri-content-type" },
+    { 48, "att:sub-content-type" },
+    { 49, "att:normalized-subject" },
+    { 50, "att:illegal-lines" },
+    { 51, "att:rendered" },
+    { 52, "att:sent-time" },
+    { 53, "att:received-time" },
+    { 54, "att:priority" },
+    { 55, "Comments" },
+    { 56, "Encoding" },
+    { 57, "Encrypted" },
+    { 58, "Offsets" },
+    { 59, "X-Unsent" },
+    { 60, "Article-ID" },
+    { 61, "Sender" },
+    { 73, "Disposition-Notification-To" },
+    { 77, "In-Reply-To" },
+};
+
+static const char *mime_pid_to_name(DWORD pid)
+{
+    for (const auto &e : kMimePids) if (e.pid == pid) return e.name;
+    return nullptr;
+}
+
+static DWORD mime_name_to_pid(const char *name)
+{
+    if (!name) return 0;
+    for (const auto &e : kMimePids) if (!strcasecmp(e.name, name)) return e.pid;
+    return 0x100;
+}
+
+static bool mime_resolve_prop_name(LPCSTR pszName, std::string &nameOut, DWORD *pidOut, HRESULT *errOut)
+{
+    if (!pszName) { *errOut = E_INVALIDARG; return false; }
+    uintptr_t id = (uintptr_t)pszName;
+    if (id < 0x10000) {
+        const char *n = mime_pid_to_name((DWORD)id);
+        if (!n) { *errOut = MIME_E_NOT_FOUND_; return false; }
+        nameOut = n;
+        if (pidOut) *pidOut = (DWORD)id;
+        return true;
+    }
+    size_t len = 0;
+    if (!tt_safe_strnlen(pszName, 1, 256, &len) || len == 0) { *errOut = E_INVALIDARG; return false; }
+    nameOut.assign(pszName, len);
+    if (pidOut) *pidOut = mime_name_to_pid(nameOut.c_str());
+    return true;
+}
+
+static bool mime_valid_option_id(DWORD oid)
+{
+    DWORD id = oid >> 16;
+    return id >= 0x0001u && id <= 0x0060u;
+}
 
 struct INETCSETINFO_ {
     char szName[128];
@@ -492,6 +611,7 @@ struct MIME_PROPVARIANT_ {
     WORD wReserved2;
     WORD wReserved3;
     union {
+        int16_t boolVal;
         char *pszVal;
         WCHAR *pwszVal;
         ULONG ulVal;
@@ -560,6 +680,72 @@ static char *mime_dup_str(const std::string &s)
     return p;
 }
 
+struct MimeOptionVal {
+    MIME_PROPVARIANT_ pv{};
+    std::string str;
+    std::u16string wstr;
+    bool has_str = false;
+};
+
+static HRESULT mime_set_option(pthread_mutex_t &mu, std::unordered_map<DWORD, MimeOptionVal> &opts,
+                               DWORD oid, const void *pValue)
+{
+    if (!mime_valid_option_id(oid)) return MIME_E_INVALID_OPTION_ID_;
+    if (!pValue || !tt_mem_readable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+    MIME_PROPVARIANT_ pv{};
+    memcpy(&pv, pValue, sizeof(pv));
+    if (pv.vt != (WORD)(oid & 0xFFFFu)) return S_OK;
+    MimeOptionVal val;
+    val.pv = pv;
+    if (pv.vt == 30 /* VT_LPSTR */) {
+        val.pv.pszVal = nullptr;
+        if (pv.pszVal) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pv.pszVal, 1, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
+            val.str.assign(pv.pszVal, len);
+            val.has_str = true;
+        }
+    } else if (pv.vt == 31 /* VT_LPWSTR */) {
+        val.pv.pwszVal = nullptr;
+        if (pv.pwszVal) {
+            size_t len = 0;
+            if (!tt_safe_wcsnlen(pv.pwszVal, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
+            val.wstr.assign((const char16_t *)pv.pwszVal, len);
+            val.has_str = true;
+        }
+    }
+    pthread_mutex_lock(&mu);
+    opts[oid] = std::move(val);
+    pthread_mutex_unlock(&mu);
+    return S_OK;
+}
+
+static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, MimeOptionVal> &opts,
+                               DWORD oid, void *pValue)
+{
+    if (!mime_valid_option_id(oid)) return MIME_E_INVALID_OPTION_ID_;
+    if (!pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+    MimeOptionVal val;
+    val.pv.vt = (WORD)(oid & 0xFFFFu);
+    pthread_mutex_lock(&mu);
+    auto it = opts.find(oid);
+    if (it != opts.end()) val = it->second;
+    pthread_mutex_unlock(&mu);
+    if (val.pv.vt == 30 && val.has_str) {
+        char *p = mime_dup_str(val.str);
+        if (!p) return E_OUTOFMEMORY;
+        val.pv.pszVal = p;
+    } else if (val.pv.vt == 31 && val.has_str) {
+        WCHAR *p = (WCHAR *)tt_heap_alloc((val.wstr.size() + 1) * sizeof(WCHAR), false);
+        if (!p) return E_OUTOFMEMORY;
+        if (!val.wstr.empty()) memcpy(p, val.wstr.data(), val.wstr.size() * sizeof(WCHAR));
+        p[val.wstr.size()] = 0;
+        val.pv.pwszVal = p;
+    }
+    memcpy(pValue, &val.pv, sizeof(val.pv));
+    return S_OK;
+}
+
 static std::vector<uint8_t> mime_decode_base64(const uint8_t *src, size_t len)
 {
     std::vector<uint8_t> out;
@@ -615,13 +801,16 @@ static std::vector<uint8_t> mime_decode_qp(const uint8_t *src, size_t len)
     std::vector<uint8_t> out;
     out.reserve(len);
     for (size_t i = 0; i < len; i++) {
-        if (src[i] == '=' && i + 1 < len) {
-            if (src[i + 1] == '\r' && i + 2 < len && src[i + 2] == '\n') { i += 2; continue; }
-            if (src[i + 1] == '\n') { i += 1; continue; }
-            if (i + 2 < len) {
-                int h1 = hex(src[i + 1]), h2 = hex(src[i + 2]);
-                if (h1 >= 0 && h2 >= 0) { out.push_back((uint8_t)((h1 << 4) | h2)); i += 2; continue; }
+        if (src[i] == '=' && i + 2 < len) {
+            if (src[i + 1] == '\r' && src[i + 2] == '\n') { i += 2; continue; }
+            int h1 = hex(src[i + 1]), h2 = hex(src[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                out.push_back((uint8_t)((h1 << 4) | h2));
+            } else {
+                out.push_back('=');
             }
+            i += 2;
+            continue;
         }
         out.push_back(src[i]);
     }
@@ -1475,6 +1664,8 @@ struct MimeBodyImpl final : IMimeBody_sat {
     bool has_offsets_ = false;
     bool dirty_ = false;
     bool has_data_ = false;
+    bool is_attachment_ = false;
+    std::unordered_map<DWORD, MimeOptionVal> options_;
     ~MimeBodyImpl() {
         src_stream_.reset();
         pthread_mutex_destroy(&mu_);
@@ -1588,7 +1779,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
         if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
-        *p = CLSID_IMimeBody_;
+        *p = IID_IMimeBody_;
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override {
@@ -1634,27 +1825,58 @@ struct MimeBodyImpl final : IMimeBody_sat {
         old.reset();
         return S_OK;
     }
-    HRESULT WINAPI GetPropInfo(LPCSTR, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetPropInfo(LPCSTR pszName, void *pInfo) override {
+        if (!pszName || !pInfo || !tt_mem_writable(pInfo, sizeof(MIMEPROPINFO_))) return E_INVALIDARG;
+        std::string req;
+        DWORD pid = 0;
+        HRESULT err = E_INVALIDARG;
+        if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
+        bool found = false;
+        DWORD row = 0;
+        HANDLE cs = nullptr;
+        pthread_mutex_lock(&mu_);
+        cs = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
+        for (size_t i = 0; i < headers_.size(); ++i) {
+            if (!strcasecmp(headers_[i].first.c_str(), req.c_str())) { found = true; row = (DWORD)i; break; }
+        }
+        if (!found && (!strcasecmp(req.c_str(), "att:pri-content-type") || !strcasecmp(req.c_str(), "att:sub-content-type")))
+            found = !pri_type_.empty();
+        pthread_mutex_unlock(&mu_);
+        if (!found) return MIME_E_NOT_FOUND_;
+        MIMEPROPINFO_ info{};
+        memcpy(&info, pInfo, sizeof(info));
+        DWORD mask = info.dwMask;
+        if (mask & 0x01 /* PIM_CHARSET */)      info.hCharset = cs;
+        if (mask & 0x02 /* PIM_ENCODINGTYPE */) info.ietEncoding = 0;
+        if (mask & 0x04 /* PIM_ROWNUMBER */)    info.dwRowNumber = row;
+        if (mask & 0x08 /* PIM_FLAGS */)        info.dwFlags = 0x10000000u;
+        if (mask & 0x10 /* PIM_PROPID */)       info.dwPropId = pid;
+        if (mask & 0x20 /* PIM_VALUES */)       info.cValues = 1;
+        if (mask & 0x40 /* PIM_VTDEFAULT */)    info.vtDefault = 30;
+        if (mask & 0x80 /* PIM_VTCURRENT */)    info.vtCurrent = 30;
+        memcpy(pInfo, &info, sizeof(info));
+        return S_OK;
+    }
     HRESULT WINAPI SetPropInfo(LPCSTR, const void *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetProp(LPCSTR pszName, DWORD, void *pValue) override {
-        if (!pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
-        uintptr_t id = (uintptr_t)pszName;
+        if (!pszName || !pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
         std::string req;
-        if (id >= 0x10000) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszName, 1, 256, &len)) return E_INVALIDARG;
-            req.assign(pszName, len);
-        }
+        DWORD pid = 0;
+        HRESULT err = E_INVALIDARG;
+        if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
+        MIME_PROPVARIANT_ req_pv{};
+        memcpy(&req_pv, pValue, sizeof(req_pv));
         std::string found;
         bool ok = false;
         pthread_mutex_lock(&mu_);
-        if (id == 47 /* PID_ATT_PRITYPE */) { found = pri_type_; ok = !found.empty(); }
-        else if (id == 48 /* PID_ATT_SUBTYPE */) { found = sub_type_; ok = !found.empty(); }
-        else if (id == 18 /* PID_HDR_CNTTYPE */) {
-            if (!pri_type_.empty() && !sub_type_.empty()) { found = pri_type_ + "/" + sub_type_; ok = true; }
-        } else if (!req.empty()) {
+        if (pid == 47 || !strcasecmp(req.c_str(), "att:pri-content-type")) { found = pri_type_; ok = !found.empty(); }
+        else if (pid == 48 || !strcasecmp(req.c_str(), "att:sub-content-type")) { found = sub_type_; ok = !found.empty(); }
+        else {
             for (const auto &kv : headers_) {
                 if (!strcasecmp(kv.first.c_str(), req.c_str())) { found = kv.second; ok = true; break; }
+            }
+            if (!ok && pid == 18 /* PID_HDR_CNTTYPE */ && !pri_type_.empty() && !sub_type_.empty()) {
+                found = pri_type_ + "/" + sub_type_; ok = true;
             }
             if (!ok && !strcasecmp(req.c_str(), "Content-Transfer-Encoding") && !cte_str_.empty()) {
                 found = cte_str_; ok = true;
@@ -1662,26 +1884,44 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         pthread_mutex_unlock(&mu_);
         if (!ok) return MIME_E_NOT_FOUND_;
-        char *dup = mime_dup_str(found);
-        if (!dup) return E_OUTOFMEMORY;
         MIME_PROPVARIANT_ pv{};
-        pv.vt = 30; /* VT_LPSTR */
-        pv.pszVal = dup;
+        if (req_pv.vt == 31 /* VT_LPWSTR */) {
+            std::vector<BYTE> wbytes;
+            if (!mime_convert_bytes(tt_acp, 1200, (const BYTE *)found.data(), found.size() + 1, wbytes))
+                return E_FAIL;
+            WCHAR *wp = (WCHAR *)tt_heap_alloc(wbytes.size() + 2, true);
+            if (!wp) return E_OUTOFMEMORY;
+            if (!wbytes.empty()) memcpy(wp, wbytes.data(), wbytes.size());
+            pv.vt = 31;
+            pv.pwszVal = wp;
+        } else {
+            char *dup = mime_dup_str(found);
+            if (!dup) return E_OUTOFMEMORY;
+            pv.vt = 30; /* VT_LPSTR */
+            pv.pszVal = dup;
+        }
         memcpy(pValue, &pv, sizeof(pv));
         return S_OK;
     }
     HRESULT WINAPI SetProp(LPCSTR pszName, DWORD, const void *pValue) override {
-        uintptr_t id = (uintptr_t)pszName;
-        if (id < 0x10000 || !pValue || !tt_mem_readable(pValue, sizeof(MIME_PROPVARIANT_))) return S_OK;
-        size_t nlen = 0;
-        if (!tt_safe_strnlen(pszName, 1, 256, &nlen)) return E_INVALIDARG;
-        std::string name(pszName, nlen);
+        if (!pszName || !pValue || !tt_mem_readable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+        std::string name;
+        DWORD pid = 0;
+        HRESULT err = E_INVALIDARG;
+        if (!mime_resolve_prop_name(pszName, name, &pid, &err)) return err;
         MIME_PROPVARIANT_ pv{};
         memcpy(&pv, pValue, sizeof(pv));
         std::string val;
         if (pv.vt == 30 && pv.pszVal) {
             size_t vlen = 0;
             if (tt_safe_strnlen(pv.pszVal, 1, 4096, &vlen)) val.assign(pv.pszVal, vlen);
+        } else if (pv.vt == 31 && pv.pwszVal) {
+            size_t wlen = 0;
+            if (tt_safe_wcsnlen(pv.pwszVal, 4096, &wlen)) {
+                std::vector<BYTE> ab;
+                if (mime_convert_bytes(1200, tt_acp, (const BYTE *)pv.pwszVal, wlen * 2, ab))
+                    val.assign((const char *)ab.data(), ab.size());
+            }
         }
         pthread_mutex_lock(&mu_);
         bool updated = false;
@@ -1694,7 +1934,35 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI AppendProp(LPCSTR, DWORD, void *) override { return S_OK; }
-    HRESULT WINAPI DeleteProp(LPCSTR) override { return MIME_E_NOT_FOUND_; }
+    HRESULT WINAPI DeleteProp(LPCSTR pszName) override {
+        std::string name;
+        DWORD pid = 0;
+        HRESULT err = E_INVALIDARG;
+        if (!mime_resolve_prop_name(pszName, name, &pid, &err)) return err;
+        bool erased = false;
+        pthread_mutex_lock(&mu_);
+        for (auto it = headers_.begin(); it != headers_.end(); ) {
+            if (!strcasecmp(it->first.c_str(), name.c_str())) {
+                it = headers_.erase(it);
+                erased = true;
+                dirty_ = true;
+            } else {
+                ++it;
+            }
+        }
+        if (pid == 18 && (!pri_type_.empty() || !sub_type_.empty())) {
+            pri_type_.clear();
+            sub_type_.clear();
+            erased = true;
+            dirty_ = true;
+        } else if (pid == 19 && !cte_str_.empty()) {
+            cte_str_.clear();
+            erased = true;
+            dirty_ = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        return erased ? S_OK : MIME_E_NOT_FOUND_;
+    }
     HRESULT WINAPI CopyProps(ULONG, LPCSTR *, void *) override { return S_OK; }
     HRESULT WINAPI MoveProps(ULONG, LPCSTR *, void *) override { return S_OK; }
     HRESULT WINAPI DeleteExcept(ULONG, LPCSTR *) override { return S_OK; }
@@ -1729,6 +1997,17 @@ struct MimeBodyImpl final : IMimeBody_sat {
         pthread_mutex_unlock(&mu_);
         if (!found) return MIME_E_NOT_FOUND_;
         auto params = parse_params(hdr_val);
+        if (!strcasecmp(name.c_str(), "Content-Type")) {
+            bool has_cs = false;
+            for (const auto &pr : params) if (!strcasecmp(pr.first.c_str(), "charset")) { has_cs = true; break; }
+            if (!has_cs) {
+                pthread_mutex_lock(&mu_);
+                HANDLE hcs = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
+                pthread_mutex_unlock(&mu_);
+                const CharsetEntry *ce = find_charset_by_handle(hcs);
+                params.emplace_back("charset", ce ? ce->name : "windows-1252");
+            }
+        }
         if (params.empty()) return S_OK;
         if (!pprgParam) { if (pcParams) *pcParams = (ULONG)params.size(); return S_OK; } /* count-only: no allocation */
         MIMEPARAMINFO_ *arr = (MIMEPARAMINFO_ *)tt_heap_alloc(sizeof(MIMEPARAMINFO_) * params.size(), true);
@@ -1770,13 +2049,21 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **ppv) override { return QueryInterface(riid, ppv); }
     HRESULT WINAPI Clone(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SetOption(DWORD, const void *) override { return S_OK; }
-    HRESULT WINAPI GetOption(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetOption(DWORD oid, const void *pValue) override {
+        return mime_set_option(mu_, options_, oid, pValue);
+    }
+    HRESULT WINAPI GetOption(DWORD oid, void *pValue) override {
+        return mime_get_option(mu_, options_, oid, pValue);
+    }
     HRESULT WINAPI EnumProps(DWORD, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
     /* IMimeBody */
     HRESULT WINAPI IsType(DWORD bodytype) override {
-        pthread_mutex_lock(&mu_); bool hd = has_data_; pthread_mutex_unlock(&mu_);
-        if (bodytype == 3 /* IBT_EMPTY */) return hd ? S_FALSE : S_OK;
+        pthread_mutex_lock(&mu_);
+        bool hd = has_data_;
+        bool att = is_attachment_;
+        pthread_mutex_unlock(&mu_);
+        if (bodytype == 2 /* IBT_EMPTY */) return hd ? S_FALSE : S_OK;
+        if (bodytype == 1 /* IBT_ATTACHMENT */) return att ? S_OK : S_FALSE;
         return S_FALSE;
     }
     HRESULT WINAPI SetDisplayName(LPCSTR) override { return S_OK; }
@@ -1993,7 +2280,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return BodyHold(b, [](MimeBodyImpl *p) { if (p) p->Release(); });
     }
     std::vector<BodyHold> bodies_;
+    std::unordered_map<DWORD, MimeOptionVal> options_;
     bool dirty_ = false;
+    MimeMessageImpl() { InitNew(); }
     ~MimeMessageImpl() {
         bodies_.clear();
         pthread_mutex_destroy(&mu_);
@@ -2051,6 +2340,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             auto *child = new (std::nothrow) MimeBodyImpl();
             if (!child) break;
             child->handle_ = (HANDLE)(uintptr_t)(out.size() + 1);
+            child->is_attachment_ = (out.size() > 1);
             child->parse_headers_locked(text.substr(hdr_start, phend - hdr_start));
             child->offsets_ = { (DWORD)pos, (DWORD)hdr_start, (DWORD)pbstart, (DWORD)body_end };
             child->has_offsets_ = true;
@@ -2271,14 +2561,25 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!b) return MIME_E_NOT_FOUND_;
         return b->SetProp(pszName, dwFlags, pValue);
     }
-    HRESULT WINAPI DeleteBodyProp(HANDLE, LPCSTR) override { return MIME_E_NOT_FOUND_; }
-    HRESULT WINAPI SetOption(DWORD, const void *) override { return S_OK; }
-    HRESULT WINAPI GetOption(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteBodyProp(HANDLE hBody, LPCSTR pszName) override {
+        BodyHold b;
+        pthread_mutex_lock(&mu_);
+        b = find_body_locked(hBody);
+        pthread_mutex_unlock(&mu_);
+        if (!b) return MIME_E_NOT_FOUND_;
+        return b->DeleteProp(pszName);
+    }
+    HRESULT WINAPI SetOption(DWORD oid, const void *pValue) override {
+        return mime_set_option(mu_, options_, oid, pValue);
+    }
+    HRESULT WINAPI GetOption(DWORD oid, void *pValue) override {
+        return mime_get_option(mu_, options_, oid, pValue);
+    }
     /* IMimeMessage */
     HRESULT WINAPI CreateWebPage(IStream_sat *, void *, void *, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetProp(LPCSTR pszName, DWORD dwFlags, void *pValue) override { return GetBodyProp((HANDLE)(intptr_t)-1, pszName, dwFlags, pValue); }
     HRESULT WINAPI SetProp(LPCSTR pszName, DWORD dwFlags, const void *pValue) override { return SetBodyProp((HANDLE)(intptr_t)-1, pszName, dwFlags, pValue); }
-    HRESULT WINAPI DeleteProp(LPCSTR) override { return MIME_E_NOT_FOUND_; }
+    HRESULT WINAPI DeleteProp(LPCSTR pszName) override { return DeleteBodyProp((HANDLE)(intptr_t)-1, pszName); }
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetTextBody(DWORD, DWORD, IStream_sat **ps, HANDLE *ph) override { if (ps) *ps = nullptr; if (ph) *ph = nullptr; return MIME_E_NO_DATA_; }
     HRESULT WINAPI SetTextBody(DWORD, DWORD, HANDLE, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
@@ -2408,10 +2709,27 @@ struct IInternetProtocolInfo_sat : tt::IUnknown {
     virtual HRESULT WINAPI QueryInfo(LPCWSTR pwzUrl, DWORD QueryOption, DWORD dwQueryFlags, void *pBuffer, DWORD cbBuffer, DWORD *pcbBuf, DWORD dwReserved) = 0;
 };
 
+struct IInternetBindInfo_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *pbindinfo) = 0;
+    virtual HRESULT WINAPI GetBindString(ULONG ulStringType, LPWSTR *ppwzStr, ULONG cEl, ULONG *pcElFetched) = 0;
+};
+
+struct IInternetProtocolSink_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Switch(void *pProtocolData) = 0;
+    virtual HRESULT WINAPI ReportProgress(ULONG ulStatusCode, LPCWSTR szStatusText) = 0;
+    virtual HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) = 0;
+    virtual HRESULT WINAPI ReportResult(HRESULT hrResult, DWORD dwError, LPCWSTR szResult) = 0;
+};
+
 struct MimeHtmlProtocolImpl {
     static constexpr HRESULT INET_E_USE_DEFAULT_PROTOCOLHANDLER_ = (HRESULT)0x800C0011;
+    static constexpr HRESULT INET_E_RESOURCE_NOT_FOUND_          = (HRESULT)0x800C0005;
     std::atomic<ULONG> ref_{1};
     tt::IUnknown *outer_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> read_buf_;
+    size_t read_pos_ = 0;
+    ~MimeHtmlProtocolImpl() { pthread_mutex_destroy(&mu_); }
 
     struct InnerUnk final : tt::IUnknown {
         MimeHtmlProtocolImpl *owner_;
@@ -2454,15 +2772,141 @@ struct MimeHtmlProtocolImpl {
         }
         ULONG WINAPI AddRef() override { return owner_->outer_ ? owner_->outer_->AddRef() : owner_->inner_.AddRef(); }
         ULONG WINAPI Release() override { return owner_->outer_ ? owner_->outer_->Release() : owner_->inner_.Release(); }
-        HRESULT WINAPI Start(LPCWSTR, void *, void *, DWORD, ULONG_PTR) override { return (HRESULT)0x800C0005; /* INET_E_RESOURCE_NOT_FOUND */ }
+        HRESULT WINAPI Start(LPCWSTR szUrl, void *pOIProtSink, void *pOIBindInfo, DWORD, ULONG_PTR) override {
+            std::u16string url;
+            if (!sat_read_u16(szUrl, url) || !u16_starts_with_ci(url, "mhtml:"))
+                return INET_E_RESOURCE_NOT_FOUND_;
+            auto *sink = static_cast<IInternetProtocolSink_sat *>(pOIProtSink);
+            auto *binfo = static_cast<IInternetBindInfo_sat *>(pOIBindInfo);
+            if (!sat_unk_vtable_ok(sink) || !sat_stream_vtable_ok(sink, 4) ||
+                !sat_stream_vtable_ok(sink, 5) || !sat_stream_vtable_ok(sink, 6) ||
+                !sat_stream_vtable_ok(binfo, 3))
+                return E_INVALIDARG;
+
+            AddRef();
+            sink->AddRef();
+            struct StartGuard {
+                ProtoIface *self;
+                IInternetProtocolSink_sat *s;
+                ~StartGuard() { s->Release(); self->Release(); }
+            } guard{this, sink};
+
+            DWORD grfBINDF = 0;
+            alignas(8) uint8_t bindinfo_buf[TT_64 ? 128 : 84]{};
+            ULONG cb_bi = sizeof(bindinfo_buf);
+            memcpy(bindinfo_buf, &cb_bi, sizeof(cb_bi));
+            HRESULT hr = binfo->GetBindInfo(&grfBINDF, bindinfo_buf);
+            if (FAILED(hr)) return hr;
+            using fn_release_bind_info = void (WINAPI *)(void *);
+            if (auto pReleaseBindInfo = (fn_release_bind_info)tt_builtin_lookup("urlmon", "ReleaseBindInfo"))
+                pReleaseBindInfo(bindinfo_buf);
+
+            std::u16string inner = url.substr(6);
+            std::u16string doc_url = inner, part_url;
+            size_t bang = inner.find('!');
+            if (bang != std::u16string::npos) {
+                doc_url = inner.substr(0, bang);
+                part_url = inner.substr(bang + 1);
+                if (u16_starts_with_ci(part_url, "x-usc:")) part_url = part_url.substr(6);
+            }
+            if (!u16_starts_with_ci(doc_url, "file://"))
+                return INET_E_RESOURCE_NOT_FOUND_;
+            std::u16string fpath = doc_url.substr(7);
+            if (!fpath.empty() && fpath[0] == '/' && fpath.size() >= 3 && fpath[2] == ':')
+                fpath.erase(0, 1);
+            for (char16_t &c : fpath) if (c == '/') c = '\\';
+
+            using fn_create_file_w = HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            using fn_read_file = BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *);
+            using fn_close_handle = BOOL (WINAPI *)(HANDLE);
+            auto pCreateFileW = (fn_create_file_w)tt_builtin_lookup("kernel32", "CreateFileW");
+            auto pReadFile = (fn_read_file)tt_builtin_lookup("kernel32", "ReadFile");
+            auto pCloseHandle = (fn_close_handle)tt_builtin_lookup("kernel32", "CloseHandle");
+            if (!pCreateFileW || !pReadFile || !pCloseHandle) return INET_E_RESOURCE_NOT_FOUND_;
+
+            HANDLE hf = pCreateFileW((LPCWSTR)fpath.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
+                                     nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+            if (hf == (HANDLE)(intptr_t)-1) return INET_E_RESOURCE_NOT_FOUND_;
+            std::vector<uint8_t> raw;
+            uint8_t tmp[4096];
+            for (;;) {
+                DWORD got = 0;
+                if (!pReadFile(hf, tmp, sizeof(tmp), &got, nullptr) || got == 0) break;
+                if (raw.size() + got > MAX_SAT_STREAM_BYTES) { pCloseHandle(hf); return (HRESULT)0x80030070; }
+                raw.insert(raw.end(), tmp, tmp + got);
+            }
+            pCloseHandle(hf);
+
+            std::vector<MimeMessageImpl::BodyHold> bodies;
+            {
+                MimeMessageImpl parser;
+                parser.parse_message_bodies(raw, bodies);
+            }
+            MimeMessageImpl::BodyHold target;
+            if (part_url.empty()) {
+                if (bodies.size() > 1) target = bodies[1];
+                else if (!bodies.empty()) target = bodies[0];
+            } else {
+                std::string part_a;
+                part_a.reserve(part_url.size());
+                for (char16_t c : part_url) part_a.push_back((char)(c < 128 ? c : '?'));
+                for (size_t i = 0; i < bodies.size(); ++i) {
+                    if (!bodies[i]) continue;
+                    for (const auto &kv : bodies[i]->headers_) {
+                        if (!strcasecmp(kv.first.c_str(), "Content-Location") &&
+                            !strcasecmp(kv.second.c_str(), part_a.c_str())) {
+                            target = bodies[i];
+                            break;
+                        }
+                    }
+                    if (target) break;
+                }
+            }
+            if (!target) return INET_E_RESOURCE_NOT_FOUND_;
+
+            std::vector<uint8_t> decoded;
+            if (target->encoding_ == 1 /* IET_BASE64 */)
+                decoded = mime_decode_base64(target->data_.data(), target->data_.size());
+            else if (target->encoding_ == 3 /* IET_QP */)
+                decoded = mime_decode_qp(target->data_.data(), target->data_.size());
+            else
+                decoded = target->data_;
+
+            std::string mime_a = target->pri_type_ + "/" + target->sub_type_;
+            std::u16string mime_u16;
+            mime_u16.reserve(mime_a.size());
+            for (unsigned char c : mime_a) mime_u16.push_back(c);
+
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->read_buf_ = std::move(decoded);
+            owner_->read_pos_ = 0;
+            pthread_mutex_unlock(&owner_->mu_);
+
+            sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (LPCWSTR)mime_u16.c_str());
+            sink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (LPCWSTR)fpath.c_str());
+            sink->ReportData(0x1Fu /* BSCF_FIRST|INTERMEDIATE|LAST|DATAFULLYAVAILABLE|AVAILABLEDATASIZEUNKNOWN */, 0, 0);
+            sink->ReportResult(S_OK, 0, nullptr);
+            return S_OK;
+        }
         HRESULT WINAPI Continue(void *) override { return S_OK; }
         HRESULT WINAPI Abort(HRESULT, DWORD) override { return S_OK; }
         HRESULT WINAPI Terminate(DWORD) override { return S_OK; }
         HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
         HRESULT WINAPI Resume() override { return E_NOTIMPL; }
-        HRESULT WINAPI Read(void *, ULONG, ULONG *pcbRead) override {
-            if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONG))) *pcbRead = 0;
-            return S_FALSE;
+        HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
+            if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
+            if (pcbRead) *pcbRead = 0;
+            if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            size_t avail = owner_->read_pos_ < owner_->read_buf_.size() ? (owner_->read_buf_.size() - owner_->read_pos_) : 0;
+            size_t n = std::min<size_t>(cb, avail);
+            if (n > 0) {
+                memcpy(pv, owner_->read_buf_.data() + owner_->read_pos_, n);
+                owner_->read_pos_ += n;
+            }
+            pthread_mutex_unlock(&owner_->mu_);
+            if (pcbRead) *pcbRead = (ULONG)n;
+            return n > 0 ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *plibNewPosition) override {
             if (plibNewPosition && tt_mem_writable(plibNewPosition, sizeof(uint64_t))) *plibNewPosition = 0;
@@ -3624,6 +4068,17 @@ TT_COM_CLASS(ISMTPTransport2,     CLSID_ISMTPTransport2_,     create_inetcomm_fo
 TT_COM_CLASS(IVirtualStream,      CLSID_IVirtualStream_,      create_inetcomm_for<&CLSID_IVirtualStream_>)
 TT_COM_CLASS(CMultiLanguage,      CLSID_CMultiLanguage_,      create_mlang_obj)
 TT_COM_CLASS_AGG(MimeHtmlProtocol, CLSID_MimeHtmlProtocol_, create_mime_html_protocol_agg)
+extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
+static HRESULT get_mime_html_protocol_cf(const GUID &riid, void **ppv) {
+    auto *cf = new (std::nothrow) GenericClassFactory(CLSID_MimeHtmlProtocol_, create_inetcomm_object);
+    if (!cf) return E_OUTOFMEMORY;
+    HRESULT hr = cf->QueryInterface(riid, ppv);
+    cf->Release();
+    return hr;
+}
+__attribute__((constructor)) static void tt_reg_mime_html_cf(void) {
+    tt_com_register_class_object(&CLSID_MimeHtmlProtocol_, get_mime_html_protocol_cf);
+}
 TT_COM_CLASS_AGG(StillImage,      CLSID_StillImage_,          create_still_image_agg)
 TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
 
