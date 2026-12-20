@@ -5718,3 +5718,12 @@ src/actctx.cpp                 ^wave_1348_core_handles_iocp_siblings\b
 src/ntdll_ktm_syscalls.cpp     ^wave_1348_core_handles_iocp_siblings\b
 src/ntdll_sysadmin_syscalls.cpp ^wave_1348_core_handles_iocp_siblings\b
 src/d3dkmt.cpp                 ^wave_1348_core_handles_iocp_siblings\b
+# wave_1351_media_tls_p5_siblings: Pass-5B Media/ACM/MF/MSVFW + Pass-5D Schannel + Pass-5A ComCtl32 sibling closure
+tests/wave_1351_media_tls_p5_siblings.c ^wave_1351_media_tls_p5_siblings\b
+src/msacm.cpp             ^wave_1351_media_tls_p5_siblings\b
+src/dshow_classes.cpp     ^wave_1351_media_tls_p5_siblings\b
+src/mfav.cpp              ^wave_1351_media_tls_p5_siblings\b
+src/mftransform.cpp       ^wave_1351_media_tls_p5_siblings\b
+src/msvfw32.cpp           ^wave_1351_media_tls_p5_siblings\b
+src/schannel.cpp          ^wave_1351_media_tls_p5_siblings\b
+src/comctl32.cpp          ^wave_1351_media_tls_p5_siblings\b

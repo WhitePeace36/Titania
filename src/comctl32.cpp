@@ -1314,7 +1314,7 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_rebar, (void *)rebar_proc)
 static WNDPROC_ tt_rebar_proc(void) { return rebar_proc; }
 
-struct ipaddr_state {
+struct ipaddr_state : tt::ctl_base {
     HWND edits[4] = {};
     BYTE vals[4] = {};
     BYTE min_v[4] = { 0, 0, 0, 0 };
@@ -1325,8 +1325,6 @@ struct ipaddr_state {
 
 static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
-    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
@@ -1334,14 +1332,13 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     typedef HWND (WINAPI *sf_t)(HWND);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef BOOL (WINAPI *mw_t)(HWND, int, int, int, int, BOOL);
-    auto pGwl = u32<gwl_t>("GetWindowLongPtrW");
-    auto pSwl = u32<swl_t>("SetWindowLongPtrW");
     auto pDwp = u32<dwp_t>("DefWindowProcW");
-    ipaddr_state *st = pGwl ? (ipaddr_state *)pGwl(h, 0) : nullptr;
+    tt::CtlRef<ipaddr_state> ref = tt::ctl_pin<ipaddr_state>(h);
+    ipaddr_state *st = ref.get();
     if (m == 0x0081 /* WM_NCCREATE */) {
-        st = new (std::nothrow) ipaddr_state();
+        st = tt::ctl_attach<ipaddr_state>(h);
         if (!st) return FALSE;
-        if (pSwl) pSwl(h, 0, (LONG_PTR)st);
+        ref = tt::CtlRef<ipaddr_state>(st);
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
     if (m == 0x0001 /* WM_CREATE */ && st) {
@@ -1350,9 +1347,15 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         static const WCHAR kEdit[] = { 'E', 'd', 'i', 't', 0 };
         if (pCw) {
             for (int i = 0; i < 4; i++) {
-                st->edits[i] = pCw(0, kEdit, nullptr, 0x50002001u /* WS_CHILD|WS_VISIBLE|ES_CENTER|ES_NUMBER */,
-                                   i * 30, 0, 26, 20, h, (HANDLE)(ULONG_PTR)(100 + i), nullptr, nullptr);
-                if (st->edits[i] && pSm) pSm(st->edits[i], 0x00C5 /* EM_LIMITTEXT */, 3, 0);
+                if (st->dead) break;
+                HWND ed = pCw(0, kEdit, nullptr, 0x50002001u /* WS_CHILD|WS_VISIBLE|ES_CENTER|ES_NUMBER */,
+                              i * 30, 0, 26, 20, h, (HANDLE)(ULONG_PTR)(100 + i), nullptr, nullptr);
+                if (st->dead) break;
+                st->edits[i] = ed;
+                if (ed && pSm) {
+                    pSm(ed, 0x00C5 /* EM_LIMITTEXT */, 3, 0);
+                    if (st->dead) break;
+                }
             }
         }
         return 0;
@@ -1365,8 +1368,14 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             int w = std::max(0, (int)(rc.right - rc.left));
             int cy = std::max(0, (int)(rc.bottom - rc.top));
             int fw = w / 4;
-            for (int i = 0; i < 4; i++)
-                if (st->edits[i]) pMw(st->edits[i], i * fw, 0, fw > 2 ? fw - 2 : fw, cy, TRUE);
+            for (int i = 0; i < 4; i++) {
+                if (st->dead) break;
+                HWND ed = st->edits[i];
+                if (ed) {
+                    pMw(ed, i * fw, 0, fw > 2 ? fw - 2 : fw, cy, TRUE);
+                    if (st->dead) break;
+                }
+            }
         }
         return 0;
     }
@@ -1376,11 +1385,10 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (auto pDo = (do_t)tt_builtin_lookup("gdi32", "DeleteObject")) pDo(st->font);
             st->font = nullptr;
         }
-        if (pSwl) pSwl(h, 0, 0);
-        delete st;
+        tt::ctl_detach<ipaddr_state>(h);
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     }
-    if (!st) return pDwp ? pDwp(h, m, wp, lp) : 0;
+    if (!st || st->dead) return pDwp ? pDwp(h, m, wp, lp) : 0;
     auto fmt_ip = [&](char *buf, size_t cap) -> int {
         return snprintf(buf, cap, "%u.%u.%u.%u",
                         st->blank[0] ? 0u : (unsigned)st->vals[0],
@@ -1407,16 +1415,26 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0007: /* WM_SETFOCUS */ {
         auto pSf = u32<sf_t>("SetFocus");
         auto pSm = u32<sm_t>("SendMessageW");
-        if (st->edits[0]) {
-            if (pSf) pSf(st->edits[0]);
-            if (pSm) pSm(st->edits[0], 0x00B1 /* EM_SETSEL */, 0, -1);
+        HWND ed = st->edits[0];
+        if (ed) {
+            if (pSf) pSf(ed);
+            if (!st->dead && pSm && st->edits[0]) pSm(st->edits[0], 0x00B1 /* EM_SETSEL */, 0, -1);
         }
         return 0;
     }
     case 0x0030: /* WM_SETFONT */ {
         st->font = (HANDLE)wp;
         auto pSm = u32<sm_t>("SendMessageW");
-        if (pSm) for (int i = 0; i < 4; i++) if (st->edits[i]) pSm(st->edits[i], 0x0030, wp, lp);
+        if (pSm) {
+            for (int i = 0; i < 4; i++) {
+                if (st->dead) break;
+                HWND ed = st->edits[i];
+                if (ed) {
+                    pSm(ed, 0x0030, wp, lp);
+                    if (st->dead) break;
+                }
+            }
+        }
         return 0;
     }
     case 0x0031: /* WM_GETFONT */
@@ -1428,9 +1446,14 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         auto pSwt = u32<swt_t>("SetWindowTextW");
         static const WCHAR kEmpty[] = { 0 };
         for (int i = 0; i < 4; i++) {
+            if (st->dead) break;
             st->blank[i] = true;
             st->vals[i] = 0;
-            if (st->edits[i] && pSwt) pSwt(st->edits[i], kEmpty);
+            HWND ed = st->edits[i];
+            if (ed && pSwt) {
+                pSwt(ed, kEmpty);
+                if (st->dead) break;
+            }
         }
         return 1;
     }
@@ -1438,18 +1461,21 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DWORD addr = (DWORD)lp;
         auto pSwt = u32<swt_t>("SetWindowTextW");
         for (int i = 0; i < 4; i++) {
+            if (st->dead) break;
             BYTE v = (BYTE)((addr >> ((3 - i) * 8)) & 0xFFu);
             /* Win11: out-of-range fields are left unchanged (retaining previous value or blank state) */
             if (v < st->min_v[i] || v > st->max_v[i]) continue;
             st->vals[i] = v;
             st->blank[i] = false;
-            if (st->edits[i] && pSwt) {
+            HWND ed = st->edits[i];
+            if (ed && pSwt) {
                 char buf[8];
                 int n = snprintf(buf, sizeof(buf), "%u", (unsigned)v);
                 WCHAR wb[8];
                 for (int k = 0; k < n; k++) wb[k] = (WCHAR)(unsigned char)buf[k];
                 wb[n] = 0;
-                pSwt(st->edits[i], wb);
+                pSwt(ed, wb);
+                if (st->dead) break;
             }
         }
         return 1;
@@ -1478,9 +1504,10 @@ static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int idx = (wp < 4) ? (int)wp : 0;
         auto pSf = u32<sf_t>("SetFocus");
         auto pSm = u32<sm_t>("SendMessageW");
-        if (st->edits[idx]) {
-            if (pSf) pSf(st->edits[idx]);
-            if (pSm) pSm(st->edits[idx], 0x00B1 /* EM_SETSEL */, 0, -1);
+        HWND ed = st->edits[idx];
+        if (ed) {
+            if (pSf) pSf(ed);
+            if (!st->dead && pSm && st->edits[idx]) pSm(st->edits[idx], 0x00B1 /* EM_SETSEL */, 0, -1);
         }
         return 1;
     }
@@ -1494,7 +1521,7 @@ static WNDPROC_ tt_ipaddress_proc(void) { return ipaddress_proc; }
 
 struct SYSTEMTIME_DT_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 struct FILETIME_DT_ { DWORD dwLowDateTime, dwHighDateTime; };
-struct datetime_state {
+struct datetime_state : tt::ctl_base {
     SYSTEMTIME_DT_ cur = {};
     SYSTEMTIME_DT_ min_st = {}, max_st = {};
     DWORD range_flags = 0;
@@ -1638,16 +1665,14 @@ static std::u16string dt_format_text(HWND h, const datetime_state *st)
 
 static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
-    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
-    auto pGwl = u32<gwl_t>("GetWindowLongPtrW");
-    auto pSwl = u32<swl_t>("SetWindowLongPtrW");
     auto pDwp = u32<dwp_t>("DefWindowProcW");
-    datetime_state *st = pGwl ? (datetime_state *)pGwl(h, 0) : nullptr;
+    tt::CtlRef<datetime_state> ref = tt::ctl_pin<datetime_state>(h);
+    datetime_state *st = ref.get();
     if (m == 0x0081 /* WM_NCCREATE */) {
-        st = new (std::nothrow) datetime_state();
+        st = tt::ctl_attach<datetime_state>(h);
         if (!st) return FALSE;
+        ref = tt::CtlRef<datetime_state>(st);
         typedef void (WINAPI *glt_t)(SYSTEMTIME_DT_ *);
         auto pGlt = (glt_t)tt_builtin_lookup("kernel32", "GetLocalTime");
         if (pGlt) pGlt(&st->cur);
@@ -1659,7 +1684,6 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             copy.lpszName = nullptr; /* DateTimePicker does not store initial window text */
             lp = (LPARAM)&copy;
         }
-        if (pSwl) pSwl(h, 0, (LONG_PTR)st);
         return pDwp ? pDwp(h, m, wp, lp) : TRUE;
     }
     if (m == 0x0001 /* WM_CREATE */ && st) {
@@ -1668,11 +1692,10 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (m == 0x0082 /* WM_NCDESTROY */) {
-        if (pSwl) pSwl(h, 0, 0);
-        delete st;
+        tt::ctl_detach<datetime_state>(h);
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     }
-    if (!st) return pDwp ? pDwp(h, m, wp, lp) : 0;
+    if (!st || st->dead) return pDwp ? pDwp(h, m, wp, lp) : 0;
     switch (m) {
     case 0x007C: /* WM_STYLECHANGING */ {
         if (wp == (WPARAM)(INT_PTR)-16 /* GWL_STYLE */ && lp && tt_mem_writable((void *)lp, 2 * sizeof(DWORD))) {

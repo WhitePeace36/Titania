@@ -305,6 +305,11 @@ AVPixelFormat tt_av_pixel_format(const GUID &sub, bool *swap_uv)
     static constexpr GUID MF_UYVY   = { 0x59565955, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
     static constexpr GUID MF_YVYU   = { 0x55595659, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
     static constexpr GUID MF_AYUV   = { 0x56555941, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_P208   = { 0x38303250, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_420O   = { 0x4f303234, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_Y42T   = { 0x54323459, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_Y216   = { 0x36313259, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_YVU9   = { 0x39555659, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
     if (tt_guid_eq(sub, MFVideoFormat_RGB32)) return AV_PIX_FMT_BGR0;
     if (tt_guid_eq(sub, MFVideoFormat_ARGB32)) return AV_PIX_FMT_BGRA;
     if (tt_guid_eq(sub, MFVideoFormat_RGB24)) return AV_PIX_FMT_BGR24;
@@ -312,12 +317,19 @@ AVPixelFormat tt_av_pixel_format(const GUID &sub, bool *swap_uv)
     if (tt_guid_eq(sub, MF_RGB555)) return AV_PIX_FMT_RGB555LE;
     if (tt_guid_eq(sub, MF_RGB8) || tt_guid_eq(sub, DS_RGB8)) return AV_PIX_FMT_GRAY8;
     if (tt_guid_eq(sub, MFVideoFormat_NV12)) return AV_PIX_FMT_NV12;
+    if (tt_guid_eq(sub, MF_P208)) return AV_PIX_FMT_NV16;
     if (tt_guid_eq(sub, MFVideoFormat_YUY2)) return AV_PIX_FMT_YUYV422;
-    if (tt_guid_eq(sub, MF_UYVY)) return AV_PIX_FMT_UYVY422;
+    if (tt_guid_eq(sub, MF_UYVY) || tt_guid_eq(sub, MF_Y42T)) return AV_PIX_FMT_UYVY422;
     if (tt_guid_eq(sub, MF_YVYU)) return AV_PIX_FMT_YVYU422;
-    if (tt_guid_eq(sub, MF_AYUV)) return AV_PIX_FMT_BGRA;
-    if (tt_guid_eq(sub, MFVideoFormat_I420) || tt_guid_eq(sub, MFVideoFormat_IYUV)) return AV_PIX_FMT_YUV420P;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 30, 100)
+    if (tt_guid_eq(sub, MF_AYUV)) return AV_PIX_FMT_VUYA;
+#endif
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+    if (tt_guid_eq(sub, MF_Y216)) return AV_PIX_FMT_Y216LE;
+#endif
+    if (tt_guid_eq(sub, MFVideoFormat_I420) || tt_guid_eq(sub, MFVideoFormat_IYUV) || tt_guid_eq(sub, MF_420O)) return AV_PIX_FMT_YUV420P;
     if (tt_guid_eq(sub, MFVideoFormat_YV12)) { *swap_uv = true; return AV_PIX_FMT_YUV420P; }
+    if (tt_guid_eq(sub, MF_YVU9)) { *swap_uv = true; return AV_PIX_FMT_YUV410P; }
     return AV_PIX_FMT_NONE;
 }
 
@@ -504,8 +516,21 @@ static void pix_stride_and_size(AVPixelFormat pix, UINT w, UINT h, UINT *stride_
         *stride_out = w;
         *size_out = w * h + ((w + 1) / 2) * ((h + 1) / 2) * 2;
         return;
+    case AV_PIX_FMT_NV16:
+        *stride_out = w;
+        *size_out = w * h + ((w + 1) / 2) * h * 2;
+        return;
+    case AV_PIX_FMT_YUV410P:
+        *stride_out = w;
+        *size_out = w * h + ((w + 3) / 4) * ((h + 3) / 4) * 2;
+        return;
+    case AV_PIX_FMT_GRAY8:
+        *stride_out = w;
+        *size_out = w * h;
+        return;
     case AV_PIX_FMT_YUYV422:
     case AV_PIX_FMT_UYVY422:
+    case AV_PIX_FMT_YVYU422:
     case AV_PIX_FMT_RGB565LE:
     case AV_PIX_FMT_RGB555LE:
         *stride_out = w * 2;
@@ -613,7 +638,11 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     if (o.video) {
         if (f->width <= 0 || f->height <= 0 || o.w <= 0 || o.h <= 0 || o.pix == AV_PIX_FMT_NONE) return E_FAIL;
         auto is_422 = [](int pf) {
-            return pf == AV_PIX_FMT_YUYV422 || pf == AV_PIX_FMT_UYVY422 || pf == AV_PIX_FMT_YVYU422;
+            return pf == AV_PIX_FMT_YUYV422 || pf == AV_PIX_FMT_UYVY422 || pf == AV_PIX_FMT_YVYU422 || pf == AV_PIX_FMT_NV16
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 0, 100)
+                || pf == AV_PIX_FMT_Y216LE
+#endif
+                ;
         };
         int sx = o.src_x, sy = o.src_y, sw = o.src_w ? o.src_w : f->width, sh = o.src_h ? o.src_h : f->height;
         if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || (int64_t)sx + sw > f->width || (int64_t)sy + sh > f->height) {
@@ -665,9 +694,19 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
             } else {
                 planes[0] += (ptrdiff_t)dy * lines[0] + dx;
                 if (o.pix == AV_PIX_FMT_NV12) planes[1] += (ptrdiff_t)(dy / 2) * lines[1] + (dx & ~1);
+                else if (o.pix == AV_PIX_FMT_NV16) planes[1] += (ptrdiff_t)dy * lines[1] + (dx & ~1);
                 else if (o.pix == AV_PIX_FMT_YUV420P) {
                     planes[1] += (ptrdiff_t)(dy / 2) * lines[1] + dx / 2;
                     planes[2] += (ptrdiff_t)(dy / 2) * lines[2] + dx / 2;
+                } else if (o.pix == AV_PIX_FMT_YUV410P) {
+                    planes[1] += (ptrdiff_t)(dy / 4) * lines[1] + dx / 4;
+                    planes[2] += (ptrdiff_t)(dy / 4) * lines[2] + dx / 4;
+                } else if (o.pix == AV_PIX_FMT_YUV411P) {
+                    planes[1] += (ptrdiff_t)dy * lines[1] + dx / 4;
+                    planes[2] += (ptrdiff_t)dy * lines[2] + dx / 4;
+                } else if (o.pix == AV_PIX_FMT_YUV444P) {
+                    planes[1] += (ptrdiff_t)dy * lines[1] + dx;
+                    planes[2] += (ptrdiff_t)dy * lines[2] + dx;
                 }
             }
         }
@@ -680,9 +719,19 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
             } else {
                 src_planes[0] += (ptrdiff_t)sy * src_lines[0] + sx;
                 if (f->format == AV_PIX_FMT_NV12) src_planes[1] += (ptrdiff_t)(sy / 2) * src_lines[1] + (sx & ~1);
+                else if (f->format == AV_PIX_FMT_NV16) src_planes[1] += (ptrdiff_t)sy * src_lines[1] + (sx & ~1);
                 else if (f->format == AV_PIX_FMT_YUV420P) {
                     src_planes[1] += (ptrdiff_t)(sy / 2) * src_lines[1] + sx / 2;
                     src_planes[2] += (ptrdiff_t)(sy / 2) * src_lines[2] + sx / 2;
+                } else if (f->format == AV_PIX_FMT_YUV410P) {
+                    src_planes[1] += (ptrdiff_t)(sy / 4) * src_lines[1] + sx / 4;
+                    src_planes[2] += (ptrdiff_t)(sy / 4) * src_lines[2] + sx / 4;
+                } else if (f->format == AV_PIX_FMT_YUV411P) {
+                    src_planes[1] += (ptrdiff_t)sy * src_lines[1] + sx / 4;
+                    src_planes[2] += (ptrdiff_t)sy * src_lines[2] + sx / 4;
+                } else if (f->format == AV_PIX_FMT_YUV444P) {
+                    src_planes[1] += (ptrdiff_t)sy * src_lines[1] + sx;
+                    src_planes[2] += (ptrdiff_t)sy * src_lines[2] + sx;
                 }
             }
         }

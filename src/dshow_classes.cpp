@@ -11,6 +11,7 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
+#include "mf_ffmpeg.h"
 #include "util/ascii.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -3244,6 +3245,62 @@ public:
     HRESULT WINAPI ReleaseBuffer(IMediaSample_ *s) override { return inner_->ReleaseBuffer(s); }
 };
 
+static bool ds_av_decoder_available(uint8_t in_fk)
+{
+#ifdef TT_HAVE_FFMPEG
+    if (!tt_av_load()) return false;
+    if (in_fk == 3) return av.avcodec_find_decoder(AV_CODEC_ID_MP2) != nullptr || av.avcodec_find_decoder(AV_CODEC_ID_MP1) != nullptr;
+    if (in_fk == 5) return av.avcodec_find_decoder(AV_CODEC_ID_MP3) != nullptr;
+    if (in_fk == 6) return av.avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO) != nullptr || av.avcodec_find_decoder(AV_CODEC_ID_MPEG1VIDEO) != nullptr;
+    return true;
+#else
+    (void)in_fk;
+    return false;
+#endif
+}
+
+static size_t ds_mpeg_audio_frame_bytes(const BYTE *h, size_t avail)
+{
+    if (avail < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
+    int ver = (h[1] >> 3) & 3;
+    int layer = (h[1] >> 1) & 3;
+    int br_idx = (h[2] >> 4) & 0xF;
+    int sr_idx = (h[2] >> 2) & 3;
+    int pad = (h[2] >> 1) & 1;
+    if (ver == 1 || layer == 0 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
+    static const int br_v1_l1[16] = { 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0 };
+    static const int br_v1_l2[16] = { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0 };
+    static const int br_v1_l3[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+    static const int br_v2_l1[16] = { 0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0 };
+    static const int br_v2_l23[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+    static const int sr_v1[4] = { 44100, 48000, 32000, 0 };
+    static const int sr_v2[4] = { 22050, 24000, 16000, 0 };
+    static const int sr_v25[4] = { 11025, 12000, 8000, 0 };
+    int br = 0;
+    if (ver == 3) br = (layer == 3 ? br_v1_l1[br_idx] : layer == 2 ? br_v1_l2[br_idx] : br_v1_l3[br_idx]) * 1000;
+    else br = (layer == 3 ? br_v2_l1[br_idx] : br_v2_l23[br_idx]) * 1000;
+    int sr = (ver == 3 ? sr_v1[sr_idx] : ver == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
+    if (!br || !sr) return 0;
+    if (layer == 3) return (size_t)((12 * br / sr + pad) * 4);
+    if (layer == 2) return (size_t)(144 * br / sr + pad);
+    return (size_t)((ver == 3 ? 144 : 72) * br / sr + pad);
+}
+
+#pragma pack(push, 1)
+struct ACMSTREAMHEADER_DS {
+    DWORD cbStruct, fdwStatus;
+    DWORD_PTR dwUser;
+    BYTE *pbSrc;
+    DWORD cbSrcLength, cbSrcLengthUsed;
+    DWORD_PTR dwSrcUser;
+    BYTE *pbDst;
+    DWORD cbDstLength, cbDstLengthUsed;
+    DWORD_PTR dwDstUser;
+    DWORD dwReservedDriver[sizeof(void *) == 8 ? 15 : 10];
+};
+#pragma pack(pop)
+static_assert(sizeof(ACMSTREAMHEADER_DS) == (sizeof(void *) == 8 ? 124 : 84));
+
 class GenericInPin final : public ds::InputPin {
 public:
     GUID accept_major_;
@@ -3307,6 +3364,7 @@ public:
         } else if (in_fmt_kind_ == 2) {
             return colorconv_validate_mt(mt);
         } else if (in_fmt_kind_ == 3) {
+            if (!ds_av_decoder_available(3)) return S_FALSE;
             if (mt->formattype != FORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < 16 ||
                 !tt_mem_readable(mt->pbFormat, 16))
                 return S_FALSE;
@@ -3325,6 +3383,7 @@ public:
                 if (layer == 4 /* ACM_MPEG_LAYER3 */) return S_FALSE;
             }
         } else if (in_fmt_kind_ == 5) {
+            if (!ds_av_decoder_available(5)) return S_FALSE;
             if (mt->formattype != FORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < 16 ||
                 !tt_mem_readable(mt->pbFormat, 16))
                 return S_FALSE;
@@ -3332,6 +3391,7 @@ public:
             memcpy(&wf, mt->pbFormat, 16);
             if (wf.wFormatTag != 0x0055 /* WAVE_FORMAT_MPEGLAYER3 */) return S_FALSE;
         } else if (in_fmt_kind_ == 6) {
+            if (!ds_av_decoder_available(6)) return S_FALSE;
             if (mt->subtype != MEDIASUBTYPE_MPEG1Payload_ && mt->subtype != MEDIASUBTYPE_MPEG1Packet_)
                 return S_FALSE;
             if (mt->formattype != FORMAT_MPEGVideo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_))
@@ -3591,6 +3651,7 @@ public:
         return hr;
     }
     void sync_color_out_alloc();
+    void close_codecs();
     HRESULT WINAPI Disconnect() override
     {
         HRESULT hr = ds::OutputPin::Disconnect();
@@ -3605,6 +3666,7 @@ public:
             old_a.reset();
             old_i.reset();
             if (fmt_kind_ == 3) sync_color_out_alloc();
+            close_codecs();
         }
         return hr;
     }
@@ -3837,7 +3899,8 @@ public:
             LONG w = vih->bmiHeader.biWidth > 0 ? vih->bmiHeader.biWidth : 320;
             LONG h = vih->bmiHeader.biHeight != 0 ? vih->bmiHeader.biHeight : 240;
             LONG ah = h < 0 ? -h : h;
-            DWORD img_sz = (DWORD)((uint64_t)(uint32_t)w * (uint64_t)(uint32_t)ah * (t.bitcount / 8u));
+            uint64_t row_stride = ((uint64_t)(uint32_t)w * (t.bitcount / 8u) + 3ull) & ~3ull;
+            DWORD img_sz = (DWORD)(row_stride * (uint64_t)(uint32_t)ah);
             vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
             vih->bmiHeader.biWidth = w;
             vih->bmiHeader.biHeight = h;
@@ -4480,6 +4543,189 @@ public:
         vfw_close_locked();
         pthread_mutex_unlock(&vfw_mu_);
     }
+    /* ACM Wrapper: persistent msacm32 stream open across samples until Stop/disconnect/destroy. */
+    typedef UINT (WINAPI *acm_open_t)(HANDLE *, HANDLE, const void *, const void *, const void *, DWORD_PTR, DWORD_PTR, DWORD);
+    typedef UINT (WINAPI *acm_close_t)(HANDLE, DWORD);
+    typedef UINT (WINAPI *acm_hdr_t)(HANDLE, ACMSTREAMHEADER_DS *, DWORD);
+    typedef UINT (WINAPI *acm_reset_t)(HANDLE, DWORD);
+    pthread_mutex_t acm_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    HANDLE acm_has_ = nullptr;
+    acm_close_t acm_close_fn_ = nullptr;
+    acm_hdr_t acm_prep_fn_ = nullptr;
+    acm_hdr_t acm_conv_fn_ = nullptr;
+    acm_hdr_t acm_unprep_fn_ = nullptr;
+    acm_reset_t acm_reset_fn_ = nullptr;
+    std::vector<BYTE> acm_in_fmt_, acm_out_fmt_;
+    bool acm_started_ = false;
+    void acm_close_locked()
+    {
+        if (acm_has_ && acm_close_fn_) acm_close_fn_(acm_has_, 0);
+        acm_has_ = nullptr;
+        acm_in_fmt_.clear();
+        acm_out_fmt_.clear();
+        acm_started_ = false;
+    }
+    void acm_close()
+    {
+        pthread_mutex_lock(&acm_mu_);
+        acm_close_locked();
+        pthread_mutex_unlock(&acm_mu_);
+    }
+    bool acm_open_locked(const AM_MEDIA_TYPE &in_mt, const AM_MEDIA_TYPE &out_mt)
+    {
+        if (!in_mt.pbFormat || in_mt.cbFormat < 16 || !out_mt.pbFormat || out_mt.cbFormat < 16) return false;
+        if (acm_has_ && acm_in_fmt_.size() == in_mt.cbFormat && acm_out_fmt_.size() == out_mt.cbFormat &&
+            memcmp(acm_in_fmt_.data(), in_mt.pbFormat, in_mt.cbFormat) == 0 &&
+            memcmp(acm_out_fmt_.data(), out_mt.pbFormat, out_mt.cbFormat) == 0)
+            return true;
+        acm_close_locked();
+        auto fn_open = (acm_open_t)tt_builtin_lookup("msacm32", "acmStreamOpen");
+        acm_close_fn_ = (acm_close_t)tt_builtin_lookup("msacm32", "acmStreamClose");
+        acm_prep_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamPrepareHeader");
+        acm_conv_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamConvert");
+        acm_unprep_fn_ = (acm_hdr_t)tt_builtin_lookup("msacm32", "acmStreamUnprepareHeader");
+        acm_reset_fn_ = (acm_reset_t)tt_builtin_lookup("msacm32", "acmStreamReset");
+        if (!fn_open || !acm_close_fn_ || !acm_prep_fn_ || !acm_conv_fn_ || !acm_unprep_fn_)
+            return false;
+        HANDLE has = nullptr;
+        if (fn_open(&has, nullptr, in_mt.pbFormat, out_mt.pbFormat, nullptr, 0, 0, 0) != 0 || !has)
+            return false;
+        acm_has_ = has;
+        acm_in_fmt_.assign(in_mt.pbFormat, in_mt.pbFormat + in_mt.cbFormat);
+        acm_out_fmt_.assign(out_mt.pbFormat, out_mt.pbFormat + out_mt.cbFormat);
+        acm_started_ = false;
+        return true;
+    }
+    /* FFmpeg avcodec state for CMpegAudioCodec, MPEGLayer3Decoder, and CMpegVideoCodec. */
+    pthread_mutex_t mpeg_mu_ = PTHREAD_MUTEX_INITIALIZER;
+#ifdef TT_HAVE_FFMPEG
+    AVCodecContext *mpeg_ctx_ = nullptr;
+    AVPacket *mpeg_pkt_ = nullptr;
+    AVFrame *mpeg_frm_ = nullptr;
+    SwsContext *mpeg_sws_ = nullptr;
+    int mpeg_sws_sw_ = 0, mpeg_sws_sh_ = 0, mpeg_sws_sfmt_ = -1;
+    int mpeg_sws_dw_ = 0, mpeg_sws_dh_ = 0, mpeg_sws_dfmt_ = -1;
+    AVCodecID mpeg_id_ = AV_CODEC_ID_NONE;
+    std::vector<uint8_t> mpeg_pad_;
+    std::vector<uint8_t> mpeg_vbuf_;
+    void mpeg_close_locked()
+    {
+        if (mpeg_sws_) { av.sws_freeContext(mpeg_sws_); mpeg_sws_ = nullptr; }
+        mpeg_sws_sw_ = mpeg_sws_sh_ = mpeg_sws_dw_ = mpeg_sws_dh_ = 0;
+        mpeg_sws_sfmt_ = mpeg_sws_dfmt_ = -1;
+        if (mpeg_ctx_) av.avcodec_free_context(&mpeg_ctx_);
+        if (mpeg_pkt_) av.av_packet_free(&mpeg_pkt_);
+        if (mpeg_frm_) av.av_frame_free(&mpeg_frm_);
+        mpeg_id_ = AV_CODEC_ID_NONE;
+    }
+    bool mpeg_open_locked(AVCodecID id)
+    {
+        if (mpeg_ctx_ && mpeg_id_ == id) return true;
+        mpeg_close_locked();
+        if (!tt_av_load()) return false;
+        const AVCodec *codec = av.avcodec_find_decoder(id);
+        if (!codec && id == AV_CODEC_ID_MPEG1VIDEO) codec = av.avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
+        if (!codec) return false;
+        mpeg_ctx_ = av.avcodec_alloc_context3(codec);
+        mpeg_pkt_ = av.av_packet_alloc();
+        mpeg_frm_ = av.av_frame_alloc();
+        if (!mpeg_ctx_ || !mpeg_pkt_ || !mpeg_frm_ || av.avcodec_open2(mpeg_ctx_, codec, nullptr) < 0) {
+            mpeg_close_locked();
+            return false;
+        }
+        mpeg_id_ = id;
+        return true;
+    }
+    void mpeg_flush()
+    {
+        pthread_mutex_lock(&mpeg_mu_);
+        if (mpeg_ctx_) av.avcodec_flush_buffers(mpeg_ctx_);
+        pthread_mutex_unlock(&mpeg_mu_);
+    }
+    void mpeg_close()
+    {
+        pthread_mutex_lock(&mpeg_mu_);
+        mpeg_close_locked();
+        pthread_mutex_unlock(&mpeg_mu_);
+    }
+    bool mpeg_convert_video_locked(const AVFrame *f, const AM_MEDIA_TYPE &out_mt, std::vector<uint8_t> *out)
+    {
+        const BITMAPINFOHEADER_ *ob = ds::mt_bih(&out_mt);
+        int dw = (ob && ob->biWidth > 0 && ob->biWidth <= 16384) ? (int)ob->biWidth : f->width;
+        int dh = (ob && ob->biHeight != 0 && ob->biHeight != INT32_MIN) ? (ob->biHeight < 0 ? -(int)ob->biHeight : (int)ob->biHeight) : f->height;
+        if (dw <= 0 || dw > 16384 || dh <= 0 || dh > 16384 || f->width <= 0 || f->height <= 0) return false;
+        bool swap_uv = false, is_y41p = false, is_rgb = false;
+        AVPixelFormat dfmt = AV_PIX_FMT_BGR0;
+        int bpp = 4;
+        if (out_mt.subtype == MEDIASUBTYPE_RGB32) { dfmt = AV_PIX_FMT_BGR0; bpp = 4; is_rgb = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_RGB24) { dfmt = AV_PIX_FMT_BGR24; bpp = 3; is_rgb = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_RGB565) { dfmt = AV_PIX_FMT_RGB565LE; bpp = 2; is_rgb = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_RGB555) { dfmt = AV_PIX_FMT_RGB555LE; bpp = 2; is_rgb = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_RGB8 || out_mt.subtype == MEDIASUBTYPE_RGB8_) { dfmt = AV_PIX_FMT_GRAY8; bpp = 1; is_rgb = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_YUY2) { dfmt = AV_PIX_FMT_YUYV422; bpp = 2; }
+        else if (out_mt.subtype == MEDIASUBTYPE_UYVY_) { dfmt = AV_PIX_FMT_UYVY422; bpp = 2; }
+        else if (out_mt.subtype == MEDIASUBTYPE_YV12) { dfmt = AV_PIX_FMT_YUV420P; swap_uv = true; }
+        else if (out_mt.subtype == MEDIASUBTYPE_Y41P_) { dfmt = AV_PIX_FMT_YUV411P; is_y41p = true; }
+        else { dfmt = AV_PIX_FMT_BGR0; bpp = 4; is_rgb = true; }
+        if (mpeg_sws_ && (mpeg_sws_sw_ != f->width || mpeg_sws_sh_ != f->height || mpeg_sws_sfmt_ != f->format ||
+                          mpeg_sws_dw_ != dw || mpeg_sws_dh_ != dh || mpeg_sws_dfmt_ != (int)dfmt)) {
+            av.sws_freeContext(mpeg_sws_);
+            mpeg_sws_ = nullptr;
+        }
+        if (!mpeg_sws_) {
+            mpeg_sws_ = av.sws_getContext(f->width, f->height, (AVPixelFormat)f->format, dw, dh, dfmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            mpeg_sws_sw_ = f->width; mpeg_sws_sh_ = f->height; mpeg_sws_sfmt_ = f->format;
+            mpeg_sws_dw_ = dw; mpeg_sws_dh_ = dh; mpeg_sws_dfmt_ = (int)dfmt;
+        }
+        if (!mpeg_sws_) return false;
+        if (is_y41p) {
+            int sz = av.av_image_get_buffer_size(AV_PIX_FMT_YUV411P, dw, dh, 1);
+            if (sz <= 0) return false;
+            mpeg_vbuf_.resize((size_t)sz);
+            uint8_t *pl[4] = {}; int ln[4] = {};
+            av.av_image_fill_arrays(pl, ln, mpeg_vbuf_.data(), AV_PIX_FMT_YUV411P, dw, dh, 1);
+            av.sws_scale(mpeg_sws_, f->data, f->linesize, 0, f->height, pl, ln);
+            size_t row_b = (size_t)((dw + 7) / 8) * 12u;
+            out->assign(row_b * (size_t)dh, 0);
+            for (int y = 0; y < dh; ++y) {
+                const uint8_t *yr = pl[0] + (size_t)y * (size_t)ln[0];
+                const uint8_t *ur = pl[1] + (size_t)y * (size_t)ln[1];
+                const uint8_t *vr = pl[2] + (size_t)y * (size_t)ln[2];
+                uint8_t *dr = out->data() + (size_t)y * row_b;
+                for (int x = 0; x < dw; x += 8) {
+                    auto yp = [&](int o) { return (x + o < dw) ? yr[x + o] : (uint8_t)16; };
+                    uint8_t u0 = ur[x / 4], v0 = vr[x / 4];
+                    uint8_t u4 = (x + 4 < dw) ? ur[(x + 4) / 4] : u0;
+                    uint8_t v4 = (x + 4 < dw) ? vr[(x + 4) / 4] : v0;
+                    uint8_t *g = dr + (size_t)(x / 8) * 12u;
+                    g[0] = u0; g[1] = yp(0); g[2] = v0; g[3] = yp(1);
+                    g[4] = u4; g[5] = yp(2); g[6] = v4; g[7] = yp(3);
+                    g[8] = yp(4); g[9] = yp(5); g[10] = yp(6); g[11] = yp(7);
+                }
+            }
+            return true;
+        }
+        uint8_t *pl[4] = {}; int ln[4] = {};
+        if (is_rgb) {
+            size_t stride = ((size_t)dw * (size_t)bpp + 3u) & ~3u;
+            out->assign(stride * (size_t)dh, 0);
+            bool bottom_up = !ob || ob->biHeight > 0;
+            pl[0] = bottom_up ? (out->data() + stride * (size_t)(dh - 1)) : out->data();
+            ln[0] = bottom_up ? -(int)stride : (int)stride;
+        } else {
+            int sz = av.av_image_get_buffer_size(dfmt, dw, dh, 1);
+            if (sz <= 0) return false;
+            out->assign((size_t)sz, 0);
+            av.av_image_fill_arrays(pl, ln, out->data(), dfmt, dw, dh, 1);
+            if (swap_uv) { uint8_t *t = pl[1]; pl[1] = pl[2]; pl[2] = t; }
+        }
+        av.sws_scale(mpeg_sws_, f->data, f->linesize, 0, f->height, pl, ln);
+        return true;
+    }
+#else
+    void mpeg_flush() {}
+    void mpeg_close() {}
+#endif
     /* stream start: validated copy of the input format, ICOpen + DECOMPRESS(EX)_BEGIN once */
     bool vfw_open_locked(const VIDEOINFOHEADER_ &out)
     {
@@ -4656,6 +4902,8 @@ public:
     void destroy() override
     {
         vfw_close();
+        acm_close();
+        mpeg_close();
         detach_color_alloc();
         clear_color_pending();
         if (clsid_ == CLSID_AudioRecord) {
@@ -4681,6 +4929,8 @@ public:
         stream_pts_ = 0;
         HRESULT hr = SafeBaseFilter::Stop();
         vfw_close();   /* after state_ is Stopped: a Receive in flight can no longer reopen the codec */
+        acm_close();
+        mpeg_close();
         return hr;
     }
     HRESULT on_pause() override
@@ -4793,8 +5043,8 @@ public:
         if (isub < 0 || osub < 0) return;
         uint64_t ibpp = (isub == 0 || isub == 1) ? 4 : (isub == 2) ? 3 : (isub == 3 || isub == 4) ? 2 : 1;
         uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
-        uint64_t istride = (uint64_t)(uint32_t)iw * ibpp;
-        uint64_t ostride = (uint64_t)(uint32_t)ow * obpp;
+        uint64_t istride = ((uint64_t)(uint32_t)iw * ibpp + 3ull) & ~3ull;
+        uint64_t ostride = ((uint64_t)(uint32_t)ow * obpp + 3ull) & ~3ull;
         uint64_t src_sz = (uint64_t)src_len;
         uint64_t dst_sz = (uint64_t)dst_len;
         bool in_bu = (ib->biHeight > 0);
@@ -4909,7 +5159,8 @@ public:
                 int osub = colorconv_sub_idx(op->mt_.subtype);
                 uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
                 if (ow > 0 && ow <= 16384 && oh > 0 && oh <= 16384 && osub >= 0) {
-                    uint64_t need = (uint64_t)(uint32_t)ow * (uint64_t)(uint32_t)oh * obpp;
+                    uint64_t ostride = ((uint64_t)(uint32_t)ow * obpp + 3ull) & ~3ull;
+                    uint64_t need = ostride * (uint64_t)(uint32_t)oh;
                     out_len = (dst_cap > 0 && need < (uint64_t)dst_cap) ? (LONG)need : (dst_cap > 0 ? dst_cap : 0);
                 }
             }
@@ -5005,80 +5256,267 @@ public:
             out_s->Release();
             return hr;
         }
+        if (clsid_ == CLSID_ACMWrapper && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+            GenericOutPin *op = outs_[0];
+            if (in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= 16 && op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
+                BYTE *src_p = nullptr;
+                LONG src_len = s->GetActualDataLength();
+                if (src_len <= 0) return S_OK;
+                if (s->GetPointer(&src_p) < 0 || !src_p) return E_FAIL;
+                REFERENCE_TIME t0 = 0, t1 = 0;
+                HRESULT thr = s->GetTime(&t0, &t1);
+                bool disc = (s->IsDiscontinuity() == S_OK);
+                DWORD src_off = 0;
+                HRESULT last_hr = S_OK;
+                while (src_off < (DWORD)src_len) {
+                    IMediaSample_ *out_s = nullptr;
+                    HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                    if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                    BYTE *dst_p = nullptr;
+                    LONG dst_cap = out_s->GetSize();
+                    if (dst_cap <= 0 || out_s->GetPointer(&dst_p) < 0 || !dst_p) {
+                        out_s->Release();
+                        return E_FAIL;
+                    }
+                    DWORD used = 0, made = 0;
+                    bool ok_conv = false;
+                    {
+                        pthread_mutex_lock(&acm_mu_);
+                        if (acm_open_locked(in_->mt_, op->mt_)) {
+                            ACMSTREAMHEADER_DS hdr{};
+                            hdr.cbStruct = sizeof(hdr);
+                            hdr.pbSrc = src_p + src_off;
+                            hdr.cbSrcLength = (DWORD)src_len - src_off;
+                            hdr.pbDst = dst_p;
+                            hdr.cbDstLength = (DWORD)dst_cap;
+                            if (acm_prep_fn_(acm_has_, &hdr, 0) == 0) {
+                                DWORD cflags = (!acm_started_ || (disc && src_off == 0)) ? 0x10u /* ACM_STREAMCONVERTF_START */ : 0u;
+                                ok_conv = (acm_conv_fn_(acm_has_, &hdr, cflags) == 0);
+                                if (ok_conv) acm_started_ = true;
+                                used = hdr.cbSrcLengthUsed;
+                                made = hdr.cbDstLengthUsed;
+                                acm_unprep_fn_(acm_has_, &hdr, 0);
+                            }
+                        }
+                        pthread_mutex_unlock(&acm_mu_);
+                    }
+                    if (!ok_conv) {
+                        out_s->Release();
+                        return E_FAIL;
+                    }
+                    if (made > 0) {
+                        out_s->SetActualDataLength((LONG)made);
+                        if (src_off == 0 && thr == S_OK) out_s->SetTime(&t0, &t1);
+                        else if (src_off == 0 && thr == (HRESULT)0x00040270) out_s->SetTime(&t0, nullptr);
+                        else out_s->SetTime(nullptr, nullptr);
+                        out_s->SetMediaTime(nullptr, nullptr);
+                        out_s->SetSyncPoint(TRUE);
+                        out_s->SetPreroll(FALSE);
+                        out_s->SetDiscontinuity(disc && src_off == 0 ? TRUE : FALSE);
+                        last_hr = op->deliver(out_s);
+                        out_s->Release();
+                        if (last_hr != S_OK) return last_hr;
+                    } else {
+                        out_s->Release();
+                    }
+                    if (used == 0) break;
+                    src_off += used;
+                }
+                return last_hr;
+            }
+        }
         if ((clsid_ == CLSID_CMpegAudioCodec || clsid_ == CLSID_MPEGLayer3Decoder) &&
             !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+#ifndef TT_HAVE_FFMPEG
+            return E_FAIL;
+#else
             GenericOutPin *op = outs_[0];
-            LONG frame_samples = 1152;
-            DWORD sample_rate = 44100;
-            WORD blk = 2;
+            BYTE *src_p = nullptr;
+            LONG src_len = s->GetActualDataLength();
+            if (src_len <= 0) return S_OK;
+            if (s->GetPointer(&src_p) < 0 || !src_p) return E_FAIL;
+            AVCodecID cid = (clsid_ == CLSID_MPEGLayer3Decoder) ? AV_CODEC_ID_MP3 : AV_CODEC_ID_MP2;
             if (clsid_ == CLSID_CMpegAudioCodec && in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= sizeof(MPEG1WAVEFORMAT_DS)) {
                 MPEG1WAVEFORMAT_DS mwf{};
                 memcpy(&mwf, in_->mt_.pbFormat, sizeof(mwf));
-                if (mwf.fwHeadLayer == 1) frame_samples = 384;
+                if (mwf.fwHeadLayer == 1) cid = AV_CODEC_ID_MP1;
             }
+            DWORD sample_rate = 44100;
+            WORD out_ch = 2, out_bits = 16;
             if (op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
                 WAVEFORMATEX_DS owf{};
                 memcpy(&owf, op->mt_.pbFormat, 16);
                 if (owf.nSamplesPerSec > 0) sample_rate = owf.nSamplesPerSec;
-                if (owf.nBlockAlign > 0) blk = owf.nBlockAlign;
+                if (owf.nChannels > 0 && owf.nChannels <= 2) out_ch = owf.nChannels;
+                if (owf.wBitsPerSample == 8 || owf.wBitsPerSample == 16) out_bits = owf.wBitsPerSample;
             }
-            IMediaSample_ *out_s = nullptr;
-            HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
-            if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
-            BYTE *dst_p = nullptr;
-            LONG out_len = frame_samples * (LONG)blk;
-            LONG dst_cap = out_s->GetSize();
-            if (out_len > dst_cap) out_len = dst_cap;
-            if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p)
-                memset(dst_p, 0, (size_t)out_len);
-            out_s->SetActualDataLength(out_len);
+            WORD blk = (WORD)(out_ch * (out_bits / 8));
+            std::vector<uint8_t> pcm_out;
+            {
+                pthread_mutex_lock(&mpeg_mu_);
+                if (!mpeg_open_locked(cid)) {
+                    pthread_mutex_unlock(&mpeg_mu_);
+                    return E_FAIL;
+                }
+                size_t pos = 0;
+                while (pos < (size_t)src_len) {
+                    size_t scan = pos;
+                    while (scan + 4 <= (size_t)src_len && ds_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) == 0) scan++;
+                    size_t flen = (scan + 4 <= (size_t)src_len) ? ds_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) : 0;
+                    size_t chunk = (flen > 0 && flen <= (size_t)src_len - scan) ? flen : ((size_t)src_len - pos);
+                    if (flen > 0 && flen <= (size_t)src_len - scan) pos = scan;
+                    mpeg_pad_.assign(src_p + pos, src_p + pos + chunk);
+                    mpeg_pad_.resize(chunk + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+                    mpeg_pkt_->data = mpeg_pad_.data();
+                    mpeg_pkt_->size = (int)chunk;
+                    av.avcodec_send_packet(mpeg_ctx_, mpeg_pkt_);
+                    while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
+                        AVFrame *f = mpeg_frm_;
+                        if (f->ch_layout.nb_channels <= 0 || f->nb_samples <= 0) continue;
+                        unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples;
+                        bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
+                        size_t base = pcm_out.size();
+                        pcm_out.resize(base + (size_t)ns * blk, 0);
+                        uint8_t *dst = pcm_out.data() + base;
+                        for (unsigned i = 0; i < ns; ++i) {
+                            for (WORD k = 0; k < out_ch; ++k) {
+                                unsigned sk = k < fch ? k : 0;
+                                const uint8_t *sp = planar ? f->extended_data[sk] : f->extended_data[0];
+                                size_t idx = planar ? i : (size_t)i * fch + sk;
+                                int v = 0;
+                                switch (f->format) {
+                                case AV_SAMPLE_FMT_FLTP: case AV_SAMPLE_FMT_FLT: {
+                                    float fv = ((const float *)sp)[idx] * 32768.0f;
+                                    v = fv >= 32767.0f ? 32767 : fv <= -32768.0f ? -32768 : (int)lrintf(fv);
+                                    break;
+                                }
+                                case AV_SAMPLE_FMT_S16P: case AV_SAMPLE_FMT_S16: v = ((const int16_t *)sp)[idx]; break;
+                                case AV_SAMPLE_FMT_S32P: case AV_SAMPLE_FMT_S32: v = ((const int32_t *)sp)[idx] >> 16; break;
+                                default: break;
+                                }
+                                if (v < -32768) v = -32768; else if (v > 32767) v = 32767;
+                                if (out_bits == 8) *dst++ = (uint8_t)((v >> 8) + 128);
+                                else { *dst++ = (uint8_t)v; *dst++ = (uint8_t)(v >> 8); }
+                            }
+                        }
+                    }
+                    pos += chunk;
+                }
+                pthread_mutex_unlock(&mpeg_mu_);
+            }
+            if (pcm_out.empty()) return S_OK;
             REFERENCE_TIME t0 = 0, t1 = 0;
             HRESULT thr = s->GetTime(&t0, &t1);
-            REFERENCE_TIME start = (thr == S_OK || thr == (HRESULT)0x00040270) ? t0 : stream_pts_;
-            REFERENCE_TIME stop = start + (REFERENCE_TIME)((uint64_t)frame_samples * 10000000ull / sample_rate);
-            stream_pts_ = stop;
-            out_s->SetTime(&start, &stop);
-            out_s->SetMediaTime(nullptr, nullptr);
-            out_s->SetSyncPoint(TRUE);
-            out_s->SetPreroll(FALSE);
-            out_s->SetDiscontinuity(s->IsDiscontinuity() == S_OK ? TRUE : FALSE);
-            hr = op->deliver(out_s);
-            out_s->Release();
-            return hr;
+            REFERENCE_TIME cur_pts = (thr == S_OK || thr == (HRESULT)0x00040270) ? t0 : stream_pts_;
+            bool disc = (s->IsDiscontinuity() == S_OK);
+            size_t off = 0;
+            HRESULT last_hr = S_OK;
+            while (off < pcm_out.size()) {
+                IMediaSample_ *out_s = nullptr;
+                HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                BYTE *dst_p = nullptr;
+                LONG dst_cap = out_s->GetSize();
+                if (dst_cap <= 0 || out_s->GetPointer(&dst_p) < 0 || !dst_p) {
+                    out_s->Release();
+                    return E_FAIL;
+                }
+                size_t chunk = pcm_out.size() - off;
+                if (chunk > (size_t)dst_cap) chunk = ((size_t)dst_cap / blk) * blk;
+                if (chunk == 0) { out_s->Release(); return E_FAIL; }
+                memcpy(dst_p, pcm_out.data() + off, chunk);
+                out_s->SetActualDataLength((LONG)chunk);
+                uint64_t cframes = chunk / blk;
+                REFERENCE_TIME start = cur_pts;
+                REFERENCE_TIME stop = start + (REFERENCE_TIME)(cframes * 10000000ull / sample_rate);
+                cur_pts = stop;
+                stream_pts_ = stop;
+                out_s->SetTime(&start, &stop);
+                out_s->SetMediaTime(nullptr, nullptr);
+                out_s->SetSyncPoint(TRUE);
+                out_s->SetPreroll(FALSE);
+                out_s->SetDiscontinuity(disc && off == 0 ? TRUE : FALSE);
+                last_hr = op->deliver(out_s);
+                out_s->Release();
+                if (last_hr != S_OK) return last_hr;
+                off += chunk;
+            }
+            return last_hr;
+#endif
         }
         if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+#ifndef TT_HAVE_FFMPEG
+            return E_FAIL;
+#else
             GenericOutPin *op = outs_[0];
+            BYTE *src_p = nullptr;
             LONG src_len = s->GetActualDataLength();
-            if (src_len < 8) return S_OK; /* Ignore trailing 4-byte sequence end code (00 00 01 B7). */
-            IMediaSample_ *out_s = nullptr;
-            HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
-            if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
-            AM_MEDIA_TYPE *dyn = nullptr;
-            LONG dyn_len = 0;
-            if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
-                const BITMAPINFOHEADER_ *db = ds::mt_bih(dyn);
-                dyn_len = dyn->lSampleSize > 0 ? (LONG)dyn->lSampleSize
-                        : (db && db->biSizeImage > 0 ? (LONG)db->biSizeImage : out_s->GetSize());
-                ds::mt_delete(dyn);
+            if (src_len <= 0) return S_OK;
+            if (s->GetPointer(&src_p) < 0 || !src_p) return E_FAIL;
+            bool is_seq_end = (src_len == 4 && src_p[0] == 0x00 && src_p[1] == 0x00 && src_p[2] == 0x01 && src_p[3] == 0xb7);
+            std::vector<std::vector<uint8_t>> frames;
+            {
+                pthread_mutex_lock(&mpeg_mu_);
+                if (!mpeg_open_locked(AV_CODEC_ID_MPEG1VIDEO)) {
+                    pthread_mutex_unlock(&mpeg_mu_);
+                    return E_FAIL;
+                }
+                if (is_seq_end) {
+                    av.avcodec_send_packet(mpeg_ctx_, nullptr);
+                } else {
+                    mpeg_pad_.assign(src_p, src_p + src_len);
+                    mpeg_pad_.resize((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+                    mpeg_pkt_->data = mpeg_pad_.data();
+                    mpeg_pkt_->size = (int)src_len;
+                    av.avcodec_send_packet(mpeg_ctx_, mpeg_pkt_);
+                }
+                while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
+                    std::vector<uint8_t> img;
+                    if (mpeg_convert_video_locked(mpeg_frm_, op->mt_, &img))
+                        frames.push_back(std::move(img));
+                }
+                if (is_seq_end) av.avcodec_flush_buffers(mpeg_ctx_);
+                pthread_mutex_unlock(&mpeg_mu_);
             }
-            BYTE *dst_p = nullptr;
-            LONG dst_cap = out_s->GetSize();
-            LONG out_len = dyn_len > 0 ? dyn_len : (op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap);
-            if (out_len > dst_cap) out_len = dst_cap;
-            if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p)
-                memset(dst_p, 0, (size_t)out_len);
-            out_s->SetActualDataLength(out_len);
             REFERENCE_TIME t0 = 0, t1 = 0;
             HRESULT thr = s->GetTime(&t0, &t1);
-            REFERENCE_TIME start = (thr == S_OK || thr == (HRESULT)0x00040270) ? t0 : stream_pts_;
-            REFERENCE_TIME stop = start;
-            stream_pts_ = start + 400000;
-            out_s->SetTime(&start, &stop);
-            out_s->SetSyncPoint(TRUE);
-            out_s->SetDiscontinuity(s->IsDiscontinuity() == S_OK ? TRUE : FALSE);
-            hr = op->deliver(out_s);
-            out_s->Release();
-            return hr;
+            bool has_ts = (thr == S_OK || thr == (HRESULT)0x00040270);
+            bool disc = (s->IsDiscontinuity() == S_OK);
+            HRESULT last_hr = S_OK;
+            for (size_t fi = 0; fi < frames.size(); ++fi) {
+                IMediaSample_ *out_s = nullptr;
+                HRESULT hr = op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0);
+                if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                AM_MEDIA_TYPE *dyn = nullptr;
+                LONG dyn_len = 0;
+                if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
+                    const BITMAPINFOHEADER_ *db = ds::mt_bih(dyn);
+                    dyn_len = dyn->lSampleSize > 0 ? (LONG)dyn->lSampleSize
+                            : (db && db->biSizeImage > 0 ? (LONG)db->biSizeImage : out_s->GetSize());
+                    ds::mt_delete(dyn);
+                }
+                BYTE *dst_p = nullptr;
+                LONG dst_cap = out_s->GetSize();
+                LONG out_len = dyn_len > 0 ? dyn_len : (op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap);
+                if (out_len > dst_cap) out_len = dst_cap;
+                if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
+                    size_t cp = frames[fi].size() < (size_t)out_len ? frames[fi].size() : (size_t)out_len;
+                    if (cp) memcpy(dst_p, frames[fi].data(), cp);
+                    if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                }
+                out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
+                REFERENCE_TIME start = (fi == 0 && has_ts) ? t0 : stream_pts_;
+                REFERENCE_TIME stop = start;
+                stream_pts_ = start + 400000;
+                out_s->SetTime(&start, &stop);
+                out_s->SetSyncPoint(TRUE);
+                out_s->SetDiscontinuity(disc && fi == 0 ? TRUE : FALSE);
+                last_hr = op->deliver(out_s);
+                out_s->Release();
+                if (last_hr != S_OK) return last_hr;
+            }
+            return last_hr;
+#endif
         }
         HRESULT hr = S_OK;
         for (auto *op : outs_) {
@@ -5090,6 +5528,46 @@ public:
     {
         if (state_ == State_Stopped) return S_OK;
         if (flushing_) return (clsid_ == CLSID_SmartTee) ? S_OK : S_FALSE;
+#ifdef TT_HAVE_FFMPEG
+        if (clsid_ == CLSID_CMpegVideoCodec && !outs_.empty() && outs_[0]->connected() && outs_[0]->alloc_) {
+            GenericOutPin *op = outs_[0];
+            std::vector<std::vector<uint8_t>> frames;
+            {
+                pthread_mutex_lock(&mpeg_mu_);
+                if (mpeg_ctx_) {
+                    av.avcodec_send_packet(mpeg_ctx_, nullptr);
+                    while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
+                        std::vector<uint8_t> img;
+                        if (mpeg_convert_video_locked(mpeg_frm_, op->mt_, &img))
+                            frames.push_back(std::move(img));
+                    }
+                    av.avcodec_flush_buffers(mpeg_ctx_);
+                }
+                pthread_mutex_unlock(&mpeg_mu_);
+            }
+            for (const auto &img : frames) {
+                IMediaSample_ *out_s = nullptr;
+                if (op->alloc_->GetBuffer(&out_s, nullptr, nullptr, 0) < 0 || !out_s) break;
+                BYTE *dst_p = nullptr;
+                LONG dst_cap = out_s->GetSize();
+                LONG out_len = op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap;
+                if (out_len > dst_cap) out_len = dst_cap;
+                if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
+                    size_t cp = img.size() < (size_t)out_len ? img.size() : (size_t)out_len;
+                    if (cp) memcpy(dst_p, img.data(), cp);
+                    if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                }
+                out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
+                REFERENCE_TIME start = stream_pts_, stop = start;
+                stream_pts_ = start + 400000;
+                out_s->SetTime(&start, &stop);
+                out_s->SetSyncPoint(TRUE);
+                out_s->SetDiscontinuity(FALSE);
+                op->deliver(out_s);
+                out_s->Release();
+            }
+        }
+#endif
         for (auto *op : outs_) if (op->connected()) op->deliver_eos();
         return S_OK;
     }
@@ -5104,6 +5582,13 @@ public:
         flushing_ = false;
         need_keyframe_ = false;
         stream_pts_ = 0;
+        {
+            pthread_mutex_lock(&acm_mu_);
+            if (acm_has_ && acm_reset_fn_) acm_reset_fn_(acm_has_, 0);
+            acm_started_ = false;
+            pthread_mutex_unlock(&acm_mu_);
+        }
+        mpeg_flush();
         for (auto *op : outs_) if (op->connected()) op->deliver_end_flush();
         return S_OK;
     }
@@ -5220,6 +5705,13 @@ HRESULT GenericInPin::on_connect(IPin_ *)
     }
     return S_OK;
 }
+void GenericOutPin::close_codecs()
+{
+    if (fmt_kind_ == 9 || fmt_kind_ == 10 || fmt_kind_ == 11)
+        static_cast<TransformFilter *>(filter_)->mpeg_close();
+    else if (filter_->clsid_ == CLSID_ACMWrapper)
+        static_cast<TransformFilter *>(filter_)->acm_close();
+}
 void GenericInPin::on_disconnect()
 {
     if (in_fmt_kind_ == 1) static_cast<TransformFilter *>(filter_)->vfw_close();
@@ -5227,6 +5719,10 @@ void GenericInPin::on_disconnect()
         auto *tf = static_cast<TransformFilter *>(filter_);
         tf->detach_color_alloc();
     }
+    if (in_fmt_kind_ == 3 || in_fmt_kind_ == 5 || in_fmt_kind_ == 6)
+        static_cast<TransformFilter *>(filter_)->mpeg_close();
+    else if (filter_->clsid_ == CLSID_ACMWrapper)
+        static_cast<TransformFilter *>(filter_)->acm_close();
 }
 
 /* ================================================================== Pull-mode Splitters (WAVEParser, AviSplitter, MPEG1Splitter) */

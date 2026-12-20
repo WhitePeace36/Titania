@@ -2417,6 +2417,19 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         is_done = c->done;
         is_server = c->ntlm_server;
     }
+    auto dup_str = [&](const char *s) -> void * {
+        size_t len = strlen(s) + 1;
+        if (wide) {
+            WCHAR *w = (WCHAR *)out_alloc(len * sizeof(WCHAR));
+            if (!w) return nullptr;
+            for (size_t i = 0; i < len; i++) w[i] = (WCHAR)(unsigned char)s[i];
+            return w;
+        }
+        char *a = (char *)out_alloc(len);
+        if (!a) return nullptr;
+        memcpy(a, s, len);
+        return a;
+    };
     if (is_ntlm) {
         if (!is_done) return SEC_E_INVALID_HANDLE;
         if (attr == 0 /* SECPKG_ATTR_SIZES */) {
@@ -2428,21 +2441,8 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         if (attr == 5 /* SECPKG_ATTR_KEY_INFO */) {
             struct KeyInfo { void *sig_name, *enc_name; ULONG key_size, sig_alg, enc_alg; };
             if (!tt_mem_writable(buf, sizeof(KeyInfo))) return SEC_E_INVALID_PARAMETER;
-            auto dup_s = [&](const char *s) -> void * {
-                size_t len = strlen(s) + 1;
-                if (wide) {
-                    WCHAR *w = (WCHAR *)out_alloc(len * sizeof(WCHAR));
-                    if (!w) return nullptr;
-                    for (size_t i = 0; i < len; i++) w[i] = (WCHAR)(unsigned char)s[i];
-                    return w;
-                }
-                char *a = (char *)out_alloc(len);
-                if (!a) return nullptr;
-                memcpy(a, s, len);
-                return a;
-            };
-            void *sn = dup_s("HMAC-MD5");
-            void *en = dup_s("RSADSI RC4");
+            void *sn = dup_str("HMAC-MD5");
+            void *en = dup_str("RSADSI RC4");
             if (!sn || !en) { ctx_buf_free(sn); ctx_buf_free(en); return SEC_E_INSUFFICIENT_MEMORY; }
             KeyInfo ki = { sn, en, 128u, 0xFFFFFF76u, 0x6801u /* CALG_RC4 */ };
             memcpy(buf, &ki, sizeof ki);
@@ -2479,8 +2479,16 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         }
         return SEC_E_UNSUPPORTED_FUNCTION;
     }
+    auto copy_w = [](WCHAR *dst, size_t cap, const char *s) {
+        size_t i = 0;
+        if (s) {
+            for (; s[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)s[i];
+        }
+        dst[i] = 0;
+    };
     switch (attr) {
     case 4: {   /* SECPKG_ATTR_STREAM_SIZES */
+        if (!tt_mem_writable(buf, sizeof(StreamSizes))) return SEC_E_INVALID_PARAMETER;
         StreamSizes s = {};
         {
             tt::ScopedLock l(c->lock);
@@ -2492,6 +2500,7 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         return SEC_E_OK;
     }
     case 0x5a: {   /* SECPKG_ATTR_CONNECTION_INFO */
+        if (!tt_mem_writable(buf, sizeof(ConnectionInfo))) return SEC_E_INVALID_PARAMETER;
         ConnectionInfo ci = {};
         {
             tt::ScopedLock l(c->lock);
@@ -2514,6 +2523,227 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
             ci.dwExchStrength = 256;
         }
         memcpy(buf, &ci, sizeof ci);
+        return SEC_E_OK;
+    }
+    case 0x64: {   /* SECPKG_ATTR_CIPHER_INFO */
+        struct CipherInfo {
+            DWORD dwVersion, dwProtocol, dwCipherSuite, dwBaseCipherSuite;
+            WCHAR szCipherSuite[64], szCipher[64];
+            DWORD dwCipherLen, dwCipherBlockLen;
+            WCHAR szHash[64];
+            DWORD dwHashLen;
+            WCHAR szExchange[64];
+            DWORD dwMinExchangeLen, dwMaxExchangeLen;
+            WCHAR szCertificate[64];
+            DWORD dwKeyType;
+        };
+        static_assert(sizeof(CipherInfo) == 680, "SecPkgContext_CipherInfo ABI size");
+        if (!tt_mem_writable(buf, sizeof(CipherInfo))) return SEC_E_INVALID_PARAMETER;
+        CipherInfo ci{};
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done || !c->ssl) return SEC_E_INVALID_HANDLE;
+            int v = SSL_version(c->ssl);
+            const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
+            int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
+            const char *std_name = cp ? SSL_CIPHER_standard_name(cp) : nullptr;
+            const char *name = (std_name && std_name[0]) ? std_name : (cp ? SSL_CIPHER_get_name(cp) : "");
+            ci.dwVersion = 1u /* SECPKGCONTEXT_CIPHERINFO_V1 */;
+            ci.dwProtocol = (DWORD)v;
+            ci.dwCipherSuite = ci.dwBaseCipherSuite = cp ? (DWORD)SSL_CIPHER_get_protocol_id(cp) : 0u;
+            copy_w(ci.szCipherSuite, 64, name);
+            bool is_chacha = strstr(name, "CHACHA") != nullptr;
+            bool is_3des = strstr(name, "3DES") != nullptr || strstr(name, "DES") != nullptr;
+            copy_w(ci.szCipher, 64, is_chacha ? "CHACHA20" : is_3des ? "3DES" : "AES");
+            ci.dwCipherLen = (DWORD)bits;
+            ci.dwCipherBlockLen = is_chacha ? 1u : is_3des ? 8u : 16u;
+            bool is_aead = is_chacha || strstr(name, "GCM") != nullptr || strstr(name, "CCM") != nullptr;
+            if (!is_aead) {
+                if (strstr(name, "SHA384")) { copy_w(ci.szHash, 64, "SHA384"); ci.dwHashLen = 384; }
+                else if (strstr(name, "SHA256")) { copy_w(ci.szHash, 64, "SHA256"); ci.dwHashLen = 256; }
+                else { copy_w(ci.szHash, 64, "SHA1"); ci.dwHashLen = 160; }
+            }
+            bool is_ecdh = (v == TLS1_3_VERSION) || strstr(name, "ECDHE") != nullptr || strstr(name, "ECDH") != nullptr;
+            bool is_dh = !is_ecdh && (strstr(name, "DHE") != nullptr || strstr(name, "_DH_") != nullptr);
+            copy_w(ci.szExchange, 64, is_ecdh ? "ECDH" : is_dh ? "DH" : "RSA");
+            ci.dwMinExchangeLen = 0;
+            ci.dwMaxExchangeLen = 65536;
+            bool is_ecdsa = strstr(name, "ECDSA") != nullptr;
+            X509 *cert = SSL_is_server(c->ssl) ? SSL_get_certificate(c->ssl) : SSL_get0_peer_certificate(c->ssl);
+            if (!cert && !SSL_is_server(c->ssl) && c->resume_chain && sk_X509_num(c->resume_chain) > 0)
+                cert = sk_X509_value(c->resume_chain, 0);
+            if (cert) {
+                EVP_PKEY *pk = X509_get0_pubkey(cert);
+                if (pk) {
+                    int bid = EVP_PKEY_get_base_id(pk);
+                    if (bid == EVP_PKEY_EC) is_ecdsa = true;
+                    else if (bid == EVP_PKEY_RSA || bid == EVP_PKEY_RSA_PSS) is_ecdsa = false;
+                }
+            }
+            copy_w(ci.szCertificate, 64, is_ecdsa ? "ECDSA" : "RSA");
+            if (is_ecdh) {
+                int nid = (int)SSL_get_negotiated_group(c->ssl);
+                ci.dwKeyType = (nid == NID_X25519) ? 0x1du
+                             : (nid == NID_X9_62_prime256v1) ? 0x17u
+                             : (nid == NID_secp384r1) ? 0x18u
+                             : (nid == NID_secp521r1) ? 0x19u
+                             : 0x17u;
+            }
+        }
+        memcpy(buf, &ci, sizeof ci);
+        return SEC_E_OK;
+    }
+    case 5: {   /* SECPKG_ATTR_KEY_INFO */
+        struct KeyInfo { void *sig_name, *enc_name; ULONG key_size, sig_alg, enc_alg; };
+        if (!tt_mem_writable(buf, sizeof(KeyInfo))) return SEC_E_INVALID_PARAMETER;
+        const char *sig_s = "RSA", *enc_s = "AES";
+        ULONG key_bits = 0, sig_alg = 0x2400u /* CALG_RSA_SIGN */, enc_alg = 0x660eu /* CALG_AES_128 */;
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done || !c->ssl) return SEC_E_INVALID_HANDLE;
+            const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
+            int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
+            const char *std_name = cp ? SSL_CIPHER_standard_name(cp) : nullptr;
+            const char *name = (std_name && std_name[0]) ? std_name : (cp ? SSL_CIPHER_get_name(cp) : "");
+            key_bits = (ULONG)bits;
+            if (strstr(name, "CHACHA")) { enc_s = "CHACHA20"; enc_alg = 0u; }
+            else if (strstr(name, "3DES")) { enc_s = "3DES"; enc_alg = 0x6603u /* CALG_3DES */; }
+            else { enc_s = "AES"; enc_alg = (bits >= 256) ? 0x6610u /* CALG_AES_256 */ : 0x660eu /* CALG_AES_128 */; }
+            bool is_ecdsa = strstr(name, "ECDSA") != nullptr;
+            X509 *cert = SSL_is_server(c->ssl) ? SSL_get_certificate(c->ssl) : SSL_get0_peer_certificate(c->ssl);
+            if (!cert && !SSL_is_server(c->ssl) && c->resume_chain && sk_X509_num(c->resume_chain) > 0)
+                cert = sk_X509_value(c->resume_chain, 0);
+            if (cert) {
+                EVP_PKEY *pk = X509_get0_pubkey(cert);
+                if (pk) {
+                    int bid = EVP_PKEY_get_base_id(pk);
+                    if (bid == EVP_PKEY_EC) is_ecdsa = true;
+                    else if (bid == EVP_PKEY_RSA || bid == EVP_PKEY_RSA_PSS) is_ecdsa = false;
+                }
+            }
+            if (is_ecdsa) { sig_s = "ECDSA"; sig_alg = 0x2203u /* CALG_ECDSA */; }
+        }
+        void *sn = dup_str(sig_s);
+        void *en = dup_str(enc_s);
+        if (!sn || !en) { ctx_buf_free(sn); ctx_buf_free(en); return SEC_E_INSUFFICIENT_MEMORY; }
+        KeyInfo ki = { sn, en, key_bits, sig_alg, enc_alg };
+        memcpy(buf, &ki, sizeof ki);
+        return SEC_E_OK;
+    }
+    case 0x59: {   /* SECPKG_ATTR_ISSUER_LIST_EX */
+        struct CertNameBlob { DWORD cbData; uint8_t *pbData; };
+        struct IssuerListEx { CertNameBlob *aIssuers; DWORD cIssuers; };
+        if (!tt_mem_writable(buf, sizeof(IssuerListEx))) return SEC_E_INVALID_PARAMETER;
+        std::vector<std::vector<uint8_t>> ders;
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->ssl) return SEC_E_INVALID_HANDLE;
+            STACK_OF(X509_NAME) *list = SSL_get_client_CA_list(c->ssl);
+            int n = list ? sk_X509_NAME_num(list) : 0;
+            for (int i = 0; i < n; i++) {
+                X509_NAME *nm = sk_X509_NAME_value(list, i);
+                int len = nm ? i2d_X509_NAME(nm, nullptr) : 0;
+                if (len > 0) {
+                    std::vector<uint8_t> d((size_t)len);
+                    unsigned char *p = d.data();
+                    if (i2d_X509_NAME(nm, &p) == len) ders.push_back(std::move(d));
+                }
+            }
+        }
+        IssuerListEx il = { nullptr, 0 };
+        if (!ders.empty()) {
+            size_t hdr_sz = ders.size() * sizeof(CertNameBlob);
+            size_t total = hdr_sz;
+            for (const auto &d : ders) total += d.size();
+            uint8_t *mem = (uint8_t *)out_alloc(total);
+            if (!mem) return SEC_E_INSUFFICIENT_MEMORY;
+            auto *blobs = (CertNameBlob *)mem;
+            uint8_t *dst = mem + hdr_sz;
+            for (size_t i = 0; i < ders.size(); i++) {
+                blobs[i].cbData = (DWORD)ders[i].size();
+                blobs[i].pbData = dst;
+                memcpy(dst, ders[i].data(), ders[i].size());
+                dst += ders[i].size();
+            }
+            il.aIssuers = blobs;
+            il.cIssuers = (DWORD)ders.size();
+        }
+        memcpy(buf, &il, sizeof il);
+        return SEC_E_OK;
+    }
+    case 0x5d: {   /* SECPKG_ATTR_SESSION_INFO */
+        struct SessionInfo { DWORD dwFlags; DWORD cbSessionId; uint8_t rgbSessionId[32]; };
+        static_assert(sizeof(SessionInfo) == 40, "SecPkgContext_SessionInfo ABI size");
+        if (!tt_mem_writable(buf, sizeof(SessionInfo))) return SEC_E_INVALID_PARAMETER;
+        SessionInfo si{};
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done || !c->ssl) return SEC_E_INVALID_HANDLE;
+            si.dwFlags = SSL_session_reused(c->ssl) ? 1u /* SSL_SESSION_RECONNECT */ : 0u;
+            SSL_SESSION *sess = SSL_get_session(c->ssl);
+            if (sess) {
+                unsigned int id_len = 0;
+                const unsigned char *id = SSL_SESSION_get_id(sess, &id_len);
+                if (id && id_len > 0) {
+                    si.cbSessionId = id_len < sizeof(si.rgbSessionId) ? (DWORD)id_len : (DWORD)sizeof(si.rgbSessionId);
+                    memcpy(si.rgbSessionId, id, si.cbSessionId);
+                }
+            }
+        }
+        memcpy(buf, &si, sizeof si);
+        return SEC_E_OK;
+    }
+    case 0x19: case 0x1a: {   /* SECPKG_ATTR_UNIQUE_BINDINGS, SECPKG_ATTR_ENDPOINT_BINDINGS */
+        struct SecChannelBindings {
+            ULONG dwInitiatorAddrType, cbInitiatorLength, dwInitiatorOffset;
+            ULONG dwAcceptorAddrType, cbAcceptorLength, dwAcceptorOffset;
+            ULONG cbApplicationDataLength, dwApplicationDataOffset;
+        };
+        static_assert(sizeof(SecChannelBindings) == 32, "SEC_CHANNEL_BINDINGS ABI size");
+        struct SecBindings { ULONG BindingsLength; SecChannelBindings *Bindings; };
+        if (!tt_mem_writable(buf, sizeof(SecBindings))) return SEC_E_INVALID_PARAMETER;
+        std::vector<uint8_t> app_data;
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done || !c->ssl) return SEC_E_INVALID_HANDLE;
+            if (attr == 0x19) {
+                uint8_t fin[128] = {};
+                bool srv = SSL_is_server(c->ssl) != 0;
+                bool reused = SSL_session_reused(c->ssl) != 0;
+                size_t flen = (srv != reused) ? SSL_get_peer_finished(c->ssl, fin, sizeof fin)
+                                              : SSL_get_finished(c->ssl, fin, sizeof fin);
+                if (!flen) return SEC_E_UNSUPPORTED_FUNCTION;
+                static const char kPref[] = "tls-unique:";
+                app_data.insert(app_data.end(), (const uint8_t *)kPref, (const uint8_t *)kPref + sizeof(kPref) - 1);
+                app_data.insert(app_data.end(), fin, fin + flen);
+            } else {
+                X509 *cert = SSL_is_server(c->ssl) ? SSL_get_certificate(c->ssl) : SSL_get0_peer_certificate(c->ssl);
+                if (!cert && !SSL_is_server(c->ssl) && c->resume_chain && sk_X509_num(c->resume_chain) > 0)
+                    cert = sk_X509_value(c->resume_chain, 0);
+                if (!cert) return SEC_E_NO_CREDENTIALS;
+                int md_nid = NID_undef;
+                X509_get_signature_info(cert, &md_nid, nullptr, nullptr, nullptr);
+                const EVP_MD *md = (md_nid == NID_undef || md_nid == NID_md5 || md_nid == NID_sha1)
+                                 ? EVP_sha256() : EVP_get_digestbynid(md_nid);
+                if (!md) md = EVP_sha256();
+                unsigned char dig[EVP_MAX_MD_SIZE] = {};
+                unsigned int dlen = 0;
+                if (!X509_digest(cert, md, dig, &dlen) || !dlen) return SEC_E_INTERNAL_ERROR;
+                static const char kPref[] = "tls-server-end-point:";
+                app_data.insert(app_data.end(), (const uint8_t *)kPref, (const uint8_t *)kPref + sizeof(kPref) - 1);
+                app_data.insert(app_data.end(), dig, dig + dlen);
+            }
+        }
+        size_t total = sizeof(SecChannelBindings) + app_data.size();
+        uint8_t *mem = (uint8_t *)out_alloc(total);
+        if (!mem) return SEC_E_INSUFFICIENT_MEMORY;
+        memset(mem, 0, sizeof(SecChannelBindings));
+        auto *cb = (SecChannelBindings *)mem;
+        cb->cbApplicationDataLength = (ULONG)app_data.size();
+        cb->dwApplicationDataOffset = (ULONG)sizeof(SecChannelBindings);
+        memcpy(mem + sizeof(SecChannelBindings), app_data.data(), app_data.size());
+        SecBindings sb = { (ULONG)total, cb };
+        memcpy(buf, &sb, sizeof sb);
         return SEC_E_OK;
     }
     case 0x53: case 0x54: {   /* SECPKG_ATTR_REMOTE_CERT_CONTEXT, LOCAL_CERT_CONTEXT */
@@ -2547,13 +2777,18 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         return SEC_E_OK;
     }
     case 0: {   /* SECPKG_ATTR_SIZES */
+        if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
         ULONG s[4] = { 0, 16384, 1, 0 };
         memcpy(buf, s, sizeof s);
         return SEC_E_OK;
     }
     case 10: {   /* SECPKG_ATTR_PACKAGE_INFO */
-        (void)wide;
-        return SEC_E_UNSUPPORTED_FUNCTION;
+        if (!tt_mem_writable(buf, sizeof(void *))) return SEC_E_INVALID_PARAMETER;
+        void *pi = nullptr;
+        SECURITY_STATUS st = wide ? tt_QuerySecurityPackageInfoW((const WCHAR *)u"Microsoft Unified Security Protocol Provider", (SecPkgInfoW **)&pi)
+                                  : tt_QuerySecurityPackageInfoA("Microsoft Unified Security Protocol Provider", (SecPkgInfoA **)&pi);
+        if (st == SEC_E_OK) memcpy(buf, &pi, sizeof pi);
+        return st;
     }
     }
     TT_TRACE("Schannel: QueryContextAttributes(%#x) not supported\n", attr);

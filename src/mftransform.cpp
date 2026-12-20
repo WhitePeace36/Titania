@@ -176,6 +176,183 @@ static UINT32 calc_vp_image_size(const GUID &sub, UINT32 w, UINT32 h)
     return 0;
 }
 
+#ifdef TT_HAVE_FFMPEG
+enum CustomYuvKind : uint8_t { CY_NONE = 0, CY_NV11, CY_V410, CY_Y41P, CY_Y41T, CY_V216 };
+static CustomYuvKind custom_yuv_kind(const GUID &sub)
+{
+    if (tt_guid_eq(sub, MFVideoFormat_NV11_)) return CY_NV11;
+    if (tt_guid_eq(sub, MFVideoFormat_v410_) || tt_guid_eq(sub, MFVideoFormat_V410_)) return CY_V410;
+    if (tt_guid_eq(sub, MFVideoFormat_Y41P_)) return CY_Y41P;
+    if (tt_guid_eq(sub, MFVideoFormat_Y41T_)) return CY_Y41T;
+    if (tt_guid_eq(sub, MFVideoFormat_V216_)) return CY_V216;
+    return CY_NONE;
+}
+static AVPixelFormat custom_yuv_inter(CustomYuvKind k)
+{
+    switch (k) {
+    case CY_NV11: case CY_Y41P: case CY_Y41T: return AV_PIX_FMT_YUV411P;
+    case CY_V410: return AV_PIX_FMT_YUV444P;
+    case CY_V216: return AV_PIX_FMT_UYVY422;
+    default: return AV_PIX_FMT_NONE;
+    }
+}
+static size_t custom_yuv_size(CustomYuvKind k, UINT32 w, UINT32 h)
+{
+    if (!w || !h || (uint64_t)w * (uint64_t)h > 0x3FFFFFFFull) return 0;
+    uint64_t uw = w, uh = h, sz = 0;
+    switch (k) {
+    case CY_NV11: sz = uw * uh + ((uw + 3u) / 4u) * 2u * uh; break;
+    case CY_V410: sz = uw * uh * 4u; break;
+    case CY_Y41P: case CY_Y41T: sz = ((uw + 7u) / 8u) * 12u * uh; break;
+    case CY_V216: sz = ((uw + 1u) / 2u) * 8u * uh; break;
+    default: return 0;
+    }
+    return sz <= 0x3FFFFFFFull ? (size_t)sz : 0;
+}
+static bool custom_yuv_unpack(CustomYuvKind k, const BYTE *src, size_t src_len, int w, int h,
+                              std::vector<uint8_t> *dst, AVFrame *f)
+{
+    if (w <= 0 || h <= 0 || !src) return false;
+    size_t need = custom_yuv_size(k, (UINT32)w, (UINT32)h);
+    if (!need || src_len < need) return false;
+    AVPixelFormat inter = custom_yuv_inter(k);
+    int isz = av.av_image_get_buffer_size(inter, w, h, 1);
+    if (isz <= 0) return false;
+    dst->assign((size_t)isz, 0);
+    av.av_image_fill_arrays(f->data, f->linesize, dst->data(), inter, w, h, 1);
+    f->format = inter; f->width = w; f->height = h;
+    if (k == CY_NV11) {
+        size_t cw = (size_t)((w + 3) / 4);
+        for (int y = 0; y < h; ++y) {
+            memcpy(f->data[0] + (size_t)y * (size_t)f->linesize[0], src + (size_t)y * (size_t)w, (size_t)w);
+            const BYTE *uv = src + (size_t)w * (size_t)h + (size_t)y * cw * 2u;
+            uint8_t *up = f->data[1] + (size_t)y * (size_t)f->linesize[1];
+            uint8_t *vp = f->data[2] + (size_t)y * (size_t)f->linesize[2];
+            for (size_t x = 0; x < cw; ++x) { up[x] = uv[x * 2u]; vp[x] = uv[x * 2u + 1u]; }
+        }
+    } else if (k == CY_V410) {
+        for (int y = 0; y < h; ++y) {
+            const BYTE *sr = src + (size_t)y * (size_t)w * 4u;
+            uint8_t *yp = f->data[0] + (size_t)y * (size_t)f->linesize[0];
+            uint8_t *up = f->data[1] + (size_t)y * (size_t)f->linesize[1];
+            uint8_t *vp = f->data[2] + (size_t)y * (size_t)f->linesize[2];
+            for (int x = 0; x < w; ++x) {
+                uint32_t word = 0;
+                memcpy(&word, sr + (size_t)x * 4u, 4);
+                up[x] = (uint8_t)((word >> 4) & 0xFFu);
+                yp[x] = (uint8_t)((word >> 14) & 0xFFu);
+                vp[x] = (uint8_t)((word >> 24) & 0xFFu);
+            }
+        }
+    } else if (k == CY_Y41P || k == CY_Y41T) {
+        size_t row_b = (size_t)((w + 7) / 8) * 12u;
+        uint8_t ymask = (k == CY_Y41T) ? 0xFEu : 0xFFu;
+        for (int y = 0; y < h; ++y) {
+            const BYTE *sr = src + (size_t)y * row_b;
+            uint8_t *yp = f->data[0] + (size_t)y * (size_t)f->linesize[0];
+            uint8_t *up = f->data[1] + (size_t)y * (size_t)f->linesize[1];
+            uint8_t *vp = f->data[2] + (size_t)y * (size_t)f->linesize[2];
+            for (int x = 0; x < w; x += 8) {
+                const BYTE *g = sr + (size_t)(x / 8) * 12u;
+                up[x / 4] = g[0]; vp[x / 4] = g[2];
+                if (x + 4 < w) { up[x / 4 + 1] = g[4]; vp[x / 4 + 1] = g[6]; }
+                static const int yoff[8] = { 1, 3, 5, 7, 8, 9, 10, 11 };
+                for (int i = 0; i < 8 && x + i < w; ++i) yp[x + i] = g[yoff[i]] & ymask;
+            }
+        }
+    } else if (k == CY_V216) {
+        size_t pairs = (size_t)((w + 1) / 2);
+        for (int y = 0; y < h; ++y) {
+            const BYTE *sr = src + (size_t)y * pairs * 8u;
+            uint8_t *dp = f->data[0] + (size_t)y * (size_t)f->linesize[0];
+            for (size_t p = 0; p < pairs; ++p) {
+                dp[p * 4u + 0u] = sr[p * 8u + 1u];
+                dp[p * 4u + 1u] = sr[p * 8u + 3u];
+                dp[p * 4u + 2u] = sr[p * 8u + 5u];
+                dp[p * 4u + 3u] = sr[p * 8u + 7u];
+            }
+        }
+    }
+    return true;
+}
+static HRESULT custom_yuv_pack_sample(CustomYuvKind k, int w, int h, IMFSample_ *inter_s, IMFSample_ **out)
+{
+    *out = nullptr;
+    if (!inter_s || w <= 0 || h <= 0) { if (inter_s) inter_s->Release(); return E_FAIL; }
+    size_t out_sz = custom_yuv_size(k, (UINT32)w, (UINT32)h);
+    if (!out_sz) { inter_s->Release(); return E_FAIL; }
+    LONGLONG ts = 0, dur = 0;
+    inter_s->GetSampleTime(&ts);
+    inter_s->GetSampleDuration(&dur);
+    IMFMediaBuffer_ *b = nullptr;
+    if (inter_s->ConvertToContiguousBuffer(&b) < 0 || !b) { inter_s->Release(); return E_FAIL; }
+    BYTE *src = nullptr; DWORD slen = 0;
+    if (b->Lock(&src, nullptr, &slen) < 0 || !src) { b->Release(); inter_s->Release(); return E_FAIL; }
+    AVPixelFormat inter = custom_yuv_inter(k);
+    uint8_t *pl[4] = {}; int ln[4] = {};
+    av.av_image_fill_arrays(pl, ln, src, inter, w, h, 1);
+    std::vector<uint8_t> packed(out_sz, 0);
+    if (k == CY_NV11) {
+        size_t cw = (size_t)((w + 3) / 4);
+        for (int y = 0; y < h; ++y) {
+            memcpy(packed.data() + (size_t)y * (size_t)w, pl[0] + (size_t)y * (size_t)ln[0], (size_t)w);
+            uint8_t *uv = packed.data() + (size_t)w * (size_t)h + (size_t)y * cw * 2u;
+            const uint8_t *up = pl[1] + (size_t)y * (size_t)ln[1];
+            const uint8_t *vp = pl[2] + (size_t)y * (size_t)ln[2];
+            for (size_t x = 0; x < cw; ++x) { uv[x * 2u] = up[x]; uv[x * 2u + 1u] = vp[x]; }
+        }
+    } else if (k == CY_V410) {
+        for (int y = 0; y < h; ++y) {
+            uint8_t *dr = packed.data() + (size_t)y * (size_t)w * 4u;
+            const uint8_t *yp = pl[0] + (size_t)y * (size_t)ln[0];
+            const uint8_t *up = pl[1] + (size_t)y * (size_t)ln[1];
+            const uint8_t *vp = pl[2] + (size_t)y * (size_t)ln[2];
+            for (int x = 0; x < w; ++x) {
+                uint32_t word = ((uint32_t)up[x] << 4) | ((uint32_t)yp[x] << 14) | ((uint32_t)vp[x] << 24);
+                memcpy(dr + (size_t)x * 4u, &word, 4);
+            }
+        }
+    } else if (k == CY_Y41P || k == CY_Y41T) {
+        size_t row_b = (size_t)((w + 7) / 8) * 12u;
+        uint8_t ymask = (k == CY_Y41T) ? 0xFEu : 0xFFu;
+        for (int y = 0; y < h; ++y) {
+            uint8_t *dr = packed.data() + (size_t)y * row_b;
+            const uint8_t *yp = pl[0] + (size_t)y * (size_t)ln[0];
+            const uint8_t *up = pl[1] + (size_t)y * (size_t)ln[1];
+            const uint8_t *vp = pl[2] + (size_t)y * (size_t)ln[2];
+            for (int x = 0; x < w; x += 8) {
+                auto gv = [&](int o) -> uint8_t { return (x + o < w) ? (yp[x + o] & ymask) : (uint8_t)16; };
+                uint8_t u0 = up[x / 4], v0 = vp[x / 4];
+                uint8_t u4 = (x + 4 < w) ? up[x / 4 + 1] : u0;
+                uint8_t v4 = (x + 4 < w) ? vp[x / 4 + 1] : v0;
+                uint8_t *g = dr + (size_t)(x / 8) * 12u;
+                g[0] = u0; g[1] = gv(0); g[2] = v0; g[3] = gv(1);
+                g[4] = u4; g[5] = gv(2); g[6] = v4; g[7] = gv(3);
+                g[8] = gv(4); g[9] = gv(5); g[10] = gv(6); g[11] = gv(7);
+            }
+        }
+    } else if (k == CY_V216) {
+        size_t pairs = (size_t)((w + 1) / 2);
+        for (int y = 0; y < h; ++y) {
+            uint8_t *dr = packed.data() + (size_t)y * pairs * 8u;
+            const uint8_t *sp = pl[0] + (size_t)y * (size_t)ln[0];
+            for (size_t p = 0; p < pairs; ++p) {
+                dr[p * 8u + 1u] = sp[p * 4u + 0u];
+                dr[p * 8u + 3u] = sp[p * 4u + 1u];
+                dr[p * 8u + 5u] = sp[p * 4u + 2u];
+                dr[p * 8u + 7u] = sp[p * 4u + 3u];
+            }
+        }
+    }
+    b->Unlock();
+    b->Release();
+    inter_s->Release();
+    HRESULT hr = tt_av_sample(packed.data(), packed.size(), ts, dur, out);
+    if (hr >= 0 && *out) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
+    return hr;
+}
+#endif
+
 const GUID *const vp_out[] = { &MFVideoFormat_YUY2, &MFVideoFormat_IYUV, &MFVideoFormat_I420, &MFVideoFormat_NV12,
                                &MFVideoFormat_RGB24, &MFVideoFormat_ARGB32, &MFVideoFormat_RGB32, &MFVideoFormat_YV12, nullptr };
 const GUID *const audio_out[] = { &MFAudioFormat_Float, &MFAudioFormat_PCM, nullptr };
@@ -320,6 +497,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     IMFMediaType_ *geometry_ = nullptr;              /* the input type, completed with what the stream showed */
     UINT32 in_sample_size_ = 0, out_sample_size_ = 0;
     TtAvOut conv_;
+    CustomYuvKind custom_out_ = CY_NONE;
+    std::vector<uint8_t> custom_in_buf_;
     AVCodecContext *dec_ = nullptr;
     AVFrame *frame_ = nullptr;                       /* persistent reusable frame */
     AVPacket *pkt_ = nullptr;                        /* persistent reusable input packet */
@@ -486,9 +665,20 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (info_->video) {
             bool swap;
             AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
-            if (pix == AV_PIX_FMT_NONE) { b->Release(); return false; }
+            CustomYuvKind ck = (pix == AV_PIX_FMT_NONE) ? custom_yuv_kind(sub) : CY_NONE;
+            if (pix == AV_PIX_FMT_NONE && ck == CY_NONE) { b->Release(); return false; }
             ULONGLONG fs = 0; in_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
-            f->width = (int)(fs >> 32); f->height = (int)(UINT)fs; f->format = pix;
+            f->width = (int)(fs >> 32); f->height = (int)(UINT)fs;
+            if (ck != CY_NONE) {
+                BYTE *p = nullptr; DWORD len = 0, max_len = 0;
+                if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
+                size_t avail = (len == 0 && is_videoproc()) ? max_len : len;
+                bool ok = custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
+                b->Unlock();
+                b->Release();
+                return ok;
+            }
+            f->format = pix;
             IMF2DBuffer_ *b2 = nullptr;
             BYTE *scan0 = nullptr; LONG pitch = 0;
             if (is_videoproc() && f->width > 0 && f->height > 0 && b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2) {
@@ -499,7 +689,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     bool pitch_ok = false;
                     if (pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P) {
                         pitch_ok = (pitch > 0 && (int64_t)pitch >= ((int64_t)f->width + 1) / 2 * 2);
-                    } else {
+                    } else if (exp_lines[1] == 0) {
                         pitch_ok = (exp_lines[0] > 0 && abs_pitch >= exp_lines[0]);
                     }
                     DWORD bcap = 0;
@@ -787,6 +977,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             bool saved_flip = conv_.flip_out;
             if (override_flip) conv_.flip_out = flip_val;
             HRESULT hr = wrap_input(raw_, &b, &b2, f) ? tt_av_convert(conv_, f, TB_100NS, AVRational{ 0, 1 }, out) : E_INVALIDARG;
+            if (hr >= 0 && *out && custom_out_ != CY_NONE)
+                hr = custom_yuv_pack_sample(custom_out_, conv_.w, conv_.h, *out, out);
             conv_.flip_out = saved_flip;
             LONGLONG dur = 0;
             if (hr >= 0 && info_->video && raw_->GetSampleDuration(&dur) >= 0) (*out)->SetSampleDuration(dur);
@@ -911,6 +1103,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         int64_t raw_pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         int64_t raw_dur = f->duration;
         HRESULT hr = tt_av_convert(conv_, f, TB_100NS, fps, out);
+        if (hr >= 0 && *out && custom_out_ != CY_NONE)
+            hr = custom_yuv_pack_sample(custom_out_, conv_.w, conv_.h, *out, out);
         conv_.flip_out = saved_flip;
         if (hr >= 0 && *out) {
             if (is_h264dec()) {
@@ -1512,7 +1706,7 @@ public:
                     in_sample_size_ = 0;
                     has_dmo_in_mt_ = false;
                     dmo_in_fmt_.clear();
-                    if (out_ && !is_resampler()) { drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0; }
+                    if (out_ && !is_resampler()) { drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
                     if (out_ref_ && !is_resampler()) { drop.push_back(out_ref_); out_ref_ = nullptr; }
                 }
             } else {
@@ -1523,6 +1717,8 @@ public:
                     !(in_list(info_->in, sub) ||
                       (is_wmvdec() && in_list(wmv_avail_in, sub)) ||
                       ((is_colorconv() || is_resizer()) && (in_list(cc_avail_in, sub) || in_list(resizer_avail_types, sub) || tt_av_pixel_format(sub, &cc_swap) != AV_PIX_FMT_NONE))))
+                    return MF_E_INVALIDMEDIATYPE;
+                if (!compressed() && info_->video && tt_av_pixel_format(sub, &cc_swap) == AV_PIX_FMT_NONE && custom_yuv_kind(sub) == CY_NONE)
                     return MF_E_INVALIDMEDIATYPE;
                 if (is_wmvdec()) {
                     ULONGLONG fs = 0;
@@ -1570,13 +1766,25 @@ public:
                         UINT32 w = (UINT32)(fs >> 32), h = (UINT32)fs;
                         if (!w || !h || (uint64_t)w * (uint64_t)h > 0x3FFFFFFFull) return MF_E_INVALIDMEDIATYPE;
                         new_in_sz = calc_vp_image_size(sub, w, h);
-                        if (!new_in_sz) {
-                            TtAvOut o; IMFMediaType_ *full = nullptr;
-                            if (tt_av_output_type(type, type, &o, &full) >= 0 && full) {
-                                full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
-                                drop.push_back(full);
+                        bool zero_cb = tt_guid_eq(sub, MFVideoFormat_P208_) || tt_guid_eq(sub, MFVideoFormat_Y41T_) || tt_guid_eq(sub, MFVideoFormat_Y42T_);
+                        if (!new_in_sz && !zero_cb) {
+                            CustomYuvKind ck = custom_yuv_kind(sub);
+                            if (ck != CY_NONE) {
+                                new_in_sz = (UINT32)custom_yuv_size(ck, w, h);
+                            } else {
+                                TtAvOut o; IMFMediaType_ *full = nullptr;
+                                if (tt_av_output_type(type, type, &o, &full) >= 0 && full) {
+                                    full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
+                                    drop.push_back(full);
+                                }
                             }
                         }
+                    } else if (info_->video && custom_yuv_kind(sub) != CY_NONE) {
+                        ULONGLONG fs = 0;
+                        if (type->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0) return MF_E_INVALIDMEDIATYPE;
+                        UINT32 w = (UINT32)(fs >> 32), h = (UINT32)fs;
+                        if (!w || !h || (uint64_t)w * (uint64_t)h > 0x3FFFFFFFull) return MF_E_INVALIDMEDIATYPE;
+                        new_in_sz = (UINT32)custom_yuv_size(custom_yuv_kind(sub), w, h);
                     } else {
                         if (is_resampler()) {
                             UINT32 tmp = 0, ch = 0, bits = 0;
@@ -1606,7 +1814,10 @@ public:
                             held.p = nullptr;
                         } else if (is_colorconv() || is_resizer()) {
                             TtAvOut o;
-                            tt_av_output_type(type, type, &o, &t);
+                            if (tt_av_output_type(type, type, &o, &t) < 0 || !t) {
+                                tt_mf_create_media_type(&t);
+                                if (t) type->CopyAllItems(t);
+                            }
                             if (t) {
                                 UINT32 im = 0;
                                 if (type->GetUINT32(MF_MT_INTERLACE_MODE, &im) < 0)
@@ -1663,7 +1874,7 @@ public:
                         tt_mf_create_media_type(&geometry_);
                         type->CopyAllItems(geometry_);
                         if (out_ && !keep_out) {
-                            drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0;
+                            drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
                             if (out_ref_) { drop.push_back(out_ref_); out_ref_ = nullptr; }
                             has_dmo_out_mt_ = false;
                             dmo_out_fmt_.clear();
@@ -1696,6 +1907,7 @@ public:
                     dmo_out_fmt_.clear();
                     fifo_.clear();
                     fifo_head_ = 0;
+                    custom_out_ = CY_NONE;
                     conv_.set_format(TtAvOut{});
                 }
             } else {
@@ -1704,10 +1916,9 @@ public:
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
                 if (!tt_guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
                 bool swap;
+                CustomYuvKind out_ck = info_->video ? custom_yuv_kind(sub) : CY_NONE;
                 if (info_->video ? ((is_h264dec() && !in_list(yuv_out, sub)) ||
-                                    (tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE &&
-                                     !(is_videoproc() && in_list(vp_mft_out, sub)) &&
-                                     !(is_wmvdec() && in_list(wmv_avail_out, sub))))
+                                    (tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE && out_ck == CY_NONE))
                                  : !in_list(audio_out, sub))
                     return MF_E_INVALIDMEDIATYPE;
                 if (is_resizer()) {
@@ -1761,17 +1972,36 @@ public:
                 ULONGLONG fs = 0;
                 bool sized = !info_->video || type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 || geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0;
                 if (sized) {
-                    HRESULT hr = tt_av_output_type(type, geometry_, &o, &full);
-                    if (hr < 0) {
-                        if (!(is_videoproc() && in_list(vp_mft_out, sub)) && !(is_wmvdec() && in_list(wmv_avail_out, sub))) return hr;
-                        sized = false;
+                    if (info_->video && out_ck != CY_NONE) {
+                        UINT32 ow = (UINT32)(fs >> 32), oh = (UINT32)fs;
+                        UINT32 csz = (UINT32)custom_yuv_size(out_ck, ow, oh);
+                        if (!ow || !oh || !csz) return MF_E_INVALIDMEDIATYPE;
+                        o.video = true;
+                        o.pix = custom_yuv_inter(out_ck);
+                        o.swap_uv = false;
+                        o.w = (int)ow;
+                        o.h = (int)oh;
+                        tt_mf_create_media_type(&full);
+                        if (full) {
+                            type->CopyAllItems(full);
+                            full->SetUINT64(MF_MT_FRAME_SIZE, fs);
+                            full->SetUINT32(MF_MT_SAMPLE_SIZE, csz);
+                            full->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+                            full->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                        }
+                    } else {
+                        HRESULT hr = tt_av_output_type(type, geometry_, &o, &full);
+                        if (hr < 0) return hr;
                     }
                 }
                 if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) drop.push_back(full); }
                 else {
                     UINT32 new_out_sz = 0;
                     if (full) full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_out_sz);
-                    if (is_videoproc() || (is_wmvdec() && !new_out_sz)) {
+                    bool vp_zero_cb = is_videoproc() && (tt_guid_eq(sub, MFVideoFormat_P208_) || tt_guid_eq(sub, MFVideoFormat_Y41T_) || tt_guid_eq(sub, MFVideoFormat_Y42T_));
+                    if (vp_zero_cb) {
+                        new_out_sz = 0;
+                    } else if (is_videoproc() || (is_wmvdec() && !new_out_sz)) {
                         ULONGLONG ofs = 0;
                         if (type->GetUINT64(MF_MT_FRAME_SIZE, &ofs) >= 0) {
                             UINT32 cs = calc_vp_image_size(sub, (UINT32)(ofs >> 32), (UINT32)ofs);
@@ -1863,7 +2093,8 @@ public:
                                 o.dst_x = 0; o.dst_y = 0; o.dst_w = h264_vis_w_; o.dst_h = h264_vis_h_;
                             }
                             conv_.set_format(o);   /* a size-less type gets its format with the stream change */
-                        } else conv_.set_format(TtAvOut{});
+                            custom_out_ = out_ck;
+                        } else { conv_.set_format(TtAvOut{}); custom_out_ = CY_NONE; }
                     }
                 }
             }

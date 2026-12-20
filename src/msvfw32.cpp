@@ -1229,7 +1229,8 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
             return ICERR_BADPARAM_;
         if (yuv_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
-        if (icd->lpbiOutput->biBitCount != 24 && icd->lpbiOutput->biBitCount != 32)
+        WORD out_bpp = icd->lpbiOutput->biBitCount;
+        if (out_bpp != 8 && out_bpp != 16 && out_bpp != 24 && out_bpp != 32)
             return ICERR_BADFORMAT_;
         uint32_t w = 0, h = 0;
         if (!dib_dims(icd->lpbiInput, &w, &h)) return ICERR_BADFORMAT_;
@@ -1244,7 +1245,44 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
 
         const uint8_t *src = (const uint8_t *)icd->lpInput;
         uint8_t *dst = (uint8_t *)icd->lpOutput;
-        int bpp_bytes = icd->lpbiOutput->biBitCount / 8;
+        const uint8_t *pal = nullptr;
+        uint32_t pal_n = 0;
+        if (out_bpp == 8 && icd->lpbiOutput->biSize >= sizeof(BITMAPINFOHEADER_) &&
+            icd->lpbiOutput->biClrUsed > 0 && icd->lpbiOutput->biClrUsed <= 256) {
+            const uint8_t *cand = (const uint8_t *)icd->lpbiOutput + icd->lpbiOutput->biSize;
+            if (tt_mem_readable(cand, (size_t)icd->lpbiOutput->biClrUsed * 4u)) {
+                pal = cand;
+                pal_n = icd->lpbiOutput->biClrUsed;
+            }
+        }
+        auto write_px = [&](uint8_t *drow, uint32_t x, uint8_t yv, uint8_t b, uint8_t g, uint8_t r) {
+            if (out_bpp == 32) {
+                drow[(size_t)x * 4u + 0] = b;
+                drow[(size_t)x * 4u + 1] = g;
+                drow[(size_t)x * 4u + 2] = r;
+                drow[(size_t)x * 4u + 3] = 0;
+            } else if (out_bpp == 24) {
+                drow[(size_t)x * 3u + 0] = b;
+                drow[(size_t)x * 3u + 1] = g;
+                drow[(size_t)x * 3u + 2] = r;
+            } else if (out_bpp == 16) {
+                uint16_t v = (uint16_t)((((uint16_t)(r >> 3)) << 10) | (((uint16_t)(g >> 3)) << 5) | (uint16_t)(b >> 3));
+                drow[(size_t)x * 2u + 0] = (uint8_t)(v & 0xFFu);
+                drow[(size_t)x * 2u + 1] = (uint8_t)(v >> 8);
+            } else if (pal && pal_n) {
+                uint32_t best = 0, best_d = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < pal_n; i++) {
+                    int db = (int)b - (int)pal[i * 4u + 0];
+                    int dg = (int)g - (int)pal[i * 4u + 1];
+                    int dr = (int)r - (int)pal[i * 4u + 2];
+                    uint32_t d = (uint32_t)(db * db + dg * dg + dr * dr);
+                    if (d < best_d) { best_d = d; best = i; if (!d) break; }
+                }
+                drow[x] = (uint8_t)best;
+            } else {
+                drow[x] = yv;
+            }
+        };
 
         if (fcc == FCC_YUY2) {
             for (uint32_t y = 0; y < h; y++) {
@@ -1259,14 +1297,8 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
                     uint8_t b0, g0, r0, b1, g1, r1;
                     yuv_to_bgr(y0, u, v, b0, g0, r0);
                     yuv_to_bgr(y1, u, v, b1, g1, r1);
-                    drow[(size_t)x * bpp_bytes + 0] = b0;
-                    drow[(size_t)x * bpp_bytes + 1] = g0;
-                    drow[(size_t)x * bpp_bytes + 2] = r0;
-                    if (bpp_bytes == 4) drow[(size_t)x * 4u + 3] = 0;
-                    drow[(size_t)(x + 1u) * bpp_bytes + 0] = b1;
-                    drow[(size_t)(x + 1u) * bpp_bytes + 1] = g1;
-                    drow[(size_t)(x + 1u) * bpp_bytes + 2] = r1;
-                    if (bpp_bytes == 4) drow[(size_t)(x + 1u) * 4u + 3] = 0;
+                    write_px(drow, x, (uint8_t)y0, b0, g0, r0);
+                    write_px(drow, x + 1u, (uint8_t)y1, b1, g1, r1);
                 }
             }
         } else {
@@ -1285,10 +1317,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
                 for (uint32_t x = 0; x < w; x++) {
                     uint8_t b, g, r;
                     yuv_to_bgr(yrow[x], urow[x >> 1], vrow[x >> 1], b, g, r);
-                    drow[(size_t)x * bpp_bytes + 0] = b;
-                    drow[(size_t)x * bpp_bytes + 1] = g;
-                    drow[(size_t)x * bpp_bytes + 2] = r;
-                    if (bpp_bytes == 4) drow[(size_t)x * 4u + 3] = 0;
+                    write_px(drow, x, yrow[x], b, g, r);
                 }
             }
         }

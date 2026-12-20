@@ -15,9 +15,18 @@
  * winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
+#include <cmath>
 #include <set>
 #include <vector>
 #include <new>
+#ifdef TT_HAVE_FFMPEG
+#include <dlfcn.h>
+#include "ffmpeg_libs.h"
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+}
+#endif
 
 namespace tt_acm {
 
@@ -266,6 +275,133 @@ struct ACMFORMATDETAILSA_ { DWORD cbStruct, dwFormatIndex, dwFormatTag, fdwSuppo
 #pragma pack(pop)
 static_assert(sizeof(ACMSTREAMHEADER_) == (sizeof(void *) == 8 ? 124 : 84));
 
+#ifdef TT_HAVE_FFMPEG
+#define ACM_AV_FUNCS(X) \
+    X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_open2) X(avc, avcodec_send_packet) \
+    X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) X(avc, av_packet_alloc) \
+    X(avc, av_packet_free) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_channel_layout_default) \
+    X(avu, av_log_set_level)
+struct AcmAv {
+#define ACM_AV_DECL(lib, fn) decltype(&::fn) fn;
+    ACM_AV_FUNCS(ACM_AV_DECL)
+#undef ACM_AV_DECL
+    bool ok;
+};
+AcmAv acm_av;
+pthread_once_t acm_av_once = PTHREAD_ONCE_INIT;
+void acm_av_load()
+{
+    void *const *l = tt_av_libs(TT_AV_CODEC);
+    if (!l) return;
+    void *avu = l[TT_AVU], *avc = l[TT_AVC];
+    bool all = true;
+#define ACM_AV_LOAD(lib, fn) acm_av.fn = (decltype(acm_av.fn))dlsym(lib, #fn); if (!acm_av.fn) all = false;
+    ACM_AV_FUNCS(ACM_AV_LOAD)
+#undef ACM_AV_LOAD
+    if (all && !tt_debug) acm_av.av_log_set_level(AV_LOG_ERROR);
+    acm_av.ok = all;
+}
+bool mp3_av_available()
+{
+    pthread_once(&acm_av_once, acm_av_load);
+    return acm_av.ok && acm_av.avcodec_find_decoder(AV_CODEC_ID_MP3) != nullptr;
+}
+struct Mp3Dec {
+    AVCodecContext *ctx = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *frm = nullptr;
+    std::vector<uint8_t> padded;
+    std::vector<int16_t> pcm;
+    size_t pcm_off = 0;
+    bool drained = false;
+    ~Mp3Dec()
+    {
+        if (ctx) acm_av.avcodec_free_context(&ctx);
+        if (pkt) acm_av.av_packet_free(&pkt);
+        if (frm) acm_av.av_frame_free(&frm);
+    }
+};
+Mp3Dec *mp3_dec_open(const Format &s)
+{
+    if (!mp3_av_available()) return nullptr;
+    const AVCodec *codec = acm_av.avcodec_find_decoder(AV_CODEC_ID_MP3);
+    if (!codec) return nullptr;
+    Mp3Dec *m = new (std::nothrow) Mp3Dec();
+    if (!m) return nullptr;
+    m->ctx = acm_av.avcodec_alloc_context3(codec);
+    m->pkt = acm_av.av_packet_alloc();
+    m->frm = acm_av.av_frame_alloc();
+    if (!m->ctx || !m->pkt || !m->frm) { delete m; return nullptr; }
+    m->ctx->sample_rate = (int)s.rate;
+    acm_av.av_channel_layout_default(&m->ctx->ch_layout, (int)s.channels);
+    if (acm_av.avcodec_open2(m->ctx, codec, nullptr) < 0) { delete m; return nullptr; }
+    return m;
+}
+void mp3_dec_reset(Mp3Dec *m)
+{
+    if (!m) return;
+    if (m->ctx) acm_av.avcodec_flush_buffers(m->ctx);
+    m->pcm.clear();
+    m->pcm_off = 0;
+    m->drained = false;
+}
+size_t mp3_frame_bytes(const BYTE *h, size_t avail)
+{
+    if (avail < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
+    int ver = (h[1] >> 3) & 3;
+    int layer = (h[1] >> 1) & 3;
+    int br_idx = (h[2] >> 4) & 0xF;
+    int sr_idx = (h[2] >> 2) & 3;
+    int pad = (h[2] >> 1) & 1;
+    if (ver == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
+    static const int br_v1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+    static const int br_v2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+    static const int sr_v1[4] = { 44100, 48000, 32000, 0 };
+    static const int sr_v2[4] = { 22050, 24000, 16000, 0 };
+    static const int sr_v25[4] = { 11025, 12000, 8000, 0 };
+    int br = (ver == 3 ? br_v1[br_idx] : br_v2[br_idx]) * 1000;
+    int sr = (ver == 3 ? sr_v1[sr_idx] : ver == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
+    if (!br || !sr) return 0;
+    return (size_t)((ver == 3 ? 144 : 72) * br / sr + pad);
+}
+void mp3_receive_pcm(Mp3Dec *m, WORD dst_ch)
+{
+    while (acm_av.avcodec_receive_frame(m->ctx, m->frm) >= 0) {
+        AVFrame *f = m->frm;
+        if (f->ch_layout.nb_channels <= 0 || f->nb_samples <= 0) continue;
+        unsigned fch = (unsigned)f->ch_layout.nb_channels, ns = (unsigned)f->nb_samples;
+        bool planar = f->format == AV_SAMPLE_FMT_FLTP || f->format == AV_SAMPLE_FMT_S16P || f->format == AV_SAMPLE_FMT_S32P;
+        size_t base = m->pcm.size();
+        m->pcm.resize(base + (size_t)ns * dst_ch, 0);
+        int16_t *o = m->pcm.data() + base;
+        for (unsigned k = 0; k < dst_ch; k++) {
+            unsigned sk = k < fch ? k : 0;
+            const uint8_t *src = planar ? f->extended_data[sk] : f->extended_data[0];
+            for (unsigned i = 0; i < ns; i++) {
+                size_t idx = planar ? i : (size_t)i * fch + sk;
+                int v = 0;
+                switch (f->format) {
+                case AV_SAMPLE_FMT_FLTP: case AV_SAMPLE_FMT_FLT: {
+                    float fv = ((const float *)src)[idx] * 32768.0f;
+                    v = fv >= 32767.0f ? 32767 : fv <= -32768.0f ? -32768 : (int)lrintf(fv);
+                    break;
+                }
+                case AV_SAMPLE_FMT_S16P: case AV_SAMPLE_FMT_S16: v = ((const int16_t *)src)[idx]; break;
+                case AV_SAMPLE_FMT_S32P: case AV_SAMPLE_FMT_S32: v = ((const int32_t *)src)[idx] >> 16; break;
+                default: break;
+                }
+                o[(size_t)i * dst_ch + k] = (int16_t)clamp16(v);
+            }
+        }
+    }
+}
+#else
+struct Mp3Dec {};
+bool mp3_av_available() { return false; }
+Mp3Dec *mp3_dec_open(const Format &) { return nullptr; }
+void mp3_dec_reset(Mp3Dec *) {}
+#endif
+
 enum Kind { K_PCM, K_DECODE, K_ENCODE, K_XCODE, K_MP3 };
 struct Stream {
     uint32_t magic = 0x4143534D;   /* 'ACSM' */
@@ -275,6 +411,7 @@ struct Stream {
     uint64_t out_pos = 0, in_pos = 0;
     int ima_pred[2] = {}, ima_idx[2] = {};
     std::vector<int16_t> tmp;
+    Mp3Dec *mp3 = nullptr;
     /* calls using the stream right now and conversions among them (under `lock`): acmStreamClose
      * fails with ACMERR_BUSY while a conversion runs (documented), waits for the other (short)
      * calls, and never frees the stream under one */
@@ -283,7 +420,7 @@ struct Stream {
     HANDLE drvh = nullptr;  /* the HACMDRIVER it was opened on (acmDriverClose: ACMERR_BUSY while it is open) */
     pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;   /* conversions on one stream from several threads take turns */
     Stream() = default;
-    ~Stream() { pthread_mutex_destroy(&convert_lock); }
+    ~Stream() { delete mp3; pthread_mutex_destroy(&convert_lock); }
     Stream(const Stream &) = delete;
     Stream &operator=(const Stream &) = delete;
 };
@@ -471,8 +608,57 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         used = made = n / s.align * s.align;
         break;
     }
-    case K_MP3:
+    case K_MP3: {
+#ifdef TT_HAVE_FFMPEG
+        Mp3Dec *m = st->mp3;
+        if (!m || !m->ctx) break;
+        if (flags & CONVERT_START) mp3_dec_reset(m);
+        auto flush_pcm = [&]() {
+            while (m->pcm_off + d.channels <= m->pcm.size() && dst_len - made >= d.align) {
+                for (WORD c = 0; c < d.channels; c++, made += d.bits / 8)
+                    write_sample(h->pbDst + made, d.bits, m->pcm[m->pcm_off++]);
+            }
+            if (m->pcm_off >= m->pcm.size()) { m->pcm.clear(); m->pcm_off = 0; }
+        };
+        flush_pcm();
+        while (used < src_len && dst_len - made >= d.align && m->pcm.empty()) {
+            size_t pos = used;
+            if (pos + 10 <= src_len && h->pbSrc[pos] == 'I' && h->pbSrc[pos + 1] == 'D' && h->pbSrc[pos + 2] == '3') {
+                size_t id3 = 10 + (((size_t)(h->pbSrc[pos + 6] & 0x7F) << 21) | ((size_t)(h->pbSrc[pos + 7] & 0x7F) << 14) |
+                                   ((size_t)(h->pbSrc[pos + 8] & 0x7F) << 7) | (size_t)(h->pbSrc[pos + 9] & 0x7F));
+                if (pos + id3 <= src_len) pos += id3;
+            }
+            while (pos + 4 <= src_len && mp3_frame_bytes(h->pbSrc + pos, src_len - pos) == 0) pos++;
+            if (pos + 4 > src_len) {
+                if ((flags & CONVERT_END) && used == 0) used = src_len;
+                break;
+            }
+            size_t flen = mp3_frame_bytes(h->pbSrc + pos, src_len - pos);
+            size_t chunk = flen;
+            if (flen > src_len - pos) {
+                if (!(flags & CONVERT_END) || used > 0) break;
+                chunk = src_len - pos;
+            }
+            m->padded.assign(h->pbSrc + pos, h->pbSrc + pos + chunk);
+            m->padded.resize(chunk + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+            m->pkt->data = m->padded.data();
+            m->pkt->size = (int)chunk;
+            acm_av.avcodec_send_packet(m->ctx, m->pkt);
+            mp3_receive_pcm(m, d.channels);
+            used = (DWORD)(pos + chunk);
+            flush_pcm();
+        }
+        if ((flags & CONVERT_END) && used == src_len && dst_len - made >= d.align && m->pcm.empty() && !m->drained) {
+            m->drained = true;
+            m->pkt->data = nullptr;
+            m->pkt->size = 0;
+            acm_av.avcodec_send_packet(m->ctx, nullptr);
+            mp3_receive_pcm(m, d.channels);
+            flush_pcm();
+        }
+#endif
         break;
+    }
     }
     h->cbSrcLengthUsed = used;
     h->cbDstLengthUsed = made;
@@ -641,8 +827,10 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     Kind k;
     bool ok_conv = parse(wsrc, &s) && parse(wdst, &d) && pick(s, d, &k);
     if (!ok_conv && !drv && parse_mp3(wsrc, &s) && parse(wdst, &d) && pcm16_or_8(d) && s.rate == d.rate && s.channels == d.channels) {
-        k = K_MP3;
-        ok_conv = true;
+        if (mp3_av_available()) {
+            k = K_MP3;
+            ok_conv = true;
+        }
     }
     if (!ok_conv) return ACMERR_NOTPOSSIBLE;
     if (drv && (k == K_MP3 || drv_for(k, s.tag, d.tag) != drv)) return ACMERR_NOTPOSSIBLE;   /* not this driver's conversion */
@@ -654,6 +842,10 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     Stream *st = new (std::nothrow) Stream;
     if (!st) return MMSYSERR_NOMEM;
     st->src = s; st->dst = d; st->kind = k; st->drvh = had;
+    if (k == K_MP3) {
+        st->mp3 = mp3_dec_open(s);
+        if (!st->mp3) { delete st; return ACMERR_NOTPOSSIBLE; }
+    }
     { tt::ScopedLock l(lock); streams.insert(st); }
     *phas = (HANDLE)st;
     return MMSYSERR_NOERROR;
@@ -692,6 +884,10 @@ static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
+    {
+        tt::ScopedLock cl(st->convert_lock);
+        if (st->mp3) mp3_dec_reset(st->mp3);
+    }
     return MMSYSERR_NOERROR;   /* synchronous: nothing is pending */
 }
 static WINAPI MMRESULT tt_acmStreamMessage(HANDLE has, UINT msg, LPARAM a, LPARAM b)
