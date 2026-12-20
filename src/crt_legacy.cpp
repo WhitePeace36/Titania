@@ -1210,12 +1210,12 @@ static CDECL void __attribute__((noreturn)) tt___buffer_overrun(void)
 #define UNWIND_MEMBER __attribute__((thiscall))
 #endif
 
-static WINAPI void tt___CxxCallUnwindDtor(void *pDtor, void *pThis)
+static CDECL void tt___CxxCallUnwindDtor(void *pDtor, void *pThis)
 {
     if (pDtor) ((void (UNWIND_MEMBER *)(void *))pDtor)(pThis);
 }
 
-static WINAPI void tt___CxxCallUnwindVecDtor(void *pVecDtor, void *ptr, size_t size, int count, void *pDtor)
+static CDECL void tt___CxxCallUnwindVecDtor(void *pVecDtor, void *ptr, size_t size, int count, void *pDtor)
 {
     if (pVecDtor) ((void (WINAPI *)(void *, size_t, int, void *))pVecDtor)(ptr, size, count, pDtor);
 }

@@ -1919,12 +1919,14 @@ static DWORD WINAPI sh_tp_worker_entry(void *p)
 static WINAPI void tt_SHTaskPoolAllowThreadReuse(void) { tls_tp_reuse_allowed = true; }
 static WINAPI void tt_SHTaskPoolSetThreadReuseAllowed(BOOL fAllowed) { tls_tp_reuse_allowed = (fAllowed != 0); }
 static WINAPI void tt_SHTaskPoolDoNotWaitForMoreTasks(void) { tls_tp_no_wait = true; }
-static WINAPI DWORD tt_SHTaskPoolGetCurrentThreadLifetime(void)
+static WINAPI HRESULT tt_SHTaskPoolGetCurrentThreadLifetime(DWORD *pLifetime)
 {
+    if (!pLifetime || !tt_mem_writable(pLifetime, sizeof(*pLifetime))) return E_POINTER;
     auto pGtc = K32(GetTickCount, DWORD);
     DWORD now = pGtc ? pGtc() : 0;
     if (!tls_tp_start_tick) tls_tp_start_tick = now;
-    return now - tls_tp_start_tick;
+    *pLifetime = now - tls_tp_start_tick;
+    return S_OK;
 }
 static WINAPI uint32_t tt_SHTaskPoolGetUniqueContext(void)
 {

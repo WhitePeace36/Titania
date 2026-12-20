@@ -527,12 +527,17 @@ static WINAPI ULONG tt_TdhGetPropertySize(const tdh_event_record *ev, ULONG ctx_
                                           ULONG prop_cnt, const tdh_property_data_descriptor *props, ULONG *out_size)
 {
     if (!ev || (ctx_cnt && !ctx) || !prop_cnt || !props || !out_size) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(ev, sizeof(*ev)) || !tt_mem_readable(props, sizeof(*props)) ||
+        !tt_mem_writable(out_size, sizeof(*out_size))) return ERROR_INVALID_PARAMETER;
     const WCHAR *pname = nullptr;
     if (!decode_prop_name(props, pname)) return ERROR_INVALID_PARAMETER;
-    if ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
+    USHORT ev_flags = ev->EventHeader.Flags;
+    USHORT ud_len = ev->UserDataLength;
+    const void *ud = ev->UserData;
+    if ((ev_flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
         if (wcs_ieq_ascii(pname, "String")) {
-            if (ev->UserDataLength && !ev->UserData) return ERROR_EVT_INVALID_EVENT_DATA;
-            *out_size = ev->UserDataLength;
+            if (ud_len && !ud) return ERROR_EVT_INVALID_EVENT_DATA;
+            *out_size = ud_len;
             return ERROR_SUCCESS;
         }
     }
@@ -544,14 +549,21 @@ static WINAPI ULONG tt_TdhGetProperty(const tdh_event_record *ev, ULONG ctx_cnt,
                                       ULONG buf_size, BYTE *buf)
 {
     if (!ev || (ctx_cnt && !ctx) || !prop_cnt || !props || !buf) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(ev, sizeof(*ev)) || !tt_mem_readable(props, sizeof(*props))) return ERROR_INVALID_PARAMETER;
     const WCHAR *pname = nullptr;
     if (!decode_prop_name(props, pname)) return ERROR_INVALID_PARAMETER;
-    if ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
+    USHORT ev_flags = ev->EventHeader.Flags;
+    USHORT ud_len = ev->UserDataLength;
+    const void *ud = ev->UserData;
+    if ((ev_flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
         if (wcs_ieq_ascii(pname, "String")) {
-            if (ev->UserDataLength && (!ev->UserData || !tt_mem_readable(ev->UserData, ev->UserDataLength)))
+            if (ud_len && (!ud || !tt_mem_readable(ud, ud_len)))
                 return ERROR_EVT_INVALID_EVENT_DATA;
-            if (buf_size < ev->UserDataLength) return ERROR_INSUFFICIENT_BUFFER;
-            if (ev->UserDataLength) memcpy(buf, ev->UserData, ev->UserDataLength);
+            if (buf_size < ud_len) return ERROR_INSUFFICIENT_BUFFER;
+            if (ud_len) {
+                if (!tt_mem_writable(buf, ud_len)) return ERROR_INVALID_PARAMETER;
+                memcpy(buf, ud, ud_len);
+            }
             return ERROR_SUCCESS;
         }
     }

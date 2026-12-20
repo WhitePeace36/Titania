@@ -854,7 +854,7 @@ static CDECL void tt__freea(void *p)
 }
 static CDECL void tt__freea_s(void *p) { tt__freea(p); }
 
-static CDECL void tt__freefls(void *p)
+static WINAPI void tt__freefls(void *p)
 {
     if (p) tt_heap_free(p);
 }

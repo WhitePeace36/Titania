@@ -293,13 +293,16 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s)
         return x && !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
     }
     case VT_CF_: {
-        const CLIPDATA_ *c = (const CLIPDATA_ *)s;
+        CLIPDATA_ src;
+        memcpy(&src, s, sizeof(src));
         CLIPDATA_ *o = (CLIPDATA_ *)d;
-        *o = *c;
+        *o = src;
         o->pClipData = nullptr;
-        if (c->pClipData && c->cbSize > 4) {
-            if (!(o->pClipData = (BYTE *)co_alloc(c->cbSize - 4))) return E_OUTOFMEMORY;
-            memcpy(o->pClipData, c->pClipData, c->cbSize - 4);
+        if (src.pClipData && src.cbSize > 4) {
+            size_t payload = (size_t)src.cbSize - 4u;
+            if (!tt_mem_readable(src.pClipData, payload)) return E_INVALIDARG;
+            if (!(o->pClipData = (BYTE *)co_alloc(payload))) return E_OUTOFMEMORY;
+            memcpy(o->pClipData, src.pClipData, payload);
         }
         return S_OK;
     }
@@ -309,45 +312,67 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s)
 }
 HRESULT pv_copy(PV *d, const PV *s)
 {
-    PV t = *s;
-    USHORT vt = s->vt;
+    PV t;
+    memcpy(&t, s, sizeof(t));
+    USHORT vt = t.vt;
     HRESULT hr = S_OK;
     if (!pv_type_ok(vt)) return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
         if (!es) return (HRESULT)0x80020008;
+        ULONG cnt = t.ca.n;
+        const void *src_p = t.ca.p;
         t.ca.p = nullptr;
-        if (s->ca.n && s->ca.p) {
-            if ((uint64_t)s->ca.n * es > (uint64_t)PTRDIFF_MAX / 2 || !(t.ca.p = co_alloc((size_t)s->ca.n * es))) return E_OUTOFMEMORY;
-            memset(t.ca.p, 0, (size_t)s->ca.n * es);
-            for (ULONG i = 0; i < s->ca.n && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)s->ca.p + i * es);
-            if (hr < 0) { t.ca.n = s->ca.n; pv_clear(&t); return hr; }
+        if (cnt && src_p) {
+            size_t total = 0;
+            if (!tt::checked_mul((size_t)cnt, es, &total) || total > (size_t)PTRDIFF_MAX / 2) return E_OUTOFMEMORY;
+            if (!tt_mem_readable(src_p, total)) return E_INVALIDARG;
+            if (!(t.ca.p = co_alloc(total))) return E_OUTOFMEMORY;
+            memset(t.ca.p, 0, total);
+            for (ULONG i = 0; i < cnt && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)src_p + i * es);
+            if (hr < 0) { t.ca.n = cnt; pv_clear(&t); return hr; }
         }
         *d = t;
         return S_OK;
     }
     if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
+        void *src_sa = t.parray;
         t.uhVal = 0;   /* Windows clears the whole 8-byte value (i386: the high dword too), then copies the array */
-        if (s->parray && (hr = sa_copy(s->parray, &t.parray)) < 0) return hr;
+        if (src_sa && (hr = sa_copy(src_sa, &t.parray)) < 0) return hr;
         *d = t;
         return S_OK;
     }
     switch (vt) {
-    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: if ((hr = elem_copy(vt, &t.pszVal, &s->pszVal)) < 0) return hr; break;
-    case VT_CLSID: if (s->puuid) { if (!(t.puuid = (GUID *)co_alloc(16))) return E_OUTOFMEMORY; *t.puuid = *s->puuid; } break;
-    case VT_BLOB: case 70:
+    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: { void *sp = t.pszVal; if ((hr = elem_copy(vt, &t.pszVal, &sp)) < 0) return hr; break; }
+    case VT_CLSID: if (t.puuid) {
+        GUID *src_g = t.puuid;
+        if (!tt_mem_readable(src_g, 16)) return E_INVALIDARG;
+        if (!(t.puuid = (GUID *)co_alloc(16))) return E_OUTOFMEMORY;
+        memcpy(t.puuid, src_g, 16);
+    } break;
+    case VT_BLOB: case 70: {
+        ULONG cb = t.blob.cb;
+        const BYTE *bp = t.blob.p;
         t.blob.p = nullptr;
-        if (s->blob.cb && s->blob.p) { if (!(t.blob.p = (BYTE *)co_alloc(s->blob.cb))) return E_OUTOFMEMORY; memcpy(t.blob.p, s->blob.p, s->blob.cb); }
+        if (cb && bp) {
+            if (!tt_mem_readable(bp, cb)) return E_INVALIDARG;
+            if (!(t.blob.p = (BYTE *)co_alloc(cb))) return E_OUTOFMEMORY;
+            memcpy(t.blob.p, bp, cb);
+        }
         break;
+    }
     case VT_CF_:
-        if (s->pclipdata) {
+        if (t.pclipdata) {
+            const CLIPDATA_ *src_cf = t.pclipdata;
+            if (!tt_mem_readable(src_cf, sizeof(CLIPDATA_))) return E_INVALIDARG;
             if (!(t.pclipdata = (CLIPDATA_ *)co_alloc(sizeof(CLIPDATA_)))) return E_OUTOFMEMORY;
-            if ((hr = elem_copy(VT_CF_, t.pclipdata, s->pclipdata)) < 0) { co_free(t.pclipdata); return hr; }
+            hr = elem_copy(VT_CF_, t.pclipdata, src_cf);
+            if (hr < 0) { co_free(t.pclipdata); return hr; }
         }
         break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68: case 69:
-        if (s->punk) ((tt::IUnknown *)s->punk)->AddRef();
+        if (t.punk) ((tt::IUnknown *)t.punk)->AddRef();
         break;
     case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
     case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:

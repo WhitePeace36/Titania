@@ -1471,17 +1471,18 @@ void atl_cs_del(ATL_CS *cs)
 static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, HINSTANCE h)
 {
     if (!pM || !tt_mem_readable(pM, sizeof(UINT))) return E_INVALIDARG;
+    UINT cb = pM->cbSize;
     constexpr UINT sz_v21 = (UINT)offsetof(ATL_MODULEW_, dwAtlBuildVer);
     constexpr UINT sz_v30 = (UINT)sizeof(ATL_MODULEW_);
 #if TT_64
     constexpr UINT sz_v30_pad = (UINT)(sizeof(ATL_MODULEW_) + sizeof(void *));
-    if (pM->cbSize != sz_v21 && pM->cbSize != sz_v30 && pM->cbSize != sz_v30_pad)
+    if (cb != sz_v21 && cb != sz_v30 && cb != sz_v30_pad)
         return E_INVALIDARG;
 #else
-    if (pM->cbSize != sz_v21 && pM->cbSize != sz_v30)
+    if (cb != sz_v21 && cb != sz_v30)
         return E_INVALIDARG;
 #endif
-    if (!tt_mem_writable(pM, pM->cbSize)) return E_INVALIDARG;
+    if (!tt_mem_writable(pM, cb)) return E_INVALIDARG;
     pM->m_hInst = h;
     pM->m_hInstResource = h;
     pM->m_hInstTypeLib = h;
@@ -1491,7 +1492,7 @@ static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, 
     atl_cs_init(&pM->m_csStaticDataInit);
     atl_cs_init(&pM->m_csWindowCreate);
     atl_cs_init(&pM->m_csObjMap);
-    if (pM->cbSize >= sizeof(ATL_MODULEW_)) {
+    if (cb >= sizeof(ATL_MODULEW_)) {
         pM->dwAtlBuildVer = 0x0300u;
         pM->m_pCreateWndList = nullptr;
         pM->m_bDestroyHeap = FALSE;

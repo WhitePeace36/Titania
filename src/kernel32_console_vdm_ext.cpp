@@ -2114,17 +2114,9 @@ static WINAPI HRESULT tt_WerUnregisterRuntimeExceptionModuleWorker(const WCHAR *
         tt_cached_builtin(&s_, "kernel32", "WerUnregisterRuntimeExceptionModule");
     return fn ? fn(dll, ctx) : (HRESULT)0x80004005;
 }
-static WINAPI HRESULT tt_WerpGetDebugger(HANDLE hProc, WCHAR *buf, DWORD cch, DWORD *pAuto)
+static WINAPI HRESULT tt_WerpGetDebugger(HANDLE hProc, void *pDbgInfo)
 {
-    (void)hProc;
-    if (pAuto) {
-        if (!tt_mem_writable(pAuto, sizeof(*pAuto))) return (HRESULT)0x80070057;
-        *pAuto = 0;
-    }
-    if (buf && cch) {
-        if (!tt_mem_writable(buf, sizeof(WCHAR))) return (HRESULT)0x80070057;
-        buf[0] = 0;
-    }
+    (void)hProc; (void)pDbgInfo;
     return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no AeDebug configured */
 }
 static WINAPI HRESULT tt_WerpLaunchAeDebug(HANDLE hProc, HANDLE hThread, void *excInfo, const WCHAR *dbgCmd, DWORD flags)
@@ -2136,9 +2128,10 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceWorker(HMODULE hMod, const 
 {
     return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
 }
-static WINAPI HRESULT tt_WerpNotifyUseStringResourceWorker(HMODULE hMod, const WCHAR *str, HANDLE hProc, DWORD flags)
+static WINAPI HRESULT tt_WerpNotifyUseStringResourceWorker(void *pInfo)
 {
-    return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
+    (void)pInfo;
+    return 0; /* S_OK */
 }
 
 /* ---- AppCompat *Worker & Basep*AppCompat* (13) ---- */
@@ -2149,11 +2142,9 @@ static WINAPI BOOL tt_BaseCheckAppcompatCacheWorker(const WCHAR *path, HANDLE hF
     return TRUE;
 }
 static WINAPI BOOL tt_BaseCheckAppcompatCacheExWorker(const WCHAR *path, HANDLE hFile, void *env, USHORT flags,
-                                                      void *pData, DWORD *cbData, DWORD *reason)
+                                                      void *pData, DWORD *cbData, DWORD *reason, void *a8, void *a9)
 {
-    if (cbData && tt_mem_writable(cbData, sizeof(*cbData))) *cbData = 0;
-    if (reason && tt_mem_writable(reason, sizeof(*reason))) *reason = 0;
-    (void)path; (void)hFile; (void)env; (void)flags; (void)pData;
+    (void)path; (void)hFile; (void)env; (void)flags; (void)pData; (void)cbData; (void)reason; (void)a8; (void)a9;
     return TRUE;
 }
 static WINAPI BOOL tt_BaseCleanupAppcompatCacheSupportWorker(void *param)
@@ -2190,34 +2181,30 @@ static WINAPI NTSTATUS tt_BasepInitAppCompatData(HANDLE hProc, void *pAppCompatD
     return 0; /* STATUS_SUCCESS */
 }
 static WINAPI NTSTATUS tt_BasepGetAppCompatData(const WCHAR *path, const WCHAR *env, void *pFileInfo,
-                                                 void **ppAppCompatData, DWORD *pcbAppCompatData,
-                                                 void **ppSxsData, DWORD *pcbSxsData, DWORD *pFusionFlags)
+                                                 void *a4, void *a5, void *a6, void *a7, void *a8, void *a9,
+                                                 void *a10, void *a11, void *a12, void *a13, void *a14, void *a15)
 {
-    (void)path; (void)env; (void)pFileInfo;
-    if (ppAppCompatData && tt_mem_writable(ppAppCompatData, sizeof(void *))) *ppAppCompatData = nullptr;
-    if (pcbAppCompatData && tt_mem_writable(pcbAppCompatData, sizeof(DWORD))) *pcbAppCompatData = 0;
-    if (ppSxsData && tt_mem_writable(ppSxsData, sizeof(void *))) *ppSxsData = nullptr;
-    if (pcbSxsData && tt_mem_writable(pcbSxsData, sizeof(DWORD))) *pcbSxsData = 0;
-    if (pFusionFlags && tt_mem_writable(pFusionFlags, sizeof(DWORD))) *pFusionFlags = 0;
+    (void)path; (void)env; (void)pFileInfo; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; (void)a15;
     return 0;
 }
 static WINAPI NTSTATUS tt_BasepQueryAppCompat(void *sectionInfo, DWORD flags, const WCHAR *path, HANDLE hFile,
-                                              void *env, void **ppData, DWORD *pcbData)
+                                              void *env, void *a6, void *a7, void *a8, void *a9, void *a10,
+                                              void *a11, void *a12, void *a13, void *a14, void *a15, void *a16,
+                                              void *a17, void *a18)
 {
-    (void)sectionInfo; (void)flags; (void)path; (void)hFile; (void)env;
-    if (ppData && tt_mem_writable(ppData, sizeof(void *))) *ppData = nullptr;
-    if (pcbData && tt_mem_writable(pcbData, sizeof(DWORD))) *pcbData = 0;
+    (void)sectionInfo; (void)flags; (void)path; (void)hFile; (void)env; (void)a6; (void)a7; (void)a8; (void)a9;
+    (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; (void)a15; (void)a16; (void)a17; (void)a18;
     return 0;
 }
 
 /* ---- Elevation / VDM / Basep* Helpers (35) ---- */
 static WINAPI NTSTATUS tt_BaseCheckElevation(HANDLE hProc, const WCHAR *path, HANDLE hFile, void *appCompat,
-                                             DWORD *pFlags, DWORD *pReason, void **ppData)
+                                             void *a5, void *a6, void *a7, void *a8, void *a9, void *a10,
+                                             void *a11, void *a12)
 {
-    (void)hProc; (void)path; (void)hFile; (void)appCompat;
-    if (pFlags && tt_mem_writable(pFlags, sizeof(DWORD))) *pFlags = 0;
-    if (pReason && tt_mem_writable(pReason, sizeof(DWORD))) *pReason = 0;
-    if (ppData && tt_mem_writable(ppData, sizeof(void *))) *ppData = nullptr;
+    (void)hProc; (void)path; (void)hFile; (void)appCompat; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    (void)a10; (void)a11; (void)a12;
     return 0;
 }
 static WINAPI NTSTATUS tt_BaseElevationPostProcessing(DWORD flags, DWORD type, HANDLE hProc)
@@ -2273,10 +2260,9 @@ static WINAPI NTSTATUS tt_BasepAppContainerEnvironmentExtension(void *sid, void 
     if (outEnv && tt_mem_writable(outEnv, sizeof(void *))) *outEnv = nullptr;
     return 0;
 }
-static WINAPI NTSTATUS tt_BasepAppXExtension(HANDLE tok, const void *pkgName, void *info, void **ctxOut)
+static WINAPI NTSTATUS tt_BasepAppXExtension(HANDLE tok, const void *pkgName, void *info, void *a4, void *a5, void *a6)
 {
-    (void)tok; (void)pkgName; (void)info;
-    if (ctxOut && tt_mem_writable(ctxOut, sizeof(void *))) *ctxOut = nullptr;
+    (void)tok; (void)pkgName; (void)info; (void)a4; (void)a5; (void)a6;
     return 0;
 }
 static WINAPI NTSTATUS tt_BasepPostSuccessAppXExtension(HANDLE hProc, void *ctx)
@@ -2294,9 +2280,14 @@ static WINAPI NTSTATUS tt_BasepCheckPplSupport(const WCHAR *pkgFullName, BOOL *s
 }
 static WINAPI NTSTATUS tt_BasepCheckWebBladeHashes(HANDLE hFile) { (void)hFile; return 0; }
 static WINAPI NTSTATUS tt_BasepConstructSxsCreateProcessMessage(const void *path, const void *curDir, HANDLE hFile,
-                                                                HANDLE hSec, HANDLE hProc, void *sxsUtil, void *msg)
+                                                                HANDLE hSec, HANDLE hProc, void *sxsUtil, void *msg,
+                                                                void *a8, void *a9, void *a10, void *a11, void *a12,
+                                                                void *a13, void *a14, void *a15, void *a16, void *a17,
+                                                                void *a18, void *a19, void *a20)
 {
     (void)path; (void)curDir; (void)hFile; (void)hSec; (void)hProc; (void)sxsUtil; (void)msg;
+    (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; (void)a15; (void)a16;
+    (void)a17; (void)a18; (void)a19; (void)a20;
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 static WINAPI void tt_BasepReleaseSxsCreateProcessUtilityStruct(void *sxsUtil) { (void)sxsUtil; }
@@ -2306,9 +2297,10 @@ static WINAPI NTSTATUS tt_BasepCopyEncryption(const WCHAR *src, const WCHAR *dst
     return 0;
 }
 static WINAPI NTSTATUS tt_BasepSetFileEncryptionCompression(HANDLE hSrc, const WCHAR *src, const WCHAR *dst,
-                                                            HANDLE hDst, DWORD srcAttr, DWORD dstAttr, DWORD flags)
+                                                            HANDLE hDst, DWORD srcAttr, DWORD dstAttr, DWORD flags,
+                                                            void *a8)
 {
-    (void)hSrc; (void)src; (void)dst; (void)hDst; (void)srcAttr; (void)dstAttr; (void)flags;
+    (void)hSrc; (void)src; (void)dst; (void)hDst; (void)srcAttr; (void)dstAttr; (void)flags; (void)a8;
     return 0;
 }
 static WINAPI NTSTATUS tt_BasepFinishPackageActivation(HANDLE hProc, HANDLE hThread, void *actInfo)
@@ -2388,16 +2380,19 @@ static WINAPI HRESULT tt_BasepNotifyLoadStringResource(HMODULE hMod, const WCHAR
 {
     return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
 }
-static WINAPI NTSTATUS tt_BasepProcessInvalidImage(NTSTATUS status, HANDLE hTok, const WCHAR *path, void **outCtx)
+static WINAPI NTSTATUS tt_BasepProcessInvalidImage(NTSTATUS status, HANDLE hTok, const WCHAR *path, void *a4,
+                                                   void *a5, void *a6, void *a7, void *a8, void *a9, void *a10,
+                                                   void *a11, void *a12, void *a13, void *a14, void *a15, void *a16,
+                                                   void *a17, void *a18, void *a19, void *a20, void *a21)
 {
-    (void)hTok; (void)path;
-    if (outCtx && tt_mem_writable(outCtx, sizeof(void *))) *outCtx = nullptr;
+    (void)hTok; (void)path; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11;
+    (void)a12; (void)a13; (void)a14; (void)a15; (void)a16; (void)a17; (void)a18; (void)a19; (void)a20; (void)a21;
     return status ? status : (NTSTATUS)0xC000007B; /* STATUS_INVALID_IMAGE_FORMAT */
 }
-static WINAPI NTSTATUS tt_BasepQueryModuleChpeSettings(DWORD *flagsOut, DWORD mode, const WCHAR *path, void *info)
+static WINAPI NTSTATUS tt_BasepQueryModuleChpeSettings(DWORD *flagsOut, DWORD mode, const WCHAR *path, void *info,
+                                                       void *a5, void *a6, void *a7, void *a8, void *a9, void *a10)
 {
-    (void)mode; (void)path; (void)info;
-    if (flagsOut && tt_mem_writable(flagsOut, sizeof(DWORD))) *flagsOut = 0;
+    (void)flagsOut; (void)mode; (void)path; (void)info; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
     return 0;
 }
 static WINAPI LONG tt_BasepReportFault(void *excPtrs, DWORD flags)

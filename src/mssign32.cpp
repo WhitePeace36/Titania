@@ -1616,18 +1616,20 @@ static WINAPI HRESULT tt_SignerSignEx(
         }
         is_pe = is_pe_file(subj_bytes);
     } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
-        if (!pSubjectInfo->pSignerBlobInfo || !tt_mem_readable(pSubjectInfo->pSignerBlobInfo, sizeof(SIGNER_BLOB_INFO_))) {
+        SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
+        if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_))) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        SIGNER_BLOB_INFO_ *bi = pSubjectInfo->pSignerBlobInfo;
-        if (bi->cbBlob > MAX_PE_SIGN_BYTES_ || (bi->cbBlob && (!bi->pbBlob || !tt_mem_readable(bi->pbBlob, bi->cbBlob)))) {
+        SIGNER_BLOB_INFO_ bi;
+        memcpy(&bi, pbi, sizeof bi);
+        if (bi.cbBlob > MAX_PE_SIGN_BYTES_ || (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)))) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        if (bi->cbBlob) subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
+        if (bi.cbBlob) subj_bytes.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
         is_pe = is_pe_file(subj_bytes);
     } else {
         cleanup_prov();
@@ -1756,12 +1758,15 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
         } else {
             return (HRESULT)E_INVALIDARG_;
         }
-    } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_ &&
-               pSubjectInfo->pSignerBlobInfo && tt_mem_readable(pSubjectInfo->pSignerBlobInfo, sizeof(SIGNER_BLOB_INFO_))) {
-        SIGNER_BLOB_INFO_ *bi = pSubjectInfo->pSignerBlobInfo;
-        if (bi->cbBlob > MAX_PE_SIGN_BYTES_ || (bi->cbBlob && (!bi->pbBlob || !tt_mem_readable(bi->pbBlob, bi->cbBlob))))
+    } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
+        SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
+        if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_)))
             return (HRESULT)E_INVALIDARG_;
-        if (bi->cbBlob) subj_bytes.assign(bi->pbBlob, bi->pbBlob + bi->cbBlob);
+        SIGNER_BLOB_INFO_ bi;
+        memcpy(&bi, pbi, sizeof bi);
+        if (bi.cbBlob > MAX_PE_SIGN_BYTES_ || (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob))))
+            return (HRESULT)E_INVALIDARG_;
+        if (bi.cbBlob) subj_bytes.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
     } else {
         return (HRESULT)E_INVALIDARG_;
     }

@@ -383,16 +383,14 @@ public:
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };
 
-static HRESULT WINAPI tt_CreateHrtfEngineFactory(const GUID *riid, void **factory)
+static HRESULT WINAPI tt_CreateHrtfEngineFactory(void **factory)
 {
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
     *factory = nullptr;
-    if (!riid) return E_POINTER;
     HrtfEngineFactory *f = new (std::nothrow) HrtfEngineFactory();
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*riid, factory);
-    f->Release();
-    return hr;
+    *factory = static_cast<IClassFactory_ *>(f);
+    return S_OK;
 }
 
 TT_EXPORTS("hrtfapo", hrtfapo,

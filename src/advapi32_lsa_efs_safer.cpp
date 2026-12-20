@@ -2665,17 +2665,15 @@ static WINAPI LONG tt_LsaSetForestTrustInformation2(HANDLE pol, LSA_US_ *td_name
     return tt_LsaSetForestTrustInformation(pol, td_name, ft_info_in, check_only, collision_out);
 }
 
-static WINAPI LONG tt_LsaValidateProcUniqueLuid(const void *luid, BOOLEAN *is_valid)
+static WINAPI LONG tt_LsaValidateProcUniqueLuid(const void *luid)
 {
     SaveLastError save_le;
-    if (!luid || !is_valid) return ST_INVALID_PARAMETER_;
+    if (!luid) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(luid, 8, &pst)) return (LONG)pst;
-    if (!tt_probe_write_range(is_valid, sizeof(BOOLEAN), &pst)) return (LONG)pst;
     uint64_t v = 0;
     memcpy(&v, luid, sizeof v);
-    *is_valid = v != 0 ? TRUE : FALSE;
-    return ST_SUCCESS_;
+    return v != 0 ? ST_SUCCESS_ : ST_INVALID_PARAMETER_;
 }
 
 static WINAPI LONG tt_LsaConfigureAutoLogonCredentials(const WCHAR *user, const WCHAR *domain, const WCHAR *password, DWORD flags)
@@ -2758,10 +2756,10 @@ static WINAPI LONG tt_LsaGetDeviceRegistrationInfo(void **info_out)
     return ST_OBJECT_NAME_NOT_FOUND_;   /* not Entra/AAD device-registered */
 }
 
-static WINAPI LONG tt_LsaInvokeTrustScanner(HANDLE pol, DWORD flags)
+static WINAPI LONG tt_LsaInvokeTrustScanner(HANDLE pol, DWORD flags, void *a3, void *a4)
 {
     SaveLastError save_le;
-    (void)flags;
+    (void)flags; (void)a3; (void)a4;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     return st ? st : ST_SUCCESS_;
 }

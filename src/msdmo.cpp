@@ -442,23 +442,25 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
 {
     if (!pmtDest || !pmtSrc || !tt_mem_writable(pmtDest, sizeof(*pmtDest)) || !tt_mem_readable(pmtSrc, sizeof(*pmtSrc)))
         return E_POINTER;
+    DMO_MEDIA_TYPE_ src;
+    memcpy(&src, pmtSrc, sizeof(src));
     if (pmtDest == pmtSrc) {
-        if (pmtDest->cbFormat > 0 && !pmtDest->pbFormat) pmtDest->cbFormat = 0;
+        if (src.cbFormat > 0 && !src.pbFormat) pmtDest->cbFormat = 0;
         return S_OK;
     }
 
     BYTE *fmt = nullptr;
     ULONG fmt_size = 0;
-    if (pmtSrc->cbFormat > 0 && pmtSrc->pbFormat) {
-        if (!tt_mem_readable(pmtSrc->pbFormat, pmtSrc->cbFormat)) return E_POINTER;
-        fmt = (BYTE *)tt_heap_alloc(pmtSrc->cbFormat, false);
+    if (src.cbFormat > 0 && src.pbFormat) {
+        if (!tt_mem_readable(src.pbFormat, src.cbFormat)) return E_POINTER;
+        fmt = (BYTE *)tt_heap_alloc(src.cbFormat, false);
         if (!fmt) return E_OUTOFMEMORY;
-        memcpy(fmt, pmtSrc->pbFormat, pmtSrc->cbFormat);
-        fmt_size = pmtSrc->cbFormat;
+        memcpy(fmt, src.pbFormat, src.cbFormat);
+        fmt_size = src.cbFormat;
     }
 
-    tt::IUnknown *unk = pmtSrc->pUnk;
-    *pmtDest = *pmtSrc;
+    tt::IUnknown *unk = src.pUnk;
+    *pmtDest = src;
     pmtDest->pbFormat = fmt;
     pmtDest->cbFormat = fmt_size;
     pmtDest->pUnk = unk;

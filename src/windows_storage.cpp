@@ -2571,9 +2571,9 @@ static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCall
     return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, pszPkg, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage(
-    tt_windows_storage::IShellItem_ws *psi, DWORD options, const WCHAR *pszPkg, const GUID *riid, void **ppv)
+    tt_windows_storage::IShellItem_ws *psi, DWORD options, const GUID *riid, void **ppv)
 {
-    return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, pszPkg, riid, ppv);
+    return tt_ws_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(psi, options, nullptr, riid, ppv);
 }
 static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pStorageItem, const GUID *riid, void **ppv)
 {

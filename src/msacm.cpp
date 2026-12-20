@@ -1252,17 +1252,23 @@ constexpr DWORD FE_TAG = 0x10000, FE_CH = 0x20000, FE_RATE = 0x40000, FE_BITS = 
     FE_HARDWARE = 0x400000, FE_INPUT = 0x800000, FE_OUTPUT = 0x1000000;
 template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR inst, DWORD flags, bool wide)
 {
-    if (!pafd || !tt_mem_writable(pafd, sizeof *pafd) || pafd->cbStruct < sizeof *pafd || !tt_mem_writable(pafd, pafd->cbStruct)) return MMSYSERR_INVALPARAM;
+    if (!pafd || !tt_mem_writable(pafd, sizeof *pafd)) return MMSYSERR_INVALPARAM;
+    DWORD cb_struct = pafd->cbStruct;
+    if (cb_struct < sizeof *pafd || !tt_mem_writable(pafd, cb_struct)) return MMSYSERR_INVALPARAM;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
-    if (!cb || !pafd->pwfx || pafd->fdwSupport) return MMSYSERR_INVALPARAM;
+    void *pwfx = pafd->pwfx;
+    DWORD cbwfx = pafd->cbwfx;
+    DWORD supp = pafd->fdwSupport;
+    if (!cb || !pwfx || supp) return MMSYSERR_INVALPARAM;
     if (flags & ~(FE_TAG | FE_CH | FE_RATE | FE_BITS | FE_CONVERT | FE_SUGGEST | FE_HARDWARE | FE_INPUT | FE_OUTPUT)) return MMSYSERR_INVALFLAG;
     if ((flags & FE_CONVERT) && (flags & FE_SUGGEST)) return MMSYSERR_INVALFLAG;
     Drv *one = had ? drv_open(had) : nullptr;
-    if (pafd->cbwfx < (one ? drv_max_format(one) : MAX_FORMAT_SIZE)) return MMSYSERR_INVALPARAM;
+    if (cbwfx < (one ? drv_max_format(one) : MAX_FORMAT_SIZE)) return MMSYSERR_INVALPARAM;
+    if (!tt_mem_writable(pwfx, cbwfx)) return MMSYSERR_INVALPARAM;
     if (flags & (FE_HARDWARE | FE_INPUT | FE_OUTPUT)) return MMSYSERR_NOERROR;   /* no hardware formats */
     /* the reference format (filters and CONVERT/SUGGEST read it before it is overwritten) */
     BYTE ref[64] = {};
-    memcpy(ref, pafd->pwfx, std::min<DWORD>(pafd->cbwfx, sizeof ref));
+    memcpy(ref, pwfx, std::min<DWORD>(cbwfx, sizeof ref));
     WFX rw; memcpy(&rw, ref, sizeof rw);
     Format rf;
     bool ref_ok = parse(ref, &rf);
@@ -1288,7 +1294,7 @@ template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR
                     if (!pick(rf, ff, &k) || drv_for(k, rf.tag, ff.tag) != d) continue;
                     if ((flags & FE_SUGGEST) && (ff.rate != rf.rate || ff.channels != rf.channels)) continue;
                 }
-                memcpy(pafd->pwfx, f, format_size(tag));
+                memcpy(pwfx, f, format_size(tag));
                 pafd->dwFormatIndex = n; pafd->dwFormatTag = tag; pafd->fdwSupport = d->support;
                 char text[128];
                 describe(ff, text, sizeof text);

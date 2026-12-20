@@ -392,14 +392,17 @@ static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT 
 }
 static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ *item)
 {
-    if (!img || !tt_mem_readable(item, sizeof(*item)) || (item->length && !item->value)) return InvalidParameter;
-    if (item->length > (1u << 28)) return OutOfMemory;   /* a bounded vector: no std::terminate */
-    if (!tt_mem_readable(item->value, item->length)) return InvalidParameter;
+    if (!img || !item || !tt_mem_readable(item, sizeof(*item))) return InvalidParameter;
+    PropertyItem_ snap;
+    memcpy(&snap, item, sizeof(snap));
+    if (snap.length && !snap.value) return InvalidParameter;
+    if (snap.length > (1u << 28)) return OutOfMemory;   /* a bounded vector: no std::terminate */
+    if (snap.length && !tt_mem_readable(snap.value, snap.length)) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
-    if (item->type < PropertyTagTypeByte || item->type > PropertyTagTypeDouble) return InvalidParameter;
-    GpProp np{ item->id, item->type, {} };
-    np.v.assign((const BYTE *)item->value, (const BYTE *)item->value + item->length);
-    for (GpProp &p : img->props) if (p.id == item->id) { p = std::move(np); return Ok; }
+    if (snap.type < PropertyTagTypeByte || snap.type > PropertyTagTypeDouble) return InvalidParameter;
+    GpProp np{ snap.id, snap.type, {} };
+    if (snap.length) np.v.assign((const BYTE *)snap.value, (const BYTE *)snap.value + snap.length);
+    for (GpProp &p : img->props) if (p.id == snap.id) { p = std::move(np); return Ok; }
     img->props.push_back(std::move(np));
     return Ok;
 }

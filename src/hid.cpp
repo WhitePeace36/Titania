@@ -1455,6 +1455,7 @@ struct tt_hidh {
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
     bool dead, stop;
+    uint32_t in_flight = 0, drain_waiters = 0;
     int stop_fd;
     pthread_t th;
     bool th_started;
@@ -1481,6 +1482,14 @@ static void hid_finish_pend(tt_object *o, const tt_hidh::pend &p, DWORD st, DWOR
         tt_obj_unlock(o);
     }
 }
+static void hid_drain_in_flight(tt_hidh *h)
+{
+    pthread_mutex_lock(&h->m);
+    h->drain_waiters++;
+    while (h->in_flight > 0) pthread_cond_wait(&h->c, &h->m);
+    h->drain_waiters--;
+    pthread_mutex_unlock(&h->m);
+}
 /* the reader thread (native: no TEB, no Windows calls besides overlapped completion) */
 static void *reader(void *arg)
 {
@@ -1504,11 +1513,15 @@ static void *reader(void *arg)
         if (!h->pending.empty()) {
             tt_hidh::pend p = h->pending.front();
             h->pending.erase(h->pending.begin());
+            h->in_flight++;
             pthread_mutex_unlock(&h->m);
             if (tt_poke_copy(p.buf, buf.data(), L))
                 hid_finish_pend(h->obj, p, 0, L);
             else
                 hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
+            pthread_mutex_lock(&h->m);
+            if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+            pthread_mutex_unlock(&h->m);
             continue;
         }
         if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
@@ -1522,9 +1535,15 @@ static void *reader(void *arg)
     std::vector<tt_hidh::pend> left;
     left.swap(h->pending);
     bool stopping = h->stop;
+    if (!left.empty()) h->in_flight++;
     pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
-    for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
+    if (!left.empty()) {
+        for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
+        pthread_mutex_lock(&h->m);
+        if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+        pthread_mutex_unlock(&h->m);
+    }
     return NULL;
 }
 
@@ -1537,7 +1556,11 @@ static int open_node(const char *node, int mode)
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
     snprintf(a.sun_path, sizeof a.sun_path, "%s", node);
-    if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a)) { int e = errno; close(fd); errno = e; return -1; }
+    if (fd >= 0) {
+        int cr;
+        do { cr = connect(fd, (struct sockaddr *)&a, sizeof a); } while (cr < 0 && errno == EINTR);
+        if (cr) { int e = errno; close(fd); errno = e; return -1; }
+    }
     return fd;
 }
 
@@ -1628,10 +1651,7 @@ void tt_hid_release(tt_object *o)
         do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
         pthread_join(h->th, NULL);
     }
-    for (auto &p : h->pending) {
-        if (p.apc) tt_complete_io_apc(p.apc_th, p.apc, p.ov, ST_CANCELLED, 0);
-        else tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
-    }
+    for (auto &p : h->pending) hid_finish_pend(o, p, ST_CANCELLED, 0);
     if (h->stop_fd >= 0) close(h->stop_fd);
     free(h->ring);
     pthread_mutex_destroy(&h->m);
@@ -1665,8 +1685,14 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
             return FALSE;
         }
         if (apc) tt_thread_pin(apc_th);
-        bool busy = !apc && !tt_is_nt_req(ov) && (((uintptr_t)ov->hEvent & ~(uintptr_t)1) == 0);
-        if (busy) __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+        void *hev = nullptr;
+        bool busy = !apc && !tt_is_nt_req(ov) &&
+                    (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                    !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+        if (busy) {
+            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+        }
         h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer(), busy, apc, apc_th });
         pthread_mutex_unlock(&h->m);
         if (apc) return TRUE;
@@ -1715,11 +1741,18 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     for (size_t i = 0; i < h->pending.size(); )
         if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
         else i++;
+    if (!hit.empty()) h->in_flight++;
     if (syncs && !ov)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     if (any) pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) hid_finish_pend(o, p, ST_CANCELLED, 0);
+    pthread_mutex_lock(&h->m);
+    if (!hit.empty() && --h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+    h->drain_waiters++;
+    while (h->in_flight > 0) pthread_cond_wait(&h->c, &h->m);
+    h->drain_waiters--;
+    pthread_mutex_unlock(&h->m);
     return any || !hit.empty();
 }
 
@@ -1748,6 +1781,7 @@ void tt_hid_thread_gone(uint64_t thread)
      * meanwhile): completion (event, port, waiters) may come back into hid_list.lock (bug: completed under it, a
      * self-deadlock); a handle already being destroyed completes its own in tt_hid_release */
     std::vector<std::pair<tt_object *, tt_hidh::pend>> hit;
+    std::vector<tt_object *> to_drain;
     {
         tt::ScopedLock l(hid_list.lock);
         for (tt_hidh *h : hid_list.handles) {
@@ -1756,13 +1790,22 @@ void tt_hid_thread_gone(uint64_t thread)
                 if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
             if (!h->obj->port) {
                 for (size_t i = 0; i < h->pending.size(); )
-                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); }
+                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); h->in_flight++; }
                     else i++;
+                if (h->in_flight > 0 && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
         }
     }
-    for (auto &p : hit) { hid_finish_pend(p.first, p.second, ST_CANCELLED, 0); tt_object_release(p.first); }
+    for (auto &p : hit) {
+        hid_finish_pend(p.first, p.second, ST_CANCELLED, 0);
+        tt_hidh *h = p.first->u.file.hid;
+        pthread_mutex_lock(&h->m);
+        if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+        pthread_mutex_unlock(&h->m);
+        tt_object_release(p.first);
+    }
+    for (tt_object *o : to_drain) { hid_drain_in_flight(o->u.file.hid); tt_object_release(o); }
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */

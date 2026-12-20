@@ -597,11 +597,11 @@ static WINAPI void tt_A_SHAUpdate(A_SHA_CTX_ *ctx, const BYTE *buf, UINT len)
     ctx->Count[1] += len;
     if (ctx->Count[1] < prev) ctx->Count[0]++;
 
-    if (used + len < 64u) {
+    if (len < 64u - used) {
         memcpy(ctx->Buffer + used, buf, len);
         return;
     }
-    while (used + len >= 64u) {
+    while (len >= 64u - used) {
         ULONG take = 64u - used;
         memcpy(ctx->Buffer + used, buf, take);
         buf += take;
@@ -721,15 +721,17 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
-    if (acl->AclSize < sizeof(ACL_)) return TRUE;
-    if (!tt_mem_readable(acl, acl->AclSize)) {
+    ACL_ hdr;
+    memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclSize < sizeof(ACL_)) return TRUE;
+    if (!tt_mem_readable(acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
     BYTE *base = (BYTE *)acl;
-    BYTE *end = base + acl->AclSize;
+    BYTE *end = base + hdr.AclSize;
     BYTE *p = base + sizeof(ACL_);
-    for (WORD i = 0; i < acl->AceCount; i++) {
+    for (WORD i = 0; i < hdr.AceCount; i++) {
         if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
@@ -746,14 +748,28 @@ static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD 
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    NTSTATUS pst = 0;
-    if (!acl || !probe_acl_read(acl, &pst) || !acl_ok(acl) || !tt_mem_writable(acl, acl->AclSize)) {
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) {
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
+    ACL_ hdr;
+    memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) ||
+        !tt_mem_writable(acl, hdr.AclSize)) {
+        tt_set_last_error(ERROR_INVALID_ACL);
+        return FALSE;
+    }
+    BYTE *p = (BYTE *)acl + sizeof(ACL_), *end = (BYTE *)acl + hdr.AclSize;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
+        WORD sz = 0;
+        memcpy(&sz, p + 2, 2);
+        if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
+        p += sz;
+    }
     DWORD rev = 0;
     memcpy(&rev, info, sizeof(DWORD));
-    if (rev < 2 || rev > 4 || rev < acl->AclRevision) {
+    if (rev < 2 || rev > 4 || rev < hdr.AclRevision) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -765,8 +781,18 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                            const GUID_EXT_ *obj_type, const GUID_EXT_ *inherit_type,
                            const void *sid, BYTE ace_type)
 {
-    NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) {
+    if (!sid || !tt_mem_readable(sid, 8)) {
+        tt_set_last_error(ERR_INVALID_SID_);
+        return FALSE;
+    }
+    BYTE sid_hdr[8];
+    memcpy(sid_hdr, sid, 8);
+    if (sid_hdr[0] != 1 || sid_hdr[1] > 15) {
+        tt_set_last_error(ERR_INVALID_SID_);
+        return FALSE;
+    }
+    DWORD slen = 8u + 4u * (DWORD)sid_hdr[1];
+    if (!tt_mem_readable(sid, slen)) {
         tt_set_last_error(ERR_INVALID_SID_);
         return FALSE;
     }
@@ -774,32 +800,37 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
-    if (acl->AclRevision < 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
-    if (!probe_acl_read(acl, &pst) || !acl_ok(acl) || !tt_mem_writable(acl, acl->AclSize)) {
+    ACL_ hdr;
+    memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclRevision < 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
+    if (hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
     if (rev != 4 /* ACL_REVISION_DS */) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    if (acl->AceCount == 0xFFFFu) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    if (hdr.AceCount == 0xFFFFu) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     if (obj_type && !tt_mem_readable(obj_type, sizeof(*obj_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     if (inherit_type && !tt_mem_readable(inherit_type, sizeof(*inherit_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
 
-    void *free_ptr = nullptr;
-    if (!tt_FindFirstFreeAce(acl, &free_ptr)) return FALSE;
-    if (!free_ptr) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    BYTE *base = (BYTE *)acl, *end = base + hdr.AclSize, *p = base + sizeof(ACL_);
+    for (WORD i = 0; i < hdr.AceCount; i++) {
+        if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
+        WORD sz = 0;
+        memcpy(&sz, p + 2, 2);
+        if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
+        p += sz;
+    }
 
-    DWORD slen = sid_len(sid);
     DWORD obj_flags = 0;
     DWORD ace_sz = 4 /* ACE_HEADER */ + 4 /* Mask */ + 4 /* Flags */ + slen;
     if (obj_type)     { obj_flags |= 1u; ace_sz += 16; }
     if (inherit_type) { obj_flags |= 2u; ace_sz += 16; }
     ace_sz = (ace_sz + 3u) & ~3u;
-    if (ace_sz > 0xFFFFu || (BYTE *)free_ptr + ace_sz > (BYTE *)acl + acl->AclSize) {
+    if (ace_sz > 0xFFFFu || (size_t)ace_sz > (size_t)(end - p)) {
         tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */);
         return FALSE;
     }
 
-    BYTE *p = (BYTE *)free_ptr;
     memset(p, 0, ace_sz);
     p[0] = ace_type;
     p[1] = (BYTE)(flags & 0xFFu);
@@ -812,7 +843,7 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
     if (inherit_type) { memcpy(cur, inherit_type, 16); cur += 16; }
     memcpy(cur, sid, slen);
 
-    acl->AceCount++;
+    acl->AceCount = (WORD)(hdr.AceCount + 1u);
     return TRUE;
 }
 

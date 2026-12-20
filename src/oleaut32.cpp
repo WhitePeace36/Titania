@@ -857,7 +857,7 @@ static SaRefState &sa_ref_state()
     return *s;
 }
 } // namespace
-static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false)
+static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr)
 {
     if (!psa) return false;
     if (writable ? !tt_mem_writable(psa, sizeof(SAFEARRAY)) : !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
@@ -869,6 +869,7 @@ static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false)
             return false;
         if (writable ? !tt_mem_writable(psa, total) : !tt_mem_readable(psa, total)) return false;
     }
+    if (dims_out) *dims_out = dims;
     return true;
 }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
@@ -930,15 +931,28 @@ static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
 }
 static void sa_clear_elements(SAFEARRAY *psa)
 {
-    if (!psa->pvData) return;
+    void *pv = psa->pvData;
+    if (!pv) return;
+    USHORT feat = psa->fFeatures;
+    DWORD cb = psa->cbElements;
     ULONG64 n = sa_count(psa);
-    if (psa->fFeatures & FADF_RECORD) {
-        if (IRecordInfo *ri = sa_rec(psa)) for (ULONG64 i = 0; i < n; i++) ri->RecordClear((uint8_t *)psa->pvData + i * psa->cbElements);
+    if (!n || !cb) return;
+    size_t bytes = 0;
+    if (n > (ULONG64)SIZE_MAX || !tt::checked_mul((size_t)n, (size_t)cb, &bytes) || !tt_mem_writable(pv, bytes)) return;
+    if (feat & FADF_RECORD) {
+        if (IRecordInfo *ri = sa_rec(psa)) for (ULONG64 i = 0; i < n; i++) ri->RecordClear((uint8_t *)pv + i * cb);
         return;
     }
-    if (psa->fFeatures & FADF_BSTR) for (ULONG64 i = 0; i < n; i++) { BSTR *b = (BSTR *)psa->pvData + i; tt_SysFreeString(*b); *b = NULL; }
-    else if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) for (ULONG64 i = 0; i < n; i++) { IUnknown **u = (IUnknown **)psa->pvData + i; if (*u) (*u)->Release(); *u = NULL; }
-    else if (psa->fFeatures & FADF_VARIANT) for (ULONG64 i = 0; i < n; i++) tt_VariantClear((VARIANT *)psa->pvData + i);
+    if (feat & FADF_BSTR) {
+        if (cb < sizeof(BSTR)) return;
+        for (ULONG64 i = 0; i < n; i++) { BSTR *b = (BSTR *)pv + i; tt_SysFreeString(*b); *b = NULL; }
+    } else if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
+        if (cb < sizeof(IUnknown *)) return;
+        for (ULONG64 i = 0; i < n; i++) { IUnknown **u = (IUnknown **)pv + i; if (*u) (*u)->Release(); *u = NULL; }
+    } else if (feat & FADF_VARIANT) {
+        if (cb < sizeof(VARIANT)) return;
+        for (ULONG64 i = 0; i < n; i++) tt_VariantClear((VARIANT *)pv + i);
+    }
 }
 static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
 {
@@ -1164,123 +1178,169 @@ static WINAPI HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
 }
 static WINAPI HRESULT tt_SafeArrayUnaccessData(SAFEARRAY *psa) { return tt_SafeArrayUnlock(psa); }
 /* leftmost index varies fastest; its bound is the last stored one */
-static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off)
+static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off,
+                         void **pv_out = nullptr, DWORD *cb_out = nullptr, USHORT *feat_out = nullptr)
 {
-    if (!sa_probe_desc(psa) || !idx || !psa->cDims || !psa->pvData || !psa->cbElements) return E_INVALIDARG;
+    USHORT dims = 0;
+    if (!sa_probe_desc(psa, false, &dims) || !idx) return E_INVALIDARG;
+    USHORT feat = psa->fFeatures;
+    DWORD cb = psa->cbElements;
+    void *pv = psa->pvData;
+    if (!dims || !pv || !cb) return E_INVALIDARG;
     size_t ibytes = 0;
-    if (!tt::checked_mul((size_t)psa->cDims, sizeof(LONG), &ibytes) || !tt_mem_readable(idx, ibytes)) return E_INVALIDARG;
-    ULONG64 cell = 0, mul = 1;
-    for (USHORT d = 0; d < psa->cDims; d++) {
-        const SAFEARRAYBOUND &b = psa->rgsabound[psa->cDims - 1 - d];
+    if (!tt::checked_mul((size_t)dims, sizeof(LONG), &ibytes) || !tt_mem_readable(idx, ibytes)) return E_INVALIDARG;
+    size_t cell = 0, mul = 1;
+    for (USHORT d = 0; d < dims; d++) {
+        SAFEARRAYBOUND b;
+        memcpy(&b, &psa->rgsabound[dims - 1 - d], sizeof(b));
         /* in 64 bits: idx - lLbound overflows a LONG for far-apart values */
         if (idx[d] < b.lLbound || (ULONG64)((int64_t)idx[d] - b.lLbound) >= b.cElements) return DISP_E_BADINDEX;
-        cell += (ULONG64)((int64_t)idx[d] - b.lLbound) * mul;
-        mul *= b.cElements;
+        ULONG64 rel = (ULONG64)((int64_t)idx[d] - b.lLbound);
+        size_t term = 0;
+        if (rel > (ULONG64)SIZE_MAX || !tt::checked_mul((size_t)rel, mul, &term) || !tt::checked_add(cell, term, &cell))
+            return E_INVALIDARG;
+        if (d + 1 < dims) {
+            if ((ULONG64)b.cElements > (ULONG64)SIZE_MAX || !tt::checked_mul(mul, (size_t)b.cElements, &mul))
+                return E_INVALIDARG;
+        }
     }
-    *off = cell * psa->cbElements;
+    size_t byte_off = 0;
+    if (!tt::checked_mul(cell, (size_t)cb, &byte_off)) return E_INVALIDARG;
+    *off = (ULONG64)byte_off;
+    if (pv_out) *pv_out = pv;
+    if (cb_out) *cb_out = cb;
+    if (feat_out) *feat_out = feat;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **out)
 {
     if (!psa) return E_INVALIDARG;
-    ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
+    ULONG64 off; void *pv = nullptr;
+    HRESULT hr = sa_offset(psa, idx, &off, &pv);
     if (hr < 0) return hr;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = (uint8_t *)psa->pvData + off;
+    *out = (uint8_t *)pv + off;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *val)
 {
     if (!psa) return E_INVALIDARG;
-    ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
+    ULONG64 off; void *pv = nullptr; DWORD cb = 0; USHORT feat = 0;
+    HRESULT hr = sa_offset(psa, idx, &off, &pv, &cb, &feat);
     if (hr < 0) return hr;
-    uint8_t *cell = (uint8_t *)psa->pvData + off;
-    if (psa->fFeatures & FADF_VARIANT) {
-        if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
+    uint8_t *cell = (uint8_t *)pv + off;
+    if (feat & FADF_VARIANT) {
+        if (!val || !tt_mem_readable(val, sizeof(VARIANT)) || !tt_mem_writable(cell, sizeof(VARIANT))) return E_INVALIDARG;
         return tt_VariantCopy((VARIANT *)cell, (VARIANT *)val);
     }
-    if (psa->fFeatures & FADF_RECORD) return sa_rec(psa) ? sa_rec(psa)->RecordCopy(val, cell) : E_INVALIDARG;
-    if (psa->fFeatures & FADF_BSTR) {
+    if (feat & FADF_RECORD) {
+        if (!tt_mem_writable(cell, cb)) return E_INVALIDARG;
+        return sa_rec(psa) ? sa_rec(psa)->RecordCopy(val, cell) : E_INVALIDARG;
+    }
+    if (feat & FADF_BSTR) {
+        if (!tt_mem_writable(cell, sizeof(BSTR))) return E_INVALIDARG;
         BSTR s = (BSTR)val, n = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
         if (s && !n) return E_OUTOFMEMORY;
         tt_SysFreeString(*(BSTR *)cell); *(BSTR *)cell = n;
         return S_OK;
     }
-    if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
+    if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
+        if (!tt_mem_writable(cell, sizeof(IUnknown *))) return E_INVALIDARG;
         IUnknown *u = (IUnknown *)val;
         if (u) u->AddRef();
         if (*(IUnknown **)cell) (*(IUnknown **)cell)->Release();
         *(IUnknown **)cell = u;
         return S_OK;
     }
-    if (!val || !tt_mem_readable(val, psa->cbElements)) return E_INVALIDARG;
-    memcpy(cell, val, psa->cbElements);
+    if (!val || !tt_mem_readable(val, cb) || !tt_mem_writable(cell, cb)) return E_INVALIDARG;
+    memcpy(cell, val, cb);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *out)
 {
     if (!psa) return E_INVALIDARG;
-    ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
+    ULONG64 off; void *pv = nullptr; DWORD cb = 0; USHORT feat = 0;
+    HRESULT hr = sa_offset(psa, idx, &off, &pv, &cb, &feat);
     if (hr < 0) return hr;
     if (!out) return E_INVALIDARG;
-    uint8_t *cell = (uint8_t *)psa->pvData + off;
-    if (psa->fFeatures & FADF_VARIANT) {
-        if (!tt_mem_writable(out, sizeof(VARIANT))) return E_INVALIDARG;
+    uint8_t *cell = (uint8_t *)pv + off;
+    if (feat & FADF_VARIANT) {
+        if (!tt_mem_writable(out, sizeof(VARIANT)) || !tt_mem_readable(cell, sizeof(VARIANT))) return E_INVALIDARG;
         tt_VariantInit((VARIANT *)out);
         return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell);
     }
-    if (psa->fFeatures & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
-        if (!sa_rec(psa)) return E_INVALIDARG;
+    if (feat & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
+        if (!sa_rec(psa) || !tt_mem_readable(cell, cb)) return E_INVALIDARG;
         return sa_rec(psa)->RecordCopy(cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
-    if (psa->fFeatures & FADF_BSTR) {
-        if (!tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+    if (feat & FADF_BSTR) {
+        if (!tt_mem_writable(out, sizeof(BSTR)) || !tt_mem_readable(cell, sizeof(BSTR))) return E_INVALIDARG;
         BSTR s = *(BSTR *)cell;   /* a NULL cell comes back as an empty BSTR, not NULL (Win11 26100) */
         *(BSTR *)out = tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s));
         return *(BSTR *)out ? S_OK : E_OUTOFMEMORY;
     }
-    if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
-        if (!tt_mem_writable(out, sizeof(IUnknown *))) return E_INVALIDARG;
+    if (feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
+        if (!tt_mem_writable(out, sizeof(IUnknown *)) || !tt_mem_readable(cell, sizeof(IUnknown *))) return E_INVALIDARG;
         IUnknown *u = *(IUnknown **)cell;
         if (u) u->AddRef();
         *(IUnknown **)out = u;
         return S_OK;
     }
-    if (!tt_mem_writable(out, psa->cbElements)) return E_INVALIDARG;
-    memcpy(out, cell, psa->cbElements);
+    if (!tt_mem_writable(out, cb) || !tt_mem_readable(cell, cb)) return E_INVALIDARG;
+    memcpy(out, cell, cb);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
 {
-    if (!sa_probe_desc(src) || !sa_probe_desc(dst, true) || !src->cDims || src->cDims != dst->cDims || src->cbElements != dst->cbElements) return E_INVALIDARG;
-    for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
+    USHORT dims = 0, dst_dims = 0;
+    if (!sa_probe_desc(src, false, &dims) || !sa_probe_desc(dst, true, &dst_dims)) return E_INVALIDARG;
+    DWORD cb = src->cbElements;
+    USHORT src_feat = src->fFeatures, dst_feat = dst->fFeatures;
+    void *src_pv = src->pvData, *dst_pv = dst->pvData;
+    if (!dims || dims != dst_dims || cb != dst->cbElements || !cb) return E_INVALIDARG;
+    auto feat_min_cb = [](USHORT f) -> size_t {
+        if (f & FADF_RECORD) return 1;
+        if (f & FADF_VARIANT) return sizeof(VARIANT);
+        if (f & FADF_BSTR) return sizeof(BSTR);
+        if (f & (FADF_UNKNOWN | FADF_DISPATCH)) return sizeof(IUnknown *);
+        return 1;
+    };
+    if (cb < feat_min_cb(src_feat) || cb < feat_min_cb(dst_feat)) return E_INVALIDARG;
+    ULONG64 n = 1;
+    for (USHORT i = 0; i < dims; i++) {
+        ULONG sc = src->rgsabound[i].cElements, dc = dst->rgsabound[i].cElements;
+        if (sc != dc) return E_INVALIDARG;
+        if (sc && n > UINT64_MAX / sc) return E_INVALIDARG;
+        n *= sc;
+    }
     size_t bytes = 0;
-    if (!sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
-    if (!src->pvData || !dst->pvData) return E_INVALIDARG;
-    if (!((src->fFeatures & FADF_RECORD) && (dst->fFeatures & FADF_RECORD) && sa_rec(src))) sa_clear_elements(dst);
-    ULONG64 n = sa_count(src);
+    if (n > (ULONG64)SIZE_MAX || !tt::checked_mul((size_t)n, (size_t)cb, &bytes)) return E_INVALIDARG;
+    if (!src_pv || !dst_pv) return E_INVALIDARG;
+    if (bytes && (!tt_mem_readable(src_pv, bytes) || !tt_mem_writable(dst_pv, bytes))) return E_INVALIDARG;
+    if (!((src_feat & FADF_RECORD) && (dst_feat & FADF_RECORD) && sa_rec(src))) sa_clear_elements(dst);
     if (!n) return S_OK;
-    if ((src->fFeatures & FADF_RECORD) && sa_rec(src)) {
+    if ((src_feat & FADF_RECORD) && sa_rec(src)) {
         for (ULONG64 i = 0; i < n; i++) {
-            HRESULT hr = sa_rec(src)->RecordCopy((uint8_t *)src->pvData + i * src->cbElements, (uint8_t *)dst->pvData + i * src->cbElements);
+            HRESULT hr = sa_rec(src)->RecordCopy((uint8_t *)src_pv + i * cb, (uint8_t *)dst_pv + i * cb);
             if (hr < 0) return hr;
         }
-    } else if (src->fFeatures & FADF_VARIANT) {
-        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst->pvData + i; tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src->pvData + i); if (hr < 0) return hr; }
-    } else if (src->fFeatures & FADF_BSTR) {
+    } else if (src_feat & FADF_VARIANT) {
+        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst_pv + i; tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src_pv + i); if (hr < 0) return hr; }
+    } else if (src_feat & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) {
-            BSTR s = ((BSTR *)src->pvData)[i];
-            BSTR *d = (BSTR *)dst->pvData + i;
+            BSTR s = ((BSTR *)src_pv)[i];
+            BSTR *d = (BSTR *)dst_pv + i;
             *d = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
             if (s && !*d) {   /* free our partial copy even when dst is not FADF_BSTR (sa_clear_elements skips it) */
-                while (i) { d = (BSTR *)dst->pvData + --i; tt_SysFreeString(*d); *d = NULL; }
+                while (i) { d = (BSTR *)dst_pv + --i; tt_SysFreeString(*d); *d = NULL; }
                 return E_OUTOFMEMORY;
             }
         }
     } else {
-        memcpy(dst->pvData, src->pvData, bytes);
-        if (src->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH))
-            for (ULONG64 i = 0; i < n; i++) { IUnknown *u = ((IUnknown **)dst->pvData)[i]; if (u) u->AddRef(); }
+        memcpy(dst_pv, src_pv, bytes);
+        if (src_feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
+            for (ULONG64 i = 0; i < n; i++) { IUnknown *u = ((IUnknown **)dst_pv)[i]; if (u) u->AddRef(); }
+        }
     }
     return S_OK;
 }

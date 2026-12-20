@@ -719,8 +719,8 @@ static void test_msvcr7x(const char *dll_name, int is_71)
         p_exc_dtor(&ex);
     }
 
-    void (WINAPI *p_unwind_dtor)(void *, void *) =
-        GPA(hMod, "__CxxCallUnwindDtor", void (WINAPI *)(void *, void *));
+    void (__cdecl *p_unwind_dtor)(void *, void *) =
+        GPA(hMod, "__CxxCallUnwindDtor", void (__cdecl *)(void *, void *));
     CHECK(p_unwind_dtor != NULL, "%s __CxxCallUnwindDtor present", dll_name);
     if (p_unwind_dtor) {
         int dummy_obj = 0;

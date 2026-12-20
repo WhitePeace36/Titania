@@ -506,11 +506,11 @@ WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
     acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)(len & ~3u); acl->AceCount = 0; acl->Sbz2 = 0;
     return TRUE;
 }
-BYTE *tt_sec::acl_end(ACL_ *acl)
+static BYTE *acl_end_snap(ACL_ *acl, WORD acl_size, WORD ace_count)
 {
-    if (!acl || acl->AclSize < sizeof(ACL_)) return nullptr;
-    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize;
-    for (WORD i = 0; i < acl->AceCount; i++) {
+    if (!acl || acl_size < sizeof(ACL_)) return nullptr;
+    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl_size;
+    for (WORD i = 0; i < ace_count; i++) {
         if ((size_t)(limit - p) < 4) return nullptr;
         WORD sz; memcpy(&sz, p + 2, 2);
         if (sz < 4 || (size_t)sz > (size_t)(limit - p)) return nullptr;
@@ -518,21 +518,35 @@ BYTE *tt_sec::acl_end(ACL_ *acl)
     }
     return p;
 }
+BYTE *tt_sec::acl_end(ACL_ *acl)
+{
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) return nullptr;
+    ACL_ hdr; memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclSize < sizeof(ACL_) || !tt_mem_readable(acl, hdr.AclSize)) return nullptr;
+    return acl_end_snap(acl, hdr.AclSize, hdr.AceCount);
+}
 BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
 {
-    if (!sid_readable_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    if (!sid || !tt_mem_readable(sid, 8)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    BYTE sh[8]; memcpy(sh, sid, 8);
+    if (sh[0] != 1 || sh[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    DWORD slen = 8u + 4u * (DWORD)sh[1];
+    if (!tt_mem_readable(sid, slen)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
     if (rev > 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
-    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclRevision < 2 || acl->AclRevision > 4 ||
-        acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
-    BYTE *e = acl_end(acl);
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+    ACL_ hdr; memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize)) {
+        tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE;
+    }
+    BYTE *e = acl_end_snap(acl, hdr.AclSize, hdr.AceCount);
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (acl->AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
-    DWORD l = 8 + sid_len(sid);
-    if (l > (size_t)acl->AclSize - (size_t)(e - (BYTE *)acl)) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    if (hdr.AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    DWORD l = 8u + slen;
+    if (l > (size_t)hdr.AclSize - (size_t)(e - (BYTE *)acl)) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     /* a higher ACE revision raises the ACL's, as Windows' RtlAdd*Ace do (bug: it stayed) */
-    if (rev > acl->AclRevision && rev <= 4) acl->AclRevision = (BYTE)rev;
-    e[0] = type; e[1] = flags; WORD wl = (WORD)l; memcpy(e + 2, &wl, 2); memcpy(e + 4, &mask, 4); memcpy(e + 8, sid, sid_len(sid));
-    acl->AceCount++;
+    if (rev > hdr.AclRevision && rev <= 4) acl->AclRevision = (BYTE)rev;
+    e[0] = type; e[1] = flags; WORD wl = (WORD)l; memcpy(e + 2, &wl, 2); memcpy(e + 4, &mask, 4); memcpy(e + 8, sid, slen);
+    acl->AceCount = (WORD)(hdr.AceCount + 1u);
     return TRUE;
 }
 static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev); }
@@ -565,10 +579,12 @@ static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD p
 }
 static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
-    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, acl->AclSize) || i >= acl->AceCount) {
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ACL_ hdr; memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclSize < sizeof(ACL_) || !tt_mem_readable(acl, hdr.AclSize) || i >= hdr.AceCount) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize;
+    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + hdr.AclSize;
     for (DWORD k = 0; k <= i; k++) {
         if ((size_t)(limit - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; memcpy(&sz, p + 2, 2);
@@ -583,19 +599,22 @@ static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
  * Framework 4) imports it and calls it at every start. */
 static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
 {
-    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize) || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + acl->AclSize, *p = base, *at = nullptr;
-    for (DWORD k = 0; k < acl->AceCount; k++) {
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ACL_ hdr; memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize) || i >= hdr.AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + hdr.AclSize, *p = base, *at = nullptr;
+    WORD at_sz = 0;
+    for (DWORD k = 0; k < hdr.AceCount; k++) {
         if ((size_t)(end - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; memcpy(&sz, p + 2, 2);
         if (sz < 4 || (size_t)sz > (size_t)(end - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (k == i) at = p;
+        if (k == i) { at = p; at_sz = sz; }
         p += sz;
     }
-    WORD n; memcpy(&n, at + 2, 2);
-    memmove(at, at + n, (size_t)(p - (at + n)));
-    memset(p - n, 0, n);
-    acl->AceCount--;
+    if (!at || !at_sz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memmove(at, at + at_sz, (size_t)(p - (at + at_sz)));
+    memset(p - at_sz, 0, at_sz);
+    acl->AceCount = (WORD)(hdr.AceCount - 1u);
     return TRUE;
 }
 /* AddAce (RtlAddAce): copies a list of ready-made ACEs in before index `start` (past the end:
@@ -603,8 +622,10 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize) || rev > 0xFFu || acl->AclRevision < 2 || acl->AclRevision > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || rev > 0xFFu || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ACL_ hdr; memcpy(&hdr, acl, sizeof(hdr));
+    if (hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize) || hdr.AclRevision < 2 || hdr.AclRevision > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (list_len > (DWORD)(hdr.AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (list_len && !tt_mem_readable(list, list_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;
@@ -615,11 +636,11 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
         BYTE type = p[0];
         if ((is_object_ace_type(type) && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         p += sz;
-        if (++add > 0xFFFFu - acl->AceCount) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (++add > 0xFFFFu - hdr.AceCount) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     }
     if (p != lend) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *end = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize, *at = nullptr;
-    for (DWORD i = 0; i < acl->AceCount; i++) {
+    BYTE *end = (BYTE *)(acl + 1), *limit = (BYTE *)acl + hdr.AclSize, *at = nullptr;
+    for (DWORD i = 0; i < hdr.AceCount; i++) {
         if (i == start) at = end;
         if ((size_t)(limit - end) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; memcpy(&sz, end + 2, 2);
@@ -627,11 +648,11 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
         end += sz;
     }
     if (!at) at = end;
-    if (list_len > (size_t)acl->AclSize - (size_t)(end - (BYTE *)acl)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (list_len > (size_t)hdr.AclSize - (size_t)(end - (BYTE *)acl)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memmove(at + list_len, at, (size_t)(end - at));
     memcpy(at, list, list_len);
-    acl->AceCount = (WORD)(acl->AceCount + add);
-    if (acl->AclRevision < rev) acl->AclRevision = (BYTE)rev;
+    acl->AceCount = (WORD)(hdr.AceCount + add);
+    if (hdr.AclRevision < rev) acl->AclRevision = (BYTE)rev;
     return TRUE;
 }
 static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl)

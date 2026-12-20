@@ -23,6 +23,7 @@
 #include "nt_io.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <termios.h>
 #include <time.h>
@@ -138,10 +139,11 @@ struct tt_comm {
     std::vector<comm_op *> reads, writes;
     comm_op *wait = nullptr;
     std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
+    uint32_t completing = 0;           /* in-flight complete_overlapped() calls (barrier for cancel/purge/close) */
 };
 
 namespace {
-void wake_engine(tt_comm *c) { uint64_t one = 1; if (write(c->wake, &one, 8) != 8) {} }
+void wake_engine(tt_comm *c) { uint64_t one = 1; while (write(c->wake, &one, 8) < 0 && errno == EINTR) {} }
 
 int modem_bits(tt_comm *c)
 {
@@ -164,17 +166,26 @@ void record(tt_comm *c, DWORD ev)
     c->history |= ev;
     if (c->wait) {
         comm_op *w = c->wait; c->wait = nullptr;
-        if (w->mask_out) *w->mask_out = c->history;
+        if (w->mask_out) tt_poke(w->mask_out, c->history);
         c->history = 0;
         w->done = sizeof(DWORD);
         finish(c, w, 0);
     }
 }
 
-size_t ring_take(tt_comm *c, uint8_t *dst, size_t n)
+size_t ring_take(tt_comm *c, uint8_t *dst, size_t n, bool *fault = nullptr)
 {
+    if (fault) *fault = false;
     size_t k = n < c->count ? n : c->count, cap = c->ring.size();
-    for (size_t i = 0; i < k; i++) dst[i] = c->ring[(c->head + i) % cap];
+    if (k && cap) {
+        size_t first = cap - c->head;
+        if (first > k) first = k;
+        if (!tt_poke_copy(dst, c->ring.data() + c->head, first) ||
+            (k > first && !tt_poke_copy(dst + first, c->ring.data(), k - first))) {
+            if (fault) *fault = true;
+            return 0;
+        }
+    }
     c->head = cap ? (c->head + k) % cap : 0; c->count -= k;
     if (c->count * 5 < cap * 4) c->rx80 = false;
     return k;
@@ -246,7 +257,9 @@ uint64_t service(tt_comm *c)
     while (!c->reads.empty()) {
         comm_op *op = c->reads.front();
         if (abort) { c->reads.erase(c->reads.begin()); finish(c, op, 0xC0000120); continue; }
-        size_t got = ring_take(c, op->buf + op->done, op->n - op->done);
+        bool fault = false;
+        size_t got = ring_take(c, op->buf + op->done, op->n - op->done, &fault);
+        if (fault) { op->done = 0; c->reads.erase(c->reads.begin()); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
         if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); }
         bool end = op->done == op->n;
         DWORD st = 0;
@@ -287,7 +300,9 @@ uint64_t service(tt_comm *c)
 
 void complete_overlapped(tt_comm *c)
 {
+    if (c->done_ovl.empty()) return;
     std::vector<comm_op *> v; v.swap(c->done_ovl);
+    c->completing++;
     pthread_mutex_unlock(&c->m);
     for (comm_op *op : v) {
         if (op->apc) tt_complete_io_apc(op->apc_th, op->apc, op->ov, op->status, op->done);
@@ -296,6 +311,16 @@ void complete_overlapped(tt_comm *c)
         delete op;
     }
     pthread_mutex_lock(&c->m);
+    if (--c->completing == 0) pthread_cond_broadcast(&c->c);
+}
+
+void drain_overlapped(tt_comm *c)
+{
+    for (;;) {
+        if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
+        if (c->completing == 0) break;
+        pthread_cond_wait(&c->c, &c->m);
+    }
 }
 
 void *engine(void *arg)
@@ -307,7 +332,11 @@ void *engine(void *arg)
         if (!c->done_ovl.empty()) { complete_overlapped(c); continue; }
         int timeout = -1;
         bool watch = (c->lines && (c->mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING))) || (c->have_ic && c->mask) || c->tx_pending;
-        if (next) { uint64_t now = now_ms(); timeout = next > now ? (int)(next - now) : 0; }
+        if (next) {
+            uint64_t now = now_ms();
+            if (next <= now) timeout = 0;
+            else { uint64_t rem = next - now; timeout = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem; }
+        }
         if (watch && (timeout < 0 || timeout > 10)) timeout = 10;   /* lines and counters have no readiness to poll for */
         struct pollfd pf[2] = { { c->wake, POLLIN, 0 }, { c->fd, 0, 0 } };
         if (c->count < c->ring.size()) pf[1].events |= POLLIN;
@@ -401,7 +430,8 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     if (op->kind == OP_READ) c->reads.push_back(op);
     else if (op->kind == OP_WRITE) c->writes.push_back(op);
     else if (c->history & c->mask) {   /* recorded since the last wait: done, under the lock that would install it */
-        *op->mask_out = c->history & c->mask; c->history = 0;
+        if (op->mask_out) tt_poke(op->mask_out, c->history & c->mask);
+        c->history = 0;
         op->done = sizeof(DWORD); op->finished = true; op->status = 0;
     } else c->wait = op;
     op->ov = overlapped ? ov : nullptr;
@@ -411,6 +441,19 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (fin) {   /* finished at once: completes through the OVERLAPPED like any other */
             for (size_t i = 0; i < c->done_ovl.size(); i++) if (c->done_ovl[i] == op) { c->done_ovl.erase(c->done_ovl.begin() + i); break; }
         } else {
+            if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+                auto erase_op = [&](std::vector<comm_op *> &v) {
+                    for (size_t i = 0; i < v.size(); i++) if (v[i] == op) { v.erase(v.begin() + (long)i); break; }
+                };
+                if (op->kind == OP_READ) erase_op(c->reads);
+                else if (op->kind == OP_WRITE) erase_op(c->writes);
+                else if (c->wait == op) c->wait = nullptr;
+                if (!c->done_ovl.empty()) complete_overlapped(c);
+                pthread_mutex_unlock(&c->m);
+                delete op;
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
             if (is_ex) {
                 tt_thread_pin(op->apc_th);
             } else {
@@ -423,8 +466,6 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
                     op->busy = true;
                 }
             }
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         }
         if (!c->done_ovl.empty()) complete_overlapped(c);
         pthread_mutex_unlock(&c->m);
@@ -440,7 +481,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         tt_thread *apc_th = op->apc_th;
         delete op;
         if (out) *out = n;
-        if (st >= 0xC0000000) { tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
+        if (st >= 0xC0000000) { tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS : ERROR_OPERATION_ABORTED_); return FALSE; }
         if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
         else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
@@ -533,6 +574,16 @@ void tt_comm_release(tt_object *o)
         wake_engine(c);
         pthread_join(c->th, NULL);
     }
+    {
+        pthread_mutex_lock(&c->m);
+        for (auto *v : { &c->reads, &c->writes }) {
+            for (comm_op *op : *v) finish(c, op, ST_CANCELLED);
+            v->clear();
+        }
+        if (c->wait) { finish(c, c->wait, ST_CANCELLED); c->wait = nullptr; }
+        drain_overlapped(c);
+        pthread_mutex_unlock(&c->m);
+    }
     if (c->wake >= 0) close(c->wake);
     ioctl(c->fd, TIOCNXCL);   /* the flag belongs to the tty, which outlives this open when others hold it */
     pthread_cond_destroy(&c->c);
@@ -559,7 +610,7 @@ bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only)
     tt_comm *c = o->u.file.comm;
     pthread_mutex_lock(&c->m);
     bool any = cancel_ops(c, ov, only, 7);
-    complete_overlapped(c);
+    drain_overlapped(c);
     pthread_mutex_unlock(&c->m);
     return any;
 }
@@ -587,6 +638,12 @@ bool tt_comm_cancel_sync(uint64_t serial)
     return any;
 }
 
+static inline uint64_t comm_add_deadline(uint64_t now, DWORD mul, DWORD n, DWORD constant)
+{
+    uint64_t prod = (uint64_t)mul * (uint64_t)n;
+    uint64_t add = (UINT64_MAX - prod < (uint64_t)constant) ? UINT64_MAX : prod + (uint64_t)constant;
+    return (UINT64_MAX - now < add) ? UINT64_MAX : now + add;
+}
 static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write,
                      comm_apc_t apc = nullptr, tt_thread *apc_th = nullptr)
 {
@@ -594,6 +651,7 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
     OVL *ov = (OVL *)ovp;
     if (done) *done = 0;
     if (o->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ov && !tt_is_nt_req(ov) && !tt_mem_writable(ov, sizeof(OVL))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!n) {   /* serial.sys: a zero-byte transfer needs a byte offset (>= 0; -1 FILE_WRITE_TO_END_OF_FILE for writes) */
         int64_t off = ov ? (int64_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : -3;
         if (off < 0 && !(write && off == -1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* OVERLAPPED untouched */
@@ -615,18 +673,18 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
     uint64_t now = now_ms();
     if (write) {
         if (to.WriteTotalTimeoutMultiplier || to.WriteTotalTimeoutConstant)
-            op->deadline = now + (uint64_t)to.WriteTotalTimeoutMultiplier * n + to.WriteTotalTimeoutConstant;
+            op->deadline = comm_add_deadline(now, to.WriteTotalTimeoutMultiplier, n, to.WriteTotalTimeoutConstant);
     } else if (to.ReadIntervalTimeout == 0xFFFFFFFF && !to.ReadTotalTimeoutMultiplier && !to.ReadTotalTimeoutConstant) {
         op->deadline = now;   /* return at once with what is there */
     } else if (to.ReadIntervalTimeout == 0xFFFFFFFF && to.ReadTotalTimeoutMultiplier == 0xFFFFFFFF && to.ReadTotalTimeoutConstant != 0xFFFFFFFF) {
         op->first_byte_ends = true;   /* what is there, else the first byte to arrive within the constant */
-        op->deadline = now + to.ReadTotalTimeoutConstant;
+        op->deadline = comm_add_deadline(now, 0, 0, to.ReadTotalTimeoutConstant);
     } else if (to.ReadIntervalTimeout == 0xFFFFFFFF && to.ReadTotalTimeoutMultiplier != 0xFFFFFFFF && to.ReadTotalTimeoutConstant != 0xFFFFFFFF) {
         op->queued_ends = true;       /* what is there, else all n bytes within the total timeout */
-        op->deadline = now + (uint64_t)to.ReadTotalTimeoutMultiplier * n + to.ReadTotalTimeoutConstant;
+        op->deadline = comm_add_deadline(now, to.ReadTotalTimeoutMultiplier, n, to.ReadTotalTimeoutConstant);
     } else {
         if (to.ReadTotalTimeoutMultiplier || to.ReadTotalTimeoutConstant)
-            op->deadline = now + (uint64_t)to.ReadTotalTimeoutMultiplier * n + to.ReadTotalTimeoutConstant;
+            op->deadline = comm_add_deadline(now, to.ReadTotalTimeoutMultiplier, n, to.ReadTotalTimeoutConstant);
         if (to.ReadIntervalTimeout != 0xFFFFFFFF) op->interval = to.ReadIntervalTimeout;
     }
     return submit(c, op, done, ov, o->u.file.overlapped);
@@ -646,7 +704,7 @@ BOOL tt_comm_flush(tt_object *o)
     while (!c->writes.empty() && !c->stop)
         pthread_cond_wait(&c->c, &c->m);
     pthread_mutex_unlock(&c->m);
-    tcdrain(c->fd);
+    while (tcdrain(c->fd) < 0 && errno == EINTR) {}
     return TRUE;
 }
 
@@ -772,7 +830,7 @@ static WINAPI BOOL tt_PurgeComm(HANDLE h, DWORD flags)
     cancel_ops(c, nullptr, nullptr, ((flags & 1) ? 1 << OP_WRITE : 0) | ((flags & 2) ? 1 << OP_READ : 0));
     if (flags & 4) tcflush(c->fd, TCOFLUSH);
     if (flags & 8) { tcflush(c->fd, TCIFLUSH); c->head = c->count = 0; c->rx80 = false; }
-    complete_overlapped(c);
+    drain_overlapped(c);
     pthread_cond_broadcast(&c->c);
     return TRUE;
 }
@@ -859,11 +917,11 @@ static WINAPI BOOL tt_SetCommMask(HANDLE h, DWORD mask)
     if (!c) return FALSE;
     if (mask & ~EV_ALL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&c->m);
-    if (c->wait) { comm_op *w = c->wait; c->wait = nullptr; if (w->mask_out) *w->mask_out = 0; w->done = sizeof(DWORD); finish(c, w, 0); }
+    if (c->wait) { comm_op *w = c->wait; c->wait = nullptr; if (w->mask_out) tt_poke(w->mask_out, (DWORD)0); w->done = sizeof(DWORD); finish(c, w, 0); }
     c->mask = mask; c->history &= mask;   /* events the new mask still asks for stay */
     c->mstat = modem_bits(c);
     if (c->have_ic) ioctl(c->fd, TIOCGICOUNT, &c->ic);
-    complete_overlapped(c);
+    drain_overlapped(c);
     pthread_mutex_unlock(&c->m);
     wake_engine(c);
     return TRUE;
@@ -875,7 +933,8 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
     if (!c) return FALSE;
     tt_object *o = r.get();
     if (o->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!mask) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!mask || !tt_mem_writable(mask, sizeof(*mask))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov && !tt_is_nt_req(ov) && !tt_mem_writable(ov, sizeof(OVL))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     {
         tt::ScopedLock l(c->m);
         /* no events asked for, or another wait still pending: STATUS_INVALID_PARAMETER */

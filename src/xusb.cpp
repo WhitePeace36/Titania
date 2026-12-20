@@ -80,6 +80,7 @@ struct tt_xusbh {
     std::vector<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous wait (on its caller's stack) */
     std::vector<sync *> syncs;
+    uint32_t in_flight = 0, drain_waiters = 0;
 };
 
 namespace {
@@ -87,6 +88,7 @@ namespace {
  * the listener only touches wake */
 struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t drain_cond = PTHREAD_COND_INITIALIZER;
     std::vector<tt_xusbh *> handles;
     struct { uint32_t joy; BYTE led; } leds[16];   /* LED patterns set with SET_STATE, by joystick id */
     int nleds;
@@ -194,7 +196,7 @@ void *worker(void *)
         std::vector<std::pair<bool, tt_joy_pad>> st(joys.size());
         for (size_t i = 0; i < joys.size(); i++) st[i].first = tt_joy_gamepad(joys[i], &st[i].second);
         /* Collect ready completions under xs.lock (pinning h->obj), then complete outside xs.lock */
-        struct ReadyItem { tt_object *obj; tt_xusbh::pend p; DWORD status; DWORD n; uint8_t data[32]; };
+        struct ReadyItem { tt_object *obj; tt_xusbh *h; tt_xusbh::pend p; DWORD status; DWORD n; uint8_t data[32]; };
         std::vector<ReadyItem> ready;
         pthread_mutex_lock(&xs.lock);
         for (tt_xusbh *h : xs.handles) {
@@ -209,7 +211,8 @@ void *worker(void *)
                 if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT)) { i++; continue; }
                 if (!tt_object_try_ref(h->obj)) { i++; continue; }
                 h->pending.erase(h->pending.begin() + (long)i);
-                ReadyItem item = { h->obj, p, ok ? 0u : ST_NOT_CONNECTED, 0u, {} };
+                h->in_flight++;
+                ReadyItem item = { h->obj, h, p, ok ? 0u : ST_NOT_CONNECTED, 0u, {} };
                 if (ok) {
                     item.n = fill_state(item.data, p.ver, s);
                     if (p.w == W_INPUT) { h->have_last = true; h->last = s.packet; }
@@ -225,6 +228,9 @@ void *worker(void *)
                 cn = 0;
             }
             complete(item.obj, item.p, cst, cn);
+            pthread_mutex_lock(&xs.lock);
+            if (--item.h->in_flight == 0 && item.h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
+            pthread_mutex_unlock(&xs.lock);
             tt_object_release(item.obj);
         }
     }
@@ -519,11 +525,19 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
         for (size_t i = 0; i < h->pending.size(); )
             if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
             else i++;
+        if (!hit.empty()) h->in_flight++;
         if (syncs && !ov)
             for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     }
     for (auto &p : hit) complete(o, p, ST_CANCELLED, 0);
     if (any) wake_all();
+    {
+        tt::ScopedLock l(xs.lock);
+        if (!hit.empty() && --h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
+        h->drain_waiters++;
+        while (h->in_flight > 0) pthread_cond_wait(&xs.drain_cond, &xs.lock);
+        h->drain_waiters--;
+    }
     return any || !hit.empty();
 }
 
@@ -551,6 +565,7 @@ void tt_xusb_thread_gone(uint64_t thread)
      * completing drops the event's and thread's references, whose destroy may come back here (bug: completed under
      * xs.lock, a self-deadlock); a handle already being destroyed completes its own in tt_xusb_release */
     std::vector<std::pair<tt_object *, tt_xusbh::pend>> hit;
+    std::vector<tt_object *> to_drain;
     {
         tt::ScopedLock l(xs.lock);
         for (tt_xusbh *h : xs.handles) {
@@ -565,10 +580,30 @@ void tt_xusb_thread_gone(uint64_t thread)
                 if (!tt_object_try_ref(h->obj)) { i++; continue; }
                 hit.push_back({ h->obj, h->pending[i] });
                 h->pending.erase(h->pending.begin() + (long)i);
+                h->in_flight++;
             }
+            if (h->in_flight > 0 && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
         }
     }
-    for (auto &p : hit) { complete(p.first, p.second, ST_CANCELLED, 0); tt_object_release(p.first); }
+    for (auto &p : hit) {
+        complete(p.first, p.second, ST_CANCELLED, 0);
+        tt_xusbh *h = p.first->u.file.xusb;
+        {
+            tt::ScopedLock l(xs.lock);
+            if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
+        }
+        tt_object_release(p.first);
+    }
+    for (tt_object *o : to_drain) {
+        tt_xusbh *h = o->u.file.xusb;
+        {
+            tt::ScopedLock l(xs.lock);
+            h->drain_waiters++;
+            while (h->in_flight > 0) pthread_cond_wait(&xs.drain_cond, &xs.lock);
+            h->drain_waiters--;
+        }
+        tt_object_release(o);
+    }
 }
 
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)

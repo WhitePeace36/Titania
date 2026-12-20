@@ -5810,7 +5810,10 @@ static WINAPI BOOL tt_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 }
 static WINAPI BOOL tt_IsDesktopExplorerProcess(void) { return FALSE; }
 static WINAPI BOOL tt_IsProcessAnExplorer(void) { return FALSE; }
-static WINAPI HRESULT tt_WaitForExplorerRestartW(void) { return S_OK; }
+static WINAPI void tt_WaitForExplorerRestartW(HWND hwnd, HINSTANCE hinst, WCHAR *cmdline, int show)
+{
+    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
+}
 static WINAPI HRESULT tt_SHEnableServiceObject(const GUID *clsid, BOOL fEnable)
 {
     (void)fEnable;

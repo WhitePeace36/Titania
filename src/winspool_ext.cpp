@@ -2671,7 +2671,7 @@ static WINAPI BOOL tt_ImpersonatePrinterClient(HANDLE hToken)
     tt_set_last_error(ERR_INVALID_HANDLE_);
     return FALSE;
 }
-static WINAPI BOOL tt_InitializeRouter(void) { ensure_spooler_defaults(); tt_set_last_error(0); return TRUE; }
+static WINAPI BOOL tt_InitializeRouter(HANDLE hSpoolerStatus) { (void)hSpoolerStatus; ensure_spooler_defaults(); tt_set_last_error(0); return TRUE; }
 static WINAPI BOOL tt_IsLocalCall(void) { return TRUE; }
 static WINAPI BOOL tt_SplIsUpgrade(void) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return TRUE; }
 static WINAPI BOOL tt_SpoolerHasInitialized(void) { ensure_spooler_defaults(); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }

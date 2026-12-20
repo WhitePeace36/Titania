@@ -3,56 +3,104 @@
 
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
+static bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
+{
+    if (!sd || !tt_mem_readable(sd, 4)) return false;
+    BYTE hdr[4];
+    memcpy(hdr, sd, 4);
+    WORD c = tt_rd16_le(hdr + 2);
+    *rev = hdr[0];
+    *ctrl = c;
+    if (!parts) return true;
+    if (c & 0x8000u) {
+        if (!tt_mem_readable(sd, 20)) return false;
+        const BYTE *b = (const BYTE *)sd;
+        DWORD off[4];
+        memcpy(off, b + 4, 16);
+        for (int i = 0; i < 4; i++) parts[i] = off[i] ? (void *)(b + off[i]) : NULL;
+    } else {
+        if (!tt_mem_readable(sd, sizeof(SD_))) return false;
+        SD_ s;
+        memcpy(&s, sd, sizeof(s));
+        parts[0] = s.Owner; parts[1] = s.Group; parts[2] = s.Sacl; parts[3] = s.Dacl;
+    }
+    return true;
+}
 void tt_sec::sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, void **dacl)
 {
-    if (sd->Control & 0x8000) {   /* SECURITY_DESCRIPTOR_RELATIVE: DWORD offsets Owner, Group, Sacl, Dacl */
-        const BYTE *b = (const BYTE *)sd; const DWORD *off = (const DWORD *)(b + 4);
-        void *p[4]; for (int i = 0; i < 4; i++) p[i] = off[i] ? (void *)(b + off[i]) : NULL;
-        if (owner) *owner = p[0]; if (group) *group = p[1]; if (sacl) *sacl = p[2]; if (dacl) *dacl = p[3];
-    } else {
-        if (owner) *owner = sd->Owner; if (group) *group = sd->Group; if (sacl) *sacl = sd->Sacl; if (dacl) *dacl = sd->Dacl;
-    }
+    BYTE rev = 0; WORD ctrl = 0; void *p[4] = {};
+    probe_sd_hdr(sd, &rev, &ctrl, p);
+    if (owner) *owner = p[0]; if (group) *group = p[1]; if (sacl) *sacl = p[2]; if (dacl) *dacl = p[3];
 }
 static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **dacl, BOOL *defaulted)
 {
     if (!sd || !present || !dacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
+    if (!probe_sd_hdr(sd, &rev, &ctrl, parts)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!tt_mem_writable(present, sizeof *present) || !tt_mem_writable(defaulted, sizeof *defaulted)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     /* absent: the pointer stays as it was, the defaulted flag is cleared (Win11 26100) */
-    *present = (sd->Control & 0x4) != 0;
-    if (!*present) { *defaulted = FALSE; return TRUE; }
-    *defaulted = (sd->Control & 0x8) != 0;
-    sd_parts(sd, NULL, NULL, NULL, dacl);
+    BOOL pres = (ctrl & 0x4u) != 0;
+    if (!pres) { *present = FALSE; *defaulted = FALSE; return TRUE; }
+    if (!tt_mem_writable(dacl, sizeof *dacl)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *present = TRUE;
+    *defaulted = (ctrl & 0x8u) != 0;
+    *dacl = parts[3];
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **sacl, BOOL *defaulted)
 {
     if (!sd || !present || !sacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    *present = (sd->Control & 0x10) != 0;
-    if (!*present) { *defaulted = FALSE; return TRUE; }
-    *defaulted = (sd->Control & 0x20) != 0;
-    sd_parts(sd, NULL, NULL, sacl, NULL);
+    BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
+    if (!probe_sd_hdr(sd, &rev, &ctrl, parts)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!tt_mem_writable(present, sizeof *present) || !tt_mem_writable(defaulted, sizeof *defaulted)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    BOOL pres = (ctrl & 0x10u) != 0;
+    if (!pres) { *present = FALSE; *defaulted = FALSE; return TRUE; }
+    if (!tt_mem_writable(sacl, sizeof *sacl)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *present = TRUE;
+    *defaulted = (ctrl & 0x20u) != 0;
+    *sacl = parts[2];
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *defaulted)
 {
     if (!sd || !owner || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    sd_parts(sd, owner, NULL, NULL, NULL); *defaulted = (sd->Control & 1) != 0;
+    BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
+    if (!probe_sd_hdr(sd, &rev, &ctrl, parts)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!tt_mem_writable(owner, sizeof *owner) || !tt_mem_writable(defaulted, sizeof *defaulted)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    *owner = parts[0]; *defaulted = (ctrl & 1u) != 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorGroup(SD_ *sd, void **group, BOOL *defaulted)
 {
     if (!sd || !group || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    sd_parts(sd, NULL, group, NULL, NULL); *defaulted = (sd->Control & 2) != 0;
+    BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
+    if (!probe_sd_hdr(sd, &rev, &ctrl, parts)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!tt_mem_writable(group, sizeof *group) || !tt_mem_writable(defaulted, sizeof *defaulted)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    *group = parts[1]; *defaulted = (ctrl & 2u) != 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD *rev)
 {
     if (!sd || !control || !rev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    *control = sd->Control; *rev = sd->Revision;
+    BYTE r = 0; WORD c = 0;
+    if (!probe_sd_hdr(sd, &r, &c, nullptr)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (r != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!tt_mem_writable(control, sizeof *control) || !tt_mem_writable(rev, sizeof *rev)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    *control = c; *rev = r;
     return TRUE;
 }
 static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits)
@@ -61,6 +109,7 @@ static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits
      * other bit, in the mask or among the bits to set, is ERROR_INVALID_PARAMETER (bug: everything
      * but SE_SELF_RELATIVE could be changed) */
     if (!sd || ((mask | bits) & ~0x3FC0u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(sd, 4)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     sd->Control = (WORD)((sd->Control & ~mask) | (bits & mask));
     return TRUE;
 }

@@ -5616,8 +5616,9 @@ static WINAPI HRESULT tt_GetActiveObjectExt(const GUID *rclsid, void *pvReserved
     auto fn = api<HRESULT (WINAPI *)(const GUID *, void *, tt::IUnknown **)>("oleaut32", "GetActiveObject");
     return fn ? fn(rclsid, pvReserved, ppunk) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_PropVariantChangeType(void *ppropvarDest, const void *propvarSrc, USHORT flags, USHORT vt)
+static WINAPI HRESULT tt_PropVariantChangeType(void *ppropvarDest, const void *propvarSrc, DWORD lcid, USHORT flags, USHORT vt)
 {
+    (void)lcid;
     auto fn = api<HRESULT (WINAPI *)(void *, const void *, USHORT, USHORT)>("propsys", "PropVariantChangeType");
     return fn ? fn(ppropvarDest, propvarSrc, flags, vt) : E_NOTIMPL;
 }
@@ -6215,14 +6216,20 @@ static WINAPI void tt_CoHandlePriorityEventsFromMessagePump()
     auto peek = api<BOOL (WINAPI *)(MSG_p *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
     if (peek) peek(&msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
 }
-static WINAPI BOOL tt_IsRoInitializeASTAAllowedInDesktop() { return TRUE; }
+static WINAPI HRESULT tt_IsRoInitializeASTAAllowedInDesktop(BOOL *pfAllowed)
+{
+    if (!pfAllowed || !tt_mem_writable(pfAllowed, sizeof *pfAllowed)) return E_INVALIDARG;
+    *pfAllowed = TRUE;
+    return S_OK;
+}
 static WINAPI HRESULT tt_CoCheckElevationEnabled(BOOL *pEnabled)
 {
     if (!pEnabled || !tt_mem_writable(pEnabled, sizeof *pEnabled)) return E_INVALIDARG;
     *pEnabled = TRUE;
     return S_OK;
 }
-static WINAPI HRESULT tt_CoAicGetTokenForCOM(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, HANDLE *pToken)
+static WINAPI HRESULT tt_CoAicGetTokenForCOM(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *,
+    const WCHAR *, DWORD, DWORD, DWORD, DWORD, DWORD, HANDLE *pToken)
 {
     if (pToken && tt_mem_writable(pToken, sizeof *pToken)) *pToken = nullptr;
     return (HRESULT)0x80070005u; /* E_ACCESSDENIED */

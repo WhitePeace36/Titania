@@ -1484,16 +1484,17 @@ static WINAPI BOOL tt_ILRemoveLastID(void *pidl)
     size_t sz = safe_pidl_size(pidl);
     if (sz <= 2) return FALSE;
     uint8_t *p = (uint8_t *)pidl;
-    uint8_t *last = p;
+    uint8_t *last = nullptr;
     size_t off = 0;
-    while (off + 2 < sz) {
+    while (off + 2 <= sz) {
         uint16_t cb = 0;
         memcpy(&cb, p + off, 2);
         if (cb == 0) break;
+        if (cb < 2 || cb > sz - off) return FALSE;
         last = p + off;
         off += cb;
     }
-    if (!tt_shell::can_write(last, 2)) return FALSE;
+    if (!last || !tt_shell::can_write(last, 2)) return FALSE;
     last[0] = 0;
     last[1] = 0;
     return TRUE;
@@ -1581,25 +1582,29 @@ static WINAPI BOOL tt_ILIsParent(const void *pidl1, const void *pidl2, BOOL fImm
     size_t sz1 = safe_pidl_size(pidl1), sz2 = safe_pidl_size(pidl2);
     if (sz1 < 2 || sz2 < 2) return FALSE;
 
-    const uint8_t *p1 = (const uint8_t *)pidl1, *p2 = (const uint8_t *)pidl2;
+    std::vector<uint8_t> b1((const uint8_t *)pidl1, (const uint8_t *)pidl1 + sz1);
+    std::vector<uint8_t> b2((const uint8_t *)pidl2, (const uint8_t *)pidl2 + sz2);
+    const uint8_t *p1 = b1.data(), *p2 = b2.data();
     size_t o1 = 0, o2 = 0;
-    while (o1 + 2 < sz1 && o2 + 2 < sz2) {
+    while (o1 + 2 <= sz1 && o2 + 2 <= sz2) {
         uint16_t cb1 = 0, cb2 = 0;
         memcpy(&cb1, p1 + o1, 2);
         memcpy(&cb2, p2 + o2, 2);
         if (cb1 == 0 || cb2 == 0) break;
+        if (cb1 < 2 || cb2 < 2 || cb1 > sz1 - o1 || cb2 > sz2 - o2) return FALSE;
         if (!tt_shell::item_equal(p1 + o1, p2 + o2)) return FALSE;
         o1 += cb1;
         o2 += cb2;
     }
+    if (o1 + 2 > sz1 || o2 + 2 > sz2) return FALSE;
     uint16_t rem1 = 0, rem2 = 0;
     memcpy(&rem1, p1 + o1, 2);
     memcpy(&rem2, p2 + o2, 2);
     if (rem1 != 0) return FALSE;
     if (!fImmediate) return TRUE;
-    if (rem2 == 0) return FALSE; /* immediate parent requires strictly 1 child item */
+    if (rem2 < 2) return FALSE; /* immediate parent requires strictly 1 child item */
     /* immediate: exactly one SHITEMID remaining in pidl2 */
-    if (o2 + rem2 + 2 > sz2) return FALSE;
+    if (rem2 > sz2 - o2 || o2 + rem2 + 2 > sz2) return FALSE;
     uint16_t next2 = 0;
     memcpy(&next2, p2 + o2 + rem2, 2);
     return next2 == 0 ? TRUE : FALSE;
@@ -2740,9 +2745,9 @@ static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_ForPacka
     return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, flags, riid, ppv);
 }
 static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage(IShellItem_s32 *psi,
-    const GUID *riid, void **ppv)
+    DWORD flags, const GUID *riid, void **ppv)
 {
-    return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, 0, riid, ppv);
+    return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, flags, riid, ppv);
 }
 
 static WINAPI BOOL tt_StrRetToStrN(WCHAR *dst, DWORD cch, STRRET_s32 *sr, const void *pidl)

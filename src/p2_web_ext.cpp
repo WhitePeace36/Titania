@@ -776,9 +776,11 @@ static WINAPI HRESULT tt_iertutil_CreateUriFromMultiByteString(
     return tt_iertutil_CreateUri((const WCHAR *)w.c_str(), flags, res, out);
 }
 static WINAPI HRESULT tt_iertutil_CreateUriPriv(
-    const WCHAR *uri, const WCHAR *frag, DWORD flags, DWORD ext_flags, DWORD_PTR res, DWORD_PTR res2, void **out)
+    const WCHAR *uri, const WCHAR *frag, DWORD flags, DWORD ext_flags, DWORD_PTR res, DWORD cp, DWORD_PTR ctx, void **out)
 {
-    (void)ext_flags; (void)res2;
+    (void)ext_flags; (void)cp; (void)ctx;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     if (frag) return tt_iertutil_CreateUriWithFragment(uri, frag, flags, res, out);
     return tt_iertutil_CreateUri(uri, flags, res, out);
 }
@@ -796,13 +798,19 @@ static WINAPI DWORD tt_iertutil_CreateStringHashN(const WCHAR *s, DWORD len)
     for (DWORD i = 0; i < len; i++) { h ^= (DWORD)s[i]; h *= 16777619u; }
     return h;
 }
-static WINAPI DWORD tt_iertutil_GetPortFromUrlScheme(DWORD scheme)
+static WINAPI HRESULT tt_iertutil_GetPortFromUrlScheme(DWORD scheme, DWORD *port)
 {
+    if (!port || !tt_mem_writable(port, sizeof(*port))) return E_POINTER;
+    *port = 0;
     switch (scheme) {
-    case 1 /* URL_SCHEME_FTP */: return 21;
-    case 2 /* URL_SCHEME_HTTP */: return 80;
-    case 11 /* URL_SCHEME_HTTPS */: return 443;
-    default: return 0;
+    case 1 /* URL_SCHEME_FTP */:    *port = 21;  return S_OK;
+    case 2 /* URL_SCHEME_HTTP */:   *port = 80;  return S_OK;
+    case 3 /* URL_SCHEME_GOPHER */: *port = 70;  return S_OK;
+    case 5 /* URL_SCHEME_NNTP */:   *port = 119; return S_OK;
+    case 6 /* URL_SCHEME_TELNET */: *port = 23;  return S_OK;
+    case 7 /* URL_SCHEME_WAIS */:   *port = 210; return S_OK;
+    case 11 /* URL_SCHEME_HTTPS */: *port = 443; return S_OK;
+    default: return S_FALSE;
     }
 }
 static WINAPI BOOL tt_iertutil_IsDWORDProperty(DWORD prop)
@@ -854,9 +862,13 @@ static WINAPI HRESULT tt_iertutil_IUriBuilderInternalCreateDomain(void *b, DWORD
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return E_NOTIMPL;
 }
-static WINAPI HRESULT tt_iertutil_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, DWORD flags, WCHAR *out, DWORD *out_len)
+static WINAPI HRESULT tt_iertutil_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, WCHAR *out, DWORD *out_len)
 {
-    (void)in; (void)in_len; (void)flags; (void)out;
+    typedef HRESULT (WINAPI *fn_t)(const WCHAR *, DWORD, WCHAR *, DWORD *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "urlmon", "IntlPercentEncodeNormalize");
+    if (fn) return fn(in, in_len, out, out_len);
+    (void)in; (void)in_len; (void)out;
     if (out_len && tt_mem_writable(out_len, sizeof(*out_len))) *out_len = 0;
     return E_NOTIMPL;
 }

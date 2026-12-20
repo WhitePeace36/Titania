@@ -1352,7 +1352,7 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
         typedef HRESULT (WINAPI *hrtf_ds_t)(const HRTF_INIT *, UINT32, IXAPO **);
         typedef UINT32 (WINAPI *hrtf_min_t)(void);
         typedef BOOL (WINAPI *hrtf_avail_t)(void);
-        typedef HRESULT (WINAPI *hrtf_fac_t)(REFIID, void **);
+        typedef HRESULT (WINAPI *hrtf_fac_t)(void **);
         hrtf_ds_t pCreateDS = (hrtf_ds_t)GetProcAddress(dll, "CreateHrtfApoWithDatasetType");
         hrtf_min_t pMinFrames = (hrtf_min_t)GetProcAddress(dll, "GetHrtfEngineMinFrameCount");
         hrtf_avail_t pAvail = (hrtf_avail_t)GetProcAddress(dll, "IsHrtfApoAvailable");
@@ -1382,13 +1382,9 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
             CHECK(pCreateDS(&bad_init, 1, &dsx) == E_INVALIDARG && dsx == NULL);
         }
         if (pFac) {
-            void *fp = (void *)1;
-            CHECK(pFac(&IID_IClassFactory, NULL) == E_POINTER);
-            CHECK(pFac(NULL, &fp) == E_POINTER && fp == NULL);
-            fp = (void *)1;
-            CHECK(pFac(&IID_IXAPO, &fp) == E_NOINTERFACE && fp == NULL);
+            CHECK(pFac(NULL) == E_POINTER);
             IClassFactory *cf = NULL;
-            CHECK(pFac(&IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
+            CHECK(pFac((void **)&cf) == S_OK && cf != NULL);
             if (cf) {
                 IXAPO *fx = NULL;
                 CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &IID_IXAPO, NULL) == E_POINTER);

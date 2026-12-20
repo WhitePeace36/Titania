@@ -1462,18 +1462,32 @@ public:
     }
     HRESULT WINAPI SetBindOptions(BIND_OPTS3 *o) override
     {
-        if (!o) return E_POINTER;
-        if (o->cbStruct > sizeof opts_) return E_INVALIDARG;
-        memcpy(&opts_, o, o->cbStruct);
+        if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER;
+        DWORD cb = 0;
+        memcpy(&cb, o, sizeof(cb));
+        if (cb < 16u /* sizeof(BIND_OPTS) */ || cb > sizeof opts_) return E_INVALIDARG;
+        if (!tt_mem_readable(o, cb)) return E_POINTER;
+        uint8_t buf[sizeof opts_];
+        memcpy(buf, o, cb);
+        pthread_mutex_lock(&lock_);
+        memcpy(&opts_, buf, cb);
         opts_.cbStruct = sizeof opts_;
+        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI GetBindOptions(BIND_OPTS3 *o) override
     {
-        if (!o) return E_POINTER;
-        DWORD n = o->cbStruct < sizeof opts_ ? o->cbStruct : (DWORD)sizeof opts_;
-        if (n < 4) return E_INVALIDARG;
-        memcpy(o, &opts_, n);
+        if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER;
+        DWORD cb = 0;
+        memcpy(&cb, o, sizeof(cb));
+        DWORD n = cb < sizeof opts_ ? cb : (DWORD)sizeof opts_;
+        if (n < 16u /* sizeof(BIND_OPTS) */) return E_INVALIDARG;
+        if (!tt_mem_writable(o, n)) return E_POINTER;
+        BIND_OPTS3 tmp;
+        pthread_mutex_lock(&lock_);
+        tmp = opts_;
+        pthread_mutex_unlock(&lock_);
+        memcpy(o, &tmp, n);
         o->cbStruct = n;
         return S_OK;
     }

@@ -9980,24 +9980,25 @@ public:
         std::vector<DISPID> copied_named;
         if (pdispparams) {
             if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) return E_INVALIDARG;
-            if (pdispparams->cArgs > 65536 || pdispparams->cNamedArgs > 65536) return E_INVALIDARG;
-            if (pdispparams->cArgs > 0) {
-                if (!pdispparams->rgvarg || !tt_mem_readable(pdispparams->rgvarg, pdispparams->cArgs * sizeof(VARIANT)))
+            DISPPARAMS dp;
+            memcpy(&dp, pdispparams, sizeof dp);
+            if (dp.cArgs > 65536 || dp.cNamedArgs > 65536) return E_INVALIDARG;
+            if (dp.cArgs > 0) {
+                if (!dp.rgvarg || !tt_mem_readable(dp.rgvarg, (size_t)dp.cArgs * sizeof(VARIANT)))
                     return E_INVALIDARG;
-                copied_args.reserve(pdispparams->cArgs);
-                for (UINT i = 0; i < pdispparams->cArgs; i++) {
+                copied_args.reserve(dp.cArgs);
+                for (UINT i = 0; i < dp.cArgs; i++) {
                     VARIANT cp;
-                    HRESULT hr = safe_copy_variant_ind(&pdispparams->rgvarg[i], &cp);
+                    HRESULT hr = safe_copy_variant_ind(&dp.rgvarg[i], &cp);
                     if (hr < 0) return hr;
                     copied_args.push_back(adopt_var(cp));
                 }
             }
-            if (pdispparams->cNamedArgs > 0) {
-                if (!pdispparams->rgdispidNamedArgs ||
-                    !tt_mem_readable(pdispparams->rgdispidNamedArgs, pdispparams->cNamedArgs * sizeof(DISPID)))
+            if (dp.cNamedArgs > 0) {
+                if (!dp.rgdispidNamedArgs ||
+                    !tt_mem_readable(dp.rgdispidNamedArgs, (size_t)dp.cNamedArgs * sizeof(DISPID)))
                     return E_INVALIDARG;
-                copied_named.assign(pdispparams->rgdispidNamedArgs,
-                                    pdispparams->rgdispidNamedArgs + pdispparams->cNamedArgs);
+                copied_named.assign(dp.rgdispidNamedArgs, dp.rgdispidNamedArgs + dp.cNamedArgs);
             }
         }
         if (punkCustomError) punkCustomError->AddRef();
@@ -11436,11 +11437,11 @@ public:
         if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
         StoredType st;
         st.set = true;
-        st.mt = *pmt;
-        if (pmt->cbFormat > 0) {
-            if (pmt->cbFormat > kMaxStreamBytes || !pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))
+        memcpy(&st.mt, pmt, sizeof(st.mt));
+        if (st.mt.cbFormat > 0) {
+            if (st.mt.cbFormat > kMaxStreamBytes || !st.mt.pbFormat || !tt_mem_readable(st.mt.pbFormat, st.mt.cbFormat))
                 return E_INVALIDARG;
-            st.fmt.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+            st.fmt.assign(st.mt.pbFormat, st.mt.pbFormat + st.mt.cbFormat);
         }
         if (!(flags & 0x1u /* DMO_SET_TYPEF_TEST_ONLY */)) {
             pthread_mutex_lock(&mu_); in_types_[idx] = std::move(st); pthread_mutex_unlock(&mu_);
@@ -11455,16 +11456,16 @@ public:
             return S_OK;
         }
         if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
-        AecWfx_ w = {};
-        if (has_prop_store_ && !valid_aec_dmo_mt(pmt, &w))
-            return (flags & 0x1u) ? S_FALSE : (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
         StoredType st;
         st.set = true;
-        st.mt = *pmt;
-        if (pmt->cbFormat > 0) {
-            if (pmt->cbFormat > kMaxStreamBytes || !pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))
+        memcpy(&st.mt, pmt, sizeof(st.mt));
+        AecWfx_ w = {};
+        if (has_prop_store_ && !valid_aec_dmo_mt(&st.mt, &w))
+            return (flags & 0x1u) ? S_FALSE : (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
+        if (st.mt.cbFormat > 0) {
+            if (st.mt.cbFormat > kMaxStreamBytes || !st.mt.pbFormat || !tt_mem_readable(st.mt.pbFormat, st.mt.cbFormat))
                 return E_INVALIDARG;
-            st.fmt.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+            st.fmt.assign(st.mt.pbFormat, st.mt.pbFormat + st.mt.cbFormat);
         }
         if (!(flags & 0x1u)) {
             pthread_mutex_lock(&mu_);

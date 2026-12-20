@@ -937,9 +937,11 @@ void intx_normalize(std::vector<uint8_t> &v)
 bool intx_read(const ASN1intx_t *x, std::vector<uint8_t> &out)
 {
     if (!x || !tt_mem_readable(x, sizeof *x)) return false;
-    if (x->length == 0) { out.assign(1, 0); return true; }
-    if (x->length > MAX_ASN1_BUF || !x->value || !tt_mem_readable(x->value, x->length)) return false;
-    out.assign(x->value, x->value + x->length);
+    ASN1intx_t snap;
+    memcpy(&snap, x, sizeof snap);
+    if (snap.length == 0) { out.assign(1, 0); return true; }
+    if (snap.length > MAX_ASN1_BUF || !snap.value || !tt_mem_readable(snap.value, snap.length)) return false;
+    out.assign(snap.value, snap.value + snap.length);
     intx_normalize(out);
     return true;
 }
@@ -4111,12 +4113,14 @@ static WINAPI int tt_ASN1PEREncBitIntx(ASN1encoding_t enc, ASN1uint32_t nbits, c
 {
     if (!valid_enc(enc)) return 0;
     if (!val || !tt_mem_readable(val, sizeof(ASN1intx_t))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+    ASN1intx_t snap;
+    memcpy(&snap, val, sizeof snap);
     ASN1uint32_t v = 0;
-    if (val->length) {
-        if (!val->value || val->length > MAX_ASN1_BUF || !tt_mem_readable(val->value, val->length)) {
+    if (snap.length) {
+        if (!snap.value || snap.length > MAX_ASN1_BUF || !tt_mem_readable(snap.value, snap.length)) {
             enc->err = ASN1_ERR_BADARGS_; return 0;
         }
-        for (ASN1uint32_t i = 0; i < val->length && i < 4u; i++) v = (v << 8) | val->value[i];
+        for (ASN1uint32_t i = 0; i < snap.length && i < 4u; i++) v = (v << 8) | snap.value[i];
     }
     return per_enc_put_bits(enc, nbits <= 32u ? nbits : 32u, v) ? 1 : 0;
 }
