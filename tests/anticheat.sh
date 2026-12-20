@@ -358,10 +358,10 @@ if [ $X = x64 ]; then
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 2)
     ck "EOS game: a differing system32 kernel32.dll is not mapped, the others are, and it is said once" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ "$(grep -c "differs from this runtime" "$T/err")" = 1 ]'
     rm -f "$S32/kernel32.dll"; mv "$T/k32-ours.dll" "$S32/kernel32.dll"
-    out=$(run "$EMPTY" -- anticheat.exe eos-maps 0)
-    ck "ordinary process: base DLLs stay anonymous (zero extra startup work)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
-    out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 0)
-    ck "EOS game with TITANIA_EAC=0: base DLLs stay anonymous" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    out=$(run "$EMPTY" -- anticheat.exe eos-maps 1)
+    ck "ordinary process: x64 base DLLs are file-backed in /proc/self/maps" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 1)
+    ck "EOS game with TITANIA_EAC=0: x64 base DLLs remain file-backed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
     rm -f "$T/dlhook.log"
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
     ck "EOS game: original thread dlopens kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log"'

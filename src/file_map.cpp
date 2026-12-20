@@ -1,7 +1,9 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
+#include "module_lookup.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
+extern bool tt_fd_path(int fd, std::string *out);
 
 /* ------------------------------------------------------------------ file mappings */
 
@@ -97,7 +99,25 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base) { *err = 487; return NULL; }
     } else {
-        if (!off && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base <= cap && view_sz - 1 <= cap - l.image_base)
+        /* If this PE image is already loaded in the current process (e.g. ntdll.dll/kernel32.dll whose on-disk
+         * ImageBase 0x180000000 differs from its live loaded base), Windows relocates the second view away from
+         * its preferred ImageBase so NtMapViewOfSection reports STATUS_IMAGE_NOT_AT_BASE. */
+        bool already_loaded = false;
+        if (!off) {
+            std::string fpath;
+            if (tt_fd_path(fd, &fpath)) {
+                const char *bn = strrchr(fpath.c_str(), '/');
+                bn = bn ? bn + 1 : fpath.c_str();
+                if (*bn) {
+                    already_loaded = tt::with_module_by_name(bn, [&](tt_module *m) {
+                        if (!m) return false;
+                        if (m->unix_path && !strcmp(m->unix_path, fpath.c_str())) return true;
+                        return m->builtin;
+                    });
+                }
+            }
+        }
+        if (!off && !already_loaded && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base <= cap && view_sz - 1 <= cap - l.image_base)
             base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base && hi_limit && hi_limit < tt_max_app_address()) {
             for (int tries = 0; tries < 8 && !base; tries++) {
@@ -110,6 +130,15 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         }
         if (!base) {
             base = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_READ | PROT_WRITE, 0);
+            if (base && already_loaded && (uint64_t)(uintptr_t)base == l.image_base) {
+                uint8_t *alt = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_READ | PROT_WRITE, 0);
+                if (alt && (!hi_limit || (uintptr_t)alt + view_sz - 1 <= cap)) {
+                    tt_vm_unmap(base, view_sz);
+                    base = alt;
+                } else if (alt) {
+                    tt_vm_unmap(alt, view_sz);
+                }
+            }
             if (base && hi_limit && (uintptr_t)base + view_sz - 1 > cap) {
                 tt_vm_unmap(base, view_sz);
                 base = NULL;
@@ -356,11 +385,14 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         pe_layout l; std::vector<uint8_t> hdr;
         if (!pe_layout_of(f->u.file.fd, &l, hdr)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
+        uint64_t req_sz = ((uint64_t)hi << 32) | lo;
+        uint64_t img_aligned = ((uint64_t)l.image_size + 0xFFF) & ~(uint64_t)0xFFF;
+        if (req_sz > img_aligned) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         int ifd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         if (!o) { close(ifd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
+        o->u.mapping.fd = ifd; o->u.mapping.size = req_sz ? req_sz : l.image_size; o->u.mapping.prot = prot;
         file_map_track(o, ifd, prot);
         tt_object_created(o, sa);
         tt_set_last_error(0);
@@ -382,7 +414,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE && !(prot & S_RESERVE)) prot |= S_COMMIT;   /* kept for a MEM_RESERVE view's VirtualQuery */
-    if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
+    if (file != INVALID_HANDLE_VALUE) prot &= ~(DWORD)S_RESERVE;
     if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
@@ -571,17 +603,22 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
         return 0x01u /* PAGE_NOACCESS */;
     };
     DWORD wp = file_access_to_wp(access);
+    DWORD wp_base = wp & 0xFFu;
     if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
         DWORD sp = sec_prot & 0xFF;
         bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
-        bool need_write = wp == 0x04 || wp == 0x40;
-        bool need_exec = wp == 0x20 || wp == 0x40 || wp == 0x80;
+        bool need_write = wp_base == 0x04 || wp_base == 0x40;
+        bool need_exec = wp_base == 0x20 || wp_base == 0x40 || wp_base == 0x80;
         if ((need_write && !sec_write) || (need_exec && !sec_exec)) return fail(ERROR_ACCESS_DENIED);
+        if (wp_base != 0x01u) {
+            if (sec_prot & 0x10000000u /* SEC_NOCACHE */) wp |= 0x200u /* PAGE_NOCACHE */;
+            else if (sec_prot & 0x40000000u /* SEC_WRITECOMBINE */) wp |= 0x400u /* PAGE_WRITECOMBINE */;
+        }
     }
-    int flags = (wp == 0x08 || wp == 0x80) ? MAP_PRIVATE : MAP_SHARED;
-    int prot = wp == 0x01 ? PROT_NONE : PROT_READ;
-    if (wp == 0x04 || wp == 0x08 || wp == 0x40 || wp == 0x80) prot |= PROT_WRITE;
-    if (wp == 0x20 || wp == 0x40 || wp == 0x80) prot |= PROT_EXEC;
+    int flags = (wp_base == 0x08 || wp_base == 0x80) ? MAP_PRIVATE : MAP_SHARED;
+    int prot = wp_base == 0x01 ? PROT_NONE : PROT_READ;
+    if (wp_base == 0x04 || wp_base == 0x08 || wp_base == 0x40 || wp_base == 0x80) prot |= PROT_WRITE;
+    if (wp_base == 0x20 || wp_base == 0x40 || wp_base == 0x80) prot |= PROT_EXEC;
     if (sec_prot & 0x1000000 /* SEC_IMAGE */) {
         if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > limit - off))
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);

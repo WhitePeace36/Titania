@@ -26,7 +26,7 @@
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
 int uffd = -2, pagemap = -1;   /* -2: not tried yet; -1: not supported */
-struct watch { uintptr_t base; size_t size; };
+struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_bytes; };
 /* pages, not the heap: tt_write_watch_add runs under kernel32_vm.cpp's mem_lock, which no malloc may happen under
  * (its fault handlers take it; a guarded heap page or glibc's arena lock would end the process or deadlock) */
 watch *watches; size_t nwatches, capwatches;
@@ -62,11 +62,42 @@ bool register_range(uintptr_t base, size_t size)
     return !ioctl(uffd, UFFDIO_REGISTER, &r) && protect(base, size);
 }
 /* the watch holding [a, a+n), or null */
-const watch *find_locked(uintptr_t a, size_t n)
+watch *find_locked(uintptr_t a, size_t n)
 {
     for (size_t i = 0; i < nwatches; i++)
-        if (const watch &w = watches[i]; a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
+        if (watch &w = watches[i]; a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
     return nullptr;
+}
+bool ensure_latched_locked(watch *w)
+{
+    if (w->latched) return true;
+    size_t npages = w->size >> 12;
+    size_t bytes = (((npages + 63) / 64) * sizeof(uint64_t) + 0xFFF) & ~(size_t)0xFFF;
+    if (!bytes) bytes = 0x1000;
+    void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    tt_vm_hide_range(p, bytes);
+    w->latched = (uint64_t *)p;
+    w->latched_bytes = bytes;
+    return true;
+}
+void latched_set(watch *w, uintptr_t p)
+{
+    size_t idx = (p - w->base) >> 12;
+    w->latched[idx >> 6] |= (uint64_t)1 << (idx & 63);
+}
+void latched_clear_range(watch *w, uintptr_t lo, uintptr_t hi)
+{
+    if (!w->latched) return;
+    size_t i0 = (lo - w->base) >> 12, i1 = (hi - w->base) >> 12;
+    for (size_t i = i0; i < i1; i++)
+        w->latched[i >> 6] &= ~((uint64_t)1 << (i & 63));
+}
+bool latched_test(const watch *w, uintptr_t p)
+{
+    if (!w->latched) return false;
+    size_t idx = (p - w->base) >> 12;
+    return (w->latched[idx >> 6] & ((uint64_t)1 << (idx & 63))) != 0;
 }
 } // namespace
 
@@ -88,20 +119,99 @@ bool tt_write_watch_add(void *base, size_t size)
         watches = (watch *)p; capwatches = cap;
     }
     if (!register_range((uintptr_t)base, size)) return false;
-    watches[nwatches++] = { (uintptr_t)base, size };
+    watches[nwatches++] = { (uintptr_t)base, size, nullptr, 0 };
     return true;
 }
 void tt_write_watch_remove(void *base)
 {
     tt::ScopedLock l(ww_lock);
     for (size_t i = 0; i < nwatches; i++)
-        if (watches[i].base == (uintptr_t)base) { memmove(&watches[i], &watches[i + 1], (--nwatches - i) * sizeof(watch)); return; }
+        if (watches[i].base == (uintptr_t)base) {
+            if (watches[i].latched) {
+                tt_vm_unhide_range(watches[i].latched, watches[i].latched_bytes);
+                munmap(watches[i].latched, watches[i].latched_bytes);
+            }
+            memmove(&watches[i], &watches[i + 1], (--nwatches - i) * sizeof(watch));
+            return;
+        }
+}
+void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size)
+{
+    uintptr_t rb = (uintptr_t)rel_base, re = rb + rel_size;
+    if (re <= rb) return;
+    tt::ScopedLock l(ww_lock);
+    for (size_t i = 0; i < nwatches; i++) {
+        if (watches[i].base != (uintptr_t)alloc_base) continue;
+        watch orig = watches[i];
+        uintptr_t wb = orig.base, we = wb + orig.size;
+        if (re <= wb || rb >= we) return;
+        /* Remove orig entry (keep orig.latched alive temporarily to copy surviving bits) */
+        memmove(&watches[i], &watches[i + 1], (--nwatches - i) * sizeof(watch));
+        auto add_sub = [&](uintptr_t sb, uintptr_t se) {
+            if (se <= sb) return;
+            if (nwatches == capwatches) {
+                size_t nc = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
+                watch *nw = (watch *)mmap(NULL, nc * sizeof *nw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (nw == MAP_FAILED) return;
+                tt_vm_hide_range(nw, nc * sizeof *nw);
+                if (watches) { memcpy(nw, watches, nwatches * sizeof *nw); tt_vm_unhide_range(watches, capwatches * sizeof *watches); munmap(watches, capwatches * sizeof *watches); }
+                watches = nw; capwatches = nc;
+            }
+            watch &dst = watches[nwatches++];
+            dst = { sb, se - sb, nullptr, 0 };
+            if (orig.latched) {
+                for (uintptr_t p = sb; p < se; p += 0x1000) {
+                    if (latched_test(&orig, p)) {
+                        if (!ensure_latched_locked(&dst)) break;
+                        latched_set(&dst, p);
+                    }
+                }
+            }
+        };
+        if (rb > wb) add_sub(wb, rb);
+        if (re < we) add_sub(re, we);
+        if (orig.latched) {
+            tt_vm_unhide_range(orig.latched, orig.latched_bytes);
+            munmap(orig.latched, orig.latched_bytes);
+        }
+        return;
+    }
 }
 /* pages of a watched range were replaced (decommitted): watch the new mapping, its pages not written */
 void tt_write_watch_rearm(void *addr, size_t size)
 {
     tt::ScopedLock l(ww_lock);
     if (uffd >= 0 && find_locked((uintptr_t)addr, size)) register_range((uintptr_t)addr, size);
+}
+/* Win11 latches write-watch dirty pages when VirtualProtect touches a watched range so a later
+ * MEM_DECOMMIT preserves those dirty pages until ResetWriteWatch / WRITE_WATCH_FLAG_RESET. */
+void tt_write_watch_on_protect(void *addr, size_t size)
+{
+    uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+    uintptr_t e = ((uintptr_t)addr + size + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (e <= a) return;
+    struct page_region out[64];
+    tt::ScopedLock l(ww_lock);
+    if (uffd < 0) return;
+    watch *w = find_locked(a, e - a);
+    if (!w) return;
+    uintptr_t at = a;
+    while (at < e) {
+        struct pm_scan_arg s = {};
+        s.size = sizeof s;
+        s.start = at; s.end = e;
+        s.vec = (uintptr_t)out; s.vec_len = 64;
+        s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
+        long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
+        if (n < 0) break;
+        for (long i = 0; i < n; i++) {
+            if (!ensure_latched_locked(w)) return;
+            for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000)
+                latched_set(w, p);
+        }
+        if (s.walk_end <= at) break;
+        at = s.walk_end;
+    }
 }
 
 static NTSTATUS ww_check_process(HANDLE process)
@@ -148,28 +258,57 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     std::vector<struct page_region> out(64);   /* (before ww_lock: mem_lock's holders take it, see watches) */
     tt::ScopedLock l(ww_lock);
-    if (uffd < 0 || !find_locked(a, e - a)) return ST_BAD_PARAM;
+    watch *w = uffd >= 0 ? find_locked(a, e - a) : nullptr;
+    if (!w) return ST_BAD_PARAM;
     ULONG_PTR got = 0;
+    bool reset = (flags & 1) != 0;
+    auto emit_page = [&](uintptr_t p) {
+        void *vp = (void *)p;
+        memcpy((char *)addrs + got * sizeof(void *), &vp, sizeof vp);
+        got++;
+        if (reset && w->latched) latched_clear_range(w, p, p + 0x1000);
+    };
+    uintptr_t lat_cur = a;
+    auto flush_latched_before = [&](uintptr_t limit) {
+        if (!w->latched) return;
+        while (lat_cur < limit && got < want) {
+            if (latched_test(w, lat_cur)) emit_page(lat_cur);
+            lat_cur += 0x1000;
+        }
+    };
     uintptr_t at = a;
     while (got < want && at < e) {
         struct pm_scan_arg s = {};
         s.size = sizeof s;
-        s.flags = (flags & 1) ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : 0;
+        s.flags = reset ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : 0;
         s.start = at; s.end = e;
         s.vec = (uintptr_t)out.data(); s.vec_len = out.size();
         s.max_pages = want - got;
         s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
         long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
         if (n < 0) return ST_BAD_PARAM;
-        for (long i = 0; i < n && got < want; i++)
-            for (uintptr_t p = out[i].start; p < out[i].end && got < want; p += 0x1000) {
-                void *vp = (void *)p;
-                memcpy((char *)addrs + got * sizeof(void *), &vp, sizeof vp);
-                got++;
+        for (long i = 0; i < n; i++)
+            for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000) {
+                if (got < want) {
+                    flush_latched_before(p);
+                    if (got < want) {
+                        if (lat_cur == p) lat_cur += 0x1000;
+                        emit_page(p);
+                        continue;
+                    }
+                }
+                if (reset) {
+                    /* PAGEMAP_SCAN already cleared kernel WP on this page; latch it so the next call sees it. */
+                    if (ensure_latched_locked(w)) latched_set(w, p);
+                } else {
+                    goto done_scan;
+                }
             }
         if (s.walk_end <= at) break;
         at = s.walk_end;
     }
+done_scan:
+    flush_latched_before(e);
     ULONG g = 0x1000;
     memcpy(count, &got, sizeof got);
     memcpy(gran, &g, sizeof g);
@@ -183,7 +322,9 @@ static WINAPI NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T s
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     tt::ScopedLock l(ww_lock);
-    if (uffd < 0 || !find_locked(a, e - a) || !protect(a, e - a)) return ST_BAD_PARAM;
+    watch *w = uffd >= 0 ? find_locked(a, e - a) : nullptr;
+    if (!w || !protect(a, e - a)) return ST_BAD_PARAM;
+    latched_clear_range(w, a, e);
     return 0;
 }
 

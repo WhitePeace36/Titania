@@ -5428,3 +5428,14 @@ src/cab.h                 ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
 src/cab.cpp               ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
 src/cabinet.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
 src/services.cpp          ^(services|wave_1331_msi_closure_conformance)\b
+# wave_1330: Win11 26100 ntdll:virtual + kernel32:virtual + kernel32:heap conformance closure
+src/kernel32_vm.cpp       ^wave_1330_vm_heap_conformance\b
+src/kernel32_heap.cpp     ^wave_1330_vm_heap_conformance\b
+src/kernel32_ext.cpp      ^wave_1330_vm_heap_conformance\b
+src/ntdll_vm.cpp          ^wave_1330_vm_heap_conformance\b
+src/ntdll.cpp             ^wave_1330_vm_heap_conformance\b
+src/ntdll_thread.cpp      ^wave_1330_vm_heap_conformance\b
+src/file_map.cpp          ^wave_1330_vm_heap_conformance\b
+src/writewatch.cpp        ^wave_1330_vm_heap_conformance\b
+src/process.cpp           ^wave_1330_vm_heap_conformance\b
+src/syscall.cpp           ^wave_1330_vm_heap_conformance\b

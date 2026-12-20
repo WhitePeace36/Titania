@@ -673,6 +673,10 @@ typedef struct tt_thread {
     void *owned_stack;              /* 32-bit non-LAA explicit pthread_attr_setstack allocation (process.cpp) */
     size_t owned_stack_size;
 #ifdef __x86_64__
+    void *win_stack;                /* x64 guest Windows stack (tt_virtual_alloc MEM_RESERVE/GUARD/COMMIT) */
+    size_t win_stack_size, win_stack_commit;
+#endif
+#ifdef __x86_64__
     void *ntb_stack;                /* lazy per-thread host bridge stack (guard + 256 KiB, loader.cpp) */
     size_t ntb_stack_size;
 #endif
@@ -1801,6 +1805,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 void tt_vm_hide_range(const void *base, size_t size);
 void tt_vm_unhide_range(const void *base, size_t size);
 HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err);
+HANDLE tt_thread_create_ex(SIZE_T commit, SIZE_T reserve, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err = nullptr);
 void tt_crt_close_own(tt_thread *t);
 void tt_crt_thread_module_release(tt_thread *t);   /* misc.cpp: a _beginthread[ex] thread ends */
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */

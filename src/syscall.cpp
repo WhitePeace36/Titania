@@ -481,8 +481,30 @@ bool tt_syscall_stubs_native(void) { return stubs_native; }
 static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
 static const size_t W32_TABLE_OFF = 8 * W32_BASE;
 static const size_t W32_TABLE_SPAN = (8 * NW32 + 0xFFF) & ~(size_t)0xFFF;
+static const uint32_t DISPATCH_SLOT = (uint32_t)(TABLE_PAGE + W32_TABLE_OFF - 8);
 static_assert((W32_TABLE_OFF & 0xFFF) == 0 && W32_TABLE_OFF + W32_TABLE_SPAN == TABLE_SPAN, "win32u table pages are page-aligned");
 static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
+static_assert(NSYS < W32_BASE - 1, "dispatch slot stays disjoint from ntdll and win32u tables");
+extern "C" char tt_syscall_fast_dispatch[];
+__asm__(".pushsection .text\n"
+        ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
+        "tt_syscall_fast_dispatch:\n"
+        "    movl %eax, %eax\n"
+        "    cmpl tt_nt_syscall_count(%rip), %eax\n"
+        "    jae 1f\n"
+        "    jmpq *0x7FFE1000(,%rax,8)\n"
+        "1:  cmpl $0x1000, %eax\n"
+        "    jb 2f\n"
+        "    cmpl tt_w32_syscall_end(%rip), %eax\n"
+        "    jae 2f\n"
+        "    movq 0x7FFE1000(,%rax,8), %r11\n"
+        "    testq %r11, %r11\n"
+        "    jz 2f\n"
+        "    jmpq *%r11\n"
+        "2:  movl $0xC000001C, %eax\n"
+        "    ret\n"
+        ".size tt_syscall_fast_dispatch, . - tt_syscall_fast_dispatch\n"
+        ".popsection\n");
 size_t tt_syscall_stub_span(int set) { return ((set == TT_STUBS_WIN32U ? NW32 : NSYS) * 32 + 0xFFF) & ~(size_t)0xFFF; }
 uint32_t tt_syscall_stub_count(int set) { return set == TT_STUBS_WIN32U ? NW32 : NSYS; }
 /* the stubs of every number of the set into at (tt_syscall_stub_span() bytes): ntdll's in number order, win32u's in
@@ -511,7 +533,7 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
                                             0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
             static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
             uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
-            if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
+            if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &DISPATCH_SLOT, 4); }
             else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
         }
     }
@@ -539,7 +561,7 @@ bool tt_syscall_stub_unchanged(const void *fn, const char *name)
                                         0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
         static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
         uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
-        if (sc_list[n].stub) { memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &slot, 4); }
+        if (sc_list[n].stub) { memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &DISPATCH_SLOT, 4); }
         else { memcpy(exp, plain, sizeof plain); memcpy(exp + 1, &n, 4); memcpy(exp + 8, &slot, 4); }
     }
     return memcmp(fn, exp, 32) == 0;
@@ -612,6 +634,7 @@ static void stubs_init(void)
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
         t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
+    t[W32_BASE - 1] = (void *)tt_syscall_fast_dispatch;
     mprotect(p, TABLE_SPAN, PROT_READ);
     if (!tt_kuser_reserved) tt_vm_hide_range(p, TABLE_SPAN);   /* when tt_kuser_reserved, tt_kuser_init() already hid [0x7FFE1000, 0x7FFF0000) */
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
@@ -1508,7 +1531,8 @@ bool tt_syscall_step_stub(void *ucv)
     if (n < NSYS) { if (!sc_list[n].stub) return false; base = tt_ntdll_stubs(); }
     else if (n >= W32_BASE && n - W32_BASE < NW32) { idx = n - W32_BASE; base = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE); }
     else return false;
-    if (!base || __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE) != (void *)g[REG_RIP]) return false;
+    if (!base || ((void *)g[REG_RIP] != (void *)tt_syscall_fast_dispatch &&
+                  __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE) != (void *)g[REG_RIP])) return false;
     tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
     return true;
 }

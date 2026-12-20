@@ -2059,15 +2059,17 @@ static void test_global_local_memory(void)
     h = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, 40); p = (char *)h;
     CHECK(h && GlobalSize(h) == 40 && !p[0] && !p[39]);
     memset(p, 'f', 40);
-    h2 = GlobalReAlloc(h, 30, 0); CHECK(h2 == h && GlobalSize(h) == 30);        /* shrinks in place */
+    /* Win11 LFH fixed blocks refuse in-place resize without GMEM_MOVEABLE, relocate with GMEM_MOVEABLE */
+    SetLastError(0xdeadbeef);
+    h2 = GlobalReAlloc(h, 30, 0); CHECK(!h2 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY && GlobalSize(h) == 40);
     h2 = GlobalReAlloc(h, 1 << 20, GMEM_MOVEABLE | GMEM_ZEROINIT);              /* may move with GMEM_MOVEABLE */
-    CHECK(h2 && !IS_MEM_HANDLE(h2) && GlobalSize(h2) == 1 << 20 && ((char *)h2)[29] == 'f' && !((char *)h2)[30] && !((char *)h2)[(1 << 20) - 1]);
+    CHECK(h2 && !IS_MEM_HANDLE(h2) && GlobalSize(h2) == 1 << 20 && ((char *)h2)[39] == 'f' && !((char *)h2)[40] && !((char *)h2)[(1 << 20) - 1]);
     h = h2;
     CHECK(GlobalReAlloc(h, 5, GMEM_MODIFY) == h && GlobalSize(h) == 1 << 20);   /* GMEM_MODIFY: the size is ignored */
     SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(h, 5, GMEM_DISCARDABLE) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a moveable one: a handle for the same memory */
+    /* GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a moveable one (relocates into user-info backing block on Win11) */
     h2 = GlobalReAlloc(h, 0, GMEM_MODIFY | GMEM_MOVEABLE);
-    CHECK(h2 && IS_MEM_HANDLE(h2) && GlobalLock(h2) == (void *)h && GlobalSize(h2) == 1 << 20 && GlobalFlags(h2) == 1);
+    { void *p2 = h2 ? GlobalLock(h2) : NULL; CHECK(h2 && IS_MEM_HANDLE(h2) && p2 && p2 != (void *)h && ((char *)p2)[39] == 'f' && GlobalSize(h2) == 1 << 20 && GlobalFlags(h2) == 1); }
     CHECK(!GlobalUnlock(h2) && !GlobalFree(h2));
 
     /* ---- moveable blocks: a handle, not a pointer */
@@ -2122,7 +2124,7 @@ static void test_global_local_memory(void)
     h2 = GlobalAlloc(GMEM_MOVEABLE, 10); CHECK(h2 && h2 != stale);   /* its entry is not handed out again right away */
     SetLastError(0xdeadbeef); CHECK(GlobalFree(stale) == stale && GetLastError() == ERROR_INVALID_HANDLE);   /* double free */
     SetLastError(0xdeadbeef); CHECK(!GlobalLock(stale) && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(stale) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalUnlock(stale) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(GlobalSize(stale) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(GlobalFlags(stale) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(stale, 10, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
@@ -2132,7 +2134,7 @@ static void test_global_local_memory(void)
     /* handles and pointers that never were: no crash, the documented errors */
     SetLastError(0xdeadbeef); CHECK(GlobalFree(bad_handle) == bad_handle && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!GlobalLock(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0xdeadbeef); CHECK(!GlobalUnlock(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(GlobalUnlock(bad_handle) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(GlobalSize(bad_handle) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(GlobalFlags(bad_handle) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(bad_handle, 0, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
@@ -2144,7 +2146,7 @@ static void test_global_local_memory(void)
     CHECK(GlobalUnlock(bad_ptr));                                                                          /* a pointer: nothing to unlock */
     SetLastError(0xdeadbeef); CHECK(GlobalSize(bad_ptr) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(GlobalFlags(bad_ptr) == GMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(bad_ptr, 0, GMEM_MOVEABLE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!GlobalReAlloc(bad_ptr, 0, GMEM_MOVEABLE) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0xdeadbeef); CHECK(!GlobalHandle(bad_ptr) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(!HeapValidate(GetProcessHeap(), 0, bad_ptr) && !HeapValidate(GetProcessHeap(), 0, bad_handle));
     CHECK(!GlobalFree(NULL) && !LocalFree(NULL) && !GlobalLock(NULL) && !GlobalReAlloc(NULL, 10, GMEM_MOVEABLE));
@@ -2204,10 +2206,10 @@ static void test_global_local_memory(void)
         }
         for (i = 0; i < N; i++) if (hs[i] && GlobalFree(hs[i])) bad++;
         CHECK(!bad);
-        /* GMEM_MODIFY | GMEM_MOVEABLE: the fixed block's address now belongs to the new handle */
+        /* GMEM_MODIFY | GMEM_MOVEABLE: Win11 relocates fixed block into a user-info backing block owned by the new handle */
         h = GlobalAlloc(GMEM_FIXED, 32); CHECK(GlobalHandle(h) == h);
         h2 = GlobalReAlloc(h, 0, GMEM_MODIFY | GMEM_MOVEABLE);
-        CHECK(h2 && h2 != h && GlobalHandle(h) == h2 && !GlobalFree(h2));
+        { void *p2 = h2 ? GlobalLock(h2) : NULL; CHECK(h2 && h2 != h && p2 && p2 != (void *)h && GlobalHandle(p2) == h2 && !GlobalUnlock(h2) && !GlobalFree(h2)); }
     }
 
     /* ---- several threads */
@@ -2495,11 +2497,11 @@ static void test_private_heaps(void)
         SetLastError(0xdeadbeef); CHECK(!HeapFree(fx, 0, x2) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a second free */
         CHECK(HeapDestroy(fx));
     }
-    /* review 114 M1: an in-use block costs its size and 32 bytes (64-bit) / 16 (32-bit), not 48/32 */
+    /* review 114 M1 / Wave 1330: compact 16-byte xheap header matches Windows x64 _HEAP_ENTRY (32B total for 16B alloc) */
     {
         HANDLE g = HeapCreate(0, 0, 0);
         BYTE *s1 = HeapAlloc(g, 0, 16), *s2 = HeapAlloc(g, 0, 16), *s3 = HeapAlloc(g, 0, 16);
-        CHECK(s1 && s2 && s3 && s2 - s1 == (sizeof(void *) == 8 ? 48 : 32) && s3 - s2 == s2 - s1);
+        CHECK(s1 && s2 && s3 && s2 - s1 == 32 && s3 - s2 == s2 - s1);
         CHECK(g && HeapDestroy(g));
     }
     /* review 114 L1: a 4 KiB fixed heap holds what Windows' does (bug: the 2.9 KB header took most of it: 18 blocks;

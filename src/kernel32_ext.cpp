@@ -2282,8 +2282,39 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (!n) { if (done) *done = 0; return TRUE; }
     if (!buf) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     bool self = !pid;
-    if (self) pid = getpid();
-    else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+    if (self) {
+        /* Win11 MmCopyVirtualMemory validates the entire source range before copying: a span crossing
+         * into PAGE_NOACCESS / PAGE_GUARD / uncommitted memory returns ERROR_PARTIAL_COPY with *done = 0. */
+        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+        if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
+            if (done) *done = 0;
+            tt_set_last_nt_error((NTSTATUS)0x8000000D);
+            return FALSE;
+        }
+        uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+        uintptr_t last = (uintptr_t)addr + n - 1;
+        bool retried_lazy = false;
+        for (uintptr_t cur = a; ; ) {
+            MBI_ m;
+            DWORD vq_err = 0;
+            bool ok_q = tt_virtual_query((const void *)cur, &m, sizeof m, &vq_err) != 0;
+            bool bad = !ok_q || !m.RegionSize || m.State != 0x1000 /* MEM_COMMIT */ ||
+                       (m.Protect & 0x01 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */);
+            if (bad) {
+                if (!retried_lazy) {
+                    retried_lazy = true;
+                    if (tt_lazy_export_dir(addr, n)) continue;
+                }
+                if (done) *done = 0;
+                tt_set_last_nt_error((NTSTATUS)0x8000000D);
+                return FALSE;
+            }
+            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+            if (next <= cur || next - 1 >= last) break;
+            cur = next;
+        }
+        pid = getpid();
+    } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
@@ -3767,6 +3798,7 @@ struct WIN32_MEMORY_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; }
 static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_RANGE_ENTRY_ *r, ULONG flags)
 {
     (void)flags;
+    if (!n || !r) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     pid_t pid = 0;
     if (DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return set_error_ret(e, FALSE);
     if (pid) return TRUE;   /* remote advisory hint: never madvise caller's own address space */

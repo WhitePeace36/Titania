@@ -604,7 +604,7 @@ static DWORD WINAPI near_thread(void *arg)
 }
 static int nearzone_child(void)
 {
-    HANDLE th = CreateThread(NULL, 0, near_thread, NULL, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0x4000, near_thread, NULL, 0, NULL);
     for (int i = 0; i < 5000 && !near_ready; i++) Sleep(1);
     if (!near_ready || near_sp - near_limit > 0x200) { printf("FAIL: nearzone setup (sp %#Ix limit %#Ix)\n", (ULONG_PTR)near_sp, (ULONG_PTR)near_limit); return 8; }
     for (int i = 0; i < 20; i++) {
@@ -676,7 +676,7 @@ static DWORD WINAPI near_av_thread(void *arg)
 static int near_av_child(void)
 {
     AddVectoredExceptionHandler(1, near_av_veh);
-    HANDLE th = CreateThread(NULL, 0, near_av_thread, NULL, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0x4000, near_av_thread, NULL, 0, NULL);
     WaitForSingleObject(th, INFINITE);
     return 17;
 }
@@ -838,7 +838,7 @@ static void mri_mapped(BYTE *view, ULONG type, SIZE_T size)
     memset(&mri, 0xCC, sizeof mri);
     CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, sizeof mri, &ret), 0);
     CHECK_EQ(ret, sizeof mri); CHECK_EQ(sizeof mri, sizeof(void *) == 8 ? 0x30 : 0x1C);
-    CHECK(mri.AllocationBase == view && mri.RegionType == 0 && mri.RegionSize == size && mri.CommitSize == size);
+    CHECK(mri.AllocationBase == view && mri.RegionType == 0 && mri.RegionSize == size && mri.CommitSize == 0);
     CHECK(!mri.PartitionId && !mri.NodePreference);
 #ifdef _WIN64   /* x64 fills the whole fields that fit, from RegionSize on; WoW64 wants the whole structure (Win11 26100) */
     memset(&mri, 0xCC, sizeof mri); ret = 0;

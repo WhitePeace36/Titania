@@ -127,7 +127,7 @@ void WINAPI apc3_thunk(ULONG_PTR p)
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
                        ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
-                       CLIENT_ID_ *cid_out, void **teb_out)
+                       CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     pid_t rpid = 0;
@@ -177,8 +177,10 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs.
      * Pass NULL for tid when the caller did not ask for CLIENT_ID so CreateThread(..., NULL) does not
      * stall on the child thread's startup futex before returning (matches Windows; ReactOS kernel32:Pipes). */
-    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, cid_out ? &tid : NULL, &err);
+    NTSTATUS nt_err = 0;
+    HANDLE h = tt_thread_create_ex(stack, max_stack, zero_bits, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, cid_out ? &tid : NULL, &err, &nt_err);
     if (!h) {
+        if (nt_err) return nt_err;
         return err == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY :
                err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
                err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
@@ -346,7 +348,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
     NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, 0, false, false, 0, commit, max_stack,
-                                cid ? &cid_val : NULL, NULL);
+                                cid ? &cid_val : NULL, NULL, zero_bits);
     if (st) return st;
     if (cid) memcpy(cid, &cid_val, sizeof cid_val);
     if (out) memcpy(out, &h, sizeof h); else tt_handle_close(h);

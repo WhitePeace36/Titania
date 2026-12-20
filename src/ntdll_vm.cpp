@@ -440,11 +440,11 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
      * except MEM_REPLACE_PLACEHOLDER which replaces a 4 KiB-aligned split placeholder) */
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
     /* beyond user space (bug: tried like any address, and reported as a conflict) */
-    if (want > tt_max_app_address()) return ST_INVALID_PARAMETER_2;
+    if (want > tt_max_app_address()) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_2;
     /* the first 64 KiB are never user memory: always taken, as Win11 26100 reports it (VirtualAlloc checks first: 87).
      * Bug: start rounded to 0 there and was placed anywhere. */
     if (want && want < 0x10000) return ST_CONFLICTING_ADDRESSES;
-    if (want && *size > tt_max_app_address() - want + 1) return ST_INVALID_PARAMETER_4;
+    if (want && *size > tt_max_app_address() - want + 1) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_4;
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
@@ -653,12 +653,14 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     pid_t pid = 0;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
+    if (*base && hi_limit && (uintptr_t)*base > hi_limit) return ST_INVALID_PARAMETER;
+    /* Windows x64/WoW64 rejects AT_ROUND_TO_PAGE (MEM_DOS_LIM) before alignment; accepts SEC_NO_CHANGE,
+     * MEM_DIFFERENT_IMAGE_BASE_OK, SEC_LARGE_PAGES, and low 6-bit NUMA preferred node. */
+    if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
+                       0x20000000u /* MEM_LARGE_PAGES */ | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
+        return ST_INVALID_PARAMETER;
     const uint64_t align_mask = (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? 0xFFFu : 0xFFFFu;
     if ((offset & align_mask) || ((uintptr_t)*base & align_mask)) return ST_MAPPED_ALIGNMENT;
-    /* Windows accepts SEC_NO_CHANGE, MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES, and low 6-bit NUMA preferred node */
-    if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
-                       0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
-        return ST_INVALID_PARAMETER;
     /* MEM_RESERVE on a file's data section: the view may reach past the section, those pages reserved until
      * VirtualAlloc(MEM_COMMIT) extends the file over them (only a writable section can grow:
      * STATUS_SECTION_PROTECTION). This process only: another one's view goes through the broker. */
@@ -678,24 +680,22 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     DWORD need = 0x4 /* SECTION_MAP_READ */;
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
-    if (!(o->u.mapping.prot & SEC_IMAGE)) {
-        if (NTSTATUS st = view_prot_need(prot, &need)) return st;
+    if (NTSTATUS st = view_prot_need(prot, &need)) return st;
+    {
         DWORD granted = tt_handle_access(sec);
         if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
+    }
+    if (!(o->u.mapping.prot & SEC_IMAGE)) {
         if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
     } else {
         DWORD bp = prot & 0xFFu;
-        if (bp == 0x10 || bp == 0x20 || bp == 0x40 || bp == 0x80) {
+        if (bp == 0x10 || bp == 0x20 || bp == 0x40 || bp == 0x80)
             access = 0x20 /* FILE_MAP_EXECUTE */;
-            need = 0x8 /* SECTION_MAP_EXECUTE */;
-        }
-        DWORD granted = tt_handle_access(sec);
-        if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
     }
     if (!*size && total - offset > (uint64_t)(SIZE_MAX - 0xFFFF)) return ST_NO_MEMORY;
     if (*size > SIZE_MAX - 0xFFF) return ST_NO_MEMORY;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
-    if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
+    if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_3;   /* beyond user space */
     if (pid) {
         uint64_t rbase = (uint64_t)(uintptr_t)*base;
         uint64_t rsize = (uint64_t)*size;
@@ -866,6 +866,9 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         tt::Ref f = tt::handle(file, 0);
         if (!f) return finish(ST_INVALID_HANDLE);
         if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return finish(ST_OBJECT_TYPE_MISMATCH);
+        struct stat ist;
+        if (fstat(f->u.file.fd, &ist) == 0 && ist.st_size == 0) return finish(ST_INVALID_FILE_FOR_SECTION);
+        if (max && max_val < 0) return finish(ST_SECTION_TOO_BIG);
         std::u16string in;
         if (NTSTATUS st = section_object_name(safe_oa, in, false)) return finish(st);
         KeepLastError keep;
@@ -888,11 +891,14 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         }
         if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
             /* a MaximumSize past the image's pages: STATUS_SECTION_TOO_BIG (Windows) */
-            if (max_val > (int64_t)((__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF)) {
+            uint64_t img_aligned = (__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF;
+            if (max_val > (int64_t)img_aligned) {
                 mo = tt::Ref();
                 tt_handle_close(h);
                 return finish(ST_SECTION_TOO_BIG);
             }
+            if (max && max_val > 0 && (uint64_t)max_val < img_aligned)
+                __atomic_store_n(&mo->u.mapping.size, (uint64_t)max_val, __ATOMIC_RELEASE);
             forget_known_sec(mo.get());
             if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
         }
@@ -918,7 +924,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (NTSTATUS st = section_object_name(safe_oa, n, false)) return finish(st);
     KeepLastError keep;
     SA sa = { sizeof sa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
-    HANDLE h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE)),
+    HANDLE h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE | 0x10000000u | 0x40000000u)),
                                          (DWORD)(size >> 32), (DWORD)size, n.empty() ? NULL : (const WCHAR *)n.c_str(), access, false);
     /* the name belongs to another type (kernel32's ERROR_INVALID_HANDLE; the file handle was checked above), as
      * ntdll_obj.cpp's created() maps it (review 244 L3: STATUS_INVALID_HANDLE) */

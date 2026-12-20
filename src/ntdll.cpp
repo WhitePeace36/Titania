@@ -6543,7 +6543,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         MRI o = {};
         o.AllocationBase = ab; o.AllocationProtect = ap;
         o.RegionType = tt_vm_region_type(base, tp);
-        o.RegionSize = rsz; o.CommitSize = csz;
+        o.RegionSize = rsz;
+        o.CommitSize = (tp == 0x40000 /* MEM_MAPPED */ && (ap & 0xFF) != 0x08 && (ap & 0xFF) != 0x80) ? 0 : csz;
         return put_mri(o);
     }
     case 1: {   /* MemoryWorkingSetInformation: every resident page (ntdll_vm.cpp) */
@@ -6585,6 +6586,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             if (ib && tt_peek_u32(ib + 0x3C, &lfa) && lfa >= 0x40 && lfa < 0x10000 &&
                 tt_peek_u32(ib + lfa, &sig) && sig == 0x00004550u && tt_peek_u32(ib + lfa + 0x50, &soi) && soi) {
                 o.SizeOfImage = soi;
+                if (rsz < (((SIZE_T)soi + 0xFFF) & ~(SIZE_T)0xFFF)) o.ImageFlags |= 1;   /* ImagePartialMap */
             } else {
                 o.SizeOfImage = rsz;
             }
@@ -7754,7 +7756,10 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     sbi.BaseAddress = NULL;
     const DWORD mp = o->u.mapping.prot;
     bool image = (mp & 0x1000000) != 0, pagefile = !(mp & 0x800000 /* SEC_FILE */);
-    sbi.AllocationAttributes = image ? 0x1800000 /* SEC_IMAGE | SEC_FILE */ : mp & 0x4000000 ? 0x4000000 /* SEC_RESERVE */ : 0x8000000 /* SEC_COMMIT */;
+    DWORD cache_attr = mp & (0x10000000u /* SEC_NOCACHE */ | 0x40000000u /* SEC_WRITECOMBINE */);
+    sbi.AllocationAttributes = image ? 0x1800000u /* SEC_IMAGE | SEC_FILE */
+                             : !pagefile ? (0x800000u /* SEC_FILE */ | cache_attr)
+                             : ((mp & 0x4000000u ? 0x4000000u /* SEC_RESERVE */ : 0x8000000u /* SEC_COMMIT */) | cache_attr);
     sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     /* an image section is SizeOfImage in whole pages (Windows).
      * shortcut: a smaller MaximumSize given to NtCreateSection is not what is reported; upgrade when the mapping
@@ -7821,31 +7826,7 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
     }
     if (probe_guest && !tt_probe_write_range(buf, n, &pst)) {
         if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
-        return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: unwritable user destination buffer */
-    }
-    if (self_process(h)) {
-        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
-        uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
-        uintptr_t last = (uintptr_t)addr + n - 1;
-        bool retried_lazy = false;
-        for (uintptr_t cur = a; ; ) {
-            MBI_ m;
-            DWORD vq_err = 0;
-            bool ok_q = tt_virtual_query((const void *)cur, &m, sizeof m, &vq_err) != 0;
-            bool bad = !ok_q || !m.RegionSize || m.State != 0x1000 /* MEM_COMMIT */ ||
-                       (m.Protect & 0x01 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */);
-            if (bad) {
-                if (!retried_lazy) {
-                    retried_lazy = true;
-                    if (tt_lazy_export_dir(addr, n)) continue;
-                }
-                if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
-                return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
-            }
-            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-            if (next <= cur || next - 1 >= last) break;
-            cur = next;
-        }
+        if (!buf) return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: NULL user destination buffer */
     }
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     static void *rpm_slot_; rpm_t const rpm = (rpm_t)tt_cached_builtin(&rpm_slot_, "kernel32", "ReadProcessMemory");
@@ -7858,7 +7839,7 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
         if (done) memcpy(done, &local_done, sizeof local_done);
         return ST_SUCCESS;
     }
-    if (e == ERROR_PARTIAL_COPY) {
+    if (e == ERROR_PARTIAL_COPY || e == 998 /* ERROR_NOACCESS */) {
         if (done) memcpy(done, &local_done, sizeof local_done);
         return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
     }

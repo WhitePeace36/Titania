@@ -506,7 +506,7 @@ static void test_thread_oa(void)
     CHECKX(ot(&h, THREAD_QUERY_INFORMATION, &oa, NULL), ST_OBJECT_NAME_NOT_FOUND);
     oa.Length = 0;
     CHECKX(ot(&h, THREAD_QUERY_INFORMATION, &oa, NULL), ST_INVALID_PARAMETER);
-    CHECKX(ot(&h, THREAD_QUERY_INFORMATION, NULL, NULL), ST_INVALID_PARAMETER_MIX);   /* neither */
+    CHECKX(ot(&h, THREAD_QUERY_INFORMATION, NULL, NULL), ST_AV);                  /* Win11 26100: NULL oa faults */
     INIT_OA(oa);
     CHECKX(ot(&h, THREAD_QUERY_INFORMATION, &oa, NULL), ST_INVALID_PARAMETER_MIX);
     INIT_OA(oa); oa.ObjectName = &gname;

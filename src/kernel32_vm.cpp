@@ -966,7 +966,15 @@ void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
     /* only a stack the host mapped for this thread: the initial thread's "stack" reaches into reserved address space */
     if (vm_touches_pool((uintptr_t)lo, (uintptr_t)lo + 0x10000)) return;
     if ((uint8_t *)__builtin_frame_address(0) < (uint8_t *)lo + 0x20000 || (uint8_t *)__builtin_frame_address(0) >= (uint8_t *)lo + size) return;
-    if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) { t->stack_guard = t->stack_zone = z; t->stack_guard_end = z + STACK_ZONE_SIZE; t->so_slot = NULL; }
+    if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) {
+        mprotect(lo, STACK_ZONE_OFF, PROT_NONE);
+        t->stack_guard = t->stack_zone = z; t->stack_guard_end = z + STACK_ZONE_SIZE; t->so_slot = NULL;
+    } else if (errno == ENOMEM) {
+        /* Main thread Linux [stack] hasn't grown down to lo yet: place a PROT_NONE reservation at [lo, lo + 0x2000)
+         * so VM_GROWSDOWN does not silently satisfy reads/writes at DeallocationStack + 4096 (Win11 IsBadReadPtr). */
+        void *p = mmap(lo, STACK_ZONE_OFF, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED && p != lo) munmap(p, STACK_ZONE_OFF);
+    }
 }
 /* The thread ends: its stack goes back to glibc, which hands it to the next thread, a host thread perhaps
  * (a driver's), that knows nothing of the zone. Bug: the zone stayed without access on such a stack, 56 KiB
@@ -975,7 +983,7 @@ void tt_stack_guard_disarm(tt_thread *t)
 {
     uint8_t *z = (uint8_t *)t->stack_zone;
     if (z) {
-        mprotect(z, STACK_ZONE_SIZE, PROT_READ | PROT_WRITE);
+        mprotect(z - STACK_ZONE_OFF, STACK_ZONE_OFF + STACK_ZONE_SIZE, PROT_READ | PROT_WRITE);
         t->stack_guard = t->stack_zone = NULL; t->so_slot = NULL;
     }
     if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) && t->stack_base && t->stack_limit) {
@@ -1913,6 +1921,7 @@ static inline void vm_low_freed(uintptr_t lo)
 /* Anonymous private memory for the program, mem_lock held: size bytes (pages) at addr (a 64 KiB boundary), or,
  * without one, placed inside [lo, hi] on an align boundary. An allocation owns the rest of its last 64 KiB
  * unit, as on Windows. NULL: errno is EEXIST when the address is taken, else ENOMEM. */
+static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi);
 static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uintptr_t lo = 0, uintptr_t hi = 0, size_t align = 0x10000)
 {
     uintptr_t a = (uintptr_t)addr, span = up64k(size);
@@ -1925,7 +1934,46 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
             if (p == -2) { errno = EEXIST; return NULL; }
             if (p >= 0) {
                 i = vm_free_at(a);
-                if (i == vm_nfree || vm_free[i].lo > a || a + span > vm_free[i].hi) { errno = EEXIST; return NULL; }
+                if (i == vm_nfree || vm_free[i].lo > a || a + span > vm_free[i].hi) {
+                    /* Support reserving inside a 64 KiB pool unit whose head/hole was partially released
+                     * by NtFreeVirtualMemory(MEM_RELEASE, size != 0): every unit in [a, a + span) must
+                     * either be in vm_free or partially occupied by another region without overlapping [a, a + size). */
+                    if (!region_overlaps_locked(a, a + size)) {
+                        bool ok = true;
+                        for (uintptr_t u = a; u < a + span; u += 0x10000) {
+                            int fi = vm_free_at(u);
+                            bool in_free = fi < vm_nfree && vm_free[fi].lo <= u && u + 0x10000 <= vm_free[fi].hi;
+                            if (!in_free && !region_overlaps_locked(u, u + 0x10000)) { ok = false; break; }
+                        }
+                        if (ok) {
+                            /* Cut any fully-free 64 KiB units spanned by [a, a + span). */
+                            uintptr_t cut_end = a;
+                            for (uintptr_t u = a; u < a + span; u += 0x10000) {
+                                int fi = vm_free_at(u);
+                                if (fi < vm_nfree && vm_free[fi].lo <= u && u + 0x10000 <= vm_free[fi].hi) {
+                                    if (!vm_cut(fi, u, u + 0x10000)) { ok = false; break; }
+                                }
+                                cut_end = u + 0x10000;
+                            }
+                            if (ok) {
+                                if (prot != PROT_NONE && mprotect((void *)a, size, prot) != 0) {
+                                    int e = errno;
+                                    for (uintptr_t u = a; u < cut_end; u += 0x10000)
+                                        if (!region_overlaps_locked(u, u + 0x10000)) vm_give(u, u + 0x10000);
+                                    errno = e == EEXIST ? ENOMEM : e;
+                                    return NULL;
+                                }
+                                return (void *)a;
+                            }
+                            for (uintptr_t u = a; u < cut_end; u += 0x10000)
+                                if (!region_overlaps_locked(u, u + 0x10000)) vm_give(u, u + 0x10000);
+                            errno = ENOMEM;
+                            return NULL;
+                        }
+                    }
+                    errno = EEXIST;
+                    return NULL;
+                }
             }
         } else {
             uintptr_t max = tt_max_app_address();
@@ -2249,7 +2297,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
          * the memory manager cannot watch (callers such as the .NET GC then work without) */
         extern bool tt_write_watch_add(void *base, size_t size);
         if ((type & 0x200000) && !tt_write_watch_add(res, size)) {
-            vm_unmap_locked(res, size, true);
+            vm_release_subrange_locked((uint8_t *)res, size, true);
             errno = ENOTSUP;
             return NULL;
         }
@@ -2470,6 +2518,18 @@ static DWORD vm_reset_undo(uint8_t *a, size_t size)
     return 0;
 }
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
+static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
+{
+    if (!(prot & 0x100u /* PAGE_GUARD */) || !len || !tt_thread_has_teb()) return;
+    tt_thread *t = tt_current();
+    if (!t || !t->teb) return;
+    uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+    uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+    uintptr_t lim = *(uintptr_t *)(t->teb + TEB_StackLimit);
+    uintptr_t end = a + len;
+    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim)
+        *(uintptr_t *)(t->teb + TEB_StackLimit) = end;
+}
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
     vm_change changed_;   /* (when it returns) */
@@ -2600,9 +2660,12 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             auto slice_prot = [&](region_node *rn, bool *cow_ro) -> DWORD {
                 bool dirty = (rn->r.flags & 64) != 0;
                 DWORD sp = prot;
-                /* a private reservation's caching comes from its reserve: PAGE_NOCACHE / PAGE_WRITECOMBINE on a commit
-                 * into one reserved without them is dropped (Win11 26100 VirtualQuery shows the plain access) */
-                if (rn->r.type == MEM_PRIVATE && !(rn->r.alloc_prot & 0x600)) sp &= ~0x600u;
+                /* a private or mapped region's caching comes from its allocation: PAGE_NOCACHE / PAGE_WRITECOMBINE
+                 * are sticky on Win11 26100 (caller changes to them are ignored except PAGE_NOACCESS). */
+                if (rn->r.type == MEM_PRIVATE || rn->r.type == 0x40000 /* MEM_MAPPED */) {
+                    if ((sp & 0xFF) == 0x01) sp &= ~0x600u;
+                    else sp = (sp & ~0x600u) | (rn->r.alloc_prot & 0x600u);
+                }
                 if (rn->r.type == 0x40000 && dirty) {
                     if ((sp & 0xFF) == 0x08) sp = (sp & ~0xFFu) | 0x04u;
                     else if ((sp & 0xFF) == 0x80) sp = (sp & ~0xFFu) | 0x40u;
@@ -2614,6 +2677,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
                 res = a;
                 if (k >= 0) rview_commit(k, a, size);
                 region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
+                maybe_shrink_stack_limit((uintptr_t)a, size, prot);
             }
         }
     } else {
@@ -2828,20 +2892,25 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                 vm_release_subrange_locked(ab, total, true);
                 wb_base = ab; wb_size = total;
             } else {
-                /* Partial MEM_RELEASE is only valid on placeholders; ordinary allocations return STATUS_UNABLE_TO_FREE_VM */
-                if (!(n->r.flags & 4)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
+                /* Win11 NtFreeVirtualMemory(MEM_RELEASE, size != 0) splits a MEM_PRIVATE allocation (or placeholder)
+                 * by releasing [a_pg, end) and re-anchoring any surviving tail regions at alloc_base = end.
+                 * AWE (MEM_PHYSICAL, flags & 2) does not support partial release. */
+                if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
                 uint8_t *end = a_pg + sz;
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
                     uint8_t *kb = k->r.base, *ke = kb + k->r.size;
-                    if (ke <= a_pg || kb >= end) { k = nxt; continue; }
+                    if (ke <= a_pg) { k = nxt; continue; }
+                    if (kb >= end) { rput(k->r.alloc_base, end); k = nxt; continue; }
                     region r = k->r;
                     region_erase(k);
-                    if (kb < a_pg) region_insert((region){ kb, kb, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags });
-                    if (ke > end) region_insert((region){ end, end, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+                    if (kb < a_pg) region_insert((region){ kb, ab, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+                    if (ke > end) region_insert((region){ end, end, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
                     k = nxt;
                 }
                 vm_release_subrange_locked(a_pg, sz, true);
+                extern void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size);
+                tt_write_watch_on_partial_release(ab, a_pg, sz);
                 wb_base = a_pg; wb_size = sz;
             }
         }
@@ -2862,8 +2931,12 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         if (!range_in_allocation(n, a, size, false)) {
             bool hits_other = false;
             uint8_t *end = a + size;
-            for (region_node *k = region_next(n); k && k->r.base < end; k = region_next(k))
+            uint8_t *cur = n->r.base + n->r.size;
+            for (region_node *k = region_next(n); k && k->r.base < end; k = region_next(k)) {
+                if (k->r.base > cur) break;   /* unallocated hole -> STATUS_UNABLE_TO_FREE_VM */
                 if (k->r.alloc_base != n->r.alloc_base) { hits_other = true; break; }
+                cur = k->r.base + k->r.size;
+            }
             mem_lock_leave();
             return hits_other ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC000001A;
         }
@@ -4030,6 +4103,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     auto slice_prot = [&](region_node *rn, bool *cow_ro_out) -> DWORD {
         bool dirty = (rn->r.flags & 64) != 0;
         DWORD sp = prot;
+        if (rn->r.type == MEM_PRIVATE || rn->r.type == 0x40000 /* MEM_MAPPED */) {
+            if ((sp & 0xFF) == 0x01) sp &= ~0x600u;
+            else sp = (sp & ~0x600u) | (rn->r.alloc_prot & 0x600u);
+        }
         if (rn->r.type == MEM_IMAGE && !dirty) {
             if ((sp & 0xFF) == 0x04) sp = (sp & ~0xFFu) | 0x08u;
             else if ((sp & 0xFF) == 0x40) sp = (sp & ~0xFFu) | 0x80u;
@@ -4059,6 +4136,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
+    if (rtype == MEM_PRIVATE) {
+        maybe_shrink_stack_limit((uintptr_t)a, len, prot);
+        extern void tt_write_watch_on_protect(void *addr, size_t size);
+        tt_write_watch_on_protect(a, len);
+    }
     if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
     if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);

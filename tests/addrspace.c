@@ -140,11 +140,19 @@ static void test_limit(void)
     SetLastError(0xdeadbeef);
     CHECK(VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x20000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     void *b = (void *)(max_addr + 1); SIZE_T n = 0x10000;
+#ifdef _WIN64
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC000000D);   /* Win11 x64: STATUS_INVALID_PARAMETER */
+    b = beyond; n = 0x1000;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC000000D && b == beyond);
+    b = (void *)(max_addr + 1 - 0x10000); n = 0x20000;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC000000D);
+#else
     CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0);   /* STATUS_INVALID_PARAMETER_2 */
     b = beyond; n = 0x1000;
     CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0 && b == beyond);
     b = (void *)(max_addr + 1 - 0x10000); n = 0x20000;
     CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
+#endif
     /* a size no address space holds */
     SetLastError(0xdeadbeef);
     CHECK(VirtualAlloc(NULL, max_addr, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
@@ -178,7 +186,11 @@ static void test_limit(void)
     SetLastError(0xdeadbeef);
     CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     b = beyond; n = 0;
+#ifdef _WIN64
+    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000000D && b == beyond);   /* Win11 x64: STATUS_INVALID_PARAMETER */
+#else
     CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && b == beyond);   /* STATUS_INVALID_PARAMETER_3 */
+#endif
     CloseHandle(sec);
 
     /* VirtualQuery: the no-access zone is a reserved region, beyond it there is no address to ask about.

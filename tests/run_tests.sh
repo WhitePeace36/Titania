@@ -2963,6 +2963,7 @@ else
 fi
 run "wave_1322_vbscript_conformance (Wave 1322: vbscript Win11 26100 conformance closure — 349 -> 0 Win11 BUGs)" "WAVE_1322 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1322_vbscript_conformance.exe
 run "wave_1331_msi_closure_conformance (Wave 1331: Complete Win11 26100 msi 298->0 BUGs 11/11 ok closure + Spooler STOP + FCI multi-cab splitting)" "WAVE_1331_MSI_CLOSURE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1331_msi_closure_conformance.exe
+run "wave_1330_vm_heap_conformance (Wave 1330: Win11 10.0.26100 ntdll:virtual/kernel32:virtual 0-BUG closure + kernel32:heap 61->1 closure + W1326-PRE)" "WAVE_1330_VM_HEAP_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1330_vm_heap_conformance.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -157,11 +157,14 @@ static void test_private_multiseg_and_heap32(void)
     CHECK(h != NULL, "HeapCreate private multi-segment");
     if (!h) return;
 
-    /* Allocate 6 x 512 KiB blocks to force multiple xseg segments, then free middle ones to test walk_seg invalidation */
+    /* Allocate 6 large sub-threshold blocks (<= VirtualMemoryThreshold: 508 KiB i386 / 1016 KiB x64)
+     * to force multiple xseg segments, then free middle ones to test walk_seg invalidation */
+    const SIZE_T blk_sz = sizeof(void *) == 8 ? 512 * 1024 : 384 * 1024;
+    const SIZE_T grow_sz = sizeof(void *) == 8 ? 768 * 1024 : 448 * 1024;
     void *segs[6] = { 0 };
     for (int i = 0; i < 6; i++) {
-        segs[i] = HeapAlloc(h, 0, 512 * 1024);
-        CHECK(segs[i] != NULL, "private HeapAlloc 512 KiB");
+        segs[i] = HeapAlloc(h, 0, blk_sz);
+        CHECK(segs[i] != NULL, "private HeapAlloc multi-segment block");
     }
 
     /* First walk to populate walk_seg cache, then free segments 2 & 3 so an empty xseg is unlinked */
@@ -172,8 +175,8 @@ static void test_private_multiseg_and_heap32(void)
     HeapFree(h, 0, segs[3]); segs[3] = NULL;
 
     /* Full walk after unlink + another alloc (xh_grow) */
-    segs[2] = HeapAlloc(h, 0, 768 * 1024);
-    CHECK(segs[2] != NULL, "private HeapAlloc 768 KiB after unlink");
+    segs[2] = HeapAlloc(h, 0, grow_sz);
+    CHECK(segs[2] != NULL, "private HeapAlloc grow block after unlink");
 
     int regions = 0, busy_found = 0;
     BYTE cur_reg = 0;
