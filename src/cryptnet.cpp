@@ -783,14 +783,14 @@ const CERT_CONTEXT *resolve_issuer_cert(const CERT_CONTEXT *cert, DWORD idx, DWO
 
 uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
-uint64_t asn1_time_to_ft(const ASN1_GENERALIZEDTIME *gt)
+uint64_t asn1_time_to_ft(const ASN1_TIME *t)
 {
-    if (!gt) return 0;
+    if (!t) return 0;
     struct tm tm{};
-    if (ASN1_TIME_to_tm(gt, &tm) != 1) return 0;
-    time_t sec = timegm(&tm);
-    if (sec < 0) return 0;
-    return ((uint64_t)sec + 11644473600ull) * 10000000ull;
+    if (ASN1_TIME_to_tm(t, &tm) != 1) return 0;
+    int64_t days = tt_days_from_civil((int64_t)tm.tm_year + 1900LL, tm.tm_mon + 1, tm.tm_mday);
+    int64_t sec = days * 86400LL + (int64_t)tm.tm_hour * 3600LL + (int64_t)tm.tm_min * 60LL + (int64_t)tm.tm_sec;
+    return tt_unix_sec_to_ft100(sec);
 }
 
 bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DWORD timeout_ms, std::vector<BYTE> &out)
@@ -804,7 +804,8 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
     r.headers.push_back({ "Content-Type", "application/ocsp-request" });
     r.headers.push_back({ "Accept", "application/ocsp-response" });
     r.upload_total = req_der.size();
-    long t = timeout_ms ? (long)timeout_ms : (long)DEFAULT_TIMEOUT_MS;
+    DWORD eff = timeout_ms ? timeout_ms : DEFAULT_TIMEOUT_MS;
+    long t = eff > (DWORD)INT_MAX ? (long)INT_MAX : (long)eff;
     r.connect_ms = r.recv_ms = r.total_ms = t;
     if (!tt_http_start(&r)) return false;
     if (!tt_http_write(&r, req_der.data(), req_der.size()) || !tt_http_wait_headers(&r)) {
@@ -832,8 +833,9 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
 /* Verify DER OCSPResponse for cid under issuer (allows CA-signed and delegated OCSPSigning responders):
  *   1 = revoked (at or before `when`), 0 = good & fresh at `crl_now`, -2 = verified but stale, -1 = invalid/unknown */
 int verify_ocsp_resp(const std::vector<BYTE> &resp_der, OCSP_CERTID *cid, X509 *x_issuer,
-                     uint64_t when, uint64_t crl_now, DWORD *reason_out)
+                     uint64_t when, uint64_t crl_now, DWORD *reason_out, bool *cacheable_out = nullptr)
 {
+    if (cacheable_out) *cacheable_out = false;
     if (resp_der.empty() || !cid || !x_issuer) return -1;
     const unsigned char *p = resp_der.data();
     OCSP_RESPONSE *resp = d2i_OCSP_RESPONSE(nullptr, &p, (long)resp_der.size());
@@ -846,23 +848,37 @@ int verify_ocsp_resp(const std::vector<BYTE> &resp_der, OCSP_CERTID *cid, X509 *
             STACK_OF(X509) *untrusted = sk_X509_new_null();
             if (st && untrusted) {
                 X509_STORE_add_cert(st, x_issuer);
-                /* PARTIAL_CHAIN lets an intermediate issuer anchor verification; time is checked on the OCSP response itself */
+                /* PARTIAL_CHAIN lets an intermediate issuer anchor verification; responder & response times checked below */
                 X509_STORE_set_flags(st, X509_V_FLAG_PARTIAL_CHAIN | X509_V_FLAG_NO_CHECK_TIME);
                 sk_X509_push(untrusted, x_issuer);
                 if (OCSP_basic_verify(bs, untrusted, st, 0) > 0) {
+                    X509 *signer = nullptr;
+                    bool signer_ok = true;
+                    if (OCSP_resp_get0_signer(bs, &signer, untrusted) == 1 && signer && X509_cmp(signer, x_issuer) != 0) {
+                        uint64_t nb = asn1_time_to_ft(X509_get0_notBefore(signer));
+                        uint64_t na = asn1_time_to_ft(X509_get0_notAfter(signer));
+                        if (!nb || !na || crl_now < nb || crl_now > na) signer_ok = false;
+                    }
                     int status = V_OCSP_CERTSTATUS_UNKNOWN, reason = -1;
                     ASN1_GENERALIZEDTIME *revtime = nullptr, *thisupd = nullptr, *nextupd = nullptr;
-                    if (OCSP_resp_find_status(bs, cid, &status, &reason, &revtime, &thisupd, &nextupd) == 1) {
+                    if (signer_ok && OCSP_resp_find_status(bs, cid, &status, &reason, &revtime, &thisupd, &nextupd) == 1) {
                         uint64_t rev_ft = asn1_time_to_ft(revtime);
                         uint64_t this_ft = asn1_time_to_ft(thisupd);
                         uint64_t next_ft = asn1_time_to_ft(nextupd);
-                        if (status == V_OCSP_CERTSTATUS_REVOKED && (!rev_ft || rev_ft <= when)) {
-                            if (reason_out) *reason_out = reason >= 0 ? (DWORD)reason : 0;
-                            ret = 1;
-                        } else if ((this_ft && crl_now + 3000000000ull < this_ft) || (next_ft && crl_now > next_ft)) {
-                            ret = -2;
-                        } else if (status == V_OCSP_CERTSTATUS_GOOD || status == V_OCSP_CERTSTATUS_REVOKED) {
-                            ret = 0;
+                        constexpr uint64_t SKEW = 3000000000ull; /* 5 minutes */
+                        if (this_ft && (!nextupd || next_ft) &&
+                            (status != V_OCSP_CERTSTATUS_REVOKED || !revtime || rev_ft)) {
+                            if (status == V_OCSP_CERTSTATUS_REVOKED && (!rev_ft || rev_ft <= when)) {
+                                if (reason_out) *reason_out = reason >= 0 ? (DWORD)reason : 0;
+                                if (cacheable_out) *cacheable_out = (nextupd != nullptr);
+                                ret = 1;
+                            } else if (crl_now + SKEW < this_ft ||
+                                       (nextupd ? (crl_now > next_ft) : (crl_now > this_ft + SKEW))) {
+                                ret = -2;
+                            } else if (status == V_OCSP_CERTSTATUS_GOOD || status == V_OCSP_CERTSTATUS_REVOKED) {
+                                if (cacheable_out) *cacheable_out = (nextupd != nullptr);
+                                ret = 0;
+                            }
                         }
                     }
                 }
@@ -877,10 +893,12 @@ int verify_ocsp_resp(const std::vector<BYTE> &resp_der, OCSP_CERTID *cid, X509 *
 }
 
 int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
-                        uint64_t when, uint64_t crl_now, bool cache_only, DWORD timeout_ms, DWORD *reason_out)
+                        uint64_t when, uint64_t crl_now, bool cache_only, uint64_t deadline, DWORD *reason_out)
 {
-    if (!cert || !issuer || !cert->pbCertEncoded || !cert->cbCertEncoded ||
-        !issuer->pbCertEncoded || !issuer->cbCertEncoded)
+    if (!cert || !issuer || !cert->pbCertEncoded || !cert->cbCertEncoded || cert->cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !tt_mem_readable(cert->pbCertEncoded, cert->cbCertEncoded) ||
+        !issuer->pbCertEncoded || !issuer->cbCertEncoded || issuer->cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !tt_mem_readable(issuer->pbCertEncoded, issuer->cbCertEncoded))
         return -1;
     UrlCollection col;
     collect_cert_aia(cert, NID_ad_OCSP, col);
@@ -894,8 +912,10 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
 
     OCSP_CERTID *cid = OCSP_cert_to_id(EVP_sha1(), xc, xi);
     OCSP_REQUEST *req = cid ? OCSP_REQUEST_new() : nullptr;
+    OCSP_CERTID *cid_dup = req ? OCSP_CERTID_dup(cid) : nullptr;
     std::vector<BYTE> req_der;
-    if (req && OCSP_request_add0_id(req, OCSP_CERTID_dup(cid))) {
+    if (req && cid_dup && OCSP_request_add0_id(req, cid_dup)) {
+        cid_dup = nullptr;
         int len = i2d_OCSP_REQUEST(req, nullptr);
         if (len > 0) {
             req_der.resize((size_t)len);
@@ -903,6 +923,7 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
             i2d_OCSP_REQUEST(req, &outp);
         }
     }
+    OCSP_CERTID_free(cid_dup);
     OCSP_REQUEST_free(req);
     X509_free(xc);
     if (req_der.empty()) { OCSP_CERTID_free(cid); X509_free(xi); return -1; }
@@ -913,7 +934,6 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
     std::string req_hex; req_hex.reserve(64);
     for (unsigned i = 0; i < 32; i++) { req_hex += hx[rh[i] >> 4]; req_hex += hx[rh[i] & 0xF]; }
 
-    uint64_t deadline = mono_ms() + (timeout_ms ? timeout_ms : DEFAULT_TIMEOUT_MS);
     bool saw_stale = false;
     int verdict = -1;
     for (const auto &wu : col.urls) {
@@ -927,13 +947,20 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
             if (r >= 0) { verdict = r; break; }
             if (r == -2) saw_stale = true;
         }
-        if (cache_only) continue;
+        if (cache_only || is_cancelled()) continue;
         uint64_t now = mono_ms();
         if (now >= deadline) break;
+        uint64_t rem = deadline - now;
+        DWORD rem_ms = rem > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)rem;
         resp_der.clear();
-        if (post_http_ocsp(url, req_der, (DWORD)(deadline - now), resp_der)) {
-            int r = verify_ocsp_resp(resp_der, cid, xi, when, crl_now, reason_out);
-            if (r >= 0) { cache_write(ckey, resp_der); verdict = r; break; }
+        if (post_http_ocsp(url, req_der, rem_ms, resp_der)) {
+            bool cacheable = false;
+            int r = verify_ocsp_resp(resp_der, cid, xi, when, crl_now, reason_out, &cacheable);
+            if (r >= 0) {
+                if (cacheable) cache_write(ckey, resp_der);
+                verdict = r;
+                break;
+            }
             if (r == -2) saw_stale = true;
         }
     }
@@ -1394,20 +1421,26 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
             check_store(crl_store);
             for (DWORD s = 0; s < cCertStore && verdict < 0; s++) check_store(rgCertStore[s]);
         }
+        /* 2 & 3. Share one retrieval deadline across OCSP and CDP CRL fallback */
+        uint64_t rev_deadline = mono_ms() + (uint64_t)(timeout ? timeout : DEFAULT_TIMEOUT_MS);
         /* 2. Check OCSP via AIA OCSP URLs if not yet determined */
         if (verdict < 0 && issuer) {
             bool cache_only = (dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) != 0;
-            int r = check_cert_via_ocsp(cert, issuer, when, crl_now, cache_only, timeout, &reason);
+            int r = check_cert_via_ocsp(cert, issuer, when, crl_now, cache_only, rev_deadline, &reason);
             if (r == -2) saw_stale_crl = true;
             else if (r >= 0) verdict = r;
         }
         /* 3. Check CRLs via CDP URLs if not yet determined */
         if (verdict < 0 && issuer) {
-            DWORD rflags = (dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0;
+            uint64_t now = mono_ms();
+            DWORD rflags = ((dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) || now >= rev_deadline)
+                           ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0;
+            uint64_t rem = now < rev_deadline ? (rev_deadline - now) : 1;
+            DWORD rem_ms = rem > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)rem;
             FT ft_when = ft_of(crl_now);
             void *fetched = nullptr;
             if (tt_CryptGetTimeValidObject((const char *)3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */, (void *)cert, issuer,
-                                           &ft_when, rflags, timeout, &fetched, nullptr, nullptr) && fetched) {
+                                           &ft_when, rflags, rem_ms, &fetched, nullptr, nullptr) && fetched) {
                 int r = check_cert_against_crl(cert, (const CRL_CONTEXT *)fetched, issuer, when, crl_now, &reason);
                 if (r == -2) saw_stale_crl = true;
                 else if (r >= 0) verdict = r;

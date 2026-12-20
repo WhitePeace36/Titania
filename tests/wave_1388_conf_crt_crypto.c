@@ -159,21 +159,24 @@ static BOOL encode_obj(const char *lpszType, const void *pvStruct, BYTE **out, D
     return TRUE;
 }
 
-static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
-                                const BYTE *issuer_name, DWORD issuer_name_len,
-                                const char *subject_str, BYTE serial_byte,
-                                PCERT_PUBLIC_KEY_INFO subject_spki,
-                                BOOL is_ca,
-                                const wchar_t *ocsp_url,
-                                const wchar_t *ca_issuers_url)
+static PCCERT_CONTEXT make_cert_ex(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
+                                   const BYTE *issuer_name, DWORD issuer_name_len,
+                                   const char *subject_str, BYTE serial_byte,
+                                   PCERT_PUBLIC_KEY_INFO subject_spki,
+                                   BOOL is_ca,
+                                   const char *eku_oid,
+                                   const SYSTEMTIME *not_before_opt,
+                                   const SYSTEMTIME *not_after_opt,
+                                   const wchar_t *ocsp_url,
+                                   const wchar_t *ca_issuers_url)
 {
     DWORD subj_len = 0;
     BYTE *subj_der = encode_name(subject_str, &subj_len);
     if (!subj_der) return NULL;
 
-    CERT_EXTENSION exts[2];
+    CERT_EXTENSION exts[3];
     DWORD cExt = 0;
-    BYTE *bc_der = NULL, *aia_der = NULL;
+    BYTE *bc_der = NULL, *eku_der = NULL, *aia_der = NULL;
 
     if (is_ca) {
         CERT_BASIC_CONSTRAINTS2_INFO bc = { TRUE, FALSE, 0 };
@@ -183,6 +186,19 @@ static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
             exts[cExt].fCritical = TRUE;
             exts[cExt].Value.cbData = bc_len;
             exts[cExt].Value.pbData = bc_der;
+            cExt++;
+        }
+    }
+
+    if (eku_oid) {
+        LPSTR oids[1] = { (LPSTR)eku_oid };
+        CERT_ENHKEY_USAGE eku = { 1, oids };
+        DWORD eku_len = 0;
+        if (encode_obj(szOID_ENHANCED_KEY_USAGE, &eku, &eku_der, &eku_len)) {
+            exts[cExt].pszObjId = (LPSTR)szOID_ENHANCED_KEY_USAGE;
+            exts[cExt].fCritical = FALSE;
+            exts[cExt].Value.cbData = eku_len;
+            exts[cExt].Value.pbData = eku_der;
             cExt++;
         }
     }
@@ -215,9 +231,12 @@ static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
 
     SYSTEMTIME st_now, st_before, st_after;
     GetSystemTime(&st_now);
-    st_before = st_now; st_before.wYear -= 1;
-    st_after = st_now; st_after.wYear += 5;
+    st_before = not_before_opt ? *not_before_opt : st_now;
+    if (!not_before_opt) st_before.wYear -= 1;
+    st_after = not_after_opt ? *not_after_opt : st_now;
+    if (!not_after_opt) st_after.wYear += 5;
 
+    static BYTE asn_null[2] = { 0x05, 0x00 };
     BYTE serial[4] = { serial_byte, 0x38, 0x13, 0x01 };
     CERT_INFO ci;
     memset(&ci, 0, sizeof(ci));
@@ -225,6 +244,8 @@ static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
     ci.SerialNumber.cbData = sizeof(serial);
     ci.SerialNumber.pbData = serial;
     ci.SignatureAlgorithm.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
+    ci.SignatureAlgorithm.Parameters.cbData = sizeof(asn_null);
+    ci.SignatureAlgorithm.Parameters.pbData = asn_null;
     ci.Issuer.cbData = issuer_name ? issuer_name_len : subj_len;
     ci.Issuer.pbData = (BYTE *)(issuer_name ? issuer_name : subj_der);
     SystemTimeToFileTime(&st_before, &ci.NotBefore);
@@ -252,8 +273,21 @@ static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
     }
     free(subj_der);
     free(bc_der);
+    free(eku_der);
     free(aia_der);
     return cc;
+}
+
+static PCCERT_CONTEXT make_cert(HCRYPTPROV hIssuerProv, DWORD dwIssuerKeySpec,
+                                const BYTE *issuer_name, DWORD issuer_name_len,
+                                const char *subject_str, BYTE serial_byte,
+                                PCERT_PUBLIC_KEY_INFO subject_spki,
+                                BOOL is_ca,
+                                const wchar_t *ocsp_url,
+                                const wchar_t *ca_issuers_url)
+{
+    return make_cert_ex(hIssuerProv, dwIssuerKeySpec, issuer_name, issuer_name_len, subject_str,
+                        serial_byte, subject_spki, is_ca, NULL, NULL, NULL, ocsp_url, ca_issuers_url);
 }
 
 static PCERT_PUBLIC_KEY_INFO export_spki(HCRYPTPROV hProv, DWORD dwKeySpec)
@@ -283,10 +317,12 @@ static BOOL sha1_hash(const BYTE *data, DWORD len, BYTE out[20])
     return ok;
 }
 
-static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
-                                 PCCERT_CONTEXT pIssuer, PCCERT_CONTEXT pLeaf,
-                                 DWORD dwCertStatus, DWORD dwCrlReason,
-                                 DWORD *out_len)
+static BYTE *build_ocsp_response_ex(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
+                                    PCCERT_CONTEXT pSignerCert,
+                                    PCCERT_CONTEXT pIssuer, PCCERT_CONTEXT pLeaf,
+                                    DWORD dwCertStatus, DWORD dwCrlReason,
+                                    const SYSTEMTIME *this_opt, const SYSTEMTIME *next_opt, BOOL omit_next,
+                                    DWORD *out_len)
 {
     BYTE name_hash[20], key_hash[20];
     if (!sha1_hash(pIssuer->pCertInfo->Subject.pbData, pIssuer->pCertInfo->Subject.cbData, name_hash)) return NULL;
@@ -295,8 +331,10 @@ static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
 
     SYSTEMTIME st_now, st_this, st_next, st_rev;
     GetSystemTime(&st_now);
-    st_this = st_now; st_this.wYear -= 1;
-    st_next = st_now; st_next.wYear += 1;
+    st_this = this_opt ? *this_opt : st_now;
+    if (!this_opt) st_this.wYear -= 1;
+    st_next = next_opt ? *next_opt : st_now;
+    if (!next_opt) st_next.wYear += 1;
     st_rev  = st_now; st_rev.wYear  -= 1;
 
     OCSP_BASIC_REVOKED_INFO rev_info;
@@ -315,13 +353,13 @@ static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
     entry.dwCertStatus = dwCertStatus; /* 0 = GOOD, 1 = REVOKED, 2 = UNKNOWN */
     if (dwCertStatus == OCSP_BASIC_REVOKED_CERT_STATUS) entry.pRevokedInfo = &rev_info;
     SystemTimeToFileTime(&st_this, &entry.ThisUpdate);
-    SystemTimeToFileTime(&st_next, &entry.NextUpdate);
+    if (!omit_next) SystemTimeToFileTime(&st_next, &entry.NextUpdate);
 
     OCSP_BASIC_RESPONSE_INFO basic;
     memset(&basic, 0, sizeof(basic));
     basic.dwVersion = 0;
     basic.dwResponderIdChoice = OCSP_BASIC_BY_NAME_RESPONDER_ID;
-    basic.ByNameResponderId = pIssuer->pCertInfo->Subject;
+    basic.ByNameResponderId = pSignerCert->pCertInfo->Subject;
     SystemTimeToFileTime(&st_this, &basic.ProducedAt);
     basic.cResponseEntry = 1;
     basic.rgResponseEntry = &entry;
@@ -352,7 +390,7 @@ static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
     }
     if (!signed_ok) { free(tbs_der); free(sig); return NULL; }
 
-    CERT_BLOB issuer_blob = { pIssuer->cbCertEncoded, pIssuer->pbCertEncoded };
+    CERT_BLOB signer_blob = { pSignerCert->cbCertEncoded, pSignerCert->pbCertEncoded };
     OCSP_BASIC_SIGNED_RESPONSE_INFO bsigned;
     memset(&bsigned, 0, sizeof(bsigned));
     bsigned.ToBeSigned.cbData = tbs_len;
@@ -361,7 +399,7 @@ static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
     bsigned.SignatureInfo.Signature.cbData = sig_len;
     bsigned.SignatureInfo.Signature.pbData = sig;
     bsigned.SignatureInfo.cCertEncoded = 1;
-    bsigned.SignatureInfo.rgCertEncoded = &issuer_blob;
+    bsigned.SignatureInfo.rgCertEncoded = &signer_blob;
 
     BYTE *bs_der = NULL;
     DWORD bs_len = 0;
@@ -381,6 +419,15 @@ static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
     return resp_der;
 }
 
+static BYTE *build_ocsp_response(HCRYPTPROV hSignerProv, DWORD dwSignerKeySpec,
+                                 PCCERT_CONTEXT pIssuer, PCCERT_CONTEXT pLeaf,
+                                 DWORD dwCertStatus, DWORD dwCrlReason,
+                                 DWORD *out_len)
+{
+    return build_ocsp_response_ex(hSignerProv, dwSignerKeySpec, pIssuer, pIssuer, pLeaf,
+                                  dwCertStatus, dwCrlReason, NULL, NULL, FALSE, out_len);
+}
+
 typedef struct {
     const char *path;
     const BYTE *body;
@@ -392,8 +439,8 @@ typedef struct {
 typedef struct {
     SOCKET listen_sock;
     volatile LONG stop;
-    volatile LONG hits[8];
-    HttpRoute routes[8];
+    volatile LONG hits[16];
+    HttpRoute routes[16];
     int nroutes;
 } MiniServer;
 
@@ -536,14 +583,40 @@ static void test_ocsp_and_aia(void)
     CHECK(ccRoot && ccInter, "make CA certs failed");
 
     wchar_t u_good[128], u_rev[128], u_forged[128], u_err[128];
+    wchar_t u_nonext_fresh[128], u_nonext_stale[128], u_deleg_ok[128], u_deleg_exp[128], u_post2038[128];
     wchar_t u_der[128], u_pem[128], u_p7c[128];
     swprintf(u_good, 128, L"http://127.0.0.1:%u/ocsp-good", port);
     swprintf(u_rev, 128, L"http://127.0.0.1:%u/ocsp-rev", port);
     swprintf(u_forged, 128, L"http://127.0.0.1:%u/ocsp-forged", port);
     swprintf(u_err, 128, L"http://127.0.0.1:%u/ocsp-500", port);
+    swprintf(u_nonext_fresh, 128, L"http://127.0.0.1:%u/ocsp-nonext-fresh", port);
+    swprintf(u_nonext_stale, 128, L"http://127.0.0.1:%u/ocsp-nonext-stale", port);
+    swprintf(u_deleg_ok, 128, L"http://127.0.0.1:%u/ocsp-deleg-ok", port);
+    swprintf(u_deleg_exp, 128, L"http://127.0.0.1:%u/ocsp-deleg-exp", port);
+    swprintf(u_post2038, 128, L"http://127.0.0.1:%u/ocsp-post2038", port);
     swprintf(u_der, 128, L"http://127.0.0.1:%u/inter.cer", port);
     swprintf(u_pem, 128, L"http://127.0.0.1:%u/inter.pem", port);
     swprintf(u_p7c, 128, L"http://127.0.0.1:%u/inter.p7c", port);
+
+    /* Delegated OCSP responder certs (one valid, one expired) signed by Inter CA */
+    HCRYPTPROV hDelegProv = 0; HCRYPTKEY kDeleg = 0;
+    CHECK(CryptAcquireContextA(&hDelegProv, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT), "acquire deleg");
+    CHECK(CryptGenKey(hDelegProv, AT_SIGNATURE, (2048u << 16), &kDeleg), "gen deleg key");
+    PCERT_PUBLIC_KEY_INFO spkiDeleg = export_spki(hDelegProv, AT_SIGNATURE);
+    SYSTEMTIME st_now_g, st_past_nb, st_past_na, st_2045;
+    GetSystemTime(&st_now_g);
+    st_past_nb = st_now_g; st_past_nb.wYear = 2020;
+    st_past_na = st_now_g; st_past_na.wYear = 2021;
+    st_2045 = st_now_g; st_2045.wYear = 2045;
+    PCCERT_CONTEXT ccDelegOk = make_cert_ex(hInterProv, AT_SIGNATURE,
+                                            ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                            "CN=Wave1388 Delegated OCSP OK", 0x41, spkiDeleg, FALSE,
+                                            szOID_PKIX_KP_OCSP_SIGNING, NULL, NULL, NULL, NULL);
+    PCCERT_CONTEXT ccDelegExp = make_cert_ex(hInterProv, AT_SIGNATURE,
+                                             ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                             "CN=Wave1388 Delegated OCSP Expired", 0x42, spkiDeleg, FALSE,
+                                             szOID_PKIX_KP_OCSP_SIGNING, &st_past_nb, &st_past_na, NULL, NULL);
+    CHECK(ccDelegOk && ccDelegExp, "make delegated OCSP responder certs failed");
 
     /* Leaf certs for OCSP (issued by Inter CA — tests PARTIAL_CHAIN intermediate issuer!) */
     PCCERT_CONTEXT leafGood = make_cert(hInterProv, AT_SIGNATURE,
@@ -558,7 +631,23 @@ static void test_ocsp_and_aia(void)
     PCCERT_CONTEXT leafErr = make_cert(hInterProv, AT_SIGNATURE,
                                        ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
                                        "CN=err.wave1388.test", 0x14, spkiLeaf, FALSE, u_err, NULL);
-    CHECK(leafGood && leafRev && leafForged && leafErr, "make OCSP leaf certs failed");
+    PCCERT_CONTEXT leafNoNextFresh = make_cert(hInterProv, AT_SIGNATURE,
+                                               ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                               "CN=nonext-fresh.wave1388.test", 0x15, spkiLeaf, FALSE, u_nonext_fresh, NULL);
+    PCCERT_CONTEXT leafNoNextStale = make_cert(hInterProv, AT_SIGNATURE,
+                                               ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                               "CN=nonext-stale.wave1388.test", 0x16, spkiLeaf, FALSE, u_nonext_stale, NULL);
+    PCCERT_CONTEXT leafDelegOk = make_cert(hInterProv, AT_SIGNATURE,
+                                           ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                           "CN=deleg-ok.wave1388.test", 0x17, spkiLeaf, FALSE, u_deleg_ok, NULL);
+    PCCERT_CONTEXT leafDelegExp = make_cert(hInterProv, AT_SIGNATURE,
+                                            ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                            "CN=deleg-exp.wave1388.test", 0x18, spkiLeaf, FALSE, u_deleg_exp, NULL);
+    PCCERT_CONTEXT leafPost2038 = make_cert(hInterProv, AT_SIGNATURE,
+                                            ccInter->pCertInfo->Subject.pbData, ccInter->pCertInfo->Subject.cbData,
+                                            "CN=post2038.wave1388.test", 0x19, spkiLeaf, FALSE, u_post2038, NULL);
+    CHECK(leafGood && leafRev && leafForged && leafErr &&
+          leafNoNextFresh && leafNoNextStale && leafDelegOk && leafDelegExp && leafPost2038, "make OCSP leaf certs failed");
 
     /* Leaf certs for AIA caIssuers (DER, PEM, PKCS#7) */
     PCCERT_CONTEXT leafAiaDer = make_cert(hInterProv, AT_SIGNATURE,
@@ -573,13 +662,25 @@ static void test_ocsp_and_aia(void)
     CHECK(leafAiaDer && leafAiaPem && leafAiaP7c, "make AIA leaf certs failed");
 
     DWORD respGoodLen = 0, respRevLen = 0, respForgedLen = 0;
+    DWORD respNoNextFreshLen = 0, respNoNextStaleLen = 0, respDelegOkLen = 0, respDelegExpLen = 0, respPost2038Len = 0;
     BYTE *respGood = build_ocsp_response(hInterProv, AT_SIGNATURE, ccInter, leafGood,
                                          OCSP_BASIC_GOOD_CERT_STATUS, 0, &respGoodLen);
     BYTE *respRev = build_ocsp_response(hInterProv, AT_SIGNATURE, ccInter, leafRev,
                                         OCSP_BASIC_REVOKED_CERT_STATUS, CRL_REASON_KEY_COMPROMISE, &respRevLen);
     BYTE *respForged = build_ocsp_response(hAttackerProv, AT_SIGNATURE, ccInter, leafForged,
                                            OCSP_BASIC_GOOD_CERT_STATUS, 0, &respForgedLen);
-    CHECK(respGood && respRev && respForged, "build_ocsp_response failed");
+    BYTE *respNoNextFresh = build_ocsp_response_ex(hInterProv, AT_SIGNATURE, ccInter, ccInter, leafNoNextFresh,
+                                                   OCSP_BASIC_GOOD_CERT_STATUS, 0, &st_now_g, NULL, TRUE, &respNoNextFreshLen);
+    BYTE *respNoNextStale = build_ocsp_response_ex(hInterProv, AT_SIGNATURE, ccInter, ccInter, leafNoNextStale,
+                                                   OCSP_BASIC_GOOD_CERT_STATUS, 0, &st_past_na, NULL, TRUE, &respNoNextStaleLen);
+    BYTE *respDelegOk = build_ocsp_response_ex(hDelegProv, AT_SIGNATURE, ccDelegOk, ccInter, leafDelegOk,
+                                               OCSP_BASIC_GOOD_CERT_STATUS, 0, NULL, NULL, FALSE, &respDelegOkLen);
+    BYTE *respDelegExp = build_ocsp_response_ex(hDelegProv, AT_SIGNATURE, ccDelegExp, ccInter, leafDelegExp,
+                                                OCSP_BASIC_GOOD_CERT_STATUS, 0, NULL, NULL, FALSE, &respDelegExpLen);
+    BYTE *respPost2038 = build_ocsp_response_ex(hInterProv, AT_SIGNATURE, ccInter, ccInter, leafPost2038,
+                                                OCSP_BASIC_GOOD_CERT_STATUS, 0, NULL, &st_2045, FALSE, &respPost2038Len);
+    CHECK(respGood && respRev && respForged && respNoNextFresh && respNoNextStale &&
+          respDelegOk && respDelegExp && respPost2038, "build_ocsp_response failed");
 
     DWORD pemLen = 0, p7cLen = 0;
     BYTE *interPem = make_pem_cert(ccInter, &pemLen);
@@ -589,14 +690,19 @@ static void test_ocsp_and_aia(void)
     MiniServer srv;
     memset(&srv, 0, sizeof(srv));
     srv.listen_sock = ls;
-    srv.nroutes = 7;
-    srv.routes[0] = (HttpRoute){ "/ocsp-good",   respGood,               respGoodLen,            "application/ocsp-response", 200 };
-    srv.routes[1] = (HttpRoute){ "/ocsp-rev",    respRev,                respRevLen,             "application/ocsp-response", 200 };
-    srv.routes[2] = (HttpRoute){ "/ocsp-forged", respForged,             respForgedLen,          "application/ocsp-response", 200 };
-    srv.routes[3] = (HttpRoute){ "/ocsp-500",    NULL,                   0,                      "text/plain",                500 };
-    srv.routes[4] = (HttpRoute){ "/inter.cer",   ccInter->pbCertEncoded, ccInter->cbCertEncoded, "application/pkix-cert",     200 };
-    srv.routes[5] = (HttpRoute){ "/inter.pem",   interPem,               pemLen,                 "application/x-pem-file",    200 };
-    srv.routes[6] = (HttpRoute){ "/inter.p7c",   interP7c,               p7cLen,                 "application/pkcs7-mime",    200 };
+    srv.nroutes = 12;
+    srv.routes[0]  = (HttpRoute){ "/ocsp-good",         respGood,               respGoodLen,            "application/ocsp-response", 200 };
+    srv.routes[1]  = (HttpRoute){ "/ocsp-rev",          respRev,                respRevLen,             "application/ocsp-response", 200 };
+    srv.routes[2]  = (HttpRoute){ "/ocsp-forged",       respForged,             respForgedLen,          "application/ocsp-response", 200 };
+    srv.routes[3]  = (HttpRoute){ "/ocsp-500",          NULL,                   0,                      "text/plain",                500 };
+    srv.routes[4]  = (HttpRoute){ "/inter.cer",         ccInter->pbCertEncoded, ccInter->cbCertEncoded, "application/pkix-cert",     200 };
+    srv.routes[5]  = (HttpRoute){ "/inter.pem",         interPem,               pemLen,                 "application/x-pem-file",    200 };
+    srv.routes[6]  = (HttpRoute){ "/inter.p7c",         interP7c,               p7cLen,                 "application/pkcs7-mime",    200 };
+    srv.routes[7]  = (HttpRoute){ "/ocsp-nonext-fresh", respNoNextFresh,        respNoNextFreshLen,     "application/ocsp-response", 200 };
+    srv.routes[8]  = (HttpRoute){ "/ocsp-nonext-stale", respNoNextStale,        respNoNextStaleLen,     "application/ocsp-response", 200 };
+    srv.routes[9]  = (HttpRoute){ "/ocsp-deleg-ok",     respDelegOk,            respDelegOkLen,         "application/ocsp-response", 200 };
+    srv.routes[10] = (HttpRoute){ "/ocsp-deleg-exp",    respDelegExp,           respDelegExpLen,        "application/ocsp-response", 200 };
+    srv.routes[11] = (HttpRoute){ "/ocsp-post2038",     respPost2038,           respPost2038Len,        "application/ocsp-response", 200 };
 
     HANDLE hSrv = CreateThread(NULL, 0, mini_server_thread, &srv, 0, NULL);
     CHECK(hSrv != NULL, "CreateThread mini_server failed");
@@ -680,6 +786,50 @@ static void test_ocsp_and_aia(void)
     CHECK(!ok && GetLastError() == (DWORD)CRYPT_E_REVOCATION_OFFLINE && rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE,
           "OCSP 500: ok=%d gle=%#lx err=%#lx", ok, GetLastError(), rs.dwError);
 
+    /* --- 2g. OCSP without nextUpdate: accepted when thisUpdate is fresh, NEVER cached to disk --- */
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ctx = (void *)leafNoNextFresh;
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &rs);
+    CHECK(ok && rs.dwError == 0 && srv.hits[7] == 1,
+          "OCSP no-nextUpdate fresh: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[7]);
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx,
+                              CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION, &rp, &rs);
+    CHECK(!ok && rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE && srv.hits[7] == 1,
+          "OCSP no-nextUpdate must not cache: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[7]);
+
+    /* --- 2h. OCSP without nextUpdate and stale thisUpdate -> rejected as offline --- */
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ctx = (void *)leafNoNextStale;
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &rs);
+    CHECK(!ok && rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE && srv.hits[8] == 1,
+          "OCSP no-nextUpdate stale: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[8]);
+
+    /* --- 2i. Valid delegated OCSP responder accepted; expired delegated responder rejected --- */
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ctx = (void *)leafDelegOk;
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &rs);
+    CHECK(ok && rs.dwError == 0 && srv.hits[9] == 1,
+          "OCSP delegated valid: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[9]);
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ctx = (void *)leafDelegExp;
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &rs);
+    CHECK(!ok && rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE && srv.hits[10] == 1,
+          "OCSP delegated expired rejected: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[10]);
+
+    /* --- 2j. Post-2038 OCSP nextUpdate (year 2045) accepted on both x86_64 and i386 --- */
+    memset(&rs, 0, sizeof(rs));
+    rs.cbSize = sizeof(rs);
+    ctx = (void *)leafPost2038;
+    ok = CertVerifyRevocation(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, &ctx, 0, &rp, &rs);
+    CHECK(ok && rs.dwError == 0 && srv.hits[11] == 1,
+          "OCSP post-2038 nextUpdate: ok=%d err=%#lx hits=%ld", ok, rs.dwError, srv.hits[11]);
+
     /* --- 3. AIA caIssuers retrieval: DER, PEM, PKCS#7 (.p7c) --- */
     /* Use a store containing ONLY Root CA (Intermediate CA must be fetched via AIA!) */
     HCERTSTORE rootOnly = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
@@ -740,6 +890,13 @@ static void test_ocsp_and_aia(void)
     CertFreeCertificateContext(leafAiaP7c);
     CertFreeCertificateContext(leafAiaPem);
     CertFreeCertificateContext(leafAiaDer);
+    CertFreeCertificateContext(leafPost2038);
+    CertFreeCertificateContext(leafDelegExp);
+    CertFreeCertificateContext(leafDelegOk);
+    CertFreeCertificateContext(leafNoNextStale);
+    CertFreeCertificateContext(leafNoNextFresh);
+    CertFreeCertificateContext(ccDelegExp);
+    CertFreeCertificateContext(ccDelegOk);
     CertFreeCertificateContext(leafErr);
     CertFreeCertificateContext(leafForged);
     CertFreeCertificateContext(leafRev);
@@ -749,13 +906,21 @@ static void test_ocsp_and_aia(void)
     free(interPem2);
     free(interP7c);
     free(interPem);
+    free(respPost2038);
+    free(respDelegExp);
+    free(respDelegOk);
+    free(respNoNextStale);
+    free(respNoNextFresh);
     free(respForged);
     free(respRev);
     free(respGood);
+    free(spkiDeleg);
     free(spkiLeaf);
     free(spkiInter);
     free(spkiRoot);
+    CryptDestroyKey(kDeleg);
     CryptDestroyKey(kAtk); CryptDestroyKey(kLeaf); CryptDestroyKey(kInter); CryptDestroyKey(kRoot);
+    CryptReleaseContext(hDelegProv, 0);
     CryptReleaseContext(hAttackerProv, 0);
     CryptReleaseContext(hLeafProv, 0);
     CryptReleaseContext(hInterProv, 0);
