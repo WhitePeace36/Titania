@@ -2158,7 +2158,7 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
 {
     whandle *h = detach(hh);
     if (!h) return FALSE;
-    if (h->req && tt_debug) {
+    if (__builtin_expect(tt_debug != 0, 0) && h->req) {
         pthread_mutex_lock(&h->req->mu);
         bool busy = h->req->started && !h->req->done;
         pthread_mutex_unlock(&h->req->mu);

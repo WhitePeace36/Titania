@@ -2033,7 +2033,6 @@ HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
  * NetworkService) or as another user, and to any change of a task an administrator registered; a restricted or
  * low-integrity caller cannot write the task store at all. */
 extern int tt_caller_rights(void);       /* security.cpp */
-extern char *tt_user_sid_string(void);
 bool ts::service_account(const std::string &user)
 {
     static const char *const names[] = { "S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM", "LOCAL SERVICE", "LOCALSERVICE", "NETWORK SERVICE",
@@ -2049,10 +2048,8 @@ static bool other_user(const std::string &user)
     size_t bs = user.rfind('\\');
     std::string n = bs == std::string::npos ? user : user.substr(bs + 1);
     if (!strcasecmp(n.c_str(), tt_user_name())) return false;
-    char *sid = tt_user_sid_string();
-    bool mine = sid && !strcasecmp(user.c_str(), sid);
-    free(sid);
-    return !mine;
+    std::string sid = tt_fp::user_sid_string();
+    return strcasecmp(user.c_str(), sid.c_str()) != 0;
 }
 HRESULT ts::may_change(const std::string &task_path)
 {

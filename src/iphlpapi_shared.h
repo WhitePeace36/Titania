@@ -39,14 +39,31 @@ struct uaddr {
 
 struct ifc {
     std::string name;
+    std::string alias;   /* Windows friendly name / NetConnectionID ("Ethernet", "Wi-Fi", "Loopback Pseudo-Interface 1") */
+    std::string desc;    /* Windows PnP hardware description (tt_devenum_nic or fallback) */
     unsigned index = 0, flags = 0;
     int mtu = 1500, iftype = 6, maclen = 0;
     uint8_t mac[8] = {};
     uint64_t speed = 1000000000;
     bool wireless = false;
+    bool physical = false;
     std::vector<uaddr> v4, v6;
     std::vector<sockaddr_storage> gw4, gw6;
 };
+
+/* Shared Linux container-bridge filter, wireless probe, and speed parser for iphlpapi and WMI */
+inline bool is_container_if(const std::string &n)
+{
+    return !n.compare(0, 6, "docker") || !n.compare(0, 4, "veth") ||
+           !n.compare(0, 3, "br-") || !n.compare(0, 5, "virbr") ||
+           !n.compare(0, 3, "cni") || !n.compare(0, 7, "flannel") ||
+           !n.compare(0, 4, "cali") || !n.compare(0, 6, "podman");
+}
+inline uint64_t speed_bps_of(const std::string &speed_mbps)
+{
+    long v = speed_mbps.empty() ? 0 : atol(speed_mbps.c_str());
+    return v > 0 ? (uint64_t)v * 1000000ull : 1000000000ull;
+}
 
 struct conn {
     bool v6;

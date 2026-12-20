@@ -103,7 +103,7 @@ crypt32:sip	ok	50
 crypt32:store	ok	672
 crypt32:str	ok	1568
 cryptext:cryptext	ok	0
-cryptnet:cryptnet	fail	133	cryptnet.c:200,205,210,216,230,237,267,370,439,647,649,663,665,674,676,685,687,703,705,715,717,728,730,743,745,768,770,793,795,824,825,827,836,837,839,851,853
+cryptnet:cryptnet	ok	133
 cryptowinrt:crypto	ok	68
 cryptui:cryptui	ok	30
 cryptxml:cryptxml	ok	43

@@ -85,16 +85,16 @@ struct DOMAIN_PASSWORD_INFORMATION_ {
     USHORT MinPasswordLength;
     USHORT PasswordHistoryLength;
     ULONG  PasswordProperties;
-    int64_t MaxPasswordAge;
-    int64_t MinPasswordAge;
+    LONGLONG MaxPasswordAge;
+    LONGLONG MinPasswordAge;
 };
 
 struct DOMAIN_GENERAL_INFORMATION_ {
-    int64_t ForceLogoff;
+    LONGLONG ForceLogoff;
     UNICODE_STRING OemInformation;
     UNICODE_STRING DomainName;
     UNICODE_STRING ReplicaSourceNodeName;
-    int64_t DomainModifiedCount;
+    LONGLONG DomainModifiedCount;
     ULONG  DomainServerState;
     ULONG  DomainServerRole;
     BOOLEAN UasCompatibilityRequired;
@@ -106,14 +106,14 @@ struct DOMAIN_GENERAL_INFORMATION_ {
 
 struct DOMAIN_GENERAL_INFORMATION2_ {
     DOMAIN_GENERAL_INFORMATION_ I1;
-    int64_t LockoutDuration;
-    int64_t LockoutObservationWindow;
+    LONGLONG LockoutDuration;
+    LONGLONG LockoutObservationWindow;
     USHORT LockoutThreshold;
     USHORT pad_[3];
 };
 
 struct DOMAIN_LOGOFF_INFORMATION_ {
-    int64_t ForceLogoff;
+    LONGLONG ForceLogoff;
 };
 
 struct DOMAIN_SERVER_ROLE_INFORMATION_ {
@@ -121,14 +121,14 @@ struct DOMAIN_SERVER_ROLE_INFORMATION_ {
 };
 
 struct DOMAIN_MODIFIED_INFORMATION_ {
-    int64_t DomainModifiedCount;
-    int64_t CreationTime;
+    LONGLONG DomainModifiedCount;
+    LONGLONG CreationTime;
 };
 
 struct DOMAIN_MODIFIED_INFORMATION2_ {
-    int64_t DomainModifiedCount;
-    int64_t CreationTime;
-    int64_t ModifiedCountAtLastPromotion;
+    LONGLONG DomainModifiedCount;
+    LONGLONG CreationTime;
+    LONGLONG ModifiedCountAtLastPromotion;
 };
 
 struct DOMAIN_STATE_INFORMATION_ {
@@ -136,8 +136,8 @@ struct DOMAIN_STATE_INFORMATION_ {
 };
 
 struct DOMAIN_LOCKOUT_INFORMATION_ {
-    int64_t LockoutDuration;
-    int64_t LockoutObservationWindow;
+    LONGLONG LockoutDuration;
+    LONGLONG LockoutObservationWindow;
     USHORT LockoutThreshold;
     USHORT pad_[3];
 };
@@ -195,7 +195,7 @@ struct USER_CONTROL_INFORMATION_ {
 };
 
 struct USER_EXPIRES_INFORMATION_ {
-    int64_t AccountExpires;
+    LONGLONG AccountExpires;
 };
 
 struct USER_SET_PASSWORD_INFORMATION_ {
@@ -205,12 +205,12 @@ struct USER_SET_PASSWORD_INFORMATION_ {
 };
 
 struct USER_ALL_INFORMATION_ {
-    int64_t LastLogon;
-    int64_t LastLogoff;
-    int64_t PasswordLastSet;
-    int64_t AccountExpires;
-    int64_t PasswordCanChange;
-    int64_t PasswordMustChange;
+    LONGLONG LastLogon;
+    LONGLONG LastLogoff;
+    LONGLONG PasswordLastSet;
+    LONGLONG AccountExpires;
+    LONGLONG PasswordCanChange;
+    LONGLONG PasswordMustChange;
     UNICODE_STRING UserName;
     UNICODE_STRING FullName;
     UNICODE_STRING HomeDirectory;
@@ -239,6 +239,7 @@ struct USER_ALL_INFORMATION_ {
     BOOLEAN PasswordExpired;
     BOOLEAN PrivateDataSensitive;
 };
+static_assert(sizeof(USER_ALL_INFORMATION_) == (TT_64 ? 320 : 200));
 
 struct DOMAIN_DISPLAY_USER_ {
     ULONG  Index;

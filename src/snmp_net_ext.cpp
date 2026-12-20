@@ -6192,14 +6192,23 @@ static WINAPI HRESULT tt_ndf_DllUnregisterServer(void) { return 0; }
  * 8. query.dll (46/46 Wine .spec — Indexing Service / DBCOMMANDTREE / Perf / Cache)
  * ============================================================================ */
 
+#if !TT_64
+#pragma pack(push, 2)
+#endif
 struct DBCOMMANDTREE_ {
     WORD             op;
     WORD             wKind;
     DBCOMMANDTREE_  *pctFirstChild;
     DBCOMMANDTREE_  *pctNextSibling;
-    uint64_t         value[2]; /* union covering llValue / pwszValue / etc. */
+    ULONGLONG        value; /* 8-byte union (llValue / pwszValue / etc.) matching cmdtree.h */
     HRESULT          hrError;
 };
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(DBCOMMANDTREE_) == (TT_64 ? 40 : 24) &&
+              offsetof(DBCOMMANDTREE_, value) == (TT_64 ? 24 : 12) &&
+              offsetof(DBCOMMANDTREE_, hrError) == (TT_64 ? 32 : 20));
 
 struct QueryCatalogRec {
     DWORD state = 0x1u; /* CICAT_STOPPED */
@@ -6304,7 +6313,7 @@ static WINAPI HRESULT tt_CIRestrictionToFullTree(const DBCOMMANDTREE_ *pTree, co
     DBCOMMANDTREE_ *proj = query_alloc_node(45 /* DBOP_project */, 0);
     DBCOMMANDTREE_ *child = query_alloc_node(pTree->op, pTree->wKind);
     if (!proj || !child) return HR_E_OUTOFMEM_;
-    memcpy(child->value, pTree->value, sizeof(child->value));
+    child->value = pTree->value;
     proj->pctFirstChild = child;
     *ppTree = proj;
     return 0;

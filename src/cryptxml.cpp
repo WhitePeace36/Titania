@@ -1223,6 +1223,7 @@ struct DocState {
     std::vector<CRYPT_XML_SIGNATURE_ *>    pub_sig_ptrs;
     bool                  opened_to_encode = false;
     bool                  emit_doc_decl = false;
+    bool                  closed = false;
     CRYPT_XML_CHARSET_    output_charset = CHARSET_UTF8;
 
     ~DocState()
@@ -2279,7 +2280,12 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
     if (!tt_probe_write_range(ppStruct, sizeof(*ppStruct), &pst)) return HR_E_INVALIDARG;
 
     HandleEntry e;
-    if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size()) {
+    if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig) {
+        *ppStruct = nullptr;
+        return HR_CRYPT_XML_E_HANDLE;
+    }
+    tt::ScopedLock dlk(e.doc->mtx);
+    if (e.sig_idx >= e.doc->sigs.size()) {
         *ppStruct = nullptr;
         return HR_CRYPT_XML_E_HANDLE;
     }
@@ -2318,10 +2324,12 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
     if (!hSignature) return HR_E_INVALIDARG;
 
     HandleEntry e;
-    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size())
+    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+        return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
 
     auto sync_doc_status = [&]() {
@@ -2468,14 +2476,24 @@ static WINAPI HRESULT tt_CryptXmlClose(HCRYPTXML_ hCryptXml)
 
         to_free = std::move(it->second.doc);
         g_handles.erase(it);
-        if (to_free) {
-            if (to_free->handle) g_handles.erase((uintptr_t)to_free->handle);
-            for (const auto &sp : to_free->sigs) {
-                if (sp->handle) g_handles.erase((uintptr_t)sp->handle);
-                for (const auto &rp : sp->refs) {
-                    if (rp->handle) g_handles.erase((uintptr_t)rp->handle);
-                }
+    }
+    if (to_free) {
+        /* Preserve lock order doc->mtx -> g_handle_lock: mark closed and erase child handles while holding to_free->mtx
+         * so concurrent CryptXmlCreateReference cannot publish orphan child handles after close. */
+        tt::ScopedLock dlk(to_free->mtx);
+        if (to_free->closed) return HR_CRYPT_XML_E_HANDLE;
+        to_free->closed = true;
+        std::vector<uintptr_t> child_handles;
+        if (to_free->handle) child_handles.push_back((uintptr_t)to_free->handle);
+        for (const auto &sp : to_free->sigs) {
+            if (sp->handle) child_handles.push_back((uintptr_t)sp->handle);
+            for (const auto &rp : sp->refs) {
+                if (rp->handle) child_handles.push_back((uintptr_t)rp->handle);
             }
+        }
+        if (!child_handles.empty()) {
+            tt::ScopedLock lk(g_handle_lock);
+            for (uintptr_t ch : child_handles) g_handles.erase(ch);
         }
     }
     return HR_S_OK;
@@ -2742,7 +2760,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     if (!tt_probe_read_range(blob.pbData, blob.cbData, &pst)) return HR_E_INVALIDARG;
 
     HandleEntry e;
-    if (!lookup_handle(hSignatureOrObject, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size())
+    if (!lookup_handle(hSignatureOrObject, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
     const char *enc = nullptr;
@@ -2772,6 +2790,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     if (obj_utf8.empty()) return HR_WS_E_INVALID_FORMAT;
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
     auto ob = std::make_unique<CRYPT_XML_OBJECT_>();
     ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
@@ -2834,10 +2853,12 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
     }
 
     HandleEntry e;
-    if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size())
+    if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+        return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
     auto rs = std::make_unique<RefState>();
     rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
@@ -2892,8 +2913,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     if (dp.pfnClose && !tt_mem_readable((const void *)dp.pfnClose, 1)) return HR_E_INVALIDARG;
 
     HandleEntry e;
-    if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref ||
-        e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size()) {
+    if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref) {
         return HR_CRYPT_XML_E_HANDLE;
     }
 
@@ -2901,6 +2921,8 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     std::string digest_uri;
     {
         tt::ScopedLock dlk(e.doc->mtx);
+        if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
+            return HR_CRYPT_XML_E_HANDLE;
         digest_uri = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->digest_uri;
     }
     const EVP_MD *md = parse_digest_uri(digest_uri);
@@ -2952,6 +2974,8 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     }
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
+        return HR_CRYPT_XML_E_HANDLE;
     RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
     if (e.doc->opened_to_encode) {
         rs.digest_value.assign(digest, digest + dlen);
@@ -2978,10 +3002,12 @@ static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE
     if (!tt_probe_read_range(pbSecret, cbSecret, &pst)) return HR_E_INVALIDARG;
 
     HandleEntry e;
-    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size())
+    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+        return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
     if (!ss.hmac_secret.empty()) explicit_bzero(ss.hmac_secret.data(), ss.hmac_secret.size());
     ss.hmac_secret.assign(pbSecret, pbSecret + cbSecret);
@@ -3068,10 +3094,12 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     }
 
     HandleEntry e;
-    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig || e.sig_idx >= e.doc->sigs.size())
+    if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
     tt::ScopedLock dlk(e.doc->mtx);
+    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+        return HR_CRYPT_XML_E_HANDLE;
     SigState &ss = *e.doc->sigs[e.sig_idx];
 
     /* Build temporary XML with <Object> elements so internal #id references can be digested if needed;

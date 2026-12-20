@@ -22,6 +22,7 @@
 #include "user.h"
 #include "fingerprint.h"
 #include "display.h"
+#include "iphlpapi_shared.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <algorithm>
@@ -660,11 +661,48 @@ static void collect(const std::string &cls, std::vector<object> &out)
     if (ieq(cls, "Win32_Processor")) {
         unsigned a = 0, b = 0, c = 0, d = 0;
         __get_cpuid(1, &a, &b, &c, &d);
+        unsigned base_fam = (a >> 8) & 0xFu, ext_fam = (a >> 20) & 0xFFu;
+        unsigned cpu_fam = (base_fam == 0xFu) ? (base_fam + ext_fam) : base_fam;
+        unsigned base_mod = (a >> 4) & 0xFu, ext_mod = (a >> 16) & 0xFu;
+        unsigned cpu_mod = (base_fam == 6u || base_fam == 0xFu) ? ((ext_mod << 4) | base_mod) : base_mod;
+        unsigned cpu_rev = (cpu_mod << 8) | (a & 0xFu);
+        std::string vendor = cpu_vendor();
+        unsigned smbios_fam = (vendor == "AuthenticAMD") ? 0x6Bu : 0xC6u;
+        bool virt_fw = false;
+        if (vendor == "AuthenticAMD") {
+            unsigned ea = 0, eb = 0, ec = 0, ed = 0;
+            if (__get_cpuid(0x80000001u, &ea, &eb, &ec, &ed)) virt_fw = (ec & (1u << 2)) != 0;   /* AMD SVM */
+        } else {
+            virt_fw = (c & (1u << 5)) != 0;   /* Intel VMX */
+        }
+        unsigned l2_kb = 0, l3_kb = 0;
+        {
+            unsigned nc = cores();
+            std::string cdir = tt_fp::host_path("/sys/devices/system/cpu/cpu0/cache");
+            if (DIR *cd = opendir(cdir.c_str())) {
+                while (dirent *ce = readdir(cd)) {
+                    if (strncmp(ce->d_name, "index", 5) != 0) continue;
+                    std::string p = "/sys/devices/system/cpu/cpu0/cache/" + std::string(ce->d_name);
+                    int lvl = atoi(tt_fp::read_line(p + "/level").c_str());
+                    if (lvl != 2 && lvl != 3) continue;
+                    std::string sz = tt_fp::read_line(p + "/size");
+                    if (sz.empty()) continue;
+                    char *endp = nullptr;
+                    unsigned long val = strtoul(sz.c_str(), &endp, 10);
+                    if (!val) continue;
+                    if (endp && (*endp == 'M' || *endp == 'm')) val *= 1024ul;
+                    else if (endp && (*endp == 'G' || *endp == 'g')) val *= 1024ul * 1024ul;
+                    if (lvl == 2) l2_kb += (unsigned)(val * (nc ? nc : 1u));
+                    else if (lvl == 3) l3_kb += (unsigned)val;
+                }
+                closedir(cd);
+            }
+        }
         object o; o.cls = "Win32_Processor";
         add_s(o, "DeviceID", "CPU0");
         add_s(o, "ProcessorId", hexs(d, 8) + hexs(a, 8));
         add_s(o, "Name", cpu_brand());
-        add_s(o, "Manufacturer", cpu_vendor());
+        add_s(o, "Manufacturer", vendor);
         add_s(o, "Caption", tt_fp::cpu_identifier());   /* = the registry's CentralProcessor Identifier */
         add_s(o, "Description", cpu_brand());
         add_s(o, "SocketDesignation", "CPU0");
@@ -677,17 +715,17 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "Architecture", 9, CIM_UINT16);
         add_i(o, "AddressWidth", 64, CIM_UINT16);   /* the OS's, also for a WOW64 caller (bug: 32 there, next to OSArchitecture "64-bit") */
         add_i(o, "DataWidth", 64, CIM_UINT16);
-        add_i(o, "Family", 198, CIM_UINT16);
-        add_i(o, "Level", 6, CIM_UINT16);
-        add_i(o, "Revision", 0, CIM_UINT16);
+        add_i(o, "Family", smbios_fam, CIM_UINT16);
+        add_i(o, "Level", cpu_fam, CIM_UINT16);
+        add_i(o, "Revision", cpu_rev, CIM_UINT16);
         add_s(o, "Version", "");
         add_i(o, "ProcessorType", 3, CIM_UINT16);
-        add_i(o, "L2CacheSize", 0); add_i(o, "L3CacheSize", 0);
+        add_i(o, "L2CacheSize", l2_kb); add_i(o, "L3CacheSize", l3_kb);
         add_s(o, "Status", "OK");
         add_s(o, "SerialNumber", "");
         add_null(o, "PNPDeviceID", CIM_STRING);
         add_s(o, "UniqueId", "");
-        add_b(o, "VirtualizationFirmwareEnabled", true);
+        add_b(o, "VirtualizationFirmwareEnabled", virt_fw);
         /* (bug: VT_NULL, where Windows has values: a launcher's hardware survey reads them) */
         add_i(o, "LoadPercentage", cpu_load_percent(), CIM_UINT16);
         add_i(o, "Availability", 3, CIM_UINT16);   /* running, full power */
@@ -721,7 +759,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Caption", dmi("bios_version"));
         add_s(o, "Description", dmi("bios_version"));
         add_null(o, "BuildNumber", CIM_STRING);
-        add_s(o, "SerialNumber", serial_or("product_serial", "bios"));
+        add_s(o, "SerialNumber", serial_or("product_serial", "product"));
         add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")), CIM_DATETIME);
         add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 0, CIM_UINT16);   /* as the RSMB table below */
         add_b(o, "PrimaryBIOS", true);
@@ -882,12 +920,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
         /* Physical adapters first, by their bus path, then virtual ones by name; Index/InterfaceIndex are the
          * interface index GetAdaptersAddresses reports (bug: a count over the sorted names, so a new docker0 or
          * USB NIC renumbered the adapters before it, and InterfaceIndex disagreed with IfIndex) */
-        auto is_linux_container_if = [](const std::string &n) {
-            return !n.compare(0, 6, "docker") || !n.compare(0, 4, "veth") ||
-                   !n.compare(0, 3, "br-") || !n.compare(0, 5, "virbr") ||
-                   !n.compare(0, 3, "cni") || !n.compare(0, 7, "flannel") ||
-                   !n.compare(0, 4, "cali") || !n.compare(0, 6, "podman");
-        };
         struct nic { std::string name, key; bool physical; };
         std::vector<nic> nics;
         if (DIR *d = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
@@ -896,7 +928,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 if (n[0] == '.' || n == "lo") continue;
                 char *rp = realpath(tt_fp::host_path(("/sys/class/net/" + n + "/device").c_str()).c_str(), nullptr);
                 bool phys = rp != nullptr;
-                if (!phys && is_linux_container_if(n)) { free(rp); continue; }
+                if (!phys && tt_net::is_container_if(n)) { free(rp); continue; }
                 nics.push_back({ n, rp ? rp : n, phys });
                 free(rp);
             }
@@ -923,7 +955,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
             }
             bool up = tt_fp::read_line(base + "/operstate") == "up";
             for (auto &c : mac) c = (char)toupper((unsigned char)c);
-            bool wifi = !n.compare(0, 2, "wl");
+            struct stat wst;
+            bool wifi = !stat(tt_fp::host_path((base + "/wireless").c_str()).c_str(), &wst) || !n.compare(0, 2, "wl");
             /* a physical adapter as SetupDi has it (devenum.cpp: pci.ids name, Linux driver; bug: "Ethernet Adapter" and
              * Intel's e1dexpress for every one) */
             tt_devenum_nic_info hw;
@@ -956,7 +989,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_b(o, "PhysicalAdapter", physical);
                 add_b(o, "NetEnabled", up);
                 add_i(o, "NetConnectionStatus", up ? 2 : 7, CIM_UINT16);
-                add_u64(o, "Speed", 1000000000ull);
+                add_u64(o, "Speed", tt_net::speed_bps_of(tt_fp::read_line(base + "/speed")));
             } else {
                 add_b(o, "IPEnabled", up);
                 add_b(o, "DHCPEnabled", true);
@@ -5721,7 +5754,7 @@ std::vector<unsigned char> smbios_table()
         f[0] = 3;
         f[4] = str_ref(s, dmi("chassis_vendor"));
         int t = atoi(dmi("chassis_type").c_str());
-        f[5] = (unsigned char)(t > 0 && t < 0x80 ? t : 2);
+        f[5] = (unsigned char)(t > 0 && t < 0x80 ? t : 3);
         f[6] = str_ref(s, dmi("chassis_version"));
         f[7] = str_ref(s, serial_or("chassis_serial", "chassis"));
         f[8] = str_ref(s, dmi("chassis_asset_tag"));

@@ -14,6 +14,7 @@
 #include "util/guid.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include "display.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
 #include <arpa/inet.h>
@@ -151,22 +152,55 @@ std::vector<ifc> tt_net::interfaces()
     uint32_t target = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
     std::vector<ifc> list;
     struct if_nameindex *ni = if_nameindex();
+    struct if_key { size_t idx; std::string key; bool physical; };
+    std::vector<if_key> order;
     for (struct if_nameindex *p = ni; p && p->if_index; p++) {
         ifc i; i.name = p->if_name; i.index = p->if_index;
         std::string t = sysfs(i.name, "type"), m = sysfs(i.name, "mtu"), sp = sysfs(i.name, "speed"), mac = sysfs(i.name, "address");
-        if (!m.empty()) i.mtu = atoi(m.c_str());
         int type = t.empty() ? 1 : atoi(t.c_str());
+        char *rp = (type != 772 && i.name != "lo")
+            ? realpath(("/sys/class/net/" + i.name + "/device").c_str(), nullptr) : nullptr;
+        i.physical = rp != nullptr;
+        if (type != 772 && i.name != "lo" && !i.physical && is_container_if(i.name)) { free(rp); continue; }
+        std::string sort_key = rp ? std::string(rp) : i.name;
+        free(rp);
+        if (!m.empty()) i.mtu = atoi(m.c_str());
         struct stat st;
-        i.wireless = !stat(("/sys/class/net/" + i.name + "/wireless").c_str(), &st);
+        i.wireless = !stat(("/sys/class/net/" + i.name + "/wireless").c_str(), &st) || !i.name.compare(0, 2, "wl");
         i.iftype = type == 772 ? 24 /* SOFTWARE_LOOPBACK */ : i.wireless ? 71 /* IEEE80211 */ : type == 1 ? 6 /* ETHERNET_CSMACD */ : type == 512 ? 23 /* PPP */ : 131 /* TUNNEL */;
-        if (!sp.empty() && atol(sp.c_str()) > 0) i.speed = (uint64_t)atol(sp.c_str()) * 1000000;
+        i.speed = speed_bps_of(sp);
         if (i.iftype != 24) {
             unsigned b[8]; int n = sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]);
             if (n >= 6) { i.maclen = n; for (int k = 0; k < n; k++) i.mac[k] = (uint8_t)b[k]; }
+            tt_devenum_nic_info hw;
+            bool hw_ok = i.physical && tt_devenum_nic(i.name, hw);
+            if (!hw_ok) i.physical = false;
+            i.desc = hw_ok ? hw.desc : i.wireless ? "Wireless Network Adapter" : "Ethernet Adapter";
+        } else {
+            i.alias = "Loopback Pseudo-Interface 1";
+            i.desc = "Software Loopback Interface 1";
         }
-        list.push_back(i);
+        order.push_back({ list.size(), std::move(sort_key), i.physical });
+        list.push_back(std::move(i));
     }
     if (ni) if_freenameindex(ni);
+    /* Assign Windows friendly aliases ("Ethernet", "Wi-Fi", ...) in the exact same physical-first
+     * order WMI's Win32_NetworkAdapter uses so NetConnectionID == FriendlyName == Alias. */
+    std::sort(order.begin(), order.end(), [&](const if_key &a, const if_key &b) {
+        if (a.physical != b.physical) return a.physical;
+        if (a.key != b.key) return a.key < b.key;
+        return list[a.idx].name < list[b.idx].name;
+    });
+    int eth_idx = 0, wifi_idx = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (const if_key &k : order) {
+            ifc &i = list[k.idx];
+            if (i.iftype == 24 || (i.maclen > 0) != (pass == 0)) continue;
+            i.alias = i.wireless
+                ? (++wifi_idx == 1 ? std::string("Wi-Fi") : "Wi-Fi " + std::to_string(wifi_idx))
+                : (++eth_idx == 1 ? std::string("Ethernet") : "Ethernet " + std::to_string(eth_idx));
+        }
+    }
     ifaddrs *ifs = nullptr;
     if (!getifaddrs(&ifs)) {
         for (ifaddrs *a = ifs; a; a = a->ifa_next)
@@ -366,7 +400,7 @@ static size_t layout_adapters(char *base, ULONG family, ULONG flags, const std::
         char *name = b.get<char>(gs.size() + 1);
         if (name) { memcpy(name, gs.c_str(), gs.size() + 1); ad->AdapterName = name; }
         WCHAR *suffix = put_wstr(b, "");
-        WCHAR *fname = put_wstr(b, i.name), *desc = put_wstr(b, i.name);
+        WCHAR *fname = put_wstr(b, i.alias.empty() ? i.name : i.alias), *desc = put_wstr(b, i.desc.empty() ? i.name : i.desc);
         if (ad) { ad->DnsSuffix = suffix; ad->Description = desc; ad->FriendlyName = (flags & 0x20) ? suffix : fname; }
         if (!(flags & 0x01)) {   /* unicast addresses */
             UNICAST_NODE **tail = ad ? &ad->FirstUnicastAddress : nullptr;
@@ -478,7 +512,7 @@ static WINAPI DWORD tt_GetAdaptersInfo(ADAPTER_INFO *buf, ULONG *size)
         a->Next = k + 1 < list.size() ? a + 1 : nullptr;
         a->ComboIndex = a->Index = i.index;
         snprintf(a->AdapterName, sizeof a->AdapterName, "%s", guid_str(guid_of(i.name)).c_str());
-        snprintf(a->Description, sizeof a->Description, "%s", i.name.c_str());
+        snprintf(a->Description, sizeof a->Description, "%s", (i.desc.empty() ? i.name : i.desc).c_str());
         a->AddressLength = (UINT)i.maclen; memcpy(a->Address, i.mac, 8);
         a->Type = i.iftype == 71 ? 71 : i.iftype == 6 ? 6 : 1;   /* MIB_IF_TYPE_ETHERNET, IEEE80211, OTHER */
         a->CurrentIpAddress = &a->IpAddressList;
@@ -517,8 +551,8 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
 {
     memset(r, 0, sizeof *r);
     r->InterfaceLuid = luid_of(i); r->InterfaceIndex = i.index; r->InterfaceGuid = guid_of(i.name);
-    tt_utf8_to_utf16(i.name.c_str(), -1, r->Alias, 257);
-    tt_utf8_to_utf16(i.name.c_str(), -1, r->Description, 257);
+    tt_utf8_to_utf16((i.alias.empty() ? i.name : i.alias).c_str(), -1, r->Alias, 257);
+    tt_utf8_to_utf16((i.desc.empty() ? i.name : i.desc).c_str(), -1, r->Description, 257);
     r->PhysicalAddressLength = (ULONG)i.maclen; memcpy(r->PhysicalAddress, i.mac, 8); memcpy(r->PermanentPhysicalAddress, i.mac, 8);
     {   /* the burned-in address where the driver has one (bug: always the current one, which NetworkManager may randomise) */
         unsigned char perm[8]; unsigned plen = 0;
@@ -1710,8 +1744,9 @@ static void fill_ifrow(MIB_IFROW_ *r, const ifc &i)
     r->dwInDiscards = (DWORD)stat_of(i, "rx_dropped"); r->dwInErrors = (DWORD)stat_of(i, "rx_errors");
     r->dwOutOctets = (DWORD)stat_of(i, "tx_bytes"); r->dwOutUcastPkts = (DWORD)stat_of(i, "tx_packets");
     r->dwOutDiscards = (DWORD)stat_of(i, "tx_dropped"); r->dwOutErrors = (DWORD)stat_of(i, "tx_errors");
-    size_t dl = i.name.size() < 255 ? i.name.size() : 255;
-    memcpy(r->bDescr, i.name.c_str(), dl); r->dwDescrLen = (DWORD)dl + 1;
+    const std::string &ds = i.desc.empty() ? i.name : i.desc;
+    size_t dl = ds.size() < 255 ? ds.size() : 255;
+    memcpy(r->bDescr, ds.c_str(), dl); r->dwDescrLen = (DWORD)dl + 1;
 }
 static WINAPI DWORD tt_GetIfTable(void *buf, ULONG *size, BOOL order)
 {
@@ -2397,7 +2432,7 @@ static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *
     tt_set_last_error(0);
     tt::U8 a(alias);
     std::vector<ifc> list = interfaces();
-    for (const ifc &i : list) if (i.name == a.c_str()) { *luid = luid_of(i); return NO_ERROR_; }
+    for (const ifc &i : list) if (!strcasecmp((i.alias.empty() ? i.name : i.alias).c_str(), a.c_str()) || i.name == a.c_str()) { *luid = luid_of(i); return NO_ERROR_; }
     *luid = 0;
     return ERR_INVALID_PARAMETER;
 }
@@ -2408,10 +2443,11 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToAlias(const ULONG64 *luid, WCHAR *a
     ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
     std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
     if (!find_if(list, lval, 0, &i)) return ERR_FILE_NOT_FOUND;
-    int need = tt_utf8_to_utf16(i->name.c_str(), -1, nullptr, 0);
+    const std::string &al = i->alias.empty() ? i->name : i->alias;
+    int need = tt_utf8_to_utf16(al.c_str(), -1, nullptr, 0);
     if (need < 1 || len < (SIZE_T)need) return ERR_NOT_ENOUGH_MEMORY;
     if (!tt_mem_writable(alias, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
-    tt_utf8_to_utf16(i->name.c_str(), -1, alias, need);
+    tt_utf8_to_utf16(al.c_str(), -1, alias, need);
     return NO_ERROR_;
 }
 static bool parse_guid_ascii(const char *s, size_t len, IP_GUID *g)

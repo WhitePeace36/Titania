@@ -99,26 +99,39 @@ static bool host_has_live_interface(void)
 }
 static bool host_online(void)
 {
+    static std::atomic<uint64_t> cache{0};
+    struct timespec ts;
+    int64_t now_ms = clock_gettime(CLOCK_MONOTONIC, &ts) == 0
+        ? (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000
+        : 0;
+    uint64_t c = cache.load(std::memory_order_acquire);
+    if (c && now_ms > 0 && (uint64_t)now_ms >= (c >> 1) && (uint64_t)now_ms - (c >> 1) < 1500u)
+        return (c & 1u) != 0;
+
+    bool res = false;
     char line[256];
     if (FILE *f = fopen("/proc/net/route", "re")) {
-        bool ok = false;
         while (fgets(line, sizeof line, f)) {
             char ifc[64]; unsigned dst, gw, flags;
-            if (sscanf(line, "%63s %x %x %x", ifc, &dst, &gw, &flags) == 4 && dst == 0 && (flags & 1 /* RTF_UP */) && strcmp(ifc, "lo")) { ok = true; break; }
+            if (sscanf(line, "%63s %x %x %x", ifc, &dst, &gw, &flags) == 4 && dst == 0 && (flags & 1 /* RTF_UP */) && strcmp(ifc, "lo")) { res = true; break; }
         }
         fclose(f);
-        if (ok) return true;
     }
-    if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {
-        bool ok = false;
-        while (fgets(line, sizeof line, f)) {
-            char dst[40], ifc[64]; unsigned plen;
-            if (sscanf(line, "%32s %x %*s %*s %*s %*s %*s %*s %*s %63s", dst, &plen, ifc) == 3 && plen == 0 && strcmp(ifc, "lo")) { ok = true; break; }
+    if (!res) {
+        if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {
+            while (fgets(line, sizeof line, f)) {
+                char dst[40], ifc[64]; unsigned plen;
+                if (sscanf(line, "%32s %x %*s %*s %*s %*s %*s %*s %*s %63s", dst, &plen, ifc) == 3 && plen == 0 && strcmp(ifc, "lo")) { res = true; break; }
+            }
+            fclose(f);
         }
-        fclose(f);
-        if (ok) return true;
     }
-    return host_has_live_interface();
+    if (!res)
+        res = host_has_live_interface();
+
+    if (now_ms > 0)
+        cache.store(((uint64_t)now_ms << 1) | (res ? 1u : 0u), std::memory_order_release);
+    return res;
 }
 static WINAPI BOOL tt_InternetGetConnectedState(DWORD *flags, DWORD reserved)
 {

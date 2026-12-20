@@ -1300,15 +1300,44 @@ LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
         else if (e & 0x200 /* CERT_TRUST_INVALID_POLICY_CONSTRAINTS */) bad = (LONG)0x800B0113;  /* CERT_E_INVALID_POLICY */
         else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = (LONG)0x800B0105;   /* CERT_E_CRITICAL */
         else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = (LONG)0x800B010C;           /* CERT_E_REVOKED */
+        else if (e & 0x1 /* CERT_TRUST_IS_NOT_TIME_VALID */) bad = (LONG)0x800B0101;    /* CERT_E_EXPIRED */
         ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
     }
     return bad;
 }
+/* True when the signer cert carries szOID_KP_LIFETIME_SIGNING (1.3.6.1.4.1.311.10.3.13) */
+bool signer_has_lifetime_eku(X509 *signer)
+{
+    if (!signer) return false;
+    EXTENDED_KEY_USAGE *eku = (EXTENDED_KEY_USAGE *)X509_get_ext_d2i(signer, NID_ext_key_usage, nullptr, nullptr);
+    if (!eku) return false;
+    bool found = false;
+    for (int i = 0; i < sk_ASN1_OBJECT_num(eku); i++) {
+        char oid[64] = {};
+        OBJ_obj2txt(oid, sizeof oid, sk_ASN1_OBJECT_value(eku, i), 1);
+        if (!strcmp(oid, "1.3.6.1.4.1.311.10.3.13")) { found = true; break; }
+    }
+    EXTENDED_KEY_USAGE_free(eku);
+    return found;
+}
+/* Map WinVerifyTrust dwProvFlags + fdwRevocationChecks to CertGetCertificateChain flags */
+DWORD wtd_chain_flags(DWORD prov_flags, DWORD rev_checks)
+{
+    DWORD cf = (prov_flags & 0x1000u /* WTD_CACHE_ONLY_URL_RETRIEVAL */) ? 0x4u : 0u;
+    if (!(prov_flags & 0x10u /* WTD_REVOCATION_CHECK_NONE */)) {
+        if (prov_flags & 0x20u /* WTD_REVOCATION_CHECK_END_CERT */) cf |= 0x10000000u;
+        if (prov_flags & 0x40u /* WTD_REVOCATION_CHECK_CHAIN */) cf |= 0x20000000u;
+        if ((prov_flags & 0x80u /* WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */) || rev_checks == 1 /* WTD_REVOKE_WHOLECHAIN */)
+            cf |= 0x40000000u;
+    }
+    return cf;
+}
 /* Verify the chain of the OpenSSL-verified signer directly, using the PKCS#7's embedded certs/CRLs
  * rather than re-decoding the PKCS#7 with a second parser (avoids ASN.1/X509_NAME differentials). */
-LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls, const char *usage, uint64_t ts, DWORD flags)
+LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls, const char *usage, uint64_t ts, DWORD flags, bool lifetime_signing = false)
 {
     if (!signer) return (LONG)0x800B010A;   /* CERT_E_CHAINING */
+    if (lifetime_signing || signer_has_lifetime_eku(signer)) ts = 0;
     unsigned char *sder = nullptr;
     int sdl = i2d_X509(signer, &sder);
     const CERT_CONTEXT *cc = sdl > 0 ? cert_create(sder, (size_t)sdl) : nullptr;
@@ -1337,9 +1366,9 @@ LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
         if (dl > 0 && add_crl && add_crl(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr)) has_crl = true;
         OPENSSL_free(der);
     }
-    /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT; unasked (no WTD_REVOKE_WHOLECHAIN) only against the embedded
-     * CRLs and the cache (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY): no fetching */
-    if (has_crl && !(flags & 0x40000000u)) flags |= 0x40000000u | 0x80000000u;
+    /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT; unasked (no explicit revocation check flags) only against
+     * the embedded CRLs and the cache (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY): no fetching */
+    if (has_crl && !(flags & 0x70000000u)) flags |= 0x40000000u | 0x80000000u;
     LONG bad = chain_check(store, cc, usage, ts, flags);
     store_close(store);
     cert_free(cc);
@@ -1533,7 +1562,8 @@ void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vec
 /* WinVerifyTrust on one file with a specific PKCS#7 signature blob */
 LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::string &name,
                    bool root_store = true, DWORD chain_flags = 0,
-                   std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
+                   std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false,
+                   bool lifetime_signing = false)
 {
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x8009200D;   /* CRYPT_E_BAD_MSG */
@@ -1560,9 +1590,10 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
      * root update (crypt_chain.cpp), so honest third-party signatures anchor as they do on Windows. */
     if (!r && root_store && !hash_only) {
         unsigned char key[32];
-        verdict_key(sig, chain_flags, key);
+        verdict_key(sig, chain_flags | (lifetime_signing ? 0x800u : 0u), key);
         if (!verdict_cached(key)) {
-            r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3", timestamp_ft(m->p7, chain_flags), chain_flags);
+            r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
+                              timestamp_ft(m->p7, chain_flags), chain_flags, lifetime_signing);
             if (!r) verdict_remember(key);
         }
     }
@@ -2338,33 +2369,51 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 
         LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
+        std::vector<unsigned char> cat_primary(cat.data(), cat.data() + cat.size());
+        std::vector<std::vector<unsigned char>> cat_secondary;
+        const std::vector<unsigned char> *chosen_cat_sig = &cat_primary;
+        DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
+        bool lifetime_signing = (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
         if (!catalog_match_member(cat, ci->pcwszMemberTag, calc_hash, calc_hash_len, member_ptr)) {
             r = (LONG)0x80096010; /* TRUST_E_BAD_DIGEST */
         } else {
-            p7msg *m = msg_from_der(cat.data(), cat.size());
-            if (!m) {
-                r = (LONG)0x800B0100;
-            } else {
+            extract_nested_sigs(cat_primary, cat_secondary);
+            DWORD total_sigs = 1u + (DWORD)cat_secondary.size();
+            r = (LONG)0x800B0100;
+            for (DWORD idx = 0; idx < total_sigs; idx++) {
+                const std::vector<unsigned char> &cand = (idx == 0) ? cat_primary : cat_secondary[idx - 1];
+                if (idx > 0 && (!is_catalog_bytes(Bytes(cand.data(), cand.size())) ||
+                                !catalog_match_member(Bytes(cand.data(), cand.size()), ci->pcwszMemberTag,
+                                                      calc_hash, calc_hash_len, member_ptr)))
+                    continue;
+                p7msg *m = msg_from_der(cand.data(), cand.size());
+                if (!m) { if (idx == 0) r = (LONG)0x800B0100; continue; }
                 std::vector<unsigned char> content; bool whole = true;
                 X509 *signer = nullptr;
-                if (!signed_content(m->p7, content, &whole)) r = (LONG)0x80096010;
-                else r = verify_signer(m->p7, content, whole, &signer);
+                LONG cr = 0;
+                std::vector<unsigned char> sder;
+                if (!signed_content(m->p7, content, &whole)) cr = (LONG)0x80096010;
+                else cr = verify_signer(m->p7, content, whole, &signer);
                 if (signer) {
                     unsigned char *der = nullptr;
                     int dl = i2d_X509(signer, &der);
-                    if (dl > 0) verified_signer_der.assign(der, der + dl);
+                    if (dl > 0) sder.assign(der, der + dl);
                     OPENSSL_free(der);
                 }
-                if (!r) {
-                    DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
-                               (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
-                    r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
-                                      timestamp_ft(m->p7, cf), cf);
+                if (!cr) {
+                    cr = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
+                                       timestamp_ft(m->p7, cf), cf, lifetime_signing);
                 }
                 PKCS7_free(m->p7); delete m;
+                if (idx == 0 || cr == 0) {
+                    r = cr;
+                    verified_signer_der = std::move(sder);
+                    chosen_cat_sig = &cand;
+                }
+                if (cr == 0) break;
             }
         }
-        return finish(r, cat, true, &verified_signer_der);
+        return finish(r, *chosen_cat_sig, true, &verified_signer_der);
     }
     if (d->dwUnionChoice == 5 /* WTD_CHOICE_CERT */) {
         WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)d->pChoice;
@@ -2402,8 +2451,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (action && tt_mem_readable(action, sizeof *action) &&
             (!memcmp(action, &kGenericVerifyV2, sizeof *action) || !memcmp(action, &kDriverVerify, sizeof *action)))
             usage = "1.3.6.1.5.5.7.3.3";
-        DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
-                   (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
+        DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
+        if (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) ts = 0;
         LONG r = chain_check(extra_store, ci->psCertContext, usage, ts, cf);
         if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
@@ -2427,9 +2476,9 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? map_handle(fi->hFile, f) : fi->pcwszFilePath && map_file_w(fi->pcwszFilePath, f);
     if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */
     if (f.empty()) return finish((LONG)0x800B0003, kEmptyBytes, false, nullptr);   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
-    /* WTD_CACHE_ONLY_URL_RETRIEVAL -> CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL; WTD_REVOKE_WHOLECHAIN -> revocation check */
-    DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
-               (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
+    /* Map WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOCATION_CHECK_*, WTD_REVOKE_WHOLECHAIN, WTD_LIFETIME_SIGNING_FLAG */
+    DWORD cf = wtd_chain_flags(d->dwProvFlags, d->fdwRevocationChecks);
+    bool lifetime_signing = (d->dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
     bool hash_only = (d->dwProvFlags & 0x200u /* WTD_HASH_ONLY_FLAG */) != 0;
     std::string subj_name = fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)");
     std::vector<unsigned char> verified_signer_der;
@@ -2439,45 +2488,52 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         auto *cand = (WINTRUST_SIGNATURE_SETTINGS_ *)d->pSignatureSettings;
         if (cand->cbStruct >= offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy)) ss = cand;
     }
-    if (!ss) {
-        LONG r = verify_pe(f, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
-        return finish(r, f, false, &verified_signer_der);
-    }
     std::vector<unsigned char> primary_sig;
     std::vector<std::vector<unsigned char>> secondary_sigs;
     if (!file_signature(f, &primary_sig)) {
-        if ((ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+        if (ss && (ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
             ss->cSecondarySigs = 0;
         LONG r = (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f)) ? (LONG)0x800B0003 : (LONG)0x800B0100;
         return finish(r, f, false, nullptr);
     }
     extract_nested_sigs(primary_sig, secondary_sigs);
-    if ((ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+    if (ss && (ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
         ss->cSecondarySigs = (DWORD)secondary_sigs.size();
     LONG r = (LONG)0x800B0100;
     DWORD verified_idx = 0, attempt_count = 0;
     const std::vector<unsigned char> *chosen_sig = &kEmptyBytes;
-    if (ss->dwFlags & 1u /* WSS_VERIFY_SPECIFIC */) {
+    if (ss && (ss->dwFlags & 1u /* WSS_VERIFY_SPECIFIC */)) {
         DWORD idx = ss->dwIndex;
         verified_idx = idx;
         if (idx <= (DWORD)secondary_sigs.size()) {
             chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
-            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
+            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
             attempt_count = 1;
             if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
         }
     } else {
         DWORD total = 1u + (DWORD)secondary_sigs.size();
+        LONG primary_r = (LONG)0x800B0100;
+        std::vector<unsigned char> primary_signer_der;
         for (DWORD idx = 0; idx < total; idx++) {
             const std::vector<unsigned char> &cand_sig = (idx == 0) ? primary_sig : secondary_sigs[idx - 1];
             verified_signer_der.clear();
-            r = verify_pe_sig(f, cand_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
+            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
+            if (idx == 0) { primary_r = cr; primary_signer_der = verified_signer_der; }
+            r = cr;
             chosen_sig = &cand_sig;
             verified_idx = idx;
             attempt_count = idx + 1;
-            if (r == 0) break;
+            if (cr == 0) break;
         }
-        if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
+        /* When !ss and all signatures failed, report primary signature's error & signer (matching Win11). */
+        if (!ss && r != 0 && total > 1) {
+            r = primary_r;
+            verified_signer_der = std::move(primary_signer_der);
+            chosen_sig = &primary_sig;
+            verified_idx = 0;
+        }
+        if (ss && tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
     }
     if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
         wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count);

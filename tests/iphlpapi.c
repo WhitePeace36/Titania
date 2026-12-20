@@ -168,7 +168,7 @@ static void if_tables(void)
     CHECK(seen);
     free(t);
     MIB_IFROW row = { 0 }; row.dwIndex = lo;
-    CHECK(GetIfEntry(&row) == NO_ERROR && row.dwType == MIB_IF_TYPE_LOOPBACK && row.dwMtu > 0 && row.dwDescrLen == 3 && !memcmp(row.bDescr, "lo", 3));
+    CHECK(GetIfEntry(&row) == NO_ERROR && row.dwType == MIB_IF_TYPE_LOOPBACK && row.dwMtu > 0 && row.dwDescrLen == 30 && !memcmp(row.bDescr, "Software Loopback Interface 1", 30));
     row.dwIndex = 0x7FFFFFF0;
     CHECK(GetIfEntry(&row) == ERROR_FILE_NOT_FOUND);
     CHECK(GetIfEntry(NULL) == ERROR_INVALID_PARAMETER);
@@ -340,9 +340,9 @@ static void conversions(void)
     CHECK(ConvertLengthToIpv4Mask(0, &m) == NO_ERROR && m == 0);
     CHECK(ConvertLengthToIpv4Mask(33, &m) == ERROR_INVALID_PARAMETER && m == INADDR_NONE);
     NET_LUID luid;
-    CHECK(ConvertInterfaceAliasToLuid(L"lo", &luid) == NO_ERROR && luid.Info.IfType == IF_TYPE_SOFTWARE_LOOPBACK);
+    CHECK(ConvertInterfaceAliasToLuid(L"Loopback Pseudo-Interface 1", &luid) == NO_ERROR && luid.Info.IfType == IF_TYPE_SOFTWARE_LOOPBACK);
     WCHAR alias[64];
-    CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 64) == NO_ERROR && !wcscmp(alias, L"lo"));
+    CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 64) == NO_ERROR && !wcscmp(alias, L"Loopback Pseudo-Interface 1"));
     CHECK(ConvertInterfaceLuidToAlias(&luid, alias, 2) == ERROR_NOT_ENOUGH_MEMORY);
     CHECK(ConvertInterfaceAliasToLuid(L"no such interface", &luid) == ERROR_INVALID_PARAMETER);
     GUID g = { 0x12345678, 0x9abc, 0xdef0, { 1, 2, 3, 4, 5, 6, 7, 8 } }, g2;
@@ -1480,15 +1480,15 @@ static void test_iphlpapi_427(void)
         CHECK(rem_a2l(NULL, L"lo", &l2) == NO_ERROR && l2.Value == lo_luid.Value);
         CHECK(rem_i2l(L"localhost", lo, &l2) == NO_ERROR && l2.Value == lo_luid.Value);
         WCHAR al[64]; GUID gg; NET_IFINDEX idx2 = 0;
-        CHECK(rem_l2a(NULL, &lo_luid, al, 64) == NO_ERROR && !wcscmp(al, L"lo"));
+        CHECK(rem_l2a(NULL, &lo_luid, al, 64) == NO_ERROR && !wcscmp(al, L"Loopback Pseudo-Interface 1"));
         /* H2: large SIZE_T (> INT_MAX) into small buffer must not truncate to 0/negative or over-probe */
         {
-            WCHAR small_al[16];
+            WCHAR small_al[32];
             SIZE_T huge_len = (sizeof(SIZE_T) > 4) ? ((SIZE_T)1ULL << 32) : (SIZE_T)0x80000000U;
             memset(small_al, 0xCC, sizeof small_al);
-            CHECK(rem_l2a(NULL, &lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"lo"));
+            CHECK(rem_l2a(NULL, &lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"Loopback Pseudo-Interface 1"));
             memset(small_al, 0xCC, sizeof small_al);
-            CHECK(ConvertInterfaceLuidToAlias(&lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"lo"));
+            CHECK(ConvertInterfaceLuidToAlias(&lo_luid, small_al, huge_len) == NO_ERROR && !wcscmp(small_al, L"Loopback Pseudo-Interface 1"));
             memset(small_al, 0xCC, sizeof small_al);
             CHECK(ConvertInterfaceLuidToNameW(&lo_luid, small_al, huge_len) == NO_ERROR && small_al[0] != 0);
             NET_LUID bogus_luid = { 0 }; bogus_luid.Value = 0x123456789ABCDEF0ULL;

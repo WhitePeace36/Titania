@@ -5184,3 +5184,19 @@ src/loader_api.cpp        ^(rtl|wave_1312_track1_pass2_audit)\b
 src/ntdll_rtl_ext.cpp     ^(rtl|ntdll|wave_1312_track1_pass2_audit)\b
 src/file.cpp              ^(files|wave_1312_track1_pass2_audit)\b
 src/kernel32.cpp          ^(rtl|kernelext|wave_1312_track1_pass2_audit)\b
+
+# wave_1314_track3_pass2_audit: Track 3 Pass-2 P0/P1 audit fixes & cryptnet Win11 26100 conformance
+tests/wave_1314_track3_pass2_audit.c ^wave_1314_track3_pass2_audit\b
+src/cryptxml.cpp          ^wave_1314_track3_pass2_audit\b
+src/snmp_net_ext.cpp      ^wave_1314_track3_pass2_audit\b
+src/samlib.cpp            ^wave_1314_track3_pass2_audit\b
+src/wmi.cpp               ^wave_1314_track3_pass2_audit\b
+src/iphlpapi.cpp          ^wave_1314_track3_pass2_audit\b
+src/iphlpapi_shared.h     ^wave_1314_track3_pass2_audit\b
+src/crypt_msg.cpp         ^wave_1314_track3_pass2_audit\b
+src/urlmon.cpp            ^wave_1314_track3_pass2_audit\b
+src/rasapi32_pbk.cpp      ^wave_1314_track3_pass2_audit\b
+src/taskschd.cpp          ^wave_1314_track3_pass2_audit\b
+src/winhttp.cpp           ^wave_1314_track3_pass2_audit\b
+src/wininet.cpp           ^wave_1314_track3_pass2_audit\b
+src/cryptnet.cpp          ^wave_1314_track3_pass2_audit\b

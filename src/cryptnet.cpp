@@ -176,36 +176,89 @@ void collect_aia_urls(AUTHORITY_INFO_ACCESS *aia, int want_nid, UrlCollection &o
     if (added) out.groups.push_back(added);
 }
 
+bool ext_oid_eq(const EXT &ex, const char *want_oid)
+{
+    size_t olen = 0;
+    return ex.pszObjId && tt_safe_cstrnlen(ex.pszObjId, 128, &olen) && strcmp(ex.pszObjId, want_oid) == 0;
+}
+
+bool ext_value_readable(const EXT &ex)
+{
+    return ex.Value.pbData && ex.Value.cbData && ex.Value.cbData <= MAX_RETRIEVAL_BYTES &&
+           tt_mem_readable(ex.Value.pbData, ex.Value.cbData);
+}
+
 void collect_cert_cdp(const CERT_CONTEXT *c, int nid, UrlCollection &out)
 {
-    X509 *x = cert_x509(c);
-    if (!x) return;
-    STACK_OF(DIST_POINT) *dps = (STACK_OF(DIST_POINT) *)X509_get_ext_d2i(x, nid, nullptr, nullptr);
-    collect_cdp_urls(dps, out);
-    CRL_DIST_POINTS_free(dps);
+    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo ||
+        !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo)) return;
+    const char *want_oid = (nid == NID_freshest_crl) ? "2.5.29.46" : "2.5.29.31";
+    size_t ext_bytes = 0;
+    if (!c->pCertInfo->cExtension || !c->pCertInfo->rgExtension ||
+        !tt::checked_mul((size_t)c->pCertInfo->cExtension, sizeof(EXT), &ext_bytes) ||
+        !tt_mem_readable(c->pCertInfo->rgExtension, ext_bytes))
+        return;
+    for (DWORD i = 0; i < c->pCertInfo->cExtension; i++) {
+        const EXT &ex = c->pCertInfo->rgExtension[i];
+        if (!ext_oid_eq(ex, want_oid) || !ext_value_readable(ex)) continue;
+        const unsigned char *p = ex.Value.pbData;
+        STACK_OF(DIST_POINT) *dps = d2i_CRL_DIST_POINTS(nullptr, &p, (long)ex.Value.cbData);
+        if (dps) {
+            collect_cdp_urls(dps, out);
+            CRL_DIST_POINTS_free(dps);
+        }
+    }
 }
 
 void collect_cert_aia(const CERT_CONTEXT *c, int want_nid, UrlCollection &out)
 {
-    X509 *x = cert_x509(c);
-    if (!x) return;
-    AUTHORITY_INFO_ACCESS *aia = (AUTHORITY_INFO_ACCESS *)X509_get_ext_d2i(x, NID_info_access, nullptr, nullptr);
-    collect_aia_urls(aia, want_nid, out);
-    AUTHORITY_INFO_ACCESS_free(aia);
+    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo ||
+        !tt_mem_readable(c->pCertInfo, sizeof *c->pCertInfo)) return;
+    size_t ext_bytes = 0;
+    if (!c->pCertInfo->cExtension || !c->pCertInfo->rgExtension ||
+        !tt::checked_mul((size_t)c->pCertInfo->cExtension, sizeof(EXT), &ext_bytes) ||
+        !tt_mem_readable(c->pCertInfo->rgExtension, ext_bytes))
+        return;
+    for (DWORD i = 0; i < c->pCertInfo->cExtension; i++) {
+        const EXT &ex = c->pCertInfo->rgExtension[i];
+        if (!ext_oid_eq(ex, "1.3.6.1.5.5.7.1.1") || !ext_value_readable(ex)) continue;
+        const unsigned char *p = ex.Value.pbData;
+        AUTHORITY_INFO_ACCESS *aia = d2i_AUTHORITY_INFO_ACCESS(nullptr, &p, (long)ex.Value.cbData);
+        if (aia) {
+            collect_aia_urls(aia, want_nid, out);
+            AUTHORITY_INFO_ACCESS_free(aia);
+        }
+    }
 }
 
 void collect_crl_ext(const CRL_CONTEXT *crl, int ext_nid, bool is_aia, UrlCollection &out)
 {
-    X509_CRL *xc = crl_x509(crl);
-    if (!xc) return;
-    if (is_aia) {
-        AUTHORITY_INFO_ACCESS *aia = (AUTHORITY_INFO_ACCESS *)X509_CRL_get_ext_d2i(xc, NID_info_access, nullptr, nullptr);
-        collect_aia_urls(aia, NID_ad_ca_issuers, out);
-        AUTHORITY_INFO_ACCESS_free(aia);
-    } else {
-        STACK_OF(DIST_POINT) *dps = (STACK_OF(DIST_POINT) *)X509_CRL_get_ext_d2i(xc, ext_nid, nullptr, nullptr);
-        collect_cdp_urls(dps, out);
-        CRL_DIST_POINTS_free(dps);
+    if (!crl || !tt_mem_readable(crl, sizeof *crl) || !crl->pCrlInfo ||
+        !tt_mem_readable(crl->pCrlInfo, sizeof *crl->pCrlInfo)) return;
+    const char *want_oid = is_aia ? "1.3.6.1.5.5.7.1.1"
+                         : (ext_nid == NID_freshest_crl ? "2.5.29.46" : "2.5.29.31");
+    size_t ext_bytes = 0;
+    if (!crl->pCrlInfo->cExtension || !crl->pCrlInfo->rgExtension ||
+        !tt::checked_mul((size_t)crl->pCrlInfo->cExtension, sizeof(EXT), &ext_bytes) ||
+        !tt_mem_readable(crl->pCrlInfo->rgExtension, ext_bytes))
+        return;
+    for (DWORD i = 0; i < crl->pCrlInfo->cExtension; i++) {
+        const EXT &ex = crl->pCrlInfo->rgExtension[i];
+        if (!ext_oid_eq(ex, want_oid) || !ext_value_readable(ex)) continue;
+        const unsigned char *p = ex.Value.pbData;
+        if (is_aia) {
+            AUTHORITY_INFO_ACCESS *aia = d2i_AUTHORITY_INFO_ACCESS(nullptr, &p, (long)ex.Value.cbData);
+            if (aia) {
+                collect_aia_urls(aia, NID_ad_ca_issuers, out);
+                AUTHORITY_INFO_ACCESS_free(aia);
+            }
+        } else {
+            STACK_OF(DIST_POINT) *dps = d2i_CRL_DIST_POINTS(nullptr, &p, (long)ex.Value.cbData);
+            if (dps) {
+                collect_cdp_urls(dps, out);
+                CRL_DIST_POINTS_free(dps);
+            }
+        }
     }
 }
 
@@ -454,7 +507,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
 
     std::vector<BYTE> der;
     if (!maybe_pem_to_der(raw, der) || der.empty()) {
-        err_out = E_ASN1_BADTAG;
+        err_out = E_NO_MATCH;
         return false;
     }
 
@@ -480,7 +533,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             BLOB b = { (DWORD)der.size(), der.data() };
             void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* PKCS7 */, 0x10001, 0, 0, &b);
             if (p7st) { *ppvObject = p7st; return true; }
-            err_out = E_ASN1_BADTAG;
+            err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_cert_t)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
@@ -498,7 +551,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
                 return true;
             }
         }
-        err_out = E_ASN1_BADTAG;
+        err_out = E_NO_MATCH;
         return false;
     }
 
@@ -509,12 +562,12 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             auto padd = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
             if (padd(st, 1, der.data(), (DWORD)der.size(), 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
-            err_out = E_ASN1_BADTAG;
+            err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_crl_t)tt_builtin_lookup("crypt32", "CertCreateCRLContext");
         const CRL_CONTEXT *crl = pmk(1, der.data(), (DWORD)der.size());
-        if (!crl) { err_out = E_ASN1_BADTAG; return false; }
+        if (!crl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)crl;
         return true;
     }
@@ -526,12 +579,12 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             auto padd = (add_ctl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCTLToStore");
             if (padd(st, 0x10001, der.data(), (DWORD)der.size(), 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
-            err_out = E_ASN1_BADTAG;
+            err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_ctl_t)tt_builtin_lookup("crypt32", "CertCreateCTLContext");
         const CTL_CONTEXT *ctl = pmk(0x10001, der.data(), (DWORD)der.size());
-        if (!ctl) { err_out = E_ASN1_BADTAG; return false; }
+        if (!ctl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)ctl;
         return true;
     }
@@ -539,7 +592,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
     if (id == 4 /* CONTEXT_OID_PKCS7 */) {
         BLOB b = { (DWORD)der.size(), der.data() };
         void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &b);
-        if (!p7st) { err_out = E_ASN1_BADTAG; return false; }
+        if (!p7st) { err_out = E_NO_MATCH; return false; }
         *ppvObject = p7st;
         return true;
     }
@@ -560,7 +613,7 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
         BLOB b = { (DWORD)der.size(), der.data() };
         void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
         if (p7st) { *ppvObject = p7st; return true; }
-        err_out = E_ASN1_BADTAG;
+        err_out = E_NO_MATCH;
         return false;
     }
 
@@ -578,8 +631,53 @@ bool crl_valid_at(const CRL_CONTEXT *crl, uint64_t when)
     return true;
 }
 
-/* Check if cert is revoked by crl: 0 = not revoked (valid signed CRL matches issuer), 1 = revoked, -1 = CRL not applicable */
-int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer, uint64_t when, DWORD *reason_out)
+/* Verify CRL's Authority Key Identifier (2.5.29.35), if present, is valid ASN.1 and matches issuer's SKI (2.5.29.14). */
+bool crl_aki_matches_issuer(const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer)
+{
+    if (!crl || !crl->pCrlInfo || !crl->pCrlInfo->cExtension || !crl->pCrlInfo->rgExtension) return true;
+    size_t ext_bytes = 0;
+    if (!tt::checked_mul((size_t)crl->pCrlInfo->cExtension, sizeof(EXT), &ext_bytes) ||
+        !tt_mem_readable(crl->pCrlInfo->rgExtension, ext_bytes))
+        return false;
+    const EXT *aki_ext = nullptr;
+    for (DWORD i = 0; i < crl->pCrlInfo->cExtension; i++) {
+        if (ext_oid_eq(crl->pCrlInfo->rgExtension[i], "2.5.29.35")) {
+            aki_ext = &crl->pCrlInfo->rgExtension[i];
+            break;
+        }
+    }
+    if (!aki_ext) return true;
+    if (!ext_value_readable(*aki_ext)) return false;
+    const unsigned char *p = aki_ext->Value.pbData;
+    AUTHORITY_KEYID *aki = d2i_AUTHORITY_KEYID(nullptr, &p, (long)aki_ext->Value.cbData);
+    if (!aki) return false;
+    bool ok = true;
+    size_t iext_bytes = 0;
+    if (aki->keyid && issuer && issuer->pCertInfo && issuer->pCertInfo->cExtension && issuer->pCertInfo->rgExtension &&
+        tt::checked_mul((size_t)issuer->pCertInfo->cExtension, sizeof(EXT), &iext_bytes) &&
+        tt_mem_readable(issuer->pCertInfo->rgExtension, iext_bytes)) {
+        for (DWORD i = 0; i < issuer->pCertInfo->cExtension; i++) {
+            const EXT &se = issuer->pCertInfo->rgExtension[i];
+            if (!ext_oid_eq(se, "2.5.29.14") || !ext_value_readable(se)) continue;
+            const unsigned char *sp = se.Value.pbData;
+            ASN1_OCTET_STRING *ski = d2i_ASN1_OCTET_STRING(nullptr, &sp, (long)se.Value.cbData);
+            if (!ski) { ok = false; break; }
+            ok = ASN1_OCTET_STRING_cmp(aki->keyid, ski) == 0;
+            ASN1_OCTET_STRING_free(ski);
+            break;
+        }
+    }
+    AUTHORITY_KEYID_free(aki);
+    return ok;
+}
+
+/* Check if cert is revoked by crl:
+ *   1 = revoked (cert in CRL with RevocationDate <= when, honored even if CRL is expired)
+ *   0 = not revoked (valid signed, AKI-matching, time-valid CRL at crl_now)
+ *  -2 = matching signed CRL found, cert not revoked at `when`, but CRL is expired/not time-valid at `crl_now`
+ *  -1 = CRL not applicable (wrong issuer, bad signature, or bad/mismatched AKI) */
+int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer,
+                           uint64_t when, uint64_t crl_now, DWORD *reason_out)
 {
     if (!cert || !cert->pCertInfo || !crl || !crl->pCrlInfo || !issuer || !issuer->pCertInfo) return -1;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
@@ -588,15 +686,39 @@ int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, con
     DWORD verr = 0;
     if (!verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &verr))
         return -1;
-    if (!crl_valid_at(crl, when)) return -1;
+    if (!crl_aki_matches_issuer(crl, issuer)) return -1;
     for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) {
         const CRL_ENTRY &e = crl->pCrlInfo->rgCRLEntry[i];
         if (int_eq_blob(e.SerialNumber, cert->pCertInfo->SerialNumber)) {
-            if (reason_out) *reason_out = 0;
-            return 1;
+            if (ft64(e.RevocationDate) <= when) {
+                DWORD reason = 0;
+                for (DWORD k = 0; k < e.cExtension; k++) {
+                    if (e.rgExtension[k].pszObjId && !strcmp(e.rgExtension[k].pszObjId, "2.5.29.21")) {
+                        DWORD derr = 0;
+                        int *v = (int *)decode_alloc(x509_type(29), e.rgExtension[k].Value.pbData, e.rgExtension[k].Value.cbData, &derr);
+                        if (v) { reason = (DWORD)*v; tt_heap_free(v); }
+                        break;
+                    }
+                }
+                if (reason_out) *reason_out = reason;
+                return 1;
+            }
+            break;
         }
     }
+    if (!crl_valid_at(crl, crl_now)) return -2;
     return 0;
+}
+
+bool cert_has_rev_urls(const CERT_CONTEXT *cert)
+{
+    UrlCollection col;
+    collect_cert_cdp(cert, NID_crl_distribution_points, col);
+    if (!col.urls.empty()) return true;
+    collect_cert_cdp(cert, NID_freshest_crl, col);
+    if (!col.urls.empty()) return true;
+    collect_cert_aia(cert, NID_ad_OCSP, col);
+    return !col.urls.empty();
 }
 
 bool cert_is_self_signed_verified(const CERT_CONTEXT *cert)
@@ -674,8 +796,13 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     std::string url = w2u(pszUrl);
     size_t max_bytes = DEFAULT_MAX_BYTES;
     const FT *resync = nullptr;
+    FT *last_sync_ptr = nullptr;
     DWORD *http_status_ptr = nullptr;
     if (pAuxInfo && tt_mem_readable(pAuxInfo, sizeof(DWORD))) {
+        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *) &&
+            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pLastSyncTime) + sizeof(FT *)) &&
+            pAuxInfo->pLastSyncTime && tt_mem_writable(pAuxInfo->pLastSyncTime, sizeof(FT)))
+            last_sync_ptr = pAuxInfo->pLastSyncTime;
         if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
             pAuxInfo->dwMaxUrlRetrievalByteCount)
@@ -712,6 +839,8 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
 
     if (!decode_retrieved_object(pszObjectOid, dwRetrievalFlags, raw, ppvObject, err))
         return fail(err);
+    if (last_sync_ptr)
+        *last_sync_ptr = ft_of(now_ft());
 
     TT_TRACE("CryptRetrieveObjectByUrlW(%s, oid=%p, flags=%#x) -> OK (%zu bytes)\n", url.c_str(), pszObjectOid, dwRetrievalFlags, raw.size());
     return TRUE;
@@ -784,7 +913,7 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
     if (col.urls.empty()) return fail(E_NOT_FOUND);
     if (!pcbUrlArray || !tt_mem_writable(pcbUrlArray, sizeof *pcbUrlArray) ||
         (pcbUrlInfo && !tt_mem_writable(pcbUrlInfo, sizeof *pcbUrlInfo)))
-        return fail(ERROR_INVALID_PARAMETER);
+        return fail(E_INVALIDARG_);
 
     auto build_arr = [&](packer &pk) -> size_t {
         CRYPT_URL_ARRAY_ *arr = pk.alloc<CRYPT_URL_ARRAY_>();
@@ -1003,7 +1132,6 @@ static WINAPI BOOL tt_CryptFlushTimeValidObject(const char *pszFlushTimeValidOid
 static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevType, DWORD cContext, void **rgpvContext,
                                               DWORD dwFlags, CERT_REVOCATION_PARA_ *pRevPara, CERT_REVOCATION_STATUS_ *pRevStatus)
 {
-    (void)dwEncodingType;
     if (!pRevStatus || !tt_mem_writable(pRevStatus, offsetof(CERT_REVOCATION_STATUS_, fHasFreshnessTime))) {
         tt_raise_av(0, pRevStatus);
         return fail(ERROR_INVALID_PARAMETER);
@@ -1017,7 +1145,8 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         pRevStatus->dwError = E_INVALIDARG_;
         return fail(E_INVALIDARG_);
     }
-    if (dwRevType != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) {
+    if ((dwEncodingType & 0xFFFFu) != 1 /* X509_ASN_ENCODING */ ||
+        dwRevType != 1 /* CERT_CONTEXT_REVOCATION_TYPE */) {
         pRevStatus->dwError = E_NO_REVOCATION_CHECK;
         return fail(E_NO_REVOCATION_CHECK);
     }
@@ -1030,7 +1159,8 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
     DWORD cCertStore = 0;
     void **rgCertStore = nullptr;
     void *crl_store = nullptr;
-    uint64_t when = now_ft();
+    uint64_t crl_now = now_ft();
+    uint64_t ft_use = 0, ft_cur = 0;
     DWORD timeout = DEFAULT_TIMEOUT_MS;
     if (pRevPara) {
         if (!tt_mem_readable(pRevPara, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
@@ -1053,12 +1183,18 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         if (ps >= offsetof(CERT_REVOCATION_PARA_, dwUrlRetrievalTimeout) &&
             tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, dwUrlRetrievalTimeout)) &&
             pRevPara->pftTimeToUse && tt_mem_readable(pRevPara->pftTimeToUse, sizeof(FT)))
-            when = ft64(*pRevPara->pftTimeToUse);
+            ft_use = ft64(*pRevPara->pftTimeToUse);
         if (ps >= offsetof(CERT_REVOCATION_PARA_, fCheckFreshnessTime) &&
             tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, fCheckFreshnessTime)) &&
             pRevPara->dwUrlRetrievalTimeout)
             timeout = pRevPara->dwUrlRetrievalTimeout;
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, pftCurrentTime) + sizeof(FT *) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, pftCurrentTime) + sizeof(FT *)) &&
+            pRevPara->pftCurrentTime && tt_mem_readable(pRevPara->pftCurrentTime, sizeof(FT)))
+            ft_cur = ft64(*pRevPara->pftCurrentTime);
     }
+    if (ft_cur) crl_now = ft_cur;
+    uint64_t when = ft_use ? ft_use : crl_now;
 
     for (DWORD i = 0; i < cContext; i++) {
         const CERT_CONTEXT *cert = (const CERT_CONTEXT *)rgpvContext[i];
@@ -1075,12 +1211,17 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         const CERT_CONTEXT *issuer = resolve_issuer_cert(cert, i, cContext, rgpvContext, dwFlags,
                                                          explicit_issuer, cCertStore, rgCertStore, crl_store);
         int verdict = -1;
+        bool saw_stale_crl = false;
         DWORD reason = 0;
 
         auto check_store = [&](void *st) {
             if (!safe_store_is(st)) return;
             for (const CRL_CONTEXT *crl : store_crls(st)) {
-                if (verdict < 0) verdict = check_cert_against_crl(cert, crl, issuer, when, &reason);
+                if (verdict < 0) {
+                    int r = check_cert_against_crl(cert, crl, issuer, when, crl_now, &reason);
+                    if (r == -2) saw_stale_crl = true;
+                    else if (r >= 0) verdict = r;
+                }
                 crl_free(crl);
             }
         };
@@ -1093,11 +1234,13 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         /* 2. Check CRLs via CDP URLs if not yet determined */
         if (verdict < 0 && issuer) {
             DWORD rflags = (dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0;
-            FT ft_when = ft_of(when);
+            FT ft_when = ft_of(crl_now);
             void *fetched = nullptr;
             if (tt_CryptGetTimeValidObject((const char *)3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */, (void *)cert, issuer,
                                            &ft_when, rflags, timeout, &fetched, nullptr, nullptr) && fetched) {
-                verdict = check_cert_against_crl(cert, (const CRL_CONTEXT *)fetched, issuer, when, &reason);
+                int r = check_cert_against_crl(cert, (const CRL_CONTEXT *)fetched, issuer, when, crl_now, &reason);
+                if (r == -2) saw_stale_crl = true;
+                else if (r >= 0) verdict = r;
                 crl_free((const CRL_CONTEXT *)fetched);
             }
         }
@@ -1110,9 +1253,10 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
             return fail(E_REVOKED);
         }
         if (verdict < 0) {
+            DWORD err = (saw_stale_crl || cert_has_rev_urls(cert)) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK;
             pRevStatus->dwIndex = i;
-            pRevStatus->dwError = E_REVOCATION_OFFLINE;
-            return fail(E_REVOCATION_OFFLINE);
+            pRevStatus->dwError = err;
+            return fail(err);
         }
     }
     return TRUE;

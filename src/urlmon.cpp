@@ -22,6 +22,9 @@
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
+#include "util/ascii.h"
+#include "util/guid.h"
+#include "util/str_conv.h"
 #include <map>
 #include <memory>
 #include <new>
@@ -917,41 +920,15 @@ bool sniffable(const WCHAR *mime)
 bool is_ascii_alpha(char16_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 bool is_ascii_digit(char16_t c) { return c >= '0' && c <= '9'; }
 bool is_ascii_hex(char16_t c) { return is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-char16_t to_ascii_lower(char16_t c) { return (c >= 'A' && c <= 'Z') ? (char16_t)(c + 32) : c; }
-
-int hex_val(char16_t c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
 
 std::string ascii_lower(const WCHAR *s, size_t n)
 {
     std::string out;
     out.reserve(n);
     for (size_t i = 0; i < n; i++) {
-        WCHAR c = s[i];
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        out.push_back(c < 128 ? (char)c : '?');
+        uint32_t c = tt_ascii_tolower((uint16_t)s[i]);
+        out.push_back(c < 128u ? (char)c : '?');
     }
-    return out;
-}
-
-std::u16string u16_lower_ascii(const std::u16string &s)
-{
-    std::u16string out;
-    out.reserve(s.size());
-    for (char16_t c : s) out.push_back(to_ascii_lower(c));
-    return out;
-}
-
-std::u16string ascii_to_u16(const char *s)
-{
-    std::u16string out;
-    if (!s) return out;
-    while (*s) out.push_back((char16_t)(unsigned char)*s++);
     return out;
 }
 
@@ -1009,7 +986,7 @@ std::u16string decode_unreserved_str(const std::u16string &in)
     out.reserve(in.size());
     for (size_t i = 0; i < in.size(); i++) {
         if (in[i] == '%' && i + 2 < in.size()) {
-            int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
+            int h1 = tt_hex_val(in[i + 1]), h2 = tt_hex_val(in[i + 2]);
             if (h1 >= 0 && h2 >= 0) {
                 char16_t ch = (char16_t)((h1 << 4) | h2);
                 bool unres = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
@@ -1035,7 +1012,7 @@ std::u16string percent_decode_str(const std::u16string &in, bool decode_extra)
         char16_t c = in[i];
         if (!decode_extra && (c == '?' || c == '#')) in_extra = true;
         if (!in_extra && c == '%' && i + 2 < in.size()) {
-            int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
+            int h1 = tt_hex_val(in[i + 1]), h2 = tt_hex_val(in[i + 2]);
             if (h1 >= 0 && h2 >= 0) {
                 out.push_back((char16_t)((h1 << 4) | h2));
                 i += 2;
@@ -1189,7 +1166,7 @@ bool is_ipv6_host(const std::u16string &h)
 
 std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
 {
-    std::u16string low = u16_lower_ascii(raw);
+    std::u16string low = tt_u16_ascii_lower(raw);
     std::u16string zone;
     size_t pct = low.find('%');
     if (pct != std::u16string::npos) {
@@ -1245,7 +1222,7 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
             if (end == i || end - i > 4 || cnt >= lim) return false;
             uint32_t v = 0;
             for (size_t k = i; k < end; k++) {
-                int hv = hex_val(s[k]);
+                int hv = tt_hex_val(s[k]);
                 if (hv < 0) return false;
                 v = (v << 4) | (uint32_t)hv;
             }
@@ -1307,7 +1284,7 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
         char v4buf[32];
         snprintf(v4buf, sizeof v4buf, "%u.%u.%u.%u",
                  (words[6] >> 8) & 0xFFu, words[6] & 0xFFu, (words[7] >> 8) & 0xFFu, words[7] & 0xFFu);
-        out += ascii_to_u16(v4buf);
+        out += tt_ascii_to_u16(v4buf);
     }
     return out + zone;
 }
@@ -1344,7 +1321,7 @@ bool canonicalize_ipv4_host(const std::u16string &h, std::u16string &out)
         if (end - i >= 2 && h[i] == '0' && (h[i + 1] == 'x' || h[i + 1] == 'X')) {
             if (end - i == 2) return false;
             for (size_t k = i + 2; k < end; k++) {
-                int hv = hex_val(h[k]);
+                int hv = tt_hex_val(h[k]);
                 if (hv < 0) return false;
                 val = (val << 4) | (uint64_t)hv;
                 if (val > 0xFFFFFFFFull) return false;
@@ -1381,7 +1358,7 @@ bool canonicalize_ipv4_host(const std::u16string &h, std::u16string &out)
     }
     char buf[32];
     snprintf(buf, sizeof buf, "%u.%u.%u.%u", (ip >> 24) & 255u, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
-    out = ascii_to_u16(buf);
+    out = tt_ascii_to_u16(buf);
     return true;
 }
 
@@ -1404,7 +1381,7 @@ DWORD classify_host(const std::u16string &h)
     std::u16string ipv4_tmp;
     if (is_ipv4_host(h) || canonicalize_ipv4_host(h, ipv4_tmp)) return Uri_HOST_IPV4_;
     for (char16_t c : h) if (c >= 0x80) return Uri_HOST_IDN_;
-    std::u16string low = u16_lower_ascii(h);
+    std::u16string low = tt_u16_ascii_lower(h);
     if (low.find(u"xn--") != std::u16string::npos && idn_display_host(low) != low)
         return Uri_HOST_IDN_;
     return Uri_HOST_DNS_;
@@ -1414,7 +1391,7 @@ bool has_invalid_pct(const std::u16string &s)
 {
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '%') {
-            if (i + 2 >= s.size() || hex_val(s[i + 1]) < 0 || hex_val(s[i + 2]) < 0)
+            if (i + 2 >= s.size() || tt_hex_val(s[i + 1]) < 0 || tt_hex_val(s[i + 2]) < 0)
                 return true;
             i += 2;
         }
@@ -1480,7 +1457,7 @@ bool compute_domain(const std::u16string &host, DWORD host_type, std::u16string 
     }
     size_t prev_dot = host.rfind('.', last_dot - 1);
     size_t sld_start = (prev_dot == std::u16string::npos) ? 0 : prev_dot + 1;
-    std::u16string sld = u16_lower_ascii(host.substr(sld_start, last_dot - sld_start));
+    std::u16string sld = tt_u16_ascii_lower(host.substr(sld_start, last_dot - sld_start));
     bool two_level_cctld = (tld_len <= 2) &&
         (sld == u"co" || sld == u"com" || sld == u"edu" || sld == u"gov" ||
          sld == u"mil" || sld == u"net" || sld == u"org");
@@ -1555,7 +1532,7 @@ std::u16string file_uri_to_dos_path(const std::u16string &host, const std::u16st
         /* Already a UNC DOS path (e.g. produced with Uri_CREATE_FILE_USE_DOS_PATH) */
         dos = path;
     } else if (!host.empty()) {
-        std::u16string hlow = u16_lower_ascii(host);
+        std::u16string hlow = tt_u16_ascii_lower(host);
         bool drive_path = (path.size() >= 3 && path[0] == '/' && is_ascii_alpha(path[1]) && (path[2] == ':' || path[2] == '|')) ||
                           (path.size() >= 2 && is_ascii_alpha(path[0]) && (path[1] == ':' || path[1] == '|'));
         if (hlow == u"localhost" && drive_path) {
@@ -1582,8 +1559,8 @@ std::u16string normalize_file_uri_path(const std::u16string &host, const std::u1
     std::u16string p = path;
     for (char16_t &c : p) if (c == '\\') c = '/';
     if (!host.empty() && p.size() >= 2 + host.size() && p[0] == '/' && p[1] == '/') {
-        std::u16string pfx = u16_lower_ascii(p.substr(2, host.size()));
-        if (pfx == u16_lower_ascii(host) &&
+        std::u16string pfx = tt_u16_ascii_lower(p.substr(2, host.size()));
+        if (pfx == tt_u16_ascii_lower(host) &&
             (p.size() == 2 + host.size() || p[2 + host.size()] == '/')) {
             p = p.substr(2 + host.size());
         }
@@ -1818,7 +1795,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                 host = main_part.substr(2, slash - 2);
                 path = main_part.substr(slash);
             }
-            if (canon) host = u16_lower_ascii(host);
+            if (canon) host = tt_u16_ascii_lower(host);
             for (char16_t &c : path) if (c == '\\') c = '/';
             if (canon) path = remove_dot_segments(path);
             if (!host.empty()) {
@@ -1883,8 +1860,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
     std::u16string scheme_name;
     bool implicit_wildcard_slashes = false;
     if (colon != std::u16string::npos) {
-        scheme_name = canon ? u16_lower_ascii(s.substr(0, colon)) : s.substr(0, colon);
-        scheme_id = scheme_id_from_name(u16_lower_ascii(scheme_name));
+        scheme_name = canon ? tt_u16_ascii_lower(s.substr(0, colon)) : s.substr(0, colon);
+        scheme_id = scheme_id_from_name(tt_u16_ascii_lower(scheme_name));
         u.set_str(Uri_PROPERTY_SCHEME_NAME_, scheme_name);
         u.set_dw(Uri_PROPERTY_SCHEME_, scheme_id);
         pos = colon + 1;
@@ -2120,18 +2097,18 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     host = hostport;
                 }
                 if (canon && scheme_id != URL_SCHEME_RES_ && !is_unknown_scheme) {
-                    host = u16_lower_ascii(decode_unreserved_str(host));
+                    host = tt_u16_ascii_lower(decode_unreserved_str(host));
                     std::u16string ipv4_canon;
                     if (canonicalize_ipv4_host(host, ipv4_canon)) host = std::move(ipv4_canon);
                     if (std::u16string uni = idn_display_host(host); uni != host) { ace_host = std::move(host); host = std::move(uni); }
-                    if (encode_forbidden) host = u16_lower_ascii(percent_encode_str(host, false, true));   /* Win11: host %XX hex is lowercase */
+                    if (encode_forbidden) host = tt_u16_ascii_lower(percent_encode_str(host, false, true));   /* Win11: host %XX hex is lowercase */
                 }
                 if (scheme_id == URL_SCHEME_RES_) {
                     for (char16_t ch : host) {
                         if (ch == '<' || ch == '>' || ch == '"') return E_INVALIDARG_;
                     }
                 }
-                if (scheme_id == URL_SCHEME_FILE_ && u16_lower_ascii(host) == u"localhost") {
+                if (scheme_id == URL_SCHEME_FILE_ && tt_u16_ascii_lower(host) == u"localhost") {
                     host.clear();
                 }
                 has_host = !host.empty();
@@ -2185,8 +2162,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                 fp.reserve(path.size());
                 for (size_t i = 0; i < path.size(); i++) {
                     if (path[i] == '%') {
-                        if (i + 2 < path.size() && hex_val(path[i + 1]) >= 0 && hex_val(path[i + 2]) >= 0) {
-                            char16_t ch = (char16_t)((hex_val(path[i + 1]) << 4) | hex_val(path[i + 2]));
+                        if (i + 2 < path.size() && tt_hex_val(path[i + 1]) >= 0 && tt_hex_val(path[i + 2]) >= 0) {
+                            char16_t ch = (char16_t)((tt_hex_val(path[i + 1]) << 4) | tt_hex_val(path[i + 2]));
                             bool dec = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == '#';
                             if (dec) { fp.push_back(ch); i += 2; continue; }
@@ -2262,7 +2239,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             auth_out += host_auth;
             if (has_port && (!has_def_port || port != def_port || (u.has_explicit_port && !canon && !(builder_hints & PARSE_URI_HIDE_DEF_PORT_)))) {
                 auth_out.push_back(':');
-                auth_out += (!canon && !raw_port_str.empty()) ? raw_port_str : ascii_to_u16(std::to_string(port).c_str());
+                auth_out += (!canon && !raw_port_str.empty()) ? raw_port_str : tt_ascii_to_u16(std::to_string(port).c_str());
             }
             u.set_str(Uri_PROPERTY_AUTHORITY_, auth_out);
         } else {
@@ -2300,7 +2277,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             abs_auth += host_auth;
             disp_auth += ace_host.empty() ? host_auth : ace_host;   /* Win11: PARSE_FRIENDLY shows the punycode */
             if (has_port && (!has_def_port || port != def_port || (u.has_explicit_port && !canon))) {
-                std::u16string ps = u":" + ((!canon && !raw_port_str.empty()) ? raw_port_str : ascii_to_u16(std::to_string(port).c_str()));
+                std::u16string ps = u":" + ((!canon && !raw_port_str.empty()) ? raw_port_str : tt_ascii_to_u16(std::to_string(port).c_str()));
                 abs_auth += ps;
                 disp_auth += ps;
             }
@@ -2969,7 +2946,7 @@ public:
         auto cb = canon_str(pUri, sb);
         if (ca.first && cb.first) {
             if (sa == URL_SCHEME_FILE_ && sb == URL_SCHEME_FILE_)
-                eq = (u16_lower_ascii(ca.second) == u16_lower_ascii(cb.second)) ? TRUE : FALSE;
+                eq = (tt_u16_ascii_lower(ca.second) == tt_u16_ascii_lower(cb.second)) ? TRUE : FALSE;
             else
                 eq = (ca.second == cb.second) ? TRUE : FALSE;
         }
@@ -3223,7 +3200,7 @@ public:
         pthread_mutex_unlock(&lock_);
 
         DWORD flags = eff_flags;
-        DWORD sid = hs ? scheme_id_from_name(u16_lower_ascii(s)) : URL_SCHEME_UNKNOWN_;
+        DWORD sid = hs ? scheme_id_from_name(tt_u16_ascii_lower(s)) : URL_SCHEME_UNKNOWN_;
         if (!hs && !(flags & Uri_CREATE_ALLOW_RELATIVE_)) return INET_E_INVALID_URL_;
         if (hs) {
             bool ok_sc = (s == u"*");
@@ -3268,7 +3245,7 @@ public:
             bool omit_def_port = has_def_port && port == def_port && (eff_flags & Uri_CREATE_NO_CANONICALIZE_) == 0;
             if (hp && hh && !omit_def_port) {
                 out.push_back(':');
-                out += ascii_to_u16(std::to_string(port).c_str());
+                out += tt_ascii_to_u16(std::to_string(port).c_str());
             }
         } else if (hu || hpw) {
             if (hu) out += u;
@@ -3723,8 +3700,8 @@ static bool reg_read_zone_policy(DWORD zone, DWORD action, DWORD urlZoneReg, DWO
     char zbuf[32], abuf[16];
     snprintf(zbuf, sizeof zbuf, "%u", (unsigned)zone);
     snprintf(abuf, sizeof abuf, "%X", (unsigned)action);
-    std::u16string sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + ascii_to_u16(zbuf);
-    std::u16string vname = ascii_to_u16(abuf);
+    std::u16string sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + tt_ascii_to_u16(zbuf);
+    std::u16string vname = tt_ascii_to_u16(abuf);
 
     HANDLE roots[2] = {};
     int nroots = 0;
@@ -4351,7 +4328,7 @@ public:
         if (fn_open && fn_set && fn_close) {
             char zbuf[32];
             snprintf(zbuf, sizeof zbuf, "%u", (unsigned)dwZone);
-            std::u16string sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + ascii_to_u16(zbuf);
+            std::u16string sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + tt_ascii_to_u16(zbuf);
             HANDLE hk = nullptr;
             if (fn_open(HKEY_CU_UM, (const WCHAR *)sub.c_str(), 0, KEY_WRITE_UM, &hk) == 0 && hk) {
                 fn_set(hk, (const WCHAR *)u"DisplayName", 0, 1, (const BYTE *)copy.szDisplayName,
@@ -4598,18 +4575,6 @@ static bool session_find_namespace(InternetSession &sess, const std::string &sch
                                    tt::IUnknown **cf_out, GUID *clsid_out);
 static bool session_find_mime_filter(InternetSession &sess, const std::string &mime_lo,
                                      tt::IUnknown **cf_out, GUID *clsid_out);
-
-static std::u16string format_guid_u16(const GUID &g)
-{
-    char buf[40];
-    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
-             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
-    std::u16string out;
-    for (const char *p = buf; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
-    return out;
-}
 
 class BindProtocolObj final : public IInternetProtocolEx_um {
     static constexpr DWORD PI_MIMEVERIFICATION_ = 0x00000010u;
@@ -5588,7 +5553,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_unlock(&mu_);
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
 
-        std::u16string clsid_str = format_guid_u16(clsid);
+        std::u16string clsid_str = tt_guid_format_w(clsid);
         pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str());
 
         if (!is_redirect && pr != 0) {
@@ -6033,7 +5998,7 @@ static bool read_feature_from_reg(DWORD feat, bool *out_enabled)
     }
 
     std::u16string sub = u"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\";
-    sub += ascii_to_u16(kFeatureRegNames[feat]);
+    sub += tt_ascii_to_u16(kFeatureRegNames[feat]);
     const HANDLE roots[2] = { HKEY_CU_UM, HKEY_LM_UM };
     const char16_t *kStar = u"*";
 
@@ -6480,16 +6445,6 @@ static WORD mime_clipformat(const std::u16string &mime)
     return 0;
 }
 
-static std::u16string format_guid_braces_um(const GUID &g)
-{
-    char buf[48];
-    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
-             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return ascii_to_u16(buf);
-}
-
 /* Protocol sink/bindinfo bridge for UrlMoniker::BindToStorage with RegisterNameSpace handlers */
 class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     enum TaskKind { TK_SWITCH, TK_PROGRESS, TK_DATA, TK_RESULT };
@@ -6788,7 +6743,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (!clsid_from_mime(mime_, &clsid)) {
             hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
         } else {
-            std::u16string clsid_s = format_guid_braces_um(clsid);
+            std::u16string clsid_s = tt_guid_format_w(clsid);
             if (bsc_) {
                 bsc_->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
                 bsc_->OnProgress(0, 0, 15 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr);
@@ -7379,7 +7334,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
                 IMonikerProp_um *mp = nullptr;
                 if (SUCCEEDED(unk->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
                     if (!mime.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime.c_str());
-                    std::u16string clsid_s = format_guid_braces_um(clsid);
+                    std::u16string clsid_s = tt_guid_format_w(clsid);
                     mp->PutProperty(2 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
                     mp->Release();
                 }
@@ -7739,7 +7694,7 @@ public:
                 }
                 hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
             } else {
-                std::u16string clsid_s = format_guid_braces_um(clsid);
+                std::u16string clsid_s = tt_guid_format_w(clsid);
                 if (bsc) bsc->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
                 auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
                 tt::IUnknown *unk = nullptr;
@@ -7801,8 +7756,8 @@ public:
             auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
             auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
             if (iopen && iopenurl && iclose) {
-                static const char16_t ua[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
-                HANDLE hInet = iopen((const WCHAR *)ua, 0, nullptr, nullptr, 0);
+                std::u16string ua = tt_ascii_to_u16(get_current_ua());
+                HANDLE hInet = iopen((const WCHAR *)ua.c_str(), 0, nullptr, nullptr, 0);
                 if (hInet) {
                     HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0, 0x80000000u, 0);
                     DWORD le = tt_get_last_error();
@@ -8145,8 +8100,8 @@ public:
                 }
             }
 
-            static const char16_t ua[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
-            HANDLE hInet = iopen((const WCHAR *)ua, 0 /* INTERNET_OPEN_TYPE_PRECONFIG */, nullptr, nullptr, 0);
+            std::u16string ua = tt_ascii_to_u16(get_current_ua());
+            HANDLE hInet = iopen((const WCHAR *)ua.c_str(), 0 /* INTERNET_OPEN_TYPE_PRECONFIG */, nullptr, nullptr, 0);
             if (!hInet) {
                 if (bsc) {
                     bind->set_result(proto_clsid, (DWORD)INET_E_CANNOT_CONNECT_);
@@ -8414,7 +8369,7 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(DWORD))) return E_INVALIDARG_;
         std::u16string s = get_url_string();
         DWORD h = 0;
-        for (char16_t c : s) h = h * 31u + (DWORD)to_ascii_lower(c);
+        for (char16_t c : s) h = h * 31u + (DWORD)tt_ascii_tolower(c);
         memcpy(pdwHash, &h, sizeof h);
         return S_OK;
     }
@@ -8730,7 +8685,7 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     base->HasProperty(Uri_PROPERTY_PORT_, &b_has_port);
     if (b_has_port) base->GetPort(&b_port);
 
-    DWORD sid = b_has_scheme ? scheme_id_from_name(u16_lower_ascii(b_scheme)) : URL_SCHEME_UNKNOWN_;
+    DWORD sid = b_has_scheme ? scheme_id_from_name(tt_u16_ascii_lower(b_scheme)) : URL_SCHEME_UNKNOWN_;
     std::u16string t_scheme = b_scheme;
     std::u16string t_host, t_user, t_pass, t_path, t_query, t_frag = r_frag;
     bool t_has_host = false, t_has_user = false, t_has_pass = false, t_has_port = false;
@@ -8845,7 +8800,7 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
         keep_explicit_port = t_has_port && t_has_host && ((dwCombineFlags & URL_DONT_SIMPLIFY_) != 0);
         if (t_has_port && t_has_host && (!has_def_port || t_port != def_port || keep_explicit_port)) {
             out.push_back(':');
-            out += ascii_to_u16(std::to_string(t_port).c_str());
+            out += tt_ascii_to_u16(std::to_string(t_port).c_str());
         }
     }
     if (use_slashes && t_has_host && t_path.empty() && !t_query.empty() && sid != URL_SCHEME_FILE_)
@@ -9147,7 +9102,7 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
     case 3: /* PARSE_SECURITY_URL */ {
         std::u16string scheme;
         if (!iuri_get_str(pIUri, Uri_PROPERTY_SCHEME_NAME_, scheme)) return E_FAIL_;
-        std::u16string slow = u16_lower_ascii(scheme);
+        std::u16string slow = tt_u16_ascii_lower(scheme);
         if (slow != u"res" && slow != u"about" && slow != u"mk" && slow != u"its" && slow != u"mhtml")
             return E_FAIL_;
         IUri_ *sec = nullptr;
@@ -9432,7 +9387,7 @@ static WINAPI HRESULT tt_CoInternetCompareUrl(const WCHAR *pwzUrl1, const WCHAR 
     if (!pwzUrl1 || !pwzUrl2) return E_INVALIDARG_;
     std::u16string s1, s2;
     if (!read_guest_wstr(pwzUrl1, s1) || !read_guest_wstr(pwzUrl2, s2)) return E_INVALIDARG_;
-    bool eq = (dwFlags & 0x1u /* NORM_IGNORECASE */) ? (u16_lower_ascii(s1) == u16_lower_ascii(s2)) : (s1 == s2);
+    bool eq = (dwFlags & 0x1u /* NORM_IGNORECASE */) ? (tt_u16_ascii_lower(s1) == tt_u16_ascii_lower(s2)) : (s1 == s2);
     return eq ? S_OK : S_FALSE;
 }
 
@@ -9541,7 +9496,7 @@ static WINAPI HRESULT tt_CoInternetGetSecurityUrlEx(IUri_ *pUri, IUri_ **ppSecUr
         return tt_CreateUri((const WCHAR *)resolved.c_str(), Uri_CREATE_CANONICALIZE_, 0, ppSecUri);
     }
 
-    DWORD sid = scheme_id_from_name(u16_lower_ascii(scheme));
+    DWORD sid = scheme_id_from_name(tt_u16_ascii_lower(scheme));
     if (sid == URL_SCHEME_FILE_ && !has_host) {
         /* Relative file: URI without host or root/drive (e.g. "file:some file.jpg") -> E_INVALIDARG */
         bool has_drive = path.size() >= 2 &&
@@ -9567,7 +9522,7 @@ static WINAPI HRESULT tt_CoInternetGetSecurityUrlEx(IUri_ *pUri, IUri_ **ppSecUr
         sec += host;
         if (has_port && has_host && (!has_def_port || port != def_port)) {
             sec.push_back(':');
-            sec += ascii_to_u16(std::to_string(port).c_str());
+            sec += tt_ascii_to_u16(std::to_string(port).c_str());
         }
     }
     if (sid == URL_SCHEME_FILE_) {
@@ -10655,7 +10610,7 @@ static WINAPI HRESULT tt_MapBrowserEmulationModeToUserAgent(const DWORD *arg, WC
         if (ver != 5 && ver < 7) return E_FAIL_;
         s = ua_for_version(ver);
     }
-    std::u16string w = ascii_to_u16(s.c_str());
+    std::u16string w = tt_ascii_to_u16(s.c_str());
     return dup_co_wstr((const WCHAR *)w.c_str(), ua);
 }
 
@@ -10975,7 +10930,7 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
         }
         pthread_mutex_unlock(&g_urlmon_ext_lock);
     }
-    std::u16string wtype = ascii_to_u16(type_s.c_str());
+    std::u16string wtype = tt_ascii_to_u16(type_s.c_str());
     return tt_GetClassFileOrMime(pBC, nullptr, nullptr, 0, (const WCHAR *)wtype.c_str(), 0, pclsID);
 }
 

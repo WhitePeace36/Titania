@@ -20,6 +20,7 @@
  * HKLM\SECURITY\Runtime\Ras, which the registry API does not open to programs (Windows keeps them as LSA secrets).
  */
 #include "rasapi32_pbk.h"
+#include "fingerprint.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -38,7 +39,6 @@
 bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out);   /* registry.cpp */
 bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
 void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix);
-char *tt_user_sid_string(void);                                                         /* security.cpp, malloc'd */
 
 namespace pbk {
 namespace {
@@ -473,12 +473,7 @@ std::u16string record_name(bool all_users, DWORD uid)
     snprintf(b, sizeof b, "%u", (unsigned)uid);
     std::string n = b;
     if (!all_users) {
-        static const std::string sid = [] {
-            char *s = tt_user_sid_string();
-            std::string r = s ? s : "";
-            free(s);
-            return r;
-        }();
+        static const std::string sid = tt_fp::user_sid_string();
         n = sid + "_" + n;
     }
     return std::u16string(n.begin(), n.end());
