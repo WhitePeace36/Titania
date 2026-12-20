@@ -7,6 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "nt_io.h"
+#include "util/endian.h"
 #include "util/filetime.h"
 #include "file_internal.h"
 #include "nt_internal.h"
@@ -2844,13 +2845,14 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
         unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
         unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
-        *(DWORD *)(b + 32) = attrs_from_stat(&st, fp) | rp;
+        tt_wr32_le(b + 32, attrs_from_stat(&st, fp) | rp);
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
         extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), nlink);
-        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = S_ISDIR(st.st_mode) ? 0 : st.st_size;   /* a directory has no end of file (NTFS, as fill_standard) */
-        *(DWORD *)(b + 16) = (DWORD)nlink - (dp && nlink ? 1u : 0u);
+        tt_wr64_le(b, (uint64_t)((LONGLONG)st.st_blocks * 512));
+        tt_wr64_le(b + 8, (uint64_t)(S_ISDIR(st.st_mode) ? 0 : (LONGLONG)st.st_size));   /* a directory has no end of file (NTFS, as fill_standard) */
+        tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
@@ -2858,20 +2860,23 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (!w) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* (bug: a NULL name was dereferenced) */
         else {
             size_t l = tt_wcslen(w) * 2;
-            *(DWORD *)buf = (DWORD)l;
+            tt_wr32_le(buf, (DWORD)l);
             if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
             else memcpy((uint8_t *)buf + 4, w, l);
         }
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself or AF_UNIX socket, else 0 */
-        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? tt_file_link_tag(o.get()) : S_ISSOCK(st.st_mode) ? 0x80000023u : 0;
+        tt_wr32_le(buf, attrs_from_stat(&st, fp) | rp);
+        tt_wr32_le((uint8_t *)buf + 4, rp ? tt_file_link_tag(o.get()) : S_ISSOCK(st.st_mode) ? 0x80000023u : 0);
     } else if (cls == 16) {                /* FileStorageInfo */
         static const DWORD si[7] = { 512, 4096, 4096, 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
         memcpy(buf, si, sizeof si);
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
-        memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, fp); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
+        memset(buf, 0, 24);
+        tt_wr64_le(buf, (uint64_t)tt_fp::volume_serial(st.st_dev, o->u.file.fd, fp));
+        tt_wr64_le((uint8_t *)buf + 8, (uint64_t)st.st_ino);
     } else if (cls == 23) {                /* FileCaseSensitiveInfo */
-        *(DWORD *)buf = 0;
+        tt_wr32_le(buf, 0);
     } else if (cls == 7) {                 /* FileStreamInfo: a file's one unnamed data stream; a directory has none */
         static const char16_t name[] = u"::$DATA";
         if (S_ISDIR(st.st_mode)) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }
@@ -2879,7 +2884,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         else {
             uint8_t *b = (uint8_t *)buf;
             LONGLONG sz = st.st_size, alloc = (LONGLONG)st.st_blocks * 512;
-            memset(b, 0, 8); *(DWORD *)(b + 4) = sizeof name - 2;
+            memset(b, 0, 8); tt_wr32_le(b + 4, sizeof name - 2);
             memcpy(b + 8, &sz, 8); memcpy(b + 16, &alloc, 8); memcpy(b + 24, name, sizeof name - 2);
         }
     } else if (cls == 8) {                 /* FileCompressionInfo: LZNT1 where FSCTL_SET_COMPRESSION set the host's flag */
@@ -2892,7 +2897,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     } else if (cls == 13) {                /* FileRemoteProtocolInfo: a local file has none */
         ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER);
     } else if (cls == 17) {                /* FileAlignmentInfo: byte alignment */
-        *(DWORD *)buf = 0;
+        tt_wr32_le(buf, 0);
     } else { ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
     return ok;
 }
@@ -2929,10 +2934,13 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     void *nt_sif = tt_ntdll_hooked(&s_sif, "NtSetInformationFile");
     if (nt == 10 || nt == 65) {
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
-        if (size < 2 * P + 4 || *(DWORD *)((uint8_t *)buf + 2 * P) > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        DWORD nl = *(DWORD *)((uint8_t *)buf + 2 * P);
-        std::u16string name((const char16_t *)((uint8_t *)buf + 2 * P + 4), nl / 2);
-        HANDLE root = *(HANDLE *)((uint8_t *)buf + P);
+        if (size < 2 * P + 4) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        DWORD nl = tt_rd32_le((const uint8_t *)buf + 2 * P);
+        if (nl > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        std::u16string name(nl / 2, u'\0');
+        if (nl / 2) memcpy(&name[0], (const uint8_t *)buf + 2 * P + 4, (nl / 2) * 2);
+        HANDLE root = nullptr;
+        memcpy(&root, (const uint8_t *)buf + P, sizeof root);
         bool bare = name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos && name.find(u':') == std::u16string::npos;
         if (!root && name.compare(0, 4, u"\\\\?\\") == 0) name = u"\\??\\" + name.substr(4);   /* \\?\C:\x */
         else if (!root && !bare && name.compare(0, 4, u"\\??\\") != 0) {

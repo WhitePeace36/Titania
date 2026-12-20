@@ -27,6 +27,7 @@
 #include "builtin_image.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include "util/endian.h"
 #include "util/pe_view.h"
 #include "util/secureboot.h"
 extern int tt_process_is_32bit(HANDLE h);
@@ -117,9 +118,12 @@ NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
         if (c & (1u << 26)) feat |= 0x800000;    /* KF_XSTATE */
     }
     if (__get_cpuid(0x80000001, &a, &b, &c, &d) && (d & (1u << 20))) feat |= 0x20000000;   /* KF_NX_BIT */
-    USHORT *o = (USHORT *)buf;
-    o[0] = arch; o[1] = (USHORT)family; o[2] = (USHORT)(model << 8 | stepping); o[3] = (USHORT)tt_ncpus();
-    *(ULONG *)(o + 4) = feat;
+    uint8_t *o = (uint8_t *)buf;
+    tt_wr16_le(o, arch);
+    tt_wr16_le(o + 2, (uint16_t)family);
+    tt_wr16_le(o + 4, (uint16_t)(model << 8 | stepping));
+    tt_wr16_le(o + 6, (uint16_t)tt_ncpus());
+    tt_wr32_le(o + 8, feat);
     return ST_SUCCESS;
 }
 
@@ -141,22 +145,23 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
         tt_cpu_times(c.data(), n);
         uint64_t idle = 0;
         for (int i = 0; i < n; i++) idle += c[(size_t)i].idle;
-        *(LONGLONG *)b = (LONGLONG)idle;
+        tt_wr64_le(b, idle);
     }
-    ULONG *w = (ULONG *)(b + 32);   /* ReadOperationCount, ... */
     tt_mem mem; tt_mem_snapshot(&mem);   /* one sample, the values GlobalMemoryStatusEx reports */
-    w[3] = (ULONG)(mem.avail / 4096);                                              /* AvailablePages */
-    w[4] = (ULONG)(mem.charge_kb / 4);                                             /* TotalCommittedPages */
-    w[5] = (ULONG)(mem.limit_kb / 4);                                              /* TotalCommitLimit */
+    ULONG commit = (ULONG)(mem.charge_kb / 4);
+    tt_wr32_le(b + 32 + 3 * 4, (ULONG)(mem.avail / 4096));                         /* AvailablePages */
+    tt_wr32_le(b + 32 + 4 * 4, commit);                                            /* TotalCommittedPages */
+    tt_wr32_le(b + 32 + 5 * 4, (ULONG)(mem.limit_kb / 4));                         /* TotalCommitLimit */
     static ULONG peak;
     ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
-    while (w[4] > p && !__atomic_compare_exchange_n(&peak, &p, w[4], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-    w[6] = w[4] > p ? w[4] : p;                                                     /* PeakCommitment */
-    w[7] = (ULONG)file_counter("/proc/vmstat", "pgfault");                          /* PageFaults */
-    w[12] = (ULONG)file_counter("/proc/vmstat", "pgmajfault");                      /* PagesRead */
-    w[13] = w[12];                                                                  /* PageReadIos */
-    w[21] = (ULONG)(mem.nonpaged_kb / 4);                                          /* NonPagedPoolUsage (pages) */
-    w[66] = (ULONG)file_counter("/proc/stat", "ctxt");                             /* ContextSwitches (offset 296) */
+    while (commit > p && !__atomic_compare_exchange_n(&peak, &p, commit, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    tt_wr32_le(b + 32 + 6 * 4, commit > p ? commit : p);                           /* PeakCommitment */
+    tt_wr32_le(b + 32 + 7 * 4, (ULONG)file_counter("/proc/vmstat", "pgfault"));    /* PageFaults */
+    ULONG maj = (ULONG)file_counter("/proc/vmstat", "pgmajfault");
+    tt_wr32_le(b + 32 + 12 * 4, maj);                                              /* PagesRead */
+    tt_wr32_le(b + 32 + 13 * 4, maj);                                              /* PageReadIos */
+    tt_wr32_le(b + 32 + 21 * 4, (ULONG)(mem.nonpaged_kb / 4));                     /* NonPagedPoolUsage (pages) */
+    tt_wr32_le(b + 32 + 66 * 4, (ULONG)file_counter("/proc/stat", "ctxt"));        /* ContextSwitches (offset 296) */
     return ST_SUCCESS;
 }
 
@@ -386,25 +391,25 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
     /* SYSTEM_BOOT_ENVIRONMENT_INFORMATION (32 bytes): x64 takes it up to FirmwareType (20 bytes) and writes what fits;
      * WoW64 wants all of it (Win11 26100) */
     const ULONG min = TT_64 ? 20 : 32, n = len < 32 ? len : 32;
-    if (ret) *ret = len < min ? 32 : n;
+    if (ret) { ULONG rlen = len < min ? 32u : n; memcpy(ret, &rlen, sizeof rlen); }
     if (len < min) return ST_INFO_LENGTH_MISMATCH;
     uint8_t b[32] = {};
     char id[64];
     if (read_line("/proc/sys/kernel/random/boot_id", id, sizeof id)) {   /* 8-4-4-4-12 hex, like a GUID */
         unsigned d1, d2, d3, x[8];
         if (sscanf(id, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &d1, &d2, &d3, &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7]) == 11) {
-            *(uint32_t *)b = d1; *(uint16_t *)(b + 4) = (uint16_t)d2; *(uint16_t *)(b + 6) = (uint16_t)d3;
+            tt_wr32_le(b, d1); tt_wr16_le(b + 4, (uint16_t)d2); tt_wr16_le(b + 6, (uint16_t)d3);
             for (int i = 0; i < 8; i++) b[8 + i] = (uint8_t)x[i];
         }
     }
-    *(ULONG *)(b + 16) = access("/sys/firmware/efi", F_OK) == 0 ? 2 /* FirmwareTypeUefi */ : 1 /* FirmwareTypeBios */;
+    tt_wr32_le(b + 16, access("/sys/firmware/efi", F_OK) == 0 ? 2u /* FirmwareTypeUefi */ : 1u /* FirmwareTypeBios */);
     memcpy(buf, b, n);
     return ST_SUCCESS;
 }
 /* SYSTEM_SECUREBOOT_INFORMATION { BOOLEAN SecureBootEnabled, SecureBootCapable; } */
 NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 {
-    if (ret) *ret = 2;
+    if (ret) { ULONG rlen = 2u; memcpy(ret, &rlen, sizeof rlen); }
     if (len < 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
     if (!tt_efi_is_uefi()) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
     uint8_t *b = (uint8_t *)buf;
@@ -416,28 +421,28 @@ NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 /* SYSTEM_FIRMWARE_TABLE_INFORMATION { ULONG ProviderSignature, Action, TableID, TableBufferLength; UCHAR TableBuffer[]; } */
 NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
 {
-    if (len < 16 || !buf) { if (ret) *ret = 16; return ST_INFO_LENGTH_MISMATCH; }
-    ULONG *h = (ULONG *)buf;
-    ULONG provider = h[0], action = h[1], id = h[2], room = len - 16;
+    if (len < 16 || !buf) { if (ret) { ULONG rlen = 16u; memcpy(ret, &rlen, sizeof rlen); } return ST_INFO_LENGTH_MISMATCH; }
+    uint8_t *hb = (uint8_t *)buf;
+    ULONG provider = tt_rd32_le(hb), action = tt_rd32_le(hb + 4), id = tt_rd32_le(hb + 8), room = len - 16;
     if (provider != 0x41435049u /* ACPI */ && provider != 0x4649524Du /* FIRM */ && provider != 0x52534D42u /* RSMB */) {
-        if (ret) *ret = 0;
+        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
         return ST_NOT_IMPLEMENTED;
     }
     KeepLastError keep;
     UINT n;
-    if (action == 0) { API(enumt, "kernel32", EnumSystemFirmwareTables, UINT (WINAPI *EnumSystemFirmwareTables_t)(DWORD, void *, DWORD)); tt_set_last_error(0); n = enumt(provider, h + 4, room); }
-    else if (action == 1) { API(gett, "kernel32", GetSystemFirmwareTable, UINT (WINAPI *GetSystemFirmwareTable_t)(DWORD, DWORD, void *, DWORD)); tt_set_last_error(0); n = gett(provider, id, h + 4, room); }
+    if (action == 0) { API(enumt, "kernel32", EnumSystemFirmwareTables, UINT (WINAPI *EnumSystemFirmwareTables_t)(DWORD, void *, DWORD)); tt_set_last_error(0); n = enumt(provider, hb + 16, room); }
+    else if (action == 1) { API(gett, "kernel32", GetSystemFirmwareTable, UINT (WINAPI *GetSystemFirmwareTable_t)(DWORD, DWORD, void *, DWORD)); tt_set_last_error(0); n = gett(provider, id, hb + 16, room); }
     else return ST_INVALID_PARAMETER;
     if (!n) {
         DWORD err = tt_get_last_error();
-        if (!err) { h[3] = 0; if (ret) *ret = 16; return ST_SUCCESS; }
-        if (ret) *ret = 0;
+        if (!err) { tt_wr32_le(hb + 12, 0u); if (ret) { ULONG rlen = 16u; memcpy(ret, &rlen, sizeof rlen); } return ST_SUCCESS; }
+        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
         if (err == 1168 /* ERROR_NOT_FOUND */) return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
         if (err == 5 /* ERROR_ACCESS_DENIED */) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
         return ST_NOT_IMPLEMENTED;
     }
-    h[3] = n;
-    if (ret) *ret = 16 + n;
+    tt_wr32_le(hb + 12, n);
+    if (ret) { ULONG rlen = 16u + n; memcpy(ret, &rlen, sizeof rlen); }
     return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 
@@ -507,8 +512,8 @@ NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, need);
     for (size_t i = 0; i < r.size(); i++, b += 32) {
-        *(DWORD *)b = 32; *(DWORD *)(b + 4) = 0;              /* Size, CpuSetInformation */
-        *(DWORD *)(b + 8) = 0x100 + (DWORD)i;                 /* Id */
+        tt_wr32_le(b, 32u); tt_wr32_le(b + 4, 0u);             /* Size, CpuSetInformation */
+        tt_wr32_le(b + 8, 0x100u + (DWORD)i);                  /* Id */
         b[14] = (BYTE)i; b[15] = r[i].core; b[16] = r[i].llc; b[17] = r[i].node; b[18] = r[i].eff;
     }
     return ST_SUCCESS;

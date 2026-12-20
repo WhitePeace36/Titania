@@ -4274,6 +4274,12 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     if (!known0) {
         len = (int)crash_append_hex(line, sizeof line, crash_append_str(line, sizeof line, (size_t)len, " (in titania 0x"), ctx.Rip);
         len = (int)crash_append_str(line, sizeof line, (size_t)len, ")");
+        extern bool tt_ldso_lock_held(pid_t tid);
+        if (tt_ldso_lock_held((pid_t)syscall(SYS_gettid))) {
+            pe_frames(ctx, line, &len, (int)sizeof line, false);
+            crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len);
+            return;
+        }
         host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0, true };
         extern __thread sigjmp_buf *tt_unwind_guard;
         sigjmp_buf jb, *outer = tt_unwind_guard;

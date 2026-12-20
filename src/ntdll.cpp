@@ -5236,8 +5236,9 @@ static WINAPI NTSTATUS_ tt_NtAlertThread(HANDLE h)
     if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, r)) return st;
     if (h != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(h, 0x0004 /* THREAD_ALERT */))
         return ST_ACCESS_DENIED;
-    if (r->u.thread.t && !__atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
-        tt_alert_thread(r->u.thread.t);
+    tt_thread *t = (h == (HANDLE)(LONG_PTR)-2) ? tt_current() : (r ? r->u.thread.t : nullptr);
+    if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE))
+        tt_alert_thread(t);
     return ST_SUCCESS;
 }
 

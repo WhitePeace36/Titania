@@ -410,6 +410,11 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
     tt::Ref f = tt::handle(file_h, 0);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD fa = tt_handle_access(file_h);
+        if (!fa) fa = f->u.file.access;
+        if (fa && !(fa & 0x0001u /* FILE_READ_DATA */)) return ST_ACCESS_DENIED;
+    }
 
     NTSTATUS st = 0;
     if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
@@ -437,6 +442,7 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(file_h);
+    if (!rights) rights = f->u.file.access;
     if (rights && !(rights & FILE_WRITE_DATA_)) return ST_ACCESS_DENIED;
 
     NTSTATUS st = 0;

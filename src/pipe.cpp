@@ -24,6 +24,7 @@
  * Not done: messages larger than the socket buffer (about 200 KiB) on message pipes.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "nt_io.h"
 #include "proclist.h"
 #include <errno.h>
@@ -2292,17 +2293,17 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
     *ok = TRUE;
     uint8_t *b = (uint8_t *)buf;
     ns_slot *s = slot_of(p);
-    if (cls == 0 && size >= 40) { memset(b, 0, 40); *(DWORD *)(b + 32) = p->dir ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */; }
-    else if (cls == 1 && size >= 24) { memset(b, 0, 24); *(LONGLONG *)b = p->dir ? 0 : (s ? s->in_size : 4096); *(DWORD *)(b + 16) = 1; b[21] = p->dir ? 1 : 0; }
+    if (cls == 0 && size >= 40) { memset(b, 0, 40); tt_wr32_le(b + 32, p->dir ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */); }
+    else if (cls == 1 && size >= 24) { memset(b, 0, 24); tt_wr64_le(b, p->dir ? 0ull : (uint64_t)(s ? s->in_size : 4096)); tt_wr32_le(b + 16, 1u); b[21] = p->dir ? 1 : 0; }
     else if (cls == 2 && size >= 4) {
         std::string n = "\\" + p->name;
         WCHAR *w = tt_u2w(n.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) * 2;
-        *(DWORD *)b = l;
+        tt_wr32_le(b, l);
         if (size < 4 + l) { *ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
         else memcpy(b + 4, w, l);
         free(w);
     } else if (cls == 16) { *ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
-    else if (cls == 17 && size >= 4) { *(DWORD *)b = 0; }
+    else if (cls == 17 && size >= 4) { tt_wr32_le(b, 0u); }
     else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
     return true;
 }

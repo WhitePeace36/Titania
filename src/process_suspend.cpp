@@ -161,6 +161,7 @@ static bool ldso_lock_held(pid_t tid)
     for (int i = 0; i < nldso_locks; i++) if (__atomic_load_n(&ldso_locks[i]->__data.__owner, __ATOMIC_RELAXED) == tid) return true;
     return false;
 }
+bool tt_ldso_lock_held(pid_t tid) { return ldso_lock_held(tid); }
 static int ldso_locks_check(struct dl_phdr_info *, size_t, void *arg)
 {
     pid_t me = (pid_t)syscall(SYS_gettid);

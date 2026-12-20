@@ -1765,6 +1765,11 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
     tt::Ref f = tt::handle(h, 0);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD fa = tt_handle_access(h);
+        if (!fa) fa = f->u.file.access;
+        if (fa && !(fa & 0x0102u /* FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES */)) return ST_ACCESS_DENIED;
+    }
     NTSTATUS st = 0;
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_rd(info, len, &st)) return st;

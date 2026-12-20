@@ -14,6 +14,7 @@
  *    shows one on the terminal's alternate screen and switches back.
  */
 #include "titania.h"
+#include "util/str_conv.h"
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -88,12 +89,6 @@ Buffer *active;
 WCHAR title[1024], original_title[1024];
 
 /* ---- terminal output ---- */
-void utf8(std::string &out, WCHAR c)
-{
-    if (c < 0x80) out.push_back((char)c);
-    else if (c < 0x800) { out.push_back((char)(0xC0 | c >> 6)); out.push_back((char)(0x80 | (c & 0x3F))); }
-    else { out.push_back((char)(0xE0 | c >> 12)); out.push_back((char)(0x80 | ((c >> 6) & 0x3F))); out.push_back((char)(0x80 | (c & 0x3F))); }
-}
 /* SGR for a Windows attribute (BGR color bits -> ANSI RGB) */
 void sgr(std::string &out, WORD a)
 {
@@ -123,13 +118,20 @@ void draw(Buffer *b, int x0, int y0, int x1, int y1)
     std::string out;
     int top = b->window.Top, bottom = b->window.Bottom;
     WORD cur = 0xFFFF;
+    std::u16string run;
     for (int y = y0 < top ? top : y0; y <= y1 && y <= bottom && y < b->h; y++) {
         move(out, b, x0, y);
+        run.clear();
         for (int x = x0; x <= x1 && x < b->w; x++) {
             Cell &c = b->at(x, y);
-            if (c.attr != cur) { sgr(out, c.attr); cur = c.attr; }
-            utf8(out, c.ch >= 0x20 ? c.ch : ' ');
+            if (c.attr != cur) {
+                if (!run.empty()) { out += tt_u16_to_utf8(run); run.clear(); }
+                sgr(out, c.attr);
+                cur = c.attr;
+            }
+            run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
         }
+        if (!run.empty()) out += tt_u16_to_utf8(run);
     }
     sgr(out, b->attr);
     move(out, b, b->cx, b->cy);
@@ -991,7 +993,10 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
     int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
     if (fd >= 0) {
         std::string out = "\033]0;";
-        for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) utf8(out, copy[i]);
+        WCHAR clean[1024];
+        size_t cn = 0;
+        for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) clean[cn++] = copy[i];
+        out += tt_u16_to_utf8(clean, cn);
         out += "\007";
         size_t off = 0;
         while (off < out.size()) {

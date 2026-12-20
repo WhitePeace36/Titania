@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/filetime.h"
+#include "util/guid.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1068,22 +1069,7 @@ std::u16string guid_to_u16(const GUID &g)
 
 bool parse_guid_u16(const std::u16string &s, GUID &out)
 {
-    std::string u8 = u16_to_utf8(s);
-    const char *p = u8.c_str();
-    if (*p == '{') p++;
-    unsigned d1 = 0, d2 = 0, d3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
-    int consumed = 0;
-    if (sscanf(p, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%n",
-               &d1, &d2, &d3, &b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &consumed) != 11 || consumed != 36)
-        return false;
-    out.d1 = d1;
-    out.d2 = (uint16_t)d2;
-    out.d3 = (uint16_t)d3;
-    out.d4[0] = (uint8_t)b0; out.d4[1] = (uint8_t)b1;
-    out.d4[2] = (uint8_t)b2; out.d4[3] = (uint8_t)b3;
-    out.d4[4] = (uint8_t)b4; out.d4[5] = (uint8_t)b5;
-    out.d4[6] = (uint8_t)b6; out.d4[7] = (uint8_t)b7;
-    return true;
+    return tt_guid_parse_w(s.data(), s.size(), &out, TT_GUID_BRACES_OPT);
 }
 
 /* ------------------------------------------------------------------ Built-in channels & config */

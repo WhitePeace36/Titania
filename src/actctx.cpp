@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "util/guid.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
@@ -582,7 +583,7 @@ static std::string winsxs_dir()
  * search, which loads the builtin, and FindActCtxSectionString reports comctl32.dll redirected as on Windows. The
  * VC++ 2005/2008 runtimes come from Microsoft's installers (src/redist.cpp, msi_package.cpp), never from here.
  * Never overwritten: a file that exists stays. */
-#define TT_COMCTL_ASM_VERSION "6.0.19041.3636"   /* Windows 10 22H2's at the build and UBR of fingerprint.h */
+#define TT_COMCTL_ASM_VERSION "6.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR)   /* Win11 26100.3775 from fingerprint.h */
 /* a directory below `dir` in any case, created as `name` when there is none */
 static std::string mkdir_ci(const std::string &dir, const char *name)
 {

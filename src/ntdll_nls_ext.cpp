@@ -3,6 +3,7 @@
  * NlsAnsiCodePage / NlsMbCodePageTag / NlsMbOemCodePageTag data exports.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "util/filetime.h"
 #include "nt_internal.h"
 #include "codepage.h"
@@ -1490,7 +1491,7 @@ static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
 }
 static WINAPI void tt_RtlpGetDeviceFamilyInfoEnum(ULONG64 *os_ver, ULONG *dev_family, ULONG *dev_form)
 {
-    if (os_ver) *os_ver = ((ULONG64)10 << 48) | ((ULONG64)0 << 32) | ((ULONG64)26100 << 16);
+    if (os_ver) *os_ver = ((ULONG64)TT_WIN_MAJOR << 48) | ((ULONG64)TT_WIN_MINOR << 32) | ((ULONG64)TT_WIN_BUILD << 16) | (ULONG64)TT_WIN_UBR;
     if (dev_family) *dev_family = 3; /* DEVICEFAMILYINFOENUM_DESKTOP */
     if (dev_form) *dev_form = 0;
 }

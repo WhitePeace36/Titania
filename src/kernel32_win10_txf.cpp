@@ -1709,25 +1709,22 @@ static WINAPI DWORD tt_PssWalkMarkerTell(HANDLE marker, DWORD_PTR *pos)
 
 /* ---- Job Object IO Rate Control ---- */
 struct JobIoRateInfo {
-    int64_t MaxIops;
-    int64_t MaxBandwidth;
-    int64_t ReservationIops;
+    LONGLONG MaxIops;
+    LONGLONG MaxBandwidth;
+    LONGLONG ReservationIops;
     WCHAR *VolumeName;
     ULONG BaseIoSize;
     ULONG ControlFlags;
 };
+static_assert(sizeof(JobIoRateInfo) == 40, "JOBOBJECT_IO_RATE_CONTROL_INFORMATION ABI size");
 static pthread_mutex_t g_job_iorate_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, JobIoRateInfo> g_job_iorate_map;
 
 static bool validate_job_handle_w705(HANDLE hJob)
 {
-    if (!hJob) return false;
-    static void *slot_;
-    auto fn = (BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *))tt_cached_builtin(&slot_, "kernel32", "QueryInformationJobObject");
-    if (!fn) return false;
-    uint8_t buf[128] = {};
-    DWORD ret = 0;
-    return fn(hJob, 2 /* JobObjectBasicLimitInformation */, buf, sizeof(buf), &ret) != FALSE;
+    if (!hJob || tt_is_pseudo_handle(hJob)) return false;
+    tt::Ref r = tt::handle(hJob, TT_OBJ_CUSTOM);
+    return r && r->u.custom.kind == 'J';
 }
 
 static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const void *ioRateControlInfo)
@@ -1738,6 +1735,10 @@ static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const v
     }
     if (!validate_job_handle_w705(hJob)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0002u /* JOB_OBJECT_SET_ATTRIBUTES */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return 0;
     }
     JobIoRateInfo info{};
@@ -1768,9 +1769,15 @@ static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const
             return 0;
         }
     }
-    if (hJob && !validate_job_handle_w705(hJob)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
+    if (hJob) {
+        if (!validate_job_handle_w705(hJob)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (DWORD a = tt_handle_access(hJob); a && !(a & 0x0004u /* JOB_OBJECT_QUERY */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
     }
     JobIoRateInfo found{};
     bool has = false;

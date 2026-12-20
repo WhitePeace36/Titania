@@ -21,6 +21,7 @@
  *    AtlAxDialogBoxA/W.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
@@ -1747,15 +1748,7 @@ static WINAPI DEVMODEA_ *tt_AtlDevModeW2A(DEVMODEA_ *lpDevModeA, const DEVMODEW_
 
 static bool atl_copy_guest_wstr(const WCHAR *src, std::u16string &out, size_t max_chars = 4096)
 {
-    out.clear();
-    if (!src) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(src + i, sizeof(WCHAR))) return false;
-        WCHAR ch = src[i];
-        if (!ch) return true;
-        out.push_back((char16_t)ch);
-    }
-    return true;
+    return tt_probe_copy_wstr(src, out, max_chars);
 }
 
 static WINAPI HRESULT tt_AtlSetErrorInfo(const GUID *pclsid, const WCHAR *lpszDesc, DWORD dwHelpID,

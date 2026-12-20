@@ -80,11 +80,7 @@ static bool read_cstr(const char *p, size_t max_chars, std::string *out)
 
 static bool read_wstr(const WCHAR *p, size_t max_chars, std::u16string *out)
 {
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
-    out->assign(reinterpret_cast<const char16_t *>(p), len);
-    return true;
+    return out && tt_read_guest_wstr(p, *out, max_chars);
 }
 
 static std::u16string utf8_to_wstr(const std::string &s)

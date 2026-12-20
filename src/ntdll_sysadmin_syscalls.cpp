@@ -1238,10 +1238,21 @@ bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st)
 bool is_curr_proc_pseudo(HANDLE h) { return h == (HANDLE)(intptr_t)-1; }
 bool is_curr_thr_pseudo(HANDLE h)  { return h == (HANDLE)(intptr_t)-2; }
 
+DWORD map_rw_access(DWORD a)
+{
+    if (!a) return 0x001F0003u;
+    DWORD g = a & 0x001F0003u;
+    if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ */
+    if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE */
+    if (a & 0x20000000u) g |= 0x20001u;   /* GENERIC_EXECUTE */
+    if (a & 0x12000000u) g |= 0x001F0003u; /* GENERIC_ALL | MAXIMUM_ALLOWED */
+    return g ? g : 0x00800000u;           /* TT_ACCESS_NONE */
+}
+
 NTSTATUS check_proc_handle(HANDLE h)
 {
     if (is_curr_proc_pseudo(h)) return ST_OK;
-    if (is_curr_thr_pseudo(h)) return ST_OBJECT_TYPE_MISMATCH;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     return r->type == TT_OBJ_PROCESS ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
@@ -1250,7 +1261,7 @@ NTSTATUS check_proc_handle(HANDLE h)
 NTSTATUS check_thr_handle(HANDLE h)
 {
     if (is_curr_thr_pseudo(h)) return ST_OK;
-    if (is_curr_proc_pseudo(h)) return ST_OBJECT_TYPE_MISMATCH;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     return r->type == TT_OBJ_THREAD ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
@@ -1352,7 +1363,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.kind = KIND_PROC_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;
@@ -1364,10 +1375,15 @@ static WINAPI NTSTATUS tt_NtChangeProcessState(HANDLE state_h, HANDLE proc, ULON
     NTSTATUS st = 0;
     if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
     if (flags != 0 || change_type > 1u) return ST_INVALID_PARAMETER;
+    if (tt_is_pseudo_handle(state_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref sr = tt::handle(state_h, 0);
     if (!sr) return ST_INVALID_HANDLE;
     if (sr->type != TT_OBJ_CUSTOM || sr->u.custom.kind != KIND_PROC_STATE_CHANGE || !sr->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(state_h);
+        if (acc && !(acc & 0x0002u /* PROCESS_STATE_CHANGE_WRITE */)) return ST_ACCESS_DENIED;
+    }
     if ((st = check_proc_handle(proc))) return st;
     auto *sc = (StateChangeObj *)sr->u.custom.data;
     pthread_mutex_lock(&sc->mu);
@@ -1394,7 +1410,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.kind = KIND_THR_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;
@@ -1406,10 +1422,15 @@ static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG 
     NTSTATUS st = 0;
     if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
     if (flags != 0 || change_type > 1u) return ST_INVALID_PARAMETER;
+    if (tt_is_pseudo_handle(state_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref sr = tt::handle(state_h, 0);
     if (!sr) return ST_INVALID_HANDLE;
     if (sr->type != TT_OBJ_CUSTOM || sr->u.custom.kind != KIND_THR_STATE_CHANGE || !sr->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(state_h);
+        if (acc && !(acc & 0x0002u /* THREAD_STATE_CHANGE_WRITE */)) return ST_ACCESS_DENIED;
+    }
     if ((st = check_thr_handle(thr))) return st;
     auto *sc = (StateChangeObj *)sr->u.custom.data;
     pthread_mutex_lock(&sc->mu);
@@ -1452,7 +1473,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     if (!holder) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
     if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     if (!name.empty()) g_cpu_parts.push_back({ name, cp });
     pthread_mutex_unlock(&g_cpu_part_mu);
@@ -1484,7 +1505,7 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (!holder) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;
@@ -1496,10 +1517,15 @@ static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, vo
     NTSTATUS st = 0;
     if (ret_len && !wr(ret_len, sizeof(ULONG), sizeof(ULONG), &st)) return st;
     if (len && !wr(buf, len, 1, &st)) return st;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_CPU_PARTITION || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x0001u /* CPU_PARTITION_QUERY */)) return ST_ACCESS_DENIED;
+    }
     auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
 
@@ -1524,10 +1550,15 @@ static WINAPI NTSTATUS tt_NtSetInformationCpuPartition(HANDLE h, ULONG cls, void
     (void)r1; (void)r2; (void)r3;
     NTSTATUS st = 0;
     if (len && !rd(buf, len, 1, &st)) return st;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_CPU_PARTITION || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x0002u /* CPU_PARTITION_SET */)) return ST_ACCESS_DENIED;
+    }
     if (cls > 4u) return ST_INVALID_INFO_CLASS;
     auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
     ULONG64 aff = 0;
@@ -1588,10 +1619,15 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
 {
     NTSTATUS st = 0;
     if (len && !rd(info, len, 1, &st)) return st;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_IORING || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x0002u /* IORING_WRITE */)) return ST_ACCESS_DENIED;
+    }
     if (cls == 0 || cls > 3u) return ST_INVALID_INFO_CLASS;
     auto *io = (IoRingObj *)r->u.custom.data;
     ULONG uval = 0;
@@ -1612,13 +1648,18 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
 static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, const int64_t *timeout)
 {
     (void)wait_ops;
-    NTSTATUS st = 0;
-    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
-    if (flags & ~1u) return ST_INVALID_PARAMETER;
+    if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_IORING || !r->u.custom.data)
         return ST_OBJECT_TYPE_MISMATCH;
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x0002u /* IORING_WRITE */)) return ST_ACCESS_DENIED;
+    }
+    NTSTATUS st = 0;
+    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
+    if (flags & ~1u) return ST_INVALID_PARAMETER;
     auto *io = (IoRingObj *)r->u.custom.data;
     pthread_mutex_lock(&io->mu);
     HANDLE ev = io->user_event;

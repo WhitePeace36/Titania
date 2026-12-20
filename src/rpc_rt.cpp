@@ -595,10 +595,10 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     for (Endpoint &e : *endpoints) if (e.ps == ps && lower(e.name) == lower(ep)) return 0;   /* ours already */
     sockaddr_un sa;
     if (!endpoint_addr(dir, file, &sa)) return RPC_S_CANT_CREATE_ENDPOINT;
-    /* a socket file of a live server: the endpoint is taken; of a dead one: replaced */
-    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    /* a socket file of a live server: the endpoint is taken; of a dead one: replaced (non-blocking so srv_lock never stalls) */
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (probe >= 0) {
-        bool live = !connect(probe, (sockaddr *)&sa, sizeof sa);
+        bool live = !connect(probe, (sockaddr *)&sa, sizeof sa) || errno == EINPROGRESS || errno == EAGAIN;
         close(probe);
         if (live) return RPC_S_DUPLICATE_ENDPOINT;
     }

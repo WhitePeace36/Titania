@@ -2560,6 +2560,7 @@ static inline NTSTATUS tt_nt_ref(HANDLE h, int want_type, tt::Ref &out)
     out = tt::Ref();
     LONG_PTR v = (LONG_PTR)h;
     if (v == -1) return want_type == TT_OBJ_PROCESS ? 0 : (NTSTATUS)0xC0000024;
+    if (v == -2) return want_type == TT_OBJ_THREAD ? 0 : (NTSTATUS)0xC0000024;
     if (v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024;
     out = tt::handle(h, 0);
     if (!out) return (NTSTATUS)0xC0000008;

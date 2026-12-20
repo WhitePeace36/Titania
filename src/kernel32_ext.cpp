@@ -4390,7 +4390,7 @@ static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
 
 static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *size)
 {
-    if (!buf || !size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (*size > 0x7FFF0000u) return FALSE;
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
@@ -4442,9 +4442,9 @@ static WINAPI BOOL tt_GetProfilesDirectoryW(WCHAR *buf, DWORD *size)
 
 static WINAPI BOOL tt_GetProfilesDirectoryA(char *buf, DWORD *size)
 {
-    if (!buf || !size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     std::u16string d = userenv_profiles_root();
-    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? (BOOL)*size : FALSE;
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
 }
 
 struct USERENV_PROFILEINFOW_ {

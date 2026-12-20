@@ -1516,6 +1516,7 @@ static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
     if (obj_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
+    if (!tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */)) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (r->type == TT_OBJ_CUSTOM && r->u.custom.kind == DIR_KIND) {
         int id = dir_of(r.get());
         tt::ScopedLock l(dyn_ns_lock);

@@ -6,6 +6,7 @@
  * validated and recorded in memory without phoning home.
  */
 #include "titania.h"
+#include "util/guid.h"
 #include <algorithm>
 #include <cstring>
 #include <dirent.h>
@@ -913,23 +914,25 @@ static void put_field(WCHAR *dst, size_t cap, const std::u16string &v)
     dst[n] = 0;
 }
 
-/* "{xxxxxxxx-xxxx-...}", the dashed form or 32 hex digits */
+/* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", or 32 bare hex digits */
 static bool parse_guid16(const std::u16string &v, WER_GUID_ *g)
 {
-    uint8_t hex[32];
-    size_t n = 0;
-    for (char16_t c : v) {
-        if (c == u'{' || c == u'}' || c == u'-') continue;
-        int d = c >= u'0' && c <= u'9' ? c - u'0' : c >= u'a' && c <= u'f' ? c - u'a' + 10 : c >= u'A' && c <= u'F' ? c - u'A' + 10 : -1;
-        if (d < 0 || n == 32) return false;
-        hex[n++] = (uint8_t)d;
+    if (!g) return false;
+    if (tt_guid_parse_w(v.data(), v.size(), g, TT_GUID_BRACES_OPT)) return true;
+    if (v.size() != 32u) return false;
+    uint32_t d1 = 0, d2 = 0, d3 = 0;
+    if (!tt_guid_parse_hex(v.data(), 8, &d1) ||
+        !tt_guid_parse_hex(v.data() + 8, 4, &d2) ||
+        !tt_guid_parse_hex(v.data() + 12, 4, &d3))
+        return false;
+    WER_GUID_ tmp{};
+    tmp.Data1 = d1; tmp.Data2 = (WORD)d2; tmp.Data3 = (WORD)d3;
+    for (int i = 0; i < 8; i++) {
+        uint32_t b = 0;
+        if (!tt_guid_parse_hex(v.data() + 16 + 2 * i, 2, &b)) return false;
+        tmp.Data4[i] = (BYTE)b;
     }
-    if (n != 32) return false;
-    auto num = [&](size_t at, size_t digits) { uint32_t r = 0; for (size_t i = 0; i < digits; i++) r = r << 4 | hex[at + i]; return r; };
-    g->Data1 = num(0, 8);
-    g->Data2 = (WORD)num(8, 4);
-    g->Data3 = (WORD)num(12, 4);
-    for (int i = 0; i < 8; i++) g->Data4[i] = (BYTE)num(16 + 2 * i, 2);
+    *g = tmp;
     return true;
 }
 

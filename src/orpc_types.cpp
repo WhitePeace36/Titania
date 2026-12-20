@@ -866,7 +866,13 @@ struct Tlb {
     bool ok(size_t off, size_t n) const { return off <= d.size() && n <= d.size() - off; }
     int32_t i32(size_t off) const { int32_t v = 0; if (ok(off, 4)) memcpy(&v, &d[off], 4); return v; }
     uint16_t u16(size_t off) const { uint16_t v = 0; if (ok(off, 2)) memcpy(&v, &d[off], 2); return v; }
-    bool guid(int32_t off, GUID *g) const { if (off < 0 || !ok((size_t)guid_off + off, 16)) return false; memcpy(g, &d[guid_off + off], 16); return true; }
+    bool guid(int32_t off, GUID *g) const
+    {
+        size_t pos = 0;
+        if (guid_off < 0 || off < 0 || !tt::checked_add((size_t)guid_off, (size_t)off, &pos) || !ok(pos, 16)) return false;
+        memcpy(g, &d[pos], 16);
+        return true;
+    }
 };
 bool tlb_parse(Tlb &t)
 {
@@ -878,15 +884,20 @@ bool tlb_parse(Tlb &t)
     size_t seg = 0x54 + ((varflags & 0x100) ? 4 : 0) + (size_t)t.ntypes * 4;
     t.ti_off = t.i32(seg);              /* pTypeInfoTab */
     t.imp_off = t.i32(seg + 16);        /* pImpInfo */
+    int32_t imp_len = t.i32(seg + 16 + 4);
     t.impfile_off = t.i32(seg + 2 * 16);   /* pImpFiles */
+    int32_t impfile_len = t.i32(seg + 2 * 16 + 4);
     t.ref_off = t.i32(seg + 3 * 16);       /* pRefTab */
     t.ref_len = t.i32(seg + 3 * 16 + 4);
     t.guid_off = t.i32(seg + 5 * 16);   /* pGuidTab */
+    int32_t guid_len = t.i32(seg + 5 * 16 + 4);
     t.td_off = t.i32(seg + 9 * 16);     /* pTypdescTab */
     t.td_len = t.i32(seg + 9 * 16 + 4);
     t.ad_off = t.i32(seg + 10 * 16);    /* pArrayDescriptions */
     t.ad_len = t.i32(seg + 10 * 16 + 4);
-    return t.ok(t.ti_off, (size_t)t.ntypes * 0x64);
+    if (t.ti_off < 0 || t.guid_off < -1 || t.imp_off < -1 || t.impfile_off < -1) return false;
+    if ((t.guid_off < 0 && guid_len > 0) || (t.imp_off < 0 && imp_len > 0) || (t.impfile_off < 0 && impfile_len > 0)) return false;
+    return t.ok((size_t)t.ti_off, (size_t)t.ntypes * 0x64);
 }
 int tlb_find(const Tlb &t, const GUID &g)
 {
@@ -908,11 +919,13 @@ constexpr int TLB_DEPTH = 16;        /* aliases, imports and nested records */
  * registry as LoadRegTypeLib does) and the index of the type in it; false: not available */
 bool tlb_import(const Tlb &t, int32_t href, Tlb &lib, int *idx)
 {
-    size_t ii = (size_t)t.imp_off + (size_t)(href & ~3);
+    size_t ii = 0, fi = 0;
+    if (t.imp_off < 0 || t.impfile_off < 0 || href < 0 ||
+        !tt::checked_add((size_t)t.imp_off, (size_t)(href & ~3), &ii) || !t.ok(ii, 12)) return false;
     int32_t flags = t.i32(ii), ofile = t.i32(ii + 4), oguid = t.i32(ii + 8);
-    size_t fi = (size_t)t.impfile_off + (size_t)ofile;
     GUID libid;
-    if (ofile < 0 || !t.ok(fi, 12) || !t.guid(t.i32(fi), &libid)) return false;
+    if (ofile < 0 || !tt::checked_add((size_t)t.impfile_off, (size_t)ofile, &fi) ||
+        !t.ok(fi, 12) || !t.guid(t.i32(fi), &libid)) return false;
     uint32_t ver = (uint32_t)t.i32(fi + 8);
     char gs[40], key[200];
     guid_str(libid, gs);
@@ -932,7 +945,12 @@ bool tlb_import(const Tlb &t, int32_t href, Tlb &lib, int *idx)
     return *idx >= 0 && *idx < lib.ntypes;
 }
 /* the TKIND of an imported hreftype (ImpInfo flags bits 24-31) */
-int tlb_import_kind(const Tlb &t, int32_t href) { return (int)((uint32_t)t.i32((size_t)t.imp_off + (size_t)(href & ~3)) >> 24) & 0xF; }
+int tlb_import_kind(const Tlb &t, int32_t href)
+{
+    size_t ii = 0;
+    if (t.imp_off < 0 || href < 0 || !tt::checked_add((size_t)t.imp_off, (size_t)(href & ~3), &ii) || !t.ok(ii, 4)) return -1;
+    return (int)((uint32_t)t.i32(ii) >> 24) & 0xF;
+}
 
 /* a user-defined type (hreftype): interface, record, enum or alias; byptr: it is the target of a VT_PTR
  * (an interface is only ever passed by pointer) */
@@ -941,13 +959,20 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     if (depth > TLB_DEPTH) return nullptr;
     if (href & 1) {   /* imported */
         int kind = tlb_import_kind(t, href);
+        if (kind < 0) return nullptr;
         if (kind == 0) return &T_I4;                                           /* TKIND_ENUM */
         if (kind == 3 || kind == 4) {                                          /* interfaces */
             if (!byptr && !is_param) return nullptr;
-            int32_t flags = t.i32((size_t)t.imp_off + (size_t)(href & ~3));
-            GUID *g = new GUID;
-            if ((flags & 0x10000) && t.guid(t.i32((size_t)t.imp_off + (href & ~3) + 8), g)) return iface(g);
-            delete g;
+            size_t ii = 0;
+            if (t.imp_off >= 0 && href >= 0 && tt::checked_add((size_t)t.imp_off, (size_t)(href & ~3), &ii) && t.ok(ii, 12)) {
+                int32_t flags = t.i32(ii);
+                if (flags & 0x10000) {
+                    GUID *g = new (std::nothrow) GUID{};
+                    if (!g) return nullptr;
+                    if (t.guid(t.i32(ii + 8), g)) return iface(g);
+                    delete g;
+                }
+            }
         }
         /* bug (review 103 F9): an imported alias/record/enum (OLE_COLOR, OLE_HANDLE, ...) was taken for an
          * interface pointer, and the proxy called through an integer: resolve it in its own library */
@@ -957,13 +982,14 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     }
     int idx = href / 0x64;
     if (href % 0x64 || idx < 0 || idx >= t.ntypes) return nullptr;
-    size_t ti = t.ti_off + (size_t)idx * 0x64;
+    size_t ti = (size_t)t.ti_off + (size_t)idx * 0x64;
     int kind = t.i32(ti) & 0xF;
     switch (kind) {
     case 3: case 4: {                                                   /* TKIND_INTERFACE, TKIND_DISPATCH */
         if (!byptr && !is_param) return nullptr;
-        GUID *g = new GUID;
-        t.guid(t.i32(ti + 0x2c), g);
+        GUID *g = new (std::nothrow) GUID{};
+        if (!g) return nullptr;
+        if (!t.guid(t.i32(ti + 0x2c), g)) { delete g; return nullptr; }
         return iface(g);
     }
     case 5: {                                                           /* TKIND_COCLASS: default non-source interface */

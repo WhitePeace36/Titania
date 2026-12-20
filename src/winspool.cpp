@@ -114,25 +114,28 @@ struct cups_api {
 struct cups_queue { tt_printer_desc d; std::string queue; bool color = true, duplex = false; int paper = 0; };
 
 pthread_mutex_t cups_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_once_t cups_once = PTHREAD_ONCE_INIT;
+cups_api g_cups_api;
+bool g_cups_ready = false;
+void cups_init(void)
+{
+    const char *e = getenv("TITANIA_PRINT_CUPS");
+    if (e && *e == '0') return;
+    void *h = dlopen("libcups.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    g_cups_api.GetDests = (int (*)(cups_dest_ **))dlsym(h, "cupsGetDests");
+    g_cups_api.FreeDests = (void (*)(int, cups_dest_ *))dlsym(h, "cupsFreeDests");
+    g_cups_api.EnumDests = (int (*)(unsigned, int, int *, unsigned, unsigned, int (*)(void *, unsigned, cups_dest_ *), void *))dlsym(h, "cupsEnumDests");
+    g_cups_api.GetOption = (const char *(*)(const char *, int, cups_option_ *))dlsym(h, "cupsGetOption");
+    g_cups_api.PrintFile = (int (*)(const char *, const char *, const char *, int, cups_option_ *))dlsym(h, "cupsPrintFile");
+    g_cups_api.LastErrorString = (const char *(*)(void))dlsym(h, "cupsLastErrorString");
+    if (!g_cups_api.GetDests || !g_cups_api.FreeDests || !g_cups_api.GetOption || !g_cups_api.PrintFile) { dlclose(h); return; }
+    g_cups_ready = true;
+}
 const cups_api *cups()
 {
-    static cups_api api; static int state;   /* 0 unknown, 1 there, 2 not */
-    tt::ScopedLock g(cups_mu);
-    if (state) return state == 1 ? &api : nullptr;
-    state = 2;
-    const char *e = getenv("TITANIA_PRINT_CUPS");
-    if (e && *e == '0') return nullptr;
-    void *h = dlopen("libcups.so.2", RTLD_NOW | RTLD_LOCAL);
-    if (!h) return nullptr;
-    api.GetDests = (int (*)(cups_dest_ **))dlsym(h, "cupsGetDests");
-    api.FreeDests = (void (*)(int, cups_dest_ *))dlsym(h, "cupsFreeDests");
-    api.EnumDests = (int (*)(unsigned, int, int *, unsigned, unsigned, int (*)(void *, unsigned, cups_dest_ *), void *))dlsym(h, "cupsEnumDests");
-    api.GetOption = (const char *(*)(const char *, int, cups_option_ *))dlsym(h, "cupsGetOption");
-    api.PrintFile = (int (*)(const char *, const char *, const char *, int, cups_option_ *))dlsym(h, "cupsPrintFile");
-    api.LastErrorString = (const char *(*)(void))dlsym(h, "cupsLastErrorString");
-    if (!api.GetDests || !api.FreeDests || !api.GetOption || !api.PrintFile) { dlclose(h); return nullptr; }
-    state = 1;
-    return &api;
+    pthread_once(&cups_once, cups_init);
+    return g_cups_ready ? &g_cups_api : nullptr;
 }
 void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_queue> &cache)
 {
@@ -159,22 +162,22 @@ void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_
     }
     cache.push_back(q);
 }
-/* the queues, asked again at most every 3 s */
+/* the queues, asked again at most every 3 s (network/CUPS IPC runs outside cups_mu) */
 std::vector<cups_queue> cups_queues()
 {
     static std::vector<cups_queue> *cache_p;   /* under cups_mu; never freed (no exit-time destructor) */
     static time_t when;
     const cups_api *c = cups();
     if (!c) return {};
-    tt::ScopedLock g(cups_mu);
     time_t now = time(nullptr);
-    if (cache_p && now - when < 3) return *cache_p;
-    if (!cache_p) cache_p = new std::vector<cups_queue>();
-    std::vector<cups_queue> &cache = *cache_p;
-    cache.clear();
+    {
+        tt::ScopedLock g(cups_mu);
+        if (cache_p && now - when < 3) return *cache_p;
+    }
+    std::vector<cups_queue> fresh;
     if (c->EnumDests) {
         /* Skip 1 s mDNS/Avahi browse by masking out CUPS_PRINTER_DISCOVERED (0x1000000); local/configured queues return in <1 ms. */
-        struct EnumCtx { const cups_api *c; std::vector<cups_queue> *cache; } ctx{ c, &cache };
+        struct EnumCtx { const cups_api *c; std::vector<cups_queue> *cache; } ctx{ c, &fresh };
         c->EnumDests(0, 500, nullptr, 0, 0x1000000u, [](void *ud, unsigned, cups_dest_ *dest) -> int {
             if (dest) { auto *ctx_ = (EnumCtx *)ud; push_cups_dest(ctx_->c, *dest, *ctx_->cache); }
             return 1;
@@ -182,11 +185,16 @@ std::vector<cups_queue> cups_queues()
     } else {
         cups_dest_ *d = nullptr;
         int n = c->GetDests(&d);
-        for (int i = 0; i < n; i++) push_cups_dest(c, d[i], cache);
+        for (int i = 0; i < n; i++) push_cups_dest(c, d[i], fresh);
         if (d) c->FreeDests(n, d);
     }
-    when = now;
-    return cache;
+    {
+        tt::ScopedLock g(cups_mu);
+        if (!cache_p) cache_p = new std::vector<cups_queue>();
+        *cache_p = fresh;
+        when = time(nullptr);
+    }
+    return fresh;
 }
 bool cups_queue_of(const WCHAR *name, cups_queue *out)
 {

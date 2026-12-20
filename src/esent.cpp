@@ -7,6 +7,8 @@
  * and schema queries (JetGetTableColumnInfoW).
  */
 #include "titania.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <atomic>
 #include <dirent.h>
@@ -3793,10 +3795,9 @@ static EseInstance *resolve_inst_or_default(ULONG_PTR inst_h, bool allow_default
 
 static bool read_guest_wstr_ese(const WCHAR *ws, std::string &out)
 {
-    if (!ws) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, 32768, &len)) return false;
-    out = wstr_to_utf8(ws);
+    std::u16string tmp;
+    if (!tt_read_guest_wstr(ws, tmp, 32768)) return false;
+    out = tt_u16_to_utf8(tmp);
     return true;
 }
 

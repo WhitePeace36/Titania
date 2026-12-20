@@ -590,7 +590,7 @@ static void test_ntdll_subsystems(void)
     InitializeObjectAttributes(&oa, &dus, OBJ_CASE_INSENSITIVE, NULL, NULL);
     HANDLE hdir = NULL;
     CHECK(pCDir(&hdir, 0xF000F, &oa) == 0 && hdir != NULL, "NtCreateDirectoryObject");
-    CHECK(pMakePerm(hdir) == 0 && pMakeTemp(hdir) == 0, "NtMakePermanent/TemporaryObject");
+    CHECK(pMakePerm(hdir) == (NTSTATUS)0xC0000061 && pMakeTemp(hdir) == 0, "NtMakePermanentObject privilege check / NtMakeTemporaryObject");
     CHECK(pMakePerm((HANDLE)(LONG_PTR)-1) == (NTSTATUS)0xC0000024, "NtMakePermanentObject pseudo-handle MISMATCH");
 
     WCHAR sname[] = L"MyLink";
@@ -598,7 +598,7 @@ static void test_ntdll_subsystems(void)
     WCHAR stgt[] = L"\\Device\\Null";
     UNICODE_STRING tus = { (USHORT)(wcslen(stgt) * 2), (USHORT)(wcslen(stgt) * 2 + 2), stgt };
     OBJECT_ATTRIBUTES soa;
-    InitializeObjectAttributes(&soa, &sus, OBJ_CASE_INSENSITIVE, hdir, NULL);
+    InitializeObjectAttributes(&soa, &sus, OBJ_CASE_INSENSITIVE | 0x10 /* OBJ_PERMANENT */, hdir, NULL);
     HANDLE hsym = NULL, hsym2 = NULL;
     CHECK(pCSym(&hsym, 0xF0001, &soa, &tus) == 0 && hsym != NULL, "NtCreateSymbolicLinkObject");
     CHECK(pOSym(&hsym2, 1 /* SYMBOLIC_LINK_QUERY */, &soa) == 0 && hsym2 != NULL, "NtOpenSymbolicLinkObject dynamic");
@@ -606,8 +606,8 @@ static void test_ntdll_subsystems(void)
     UNICODE_STRING qus = { 0, sizeof qbuf, qbuf };
     ULONG qlen = 0;
     CHECK(pQSym(hsym2, &qus, &qlen) == 0 && wcscmp(qbuf, stgt) == 0, "NtQuerySymbolicLinkObject matches target");
-    /* M4: Make symlink permanent, verify it survives handle close, then make temporary & close */
-    CHECK(pMakePerm(hsym) == 0, "M4 NtMakePermanentObject on symlink");
+    /* M4: NtMakePermanentObject requires SeCreatePermanentPrivilege; permanent symlink survives handle close, then NtMakeTemporaryObject removes it */
+    CHECK(pMakePerm(hsym) == (NTSTATUS)0xC0000061, "M4 NtMakePermanentObject requires SeCreatePermanentPrivilege");
     CloseHandle(hsym2);
     CloseHandle(hsym);
     hsym2 = NULL;

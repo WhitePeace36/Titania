@@ -769,7 +769,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "BootDevice", "\\Device\\HarddiskVolume1");
         add_s(o, "CSDVersion", "");
         add_s(o, "Organization", "");
-        add_s(o, "RegisteredUser", "user");
+        add_s(o, "RegisteredUser", tt_user_name());
         add_s(o, "Name", "Microsoft Windows 11 Pro|C:\\WINDOWS|\\Device\\Harddisk0\\Partition1");
         add_s(o, "Version", "10.0." TT_WIN_BUILD_STR);
         add_s(o, "BuildNumber", TT_WIN_BUILD_STR);

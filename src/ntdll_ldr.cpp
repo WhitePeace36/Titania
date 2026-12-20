@@ -11,6 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -522,20 +523,21 @@ WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relo
     if (!relocs || (count && !page)) return NULL;
     BYTE *p = (BYTE *)page;
     while (count--) {
-        USHORT off = *relocs & 0xFFF;
-        switch (*relocs >> 12) {
-        case 0: break;                                                                     /* ABSOLUTE */
-        case 1: *(SHORT *)(p + off) += (SHORT)(((ULONG_PTR)delta >> 16) & 0xFFFF); break;  /* HIGH */
-        case 2: *(SHORT *)(p + off) += (SHORT)(delta & 0xFFFF); break;                     /* LOW */
-        case 3: *(ULONG *)(p + off) += (ULONG)delta; break;                                /* HIGHLOW */
-        case 4: {                                                                          /* HIGHADJ: the next entry is the low half */
+        USHORT ent = tt_rd16_le(relocs);
+        USHORT off = ent & 0xFFF;
+        switch (ent >> 12) {
+        case 0: break;                                                                                         /* ABSOLUTE */
+        case 1: tt_wr16_le(p + off, (uint16_t)(tt_rd16_le(p + off) + (uint16_t)((ULONG_PTR)delta >> 16))); break; /* HIGH */
+        case 2: tt_wr16_le(p + off, (uint16_t)(tt_rd16_le(p + off) + (uint16_t)(delta & 0xFFFF))); break;     /* LOW */
+        case 3: tt_wr32_le(p + off, tt_rd32_le(p + off) + (uint32_t)delta); break;                             /* HIGHLOW */
+        case 4: {                                                                                              /* HIGHADJ: the next entry is the low half */
             if (!count) return NULL;
-            ULONG v = ((ULONG)*(USHORT *)(p + off) << 16) + (ULONG)(LONG)(SHORT)relocs[1] + (ULONG)delta + 0x8000;
-            *(USHORT *)(p + off) = (USHORT)(v >> 16);
+            ULONG v = ((ULONG)tt_rd16_le(p + off) << 16) + (ULONG)(LONG)(SHORT)tt_rd16_le(relocs + 1) + (ULONG)delta + 0x8000;
+            tt_wr16_le(p + off, (uint16_t)(v >> 16));
             relocs++; count--;
             break;
         }
-        case 10: *(ULONGLONG *)(p + off) += (ULONGLONG)delta; break;                       /* DIR64 */
+        case 10: tt_wr64_le(p + off, tt_rd64_le(p + off) + (uint64_t)delta); break;                            /* DIR64 */
         default: return NULL;
         }
         relocs++;
