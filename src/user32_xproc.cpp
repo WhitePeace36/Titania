@@ -361,8 +361,7 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
             if (!tt_mem_writable((void *)lp, sizeof(NCCALCSIZE_PARAMS_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             NCCALCSIZE_PARAMS_ ncp;
             memcpy(&ncp, (const void *)lp, sizeof ncp);
-            memcpy(ncp.rgrc, out.data(), 48);
-            memcpy((void *)lp, ncp.rgrc, 48);
+            memcpy((void *)lp, out.data(), 48);
             if (ncp.lppos_) {
                 if (!tt_mem_writable((void *)ncp.lppos_, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
                 WINDOWPOS wp_out;

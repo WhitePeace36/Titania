@@ -4083,17 +4083,18 @@ static void td_layout(HWND dlg, td_state *st)
     int inner_w = cw - 2 * margin;
     int y = margin;
 
+    uint32_t gen = st->nav_gen;
     auto place_static = [&](HWND hw, const std::u16string &s) {
-        if (!hw) return;
+        if (!hw || st->ended || st->nav_gen != gen) return;
         if (s.empty()) { pSw(hw, 0 /* SW_HIDE */); return; }
         int tw = 0, th = 0;
         measure(s, inner_w, tw, th);
         th = std::min(th, scrh / 3);
         pSwp(hw, nullptr, margin, y, inner_w, th, 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+        if (st->ended || st->nav_gen != gen) return;
         pSw(hw, 5 /* SW_SHOW */);
         y += th + gap;
     };
-    uint32_t gen = st->nav_gen;
     place_static(st->main_hwnd, st->main_text);
     place_static(st->content_hwnd, st->content_text);
     place_static(st->expanded_hwnd, st->expanded_text);
@@ -4338,42 +4339,67 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         st->verify_hwnd = nullptr;
         if (pSwt) {
             pSwt(h, (const WCHAR *)st->title.c_str());
-            if (st->main_hwnd) pSwt(st->main_hwnd, (const WCHAR *)st->main_text.c_str());
-            if (st->content_hwnd) pSwt(st->content_hwnd, (const WCHAR *)st->content_text.c_str());
-            if (st->expanded_hwnd) pSwt(st->expanded_hwnd, (const WCHAR *)st->expanded_text.c_str());
-            if (st->footer_hwnd) pSwt(st->footer_hwnd, (const WCHAR *)st->footer_text.c_str());
+            if (st->ended || st->nav_gen != gen) return TRUE;
+            if (st->main_hwnd) { pSwt(st->main_hwnd, (const WCHAR *)st->main_text.c_str()); if (st->ended || st->nav_gen != gen) return TRUE; }
+            if (st->content_hwnd) { pSwt(st->content_hwnd, (const WCHAR *)st->content_text.c_str()); if (st->ended || st->nav_gen != gen) return TRUE; }
+            if (st->expanded_hwnd) { pSwt(st->expanded_hwnd, (const WCHAR *)st->expanded_text.c_str()); if (st->ended || st->nav_gen != gen) return TRUE; }
+            if (st->footer_hwnd) { pSwt(st->footer_hwnd, (const WCHAR *)st->footer_text.c_str()); if (st->ended || st->nav_gen != gen) return TRUE; }
         }
         HANDLE font = (HANDLE)td_send(h, 0x0031 /* WM_GETFONT */, 0, 0);
+        if (st->ended || st->nav_gen != gen) return TRUE;
         if (pCwe) {
             for (size_t i = 0; i < st->radios.size(); i++) {
                 DWORD rs = 0x50000000u | 0x0009u | 0x00010000u | (i == 0 ? 0x00020000u : 0u);
-                st->radios[i].hwnd = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->radios[i].text.c_str(), rs, 0, 0, 1, 1, h, (HMENU)(uintptr_t)st->radios[i].ctrl_id, nullptr, nullptr);
-                if (st->radios[i].hwnd && font) td_send(st->radios[i].hwnd, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                HWND ch = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->radios[i].text.c_str(), rs, 0, 0, 1, 1, h, (HMENU)(uintptr_t)st->radios[i].ctrl_id, nullptr, nullptr);
+                if (st->ended || st->nav_gen != gen) { if (ch && pDw) pDw(ch); return TRUE; }
+                st->radios[i].hwnd = ch;
+                if (ch && font) {
+                    td_send(ch, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                    if (st->ended || st->nav_gen != gen) return TRUE;
+                }
             }
             if (st->has_verify) {
-                st->verify_hwnd = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->verify_text.c_str(), 0x50000000u | 0x0003u | 0x00010000u | 0x00020000u, 0, 0, 1, 1, h, (HMENU)(uintptr_t)TD_ID_VERIFY, nullptr, nullptr);
-                if (st->verify_hwnd && font) td_send(st->verify_hwnd, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                HWND ch = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->verify_text.c_str(), 0x50000000u | 0x0003u | 0x00010000u | 0x00020000u, 0, 0, 1, 1, h, (HMENU)(uintptr_t)TD_ID_VERIFY, nullptr, nullptr);
+                if (st->ended || st->nav_gen != gen) { if (ch && pDw) pDw(ch); return TRUE; }
+                st->verify_hwnd = ch;
+                if (ch && font) {
+                    td_send(ch, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                    if (st->ended || st->nav_gen != gen) return TRUE;
+                }
             }
             for (size_t i = 0; i < st->btns.size(); i++) {
                 DWORD bs = 0x50000000u | 0x00010000u | (i == 0 ? 0x00020000u : 0u);
                 if (st->btns[i].cmdlink || st->btns[i].text.find(u'\n') != std::u16string::npos) bs |= 0x2000u;
-                st->btns[i].hwnd = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->btns[i].text.c_str(), bs, 0, 0, 1, 1, h, (HMENU)(uintptr_t)st->btns[i].ctrl_id, nullptr, nullptr);
-                if (st->btns[i].hwnd && font) td_send(st->btns[i].hwnd, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                HWND ch = pCwe(0, (const WCHAR *)u"BUTTON", (const WCHAR *)st->btns[i].text.c_str(), bs, 0, 0, 1, 1, h, (HMENU)(uintptr_t)st->btns[i].ctrl_id, nullptr, nullptr);
+                if (st->ended || st->nav_gen != gen) { if (ch && pDw) pDw(ch); return TRUE; }
+                st->btns[i].hwnd = ch;
+                if (ch && font) {
+                    td_send(ch, 0x0030 /* WM_SETFONT */, (WPARAM)font, 0);
+                    if (st->ended || st->nav_gen != gen) return TRUE;
+                }
             }
         }
         if (st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size() &&
             !(st->cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
-            if (HWND rh = st->radios[(size_t)st->selected_radio_idx].hwnd)
+            if (HWND rh = st->radios[(size_t)st->selected_radio_idx].hwnd) {
                 td_send(rh, 0x00F1 /* BM_SETCHECK */, 1, 0);
+                if (st->ended || st->nav_gen != gen) return TRUE;
+            }
         }
-        if (st->has_verify && st->verify_hwnd && st->result_verify)
+        if (st->has_verify && st->verify_hwnd && st->result_verify) {
             td_send(st->verify_hwnd, 0x00F1 /* BM_SETCHECK */, 1, 0);
+            if (st->ended || st->nav_gen != gen) return TRUE;
+        }
         HWND def_hw = nullptr;
         if (!st->btns.empty()) {
             size_t di = (st->default_btn_idx >= 0 && (size_t)st->default_btn_idx < st->btns.size()) ? (size_t)st->default_btn_idx : 0;
             def_hw = st->btns[di].hwnd;
             td_send(h, 0x0401 /* DM_SETDEFID */, (WPARAM)st->btns[di].ctrl_id, 0);
-            if (def_hw) td_send(def_hw, 0x00F4 /* BM_SETSTYLE */, 1 /* BS_DEFPUSHBUTTON */, TRUE);
+            if (st->ended || st->nav_gen != gen) return TRUE;
+            if (def_hw) {
+                td_send(def_hw, 0x00F4 /* BM_SETSTYLE */, 1 /* BS_DEFPUSHBUTTON */, TRUE);
+                if (st->ended || st->nav_gen != gen) return TRUE;
+            }
         }
         td_layout(h, st);
         if (st->ended || st->nav_gen != gen) return TRUE;
