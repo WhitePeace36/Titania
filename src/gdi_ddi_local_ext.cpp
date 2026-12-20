@@ -3167,7 +3167,8 @@ static WINAPI void tt_EngAcquireSemaphore(void *hsem)
         if (it == g_eng_sems.end()) return;
         sp = it->second;
     }
-    pthread_mutex_lock(&sp->mu);
+    /* Guest-held recursive lock (returns held to caller across API calls): plain lock, not a no-suspend region. */
+    tt_mutex_lock_plain(&sp->mu);
 }
 static WINAPI void tt_EngReleaseSemaphore(void *hsem)
 {
@@ -3179,7 +3180,7 @@ static WINAPI void tt_EngReleaseSemaphore(void *hsem)
         if (it == g_eng_sems.end()) return;
         sp = it->second;
     }
-    pthread_mutex_unlock(&sp->mu);
+    tt_mutex_unlock_plain(&sp->mu);
 }
 static WINAPI void tt_EngDeleteSemaphore(void *hsem)
 {

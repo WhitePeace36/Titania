@@ -3,6 +3,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "security_internal.h"
+#include "util/guest_probe.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -95,6 +96,9 @@ user_object user_objects[128] = {
     { "WinSta0", false, true, true, true, -1, 1 },
     { "Default", true, true, true, false, 0, 1 },
 };
+std::vector<BYTE> user_object_sds[128];
+static const GENERIC_MAPPING_ winsta_mapping = { 0x00020303u, 0x0002001Cu, 0x00020060u, 0x000F037Fu };
+static const GENERIC_MAPPING_ desktop_mapping = { 0x00020041u, 0x000200BEu, 0x00020100u, 0x000F01FFu };
 user_handle user_handles[64] = {
     { true, 0, 0, 0x000F037Fu },
     { true, 1, 0, 0x000F01FFu },
@@ -227,9 +231,101 @@ HANDLE thread_desktop_locked(uint64_t ser)
     }
     return (HANDLE)(uintptr_t)0x4E01;
 }
-HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit, DWORD access)
+struct SA_ { DWORD len; void *sd; BOOL inherit; };
+static const GENERIC_MAPPING_ *user_obj_mapping(bool desktop) { return desktop ? &desktop_mapping : &winsta_mapping; }
+static std::vector<BYTE> user_obj_query_sd(const std::vector<BYTE> &stored, bool desktop, DWORD what)
+{
+    sid_buf own = user_sid(), grp = none_group_sid();
+    eff_dacl dd = default_dacl(user_obj_mapping(desktop));
+    sd_view v = {};
+    v.part[0] = own.b;
+    v.part[1] = grp.b;
+    v.part[3] = dd.null ? NULL : dd.acl.data();
+    v.ctrl = (WORD)(0x0004 | dd.ctrl);
+    if (!stored.empty()) {
+        sd_view sv = {};
+        if (view_sd((const SD_ *)stored.data(), stored.size(), sv)) {
+            if (sv.part[0]) { v.part[0] = sv.part[0]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[0]) | (sv.ctrl & part_ctrl[0])); }
+            if (sv.part[1]) { v.part[1] = sv.part[1]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[1]) | (sv.ctrl & part_ctrl[1])); }
+            if (sv.ctrl & 0x10) { v.part[2] = sv.part[2]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[2]) | (sv.ctrl & part_ctrl[2])); }
+            if (sv.ctrl & 0x04) { v.part[3] = sv.part[3]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[3]) | (sv.ctrl & part_ctrl[3])); }
+        }
+    }
+    return finish_sd(v, what & 0x1F, nullptr);
+}
+static DWORD user_obj_merge_sd_blob(std::vector<BYTE> &stored, bool desktop, DWORD what, const std::vector<BYTE> &in_blob)
+{
+    sd_view in = {};
+    if (!view_sd((const SD_ *)in_blob.data(), in_blob.size(), in)) return ERROR_INVALID_SECURITY_DESCR;
+    if ((what & 1) && !in.part[0]) return ERROR_INVALID_OWNER;
+    if ((what & 2) && !in.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
+    std::vector<BYTE> base = user_obj_query_sd(stored, desktop, 0xF);
+    sd_view v = {};
+    if (!view_sd((const SD_ *)base.data(), base.size(), v)) return ERROR_INVALID_SECURITY_DESCR;
+    std::vector<BYTE> mapped_dacl;
+    if (what & 1) { v.part[0] = in.part[0]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[0]) | (in.ctrl & part_ctrl[0])); }
+    if (what & 2) { v.part[1] = in.part[1]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[1]) | (in.ctrl & part_ctrl[1])); }
+    if (what & 0x18) {
+        v.part[2] = (in.ctrl & 0x10) ? in.part[2] : NULL;
+        v.ctrl = (WORD)((v.ctrl & ~part_ctrl[2]) | (in.ctrl & part_ctrl[2]) | 0x10);
+    }
+    if (what & 4) {
+        if ((in.ctrl & 4) && in.part[3]) {
+            mapped_dacl = mapped_acl((const ACL_ *)in.part[3], user_obj_mapping(desktop));
+            v.part[3] = mapped_dacl.data();
+        } else {
+            v.part[3] = NULL;
+        }
+        v.ctrl = (WORD)((v.ctrl & ~part_ctrl[3]) | (in.ctrl & part_ctrl[3]) | 0x4);
+    }
+    stored = build_sd(v, 0xF);
+    return 0;
+}
+static DWORD user_obj_init_sd(const SD_ *in_sd, bool desktop, std::vector<BYTE> *out)
+{
+    out->clear();
+    if (!in_sd) return 0;
+    NTSTATUS pst = 0;
+    if (!probe_sd_read(in_sd, &pst)) return ERROR_NOACCESS;
+    sd_view in = {};
+    bool bad_acl = false;
+    if (!view_sd(in_sd, (size_t)-1, in, &bad_acl)) return bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+    DWORD what = 0;
+    if (in.part[0]) what |= 1;
+    if (in.part[1]) what |= 2;
+    if (in.ctrl & 0x10) what |= 8;
+    if (in.ctrl & 0x04) what |= 4;
+    if (!what) return 0;
+    std::vector<BYTE> in_blob = build_sd(in, 0xF);
+    return user_obj_merge_sd_blob(*out, desktop, what, in_blob);
+}
+static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop, DWORD desired, DWORD default_mapped, DWORD *granted_out)
+{
+    if ((desired & 0x01000000u) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
+    DWORD sacl_bit = desired & 0x01000000u;
+    if (stored.empty()) {
+        *granted_out = default_mapped | sacl_bit;
+        return 0;
+    }
+    DWORD g = 0;
+    DWORD e = object_access((const SD_ *)stored.data(), desired & ~0x01000000u, user_obj_mapping(desktop), &g);
+    if (e) return e;
+    *granted_out = g | sacl_bit;
+    return 0;
+}
+HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit, DWORD access, const void *sa = nullptr)
 {
     ensure_user_objects_init();
+    const SD_ *sa_sd = nullptr;
+    if (sa) {
+        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+        NTSTATUS pst = 0;
+        SA_ sa_v = {};
+        if (!tt_probe_read_val((const SA_ *)sa, &sa_v, &pst)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+        if (sa_v.inherit) inherit = TRUE;
+        sa_sd = (const SD_ *)sa_v.sd;
+    }
     if (desktop) {
         if (!wname || !*wname) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         for (const WCHAR *p = wname; *p; p++) {
@@ -240,16 +336,16 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             if (*p == '\\') { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return NULL; }
         }
     }
-    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
         return NULL;
     }
     DWORD mapped = desktop ? map_desktop_access(access) : map_winsta_access(access);
     if (desktop) {
-        if ((create || access != 0) && !mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if ((create || access != 0) && !mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         if (!create) mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     } else {
-        if (!mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if (!mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     }
     char def_ws[64];
     char *n = nullptr;
@@ -260,6 +356,14 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
         n = tt_w2u(wname, -1);
     }
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    std::vector<BYTE> init_sd;
+    if (create && sa_sd) {
+        if (DWORD e = user_obj_init_sd(sa_sd, desktop, &init_sd)) {
+            free(n);
+            tt_set_last_error(e);
+            return NULL;
+        }
+    }
     tt::ScopedLock l(user_objects_lock);
     user_handle *pws = user_handle_locked(process_winsta);
     int cur_ws = (pws && !user_objects[pws->obj].desktop) ? pws->obj : 0;
@@ -269,7 +373,14 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             (desktop || user_objects[i].refs > 0 || user_objects[i].builtin) &&
             (!desktop || user_objects[i].winsta_id == cur_ws) &&
             !strcasecmp(user_objects[i].name, n)) {
-            HANDLE h = alloc_user_handle_locked(i, (uint8_t)(inherit ? 1u : 0u), mapped);
+            std::vector<BYTE> sd_copy = user_object_sds[i];
+            DWORD check_req = (desktop && !create && access == 0) ? 0x0081u : access;
+            DWORD granted = mapped | (access & 0x01000000u);
+            if (!sd_copy.empty()) {
+                DWORD e = user_obj_check_access(sd_copy, desktop, check_req, mapped, &granted);
+                if (e) { free(n); tt_set_last_error(e); return NULL; }
+            }
+            HANDLE h = alloc_user_handle_locked(i, (uint8_t)(inherit ? 1u : 0u), granted);
             free(n);
             if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
             return h;
@@ -284,9 +395,10 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     user_objects[free_obj].interactive = !desktop && !strcasecmp(n, "WinSta0");
     user_objects[free_obj].winsta_id = desktop ? cur_ws : -1;
     user_objects[free_obj].refs = 0;
+    user_object_sds[free_obj] = std::move(init_sd);
     free(n);
-    HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped);
-    if (!h) { user_objects[free_obj].used = false; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped | (access & 0x01000000u));
+    if (!h) { user_objects[free_obj].used = false; user_object_sds[free_obj].clear(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (desktop && free_obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     return h;
 }
@@ -408,6 +520,10 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     user_handle *uh = user_handle_locked(h);
     user_object *o = uh ? &user_objects[uh->obj] : NULL;
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((uh->access & 0x0081u) != 0x0081u /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     HANDLE cur_desk = thread_desktop_locked(ser);
     if (has_wnd && cur_desk != h) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
@@ -415,7 +531,7 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     thread_desktops.push_back({ ser, h });
     return TRUE;
 }
-static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; (void)sa; return user_obj_open(name, false, true, FALSE, access); }
+static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; return user_obj_open(name, false, true, FALSE, access, sa); }
 static WINAPI HANDLE tt_CreateWindowStationA(const char *name, DWORD flags, DWORD access, void *sa)
 {
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
@@ -437,7 +553,7 @@ static WINAPI HANDLE tt_OpenWindowStationA(const char *name, BOOL inherit, DWORD
     free(w);
     return h;
 }
-static WINAPI HANDLE tt_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa) { (void)dev; (void)mode; (void)flags; (void)sa; return user_obj_open(name, true, true, FALSE, access); }
+static WINAPI HANDLE tt_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa) { (void)dev; (void)mode; (void)flags; return user_obj_open(name, true, true, FALSE, access, sa); }
 static WINAPI HANDLE tt_CreateDesktopA(const char *name, const char *dev, void *mode, DWORD flags, DWORD access, void *sa)
 {
     WCHAR *wn = name ? tt_acp2w(name, -1) : NULL, *wd = dev ? tt_acp2w(dev, -1) : NULL;
@@ -468,19 +584,25 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
 {
     ensure_user_objects_init();
     if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
-    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
         return NULL;
     }
     DWORD mapped = map_desktop_access(access);
-    if (access != 0 && !mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    if (access != 0 && !mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     tt::ScopedLock l(user_objects_lock);
     user_object *pws = user_obj_locked(process_winsta);
     if (!pws || pws->desktop || !pws->interactive) { tt_set_last_error(ERROR_INVALID_FUNCTION); return NULL; }
     if (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop)
         input_desktop_obj = 1;
-    HANDLE h = alloc_user_handle_locked(input_desktop_obj, inherit, mapped);
+    DWORD granted = mapped | (access & 0x01000000u);
+    if (!user_object_sds[input_desktop_obj].empty()) {
+        DWORD check_req = access == 0 ? 0x0081u : access;
+        DWORD e = user_obj_check_access(user_object_sds[input_desktop_obj], true, check_req, mapped, &granted);
+        if (e) { tt_set_last_error(e); return NULL; }
+    }
+    HANDLE h = alloc_user_handle_locked(input_desktop_obj, (uint8_t)(inherit ? 1u : 0u), granted);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return h;
 }
@@ -490,6 +612,10 @@ static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
     tt::ScopedLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!(uh->access & 0x0100u /* DESKTOP_SWITCHDESKTOP */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     int ws = user_objects[uh->obj].winsta_id;
     if (ws < 0 || ws >= 128 || !user_objects[ws].used || !user_objects[ws].interactive) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -534,14 +660,18 @@ int release_user_handle_locked(HANDLE h, user_handle *uh, bool honor_protect)
         if (user_objects[oi].refs == 0 && !user_objects[oi].builtin) {
             int ws = user_objects[oi].winsta_id;
             user_objects[oi].used = false;
+            user_object_sds[oi].clear();
             if (input_desktop_obj == oi) { input_desktop_obj = 1; input_desktop_handle = (HANDLE)(uintptr_t)0x4E01; }
             if (ws >= 0 && ws < 128 && user_objects[ws].used && !user_objects[ws].desktop &&
-                !user_objects[ws].builtin && user_objects[ws].refs == 0 && !winsta_has_desktops_locked(ws))
+                !user_objects[ws].builtin && user_objects[ws].refs == 0 && !winsta_has_desktops_locked(ws)) {
                 user_objects[ws].used = false;
+                user_object_sds[ws].clear();
+            }
         }
         if (input_desktop_handle == h) input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
     } else if (user_objects[oi].refs == 0 && !user_objects[oi].builtin && !winsta_has_desktops_locked(oi)) {
         user_objects[oi].used = false;
+        user_object_sds[oi].clear();
     }
     return 0;
 }
@@ -745,6 +875,11 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
     user_handle *uh = user_handle_locked(src);
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
+    auto fail = [&](DWORD err) -> bool {
+        if (close_src) release_user_handle_locked(src, uh, true);
+        tt_set_last_error(err);
+        return false;
+    };
     if (!has_target) {
         if (close_src && release_user_handle_locked(src, uh, true) != 0) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -752,25 +887,43 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
         }
         return true;
     }
-    if (!same_proc) { tt_set_last_error(ERROR_NOT_SUPPORTED); return false; }
+    if (!same_proc) return fail(ERROR_NOT_SUPPORTED);
     HANDLE nh = NULL;
     if (dst) {
         int oi = uh->obj;
+        bool desk = user_objects[oi].desktop;
+        DWORD want_acc = uh->access;
         if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
-            if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
-                tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
-                return false;
+            DWORD sacl_bit = access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */;
+            if (sacl_bit && !(uh->access & sacl_bit) && !priv_enabled(8 /* SeSecurityPrivilege */))
+                return fail(ERROR_PRIVILEGE_NOT_HELD);
+            DWORD mapped = desk ? map_desktop_access(access) : map_winsta_access(access);
+            if (access != 0 && !mapped && !sacl_bit)
+                return fail(ERROR_ACCESS_DENIED);
+            if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+                DWORD explicit_req = desk ? map_desktop_access(access & ~0x02000000u) : map_winsta_access(access & ~0x02000000u);
+                if (!user_object_sds[oi].empty()) {
+                    DWORD granted_sd = 0;
+                    DWORD e = user_obj_check_access(user_object_sds[oi], desk, access & ~0x01000000u, mapped, &granted_sd);
+                    if (!e) want_acc = granted_sd | uh->access | sacl_bit;
+                    else if (!(explicit_req & ~uh->access) && uh->access) want_acc = uh->access | sacl_bit;
+                    else return fail(e);
+                } else {
+                    want_acc = mapped | uh->access | sacl_bit;
+                }
+            } else {
+                want_acc = mapped | sacl_bit;
+                if ((mapped & ~uh->access) && !user_object_sds[oi].empty()) {
+                    DWORD granted_sd = 0;
+                    DWORD e = user_obj_check_access(user_object_sds[oi], desk, access & ~0x01000000u, mapped, &granted_sd);
+                    if (e) return fail(e);
+                    want_acc = granted_sd | sacl_bit;
+                }
             }
-        }
-        DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? uh->access
-                       : (user_objects[oi].desktop ? map_desktop_access(access) : map_winsta_access(access));
-        if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */) && access != 0 && !want_acc) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return false;
         }
         uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
         nh = alloc_user_handle_locked(oi, fl, want_acc);
-        if (!nh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        if (!nh) return fail(ERROR_NOT_ENOUGH_MEMORY);
         memcpy(dst, &nh, sizeof nh);
     }
     if (close_src && release_user_handle_locked(src, uh, true) != 0) {
@@ -787,25 +940,70 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
 static WINAPI BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
 static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)
 {
+    ensure_user_objects_init();
+    NTSTATUS pst = 0;
+    DWORD w = 0;
+    if (!what) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_read_val(what, &w, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!needed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(needed, sizeof *needed, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (sd && len && !tt_probe_write_range(sd, len, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::vector<BYTE> stored;
+    bool desktop = false;
+    DWORD granted = 0;
     {
         tt::ScopedLock l(user_objects_lock);
-        if (!user_obj_locked(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        user_handle *uh = user_handle_locked(h);
+        if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        granted = uh->access;
+        desktop = user_objects[uh->obj].desktop;
+        stored = user_object_sds[uh->obj];
     }
-    if (what && !tt_mem_readable(what, sizeof *what)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (needed && !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    /* an absolute descriptor without owner or DACL: unrestricted */
-    const DWORD sz = TT_64 ? 40 : 20;   /* SECURITY_DESCRIPTOR: revision, control, 4 pointers */
-    if (needed) *needed = sz;
-    if (!sd || len < sz) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(sd, sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memset(sd, 0, sz); ((BYTE *)sd)[0] = 1;
+    if (((w & 0x17u) && !(granted & 0x00020000u /* READ_CONTROL */)) ||
+        ((w & 0x08u) && !(granted & 0x01000000u /* ACCESS_SYSTEM_SECURITY */))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    std::vector<BYTE> out = user_obj_query_sd(stored, desktop, w);
+    *needed = (DWORD)out.size();
+    if (!sd || len < (DWORD)out.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_probe_write_range(sd, out.size(), &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    memcpy(sd, out.data(), out.size());
     return TRUE;
 }
 static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd)
 {
-    (void)what; (void)sd;
+    ensure_user_objects_init();
+    NTSTATUS pst = 0;
+    DWORD w = 0;
+    if (!what) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_read_val(what, &w, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!sd) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    if (!probe_sd_read((const SD_ *)sd, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::vector<BYTE> in_blob;
+    DWORD sd_err = 0;
+    {
+        sd_view in = {};
+        bool bad_acl = false;
+        if (!view_sd((const SD_ *)sd, (size_t)-1, in, &bad_acl))
+            sd_err = bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+        else
+            in_blob = build_sd(in, 0xF);
+    }
     tt::ScopedLock l(user_objects_lock);
-    return user_obj_locked(h) != NULL;
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD granted = uh->access;
+    if (((w & 0x13u) && !(granted & 0x00080000u /* WRITE_OWNER */)) ||
+        ((w & 0x04u) && !(granted & 0x00040000u /* WRITE_DAC */)) ||
+        ((w & 0x08u) && !(granted & 0x01000000u /* ACCESS_SYSTEM_SECURITY */))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (sd_err) { tt_set_last_error(sd_err); return FALSE; }
+    DWORD e = user_obj_merge_sd_blob(user_object_sds[uh->obj], user_objects[uh->obj].desktop, w, in_blob);
+    if (e) { tt_set_last_error(e); return FALSE; }
+    return TRUE;
 }
 TT_EXPORTS("user32", user32_winsta,
     TT_X(SetProcessWindowStation), TT_X(SetThreadDesktop), TT_X(CreateWindowStationW), TT_X(CreateWindowStationA),

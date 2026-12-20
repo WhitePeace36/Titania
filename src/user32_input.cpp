@@ -816,7 +816,7 @@ static WINAPI BOOL tt_GetClipCursor(RECT *r)
     bool ca = clip_active;
     RECT cr = clip_rect;
     pthread_mutex_unlock(&input_state_lock);
-    *r = ca ? cr : monitor_rect(0);
+    *r = ca ? cr : virtual_desktop_rect();
     return TRUE;
 }
 bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, int *hx, int *hy);   /* cursoricon.cpp */

@@ -22,6 +22,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/dos_wild.h` | Unified Windows NT/DOS wildcard matching engine (`*`, `?`, `<`, `>`, `"`) with stack-buffered O(N×M) DP shared by `NtQueryDirectoryFile` (`src/ntdll.cpp`) and `RtlIsNameInExpression` (`src/ntdll_nls_ext.cpp`) | `tt_dos_wild_match` |
 | `src/util/sid.h` | Canonical binary Windows SID validation and Win11 `S-1-...` formatting (authorities `>= 2^32` formatted as uppercase `0x%llX`) shared by `security`, `ntdll_nls_ext`, `kernelbase_state_ext`, `kernelbase_appmodel_ext`, and `activeds` | `tt_sid_valid`, `tt_sid_byte_len`, `tt_sid_format_a`, `tt_sid_format_u16` |
 | `src/util/idn.h` | Shared UTS #46 IDN-to-ASCII conversion (safe on both Windows threads via `IdnToAscii` and TEB-less native threads via ICU `uidna_openUTS46`) shared by `ws2_32_dns`, `dnsapi`, `crypt_chain`, and `schannel` | `tt_idn_to_ascii_w`, `tt_idn_to_ascii_u8` |
+| `src/util/poll_eintr.h` | EINTR-safe `poll()` preserving remaining `CLOCK_MONOTONIC` deadline so repeated signals never extend finite timeouts | `tt_poll_eintr` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.

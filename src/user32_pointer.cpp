@@ -1872,13 +1872,12 @@ static WINAPI HWND tt_WindowFromPhysicalPoint(POINT pt)
         if (p0) {
             for (int i = 0; i < n; i++) {
                 tt_monitor *m = tt_wl_monitor(i);
-                if (!m || m->scale <= 0.0 || m->scale == 1.0) continue;
-                long lx = m->x - p0->x, ly = m->y - p0->y;
-                long px = lround(lx * m->scale), py = lround(ly * m->scale);
-                long pw = lround((double)monitor_w(m) * m->scale), ph = lround((double)monitor_h(m) * m->scale);
-                if (pt.x >= px && pt.x < px + pw && pt.y >= py && pt.y < py + ph) {
-                    logical.x = (LONG)(lx + lround((pt.x - px) / m->scale));
-                    logical.y = (LONG)(ly + lround((pt.y - py) / m->scale));
+                if (!m || m->scale <= 0.0) continue;
+                RECT pr = monitor_phys_rect(i);
+                if (pt.x >= pr.left && pt.x < pr.right && pt.y >= pr.top && pt.y < pr.bottom) {
+                    long lx = m->x - p0->x, ly = m->y - p0->y;
+                    logical.x = (LONG)(lx + lround((pt.x - pr.left) / m->scale));
+                    logical.y = (LONG)(ly + lround((pt.y - pr.top) / m->scale));
                     break;
                 }
             }

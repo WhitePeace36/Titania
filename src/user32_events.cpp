@@ -851,6 +851,17 @@ static void focus_event(tt_window *w, bool focused)
         if (held) sync_released(alive(w), tt_window_get(focus_hwnd), false);   /* the thread the keys went to, after them */
         __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
         __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
+        HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *cw = cur_c ? tt_window_get(cur_c) : nullptr;
+        if (cw && (cw == w || is_descendant(cw, w->hwnd))) {
+            HWND exp_c = cur_c;
+            if (__atomic_compare_exchange_n(&capture_hwnd, &exp_c, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                if (!cw->destroyed && cw->thread) {
+                    window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, cw);
+                    queue_post(cw->thread, cur_c, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+                }
+            }
+        }
         HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
         bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));

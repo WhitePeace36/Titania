@@ -5166,7 +5166,10 @@ int main(int argc, char **argv)
         CHECK(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_TYPE, nm, sizeof nm, &need) && !wcscmp(nm, L"Desktop"));
         CHECK(!GetUserObjectInformationW(ws, UOI_NAME, nm, 4, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 16);
         HWINSTA alt = CreateWindowStationW(L"Service-0x0-1234$", 0, WINSTA_ALL_ACCESS, NULL);
-        CHECK(alt && alt != ws && OpenWindowStationW(L"service-0x0-1234$", FALSE, WINSTA_ALL_ACCESS) == alt);
+        HWINSTA alt2 = OpenWindowStationW(L"service-0x0-1234$", FALSE, WINSTA_ALL_ACCESS);
+        CHECK(alt && alt != ws && alt2 && alt2 != ws && alt2 != alt);
+        CHECK(GetUserObjectInformationW(alt2, UOI_NAME, nm, sizeof nm, &need) && !wcscmp(nm, L"Service-0x0-1234$"));
+        CHECK(CloseWindowStation(alt2));
         CHECK(SetProcessWindowStation(alt) && GetProcessWindowStation() == alt);
         HDESK dk = CreateDesktopW(L"sbox_alternate_desktop", NULL, NULL, 0, GENERIC_ALL, NULL);
         CHECK(dk && GetUserObjectInformationW(dk, UOI_NAME, nm, sizeof nm, &need) && !wcscmp(nm, L"sbox_alternate_desktop"));

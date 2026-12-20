@@ -646,8 +646,11 @@ static WINAPI HDC tt_NtGdiCreateMetafileDC(HDC hdc)
 static WINAPI HANDLE tt_NtGdiCreatePaletteInternal(const W32_LOGPALETTE *palette, UINT count)
 {
     if (!palette || !w32_probe_r(palette, sizeof(WORD) * 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    WORD pal_num = 0;
-    if (!w32_read_val(&palette->palNumEntries, &pal_num)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    WORD pal_ver = 0, pal_num = 0;
+    if (!w32_read_val(&palette->palVersion, &pal_ver) || !w32_read_val(&palette->palNumEntries, &pal_num)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
     size_t nent = count > pal_num ? (size_t)count : (size_t)pal_num;
     size_t ent_bytes = 0;
     if (!w32_mul_ok(nent, sizeof(W32_PALETTEENTRY), &ent_bytes) ||
@@ -656,8 +659,14 @@ static WINAPI HANDLE tt_NtGdiCreatePaletteInternal(const W32_LOGPALETTE *palette
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
+    size_t copy_bytes = sizeof(WORD) * 2 + (size_t)pal_num * sizeof(W32_PALETTEENTRY);
+    std::vector<BYTE> snap(copy_bytes);
+    memcpy(snap.data(), palette, copy_bytes);
+    auto *lp = (W32_LOGPALETTE *)snap.data();
+    lp->palVersion = pal_ver;
+    lp->palNumEntries = pal_num;
     W32_FN(HANDLE, "gdi32", CreatePalette, const W32_LOGPALETTE *);
-    return fn ? fn(palette) : nullptr;
+    return fn ? fn(lp) : nullptr;
 }
 
 static WINAPI HANDLE tt_NtGdiCreatePatternBrushInternal(HANDLE hbitmap, BOOL pen, BOOL is_8x8)

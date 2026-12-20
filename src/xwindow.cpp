@@ -19,6 +19,7 @@
  *     subsurface, the one its own swapchains would use: zero copies, as for local swapchains.
  */
 #include "xwindow.h"
+#include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -463,15 +464,25 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
     if (!buf) return false;
     iovec v = { buf, cap };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
-    char ctl[CMSG_SPACE(sizeof(int))];
-    m.msg_control = ctl; m.msg_controllen = sizeof ctl;
+    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
+    m.msg_control = ctl.buf; m.msg_controllen = sizeof ctl.buf;
     ssize_t r;
     do r = recvmsg(fd, &m, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
     int mfd = -1;
+    bool ctrunc = (m.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0;
     if (r >= 0) for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) { if (mfd >= 0) close(mfd); memcpy(&mfd, CMSG_DATA(c), sizeof mfd); }
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < nfd; i++) {
+                int f = -1; memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
+                if (f >= 0) {
+                    if (mfd < 0 && !ctrunc) mfd = f;
+                    else close(f);
+                }
+            }
+        }
     bool ok = false;
-    if (r >= (ssize_t)sizeof *h && !(m.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    if (r >= (ssize_t)sizeof *h && !ctrunc) {
         memcpy(h, buf, sizeof *h);
         if (h->flags & XMF_MEMFD) {
             /* the size is checked before anything is allocated: a sparse memfd of gigabytes costs the sender
@@ -567,9 +578,9 @@ bool tt_xp_send(int sock, const void *msg, size_t n, int fd)
 {
     iovec v = { (void *)msg, n };
     msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
     if (fd >= 0) {
-        h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+        h.msg_control = ctl.buf; h.msg_controllen = sizeof ctl.buf;
         cmsghdr *c = CMSG_FIRSTHDR(&h);
         c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(c), &fd, sizeof fd);
@@ -582,23 +593,35 @@ ssize_t tt_xp_recv(int sock, void *msg, size_t n, int *fd, int timeout_ms)
 {
     if (fd) *fd = -1;
     pollfd p = { sock, POLLIN, 0 };
-    int k;
-    do k = poll(&p, 1, timeout_ms); while (k < 0 && errno == EINTR);
+    int k = tt_poll_eintr(&p, 1, timeout_ms);
     if (k == 0) return 0;
     if (k < 0) return -1;
     iovec v = { msg, n };
     msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    char ctl[CMSG_SPACE(sizeof(int))];
-    h.msg_control = ctl; h.msg_controllen = sizeof ctl;
+    union { cmsghdr align; char buf[CMSG_SPACE(sizeof(int))]; } ctl = {};
+    h.msg_control = ctl.buf; h.msg_controllen = sizeof ctl.buf;
     ssize_t r;
     do r = recvmsg(sock, &h, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
-    if (r < 0) return -1;   /* ctl[] is stale on failure: a previous message's fd, maybe reused by now */
+    if (r < 0) return -1;
+    bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
+    int got_fd = -1;
     for (cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            int f; memcpy(&f, CMSG_DATA(c), sizeof f);
-            if (fd) *fd = f; else close(f);
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < nfd; i++) {
+                int f = -1; memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
+                if (f >= 0) {
+                    if (got_fd < 0 && !ctrunc && r > 0 && fd) got_fd = f;
+                    else close(f);
+                }
+            }
         }
-    return r > 0 ? r : -1;
+    if (r == 0 || ctrunc) {
+        if (got_fd >= 0) close(got_fd);
+        return -1;
+    }
+    if (fd) *fd = got_fd;
+    return r;
 }
 
 uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t *out, uint32_t *nscan)
@@ -1378,6 +1401,7 @@ void *channel_thread(void *arg)
         if (c->ctl && fd >= 0) { close(fd); fd = -1; }
         if (c->ctl && m.op == XP_BUFFER) { ctl_buffer(c, m); continue; }
         if (c->ctl && m.op == XP_TIMELINE) continue;
+        if (m.op != XP_BUFFER && m.op != XP_TIMELINE && fd >= 0) { close(fd); fd = -1; }
         switch (m.op) {
         case XP_BUFFER: {
             /* the peer's numbers: a repeated id or more than any swapchain has (64 images, twice for a recreate
@@ -2044,8 +2068,7 @@ bool wev_deliver(const wev_item &it)
     bool ok = tt_xm_write(fd, &it.h, NULL, 0);
     if (ok) {
         pollfd p = { fd, POLLIN, 0 };
-        int r;
-        do r = poll(&p, 1, 1000); while (r < 0 && errno == EINTR);
+        int r = tt_poll_eintr(&p, 1, 1000);
         tt_xm_hdr rep; std::vector<uint8_t> out;
         ok = r > 0 && tt_xm_read(fd, &rep, &out) && rep.op == XM_WINEVENT;
     }

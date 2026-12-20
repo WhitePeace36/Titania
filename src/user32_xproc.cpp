@@ -1,5 +1,6 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
+#include <limits.h>
 
 /* ------------------------------------------------------------------ messages to other processes' windows
  * Windows marshals the parameters of the system messages that point at memory between processes; the
@@ -122,7 +123,8 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
         if (timeout != XM_NO_TIMEOUT) {
             uint64_t el = tt_tick_ms() - start;
             if (el >= timeout) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); break; }
-            to = (int)(timeout - el);
+            uint64_t rem = (uint64_t)timeout - el;
+            to = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
         }
         pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd1 - 1 : -1, POLLIN, 0 } };
         int k = poll(p, mq ? 2 : 1, to);

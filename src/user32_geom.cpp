@@ -692,6 +692,7 @@ static inline void set_thread_active(tt_window *w, HWND val)
     struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
     if (tq && tq != &dead_queue) __atomic_store_n(&tq->active_hwnd, val, __ATOMIC_RELEASE);
 }
+static void embed_capture_note(HWND o);
 /* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
 void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
@@ -710,6 +711,25 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
     bool same_thread = pw && nw && pw->thread == nw->thread;
     DWORD prev_tid = (pw && pw->thread) ? (DWORD)pw->thread->tid : 0;
     DWORD new_tid = (nw && nw->thread) ? (DWORD)nw->thread->tid : 0;
+
+    /* Win11 releases capture on the deactivated window hierarchy before WM_NCACTIVATE/WM_ACTIVATE. */
+    HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+    if (cur_c) {
+        tt_window *cw = tt_window_get(cur_c);
+        bool cap_in_prev = cw && pw && (cw == pw || is_descendant(cw, prev));
+        if (!nw || cap_in_prev) {
+            HWND exp_c = cur_c;
+            if (__atomic_compare_exchange_n(&capture_hwnd, &exp_c, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                if (cw && !cw->destroyed) {
+                    window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, cw);
+                    send_notify(cur_c, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+                }
+                embed_capture_note(cur_c);
+            }
+        }
+    }
+    pw = prev ? tt_window_get(prev) : nullptr;
+    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
 
     /* Win11 sends WM_NCACTIVATE(FALSE) + WM_ACTIVATE(WA_INACTIVE) while GetForegroundWindow()
      * is still prev, then updates foreground to nw before WM_ACTIVATEAPP(FALSE) + WM_KILLFOCUS. */
@@ -986,17 +1006,23 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (nw) {
         nw = tt_window_get(h);
         if (!nw || nw->destroyed) return NULL;
-        /* Walk child ancestors: reject disabled, message-only, or parentless WS_CHILD chains per Win11. */
+        /* Walk child ancestors: reject disabled, message-only, or parentless WS_CHILD chains per Win11.
+         * A WS_CHILD whose parent belongs to another live process (xembed) stops at the embed root. */
         tt_window *top = nw;
+        bool foreign_parent = false;
         for (int d = 0; d < 64; d++) {
             if (!top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
             if (!tt_is_child(top)) break;
             if (!top->parent) return NULL;
             tt_window *p = tt_window_get(top->parent);
-            if (!p || p->destroyed) return NULL;
+            if (!p) {
+                if (tt_xwin_owner(top->parent, NULL)) { foreign_parent = true; break; }
+                return NULL;
+            }
+            if (p->destroyed) return NULL;
             top = p;
         }
-        if (tt_is_child(top) || !top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
+        if ((!foreign_parent && tt_is_child(top)) || !top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
         bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
@@ -1043,9 +1069,10 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (!nw) {
         if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
         HWND o = __atomic_exchange_n(&focus_hwnd, h, __ATOMIC_ACQ_REL);
-        tt_window *ow = tt_window_get(o);
-        HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
-        if (o != h && ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
+        HWND prev_f = (o == h) ? cur : o;
+        tt_window *pw = tt_window_get(prev_f);
+        HWND ret = pw ? (own_input_queue(pw) ? prev_f : NULL) : (prev_f && tt_xembed_owns_child(prev_f) ? prev_f : NULL);
+        if (o != h && tt_window_get(o)) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
         return ret;
     }
     HWND o = __atomic_exchange_n(&focus_hwnd, h, __ATOMIC_ACQ_REL);

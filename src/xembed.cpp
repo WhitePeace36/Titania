@@ -245,11 +245,17 @@ client *open_client(HWND e, HWND parent)
     pthread_mutex_init(&c->lock, NULL);
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
-    bool ok = pthread_create(&t, &at, reader, c) == 0;
+    bool ok;
+    {
+        tt::ScopedLock l(clients_lock);
+        ok = pthread_create(&t, &at, reader, c) == 0;
+        if (ok) { clients.push_back(c); nclients = (int)clients.size(); }
+    }
     pthread_attr_destroy(&at);
-    if (!ok) { close(s); delete c; return NULL; }
-    tt::ScopedLock l(clients_lock);
-    clients.push_back(c); nclients = (int)clients.size();
+    if (!ok) {
+        pthread_mutex_destroy(&c->lock);
+        close(s); delete c; return NULL;
+    }
     return c;
 }
 }

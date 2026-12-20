@@ -28,6 +28,7 @@
 #define EGL_NO_X11
 #define GL_GLEXT_PROTOTYPES
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "user.h"
 #include "gdi.h"
 #include <GL/gl.h>
@@ -2241,11 +2242,13 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     bool do_wait = s->frame_pending;
     uint32_t wait_seq = s->frame_wait_seq;
     s->frame_pending = false;
-    bool need_wait = do_wait && (interval >= 2 || __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
+    bool adaptive = interval < 0;
+    int pace = adaptive ? (interval == INT_MIN ? 60 : -interval) : interval;
+    bool need_wait = do_wait && ((pace >= 2 && !adaptive) || __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
     if (!need_wait) {
-        /* Fast path (interval == 0, first frame, or interval == 1 whose vblank already fired):
+        /* Fast path (interval == 0, first frame, or interval == +/-1 whose vblank already fired):
          * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
-        if (interval > 0) {
+        if (pace > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
             bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
             s->frame_wait_seq = fseq;
@@ -2256,9 +2259,9 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     } else {
         pthread_mutex_unlock(&gl_lock);
         bool fired = wait_frame_seq(s, ww, wait_seq);
-        /* For wglSwapIntervalEXT(n >= 2), wait the remaining (interval - 1) vblanks on the toplevel surface */
-        if (fired && interval >= 2) {
-            int extra = interval > 60 ? 59 : interval - 1;
+        /* For wglSwapIntervalEXT(|n| >= 2), wait the remaining (pace - 1) vblanks on the toplevel surface */
+        if (fired && pace >= 2) {
+            int extra = pace > 60 ? 59 : pace - 1;
             for (int k = 0; k < extra && !__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) && tt_wl_is_shown(ww); k++) {
                 uint32_t prev = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
                 if (!tt_wl_toplevel_frame(ww, &s->frame_seq)) break;
@@ -2283,7 +2286,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 return TRUE;
             }
         }
-        if (interval > 0) {
+        if (pace > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
             bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
             s->frame_wait_seq = fseq;
@@ -3096,7 +3099,7 @@ static WINAPI BOOL tt_wglSwapIntervalEXT(int n)
 {
     if (!cur_draw) { tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
     pthread_mutex_lock(&gl_lock);
-    cur_draw->interval = n < 0 ? 1 : n;   /* adaptive (-1): late frames are not held back anyway */
+    cur_draw->interval = n;
     pthread_mutex_unlock(&gl_lock);
     return TRUE;
 }
@@ -3112,7 +3115,21 @@ static WINAPI int tt_wglGetSwapIntervalEXT(void)
 static WINAPI BOOL tt_wglSwapBuffers(HDC dc) { return swap_buffers(dc); }
 static WINAPI BOOL tt_wglSwapLayerBuffers(HDC dc, UINT planes) { return (planes & 1) ? swap_buffers(dc) : TRUE; }
 struct WGLSWAP_ { HDC hdc; UINT flags; };
-static WINAPI DWORD tt_wglSwapMultipleBuffers(UINT n, const WGLSWAP_ *s) { DWORD r = 0; for (UINT i = 0; i < n; i++) if (swap_buffers(s[i].hdc)) r |= 1u << i; return r; }
+static WINAPI DWORD tt_wglSwapMultipleBuffers(UINT n, const WGLSWAP_ *s)
+{
+    if (n == 0) return 0;
+    if (n > 16 /* WGL_SWAPMULTIPLE_MAX */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    NTSTATUS pst = 0;
+    if (!s || !tt_probe_read_range(s, (size_t)n * sizeof(WGLSWAP_), &pst)) {
+        tt_set_last_error(s ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    WGLSWAP_ local[16];
+    memcpy(local, s, (size_t)n * sizeof(WGLSWAP_));
+    DWORD r = 0;
+    for (UINT i = 0; i < n; i++) if (swap_buffers(local[i].hdc)) r |= 1u << i;
+    return r;
+}
 
 static const char wgl_extensions[] =
     "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_ARB_create_context WGL_ARB_create_context_profile "

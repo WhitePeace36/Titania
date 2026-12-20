@@ -31,6 +31,7 @@
 #include "com.h"
 #include "user.h"
 #include "display.h"
+extern void tt_user_monitor_native_size(int mon, int *w, int *h);
 #include <pthread.h>
 #include <time.h>
 #include <algorithm>
@@ -1107,8 +1108,8 @@ void *dd_iface(DirectDraw *d, int ver)
 /* ------------------------------------------------------------------ display modes */
 
 struct Mode { DWORD w, h; };
-DWORD native_w() { tt_monitor *m = tt_wl_monitor(0); return (DWORD)(m->logical_w > 0 ? m->logical_w : 1920); }
-DWORD native_h() { tt_monitor *m = tt_wl_monitor(0); return (DWORD)(m->logical_h > 0 ? m->logical_h : 1080); }
+DWORD native_w() { int w = 0, h = 0; tt_user_monitor_native_size(0, &w, &h); return (DWORD)(w > 0 ? w : 1920); }
+DWORD native_h() { int w = 0, h = 0; tt_user_monitor_native_size(0, &w, &h); return (DWORD)(h > 0 ? h : 1080); }
 DWORD refresh_hz() { tt_monitor *m = tt_wl_monitor(0); DWORD r = (DWORD)((m->refresh_mhz + 500) / 1000); return r ? r : 60; }
 /* user32's emulated modes plus the low resolutions DirectDraw games ask for, all no larger than the output */
 std::vector<Mode> mode_list()

@@ -1102,13 +1102,18 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0401 /* RB_INSERTBANDA */:
     case 0x040A /* RB_INSERTBANDW */: {
         auto *bi = (const REBARBANDINFO_RAW_ *)lp;
-        if (!rs || !bi || !tt_mem_readable(bi, sizeof(UINT)) || bi->cbSize < kRbBandV3Size ||
-            bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_readable(bi, bi->cbSize))
+        NTSTATUS pst = 0;
+        UINT cb = 0;
+        if (!rs || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) || cb < kRbBandV3Size ||
+            cb > sizeof(REBARBANDINFO_RAW_) || !tt_probe_read_range(bi, cb, &pst))
             return FALSE;
+        REBARBANDINFO_RAW_ snap = {};
+        memcpy(&snap, bi, cb);
+        snap.cbSize = cb;
         rebar_band b;
         b.clrFore = 0;
         b.clrBack = pGsc ? pGsc(15 /* COLOR_3DFACE */) : 0x00f0f0f0u;
-        rebar_apply_band(b, bi, m == 0x040A);
+        rebar_apply_band(b, &snap, m == 0x040A);
         size_t idx = ((int)wp < 0 || (size_t)wp >= rs->bands.size()) ? rs->bands.size() : (size_t)wp;
         rs->bands.insert(rs->bands.begin() + (ptrdiff_t)idx, std::move(b));
         rebar_layout(h, rs, true, true);
@@ -1121,16 +1126,22 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     case 0x0403 /* RB_GETBARINFO */: {
         auto *ri = (REBARINFO_RAW_ *)lp;
-        if (!rs || !ri || !tt_mem_readable(ri, sizeof(UINT)) || ri->cbSize != sizeof(*ri) || !tt_mem_writable(ri, sizeof(*ri)))
+        NTSTATUS pst = 0;
+        REBARINFO_RAW_ snap = {};
+        if (!rs || !ri || !tt_probe_read_val(ri, &snap, &pst) || snap.cbSize != sizeof(snap) ||
+            !tt_probe_write_range(ri, sizeof(snap), &pst))
             return FALSE;
-        if (ri->fMask & 0x0001u /* RBIM_IMAGELIST */) ri->himl = rs->himl;
+        if (snap.fMask & 0x0001u /* RBIM_IMAGELIST */) snap.himl = rs->himl;
+        memcpy(ri, &snap, sizeof(snap));
         return TRUE;
     }
     case 0x0404 /* RB_SETBARINFO */: {
         auto *ri = (const REBARINFO_RAW_ *)lp;
-        if (!rs || !ri || !tt_mem_readable(ri, sizeof(*ri)) || ri->cbSize != sizeof(*ri)) return FALSE;
-        if (ri->fMask & 0x0001u /* RBIM_IMAGELIST */) {
-            rs->himl = ri->himl;
+        NTSTATUS pst = 0;
+        REBARINFO_RAW_ snap = {};
+        if (!rs || !ri || !tt_probe_read_val(ri, &snap, &pst) || snap.cbSize != sizeof(snap)) return FALSE;
+        if (snap.fMask & 0x0001u /* RBIM_IMAGELIST */) {
+            rs->himl = snap.himl;
             rs->img_w = rs->img_h = 0;
             if (rs->himl) {
                 typedef BOOL (WINAPI *gis_t)(HANDLE, int *, int *);
@@ -1144,10 +1155,15 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0406 /* RB_SETBANDINFOA */:
     case 0x040B /* RB_SETBANDINFOW */: {
         auto *bi = (const REBARBANDINFO_RAW_ *)lp;
-        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_mem_readable(bi, sizeof(UINT)) ||
-            bi->cbSize < kRbBandV3Size || bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_readable(bi, bi->cbSize))
+        NTSTATUS pst = 0;
+        UINT cb = 0;
+        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) ||
+            cb < kRbBandV3Size || cb > sizeof(REBARBANDINFO_RAW_) || !tt_probe_read_range(bi, cb, &pst))
             return FALSE;
-        rebar_apply_band(rs->bands[(size_t)wp], bi, m == 0x040B);
+        REBARBANDINFO_RAW_ snap = {};
+        memcpy(&snap, bi, cb);
+        snap.cbSize = cb;
+        rebar_apply_band(rs->bands[(size_t)wp], &snap, m == 0x040B);
         rebar_layout(h, rs, true, true);
         return TRUE;
     }
@@ -1191,50 +1207,57 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x041C /* RB_GETBANDINFOW */:
     case 0x041D /* RB_GETBANDINFOA */: {
         auto *bi = (REBARBANDINFO_RAW_ *)lp;
-        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_mem_readable(bi, sizeof(UINT)) ||
-            bi->cbSize < kRbBandV3Size || bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_writable(bi, bi->cbSize))
+        NTSTATUS pst = 0;
+        UINT cb = 0;
+        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_probe_read_val(&bi->cbSize, &cb, &pst) ||
+            cb < kRbBandV3Size || cb > sizeof(REBARBANDINFO_RAW_) ||
+            !tt_probe_read_range(bi, cb, &pst) || !tt_probe_write_range(bi, cb, &pst))
             return FALSE;
+        REBARBANDINFO_RAW_ snap = {};
+        memcpy(&snap, bi, cb);
+        snap.cbSize = cb;
         const rebar_band &b = rs->bands[(size_t)wp];
-        UINT mask = bi->fMask;
-        if (mask & 0x0001u) bi->fStyle = b.fStyle;
-        if (mask & 0x0002u) { bi->clrFore = b.clrFore; bi->clrBack = b.clrBack; }
-        if ((mask & 0x0004u) && bi->lpText && bi->cch > 0 && bi->cch <= 0x1000000u) {
+        UINT mask = snap.fMask;
+        if (mask & 0x0001u) snap.fStyle = b.fStyle;
+        if (mask & 0x0002u) { snap.clrFore = b.clrFore; snap.clrBack = b.clrBack; }
+        if ((mask & 0x0004u) && snap.lpText && snap.cch > 0 && snap.cch <= 0x1000000u) {
             if (m == 0x041C) {
-                WCHAR *dst = (WCHAR *)bi->lpText;
-                if (tt_mem_writable(dst, bi->cch * sizeof(WCHAR))) {
-                    size_t n = std::min<size_t>(b.text.size(), bi->cch - 1);
+                WCHAR *dst = (WCHAR *)snap.lpText;
+                if (tt_probe_write_range(dst, (size_t)snap.cch * sizeof(WCHAR), &pst)) {
+                    size_t n = std::min<size_t>(b.text.size(), snap.cch - 1);
                     if (n) memcpy(dst, b.text.data(), n * sizeof(WCHAR));
                     dst[n] = 0;
                 }
             } else {
-                char *dst = (char *)bi->lpText;
-                if (tt_mem_writable(dst, bi->cch)) {
+                char *dst = (char *)snap.lpText;
+                if (tt_probe_write_range(dst, snap.cch, &pst)) {
                     std::string s = pager_w2a((const WCHAR *)b.text.c_str());
-                    size_t n = std::min<size_t>(s.size(), bi->cch - 1);
+                    size_t n = std::min<size_t>(s.size(), snap.cch - 1);
                     if (n) memcpy(dst, s.data(), n);
                     dst[n] = '\0';
                 }
             }
         }
-        if (mask & 0x0008u) bi->iImage = b.iImage;
-        if (mask & 0x0010u) bi->hwndChild = b.hwndChild;
+        if (mask & 0x0008u) snap.iImage = b.iImage;
+        if (mask & 0x0010u) snap.hwndChild = b.hwndChild;
         if (mask & 0x0020u) {
-            bi->cxMinChild = b.cxMinChild;
-            bi->cyMinChild = b.cyMinChild;
-            if (bi->cbSize >= kRbBandV6Size && (b.fStyle & 0x0040u)) {
-                bi->cyChild = b.cyChild;
-                bi->cyMaxChild = b.cyMaxChild;
-                bi->cyIntegral = b.cyIntegral;
+            snap.cxMinChild = b.cxMinChild;
+            snap.cyMinChild = b.cyMinChild;
+            if (cb >= kRbBandV6Size && (b.fStyle & 0x0040u)) {
+                snap.cyChild = b.cyChild;
+                snap.cyMaxChild = b.cyMaxChild;
+                snap.cyIntegral = b.cyIntegral;
             }
         }
-        if (mask & 0x0040u) bi->cx = b.cx;
-        if (mask & 0x0080u) bi->hbmBack = b.hbmBack;
-        if (mask & 0x0100u) bi->wID = b.wID;
-        if (bi->cbSize >= kRbBandV6Size) {
-            if (mask & 0x0200u) bi->cxIdeal = b.cxIdeal;
-            if (mask & 0x0400u) bi->lParam = b.lParam;
-            if (mask & 0x0800u) bi->cxHeader = rebar_calc_header(h, rs, b);
+        if (mask & 0x0040u) snap.cx = b.cx;
+        if (mask & 0x0080u) snap.hbmBack = b.hbmBack;
+        if (mask & 0x0100u) snap.wID = b.wID;
+        if (cb >= kRbBandV6Size) {
+            if (mask & 0x0200u) snap.cxIdeal = b.cxIdeal;
+            if (mask & 0x0400u) snap.lParam = b.lParam;
+            if (mask & 0x0800u) snap.cxHeader = rebar_calc_header(h, rs, b);
         }
+        memcpy(bi, &snap, cb);
         return TRUE;
     }
     case 0x040C /* RB_GETBANDCOUNT */:

@@ -1,5 +1,6 @@
 /* wayland_clipboard.cpp: the clipboard and drag and drop (wl_data_device) (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "util/poll_eintr.h"
 
 /* ------------------------------------------------------------------ clipboard: wl_data_device
  *
@@ -189,7 +190,7 @@ static void *drop_reader(void *p)
     std::string data; char buf[16384];
     for (;;) {
         struct pollfd pf = { j->fd, POLLIN, 0 };
-        if (poll(&pf, 1, 5000) <= 0) break;
+        if (tt_poll_eintr(&pf, 1, 5000) <= 0) break;
         ssize_t n = read(j->fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;

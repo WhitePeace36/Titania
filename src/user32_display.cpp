@@ -1,7 +1,9 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/display_guid.h"
+#include "util/guest_probe.h"
 #include "nls.h"
+#include <limits.h>
 extern int tt_mouse_buttons_swapped;
 
 /* ------------------------------------------------------------------ monitors & display modes */
@@ -408,8 +410,24 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         }
     } else {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
-        if ((dm->dmFields & DM_PELSWIDTH) && (dm->dmFields & DM_PELSHEIGHT)) {
-            w = (int)dm->dmPelsWidth; hh = (int)dm->dmPelsHeight;
+        bool has_w = (dm->dmFields & DM_PELSWIDTH) != 0;
+        bool has_h = (dm->dmFields & DM_PELSHEIGHT) != 0;
+        if (has_w || has_h) {
+            if ((has_w && dm->dmPelsWidth > (DWORD)INT_MAX) || (has_h && dm->dmPelsHeight > (DWORD)INT_MAX))
+                return -2;   /* DISP_CHANGE_BADMODE */
+            if (has_w && has_h) {
+                if ((dm->dmPelsWidth == 0) != (dm->dmPelsHeight == 0)) return -2;   /* DISP_CHANGE_BADMODE */
+                if (dm->dmPelsWidth == 0) {
+                    if (!(dm->dmFields & 0x20u /* DM_POSITION */)) return -2;
+                    w = monitor_w(m); hh = monitor_h(m);
+                } else {
+                    w = (int)dm->dmPelsWidth; hh = (int)dm->dmPelsHeight;
+                }
+            } else {
+                if ((has_w && dm->dmPelsWidth == 0) || (has_h && dm->dmPelsHeight == 0)) return -2;
+                w = has_w ? (int)dm->dmPelsWidth : monitor_w(m);
+                hh = has_h ? (int)dm->dmPelsHeight : monitor_h(m);
+            }
         } else {
             w = monitor_w(m); hh = monitor_h(m);
         }
@@ -1339,10 +1357,12 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     int mi = w ? window_monitor(w) : xi.monitor;
     if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
     tt_monitor *m = tt_wl_monitor(mi), *p0 = tt_wl_monitor(0);
-    double s = proc_dpi_aware() ? 1.0 : m->scale;
-    long lx = m->x - p0->x, ly = m->y - p0->y, px = lround(lx * m->scale), py = lround(ly * m->scale);
+    bool aware = proc_dpi_aware();
+    double s = m->scale > 0.0 ? m->scale : 1.0;
+    RECT pr_mon = monitor_phys_rect(mi);
+    long lx = m->x - p0->x, ly = m->y - p0->y, px = pr_mon.left, py = pr_mon.top;
     auto fwd = [&](LONG x, LONG y, LONG *ox, LONG *oy) {
-        if (s == 1.0) { *ox = x; *oy = y; return; }
+        if (aware) { *ox = x; *oy = y; return; }
         *ox = (LONG)(px + lround((x - lx) * s)); *oy = (LONG)(py + lround((y - ly) * s));
     };
     if (to_phys) {
@@ -1351,7 +1371,7 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     } else {
         RECT pr; fwd(r.left, r.top, &pr.left, &pr.top); fwd(r.right, r.bottom, &pr.right, &pr.bottom);
         if (pt->x < pr.left || pt->y < pr.top || pt->x > pr.right || pt->y > pr.bottom) return false;
-        if (s != 1.0) { pt->x = (LONG)(lx + lround((pt->x - px) / s)); pt->y = (LONG)(ly + lround((pt->y - py) / s)); }
+        if (!aware) { pt->x = (LONG)(lx + lround((pt->x - px) / s)); pt->y = (LONG)(ly + lround((pt->y - py) / s)); }
     }
     return true;
 }
@@ -1362,8 +1382,12 @@ static WINAPI BOOL tt_PhysicalToLogicalPoint(HWND h, POINT *pt) { return phys_ma
 /* DEVICE_SCALE_FACTOR: the nearest of the values Windows uses */
 static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
 {
-    if (!scale) return (LONG)0x80070057;
-    UINT x, y; tt_GetDpiForMonitor(h, 0, &x, &y);
+    NTSTATUS pst = 0;
+    if (!scale) return (LONG)0x80070057u;   /* E_INVALIDARG */
+    if (!tt_probe_write_range(scale, sizeof *scale, &pst)) return (LONG)0x80004003u;   /* E_POINTER */
+    UINT x = 96, y = 96;
+    LONG hr = tt_GetDpiForMonitor(h, 0, &x, &y);
+    if (hr != 0) return hr;
     static const int steps[] = { 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500 };
     int want = (int)(x * 100 / 96), best = 100;
     for (int v : steps) if (abs(v - want) < abs(best - want)) best = v;
@@ -1460,8 +1484,8 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
     case 62: return p.bottom - p.top;
     case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
-    case 76: case 77: { int mx = 0, my = 0; for (int k = 0; k < tt_wl_monitor_count(); k++) { RECT r = monitor_rect(k); if (r.left < mx) mx = r.left; if (r.top < my) my = r.top; } return i == 76 ? mx : my; }
-    case 78: case 79: { int mx = 0, my = 0; for (int k = 0; k < tt_wl_monitor_count(); k++) { RECT r = monitor_rect(k); if (r.right > mx) mx = r.right; if (r.bottom > my) my = r.bottom; } return i == 78 ? mx : my; }
+    case 76: case 77: { RECT v = virtual_desktop_rect(); return i == 76 ? v.left : v.top; }
+    case 78: case 79: { RECT v = virtual_desktop_rect(); return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
     case 80: return tt_wl_monitor_count();             /* SM_CMONITORS */
     case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
     case 82: return 1;                                 /* SM_IMMENABLED */

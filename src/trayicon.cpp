@@ -35,6 +35,7 @@
 #include "xwindow.h"
 #include "com.h"
 #include "dbus_dl.h"
+#include "util/poll_eintr.h"
 #include <poll.h>
 #include <pthread.h>
 #include <errno.h>
@@ -600,8 +601,7 @@ void *sni_thread(void *)
         int fd;
         if (mon && dbus.get_unix_fd(mon, &fd)) fds.push_back({ fd, POLLIN, 0 });
         for (Icon *ic : icons) if (ic->c && dbus.get_unix_fd(ic->c, &fd)) fds.push_back({ fd, POLLIN, 0 });
-        int r;
-        do r = poll(fds.data(), fds.size(), icons.empty() ? -1 : 2000); while (r < 0 && errno == EINTR);
+        tt_poll_eintr(fds.data(), fds.size(), icons.empty() ? -1 : 2000);
         if (fds[0].revents & POLLIN) { uint64_t v; ssize_t k = read(wake_fd, &v, sizeof v); (void)k; }
     }
     return nullptr;

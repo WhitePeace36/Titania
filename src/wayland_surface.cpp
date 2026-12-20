@@ -1792,10 +1792,13 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         if (m_settled) ww->max_req = 0;
     }
     ww->activated = ww->pending_act;
-    if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
+    bool has_pending_size = ww->pending_w > 0 || ww->pending_h > 0;
+    int pw = ww->pending_w > 0 ? ww->pending_w : ww->app_w;
+    int ph = ww->pending_h > 0 ? ww->pending_h : ww->app_h;
+    if (has_pending_size) { ww->surf_w = pw; ww->surf_h = ph; }
     else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
-    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->cfg_fullscreen || ww->cfg_maximized);
+    bool compositor_sized = has_pending_size && (ww->cfg_fullscreen || ww->cfg_maximized);
     int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
     /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
      * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
@@ -1811,9 +1814,9 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         }
     }
     bool sized = compositor_sized;
-    if (!compositor_sized && !ww->cfg_fullscreen && ww->pending_w > 0) {
-        /* compositor suggested a size for a floating window (e.g. interactive resize) */
-        if (ww->resizable) { report_w = ww->pending_w; report_h = ww->pending_h; sized = true; }
+    if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
+        /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
+        if (ww->resizable) { report_w = pw; report_h = ph; sized = true; }
         else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;

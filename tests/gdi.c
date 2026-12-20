@@ -138,7 +138,7 @@ static void test_metafiles(void)
     CHECK(Rectangle(rec, 10, 10, 50, 50));
     SelectObject(rec, GetStockObject(BLACK_PEN));
     CHECK(MoveToEx(rec, 0, 60, NULL) && LineTo(rec, 63, 60));
-    CHECK(SetPixel(rec, 5, 5, RGB(0, 0, 255)) == RGB(0, 0, 255));
+    CHECK(SetPixel(rec, 5, 5, RGB(0, 0, 255)) == 1);   /* Win11: OBJ_METADC returns 1, OBJ_ENHMETADC returns CLR_INVALID */
     SelectObject(rec, old);
     DeleteObject(red);
     HMETAFILE wmf = CloseMetaFile(rec);

@@ -57,8 +57,8 @@ static void cursor_buf_release(void *d, struct wl_buffer *b)
     (void)b;
     tt_wl_lock();
     cursor_buf *cb = (cursor_buf *)d;
-    if (cb->busy) cb->busy--;
-    if (cb->retire && cb->busy == 0) {
+    cb->busy = 0;
+    if (cb->retire) {
         wl_buffer_destroy(cb->buf);
         wl_mark_flush();
         delete cb;
@@ -161,7 +161,7 @@ static void apply_cursor(void)
             wl_surface_attach(ccur.surface, ccur.buf->buf, 0, 0);
             if (sver >= 4) wl_surface_damage_buffer(ccur.surface, 0, 0, ccur.w, ccur.h);
             else wl_surface_damage(ccur.surface, 0, 0, dw, dh);
-            ccur.buf->busy++;
+            ccur.buf->busy = 1;
             ccur.attached_buf = ccur.buf;
             ccur.dirty = false;
         }

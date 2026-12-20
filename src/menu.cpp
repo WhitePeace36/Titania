@@ -16,6 +16,7 @@
 #include "ui.h"
 #include "nls.h"
 #include "xwindow.h"
+#include "util/guest_probe.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
 #include <sys/syscall.h>
@@ -778,12 +779,18 @@ static void get_info(const item *i, MII *mi, bool ansi)
  * i386, A and W alike); any other cbSize is ERROR_INVALID_PARAMETER before the menu is looked at, and a GET writes
  * no further than cbSize (Wine's MENU_NormalizeMenuItemInfoStruct and GetMenuItemInfo). Bug: cbSize was ignored, so
  * an old-size GET with MIIM_BITMAP wrote hbmpItem past the caller's struct and a garbage cbSize was accepted */
-static bool mii_in(const MII *mi, MII *out, bool set)
+static bool mii_in(const MII *mi, MII *out, bool set, UINT *orig_cb = nullptr)
 {
-    if (!mi || (mi->cbSize != sizeof(MII) && mi->cbSize != offsetof(MII, hbmpItem))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    NTSTATUS pst = 0;
+    UINT cb = 0;
+    if (!tt_probe_read_val(&mi->cbSize, &cb, &pst)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    if (cb != sizeof(MII) && cb != offsetof(MII, hbmpItem)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     memset(out, 0, sizeof *out);
-    memcpy(out, mi, mi->cbSize);
+    if (!tt_probe_read_range(mi, cb, &pst)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    memcpy(out, mi, cb);
     out->cbSize = sizeof *out;
+    if (orig_cb) *orig_cb = cb;
     /* MIIM_TYPE excludes the bits that replaced it; those name a bitmap with MIIM_BITMAP, not with a type */
     if ((out->fMask & MIIM_TYPE_ && out->fMask & (MIIM_STRING_ | MIIM_FTYPE_ | MIIM_BITMAP_)) ||
         (set && out->fMask & MIIM_FTYPE_ && out->fType & MF_BITMAP_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
@@ -792,7 +799,8 @@ static bool mii_in(const MII *mi, MII *out, bool set)
 static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
 {
     MII t;
-    if (!mii_in(mi, &t, false)) return FALSE;
+    UINT cb = 0;
+    if (!mii_in(mi, &t, false, &cb)) return FALSE;
     MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     item snap;
@@ -804,8 +812,10 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
         snap.sub_ref = nullptr;
     }
     get_info(&snap, &t, ansi);
-    t.cbSize = mi->cbSize;
-    memcpy(mi, &t, mi->cbSize);
+    t.cbSize = cb;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(mi, cb, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    memcpy(mi, &t, cb);
     return TRUE;
 }
 static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)

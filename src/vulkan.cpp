@@ -12,6 +12,7 @@
 #include "display.h"
 #include "user.h"
 #include "xwindow.h"
+#include "util/poll_eintr.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -716,16 +717,31 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
     pthread_mutex_unlock(&vk_lock);
     tt_window *w = tt_window_get(hwnd);
     uint32_t cw = 1, ch = 1;
+    bool zero = false;
     tt_xwin_info xi;
     if (w) {
-        int rw = w->client.right - w->client.left, rh = w->client.bottom - w->client.top;
-        cw = rw > 0 ? (uint32_t)rw : 1; ch = rh > 0 ? (uint32_t)rh : 1;
+        if (w->minimized) {
+            cw = ch = 0;
+            zero = true;
+        } else {
+            int rw = w->client.right - w->client.left, rh = w->client.bottom - w->client.top;
+            cw = rw > 0 ? (uint32_t)rw : 0; ch = rh > 0 ? (uint32_t)rh : 0;
+            if (cw == 0 || ch == 0) zero = true;
+        }
     } else if (tt_xwin_query(hwnd, &xi)) {
-        int rw = xi.client.right - xi.client.left, rh = xi.client.bottom - xi.client.top;
-        cw = rw > 0 ? (uint32_t)rw : 1; ch = rh > 0 ? (uint32_t)rh : 1;
+        if (xi.iconic) {
+            cw = ch = 0;
+            zero = true;
+        } else {
+            int rw = xi.client.right - xi.client.left, rh = xi.client.bottom - xi.client.top;
+            cw = rw > 0 ? (uint32_t)rw : 0; ch = rh > 0 ? (uint32_t)rh : 0;
+            if (cw == 0 || ch == 0) zero = true;
+        }
     }
-    if (cw < c->minImageExtent.width) cw = c->minImageExtent.width;
-    if (ch < c->minImageExtent.height) ch = c->minImageExtent.height;
+    if (!zero) {
+        if (cw < c->minImageExtent.width) cw = c->minImageExtent.width;
+        if (ch < c->minImageExtent.height) ch = c->minImageExtent.height;
+    }
     if (cw > c->maxImageExtent.width) cw = c->maxImageExtent.width;
     if (ch > c->maxImageExtent.height) ch = c->maxImageExtent.height;
     c->currentExtent.width = cw; c->currentExtent.height = ch;
@@ -1673,10 +1689,19 @@ struct ext_export_meta {
     DWORD access = 0;
     bool inherit = false;
     UINT kmt_handle = 0;
+    tt_object *nt_obj = nullptr;
+    DWORD nt_access = 0;
     uint32_t export_types = 0;
     uint32_t nv_export_types = 0;
     std::shared_ptr<kmt_mutex_obj> keyed_mutex;
 };
+static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit)
+{
+    HANDLE h = tt_handle_alloc_access(obj, access);
+    if (!h) { tt_object_release(obj); return NULL; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
 static std::vector<ext_win32_dev> *ext_win32_devs(void)
 {
     static auto *v = new std::vector<ext_win32_dev>();
@@ -1776,6 +1801,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
 {
     if (!dev) return;
     std::vector<UINT> mem_kmts, sem_kmts, fence_kmts;
+    std::vector<tt_object *> drop_nt_objs;
     std::vector<std::shared_ptr<kmt_mutex_obj>> drop_kms;
     {
         tt::ScopedLock l(vk_lock);
@@ -1787,6 +1813,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (auto it = mm->begin(); it != mm->end(); ) {
             if (it->first.dev == dev) {
                 if (it->second.kmt_handle) mem_kmts.push_back(it->second.kmt_handle);
+                if (it->second.nt_obj) drop_nt_objs.push_back(it->second.nt_obj);
                 if (it->second.keyed_mutex) drop_kms.push_back(std::move(it->second.keyed_mutex));
                 it = mm->erase(it);
             } else ++it;
@@ -1796,6 +1823,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (auto it = sm->begin(); it != sm->end(); ) {
             if (it->first.dev == dev) {
                 if (it->second.kmt_handle) sem_kmts.push_back(it->second.kmt_handle);
+                if (it->second.nt_obj) drop_nt_objs.push_back(it->second.nt_obj);
                 it = sm->erase(it);
             } else ++it;
         }
@@ -1804,11 +1832,13 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (auto it = fm->begin(); it != fm->end(); ) {
             if (it->first.dev == dev) {
                 if (it->second.kmt_handle) fence_kmts.push_back(it->second.kmt_handle);
+                if (it->second.nt_obj) drop_nt_objs.push_back(it->second.nt_obj);
                 it = fm->erase(it);
             } else ++it;
         }
         __atomic_store_n(&ext_fence_count, (uint32_t)fm->size(), __ATOMIC_RELEASE);
     }
+    for (tt_object *o : drop_nt_objs) tt_object_release(o);
     drop_kms.clear();
     for (UINT h : mem_kmts) tt_kmt_release_vk_memory_kmt(h);
     for (UINT h : sem_kmts) tt_kmt_release_vk_semaphore_kmt(h);
@@ -2334,6 +2364,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
 {
     (void)a;
     UINT kmt_h = 0;
+    tt_object *drop_nt = nullptr;
     std::shared_ptr<kmt_mutex_obj> drop_km;
     if (mem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_mem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(vk_lock);
@@ -2341,12 +2372,14 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
         auto it = m->find({ dev, (uint64_t)mem });
         if (it != m->end()) {
             kmt_h = it->second.kmt_handle;
+            drop_nt = it->second.nt_obj;
             drop_km = std::move(it->second.keyed_mutex);
             m->erase(it);
             __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
     }
     __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
+    if (drop_nt) tt_object_release(drop_nt);
     drop_km.reset();
     if (kmt_h) tt_kmt_release_vk_memory_kmt(kmt_h);
 }
@@ -2421,17 +2454,20 @@ static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphor
 {
     (void)a;
     UINT kmt_h = 0;
+    tt_object *drop_nt = nullptr;
     if (sem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_sem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         auto it = m->find({ dev, (uint64_t)sem });
         if (it != m->end()) {
             kmt_h = it->second.kmt_handle;
+            drop_nt = it->second.nt_obj;
             m->erase(it);
             __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
     }
     __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)(dev, sem, NULL);
+    if (drop_nt) tt_object_release(drop_nt);
     if (kmt_h) tt_kmt_release_vk_semaphore_kmt(kmt_h);
 }
 
@@ -2505,17 +2541,20 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
 {
     (void)a;
     UINT kmt_h = 0;
+    tt_object *drop_nt = nullptr;
     if (fence != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_fence_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         auto it = m->find({ dev, (uint64_t)fence });
         if (it != m->end()) {
             kmt_h = it->second.kmt_handle;
+            drop_nt = it->second.nt_obj;
             m->erase(it);
             __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
     }
     __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL);
+    if (drop_nt) tt_object_release(drop_nt);
     if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
 }
 
@@ -2527,6 +2566,8 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
     bool inherit = false;
     std::shared_ptr<kmt_mutex_obj> km;
     bool want_km = ext_mem_wants_km(d, ht, is_nv);
+    tt_object *dup_nt = nullptr;
+    DWORD dup_acc = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
@@ -2537,14 +2578,27 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
             return VK_SUCCESS;
         }
-        name = it->second.name;
-        access = it->second.access;
-        inherit = it->second.inherit;
-        if (want_km || (!is_nt && it->second.keyed_mutex)) {
-            if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
-            km = it->second.keyed_mutex;
-            if (want_km && !km) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (is_nt && it->second.nt_obj && (!want_km || it->second.keyed_mutex)) {
+            dup_nt = it->second.nt_obj;
+            __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+            dup_acc = it->second.nt_access;
+            inherit = it->second.inherit;
+        } else {
+            name = it->second.name;
+            access = it->second.access;
+            inherit = it->second.inherit;
+            if (want_km || (!is_nt && it->second.keyed_mutex)) {
+                if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
+                km = it->second.keyed_mutex;
+                if (want_km && !km) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
         }
+    }
+    if (dup_nt) {
+        HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+        if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *pHandle = h;
+        return VK_SUCCESS;
     }
 
     VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2554,8 +2608,43 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, km, &h, &kmt_h))
+    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, km, &h, &kmt_h)) {
+        if (is_nt && !name.empty()) {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_mem_exports();
+            auto it = m->find({ dev, (uint64_t)memory });
+            if (it != m->end() && it->second.nt_obj) {
+                dup_nt = it->second.nt_obj;
+                __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+                dup_acc = it->second.nt_access;
+                inherit = it->second.inherit;
+            }
+        }
+        if (dup_nt) {
+            HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            *pHandle = dh;
+            return VK_SUCCESS;
+        }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (is_nt && !name.empty()) {
+        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
+        DWORD acc = tt_handle_access(h);
+        if (obj) {
+            {
+                tt::ScopedLock l(vk_lock);
+                auto *m = ext_mem_exports();
+                auto it = m->find({ dev, (uint64_t)memory });
+                if (it != m->end() && !it->second.nt_obj) {
+                    it->second.nt_obj = obj;
+                    it->second.nt_access = acc;
+                    obj = nullptr;
+                }
+            }
+            if (obj) tt_object_release(obj);
+        }
+    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -2655,6 +2744,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
     std::u16string name;
     DWORD access = 0;
     bool inherit = false;
+    tt_object *dup_nt = nullptr;
+    DWORD dup_acc = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
@@ -2666,9 +2757,22 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
             return VK_SUCCESS;
         }
-        name = it->second.name;
-        access = it->second.access;
-        inherit = it->second.inherit;
+        if (is_nt && it->second.nt_obj) {
+            dup_nt = it->second.nt_obj;
+            __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+            dup_acc = it->second.nt_access;
+            inherit = it->second.inherit;
+        } else {
+            name = it->second.name;
+            access = it->second.access;
+            inherit = it->second.inherit;
+        }
+    }
+    if (dup_nt) {
+        HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+        if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *pHandle = h;
+        return VK_SUCCESS;
     }
 
     VkSemaphoreGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, info->semaphore, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2678,8 +2782,43 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_semaphore(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
+    if (!tt_kmt_export_vk_semaphore(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h)) {
+        if (is_nt && !name.empty()) {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_sem_exports();
+            auto it = m->find({ dev, (uint64_t)info->semaphore });
+            if (it != m->end() && it->second.nt_obj) {
+                dup_nt = it->second.nt_obj;
+                __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+                dup_acc = it->second.nt_access;
+                inherit = it->second.inherit;
+            }
+        }
+        if (dup_nt) {
+            HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            *pHandle = dh;
+            return VK_SUCCESS;
+        }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (is_nt && !name.empty()) {
+        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
+        DWORD acc = tt_handle_access(h);
+        if (obj) {
+            {
+                tt::ScopedLock l(vk_lock);
+                auto *m = ext_sem_exports();
+                auto it = m->find({ dev, (uint64_t)info->semaphore });
+                if (it != m->end() && !it->second.nt_obj) {
+                    it->second.nt_obj = obj;
+                    it->second.nt_access = acc;
+                    obj = nullptr;
+                }
+            }
+            if (obj) tt_object_release(obj);
+        }
+    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -2735,6 +2874,8 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
     std::u16string name;
     DWORD access = 0;
     bool inherit = false;
+    tt_object *dup_nt = nullptr;
+    DWORD dup_acc = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
@@ -2744,9 +2885,22 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
             return VK_SUCCESS;
         }
-        name = it->second.name;
-        access = it->second.access;
-        inherit = it->second.inherit;
+        if (is_nt && it->second.nt_obj) {
+            dup_nt = it->second.nt_obj;
+            __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+            dup_acc = it->second.nt_access;
+            inherit = it->second.inherit;
+        } else {
+            name = it->second.name;
+            access = it->second.access;
+            inherit = it->second.inherit;
+        }
+    }
+    if (dup_nt) {
+        HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+        if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *pHandle = h;
+        return VK_SUCCESS;
     }
 
     VkFenceGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, info->fence, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2756,8 +2910,43 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_fence(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
+    if (!tt_kmt_export_vk_fence(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h)) {
+        if (is_nt && !name.empty()) {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_fence_exports();
+            auto it = m->find({ dev, (uint64_t)info->fence });
+            if (it != m->end() && it->second.nt_obj) {
+                dup_nt = it->second.nt_obj;
+                __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
+                dup_acc = it->second.nt_access;
+                inherit = it->second.inherit;
+            }
+        }
+        if (dup_nt) {
+            HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            *pHandle = dh;
+            return VK_SUCCESS;
+        }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (is_nt && !name.empty()) {
+        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
+        DWORD acc = tt_handle_access(h);
+        if (obj) {
+            {
+                tt::ScopedLock l(vk_lock);
+                auto *m = ext_fence_exports();
+                auto it = m->find({ dev, (uint64_t)info->fence });
+                if (it != m->end() && !it->second.nt_obj) {
+                    it->second.nt_obj = obj;
+                    it->second.nt_access = acc;
+                    obj = nullptr;
+                }
+            }
+            if (obj) tt_object_release(obj);
+        }
+    }
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
@@ -4158,7 +4347,7 @@ bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, 
         if (carrier && xioctl(drm, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &in) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &t) == 0) return true;
         pollfd p = { sync_file, POLLIN, 0 };
         if (waited) *waited = true;   /* a wait for the GPU on the CPU after all */
-        int k; do k = poll(&p, 1, 10000); while (k < 0 && errno == EINTR);
+        tt_poll_eintr(&p, 1, 10000);
     }
     return so_signal(drm, timeline, point);
 }
@@ -4435,7 +4624,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
     }
     if (do_poll) {
         pollfd p = { r->sock, POLLIN, 0 };
-        int k; do k = poll(&p, 1, timeout_ms); while (k < 0 && errno == EINTR);
+        tt_poll_eintr(&p, 1, timeout_ms);
         bool ok = drain_nonblock(r);
         tt::ScopedLock l(r->mu);
         r->polling = false;
@@ -4489,7 +4678,7 @@ bool sync_wait(rswap *r, int timeout_ms)
     if (!n) return drain(r, timeout_ms, true);   /* every image is with the application or the owner's queue */
     if (evfd >= 0) {
         pollfd p[2] = { { r->sock, POLLIN, 0 }, { evfd, POLLIN, 0 } };
-        int k; do k = poll(p, 2, timeout_ms); while (k < 0 && errno == EINTR);
+        int k = tt_poll_eintr(p, 2, timeout_ms);
         uint64_t v;
         if (k > 0 && p[1].revents && read(evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
     } else so_wait(drm, handles, points, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
@@ -4965,7 +5154,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                     if (sync_file >= 0 && (pfd = fcntl(sync_file, F_DUPFD_CLOEXEC, 0)) < 0) {   /* no fd to give it: the fence may only be signalled once the work is done */
                         pollfd wp = { sync_file, POLLIN, 0 };
                         waited = true;
-                        int k; do k = poll(&wp, 1, 10000); while (k < 0 && errno == EINTR);
+                        tt_poll_eintr(&wp, 1, 10000);
                     }
                     VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, pf->pFences[i], VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, pfd };
                     VkResult ir = VK_ERROR_DEVICE_LOST;
@@ -4975,7 +5164,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                         if (sync_file >= 0 && !waited) {
                             pollfd wp = { sync_file, POLLIN, 0 };
                             waited = true;
-                            int k; do k = poll(&wp, 1, 10000); while (k < 0 && errno == EINTR);
+                            tt_poll_eintr(&wp, 1, 10000);
                         }
                         PFN_vkQueueSubmit submit = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
                         if (submit) {
@@ -5108,8 +5297,7 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
         }
         if (do_poll) {
             pollfd p = { r->sock, POLLIN, 0 };
-            int k;
-            do k = poll(&p, 1, slice_ms); while (k < 0 && errno == EINTR);
+            tt_poll_eintr(&p, 1, slice_ms);
             bool ok = drain_nonblock(r);
             {
                 tt::ScopedLock l(r->mu);

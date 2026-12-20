@@ -1200,7 +1200,7 @@ public:
             if (node) { tt::AppCall ac; node->Release(); }
         }
     };
-    mutable std::mutex mu_;
+    mutable pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     Device *dev_; /* non-owning; cleared by CustomEffect::detach() before Device is released */
     UINT32 input_count_;
     std::vector<std::shared_ptr<NodeRef>> nodes_;
@@ -1209,13 +1209,13 @@ public:
     UINT32 passthrough_idx_ = 0;
     bool passthrough_ = false;
     TransformGraphImpl(Device *d, UINT32 n) : dev_(d), input_count_(n) {}
-    ~TransformGraphImpl() { clear_nodes(); }
+    ~TransformGraphImpl() { clear_nodes(); pthread_mutex_destroy(&mu_); }
     void detach()
     {
         std::vector<std::shared_ptr<NodeRef>> dead_nodes;
         std::shared_ptr<NodeRef> dead_out;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             dead_nodes = std::move(nodes_);
             nodes_.clear();
             dead_out = std::move(output_);
@@ -1226,7 +1226,7 @@ public:
     }
     void snapshot(bool *pt, UINT32 *pt_idx, std::shared_ptr<NodeRef> *out) const
     {
-        std::lock_guard<std::mutex> l(mu_);
+        tt::ScopedLock l(mu_);
         if (pt) *pt = passthrough_;
         if (pt_idx) *pt_idx = passthrough_idx_;
         if (out) *out = output_;
@@ -1236,7 +1236,7 @@ public:
         std::vector<std::shared_ptr<NodeRef>> dead_nodes;
         std::shared_ptr<NodeRef> dead_out;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             dead_nodes = std::move(nodes_);
             nodes_.clear();
             dead_out = std::move(output_);
@@ -1244,15 +1244,16 @@ public:
             passthrough_ = false;
         }
     }
+    static inline void retain_dev(Device *d) { d->AddRef(); }
     HRESULT bind_node_info(ID2D1TransformNode_ *tn, tt::IUnknown **out_info, DrawInfoImpl **out_di = nullptr)
     {
         *out_info = nullptr;
         if (out_di) *out_di = nullptr;
         Device *dev = nullptr;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             dev = dev_;
-            if (dev) dev->AddRef();
+            if (dev) retain_dev(dev);
         }
         if (!dev) return (HRESULT)0x8000ffffu; /* E_UNEXPECTED */
         UINT32 n_in = 0;
@@ -1308,7 +1309,7 @@ public:
         if (FAILED(hr) || !tn) return false;
         bool found = false;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             for (auto &e : nodes_) if (e->node == tn) { found = true; break; }
         }
         if (found && out_tn) *out_tn = tn;
@@ -1338,7 +1339,7 @@ public:
         std::vector<std::shared_ptr<NodeRef>> dead_nodes;
         std::shared_ptr<NodeRef> dead_out;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             dead_nodes = std::move(nodes_);
             nodes_.clear();
             dead_out = std::move(output_);
@@ -1353,7 +1354,7 @@ public:
     {
         if (!safe_com_vtable(u)) return E_INVALIDARG;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             if (single_) return E_INVALIDARG;
         }
         ID2D1TransformNode_ *tn = nullptr;
@@ -1362,7 +1363,7 @@ public:
         if (FAILED(hr) || !tn) return E_INVALIDARG;
         bool dup = false;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             if (single_) dup = true;
             else for (auto &e : nodes_) if (e->node == tn) { dup = true; break; }
         }
@@ -1374,7 +1375,7 @@ public:
         auto nr = std::make_shared<NodeRef>(tn, info, di);
         bool conflict = false;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             if (single_) conflict = true;
             else {
                 for (auto &e : nodes_) if (e->node == tn) { conflict = true; break; }
@@ -1394,7 +1395,7 @@ public:
         std::shared_ptr<NodeRef> dead_node, dead_out;
         bool found = false;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             for (size_t i = 0; i < nodes_.size(); i++) {
                 if (nodes_[i]->node == tn) {
                     if (output_ && output_->node == tn) dead_out = std::move(output_);
@@ -1419,7 +1420,7 @@ public:
         std::shared_ptr<NodeRef> old_out;
         bool found = false;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             for (auto &e : nodes_) {
                 if (e->node == tn) {
                     old_out = std::move(output_);
@@ -1466,7 +1467,7 @@ public:
         std::vector<std::shared_ptr<NodeRef>> dead_nodes;
         std::shared_ptr<NodeRef> dead_out;
         {
-            std::lock_guard<std::mutex> l(mu_);
+            tt::ScopedLock l(mu_);
             dead_nodes = std::move(nodes_);
             nodes_.clear();
             dead_out = std::move(output_);

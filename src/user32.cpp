@@ -1191,13 +1191,98 @@ static WINAPI WORD tt_SetClassWord(HWND h, int idx, WORD v) { if (idx < 0) { tt_
 int tt_user32::monitor_w(tt_monitor *m) { int w = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED); return w ? w : (proc_dpi_aware() ? m->native_w : m->logical_w); }
 int tt_user32::monitor_h(tt_monitor *m) { int h = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED); return h ? h : (proc_dpi_aware() ? m->native_h : m->logical_h); }
 void tt_user_monitor_size(int mon, int *w, int *h) { tt_monitor *m = tt_wl_monitor(mon); *w = monitor_w(m); *h = monitor_h(m); }
+void tt_user_monitor_native_size(int mon, int *w, int *h) { tt_monitor *m = tt_wl_monitor(mon); *w = proc_dpi_aware() ? m->native_w : m->logical_w; *h = proc_dpi_aware() ? m->native_h : m->logical_h; }
+/* Physical pixel layout of monitor i relative to primary (0,0), propagating across touching Wayland
+ * logical edges so mixed-DPI monitors meet cleanly without overlaps or dead gaps. */
+RECT tt_user32::monitor_phys_rect(int idx)
+{
+    int n = tt_wl_monitor_count();
+    if (n <= 0) n = 1;
+    if (idx < 0 || idx >= n) idx = 0;
+    auto phys_dim = [](tt_monitor *m, int *ow, int *oh) {
+        int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED);
+        int eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+        *ow = ew ? ew : (m->native_w > 0 ? m->native_w : m->logical_w);
+        *oh = eh ? eh : (m->native_h > 0 ? m->native_h : m->logical_h);
+    };
+    if (n == 1) {
+        int w, h; phys_dim(tt_wl_monitor(0), &w, &h);
+        return (RECT){ 0, 0, w, h };
+    }
+    int cap = n > 16 ? 16 : n;
+    tt_monitor *ms[16];
+    int mw[16], mh[16], px[16], py[16];
+    bool placed[16] = {};
+    for (int k = 0; k < cap; k++) {
+        ms[k] = tt_wl_monitor(k);
+        phys_dim(ms[k], &mw[k], &mh[k]);
+    }
+    px[0] = 0; py[0] = 0; placed[0] = true;
+    int q[16], qh = 0, qt = 0;
+    q[qt++] = 0;
+    while (qh < qt) {
+        int a = q[qh++];
+        tt_monitor *ma = ms[a];
+        double sa = ma->scale > 0.0 ? ma->scale : 1.0;
+        for (int b = 0; b < cap; b++) {
+            if (placed[b]) continue;
+            tt_monitor *mb = ms[b];
+            bool v_ov = mb->y < ma->y + ma->logical_h && ma->y < mb->y + mb->logical_h;
+            bool h_ov = mb->x < ma->x + ma->logical_w && ma->x < mb->x + mb->logical_w;
+            if (v_ov && mb->x == ma->x + ma->logical_w) {
+                px[b] = px[a] + mw[a];
+                py[b] = (mb->y == ma->y) ? py[a]
+                      : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (py[a] + mh[a] - mh[b])
+                      : (py[a] + (int)lround((mb->y - ma->y) * sa));
+                placed[b] = true; q[qt++] = b;
+            } else if (v_ov && mb->x + mb->logical_w == ma->x) {
+                px[b] = px[a] - mw[b];
+                py[b] = (mb->y == ma->y) ? py[a]
+                      : (mb->y + mb->logical_h == ma->y + ma->logical_h) ? (py[a] + mh[a] - mh[b])
+                      : (py[a] + (int)lround((mb->y - ma->y) * sa));
+                placed[b] = true; q[qt++] = b;
+            } else if (h_ov && mb->y == ma->y + ma->logical_h) {
+                py[b] = py[a] + mh[a];
+                px[b] = (mb->x == ma->x) ? px[a]
+                      : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (px[a] + mw[a] - mw[b])
+                      : (px[a] + (int)lround((mb->x - ma->x) * sa));
+                placed[b] = true; q[qt++] = b;
+            } else if (h_ov && mb->y + mb->logical_h == ma->y) {
+                py[b] = py[a] - mh[b];
+                px[b] = (mb->x == ma->x) ? px[a]
+                      : (mb->x + mb->logical_w == ma->x + ma->logical_w) ? (px[a] + mw[a] - mw[b])
+                      : (px[a] + (int)lround((mb->x - ma->x) * sa));
+                placed[b] = true; q[qt++] = b;
+            }
+        }
+    }
+    if (idx < cap && placed[idx]) return (RECT){ px[idx], py[idx], px[idx] + mw[idx], py[idx] + mh[idx] };
+    tt_monitor *m = tt_wl_monitor(idx), *p = tt_wl_monitor(0);
+    double s = p->scale > 0.0 ? p->scale : 1.0;
+    int x = (int)lround((m->x - p->x) * s), y = (int)lround((m->y - p->y) * s);
+    int w, h; phys_dim(m, &w, &h);
+    return (RECT){ x, y, x + w, y + h };
+}
 RECT tt_user32::monitor_rect(int i)
 {
+    if (proc_dpi_aware()) return monitor_phys_rect(i);
     tt_monitor *m = tt_wl_monitor(i), *p = tt_wl_monitor(0);
-    double s = proc_dpi_aware() ? m->scale : 1.0;
     /* Windows guarantees the primary monitor's origin is (0,0): translate the desktop */
-    int x = (int)lround((m->x - p->x) * s), y = (int)lround((m->y - p->y) * s);
+    int x = m->x - p->x, y = m->y - p->y;
     return (RECT){ x, y, x + monitor_w(m), y + monitor_h(m) };
+}
+RECT tt_user32::virtual_desktop_rect(void)
+{
+    int n = tt_wl_monitor_count();
+    RECT v = monitor_rect(0);
+    for (int k = 1; k < n; k++) {
+        RECT r = monitor_rect(k);
+        if (r.left < v.left) v.left = r.left;
+        if (r.top < v.top) v.top = r.top;
+        if (r.right > v.right) v.right = r.right;
+        if (r.bottom > v.bottom) v.bottom = r.bottom;
+    }
+    return v;
 }
 /* src/amd_gpu.cpp: a monitor's desktop rectangle as GetMonitorInfo reports it to this process */
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }

@@ -109,7 +109,7 @@ static_assert(offsetof(node, parent) == 0 && offsetof(node, next_sib) == sizeof(
               offsetof(node, width_v5_) == 5 * sizeof(void *) + 6 &&
               offsetof(node, width_v6_) == 6 * sizeof(void *) + 10, "HTREEITEM layout");
 
-std::mutex g_tv_nodes_mu;
+pthread_mutex_t g_tv_nodes_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<node *> g_tv_live_nodes;
 
 struct treeview : tt::ctl_base {
@@ -138,7 +138,7 @@ node *any_live_item(treeview *t, void *h)
     if (!n) return nullptr;
     UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
     DWORD cur_tid = GetCurrentThreadId_();
-    std::lock_guard<std::mutex> lk(g_tv_nodes_mu);
+    tt::ScopedLock lk(g_tv_nodes_mu);
     return (g_tv_live_nodes.count(n) && n->owner_tid == cur_tid) ? n : nullptr;
 }
 void sync_first_child(node *p) { if (p) p->first_child = p->kids.empty() ? nullptr : p->kids[0]; }
@@ -565,7 +565,7 @@ void delete_node(treeview *t, node *n)
     }
     for (node *k : n->kids) { k->parent = nullptr; k->prev_sib = k->next_sib = nullptr; }   /* any child still pinned by an outer delete_node frame */
     t->live.erase(n);
-    { std::lock_guard<std::mutex> lk(g_tv_nodes_mu); g_tv_live_nodes.erase(n); }
+    { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.erase(n); }
     t->vis_count = -1;
     delete n;
 }
@@ -633,7 +633,7 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
     link_sibs_at(parent->kids, pos);
     sync_first_child(parent);
     t->live.insert(n);
-    { std::lock_guard<std::mutex> lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
+    { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
     if (is_visible(t, n)) {
         if (t->vis_count >= 0) {
             t->vis_count++;

@@ -4392,7 +4392,7 @@ static BOOL WINAPI tt_TF_IsInMarshaling(DWORD dwThreadId)
     return in_marshal ? TRUE : FALSE;
 }
 
-static BOOL WINAPI tt_TF_InitSystem(void) { return TRUE; }
+static BOOL WINAPI tt_TF_InitSystem(DWORD dwFlags) { (void)dwFlags; return TRUE; }
 static BOOL WINAPI tt_TF_DllDetachInOther(void) { return TRUE; }
 
 static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)

@@ -2131,8 +2131,9 @@ WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
     return nullptr;
 }
 
-static WINAPI LRESULT tt_EditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI LRESULT tt_EditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp, BOOL fAnsi)
 {
+    (void)fAnsi;
     return edit_proc(h, m, wp, lp);
 }
 
