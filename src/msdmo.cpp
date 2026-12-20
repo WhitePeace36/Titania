@@ -17,6 +17,7 @@
  * XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX (matching Windows msdmo.dll).
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
 #include <pthread.h>
@@ -897,22 +898,6 @@ static WINAPI HRESULT tt_DMOEnum(
     return S_OK;
 }
 
-static bool parse_dmo_guid_any(const WCHAR *s, GUID *out)
-{
-    if (!s || !out) return false;
-    WCHAR tmp[37];
-    if (s[0] == '{') {
-        for (int i = 0; i < 36; i++) {
-            if (!s[1 + i]) return false;
-            tmp[i] = s[1 + i];
-        }
-        if (s[37] != '}' || s[38] != 0) return false;
-        tmp[36] = 0;
-        return parse_dmo_guid(tmp, out);
-    }
-    return parse_dmo_guid(s, out);
-}
-
 static WINAPI HRESULT tt_DMOGuidToStrW(WCHAR *szStr, const GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
@@ -941,15 +926,10 @@ static WINAPI HRESULT tt_DMOStrToGuidW(const WCHAR *szStr, GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
     if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    WCHAR buf[40] = {};
-    for (int i = 0; i < 39; i++) {
-        if (!tt_mem_readable(szStr + i, sizeof(WCHAR))) return E_POINTER;
-        buf[i] = szStr[i];
-        if (!buf[i]) break;
-    }
-    buf[39] = 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(szStr, 39, &len)) return E_POINTER;
     GUID g{};
-    if (!parse_dmo_guid_any(buf, &g)) return E_INVALIDARG;
+    if (!tt_guid_parse_w(szStr, len, &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
     memcpy(pguid, &g, sizeof(GUID));
     return S_OK;
 }
@@ -958,16 +938,10 @@ static WINAPI HRESULT tt_DMOStrToGuidA(const char *szStr, GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
     if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    WCHAR buf[40] = {};
-    for (int i = 0; i < 39; i++) {
-        if (!tt_mem_readable(szStr + i, 1)) return E_POINTER;
-        unsigned char c = (unsigned char)szStr[i];
-        buf[i] = (WCHAR)c;
-        if (!c) break;
-    }
-    buf[39] = 0;
+    size_t len = 0;
+    if (!tt_safe_strnlen(szStr, 1, 39, &len)) return E_POINTER;
     GUID g{};
-    if (!parse_dmo_guid_any(buf, &g)) return E_INVALIDARG;
+    if (!tt_guid_parse_a(szStr, len, &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
     memcpy(pguid, &g, sizeof(GUID));
     return S_OK;
 }

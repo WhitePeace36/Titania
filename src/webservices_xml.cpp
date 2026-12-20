@@ -6,6 +6,7 @@
  */
 #include "webservices_internal.h"
 #include "util/base64.h"
+#include "util/filetime.h"
 #include "util/guid.h"
 #include <algorithm>
 #include <cctype>
@@ -51,36 +52,13 @@ static int days_in_month(int y, int m) {
 }
 
 static uint64_t ymd_to_days(int y, int m, int d) {
-    int y0 = y - 1;
-    uint64_t days = (uint64_t)y0 * 365ULL + (uint64_t)(y0 / 4 - y0 / 100 + y0 / 400);
-    for (int mm = 1; mm < m; ++mm) days += (uint64_t)days_in_month(y, mm);
-    days += (uint64_t)(d - 1);
-    return days;
+    return (uint64_t)(tt_days_from_civil(y, m, d) + 719162LL);
 }
 
 static void days_to_ymd(uint64_t days, int *outY, int *outM, int *outD) {
-    /* Civil calendar conversion from 0001-01-01 = day 0 */
-    uint64_t n400 = days / 146097ULL;
-    days %= 146097ULL;
-    uint64_t n100 = days / 36524ULL;
-    if (n100 == 4) n100 = 3;
-    days -= n100 * 36524ULL;
-    uint64_t n4 = days / 1461ULL;
-    days %= 1461ULL;
-    uint64_t n1 = days / 365ULL;
-    if (n1 == 4) n1 = 3;
-    days -= n1 * 365ULL;
-    int y = (int)(n400 * 400 + n100 * 100 + n4 * 4 + n1 + 1);
-    int m = 1;
-    while (m <= 12) {
-        int dim = days_in_month(y, m);
-        if ((int)days < dim) break;
-        days -= (uint64_t)dim;
-        ++m;
-    }
-    *outY = y;
-    *outM = m;
-    *outD = (int)days + 1;
+    int64_t y = 0;
+    tt_civil_from_days((int64_t)days - 719162LL, &y, outM, outD);
+    *outY = (int)y;
 }
 
 static std::string format_datetime(const WS_DATETIME &dt) {

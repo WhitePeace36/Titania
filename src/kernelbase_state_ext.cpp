@@ -3616,15 +3616,7 @@ using HRESULT_W705 = LONG;
 
 static bool st_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 2048)
 {
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_cch; ++i) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR ch = s[i];
-        if (!ch) return true;
-        out.push_back((char16_t)ch);
-    }
-    return false;
+    return tt_read_guest_wstr(s, out, max_cch);
 }
 
 static bool st_copy_wstr_out(const std::u16string &src, WCHAR *buf, DWORD cchBuf, DWORD *pNeedBytes, bool bytes_mode)

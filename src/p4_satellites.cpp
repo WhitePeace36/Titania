@@ -13,6 +13,7 @@
  * so GCC -O2 never IPA-devirtualizes guest vtable calls.
  */
 #include "titania.h"
+#include "util/base64.h"
 #include "util/crc32.h"
 #include "util/file_url.h"
 #include "util/guid.h"
@@ -751,45 +752,17 @@ static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
 static std::vector<uint8_t> mime_decode_base64(const uint8_t *src, size_t len)
 {
     std::vector<uint8_t> out;
-    out.reserve((len * 3) / 4 + 4);
-    uint32_t acc = 0;
-    int bits = 0;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = src[i];
-        if (c == '=') break;
-        int v = -1;
-        if (c >= 'A' && c <= 'Z') v = c - 'A';
-        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-        else if (c >= '0' && c <= '9') v = c - '0' + 52;
-        else if (c == '+') v = 62;
-        else if (c == '/') v = 63;
-        if (v < 0) continue;
-        acc = (acc << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t)((acc >> bits) & 0xFF));
-        }
-    }
+    if (!src || !len) return out;
+    const void *eq = memchr(src, '=', len);
+    size_t eff = eq ? (size_t)((const uint8_t *)eq - src) : len;
+    tt_base64_decode((const char *)src, eff, out, TT_B64_IGNORE_BAD);
     return out;
 }
 
 static std::vector<uint8_t> mime_encode_base64(const uint8_t *src, size_t len)
 {
-    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::vector<uint8_t> out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t b0 = src[i];
-        uint32_t b1 = (i + 1 < len) ? src[i + 1] : 0;
-        uint32_t b2 = (i + 2 < len) ? src[i + 2] : 0;
-        uint32_t tri = (b0 << 16) | (b1 << 8) | b2;
-        out.push_back((uint8_t)kB64[(tri >> 18) & 63]);
-        out.push_back((uint8_t)kB64[(tri >> 12) & 63]);
-        out.push_back((i + 1 < len) ? (uint8_t)kB64[(tri >> 6) & 63] : (uint8_t)'=');
-        out.push_back((i + 2 < len) ? (uint8_t)kB64[tri & 63] : (uint8_t)'=');
-    }
-    return out;
+    std::string s = tt_base64_encode(src, len);
+    return std::vector<uint8_t>(s.begin(), s.end());
 }
 
 static std::vector<uint8_t> mime_decode_qp(const uint8_t *src, size_t len)

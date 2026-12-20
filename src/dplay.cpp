@@ -1794,41 +1794,41 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
     memcpy(&dn, name_ptr, sizeof(dn));
     if (ansi) {
         if (dn.lpszShortNameA) {
-            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszShortNameA + i, 1); i++) {
-                char c = dn.lpszShortNameA[i];
-                if (!c) break;
-                dst.short_name.push_back(c);
-                dst.short_name_w.push_back((WCHAR)(unsigned char)c);
+            std::string a;
+            if (tt_read_guest_astr(dn.lpszShortNameA, a, 256)) {
+                dst.short_name = a;
+                for (unsigned char c : a) dst.short_name_w.push_back((WCHAR)c);
+                if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
             }
-            if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
         }
         if (dn.lpszLongNameA) {
-            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszLongNameA + i, 1); i++) {
-                char c = dn.lpszLongNameA[i];
-                if (!c) break;
-                dst.long_name.push_back(c);
-                dst.long_name_w.push_back((WCHAR)(unsigned char)c);
+            std::string a;
+            if (tt_read_guest_astr(dn.lpszLongNameA, a, 256)) {
+                dst.long_name = a;
+                for (unsigned char c : a) dst.long_name_w.push_back((WCHAR)c);
+                if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
             }
-            if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
         }
     } else {
         if (dn.lpszShortName) {
-            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszShortName + i, 2); i++) {
-                WCHAR c = dn.lpszShortName[i];
-                if (!c) break;
-                dst.short_name_w.push_back(c);
-                dst.short_name.push_back(c < 0x80 ? (char)c : '?');
+            std::u16string w;
+            if (tt_read_guest_wstr(dn.lpszShortName, w, 256)) {
+                for (char16_t c : w) {
+                    dst.short_name_w.push_back((WCHAR)c);
+                    dst.short_name.push_back(c < 0x80 ? (char)c : '?');
+                }
+                if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
             }
-            if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
         }
         if (dn.lpszLongName) {
-            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszLongName + i, 2); i++) {
-                WCHAR c = dn.lpszLongName[i];
-                if (!c) break;
-                dst.long_name_w.push_back(c);
-                dst.long_name.push_back(c < 0x80 ? (char)c : '?');
+            std::u16string w;
+            if (tt_read_guest_wstr(dn.lpszLongName, w, 256)) {
+                for (char16_t c : w) {
+                    dst.long_name_w.push_back((WCHAR)c);
+                    dst.long_name.push_back(c < 0x80 ? (char)c : '?');
+                }
+                if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
             }
-            if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
         }
     }
 }
@@ -2369,26 +2369,16 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     std::vector<uint16_t> pw_u16;
     if (ansi && req_sd.lpszPasswordA) {
         std::string a;
-        for (size_t i = 0; i < 255; i++) {
-            char c = 0;
-            if (!tt_mem_readable(req_sd.lpszPasswordA + i, 1)) break;
-            memcpy(&c, req_sd.lpszPasswordA + i, 1);
-            if (!c) break;
-            a.push_back(c);
-        }
-        if (!a.empty()) {
+        if (tt_read_guest_astr(req_sd.lpszPasswordA, a, 256) && !a.empty()) {
             for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
             pw_u16.push_back(0);
         }
     } else if (!ansi && req_sd.lpszPassword) {
-        for (size_t i = 0; i < 255; i++) {
-            uint16_t c = 0;
-            if (!tt_mem_readable(req_sd.lpszPassword + i, 2)) break;
-            memcpy(&c, req_sd.lpszPassword + i, 2);
-            if (!c) break;
-            pw_u16.push_back(c);
+        std::u16string w;
+        if (tt_read_guest_wstr(req_sd.lpszPassword, w, 256) && !w.empty()) {
+            for (char16_t c : w) pw_u16.push_back((uint16_t)c);
+            pw_u16.push_back(0);
         }
-        if (!pw_u16.empty()) pw_u16.push_back(0);
     }
 
     struct AsyncEnumArgs {
@@ -3291,13 +3281,13 @@ static HRESULT dp4_wire_create_player(DP4Obj *s, DPPlayer &p, DWORD *out_id)
 
     /* Step 2: wait for REQUESTPLAYERREPLY (cmd 7) from recv_worker */
     struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_sec += 2;
     DWORD got_id = 0;
     HRESULT got_hr = E_FAIL;
     pthread_mutex_lock(&s->id_mtx);
     while (!s->id_reply_ready) {
-        if (pthread_cond_timedwait(&s->id_cv, &s->id_mtx, &ts) == ETIMEDOUT) break;
+        if (pthread_cond_clockwait(&s->id_cv, &s->id_mtx, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
     }
     bool ok = s->id_reply_ready;
     if (ok) { got_id = s->id_reply_id; got_hr = s->id_reply_hr; s->id_reply_ready = false; }
@@ -3523,21 +3513,13 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
     if (has_match && match.host_port != 0) {
         std::vector<uint16_t> pw_u16;
         if (ansi && req.lpszPasswordA) {
-            for (size_t i = 0; i < 255; i++) {
-                char c = 0;
-                if (!tt_mem_readable(req.lpszPasswordA + i, 1)) break;
-                memcpy(&c, req.lpszPasswordA + i, 1);
-                if (!c) break;
-                pw_u16.push_back((uint8_t)c);
-            }
+            std::string a;
+            if (tt_read_guest_astr(req.lpszPasswordA, a, 256))
+                for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
         } else if (!ansi && req.lpszPassword) {
-            for (size_t i = 0; i < 255; i++) {
-                uint16_t c = 0;
-                if (!tt_mem_readable(req.lpszPassword + i, 2)) break;
-                memcpy(&c, req.lpszPassword + i, 2);
-                if (!c) break;
-                pw_u16.push_back(c);
-            }
+            std::u16string w;
+            if (tt_read_guest_wstr(req.lpszPassword, w, 256))
+                for (char16_t c : w) pw_u16.push_back((uint16_t)c);
         }
         pw_u16.push_back(0);
         HRESULT hr = dp4_open_join_wire(s, match, pw_u16);

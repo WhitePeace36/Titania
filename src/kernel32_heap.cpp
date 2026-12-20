@@ -2110,10 +2110,28 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     lfh_free(p, s);
     return q;
 }
-WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
+static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_ms_slow(void *p, size_t n, bool zero_new)
 {
     DWORD e;
     return heap_realloc_status(p, n, zero_new, &e);
+}
+WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
+{
+    size_t w;
+    lfh_slab *s = NULL;
+    if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
+                         w == heap_magic(p) && lfh_valid_slot(p, &s), 1)) {
+        size_t cap = s->cap;
+        if (__builtin_expect(n <= cap && !(cap > 256 && n * 4 < cap), 1)) {
+            heap_user_info_detach_inline(p);
+            size_t old = ((size_t *)p)[-2];
+            ((size_t *)p)[-2] = n;
+            if (__builtin_expect((zero_new || tt_proton_heap_zero) && n > old, 0))
+                ms_heap_zero((uint8_t *)p + old, n - old);
+            return p;
+        }
+    }
+    return ms_heap_realloc_ms_slow(p, n, zero_new);
 }
 void *tt_heap_realloc(void *p, size_t n, bool zero_new)
 {
@@ -2192,7 +2210,7 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_other(HANDLE h, s
 static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE h, DWORD flags, SIZE_T n);
 static WINAPI TT_NOSP void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n);
 static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p);
-static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n);
+static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n);
 /* the calls with HEAP_NO_SERIALIZE, out of line: the same call with tt_heap_noser set (see there)
  * shortcut: HeapValidate and HeapCompact with the flag still wait for a HeapLock holder; give them the same detour
  * when a program is seen to need it. */
@@ -2244,9 +2262,8 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, D
         return ((const size_t *)p)[-2];
     return ms_heap_size_slow(p, w);
 }
-static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
+static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
-    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return heap_noser_call(h, flags, p, n, 2);
     if (!p) { tt_set_last_error(0); return NULL; }   /* Windows: NULL, no allocation, last error 0 (not realloc()) */
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
@@ -2260,6 +2277,26 @@ static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
     void *q = heap_realloc_status(p, n, zero, &e);
     if (!q) { if (e) tt_set_last_error(e); else heap_no_memory(h, flags); }
     return q;
+}
+static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
+{
+    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0))
+        return heap_noser_call(h, flags, p, n, 2);
+    size_t w;
+    lfh_slab *s = NULL;
+    if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
+                         w == heap_magic(p) && lfh_valid_slot(p, &s), 1)) {
+        size_t cap = s->cap;
+        if (__builtin_expect(n <= cap && ((flags & HEAP_REALLOC_IN_PLACE_ONLY) || !(cap > 256 && n * 4 < cap)), 1)) {
+            heap_user_info_detach_inline(p);
+            size_t old = ((size_t *)p)[-2];
+            ((size_t *)p)[-2] = n;
+            if (__builtin_expect(((flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero) && n > old, 0))
+                ms_heap_zero((uint8_t *)p + old, n - old);
+            return p;
+        }
+    }
+    return ms_heap_realloc_slow(h, flags, p, n);
 }
 /* HeapValidate: the whole heap (NULL), or one block of that heap: FALSE for anything that is not one,
  * unmapped addresses included (ERROR_NOACCESS), a block of another heap too (Windows checks the block

@@ -12,6 +12,7 @@
  * TT_EXPORTS("kernel32", ...).
  */
 #include "titania.h"
+#include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "nls.h"
@@ -409,31 +410,20 @@ static int format_duration_impl(const tt_nls_locale *loc, DWORD dwFlags,
  * Group 2A: Calendar / CALDATETIME Arithmetic & Formatting (17)
  * ================================================================== */
 
-/* Howard Hinnant civil <-> Rata Die (0001-01-01 = day 0, Mon = 1) */
+/* Civil <-> Rata Die (0001-01-01 = day 0, Mon = 1) via util/filetime.h */
 static int64_t greg_to_rd(int64_t y, unsigned m, unsigned d)
 {
-    y -= (m <= 2);
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    /* Hinnant epoch 0000-03-01 -> 0001-01-01 is day 306 */
-    return era * 146097 + (int64_t)doe - 306;
+    return tt_days_from_civil(y, (int)m, (int)d) + 719162LL;
 }
 
 static void rd_to_greg(int64_t rd, int &y, unsigned &m, unsigned &d)
 {
-    int64_t z = rd + 306;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    int64_t yr = (int64_t)yoe + era * 400;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    d = doy - (153 * mp + 2) / 5 + 1;
-    m = mp + (mp < 10 ? 3 : -9);
-    yr += (m <= 2);
+    int64_t yr = 0;
+    int mo = 0, da = 0;
+    tt_civil_from_days(rd - 719162LL, &yr, &mo, &da);
     y = (int)yr;
+    m = (unsigned)mo;
+    d = (unsigned)da;
 }
 
 static UINT rd_to_dow(int64_t rd)

@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/display_guid.h"
+#include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -8632,12 +8633,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
     }
     static double civil_to_ole_date(int y, unsigned m, unsigned d, unsigned hh, unsigned mm, unsigned ss, unsigned ns)
     {
-        y -= (m <= 2) ? 1 : 0;
-        int era = (y >= 0 ? y : y - 399) / 400;
-        unsigned yoe = (unsigned)(y - era * 400);
-        unsigned doy = (153u * (m + (m > 2 ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
-        unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-        int64_t days = (int64_t)era * 146097 + (int64_t)doe - 719468 + 25569;
+        int64_t days = tt_days_from_civil(y, (int)m, (int)d) + 25569;
         double frac = ((double)hh * 3600.0 + (double)mm * 60.0 + (double)ss + (double)ns * 1e-9) / 86400.0;
         return days >= 0 ? (double)days + frac : (double)days - frac;
     }
@@ -8653,16 +8649,10 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
     {
         int64_t days = (int64_t)trunc(d);
         double frac = fabs(d - (double)days);
-        int64_t z = days - 25569 + 719468;
-        int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-        unsigned doe = (unsigned)(z - era * 146097);
-        unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-        int y = (int)yoe + (int)era * 400;
-        unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-        unsigned mp = (5u * doy + 2u) / 153u;
-        unsigned day = doy - (153u * mp + 2u) / 5u + 1u;
-        unsigned mon = mp + (mp < 10u ? 3u : (unsigned)-9);
-        y += (mon <= 2u) ? 1 : 0;
+        int64_t y64 = 0;
+        int mon = 0, day = 0;
+        tt_civil_from_days(days - 25569, &y64, &mon, &day);
+        int y = (int)y64;
         uint64_t total_sec = (uint64_t)llround(frac * 86400.0);
         if (total_sec >= 86400u) total_sec = 86399u;
         ts->year = (SHORT)y;

@@ -111,11 +111,15 @@ void pw_loop_unlock()
 }
 int pw_loop_timed_wait(const timespec *until)
 {
+    /* Nest nosuspend (>= 2) around glibc pthread_cond_timedwait so SuspendThread/TerminateThread
+     * cannot park or kill while holding the PipeWire loop mutex (tt_nosuspend == 1). */
+    tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     int r = pw.p_pw_thread_loop_timed_wait_full(loop, until);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
+    tt_nosuspend_leave();
     return r;
 }
 struct LoopLock { LoopLock() { pw_loop_lock(); } ~LoopLock() { pw_loop_unlock(); } };

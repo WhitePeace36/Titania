@@ -14,6 +14,7 @@
  * ERROR_NO_SUCH_DEVINST / ERROR_NO_MORE_ITEMS when no matching Windows PnP device exists).
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -64,28 +65,12 @@ const WCHAR *wc(const ustr &s) { return (const WCHAR *)s.c_str(); }
 
 bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR c = s[i];
-        if (!c) return true;
-        out.push_back((char16_t)c);
-    }
-    return false;
+    return tt_read_guest_wstr(s, out, max_chars);
 }
 
 bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768)
 {
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, 1)) return false;
-        char c = s[i];
-        if (!c) return true;
-        out.push_back(c);
-    }
-    return false;
+    return tt_read_guest_astr(s, out, max_chars);
 }
 
 ustr ansi_to_u16(const std::string &a)

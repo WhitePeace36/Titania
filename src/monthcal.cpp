@@ -12,6 +12,7 @@
  *  - Hit-testing (MCM_HITTEST V1 and Vista sizes) and mouse selection with MCN_SELCHANGE / MCN_SELECT.
  */
 #include "ui.h"
+#include "util/filetime.h"
 #include <algorithm>
 #include <cstdio>
 #include <vector>
@@ -82,31 +83,19 @@ int day_of_week(int y, int m, int d)
     if (m < 3) y--;
     return ((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7 + 7) % 7;
 }
-/* Civil date to serial day number (Howard Hinnant's algorithm) */
 int64_t date_to_serial(int y, int m, int d)
 {
-    int yr = y - (m <= 2);
-    int era = (yr >= 0 ? yr : yr - 399) / 400;
-    unsigned yoe = (unsigned)(yr - era * 400);
-    unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
-    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+    return tt_days_from_civil(y, m, d);
 }
 SYSTEMTIME serial_to_date(int64_t z)
 {
-    z += 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    int y = (int)yoe + (int)era * 400;
-    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    unsigned mp = (5u * doy + 2u) / 153u;
-    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
-    unsigned m = mp + (mp < 10u ? 3u : (unsigned)-9);
-    y += (m <= 2u);
+    int64_t y64 = 0;
+    int m = 0, d = 0;
+    tt_civil_from_days(z, &y64, &m, &d);
+    int y = (int)y64;
     SYSTEMTIME st = {};
     st.wYear = (WORD)y; st.wMonth = (WORD)m; st.wDay = (WORD)d;
-    st.wDayOfWeek = (WORD)day_of_week(y, (int)m, (int)d);
+    st.wDayOfWeek = (WORD)day_of_week(y, m, d);
     return st;
 }
 bool valid_date(const SYSTEMTIME &st)

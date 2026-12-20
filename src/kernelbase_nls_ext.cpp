@@ -2810,15 +2810,7 @@ static constexpr DWORD ERR_GEN_FAILURE_W705 = 31u;
 
 static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 4096)
 {
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_cch; ++i) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR ch = s[i];
-        if (!ch) return true;
-        out.push_back((char16_t)ch);
-    }
-    return false;
+    return tt_read_guest_wstr(s, out, max_cch);
 }
 
 /* ---- 1. Real in-process Windows IoRing engine (15 shared APIs) ---- */

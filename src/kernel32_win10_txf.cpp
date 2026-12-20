@@ -1565,15 +1565,7 @@ static thread_local ULONG_PTR g_pvc_next_cookie = 1;
 
 static bool pvc_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 512)
 {
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_cch; ++i) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR ch = s[i];
-        if (!ch) return true;
-        out.push_back((char16_t)ch);
-    }
-    return false;
+    return tt_read_guest_wstr(s, out, max_cch);
 }
 
 static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *packageFamilyName, HANDLE *context)

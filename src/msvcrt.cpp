@@ -842,6 +842,18 @@ static CDECL void tt___crtTerminateProcess(UINT code)
 /* msvcr100/msvcr120's kernel32 wrappers (the CRT's own downlevel layer; programs built against those
  * runtimes import them): the kernel32 functions themselves */
 template <class F> static F k32f(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+static TT_COLD_FN uintptr_t k32f_resolve_cold(uintptr_t slot_p, uintptr_t name_p)
+{
+    void *fn = tt_builtin_lookup("kernel32", (const char *)name_p);
+    if (fn) __atomic_store_n((void **)slot_p, fn, __ATOMIC_RELEASE);
+    return (uintptr_t)fn;
+}
+template <class F> static inline __attribute__((always_inline)) F k32f_cached(void **slot, const char *n)
+{
+    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) p = (void *)TT_COLD_CALL(k32f_resolve_cold, slot, n);
+    return (F)p;
+}
 static CDECL void *tt___crtSetUnhandledExceptionFilter(void *f) { return k32f<void *(WINAPI *)(void *)>("SetUnhandledExceptionFilter")(f); }
 /* the nCmdShow the program was started with: STARTUPINFO's wShowWindow when STARTF_USESHOWWINDOW, else SW_SHOWDEFAULT */
 static CDECL WORD tt___crtGetShowWindowMode(void)
@@ -851,12 +863,12 @@ static CDECL WORD tt___crtGetShowWindowMode(void)
     k32f<void (WINAPI *)(void *)>("GetStartupInfoW")(&si);
     return (si.flags & 1 /* STARTF_USESHOWWINDOW */) ? si.show : 10 /* SW_SHOWDEFAULT */;
 }
-static CDECL void tt___crtSleep(DWORD ms) { k32f<void (WINAPI *)(DWORD)>("Sleep")(ms); }
-static CDECL DWORD tt___crtFlsAlloc(void *cb) { return k32f<DWORD (WINAPI *)(void *)>("FlsAlloc")(cb); }
-static CDECL BOOL tt___crtFlsFree(DWORD i) { return k32f<BOOL (WINAPI *)(DWORD)>("FlsFree")(i); }
-static CDECL void *tt___crtFlsGetValue(DWORD i) { return k32f<void *(WINAPI *)(DWORD)>("FlsGetValue")(i); }
-static CDECL BOOL tt___crtFlsSetValue(DWORD i, void *v) { return k32f<BOOL (WINAPI *)(DWORD, void *)>("FlsSetValue")(i, v); }
-static CDECL BOOL tt___crtInitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return k32f<BOOL (WINAPI *)(void *, DWORD, DWORD)>("InitializeCriticalSectionEx")(cs, spin, fl); }
+static CDECL __attribute__((no_stack_protector)) void tt___crtSleep(DWORD ms) { static void *p; k32f_cached<void (WINAPI *)(DWORD)>(&p, "Sleep")(ms); }
+static CDECL __attribute__((no_stack_protector)) DWORD tt___crtFlsAlloc(void *cb) { static void *p; return k32f_cached<DWORD (WINAPI *)(void *)>(&p, "FlsAlloc")(cb); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtFlsFree(DWORD i) { static void *p; return k32f_cached<BOOL (WINAPI *)(DWORD)>(&p, "FlsFree")(i); }
+static CDECL __attribute__((no_stack_protector)) void *tt___crtFlsGetValue(DWORD i) { static void *p; return k32f_cached<void *(WINAPI *)(DWORD)>(&p, "FlsGetValue")(i); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtFlsSetValue(DWORD i, void *v) { static void *p; return k32f_cached<BOOL (WINAPI *)(DWORD, void *)>(&p, "FlsSetValue")(i, v); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtInitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { static void *p; return k32f_cached<BOOL (WINAPI *)(void *, DWORD, DWORD)>(&p, "InitializeCriticalSectionEx")(cs, spin, fl); }
 static CDECL BOOL tt___crtGetFileInformationByHandleEx(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("GetFileInformationByHandleEx")(h, c, b, n); }
 static CDECL BOOL tt___crtSetFileInformationByHandle(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("SetFileInformationByHandle")(h, c, b, n); }
 static CDECL BOOLEAN tt___crtCreateSymbolicLinkW(const WCHAR *l, const WCHAR *t, DWORD f) { return k32f<BOOLEAN (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("CreateSymbolicLinkW")(l, t, f); }

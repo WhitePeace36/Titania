@@ -71,14 +71,7 @@ static WCHAR *ads_alloc_bstr(const std::u16string &s)
 
 static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    if (!s) return true;
-    for (size_t i = 0; i < 4096; i++) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        if (!s[i]) return true;
-        out.push_back((char16_t)s[i]);
-    }
-    return false;
+    return tt_read_guest_wstr(s, out, 4096, true);
 }
 
 static std::u16string ads_sid_to_u16(const BYTE *sid)
@@ -578,16 +571,16 @@ static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *src, BYTE **out, ULONG
         return E_ADS_BAD_PARAMETER;
     *out = nullptr;
     *out_len = 0;
-    if (!src || !tt_mem_readable(src, sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
+    std::u16string text;
+    if (!tt_read_guest_wstr(src, text, 1024 * 1024)) return E_ADS_BAD_PARAMETER;
     std::vector<BYTE> decoded;
-    for (size_t i = 0; ; i++) {
-        if (!tt_mem_readable(src + i, sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
-        WCHAR c = src[i];
-        if (!c) break;
+    decoded.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        WCHAR c = (WCHAR)text[i];
         if (c == '\\') {
-            if (!tt_mem_readable(src + i + 1, 2 * sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
-            int hi = hex_nibble(src[i + 1]);
-            int lo = hex_nibble(src[i + 2]);
+            if (i + 2 >= text.size()) return E_ADS_BAD_PARAMETER;
+            int hi = hex_nibble((WCHAR)text[i + 1]);
+            int lo = hex_nibble((WCHAR)text[i + 2]);
             if (hi < 0 || lo < 0) return E_ADS_BAD_PARAMETER;
             decoded.push_back((BYTE)((hi << 4) | lo));
             i += 2;

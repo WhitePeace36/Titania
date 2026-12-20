@@ -25,6 +25,7 @@
  * Exported from BOTH cfgmgr32.dll and setupapi.dll (disjoint from src/devenum.cpp).
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -2081,16 +2082,16 @@ static std::u16string u16_lower_ascii(const std::u16string &s)
 static bool u16_ieq_ascii(const WCHAR *a, const WCHAR *b)
 {
     if (a == b) return true;
-    if (!a || !b) return false;
-    for (size_t i = 0; i < MAX_CM_STR_LEN; i++) {
-        if (!tt_mem_readable(a + i, sizeof(WCHAR)) || !tt_mem_readable(b + i, sizeof(WCHAR))) return false;
-        WCHAR ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
+    std::u16string sa, sb;
+    if (!tt_read_guest_wstr(a, sa, MAX_CM_STR_LEN) || !tt_read_guest_wstr(b, sb, MAX_CM_STR_LEN)) return false;
+    if (sa.size() != sb.size()) return false;
+    for (size_t i = 0; i < sa.size(); i++) {
+        char16_t ca = sa[i], cb = sb[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
         if (ca != cb) return false;
-        if (ca == 0) return true;
     }
-    return false;
+    return true;
 }
 
 static bool devpropkey_eq(const DEVPROPKEY_ &a, const DEVPROPKEY_ &b)

@@ -255,10 +255,12 @@ static void build_formats()
 }
 
 struct gl_share_group {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     bool has_objects = false;
     uintptr_t next_sync = 1;
     std::unordered_map<uintptr_t, GLsync> syncs;
     std::unordered_set<GLuint> gen_rbos;
+    ~gl_share_group() { pthread_mutex_destroy(&lock); }
 };
 struct gl_state_snap {
     uint32_t mask = 0;
@@ -996,49 +998,41 @@ static void gl_mark_shared_obj()
 static void gl_record_fbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || n <= 0 || !ids) return;
-    pthread_mutex_lock(&gl_lock);
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API && cur_ctx->group)
         __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
     for (GLsizei i = 0; i < n; i++) if (ids[i]) cur_ctx->gen_fbos.insert(ids[i]);
-    pthread_mutex_unlock(&gl_lock);
 }
 static void gl_erase_fbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || n <= 0 || !ids) return;
-    pthread_mutex_lock(&gl_lock);
     for (GLsizei i = 0; i < n; i++) cur_ctx->gen_fbos.erase(ids[i]);
-    pthread_mutex_unlock(&gl_lock);
 }
 static bool gl_has_fbo(GLuint id)
 {
     if (!cur_ctx) return false;
-    pthread_mutex_lock(&gl_lock);
-    bool has = cur_ctx->gen_fbos.count(id) != 0;
-    pthread_mutex_unlock(&gl_lock);
-    return has;
+    return cur_ctx->gen_fbos.count(id) != 0;
 }
 static void gl_record_rbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
-    pthread_mutex_lock(&gl_lock);
-    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
-    for (GLsizei i = 0; i < n; i++) if (ids[i]) cur_ctx->group->gen_rbos.insert(ids[i]);
-    pthread_mutex_unlock(&gl_lock);
+    gl_share_group *g = cur_ctx->group.get();
+    tt::ScopedLock l(g->lock);
+    __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+    for (GLsizei i = 0; i < n; i++) if (ids[i]) g->gen_rbos.insert(ids[i]);
 }
 static void gl_erase_rbos(GLsizei n, const GLuint *ids)
 {
     if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
-    pthread_mutex_lock(&gl_lock);
-    for (GLsizei i = 0; i < n; i++) cur_ctx->group->gen_rbos.erase(ids[i]);
-    pthread_mutex_unlock(&gl_lock);
+    gl_share_group *g = cur_ctx->group.get();
+    tt::ScopedLock l(g->lock);
+    for (GLsizei i = 0; i < n; i++) g->gen_rbos.erase(ids[i]);
 }
 static bool gl_has_rbo(GLuint id)
 {
     if (!cur_ctx || !cur_ctx->group) return false;
-    pthread_mutex_lock(&gl_lock);
-    bool has = cur_ctx->group->gen_rbos.count(id) != 0;
-    pthread_mutex_unlock(&gl_lock);
-    return has;
+    gl_share_group *g = cur_ctx->group.get();
+    tt::ScopedLock l(g->lock);
+    return g->gen_rbos.count(id) != 0;
 }
 static bool gl_ctx_clamp_version(GLenum pname, GLint *p)
 {
@@ -1050,21 +1044,21 @@ static bool gl_ctx_clamp_version(GLenum pname, GLint *p)
 static GLsync gl_sync_add(GLsync real_s)
 {
     if (!cur_ctx || !cur_ctx->group) return real_s;
-    pthread_mutex_lock(&gl_lock);
-    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
-    uintptr_t id = cur_ctx->group->next_sync++;
-    cur_ctx->group->syncs[id] = real_s;
-    pthread_mutex_unlock(&gl_lock);
+    gl_share_group *g = cur_ctx->group.get();
+    tt::ScopedLock l(g->lock);
+    __atomic_store_n(&g->has_objects, true, __ATOMIC_RELEASE);
+    uintptr_t id = g->next_sync++;
+    g->syncs[id] = real_s;
     return (GLsync)id;
 }
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase)
 {
     if (!cur_ctx || !cur_ctx->group) return nullptr;
-    pthread_mutex_lock(&gl_lock);
-    auto it = cur_ctx->group->syncs.find((uintptr_t)guest_s);
-    GLsync rs = it != cur_ctx->group->syncs.end() ? it->second : nullptr;
-    if (erase && it != cur_ctx->group->syncs.end()) cur_ctx->group->syncs.erase(it);
-    pthread_mutex_unlock(&gl_lock);
+    gl_share_group *g = cur_ctx->group.get();
+    tt::ScopedLock l(g->lock);
+    auto it = g->syncs.find((uintptr_t)guest_s);
+    GLsync rs = it != g->syncs.end() ? it->second : nullptr;
+    if (erase && it != g->syncs.end()) g->syncs.erase(it);
     return rs;
 }
 

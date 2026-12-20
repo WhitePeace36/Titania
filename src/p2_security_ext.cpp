@@ -8,6 +8,7 @@
  *   - msv1_0.dll   : NTLM LSA & User-mode security package dispatch tables (SpLsaModeInitialize, SpUserModeInitialize)
  */
 #include "titania.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -2618,27 +2619,8 @@ static WINAPI DWORD tt_DsGetRdnW(const WCHAR **ppDN, DWORD *pcDN,
 
 static bool parse_guid_str_u16(const std::u16string &s, GUID_DS_ *out)
 {
-    /* xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (36 chars) */
-    if (s.size() != 36) return false;
-    if (s[8] != u'-' || s[13] != u'-' || s[18] != u'-' || s[23] != u'-') return false;
-    auto parse_hex = [&](size_t off, size_t n, uint32_t &v) -> bool {
-        v = 0;
-        for (size_t i = 0; i < n; i++) {
-            int d = hex_val_u16(s[off + i]);
-            if (d < 0) return false;
-            v = (v << 4) | (uint32_t)d;
-        }
-        return true;
-    };
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!parse_hex(0, 8, d1) || !parse_hex(9, 4, d2) || !parse_hex(14, 4, d3)) return false;
     GUID_DS_ g{};
-    g.Data1 = d1; g.Data2 = (uint16_t)d2; g.Data3 = (uint16_t)d3;
-    const size_t offs[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
-    for (int i = 0; i < 8; i++) {
-        if (!parse_hex(offs[i], 2, b)) return false;
-        g.Data4[i] = (uint8_t)b;
-    }
+    if (!tt_guid_parse_w(s.data(), s.size(), &g, TT_GUID_BARE_ONLY)) return false;
     if (out) *out = g;
     return true;
 }

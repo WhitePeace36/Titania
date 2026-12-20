@@ -8,6 +8,7 @@
  * and comparison/free routines matching Windows msasn1.h / msber.h ABI.
  */
 #include "titania.h"
+#include "util/filetime.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1147,12 +1148,7 @@ bool parse_digits(const uint8_t *p, size_t n, uint32_t *out)
 
 int64_t days_from_civil(int y, unsigned m, unsigned d)
 {
-    y -= (m <= 2);
-    int era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153u * (m + (m > 2 ? -3u : 9u)) + 2u) / 5u + d - 1u;
-    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+    return tt_days_from_civil(y, (int)m, (int)d);
 }
 
 int64_t time_to_utc_ms(int year, unsigned month, unsigned day, unsigned hour,
@@ -1166,16 +1162,12 @@ int64_t time_to_utc_ms(int year, unsigned month, unsigned day, unsigned hour,
 
 void civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d)
 {
-    z += 719468;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    int yr = (int)yoe + (int)(era * 400);
-    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    unsigned mp = (5u * doy + 2u) / 153u;
-    *d = doy - (153u * mp + 2u) / 5u + 1u;
-    *m = mp + (mp < 10u ? 3u : (unsigned)-9);
-    *y = yr + (*m <= 2u);
+    int64_t yr = 0;
+    int mo = 0, da = 0;
+    tt_civil_from_days(z, &yr, &mo, &da);
+    *y = (int)yr;
+    *m = (unsigned)mo;
+    *d = (unsigned)da;
 }
 
 void normalize_utc(int &year, uint8_t &month, uint8_t &day, uint8_t &hour,

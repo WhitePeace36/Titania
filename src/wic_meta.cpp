@@ -9,6 +9,7 @@
 #include "nls.h"
 #include "oleauto.h"
 #include "com_server.h"
+#include "util/guid.h"
 #include <algorithm>
 #include <new>
 #include <wctype.h>
@@ -1096,35 +1097,9 @@ struct QElem {
     void clear() { wic_pv_clear(&schema); wic_pv_clear(&id); }
 };
 
-static bool parse_hex_u(const char *s, size_t n, uint64_t &out)
-{
-    out = 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        unsigned d;
-        if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
-        else return false;
-        out = (out << 4) | d;
-    }
-    return true;
-}
-
 static bool parse_guid_ascii(const std::string &s, GUID &g)
 {
-    const char *p = s.c_str();
-    size_t len = s.size();
-    if (len == 38 && p[0] == '{' && p[37] == '}') { p++; len = 36; }
-    if (len != 36 || p[8] != '-' || p[13] != '-' || p[18] != '-' || p[23] != '-') return false;
-    uint64_t d1, d2, d3, d4a, d4b;
-    if (!parse_hex_u(p, 8, d1) || !parse_hex_u(p + 9, 4, d2) || !parse_hex_u(p + 14, 4, d3) ||
-        !parse_hex_u(p + 19, 4, d4a) || !parse_hex_u(p + 24, 12, d4b)) return false;
-    g = { (uint32_t)d1, (uint16_t)d2, (uint16_t)d3, {
-        (BYTE)(d4a >> 8), (BYTE)d4a,
-        (BYTE)(d4b >> 40), (BYTE)(d4b >> 32), (BYTE)(d4b >> 24),
-        (BYTE)(d4b >> 16), (BYTE)(d4b >> 8), (BYTE)d4b } };
-    return true;
+    return tt_guid_parse_a(s.data(), s.size(), &g, TT_GUID_BRACES_OPT);
 }
 
 static HRESULT parse_dec_i64(const std::string &s, bool is_signed, int64_t &sval, uint64_t &uval)

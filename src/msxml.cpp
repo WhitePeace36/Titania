@@ -17,6 +17,7 @@
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -327,17 +328,16 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
 
 static bool parse_nonneg_index(const WCHAR *s, LONG *out)
 {
-    if (!s || !tt_mem_readable(s, sizeof(WCHAR)) || !*s) return false;
+    std::u16string str;
+    if (!tt_read_guest_wstr(s, str, 12) || str.empty()) return false;
     LONG v = 0;
-    for (size_t i = 0; i < 12; i++) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR c = s[i];
-        if (!c) { *out = v; return i > 0; }
-        if (c < '0' || c > '9') return false;
-        if (v > (0x7fffffff - (c - '0')) / 10) return false;
-        v = v * 10 + (c - '0');
+    for (char16_t c : str) {
+        if (c < u'0' || c > u'9') return false;
+        if (v > (0x7fffffff - (c - u'0')) / 10) return false;
+        v = v * 10 + (c - u'0');
     }
-    return false;
+    *out = v;
+    return true;
 }
 
 std::string utf8(const WCHAR *w);

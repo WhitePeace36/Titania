@@ -1,5 +1,6 @@
 /* msvcrt_time.cpp: time, time zones, strftime (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "util/filetime.h"
 
 /* ------------------------------------------------------------------ time */
 
@@ -159,25 +160,18 @@ static void tm_from_ms(const ms_tm *m, struct tm *h, bool local, char tz_buf[64]
  * equivalent year the host can represent. */
 static int64_t days_from_civil(int64_t y, int m /* 1-12 */, int d)
 {
-    y -= m <= 2;
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
+    return tt_days_from_civil(y, m, d);
 }
-bool tt_crt::is_leap(int64_t y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+bool tt_crt::is_leap(int64_t y) { return tt_is_leap_year(y); }
 static void gm_breakdown(int64_t t, ms_tm *o)
 {
     int64_t days = t / 86400, secs = t % 86400;
     if (secs < 0) { secs += 86400; days--; }
     o->tm_hour = (int)(secs / 3600); o->tm_min = (int)(secs / 60 % 60); o->tm_sec = (int)(secs % 60);
     o->tm_wday = (int)(((days % 7) + 11) % 7);   /* 1970-01-01 was a Thursday */
-    int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
-    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-    int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9);
-    y += m <= 2;
+    int64_t y = 0;
+    int m = 0, d = 0;
+    tt_civil_from_days(days, &y, &m, &d);
     o->tm_year = (int)(y - 1900); o->tm_mon = m - 1; o->tm_mday = d;
     o->tm_yday = (int)(days - days_from_civil(y, 1, 1));
     o->tm_isdst = 0;

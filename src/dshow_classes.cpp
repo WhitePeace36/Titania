@@ -15,6 +15,7 @@
 #include "util/ascii.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -347,34 +348,7 @@ static std::u16string guid_to_u16(const GUID &g)
 static bool parse_guid_u16(const std::u16string &s, size_t off, GUID *out)
 {
     if (!out || off > s.size() || s.size() - off < 38) return false;
-    if (s[off] != u'{' || s[off + 9] != u'-' || s[off + 14] != u'-' ||
-        s[off + 19] != u'-' || s[off + 24] != u'-' || s[off + 37] != u'}')
-        return false;
-    auto hex = [&](size_t pos, int n, uint32_t *val) -> bool {
-        uint32_t v = 0;
-        for (int i = 0; i < n; ++i) {
-            char16_t c = s[pos + (size_t)i];
-            uint32_t d = 0;
-            if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
-            else if (c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
-            else if (c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
-            else return false;
-            v = (v << 4) | d;
-        }
-        *val = v;
-        return true;
-    };
-    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
-    if (!hex(off + 1, 8, &d1) || !hex(off + 10, 4, &d2) || !hex(off + 15, 4, &d3)) return false;
-    GUID g{};
-    g.d1 = (DWORD)d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
-    static const size_t pos[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
-    for (int i = 0; i < 8; ++i) {
-        if (!hex(off + pos[i], 2, &b)) return false;
-        g.d4[i] = (BYTE)b;
-    }
-    *out = g;
-    return true;
+    return tt_guid_parse_w(s.data() + off, 38, out, TT_GUID_BRACED_ONLY);
 }
 
 static WCHAR *co_dup_u16(const std::u16string &s)
@@ -12969,9 +12943,17 @@ public:
     bool eos_ = false;
     bool stopping_ = false;
     uint32_t snap_inflight_ = 0;
-    pthread_mutex_t state_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t state_lock_;
 
-    DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter) {}
+    DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter)
+    {
+        /* Recursive like BaseFilter::lock_/stream_lock_ so re-entrant guest COM calls inside Stop/Pause/Run cannot self-deadlock. */
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&state_lock_, &a);
+        pthread_mutexattr_destroy(&a);
+    }
 
     struct OutPinSnap {
         DWORD idx;

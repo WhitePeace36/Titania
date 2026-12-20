@@ -6051,3 +6051,16 @@ src/dhcpcsvc.cpp               ^(iphlpapi|wave_1368_peb_fs_kmt_io_sibs)\b
 src/snmp_net_ext.cpp           ^(wine_impl_sec_bt_snmp_474|wave_1368_peb_fs_kmt_io_sibs)\b
 src/httpapi.cpp                ^(httpapi|wave_1368_peb_fs_kmt_io_sibs)\b
 src/devenum.cpp                ^(hid|wave_1336_track1_pass4_console|wave_1368_peb_fs_kmt_io_sibs)\b
+src/audio_pw.cpp               ^wave_1373_hunt2_perf_locks\b
+src/dshow_classes.cpp          ^wave_1373_hunt2_perf_locks\b
+src/opengl.cpp                 ^wave_1373_hunt2_perf_locks\b
+src/msvcrt.cpp                 ^wave_1373_hunt2_perf_locks\b
+src/kernel32_heap.cpp          ^wave_1373_hunt2_perf_locks\b
+src/dplay.cpp                  ^wave_1373_hunt2_perf_locks\b
+src/gdi_dc.cpp                 ^wave_1373_hunt2_perf_locks\b
+src/mfdxgi.cpp                 ^wave_1373_hunt2_perf_locks\b
+src/rpc_rt.cpp                 ^wave_1373_hunt2_perf_locks\b
+src/msdmo.cpp                  ^wave_1373_hunt2_perf_locks\b
+src/activeds.cpp               ^wave_1373_hunt2_perf_locks\b
+src/oleaut32.cpp               ^wave_1373_hunt2_perf_locks\b
+src/msvcrt_time.cpp            ^wave_1373_hunt2_perf_locks\b

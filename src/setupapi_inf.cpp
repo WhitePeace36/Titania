@@ -20,6 +20,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include "msi.h"
 #include "cab.h"
@@ -2846,12 +2847,7 @@ struct SETUP_OS_EXCEPTION_DATA { DWORD SizeOfStruct; WCHAR ExceptionInfName[MAX_
 const char16_t *const OSC_KEY = u"SYSTEM\\CurrentControlSet\\Control\\Setup\\Exception Components";
 ustr guid_str(const GUID_ &g)
 {
-    char b[48];
-    const uint8_t *d4 = (const uint8_t *)&g + 8;
-    uint32_t d1; uint16_t d2, d3;
-    memcpy(&d1, &g, 4); memcpy(&d2, (const uint8_t *)&g + 4, 2); memcpy(&d3, (const uint8_t *)&g + 6, 2);
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]);
-    return msi::u16(b);
+    return tt_guid_format_w(g, true, true);
 }
 typedef LONG (WINAPI *rcreate_t)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *);
 typedef LONG (WINAPI *ropen_t)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
@@ -7257,35 +7253,7 @@ WINAPI BOOL tt_LookUpStringInTable(const STRING_TO_DATA_ *table, const WCHAR *st
 
 static bool parse_guid_u16(const ustr &s, GUID_ &out)
 {
-    size_t i = 0, n = s.size();
-    if (n == 38 && s[0] == u'{' && s[37] == u'}') { i = 1; n = 36; }
-    else if (n != 36) return false;
-    auto hex = [&](size_t pos, size_t cnt, uint32_t &v) -> bool {
-        v = 0;
-        for (size_t k = 0; k < cnt; k++) {
-            char16_t c = s[pos + k];
-            uint32_t d;
-            if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
-            else if (c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
-            else if (c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
-            else return false;
-            v = (v << 4) | d;
-        }
-        return true;
-    };
-    if (s[i + 8] != u'-' || s[i + 13] != u'-' || s[i + 18] != u'-' || s[i + 23] != u'-') return false;
-    uint32_t d1 = 0, d2 = 0, d3 = 0;
-    if (!hex(i, 8, d1) || !hex(i + 9, 4, d2) || !hex(i + 14, 4, d3)) return false;
-    out.d1 = d1;
-    out.d2 = (WORD)d2;
-    out.d3 = (WORD)d3;
-    const size_t offs[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
-    for (int k = 0; k < 8; k++) {
-        uint32_t b = 0;
-        if (!hex(i + offs[k], 2, b)) return false;
-        out.d4[k] = (BYTE)b;
-    }
-    return true;
+    return tt_guid_parse_w(s.data(), s.size(), &out, TT_GUID_BRACES_OPT);
 }
 
 WINAPI DWORD tt_pSetupGuidFromString(const WCHAR *guid_str, GUID_ *guid_out)

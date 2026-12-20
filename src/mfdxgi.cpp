@@ -252,7 +252,7 @@ struct TtTexturePool {
         unref();
     }
 };
-TtTexturePool *tt_mf_texture_pool_create(void) { return new TtTexturePool; }
+TtTexturePool *tt_mf_texture_pool_create(void) { return new (std::nothrow) TtTexturePool; }
 void tt_mf_texture_pool_release(TtTexturePool *p)
 {
     if (!p) return;
@@ -695,6 +695,7 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
                                   const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
 {
     *out = nullptr;
+    if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, 0 };

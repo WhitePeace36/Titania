@@ -12,6 +12,7 @@
 #include "istream.h"
 #include "snap_enum.h"
 #include "util/file_url.h"
+#include "util/filetime.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -46,27 +47,20 @@ constexpr long OLE_EPOCH_DAYS = -25569; /* 1899-12-30 relative to 1970-01-01 */
 
 long days_from_civil(long y, unsigned m, unsigned d)
 {
-    y -= m <= 2;
-    long era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    return era * 146097 + (long)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+    return (long)tt_days_from_civil(y, (int)m, (int)d);
 }
 
 void civil_from_days(long z, long *y, unsigned *m, unsigned *d)
 {
-    z += 719468;
-    long era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned mp = (5 * doy + 2) / 153;
-    *d = doy - (153 * mp + 2) / 5 + 1;
-    *m = mp < 10 ? mp + 3 : mp - 9;
-    *y = (long)yoe + era * 400 + (*m <= 2);
+    int64_t yr = 0;
+    int mo = 0, da = 0;
+    tt_civil_from_days(z, &yr, &mo, &da);
+    *y = (long)yr;
+    *m = (unsigned)mo;
+    *d = (unsigned)da;
 }
 
-bool is_leap(long y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+bool is_leap(long y) { return tt_is_leap_year(y); }
 
 unsigned day_of_year(long y, unsigned m, unsigned d)
 {

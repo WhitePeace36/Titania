@@ -389,9 +389,16 @@ bool listening, stop_requested;
 int active_calls;
 __thread ServerCall *t_call;
 
-void srv_init_locked(void)
+bool srv_init_locked(void)
 {
-    if (!itfs) { itfs = new std::vector<Itf>; endpoints = new std::vector<Endpoint>; assocs = new std::unordered_map<std::string, Assoc *>; }
+    if (!itfs) {
+        auto *ni = new (std::nothrow) std::vector<Itf>;
+        auto *ne = new (std::nothrow) std::vector<Endpoint>;
+        auto *na = new (std::nothrow) std::unordered_map<std::string, Assoc *>;
+        if (!ni || !ne || !na) { delete ni; delete ne; delete na; return false; }
+        itfs = ni; endpoints = ne; assocs = na;
+    }
+    return true;
 }
 std::string assoc_key(DWORD pid, uint64_t id) { char b[40]; snprintf(b, sizeof b, "%u-%016llx", (unsigned)pid, (unsigned long long)id); return b; }
 
@@ -595,7 +602,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
             tt::ScopedLock l(srv_lock);
-            srv_init_locked();
+            if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
             for (const Endpoint &e : *endpoints) if (e.ps == ps) return 0;
         }
         uint8_t r[8]; if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) return RPC_S_CANT_CREATE_ENDPOINT;
@@ -608,7 +615,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     std::string file = endpoint_file(ps, ep);
     tt::ScopedLock l(srv_lock);
-    srv_init_locked();
+    if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
     for (Endpoint &e : *endpoints) if (e.ps == ps && lower(e.name) == lower(ep)) return 0;   /* ours already */
     sockaddr_un sa;
     if (!endpoint_addr(dir, file, &sa)) return RPC_S_CANT_CREATE_ENDPOINT;
@@ -1319,7 +1326,7 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
     if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     GUID type = mgr ? *mgr : nil_uuid;
     tt::ScopedLock l(srv_lock);
-    srv_init_locked();
+    if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
     for (Itf &i : *itfs)
         if (i.spec->InterfaceId.guid == spec->InterfaceId.guid && i.spec->InterfaceId.ver.major == spec->InterfaceId.ver.major) {
             if (i.mgr_type == type) {

@@ -6,6 +6,7 @@
  * container of the Enhanced RSA provider (RSA) or to the software KSP (EC keys, PKCS12_*_CNG_KSP).
  */
 #include "crypt_int.h"
+#include "util/filetime.h"
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ec.h>
@@ -244,15 +245,9 @@ static bool ft_of_st(const SYSTEMTIME_ *st, uint64_t *out)
     if (!st || st->y < 1601 || st->y > 30827 || st->m < 1 || st->m > 12 ||
         st->h > 23 || st->mi > 59 || st->s > 59 || st->ms > 999)
         return false;
-    static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    bool leap = (st->y % 4 == 0 && (st->y % 100 != 0 || st->y % 400 == 0));
-    unsigned maxd = mdays[st->m - 1] + (st->m == 2 && leap ? 1u : 0u);
+    unsigned maxd = (unsigned)tt_days_in_month(st->y, st->m);
     if (st->d < 1 || st->d > maxd) return false;
-    int64_t y = st->y, m = st->m;
-    y -= m <= 2;
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400), doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + st->d - 1), doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    int64_t days = era * 146097 + (int64_t)doe - 719468 + 134774;
+    int64_t days = tt_days_from_civil(st->y, st->m, st->d) + 134774;
     if (days < 0) return false;
     *out = (uint64_t)(days * 86400 + st->h * 3600 + st->mi * 60 + st->s) * 10000000ull + (uint64_t)st->ms * 10000ull;
     return true;

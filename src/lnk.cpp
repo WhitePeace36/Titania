@@ -77,12 +77,9 @@ void dos_time(uint64_t ft, uint16_t &date, uint16_t &time)
     if (ft < 119600064000000000ull) return;   /* before 1980 */
     int64_t secs = tt_ft100_to_unix_sec(ft);
     int64_t days = secs / 86400, rem = secs % 86400;
-    /* civil from days (Howard Hinnant) */
-    int64_t z = days + 719468, era = z / 146097, doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
-    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-    int64_t dd = doy - (153 * mp + 2) / 5 + 1, mm = mp < 10 ? mp + 3 : mp - 9;
-    if (mm <= 2) y++;
+    int64_t y = 0;
+    int mm = 0, dd = 0;
+    tt_civil_from_days(days, &y, &mm, &dd);
     if (y < 1980 || y > 2107) return;
     date = (uint16_t)((y - 1980) << 9 | mm << 5 | dd);
     time = (uint16_t)((rem / 3600) << 11 | ((rem / 60) % 60) << 5 | (rem % 60) / 2);

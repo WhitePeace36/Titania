@@ -9,6 +9,7 @@
  */
 #include "oleauto.h"
 #include "nls.h"
+#include "util/filetime.h"
 #include <math.h>
 #include <string>
 #include <wctype.h>
@@ -195,14 +196,10 @@ double to_double(const dec &d)
 /* ---- dates ---- */
 long days_from_civil(long y, unsigned m, unsigned d)
 {
-    y -= m <= 2;
-    long era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (long)doe - 719468;
+    return (long)tt_days_from_civil(y, (int)m, (int)d);
 }
-bool leap(long y) { return (y % 4 == 0 && y % 100) || y % 400 == 0; }
-unsigned month_days(long y, unsigned m) { static const unsigned d[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }; return m == 2 && leap(y) ? 29 : d[m - 1]; }
+bool leap(long y) { return tt_is_leap_year(y); }
+unsigned month_days(long y, unsigned m) { return (unsigned)tt_days_in_month(y, (int)m); }
 bool ieq_prefix(const WCHAR *s, size_t n, const WCHAR *name)
 {
     size_t k = tt_wcslen(name);

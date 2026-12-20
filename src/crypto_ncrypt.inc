@@ -19,6 +19,7 @@
 #include <set>
 #include <dirent.h>
 #include <openssl/pkcs12.h>
+#include "util/filetime.h"
 
 namespace {
 constexpr DWORD NC_PROV_MAGIC = 0x56504E43, NC_KEY_MAGIC = 0x594B4E43, NC_SECRET_MAGIC = 0x43534E43;
@@ -659,7 +660,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         }
         struct stat st;
         if (name.empty() || (stat(nc_path(name, machine).c_str(), &st) && stat(nc_old_path(name, machine).c_str(), &st))) return NTE_NOT_FOUND__;
-        uint64_t ft = ((uint64_t)st.st_mtim.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)st.st_mtim.tv_nsec / 100;
+        uint64_t ft = tt_unix_timespec_to_ft100(st.st_mtim);
         return put_prop(&ft, 8, out, cb, res);
     }
     std::vector<BYTE> staged;

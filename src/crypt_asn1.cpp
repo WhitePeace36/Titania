@@ -248,12 +248,7 @@ bool d_bits(dctx &c, const tlv &t, BITBLOB *b)
 /* days since 1601-01-01 */
 int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
 {
-    y -= m <= 2;
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (int64_t)doe - 719468 + 134774;   /* 1970 -> 1601 */
+    return tt_days_from_civil(y, (int)m, (int)d) + 134774;   /* 1970 -> 1601 */
 }
 /* Win11 26100: a wrong tag or a malformed year/too short a time is CRYPT_E_ASN1_CORRUPT; a time that parses but is no
  * calendar time (Feb 29 2023, day "3A", a cut seconds field, before 1601) is CRYPT_E_BAD_ENCODE, its conversion's error.
@@ -1289,12 +1284,12 @@ bytes e_time(uint64_t ft, bool utc_only, bool *ok)
 {
     /* no time_t: 32-bit time_t cannot hold the years Windows encodes */
     int64_t secs = (int64_t)(ft / 10000000ull), days = secs / 86400, rem = secs % 86400;
-    int64_t z = days - 134774 + 719468, era = (z >= 0 ? z : z - 146096) / 146097;   /* civil from days since 1601 */
-    unsigned doe = (unsigned)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int64_t y64 = 0;
+    int mo = 0, md = 0;
+    tt_civil_from_days(days - 134774, &y64, &mo, &md);
+    int y = (int)y64;
     struct { int tm_mday, tm_mon, tm_hour, tm_min, tm_sec; } tm;
-    tm.tm_mday = (int)(doy - (153 * mp + 2) / 5 + 1); tm.tm_mon = (int)(mp < 10 ? mp + 3 : mp - 9) - 1;
-    int y = (int)(yoe + era * 400) + (tm.tm_mon < 2);
+    tm.tm_mday = md; tm.tm_mon = mo - 1;
     tm.tm_hour = (int)(rem / 3600); tm.tm_min = (int)(rem / 60 % 60); tm.tm_sec = (int)(rem % 60);
     char b[32];
     *ok = true;
@@ -1958,11 +1953,10 @@ ENC(enc_privkey_info, PRIVKEY_INFO)
 bytes e_gentime(uint64_t ft)
 {
     int64_t secs = (int64_t)(ft / 10000000ull), days = secs / 86400, rem = secs % 86400;
-    int64_t z = days - 134774 + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned doe = (unsigned)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-    int mday = (int)(doy - (153 * mp + 2) / 5 + 1), mon = (int)(mp < 10 ? mp + 3 : mp - 9) - 1;
-    int y = (int)(yoe + era * 400) + (mon < 2);
+    int64_t y64 = 0;
+    int mo = 0, mday = 0;
+    tt_civil_from_days(days - 134774, &y64, &mo, &mday);
+    int y = (int)y64, mon = mo - 1;
     char b[32];
     snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02dZ", y, mon + 1, mday, (int)(rem / 3600), (int)(rem / 60 % 60), (int)(rem % 60));
     return der_wrap(T_GENTIME, bytes(b, b + strlen(b)));
