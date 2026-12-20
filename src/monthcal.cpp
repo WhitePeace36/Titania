@@ -78,8 +78,9 @@ int days_in_month(int y, int m)
 int day_of_week(int y, int m, int d)
 {
     static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 1 || m > 12) return 0;
     if (m < 3) y--;
-    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    return ((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7 + 7) % 7;
 }
 /* Civil date to serial day number (Howard Hinnant's algorithm) */
 int64_t date_to_serial(int y, int m, int d)
@@ -134,8 +135,7 @@ SYSTEMTIME local_today()
     static void *slot_; glt_t const glt = (glt_t)tt_cached_builtin(&slot_, "kernel32", "GetLocalTime");
     SYSTEMTIME st = {};
     if (glt) glt(&st);
-    if (!valid_date(st)) { st.wYear = 2026; st.wMonth = 1; st.wDay = 1; }
-    st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
+    if (!valid_date(st)) { st.wYear = 2026; st.wMonth = 1; st.wDay = 1; st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0; }
     st.wDayOfWeek = (WORD)day_of_week(st.wYear, st.wMonth, st.wDay);
     return st;
 }
@@ -232,6 +232,7 @@ int64_t month_grid_start(const monthcal *m, int y, int mo)
 {
     int dow1 = day_of_week(y, mo, 1);
     int lead = (dow1 - first_dow_sun(m) + 7) % 7;
+    if (lead == 0) lead = 7;   /* Windows shows a full leading week when the 1st falls on col 0 (monthcal.c:1145) */
     return date_to_serial(y, mo, 1) - lead;
 }
 
@@ -254,36 +255,56 @@ UINT hit_test(monthcal *m, MCHITTESTINFO_ *hi)
     hi->uHit = MCHT_NOWHERE;
     memset(&hi->st, 0, sizeof hi->st);
     bool extended = hi->cbSize >= sizeof(MCHITTESTINFO_);
-    if (extended) { hi->rc = {}; hi->iOffset = -1; hi->iRow = -1; hi->iCol = -1; }
+    auto nowhere = [&]() -> UINT {
+        if (extended) hi->rc = rc;
+        return MCHT_NOWHERE;
+    };
 
     if (pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom)
-        return MCHT_NOWHERE;
+        return nowhere();
 
+    int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
+    int grid_w = m->cols * m->cal_w;
     int grid_h = m->rows * m->cal_h;
-    if (!(mc_style(m) & MCS_NOTODAY) && pt.y >= grid_h && pt.y < rc.bottom) {
+    int x_off = std::max(0, (cw - grid_w) / 2);
+    int y_off = std::max(0, (ch - m->today_h - grid_h) / 2);
+
+    if (!(mc_style(m) & MCS_NOTODAY) && pt.y >= y_off + grid_h && pt.y < rc.bottom) {
         hi->uHit = MCHT_TODAYLINK;
         hi->st = m->today;
-        if (extended) hi->rc = { rc.left, grid_h, rc.right, rc.bottom };
+        if (extended) { hi->iOffset = -1; hi->iRow = -1; hi->iCol = -1; hi->rc = { rc.left, y_off + grid_h, rc.right, rc.bottom }; }
         return hi->uHit;
     }
 
-    int gx = pt.x / m->cal_w;
-    int gy = pt.y / m->cal_h;
+    if (pt.x < x_off || pt.x >= x_off + grid_w || pt.y < y_off || pt.y >= y_off + grid_h)
+        return nowhere();
+
+    int gx = (pt.x - x_off) / m->cal_w;
+    int gy = (pt.y - y_off) / m->cal_h;
     if (gx < 0 || gx >= m->cols || gy < 0 || gy >= m->rows)
-        return MCHT_NOWHERE;
+        return nowhere();
 
     int idx = gy * m->cols + gx;
-    int lx = pt.x - gx * m->cal_w;
-    int ly = pt.y - gy * m->cal_h;
+    int lx = (pt.x - x_off) - gx * m->cal_w;
+    int ly = (pt.y - y_off) - gy * m->cal_h;
     int y = m->view_year, mo = m->view_month;
     add_months(y, mo, idx);
 
     if (ly < m->title_h) {
-        if (idx == 0 && lx < 22) hi->uHit = MCHT_TITLEBTNPREV;
-        else if (idx == visible_months(m) - 1 && lx >= m->cal_w - 22) hi->uHit = MCHT_TITLEBTNNEXT;
-        else if (lx < m->cal_w / 2) hi->uHit = MCHT_TITLEMONTH;
+        int btn_l = 4, btn_w = 18;
+        int mid_l = btn_l + btn_w + 4, mid_r = m->cal_w - btn_l - btn_w - 4;
+        int mid_c = (mid_l + mid_r) / 2;
+        if (lx < btn_l || lx >= m->cal_w - btn_l) hi->uHit = MCHT_TITLE;
+        else if (idx == 0 && lx < btn_l + btn_w) hi->uHit = MCHT_TITLEBTNPREV;
+        else if (idx == visible_months(m) - 1 && lx >= m->cal_w - btn_l - btn_w) hi->uHit = MCHT_TITLEBTNNEXT;
+        else if (lx < mid_l || lx >= mid_r) hi->uHit = MCHT_TITLE;
+        else if (lx < mid_c - 2) hi->uHit = MCHT_TITLEMONTH;
+        else if (lx < mid_c + 2) hi->uHit = MCHT_TITLE;
         else hi->uHit = MCHT_TITLEYEAR;
-        if (extended) { hi->iOffset = idx; hi->rc = { gx * m->cal_w, gy * m->cal_h, (gx + 1) * m->cal_w, gy * m->cal_h + m->title_h }; }
+        if (extended) {
+            hi->iOffset = idx; hi->iRow = -1; hi->iCol = -1;
+            hi->rc = { x_off + gx * m->cal_w, y_off + gy * m->cal_h, x_off + (gx + 1) * m->cal_w, y_off + gy * m->cal_h + m->title_h };
+        }
         return hi->uHit;
     }
 
@@ -293,22 +314,31 @@ UINT hit_test(monthcal *m, MCHITTESTINFO_ *hi)
         if (grid_x >= 0 && grid_x < 7 * m->col_w) {
             hi->uHit = MCHT_CALENDARDAY;
             hi->st.wDayOfWeek = (WORD)((first_dow_sun(m) + grid_x / m->col_w) % 7);
-            if (extended) { hi->iOffset = idx; hi->iCol = grid_x / m->col_w; }
+            if (extended) { hi->iOffset = idx; hi->iRow = -1; hi->iCol = grid_x / m->col_w; }
         } else {
             hi->uHit = MCHT_CALENDAR;
+            if (extended) { hi->iOffset = idx; hi->iRow = -1; hi->iCol = -1; }
         }
         return hi->uHit;
     }
 
     int row = (ly - m->title_h - m->dow_h) / m->row_h;
-    if (row < 0 || row >= 6) { hi->uHit = MCHT_CALENDAR; return hi->uHit; }
+    if (row < 0 || row >= 6) {
+        hi->uHit = MCHT_CALENDAR;
+        if (extended) { hi->iOffset = idx; hi->iRow = -1; hi->iCol = -1; }
+        return hi->uHit;
+    }
     if (week_w && lx >= 4 && lx < 4 + week_w) {
         hi->uHit = MCHT_CALENDARWEEKNUM;
-        if (extended) { hi->iOffset = idx; hi->iRow = row; }
+        if (extended) { hi->iOffset = idx; hi->iRow = row; hi->iCol = -1; }
         return hi->uHit;
     }
     int col = grid_x >= 0 ? grid_x / m->col_w : -1;
-    if (col < 0 || col >= 7) { hi->uHit = MCHT_CALENDAR; return hi->uHit; }
+    if (col < 0 || col >= 7) {
+        hi->uHit = MCHT_CALENDAR;
+        if (extended) { hi->iOffset = idx; hi->iRow = -1; hi->iCol = -1; }
+        return hi->uHit;
+    }
 
     int64_t serial = month_grid_start(m, y, mo) + (int64_t)(row * 7 + col);
     SYSTEMTIME cell = serial_to_date(serial);
@@ -322,8 +352,8 @@ UINT hit_test(monthcal *m, MCHITTESTINFO_ *hi)
     }
     if (extended) {
         hi->iOffset = idx; hi->iRow = row; hi->iCol = col;
-        int cx0 = gx * m->cal_w + 4 + week_w + col * m->col_w;
-        int cy0 = gy * m->cal_h + m->title_h + m->dow_h + row * m->row_h;
+        int cx0 = x_off + gx * m->cal_w + 4 + week_w + col * m->col_w;
+        int cy0 = y_off + gy * m->cal_h + m->title_h + m->dow_h + row * m->row_h;
         hi->rc = { cx0, cy0, cx0 + m->col_w, cy0 + m->row_h };
     }
     return hi->uHit;
@@ -403,6 +433,18 @@ void paint(monthcal *m, HDC dc)
     g.select(of);
 }
 
+void mc_repaint(HWND h)
+{
+    UI("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT));
+    if (RedrawWindow_) {
+        RedrawWindow_(h, nullptr, nullptr, 0x0008 | 0x0800 /* RDW_VALIDATE | RDW_NOFRAME */);
+        RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0100 /* RDW_INVALIDATE | RDW_UPDATENOW */);
+    } else {
+        invalidate(h);
+        update_window(h);
+    }
+}
+
 LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     monthcal *m = ctl_get<monthcal>(h);
@@ -416,6 +458,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x0001: {   /* WM_CREATE */
         m->unicode = parent_unicode(h);
+        if (HWND p = parent_of(h)) m->font = (HANDLE)send(p, 0x0031 /* WM_GETFONT */, 0, 0);
         m->today = local_today();
         m->sel_start = m->sel_end = m->today;
         m->view_year = m->today.wYear;
@@ -433,11 +476,12 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x0005: update_grid(m); invalidate(h); return 0;   /* WM_SIZE */
     case 0x0030: m->font = (HANDLE)wp; update_grid(m); if (UI_LOWORD(lp)) invalidate(h); return 0;   /* WM_SETFONT */
     case 0x0031: return (LRESULT)m->font;   /* WM_GETFONT */
-    case 0x007C: {   /* WM_STYLECHANGING: MCS_DAYSTATE cannot be toggled after creation */
+    case 0x007C: {   /* WM_STYLECHANGING: MCS_DAYSTATE and MCS_MULTISELECT cannot be toggled after creation */
         if ((int)wp == -16 /* GWL_STYLE */ && lp && tt_mem_writable((void *)lp, sizeof(STYLESTRUCT_))) {
             STYLESTRUCT_ ss;
             memcpy(&ss, (const void *)lp, sizeof ss);
-            ss.styleNew = (ss.styleNew & ~(DWORD)MCS_DAYSTATE) | (ss.styleOld & (DWORD)MCS_DAYSTATE);
+            constexpr DWORD frozen = MCS_DAYSTATE | MCS_MULTISELECT;
+            ss.styleNew = (ss.styleNew & ~frozen) | (ss.styleOld & frozen);
             memcpy((void *)lp, &ss, sizeof ss);
         }
         return 0;
@@ -458,11 +502,18 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             invalidate(h);
         } else if (hit == MCHT_TODAYLINK) {
+            UI("user32", SetCapture, HWND (WINAPI *)(HWND));
+            UI("user32", ReleaseCapture, BOOL (WINAPI *)());
+            if (SetCapture_) SetCapture_(h);
+            if (ReleaseCapture_) ReleaseCapture_();
+            if (!ctl_get<monthcal>(h)) return 0;
             m->sel_start = m->sel_end = m->today;
-            m->view_year = m->today.wYear; m->view_month = m->today.wMonth;
+            if (valid_date(m->today)) { m->view_year = m->today.wYear; m->view_month = m->today.wMonth; }
             send_sel_notify(m, MCN_SELCHANGE);
+            if (!ctl_get<monthcal>(h)) return 0;
             send_sel_notify(m, MCN_SELECT);
-            invalidate(h);
+            if (!ctl_get<monthcal>(h)) return 0;
+            mc_repaint(h);
         } else if (hit == MCHT_TITLEBTNPREV || hit == MCHT_TITLEBTNNEXT) {
             int step = m->month_delta > 0 ? m->month_delta : visible_months(m);
             add_months(m->view_year, m->view_month, hit == MCHT_TITLEBTNPREV ? -step : step);
@@ -501,10 +552,9 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if ((m->range_flags & GDTR_MAX) && cmp_date(st, m->max_date) > 0) return FALSE;
         }
         st.wDayOfWeek = (WORD)day_of_week(st.wYear, st.wMonth, st.wDay);
-        st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
         m->sel_start = m->sel_end = st;
         m->view_year = st.wYear; m->view_month = st.wMonth;
-        invalidate(h);
+        mc_repaint(h);
         return TRUE;
     }
     case 0x1003: return m->max_sel;   /* MCM_GETMAXSELCOUNT */
@@ -549,17 +599,20 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SYSTEMTIME out[2] = {};
             int sy = m->view_year, sm = m->view_month;
             int ey = m->view_year, em = m->view_month;
+            add_months(ey, em, vis - 1);
             if (wp == GMR_DAYSTATE) {
-                add_months(sy, sm, -1);
-                add_months(ey, em, vis);
+                int64_t g0 = month_grid_start(m, sy, sm);
+                int64_t g1 = month_grid_start(m, ey, em) + 41;
+                out[0] = serial_to_date(g0);
+                out[1] = serial_to_date(g1);
             } else {
-                add_months(ey, em, vis - 1);
+                int fd = (sy == 1752 && sm == 9) ? 14 : 1;
+                int ld = (ey == 1752 && em == 9) ? 19 : days_in_month(ey, em);
+                out[0].wYear = (WORD)sy; out[0].wMonth = (WORD)sm; out[0].wDay = (WORD)fd;
+                out[0].wDayOfWeek = (WORD)day_of_week(sy, sm, fd);
+                out[1].wYear = (WORD)ey; out[1].wMonth = (WORD)em; out[1].wDay = (WORD)ld;
+                out[1].wDayOfWeek = (WORD)day_of_week(ey, em, ld);
             }
-            out[0].wYear = (WORD)sy; out[0].wMonth = (WORD)sm; out[0].wDay = 1;
-            out[0].wDayOfWeek = (WORD)day_of_week(sy, sm, 1);
-            int ld = days_in_month(ey, em);
-            out[1].wYear = (WORD)ey; out[1].wMonth = (WORD)em; out[1].wDay = (WORD)ld;
-            out[1].wDayOfWeek = (WORD)day_of_week(ey, em, ld);
             memcpy((void *)lp, out, sizeof out);
         }
         return count;
@@ -593,16 +646,12 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return (LRESULT)m->colors[wp];
     }
     case 0x100C: {   /* MCM_SETTODAY */
-        if (!lp) { m->today = local_today(); invalidate(h); return 0; }
+        if (!lp) { m->today = local_today(); mc_repaint(h); return 0; }
         if (!tt_mem_readable((const void *)lp, sizeof(SYSTEMTIME))) return 0;
         SYSTEMTIME st;
         memcpy(&st, (const void *)lp, sizeof st);
-        if (valid_date(st)) {
-            st.wDayOfWeek = (WORD)day_of_week(st.wYear, st.wMonth, st.wDay);
-            st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
-            m->today = st;
-            invalidate(h);
-        }
+        m->today = st;
+        mc_repaint(h);
         return 0;
     }
     case 0x100D: {   /* MCM_GETTODAY */
@@ -611,10 +660,11 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x100E: {   /* MCM_HITTEST */
-        if (!lp || !tt_mem_readable((const void *)lp, sizeof(UINT))) return MCHT_NOWHERE;
+        if (!lp) return (LRESULT)~0u;
+        if (!tt_mem_readable((const void *)lp, sizeof(UINT))) return MCHT_NOWHERE;
         UINT cb = 0;
         memcpy(&cb, (const void *)lp, sizeof cb);
-        if (cb != MCHITTESTINFO_V1_SZ && cb != sizeof(MCHITTESTINFO_)) return MCHT_NOWHERE;
+        if (cb != MCHITTESTINFO_V1_SZ && cb != sizeof(MCHITTESTINFO_)) return (LRESULT)~0u;
         if (!tt_mem_writable((void *)lp, cb)) return MCHT_NOWHERE;
         MCHITTESTINFO_ hi = {};
         memcpy(&hi, (const void *)lp, cb);

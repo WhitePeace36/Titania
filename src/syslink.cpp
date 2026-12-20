@@ -14,9 +14,13 @@
  */
 #include "ui.h"
 #include "nls.h"
+#include "com.h"
+#include <atomic>
 #include <vector>
 
 using namespace tt_ui;
+
+static LRESULT tt_syslink_get_object(HWND h, WPARAM wp);
 
 namespace {
 
@@ -169,15 +173,29 @@ void relayout(syslink *s)
     layout(s, d.dc, c.right - c.left, false);
 }
 
+void send_notify(syslink *s, int i, int code);
+void relayout(syslink *s);
+
+bool notify_ctlcolor_and_cd(syslink *s, HDC dc, const RECT &c, bool fill_bg)
+{
+    HWND h = s->hwnd;
+    HWND p = notify_target(h);
+    if (p && !(style_of(h) & LWS_TRANSPARENT)) {
+        HANDLE br = (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)h);
+        if (!ctl_get<syslink>(h)) return false;
+        if (fill_bg) gdi(dc).fill(c, br ? br : sysbrush(COLOR_BTNFACE));
+    }
+    struct { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; } cd = {};
+    cd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.hdc = dc; cd.rc = c;
+    notify(h, &cd.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+    return ctl_get<syslink>(h) != nullptr;
+}
+
 void paint(syslink *s, HDC dc)
 {
     gdi g(dc);
     RECT c; client_rect(s->hwnd, &c);
-    if (!(style_of(s->hwnd) & LWS_TRANSPARENT)) {
-        HWND p = notify_target(s->hwnd);
-        HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)s->hwnd) : nullptr;
-        g.fill(c, br ? br : sysbrush(COLOR_BTNFACE));
-    }
+    if (!notify_ctlcolor_and_cd(s, dc, c, true)) return;
     g.mode(1);
     layout(s, dc, c.right - c.left, true);
     if (s->focused && s->focus >= 0) for (const RECT &r : s->links[(size_t)s->focus].rects) g.focus(r);
@@ -238,11 +256,25 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         parse(s);
         return r;
     }
-    case 0x0001: relayout(s); return 0;
+    case 0x0001: {
+        relayout(s);
+        window_dc d(h, false);
+        if (d.dc) { RECT c; client_rect(h, &c); notify_ctlcolor_and_cd(s, d.dc, c, false); }
+        return 0;
+    }
+    case 0x003D: {   /* WM_GETOBJECT */
+        if ((LONG)lp == -4 /* OBJID_CLIENT */) return tt_syslink_get_object(h, wp);
+        return defproc(h, m, wp, lp);
+    }
     case 0x0082: ctl_detach<syslink>(h); return defproc(h, m, wp, lp);
     case 0x0014: return 1;
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(s, dc); }); return 0;
-    case 0x0005: relayout(s); invalidate(h); return 0;
+    case 0x0005: {
+        relayout(s);
+        UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+        if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
+        return 0;
+    }
     case 0x000C: {   /* WM_SETTEXT */
         LRESULT r = defproc(h, m, wp, lp);
         tt_window *w = tt_window_get(h);
@@ -357,6 +389,248 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 }   // namespace
+
+namespace tt_syslink_acc {
+
+struct SlVar {
+    USHORT vt, r1, r2, r3;
+    union {
+        LONG lVal;
+        alignas(8) uint64_t u64;
+        void *pdispVal;
+        WCHAR *bstrVal;
+        struct { void *pvRecord; void *pRecInfo; } brecord;
+    };
+};
+static_assert(sizeof(SlVar) == (TT_64 ? 24 : 16), "SlVar size");
+
+struct IDispatch_sl : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeInfoCount(UINT *) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(const GUID *, WCHAR **, UINT, DWORD, LONG *) = 0;
+    virtual HRESULT WINAPI Invoke(LONG, const GUID *, DWORD, WORD, void *, SlVar *, void *, UINT *) = 0;
+};
+
+struct IAccessible_sl : IDispatch_sl {
+    virtual HRESULT WINAPI get_accParent(IDispatch_sl **) = 0;
+    virtual HRESULT WINAPI get_accChildCount(LONG *) = 0;
+    virtual HRESULT WINAPI get_accChild(SlVar, IDispatch_sl **) = 0;
+    virtual HRESULT WINAPI get_accName(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI get_accValue(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI get_accDescription(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI get_accRole(SlVar, SlVar *) = 0;
+    virtual HRESULT WINAPI get_accState(SlVar, SlVar *) = 0;
+    virtual HRESULT WINAPI get_accHelp(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI get_accHelpTopic(WCHAR **, SlVar, LONG *) = 0;
+    virtual HRESULT WINAPI get_accKeyboardShortcut(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI get_accFocus(SlVar *) = 0;
+    virtual HRESULT WINAPI get_accSelection(SlVar *) = 0;
+    virtual HRESULT WINAPI get_accDefaultAction(SlVar, WCHAR **) = 0;
+    virtual HRESULT WINAPI accSelect(LONG, SlVar) = 0;
+    virtual HRESULT WINAPI accLocation(LONG *, LONG *, LONG *, LONG *, SlVar) = 0;
+    virtual HRESULT WINAPI accNavigate(LONG, SlVar, SlVar *) = 0;
+    virtual HRESULT WINAPI accHitTest(LONG, LONG, SlVar *) = 0;
+    virtual HRESULT WINAPI accDoDefaultAction(SlVar) = 0;
+    virtual HRESULT WINAPI put_accName(SlVar, WCHAR *) = 0;
+    virtual HRESULT WINAPI put_accValue(SlVar, WCHAR *) = 0;
+};
+
+struct IOleWindow_sl : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL) = 0;
+};
+
+TT_GUID(IID_IDispatch_sl, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAccessible_sl, 0x618736E0, 0x3C3D, 0x11CF, 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(IID_IOleWindow_sl, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+static WCHAR *alloc_bstr(const std::u16string &s)
+{
+    UI("oleaut32", SysAllocStringLen, WCHAR *(WINAPI *)(const WCHAR *, UINT));
+    return SysAllocStringLen_ ? SysAllocStringLen_((const WCHAR *)s.c_str(), (UINT)s.size()) : nullptr;
+}
+
+class SysLinkAccessible final : public IAccessible_sl, public IOleWindow_sl {
+    std::atomic<LONG> ref_{1};
+    HWND hwnd_;
+    syslink *ctl() const { return ctl_get<syslink>(hwnd_); }
+    static bool child_id(const SlVar &v, LONG *out)
+    {
+        if (v.vt != 3 /* VT_I4 */) return false;
+        *out = v.lVal;
+        return true;
+    }
+public:
+    explicit SysLinkAccessible(HWND h) : hwnd_(h) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u /* E_POINTER */;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003u /* E_POINTER */;
+        if (*piid == IID_IUnknown || *piid == IID_IDispatch_sl || *piid == IID_IAccessible_sl) {
+            *out = static_cast<IAccessible_sl *>(this);
+            AddRef();
+            return 0;
+        }
+        if (*piid == IID_IOleWindow_sl) {
+            *out = static_cast<IOleWindow_sl *>(this);
+            AddRef();
+            return 0;
+        }
+        return (HRESULT)0x80004002u /* E_NOINTERFACE */;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = (ULONG)ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *p) override { if (!p || !tt_mem_writable(p, sizeof *p)) return (HRESULT)0x80070057u; *p = 0; return 0; }
+    HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof *p)) *p = nullptr; return (HRESULT)0x8002000Bu; }
+    HRESULT WINAPI GetIDsOfNames(const GUID *, WCHAR **, UINT, DWORD, LONG *) override { return (HRESULT)0x80004001u; }
+    HRESULT WINAPI Invoke(LONG, const GUID *, DWORD, WORD, void *, SlVar *, void *, UINT *) override { return (HRESULT)0x80004001u; }
+    HRESULT WINAPI get_accParent(IDispatch_sl **pp) override { if (pp && tt_mem_writable(pp, sizeof *pp)) *pp = nullptr; return 1 /* S_FALSE */; }
+    HRESULT WINAPI get_accChildCount(LONG *cnt) override
+    {
+        if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return (HRESULT)0x80004003u;
+        syslink *s = ctl();
+        *cnt = s ? (LONG)s->links.size() : 0;
+        return 0;
+    }
+    HRESULT WINAPI get_accChild(SlVar v, IDispatch_sl **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof *pp)) return (HRESULT)0x80004003u;
+        *pp = nullptr;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        return 1 /* S_FALSE */;
+    }
+    HRESULT WINAPI get_accName(SlVar v, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
+        *out = nullptr;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        std::u16string name;
+        if (id == 0) {
+            for (const run &r : s->runs) name += r.text;
+        } else {
+            for (const run &r : s->runs) if (r.link == id - 1) name += r.text;
+        }
+        *out = alloc_bstr(name);
+        return *out ? 0 : (HRESULT)0x8007000Eu;
+    }
+    HRESULT WINAPI get_accValue(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
+    HRESULT WINAPI get_accDescription(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
+    HRESULT WINAPI get_accRole(SlVar v, SlVar *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        memset(out, 0, sizeof *out);
+        out->vt = 3 /* VT_I4 */;
+        out->lVal = (id == 0) ? 10 /* ROLE_SYSTEM_CLIENT */ : 30 /* ROLE_SYSTEM_LINK */;
+        return 0;
+    }
+    HRESULT WINAPI get_accState(SlVar v, SlVar *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        memset(out, 0, sizeof *out);
+        out->vt = 3 /* VT_I4 */;
+        out->lVal = (id == 0) ? 0x00100000 /* STATE_SYSTEM_FOCUSABLE */
+                              : (0x00100000 | 0x00400000 /* STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_LINKED */);
+        return 0;
+    }
+    HRESULT WINAPI get_accHelp(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
+    HRESULT WINAPI get_accHelpTopic(WCHAR **out, SlVar, LONG *pid) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; if (pid && tt_mem_writable(pid, sizeof *pid)) *pid = 0; return 1; }
+    HRESULT WINAPI get_accKeyboardShortcut(SlVar, WCHAR **out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return 1; }
+    HRESULT WINAPI get_accFocus(SlVar *out) override { if (out && tt_mem_writable(out, sizeof *out)) memset(out, 0, sizeof *out); return 1; }
+    HRESULT WINAPI get_accSelection(SlVar *out) override { if (out && tt_mem_writable(out, sizeof *out)) memset(out, 0, sizeof *out); return 1; }
+    HRESULT WINAPI get_accDefaultAction(SlVar v, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003u;
+        *out = nullptr;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (id == 0) return 1 /* S_FALSE */;
+        *out = alloc_bstr(u"Click");
+        return *out ? 0 : (HRESULT)0x8007000Eu;
+    }
+    HRESULT WINAPI accSelect(LONG, SlVar) override { return 1; }
+    HRESULT WINAPI accLocation(LONG *px, LONG *py, LONG *pcx, LONG *pcy, SlVar v) override
+    {
+        if (!px || !py || !pcx || !pcy ||
+            !tt_mem_writable(px, sizeof *px) || !tt_mem_writable(py, sizeof *py) ||
+            !tt_mem_writable(pcx, sizeof *pcx) || !tt_mem_writable(pcy, sizeof *pcy))
+            return (HRESULT)0x80004003u;
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id < 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u;
+        if (id == 0) {
+            RECT r = {};
+            window_rect(hwnd_, &r);
+            *px = r.left; *py = r.top; *pcx = r.right - r.left; *pcy = r.bottom - r.top;
+            return 0;
+        }
+        const auto &rs = s->links[(size_t)(id - 1)].rects;
+        if (rs.empty()) relayout(s);
+        RECT u = {};
+        for (size_t k = 0; k < rs.size(); k++) {
+            if (k == 0) u = rs[k];
+            else {
+                if (rs[k].left < u.left) u.left = rs[k].left;
+                if (rs[k].top < u.top) u.top = rs[k].top;
+                if (rs[k].right > u.right) u.right = rs[k].right;
+                if (rs[k].bottom > u.bottom) u.bottom = rs[k].bottom;
+            }
+        }
+        POINT pt = { u.left, u.top };
+        client_to_screen(hwnd_, &pt);
+        *px = pt.x; *py = pt.y; *pcx = u.right - u.left; *pcy = u.bottom - u.top;
+        return 0;
+    }
+    HRESULT WINAPI accNavigate(LONG, SlVar, SlVar *out) override { if (out && tt_mem_writable(out, sizeof *out)) memset(out, 0, sizeof *out); return 1; }
+    HRESULT WINAPI accHitTest(LONG, LONG, SlVar *out) override { if (out && tt_mem_writable(out, sizeof *out)) memset(out, 0, sizeof *out); return 1; }
+    HRESULT WINAPI accDoDefaultAction(SlVar v) override
+    {
+        LONG id = 0;
+        syslink *s = ctl();
+        if (!child_id(v, &id) || !s || id <= 0 || id > (LONG)s->links.size()) return (HRESULT)0x80070057u /* E_INVALIDARG */;
+        send_notify(s, (int)(id - 1), NM_CLICK);
+        return 0;
+    }
+    HRESULT WINAPI put_accName(SlVar, WCHAR *) override { return (HRESULT)0x80004001u; }
+    HRESULT WINAPI put_accValue(SlVar, WCHAR *) override { return (HRESULT)0x80004001u; }
+    HRESULT WINAPI GetWindow(HWND *phwnd) override
+    {
+        if (!phwnd || !tt_mem_writable(phwnd, sizeof *phwnd)) return (HRESULT)0x80004003u;
+        *phwnd = hwnd_;
+        return 0;
+    }
+    HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return (HRESULT)0x80004001u; }
+};
+
+}   // namespace tt_syslink_acc
+
+static LRESULT tt_syslink_get_object(HWND h, WPARAM wp)
+{
+    UI("oleacc", LresultFromObject, LRESULT (WINAPI *)(const GUID *, WPARAM, tt::IUnknown *));
+    if (!LresultFromObject_) return 0;
+    auto *acc = new (std::nothrow) tt_syslink_acc::SysLinkAccessible(h);
+    if (!acc) return 0;
+    LRESULT lr = LresultFromObject_(&tt_syslink_acc::IID_IAccessible_sl, wp, static_cast<tt_syslink_acc::IAccessible_sl *>(acc));
+    acc->Release();
+    return lr;
+}
 
 WNDPROC tt_syslink_proc(void) { return (WNDPROC)syslink_proc; }
 TT_IMAGE_PROCS("comctl32", wndproc_syslink, (void *)syslink_proc)

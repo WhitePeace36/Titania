@@ -5463,3 +5463,27 @@ src/gdiplus_metafile.cpp  ^wave_1332_gdi_gdiplus_closure\b
 src/gdiplus_path.cpp      ^wave_1332_gdi_gdiplus_closure\b
 src/gdiplus_region.cpp    ^wave_1332_gdi_gdiplus_closure\b
 src/gdiplus_text.cpp      ^wave_1332_gdi_gdiplus_closure\b
+
+# wave_1334: Win11 10.0.26100 quartz (via user32), user32 stragglers, and comctl32 closure
+tests/wave_1334_comctl32_quartz_user32_closure.c ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32.cpp            ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_display.cpp    ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_events.cpp     ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_geom.cpp       ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_internal.h     ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_window.cpp     ^wave_1334_comctl32_quartz_user32_closure\b
+src/user32_xlate.cpp      ^wave_1334_comctl32_quartz_user32_closure\b
+src/scrollbar.cpp         ^wave_1334_comctl32_quartz_user32_closure\b
+src/menu.cpp              ^wave_1334_comctl32_quartz_user32_closure\b
+src/controls.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+src/dialog.cpp            ^wave_1334_comctl32_quartz_user32_closure\b
+src/stdctrls.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+src/comctl32.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+src/listview.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+src/monthcal.cpp          ^wave_1334_comctl32_quartz_user32_closure\b
+src/propsheet.cpp         ^wave_1334_comctl32_quartz_user32_closure\b
+src/statusbar.cpp         ^wave_1334_comctl32_quartz_user32_closure\b
+src/syslink.cpp           ^wave_1334_comctl32_quartz_user32_closure\b
+src/tab.cpp               ^wave_1334_comctl32_quartz_user32_closure\b
+src/toolbar.cpp           ^wave_1334_comctl32_quartz_user32_closure\b
+src/tooltips.cpp          ^wave_1334_comctl32_quartz_user32_closure\b

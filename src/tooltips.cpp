@@ -350,7 +350,8 @@ bool query_unicode(HWND h)
 LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
 {
     if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
-    if (!ansi && ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
+    size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
+    if (!ansi && ti->cbSize > max_sz) return FALSE;
     /* Windows copies cbSize bytes over the new slot (Win11 26100: cbSize 12 leaves uId, rect, ... as the slot had them)
      * and always takes lpszText. The A message thunks to a W struct first: every V1 field, lParam from V2 on. */
     tool x = t->has_ghost ? t->ghost : tool();
@@ -426,7 +427,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->v6 = comctl_v6_active();
         DWORD orig_st = style_of(h);
         DWORD new_st = (orig_st & ~(0x40000000u /* WS_CHILD */ | 0x01000000u /* WS_MAXIMIZE */ | 0x00800000u /* WS_BORDER */ | 0x00400000u /* WS_DLGFRAME */))
-                     | 0x80000000u /* WS_POPUP */ | 0x04000000u /* WS_CLIPSIBLINGS */;
+                     | 0x80000000u /* WS_POPUP */ | 0x04000000u /* WS_CLIPSIBLINGS */
+                     | (!t->v6 && !(orig_st & TTS_BALLOON) ? 0x00800000u /* WS_BORDER */ : 0u);
         set_long(h, -16, (LONG)new_st);
         set_long(h, -20, (LONG)(exstyle_of(h) | 0x80 /* WS_EX_TOOLWINDOW */));
         set_delay(t, TTDT_AUTOMATIC, -1);
@@ -469,7 +471,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 5: case 0x0400 + 51: {   /* TTM_DELTOOLA/W */
         const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
         if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
-        if (m == 0x0400 + 51 && ti->cbSize > sizeof(TTTOOLINFO_)) return 0;
+        size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
+        if (m == 0x0400 + 51 && ti->cbSize > max_sz) return 0;
         del_tool(t, find_info(t, ti));
         return 0;
     }
@@ -484,9 +487,12 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 53: {   /* TTM_GETTOOLINFOA/W */
         TTTOOLINFO_ *ti = (TTTOOLINFO_ *)lp;
         if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE) || ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
+        size_t max_sz = t->v6 ? sizeof(TTTOOLINFO_) : TTTOOLINFO_V2_SIZE;
+        if (!ansi && ti->cbSize > max_sz) return FALSE;
         int i = find_info(t, ti);
         if (i < 0) return FALSE;
         if (ti->cbSize >= TTTOOLINFO_V1_SIZE) fill_info(t, i, ti, ansi, true);   /* a short one: TRUE, nothing filled (Win11) */
+        if (ansi && ti->cbSize > max_sz) return FALSE;   /* v5 TTM_GETTOOLINFOA with V3 cbSize fills fields and returns FALSE (Win11) */
         return TRUE;
     }
     case 0x0400 + 9: ansi = true; [[fallthrough]];
@@ -593,13 +599,14 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 31: {   /* TTM_ADJUSTRECT: TRUE text -> window rectangle */
         RECT *r = (RECT *)lp;
-        if (!r) return FALSE;
+        if (!r || !tt_mem_writable(r, sizeof *r)) return FALSE;
         int dx = PAD_X + metric(5), dy = PAD_Y + metric(6);
         if (style_of(h) & TTS_BALLOON) { dx += 8; dy += 8; }
-        if (!t->v6) {   /* v6 leaves TTM_SETMARGIN out (only v5 adds it) */
+        if (!t->v6) {   /* v6 leaves TTM_SETMARGIN and title out (only v5 adjusts for them) */
             const RECT &mg = t->margin;
             if (wp) { r->left -= mg.left; r->right += mg.right; r->top -= mg.top; r->bottom += mg.bottom; }
             else { r->left += mg.left; r->right -= mg.right; r->top += mg.top; r->bottom -= mg.bottom; }
+            if (!t->title.empty()) { dx += 6; dy += 16; }
         }
         if (wp) { r->left -= dx; r->right += dx; r->top -= dy; r->bottom += dy; }
         else { r->left += dx; r->right -= dx; r->top += dy; r->bottom -= dy; }

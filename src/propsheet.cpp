@@ -310,6 +310,10 @@ HWND create_page_window(sheet *s, int i)
         return nullptr;
     }
     s->pages[(size_t)k].hwnd = h;
+    if (comctl_v6_active() && !s->wizard) {
+        UI("uxtheme", EnableThemeDialogTexture, LONG (WINAPI *)(HWND, DWORD));
+        if (EnableThemeDialogTexture_) EnableThemeDialogTexture_(h, 6 /* ETDT_ENABLETAB */);
+    }
     RECT r = s->page_rect;
     if (s->wizard97 && (pg->p()->dwFlags & PSP_HIDEHEADER)) r.top = 0;
     set_window_pos(h, (HWND)1 /* HWND_BOTTOM */, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0010 /* SWP_NOACTIVATE */);
@@ -631,8 +635,10 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
             s->header_font = CreateFontW_(-11, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, (const WCHAR *)u"MS Shell Dlg");
         }
         for (size_t i = 0; i < s->pages.size(); i++) add_tab(s, (int)i);
-        layout(s);
         set_text(h, s->caption);
+        if (!s->dead && (s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
+        if (s->dead) return FALSE;
+        layout(s);
         for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg->p()->dwFlags & PSP_PREMATURE) create_page_window(s, (int)i);
         enable(item(h, IDC_APPLY_BUTTON), false);
         if (s->wizard) wizard_buttons(s, PSWIZB_BACK | PSWIZB_NEXT);
@@ -649,7 +655,6 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
             s->ended = true;
             s->result = 0;
         }
-        if (!s->dead && (s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
         return FALSE;
     }
     case 0x000F: { if (!s || !s->wizard97) return FALSE; painter p(h); if (p.dc) paint_header(s, p.dc); return TRUE; }
@@ -798,8 +803,8 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
                 return result(TRUE);
             }
         }
-        BOOL r = msg && s->active >= 0 && s->pages[(size_t)s->active].hwnd && IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
-        if (!r && msg) r = IsDialogMessageW_(h, msg);
+        BOOL r = msg && IsDialogMessageW_(h, msg);
+        if (!r && msg && s->active >= 0 && s->pages[(size_t)s->active].hwnd) r = IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
         return result(r);
     }
     case 0x0400 + 118: return result(s->active_valid && s->active >= 0 ? (LRESULT)s->pages[(size_t)s->active].hwnd : 0);   /* PSM_GETCURRENTPAGEHWND */
@@ -934,13 +939,21 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         t.control(0x00010000, IDC_APPLY_BUTTON, nullptr, 0x0080, u"&Apply");
         t.control(0x00010000, IDHELP_, nullptr, 0x0080, u"Help");
     }
-    if ((s->flags & PSH_USECALLBACK) && hdr->pfnCallback) ((sheet_cb_t)hdr->pfnCallback)(nullptr, PSCB_PRECREATE, (LPARAM)t.w.data());
+    UI("kernel32", GetProcessHeap, HANDLE (WINAPI *)(void));
+    UI("kernel32", HeapAlloc, void *(WINAPI *)(HANDLE, DWORD, SIZE_T));
+    UI("kernel32", HeapFree, BOOL (WINAPI *)(HANDLE, DWORD, void *));
+    HANDLE heap = GetProcessHeap_ ? GetProcessHeap_() : nullptr;
+    size_t tmpl_bytes = t.w.size() * sizeof(WORD);
+    void *tmpl_buf = (heap && HeapAlloc_) ? HeapAlloc_(heap, 0x8 /* HEAP_ZERO_MEMORY */, std::max<size_t>(tmpl_bytes * 2, 1024)) : nullptr;
+    const void *tmpl_ptr = tmpl_buf ? (memcpy(tmpl_buf, t.w.data(), tmpl_bytes), tmpl_buf) : (const void *)t.w.data();
+    if ((s->flags & PSH_USECALLBACK) && hdr->pfnCallback) ((sheet_cb_t)hdr->pfnCallback)(nullptr, PSCB_PRECREATE, (LPARAM)tmpl_ptr);
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     HWND owner = (!s->modeless && s->parent && s->parent != GetDesktopWindow_() && enabled(s->parent)) ? s->parent : nullptr;
     if (owner) enable(owner, false);
     UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
     s->busy++;   /* destroyed during its creation, the sheet is freed here, not in WM_NCDESTROY */
-    HWND h = CreateDialogIndirectParamW_(hdr->hInstance, t.w.data(), s->parent, sheet_proc, (LPARAM)s);
+    HWND h = CreateDialogIndirectParamW_(hdr->hInstance, tmpl_ptr, s->parent, sheet_proc, (LPARAM)s);
+    if (tmpl_buf && heap && HeapFree_) HeapFree_(heap, 0, tmpl_buf);
     s->busy--;
     if (!h || s->dead) {
         if (owner) enable(owner, true);

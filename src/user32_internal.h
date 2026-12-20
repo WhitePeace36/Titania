@@ -460,6 +460,7 @@ WINAPI LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsig
 #endif
 bool extra_ok(const tt_window *w, int idx, size_t size);   /* a program may touch these window extra bytes */
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
+void activate_change(tt_window *nw, bool click_active = false);
 WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
 void placement_forget(HWND h);
 void placement_on_show(tt_window *w, bool was_min, bool was_max);

@@ -688,6 +688,7 @@ static tt_class *class_alloc(const WCHAR *name)
     c->atom = atom; c->serial = ++class_serial;
     return c;
 }
+static std::unordered_map<ATOM, std::u16string> leaked_class_atoms;   /* versioned classes leak their base atom name (Win11: user32:class:1920), win_lock */
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out)
 {
     if (!atom || !buf || !cap) return FALSE;
@@ -701,6 +702,16 @@ extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, siz
             pthread_mutex_unlock(&win_lock);
             return TRUE;
         }
+    }
+    auto it = leaked_class_atoms.find(atom);
+    if (it != leaked_class_atoms.end()) {
+        size_t n = it->second.size();
+        if (n >= cap) n = cap - 1;
+        if (n) memcpy(buf, it->second.data(), n * sizeof(WCHAR));
+        buf[n] = 0;
+        if (len_out) *len_out = n;
+        pthread_mutex_unlock(&win_lock);
+        return TRUE;
     }
     pthread_mutex_unlock(&win_lock);
     return FALSE;
@@ -731,9 +742,51 @@ static void destroy_small_icon(HICON sm)
     static void *di_slot;
     if (auto di = (di_t)tt_cached_builtin(&di_slot, "user32", "DestroyIcon")) { DWORD err = tt_get_last_error(); di(sm); tt_set_last_error(err); }
 }
+/* Populate ntdll's NtUserPfn A/W tables once with user32's built-in class procedures (user32:class:950,952). */
+static void init_ntuser_pfn_body(void)
+{
+    typedef NTSTATUS (WINAPI *ret_t)(const void **, const void **, const void **);
+    typedef NTSTATUS (WINAPI *rst_t)(void);
+    typedef NTSTATUS (WINAPI *ini_t)(const void *, ULONG, const void *, ULONG, const void *, ULONG);
+    auto pRet = (ret_t)tt_builtin_lookup("ntdll", "RtlRetrieveNtUserPfn");
+    auto pRst = (rst_t)tt_builtin_lookup("ntdll", "RtlResetNtUserPfn");
+    auto pIni = (ini_t)tt_builtin_lookup("ntdll", "RtlInitializeNtUserPfn");
+    if (!pRet || !pRst || !pIni) return;
+    const void *curA = nullptr, *curW = nullptr, *curWkr = nullptr;
+    if (pRet(&curA, &curW, &curWkr) != 0 || !curA || *(const uint64_t *)curA != 0) return;
+    static const char16_t *const names[16] = {
+        u"ScrollBar", u"Message", u"#32768", u"#32769", nullptr /* DefWindowProc */,
+        u"#32772", nullptr, u"Button", u"ComboBox", u"ComboLBox", u"#32770",
+        u"Edit", u"ListBox", u"MDIClient", u"Static", u"IME",
+    };
+    uint64_t a[24] = {}, w[24] = {}, wkr[24] = {};
+    for (int i = 0; i < 16; i++) {
+        if (i == 6) continue;
+        int ex = 0, kind = -1; UINT st = 0;
+        WNDPROC p = names[i] ? tt_system_class_proc((const WCHAR *)names[i], &ex, &st, &kind) : nullptr;
+        if (p) {
+            bool dual = (kind < 0);
+            a[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, false) : p);
+            w[i] = (uint64_t)(uintptr_t)proc_out(dual ? dual_proc(p, true) : p);
+        } else {
+            a[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
+            w[i] = (uint64_t)(uintptr_t)pe_defproc(PE_DEFWND_W, tt_DefWindowProcW);
+        }
+    }
+    DWORD saved_err = tt_get_last_error();
+    pRst();
+    pIni(a, (ULONG)sizeof a, w, (ULONG)sizeof w, wkr, (ULONG)sizeof wkr);
+    tt_set_last_error(saved_err);
+}
+static void init_ntuser_pfn_once(void)
+{
+    static pthread_once_t pfn_once = PTHREAD_ONCE_INIT;
+    pthread_once(&pfn_once, init_ntuser_pfn_body);
+}
 /* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
 ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
 {
+    init_ntuser_pfn_once();
     /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
      * the class's (review 99 M3: the handle was stored and the first message called it) */
     WNDPROC proc = wc->lpfnWndProc; bool kind = unicode;
@@ -780,8 +833,15 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
     else if (!(c = class_alloc(base))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
-    if (!wc_eq_ci(ver, base)) class_ver_names[c] = (const char16_t *)ver;
-    else class_ver_names.erase(c);
+    if (!wc_eq_ci(ver, base)) {
+        class_ver_names[c] = (const char16_t *)ver;
+        for (tt_class *o = classes; o; o = o->next) {
+            if (o->atom == c->atom && class_ver_names.find(o) == class_ver_names.end()) {
+                leaked_class_atoms[c->atom] = (const char16_t *)c->name;
+                break;
+            }
+        }
+    } else class_ver_names.erase(c);
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
@@ -1050,7 +1110,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
     case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
     case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
     case -32: return c->atom;                    /* GCW_ATOM */
-    case -8: return unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a;   /* GCLP_MENUNAME */
+    case -8: { ULONG_PTR mn = unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a; return (mn >> 16) ? mn : 0; }   /* GCLP_MENUNAME: Win10 1803+/Win11 returns NULL for MAKEINTRESOURCE */
     default:
         /* Win11 win32k!_GetClassLongPtr indexes the internal CLS header for every offset in [-34, -1]
          * without setting ERROR_INVALID_INDEX; -27 reads a zero slot, other unaligned/internal slots are non-zero. */
@@ -1110,6 +1170,7 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
         if ((size_t)size < sizeof(ULONG_PTR) && (ULONG_PTR)v >> 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         if (!class_set_menu(c, (const void *)v, unicode)) return 0;
         break;
+    case -32: tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;   /* GCW_ATOM: SetClassLongPtr sets ERROR_INVALID_PARAMETER on Win11 */
     default: tt_set_last_error(1413); return 0;   /* GCL_CBWNDEXTRA etc. cannot be set */
     }
     return o;

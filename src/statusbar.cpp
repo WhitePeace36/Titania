@@ -46,7 +46,7 @@ struct statusbar {
 struct NMMOUSE_ { NMHDR_ hdr; DWORD_PTR dwItemSpec, dwItemData; POINT pt; LPARAM dwHitInfo; };
 struct NMTOOLTIPSCREATED_ { NMHDR_ hdr; HWND hwndToolTips; };
 struct DRAWITEMSTRUCT_ { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; };
-struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; void *lpReserved; };
+struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; };
 
 int compute_height(statusbar *s)
 {

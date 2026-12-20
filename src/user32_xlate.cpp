@@ -264,10 +264,13 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool for
      * about it expects a module. Deliberately not Windows to the letter: there most system classes have two
      * addresses (an A and a W procedure, each run as is), and a W-made EDIT read with the A API gives a 0xFFFFxxxx
      * handle. CallWindowProcA/W translate for the one address by the window's kind (runtime_takes_unicode). */
+    if (!p) return p;
+    if (is_builtin_proc((const void *)p, tt_defdlgproc_a) || is_builtin_proc((const void *)p, tt_defdlgproc_w))
+        return want_unicode ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w) : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
     WNDPROC out = proc_out(p);
     /* SetWindowSubclass's master proc and comctl32 v6 Unicode classes are always Unicode: A callers
      * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw image thunk, matching Windows. */
-    if (!p || unicode == want_unicode || (!force_handle && out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
+    if (unicode == want_unicode || (!force_handle && out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
     pthread_mutex_lock(&proc_lock);
     int i = 0;
     while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;

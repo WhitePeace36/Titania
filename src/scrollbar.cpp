@@ -284,7 +284,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
                 else if (bar != SB_CTL && (action & 1)) action = 2;
             } else if (si->fMask != SIF_PAGE) {
                 new_flags = 0;
-                if (bar != SB_CTL && (fresh || (action & 1))) action |= 4;
+                if (bar != SB_CTL && (fresh || (action & 1) || !(w->style & (bar == SB_VERT ? WS_VSCROLL_ : WS_HSCROLL_)))) action |= 4;
             }
             if (ctl_arrows && s->flags != new_flags) { s->flags = new_flags; action |= 1; }
         }
@@ -807,7 +807,36 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
 }
 static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip)
 {
-    return tt_ScrollWindowEx(h, dx, dy, r, clip, nullptr, nullptr, 0x2 | 0x4 | (r ? 0 : 0x1)) != 0;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    RECT rb, cb;
+    const RECT *rp = r, *cp = clip;
+    if (w->cls && (w->cls->style & (0x20u /* CS_OWNDC */ | 0x40u /* CS_CLASSDC */))) {
+        UI("user32", GetDC, HDC (WINAPI *)(HWND));
+        UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+        UI("gdi32", LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+        if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) {
+            if (LPtoDP_) {
+                POINT pts[2] = { { 0, 0 }, { dx, dy } };
+                LPtoDP_(dc, pts, 2);
+                dx = pts[1].x - pts[0].x; dy = pts[1].y - pts[0].y;
+                if (r && tt_mem_readable(r, sizeof *r)) {
+                    rb = *r; LPtoDP_(dc, (POINT *)&rb, 2);
+                    if (rb.left > rb.right) std::swap(rb.left, rb.right);
+                    if (rb.top > rb.bottom) std::swap(rb.top, rb.bottom);
+                    rp = &rb;
+                }
+                if (clip && tt_mem_readable(clip, sizeof *clip)) {
+                    cb = *clip; LPtoDP_(dc, (POINT *)&cb, 2);
+                    if (cb.left > cb.right) std::swap(cb.left, cb.right);
+                    if (cb.top > cb.bottom) std::swap(cb.top, cb.bottom);
+                    cp = &cb;
+                }
+            }
+            if (ReleaseDC_) ReleaseDC_(h, dc);
+        }
+    }
+    return tt_ScrollWindowEx(h, dx, dy, rp, cp, nullptr, nullptr, 0x2 | 0x4 | (r ? 0 : 0x1)) != 0;
 }
 
 /* ------------------------------------------------------------------ SCROLLBAR control */
@@ -834,7 +863,8 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE);
         return 0;
     }
-    case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
+    case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness; also tag real class for subclasses skipping WM_NCCREATE (user32:class:2693) */
+        if (!comctl_v6_active()) tt_set_real_class(h, "ScrollBar");
         CREATESTRUCTW_ cs = {};
         if (!read_createstruct(lp, &cs)) return 0;
         UI("user32", MoveWindow, BOOL (WINAPI *)(HWND, int, int, int, int, BOOL));

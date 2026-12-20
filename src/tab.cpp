@@ -44,7 +44,7 @@ struct TCHITTESTINFO_ { POINT pt; UINT flags; };
 struct NMTCKEYDOWN_ { NMHDR_ hdr; WORD wVKey; UINT flags; };
 #pragma pack(pop)
 struct DRAWITEMSTRUCT_ { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; };
-struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; void *lpReserved; };
+struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; };
 
 struct item {
     std::u16string text; bool has_text = false;

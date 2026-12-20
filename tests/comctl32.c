@@ -438,6 +438,7 @@ static void test_listview_groups(void)
 {
     HWND lv = make_lv(LVS_REPORT | LVS_SHOWSELALWAYS);
     CHECK(lv != NULL);
+    MoveWindow(lv, 0, 0, 300, 260, FALSE);
     LVCOLUMNW col = { LVCF_TEXT | LVCF_WIDTH }; col.pszText = L"Name"; col.cx = 150;
     CHECK(ListView_InsertColumn(lv, 0, &col) == 0);
     /* enable, disable, query: 1 changed, 0 unchanged, -1 for virtual lists */
@@ -1562,28 +1563,28 @@ static void test_tooltips(void)
     /* the control makes itself a popup tool window (comctl32 v6 strips WS_BORDER) */
     CHECK((GetWindowLongW(tt, GWL_STYLE) & (WS_POPUP | WS_CLIPSIBLINGS)) == (WS_POPUP | WS_CLIPSIBLINGS) && (GetWindowLongW(tt, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
     CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 0);
-    /* TTM_ADDTOOL: a rectangle, a callback tool, an ANSI tool; a short cbSize fails */
-    TTTOOLINFOW ti = { sizeof ti };
+    /* TTM_ADDTOOL: a rectangle, a callback tool, an ANSI tool; v5 caps cbSize at V2_SIZE */
+    TTTOOLINFOW ti = { TTTOOLINFOW_V2_SIZE };
     ti.uFlags = 0; ti.hwnd = ccparent; ti.uId = 1; SetRect(&ti.rect, 10, 10, 60, 40); ti.lpszText = L"first tool"; ti.lParam = 77;
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
     TTTOOLINFOW bad = ti; bad.cbSize = sizeof bad + 8;
-    CHECK(!SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&bad));   /* failure: cbSize > sizeof(TTTOOLINFOW) */
+    CHECK(!SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&bad));   /* failure: cbSize > max */
     ti.uId = 2; SetRect(&ti.rect, 100, 10, 160, 40); ti.lpszText = LPSTR_TEXTCALLBACKW;
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
-    TTTOOLINFOA ta = { sizeof ta };
+    TTTOOLINFOA ta = { TTTOOLINFOA_V2_SIZE };
     ta.hwnd = ccparent; ta.uId = 3; SetRect(&ta.rect, 200, 10, 260, 40); ta.lpszText = "ansi tool";
     CHECK(SendMessageA(tt, TTM_ADDTOOLA, 0, (LPARAM)&ta));
     CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 3);
     /* TTM_GETTOOLINFO / TTM_GETTEXT in both character sets */
     WCHAR buf[80]; char abuf[80];
-    TTTOOLINFOW q = { sizeof q }; q.hwnd = ccparent; q.uId = 1; q.lpszText = buf;
+    TTTOOLINFOW q = { TTTOOLINFOW_V2_SIZE }; q.hwnd = ccparent; q.uId = 1; q.lpszText = buf;
     CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q) && !wcscmp(buf, L"first tool") && q.rect.right == 60 && q.lParam == 77);
     q.uId = 9;
     CHECK(!SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q));   /* failure: no such tool */
     q.uId = 3; buf[0] = 0;
     SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
     CHECK(!wcscmp(buf, L"ansi tool"));
-    TTTOOLINFOA qa = { sizeof qa }; qa.hwnd = ccparent; qa.uId = 1; qa.lpszText = abuf;
+    TTTOOLINFOA qa = { TTTOOLINFOA_V2_SIZE }; qa.hwnd = ccparent; qa.uId = 1; qa.lpszText = abuf;
     SendMessageA(tt, TTM_GETTEXTA, 80, (LPARAM)&qa);
     CHECK(!strcmp(abuf, "first tool"));
     /* the callback asks the tool window (TTN_GETDISPINFOW: the parent is Unicode) */
@@ -1601,17 +1602,17 @@ static void test_tooltips(void)
     SendMessageW(tt, TTM_GETTEXTW, 80, (LPARAM)&q);
     CHECK(!wcscmp(buf, L"from callback") && count_cc(WM_NOTIFY, TTN_GETDISPINFOW) == 0);
     /* TTM_UPDATETIPTEXT, TTM_NEWTOOLRECT, TTM_ENUMTOOLS */
-    TTTOOLINFOW u = { sizeof u }; u.hwnd = ccparent; u.uId = 1; u.lpszText = L"renamed";
+    TTTOOLINFOW u = { TTTOOLINFOW_V2_SIZE }; u.hwnd = ccparent; u.uId = 1; u.lpszText = L"renamed";
     SendMessageW(tt, TTM_UPDATETIPTEXTW, 0, (LPARAM)&u);
     SetRect(&u.rect, 10, 10, 80, 40);
     SendMessageW(tt, TTM_NEWTOOLRECTW, 0, (LPARAM)&u);
     q.uId = 1; q.lpszText = buf;
     CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&q) && !wcscmp(buf, L"renamed") && q.rect.right == 80);
-    TTTOOLINFOW e = { sizeof e }; e.lpszText = buf;
+    TTTOOLINFOW e = { TTTOOLINFOW_V2_SIZE }; e.lpszText = buf;
     CHECK(SendMessageW(tt, TTM_ENUMTOOLSW, 2, (LPARAM)&e) && e.uId == 3);
     CHECK(!SendMessageW(tt, TTM_ENUMTOOLSW, 3, (LPARAM)&e));   /* failure: past the end */
     /* TTM_HITTEST in client coordinates of the window */
-    TTHITTESTINFOW hi = { ccparent, { 120, 20 } }; hi.ti.cbSize = sizeof hi.ti;
+    TTHITTESTINFOW hi = { ccparent, { 120, 20 } }; hi.ti.cbSize = TTTOOLINFOW_V2_SIZE;
     CHECK(SendMessageW(tt, TTM_HITTESTW, 0, (LPARAM)&hi) && hi.ti.uId == 2);
     hi.pt.x = 90;
     CHECK(!SendMessageW(tt, TTM_HITTESTW, 0, (LPARAM)&hi));
@@ -1650,7 +1651,7 @@ static void test_tooltips(void)
     CHECK(!IsWindowVisible(tt));
     CHECK(pump_until_visible(tt, 2000));   /* the initial delay is 10 ms; the automatic pop is 3 s away */
     CHECK(IsWindowVisible(tt) && count_cc(WM_NOTIFY, TTN_SHOW) == 1);
-    TTTOOLINFOW cur = { sizeof cur }; cur.lpszText = buf;
+    TTTOOLINFOW cur = { TTTOOLINFOW_V2_SIZE }; cur.lpszText = buf;
     CHECK(SendMessageW(tt, TTM_GETCURRENTTOOLW, 0, (LPARAM)&cur) && cur.uId == 1);
     RECT wr; GetWindowRect(tt, &wr);
     CHECK(wr.right - wr.left == LOWORD(b2) && wr.bottom - wr.top == HIWORD(b2));
@@ -1666,7 +1667,7 @@ static void test_tooltips(void)
     CHECK(!IsWindowVisible(tt));
     SendMessageW(tt, TTM_ACTIVATE, TRUE, 0);
     /* tracking: shown at once at the tracking position, TTN_SHOW may place it itself */
-    TTTOOLINFOW tr = { sizeof tr }; tr.uFlags = TTF_TRACK | TTF_ABSOLUTE; tr.hwnd = ccparent; tr.uId = 4; tr.lpszText = L"tracking";
+    TTTOOLINFOW tr = { TTTOOLINFOW_V2_SIZE }; tr.uFlags = TTF_TRACK | TTF_ABSOLUTE; tr.hwnd = ccparent; tr.uId = 4; tr.lpszText = L"tracking";
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&tr));
     SendMessageW(tt, TTM_TRACKPOSITION, 0, MAKELPARAM(tip_org.x + 40, tip_org.y + 50));
     SendMessageW(tt, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tr);
@@ -1691,14 +1692,14 @@ static void test_tooltips(void)
     SendMessageW(tt, TTM_GETTITLE, 0, (LPARAM)&gt);
     CHECK(gt.uTitleBitmap == TTI_INFO && !wcscmp(tbuf, L"Title"));
     /* TTM_DELTOOL */
-    TTTOOLINFOW d = { sizeof d }; d.hwnd = ccparent; d.uId = 2;
+    TTTOOLINFOW d = { TTTOOLINFOW_V2_SIZE }; d.hwnd = ccparent; d.uId = 2;
     SendMessageW(tt, TTM_DELTOOLW, 0, (LPARAM)&d);
     CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 3);
     d.uId = 2; d.lpszText = buf;
     CHECK(!SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&d));
     /* TTF_SUBCLASS | TTF_IDISHWND: the tooltip watches the window's own mouse messages */
     HWND btn = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD | WS_VISIBLE, 300, 100, 50, 20, ccparent, NULL, NULL, NULL);
-    TTTOOLINFOW sw = { sizeof sw }; sw.uFlags = TTF_IDISHWND | TTF_SUBCLASS; sw.hwnd = ccparent; sw.uId = (UINT_PTR)btn; sw.lpszText = L"button tip";
+    TTTOOLINFOW sw = { TTTOOLINFOW_V2_SIZE }; sw.uFlags = TTF_IDISHWND | TTF_SUBCLASS; sw.hwnd = ccparent; sw.uId = (UINT_PTR)btn; sw.lpszText = L"button tip";
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&sw));
     SendMessageW(btn, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
     CHECK(pump_until_visible(tt, 2000));
@@ -1745,9 +1746,9 @@ static void test_imagelist_more(void)
     CHECK(ImageList_SetBkColor(il, RGB(255, 255, 0)) == CLR_NONE && ImageList_GetBkColor(il) == RGB(255, 255, 0));
     CHECK(ImageList_Draw(il, 0, dc, 16, 0, ILD_NORMAL));
     CHECK(dc_pixel(dc, 24, 8) == 0xFF0000 && dc_pixel(dc, 17, 1) == 0xFFFF00);
-    /* ILD_IMAGE ignores the mask */
+    /* ILD_IMAGE ignores the mask (AddMasked zeroes masked pixels in the image bitmap on Win11) */
     CHECK(ImageList_Draw(il, 0, dc, 0, 16, ILD_IMAGE));
-    CHECK(dc_pixel(dc, 1, 17) == 0xFF00FF);
+    CHECK(dc_pixel(dc, 1, 17) == 0x000000);
     CHECK(!ImageList_Draw(il, 2, dc, 0, 0, ILD_NORMAL));   /* failure: no such image */
     /* a list without ILC_MASK draws the key colour too */
     HIMAGELIST nm = ImageList_Create(16, 16, ILC_COLOR32, 2, 2);
@@ -1756,10 +1757,10 @@ static void test_imagelist_more(void)
     for (int i = 0; i < 32 * 32; i++) tbits[i] = 0x0000FF;
     ImageList_Draw(nm, 0, dc, 0, 0, ILD_TRANSPARENT);
     CHECK(dc_pixel(dc, 1, 1) == 0xFF00FF);
-    /* a 1-bpp mask strip: each image uses its own part of the mask (MaskBlt offsets) */
+    /* a 1-bpp mask strip: Win11 convention 0 = opaque (image 0), 1 = transparent (image 1) */
     HIMAGELIST ml = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
-    BYTE mbits[16 * 4] = { 0 };   /* 32x16, word-aligned rows: image 0 fully opaque (1 = keep the image), image 1 transparent */
-    for (int y = 0; y < 16; y++) { mbits[y * 4] = 0xFF; mbits[y * 4 + 1] = 0xFF; }
+    BYTE mbits[16 * 4] = { 0 };
+    for (int y = 0; y < 16; y++) { mbits[y * 4 + 2] = 0xFF; mbits[y * 4 + 3] = 0xFF; }
     HBITMAP mask = CreateBitmap(32, 16, 1, 1, mbits);
     CHECK(ImageList_Add(ml, strip, mask) == 0);
     DeleteObject(mask); DeleteObject(strip);
@@ -1772,7 +1773,7 @@ static void test_imagelist_more(void)
     il_rect_t pImageList_GetImageRect = (il_rect_t)GetProcAddress(GetModuleHandleW(L"comctl32.dll"), "ImageList_GetImageRect");   /* undocumented */
     il_flags_t pImageList_GetFlags = (il_flags_t)GetProcAddress(GetModuleHandleW(L"comctl32.dll"), "ImageList_GetFlags");
     CHECK(pImageList_GetImageRect && pImageList_GetFlags);
-    CHECK(pImageList_GetImageRect(il, 1, &r) && r.left == 16 && r.right == 32 && r.bottom == 16);
+    CHECK(pImageList_GetImageRect(il, 1, &r) && r.left == 0 && r.top == 16 && r.right == 16 && r.bottom == 32);
     CHECK(!pImageList_GetImageRect(il, 5, &r));
     CHECK(pImageList_GetFlags(il) == (ILC_COLOR32 | ILC_MASK));
     CHECK(ImageList_SetOverlayImage(il, 1, 1) && !ImageList_SetOverlayImage(il, 1, 16) && !ImageList_SetOverlayImage(il, 7, 2));
@@ -1983,7 +1984,7 @@ static void test_toolbar(void)
     CHECK(count_cc(WM_NOTIFY, NM_TOOLTIPSCREATED) == 0);
     HWND tips = (HWND)SendMessageW(tb, TB_GETTOOLTIPS, 0, 0);
     CHECK(tips != NULL && count_cc(WM_NOTIFY, NM_TOOLTIPSCREATED) == 1 && SendMessageW(tips, TTM_GETTOOLCOUNT, 0, 0) == 2);
-    TTTOOLINFOW ti = { sizeof ti }; ti.hwnd = tb; ti.uId = 101; ti.lpszText = buf; buf[0] = 0;
+    TTTOOLINFOW ti = { TTTOOLINFOW_V2_SIZE }; ti.hwnd = tb; ti.uId = 101; ti.lpszText = buf; buf[0] = 0;
     SendMessageW(tips, TTM_GETTEXTW, 64, (LPARAM)&ti);
     CHECK(!wcscmp(buf, L"info tip"));
     ti.uId = 102; buf[0] = 0;

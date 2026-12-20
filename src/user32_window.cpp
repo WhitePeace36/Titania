@@ -250,6 +250,20 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
+    /* Windows loads uxtheme.dll on first window creation when visual styles are active (user32:class:2367) */
+    {
+        static int uxtheme_init = 0;
+        if (parent != HWND_MESSAGE && !__atomic_load_n(&uxtheme_init, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&uxtheme_init, 1, __ATOMIC_ACQ_REL) == 0) {
+            typedef HMODULE (WINAPI *llw_t)(LPCWSTR);
+            static void *llw_s;
+            if (auto llw = (llw_t)tt_cached_builtin(&llw_s, "kernel32", "LoadLibraryW")) {
+                DWORD saved_err = tt_get_last_error();
+                llw((LPCWSTR)u"uxtheme.dll");
+                tt_set_last_error(saved_err);
+            }
+        }
+    }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
     /* a window that is no child takes a menu: a value that is none fails (Windows) */
     if (menu && !tt_is_child_style(style) && !::tt_menu_valid(menu)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return NULL; }
@@ -268,11 +282,17 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good.
      * ANSI resource-ordinal escape {0xFF, lo, hi} (used by Static SS_BITMAP/SS_ICON) maps to {0xFFFF, id, 0}. */
     WCHAR *text = nullptr;
+    const bool win_uni = cls_now.dual ? kind : cls_now.unicode;
     if (title) {
         bool static_res_ord = !unicode && !wcscmp_ci(cls_now.name, (const WCHAR *)u"static") &&
                               ((style & 0x1Fu) == 0x03u /* SS_ICON */ || (style & 0x1Fu) == 0x0Eu /* SS_BITMAP */);
-        if (unicode) text = wcs_dup((const WCHAR *)title);
-        else if (static_res_ord) {
+        if (unicode) {
+            if (!win_uni) {
+                char *a = tt_w2acp((const WCHAR *)title, -1);
+                text = a ? tt_acp2w(a, -1) : wcs_dup((const WCHAR *)title);
+                free(a);
+            } else text = wcs_dup((const WCHAR *)title);
+        } else if (static_res_ord) {
             if (WCHAR *ord = (WCHAR *)xl_ansi_ordinal(title, true)) text = ord;
             else text = tt_acp2w((const char *)title, -1);
         }
@@ -575,7 +595,7 @@ void tt_user32::upd_changed(tt_window *w)
         queue_ref ref(w->thread);
         struct tt_msgq *q = ref.q;
         __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
-        if (!was) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);   /* a window newly needs painting */
+        if (!was || w->visible) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);
     }
 }
 /* add a region (client coordinates, NULL: the whole client area) to the update region */
@@ -614,11 +634,8 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
     pixman_region32_init_rect(&win, -w->client.left, -w->client.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
     pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
     if (rgn) pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
-    pixman_region32_t nc; pixman_region32_init(&nc); pixman_region32_subtract(&nc, &win, &cl);
-    bool frame = pixman_region32_not_empty(&nc);
-    pixman_region32_fini(&nc);
     if (f & RDW_INVALIDATE_) {
-        if (frame && (f & RDW_FRAME_)) w->needs_ncpaint = true;
+        if (f & RDW_FRAME_) w->needs_ncpaint = true;
         if (f & RDW_INTERNALPAINT_) {
             w->internal_paint = true;
             if (f & RDW_ERASE_) w->erase_pending = true;
@@ -1258,7 +1275,37 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (!show && was && (tt_is_child(w))) redraw_parent_area(w, w->rect);   /* what it uncovers */
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ &&
                     cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ && !w->overlay && !w->wl_popup;   /* (those activate the next window) */
-    if (show && !was && !(tt_is_child(w)) && activate && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
+    if (show && !from_swp && !tt_is_child(w) && !w->message_only && (!was || (activate && !w->minimized))) {
+        set_zorder(w, (HWND)0 /* HWND_TOP */, false, nullptr);
+    }
+    if (!show && was && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+        tt_window *next_w = nullptr;
+        if (w->owner) {
+            tt_window *ow = tt_window_get(w->owner);
+            if (ow && ow != w && !__atomic_load_n(&ow->destroyed, __ATOMIC_ACQUIRE) && !ow->destroying &&
+                ow->visible && !ow->minimized && !ow->message_only && !tt_is_child(ow) &&
+                !(ow->style & WS_DISABLED) && !(ow->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */))
+                next_w = ow;
+        }
+        if (!next_w) {
+            tt_window *fallback = nullptr;
+            FOR_WINDOWS(c) {
+                if (c != w && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->destroying &&
+                    c->visible && !c->minimized && !c->message_only && !tt_is_child(c) &&
+                    !(c->style & WS_DISABLED) && !(c->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) &&
+                    !tt_imm_is_ime_window(c->hwnd)) {
+                    if (c->thread == w->thread) { next_w = c; break; }
+                    if (!fallback) fallback = c;
+                }
+            }
+            if (!next_w) next_w = fallback;
+        }
+        activate_change(next_w);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    }
+    bool want_act = show && !tt_is_child(w) && activate &&
+                    (!was || was_min || (!w->minimized && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h));
+    if (want_act && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
         HWND prev = active_hwnd;
         if (prev && prev != h) {
             if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {

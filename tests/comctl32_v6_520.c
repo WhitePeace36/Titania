@@ -101,8 +101,8 @@ static HBITMAP make_solid_dib(int w, int h, uint32_t bgra)
 
 static HBITMAP make_corner_mask_1bpp(int w, int h)
 {
-    /* 1-bpp mask (Titania/MaskBlt convention: 1 = opaque, 0 = transparent):
-     * top-left 4x4 black (transparent), rest white (opaque) */
+    /* 1-bpp ImageList mask (Win11 convention: 1/white = transparent, 0/black = opaque):
+     * top-left 4x4 white (transparent), rest black (opaque) */
     HBITMAP bm = CreateBitmap(w, h, 1, 1, NULL);
     HDC dc = CreateCompatibleDC(NULL);
     HGDIOBJ old = SelectObject(dc, bm);
@@ -110,8 +110,8 @@ static HBITMAP make_corner_mask_1bpp(int w, int h)
     HBRUSH wht = CreateSolidBrush(RGB(255, 255, 255));
     RECT full = { 0, 0, w, h };
     RECT hole = { 0, 0, 4, 4 };
-    FillRect(dc, &full, wht);
-    FillRect(dc, &hole, blk);
+    FillRect(dc, &full, blk);
+    FillRect(dc, &hole, wht);
     SelectObject(dc, old);
     DeleteObject(blk);
     DeleteObject(wht);

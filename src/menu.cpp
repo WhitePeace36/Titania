@@ -626,8 +626,8 @@ static bool set_info_prep(menu *owner, item *i, const MiiPrep &p)
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
     if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
-    if (i->type & MF_SEPARATOR_) {   /* a separator is grayed and disabled, never radio-checked or right-justified (Win11) */
-        i->type &= ~(0x200u /* MFT_RADIOCHECK */ | 0x4000u /* MFT_RIGHTJUSTIFY */);
+    if (i->type & MF_SEPARATOR_) {   /* a separator is grayed and disabled, never radio-checked (Win11 keeps MFT_RIGHTJUSTIFY/MF_HELP) */
+        i->type &= ~0x200u;   /* MFT_RADIOCHECK */
         i->state |= 3u;
     }
     owner->laid_out = false;
@@ -1456,6 +1456,7 @@ struct tracker {
     HWND uninit_wnd = nullptr;
     UINT flags = 0;                /* TPM_* */
     bool done = false, execute = false;
+    WPARAM exit_vk = 0;
     UINT cmd = 0; MenuRef cmd_menu; int cmd_pos = -1;
     RECT exclude = {};
 };
@@ -1680,12 +1681,12 @@ void select_bar(tracker *t, int idx, bool open, bool first)
     if (open_popup(t, sub, x, y, nullptr, idx) && first && !t->pops.empty())
         select_item(t, 0, first_selectable(sub.get(), -1, 1), false);
 }
-void execute(tracker *t, MenuRef m, int idx)
+void execute(tracker *t, MenuRef m, int idx, bool from_mouse = false)
 {
     item i;
     if (!copy_item(m.get(), idx, &i) || is_sep(i) || i.sub) return;
+    if (grayed(i)) { if (!from_mouse) t->done = true; return; }
     t->done = true;
-    if (grayed(i)) return;
     t->execute = true; t->cmd = i.id; t->cmd_menu = m; t->cmd_pos = idx;
 }
 /* where a screen point falls: (level, item) in a popup, (-1, item) on the bar, (-2, -1) nowhere */
@@ -1735,6 +1736,7 @@ void mouse(tracker *t, UINT msg, POINT pt)
         if (idx < 0) return;
         if (down && idx == t->bar_sel && !t->pops.empty()) { t->done = true; return; }   /* a second click closes */
         if (down || (move && idx != t->bar_sel && !t->pops.empty())) select_bar(t, idx, true, false);
+        else if (up) { item i; if (copy_item(t->bar.get(), idx, &i) && !i.sub) execute(t, t->bar, idx, true); }
         return;
     }
     if (lv < 0 || (size_t)lv >= t->pops.size()) return;
@@ -1749,7 +1751,7 @@ void mouse(tracker *t, UINT msg, POINT pt)
         if (!menu_aborted && (size_t)lv < t->pops.size() && copy_item(m.get(), idx, &i) && i.sub) open_sub(t, (size_t)lv, false);
         return;
     }
-    if (up && idx >= 0) execute(t, t->pops[lv].m, idx);
+    if (up && idx >= 0) execute(t, t->pops[lv].m, idx, true);
 }
 /* the mnemonic: the character after an unescaped '&' */
 WCHAR mnemonic(const item &i)
@@ -1770,8 +1772,8 @@ void key(tracker *t, WPARAM vk)
         close_from(t, t->pops.size() - 1);
         if (!t->pops.empty()) redraw_popup(t, t->pops.back());
         return;
-    case 0x12: case 0x79:   /* VK_MENU, VK_F10 */
-        t->done = true;
+    case 0x12: case 0x79:   /* VK_MENU, VK_F10: consume keyup before exiting so DefWindowProc does not re-open menu */
+        t->exit_vk = vk;
         return;
     case 0x26: case 0x28: case 0x24: case 0x23: {   /* VK_UP, VK_DOWN, VK_HOME, VK_END */
         if (t->pops.empty()) { if (t->bar && (vk == 0x28 || vk == 0x26)) select_bar(t, t->bar_sel, true, true); return; }
@@ -1895,11 +1897,15 @@ bool run(tracker *t)
             case 0x12: case 0x79: case 0x24: case 0x23: case 0x25: case 0x26: case 0x27: case 0x28: case 0x1B: case 0x0D: break;
             default: translate(&m);
             }
+            if (m.wParam != 0x12 && m.wParam != 0x79) t->exit_vk = 0;
             key(t, m.wParam);
             continue;
         }
         if (m.message == 0x0102 || m.message == 0x0106) { if (m.wParam != 0x1B && m.wParam != '\r') character(t, (WCHAR)m.wParam); continue; }
-        if (m.message == 0x0101 || m.message == 0x0105) continue;   /* key releases */
+        if (m.message == 0x0101 || m.message == 0x0105) {
+            if (t->exit_vk && m.wParam == t->exit_vk) t->done = true;
+            continue;   /* key releases */
+        }
         translate(&m);
         guarded_dispatch(&m);
         if (menu_aborted) break;
@@ -2175,11 +2181,13 @@ static bool item_screen_rect(HWND h, menu *m, int pos, RECT *r)
         return true;
     }
     if (!laid) {
+        if (!h) return false;   /* closed popup menu with NULL hwnd fails (GetMenuItemRect) */
         POINT pt = { 0, 0 };
-        if (h) { UI("user32", ClientToScreen, BOOL (WINAPI *)(HWND, POINT *)); if (ClientToScreen_) ClientToScreen_(h, &pt); }
+        UI("user32", ClientToScreen, BOOL (WINAPI *)(HWND, POINT *)); if (ClientToScreen_) ClientToScreen_(h, &pt);
         *r = { pt.x, pt.y, pt.x, pt.y };
         return true;
     }
+    if (!h) return false;   /* NULL hwnd only succeeds while the popup window is live */
     const RECT &i = it.rect;
     *r = { last_r.left + i.left, last_r.top + i.top,
            last_r.left + i.right, last_r.top + i.bottom };

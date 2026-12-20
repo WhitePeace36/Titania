@@ -955,6 +955,14 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
             if (HIWORD_(def) == DC_HASDEFID) {
                 id = LOWORD_(def);
                 b = dlg_item(dlg, (int)id);
+                if (!b) {
+                    std::vector<HWND> v;
+                    collect(dlg, v);
+                    for (HWND c : v) {
+                        tt_window *w = tt_window_get(c);
+                        if (w && LOWORD_(w->id) == id) { b = c; break; }
+                    }
+                }
             } else {
                 /* Non-dialog windows (DefWindowProc returns 0 for DM_GETDEFID): find BS_DEFPUSHBUTTON child */
                 std::vector<HWND> v;
@@ -969,7 +977,14 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
                 }
                 if (!b) b = dlg_item(dlg, IDOK);
             }
-            if (!b || enabled(b)) send(dlg, WM_COMMAND_, MAKELONG_(id, 0), (LPARAM)b);
+            if (!b || enabled(b)) {
+                HWND target = dlg;
+                if (b) {
+                    tt_window *bw = tt_window_get(b);
+                    if (bw && bw->parent && bw->parent != dlg) target = bw->parent;
+                }
+                send(target, WM_COMMAND_, MAKELONG_(id, 0), (LPARAM)b);
+            }
             return TRUE;
         }
         }

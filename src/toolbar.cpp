@@ -68,7 +68,7 @@ struct NMTBHOTITEM_ { NMHDR_ hdr; int idOld, idNew; DWORD dwFlags; };
 struct NMTBGETINFOTIP_ { NMHDR_ hdr; void *pszText; int cchTextMax, iItem; LPARAM lParam; };
 struct NMTTDISPINFOW_ { NMHDR_ hdr; void *lpszText; WCHAR szText[80]; HINSTANCE hinst; UINT uFlags; LPARAM lParam; };
 struct NMTTDISPINFOA_ { NMHDR_ hdr; void *lpszText; char szText[80]; HINSTANCE hinst; UINT uFlags; LPARAM lParam; };
-struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; void *lpReserved; };
+struct TTTOOLINFOW_ { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; };
 struct TBINSERTMARK_ { int iButton; DWORD dwFlags; };
 struct TBMETRICS_ { UINT cbSize; DWORD dwMask; int cxPad, cyPad, cxBarPad, cyBarPad, cxButtonSpacing, cyButtonSpacing; };
 struct NMCUSTOMDRAW_ { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; };

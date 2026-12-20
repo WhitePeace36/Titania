@@ -84,13 +84,15 @@ LRESULT hd_notify(header *d, UINT code_w, int item, int button, HDITEMW_ *it)
 void hd_fill(header *d, int i, HDITEMW_ *it, bool ansi)
 {
     const hd_item &x = d->items[i];
-    if (it->mask & HDI_WIDTH) it->cxy = x.cxy;
-    if (it->mask & HDI_FORMAT) it->fmt = x.fmt;
-    if (it->mask & HDI_LPARAM) it->lParam = x.lparam;
-    if (it->mask & HDI_BITMAP) it->hbm = x.hbm;
-    if (it->mask & HDI_IMAGE) it->iImage = x.image;
-    if (it->mask & HDI_ORDER) it->iOrder = x.order;
-    if (it->mask & HDI_TEXT) { if (x.cb) it->pszText = LPSTR_TEXTCALLBACK_; else text_out(x.text, it->pszText, it->cchTextMax, ansi); }
+    UINT mask = it->mask;
+    if (mask & ~0x3FFu) mask &= 0x1Fu;   /* Win11: unknown mask bits restrict to comctl32 4.0 fields (header.c:769) */
+    if (mask & HDI_WIDTH) it->cxy = x.cxy;
+    if (mask & HDI_FORMAT) it->fmt = x.fmt;
+    if (mask & HDI_LPARAM) it->lParam = x.lparam;
+    if (mask & HDI_BITMAP) it->hbm = x.hbm;
+    if (mask & HDI_IMAGE) it->iImage = x.image;
+    if (mask & HDI_ORDER) it->iOrder = x.order;
+    if (mask & HDI_TEXT) { if (x.cb) it->pszText = LPSTR_TEXTCALLBACK_; else text_out(x.text, it->pszText, it->cchTextMax, ansi); }
 }
 void hd_apply(header *d, hd_item &x, const HDITEMW_ *it, bool ansi, bool is_insert = false)
 {
@@ -133,33 +135,76 @@ int hd_insert(header *d, int at, const HDITEMW_ *it, bool ansi)
     invalidate(d->hwnd);
     return at;
 }
+struct HD_CUSTOMDRAW_ { NMHDR_ hdr; DWORD dwDrawStage; HDC hdc; RECT rc; DWORD_PTR dwItemSpec; UINT uItemState; LPARAM lItemlParam; };
 void hd_paint(header *d, HDC dc)
 {
     gdi g(dc);
     RECT c; client_rect(d->hwnd, &c);
-    g.fill(c, sysbrush(COLOR_BTNFACE));
+    HD_CUSTOMDRAW_ nm = {};
+    nm.dwDrawStage = 1 /* CDDS_PREPAINT */; nm.hdc = dc; nm.rc = c;
+    LRESULT cdrf = notify(d->hwnd, &nm.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+    if (d->dead) return;
+    if (!(cdrf & 0x4 /* CDRF_SKIPDEFAULT */)) g.fill(c, sysbrush(COLOR_BTNFACE));
     HANDLE of = g.select(d->font ? d->font : default_font());
     int om = g.mode(1);
     g.fg(syscolor(COLOR_BTNTEXT));
     bool buttons = style_of(d->hwnd) & 0x2 /* HDS_BUTTONS */;
     for (int pos = 0; pos < (int)d->order.size(); pos++) {
         int i = d->order[pos];
-        hd_item &x = d->items[i];
+        if (i < 0 || i >= (int)d->items.size()) continue;
         RECT r = hd_rect(d, i);
         if (rect_empty(r)) continue;
-        g.edge(r, (buttons && d->pressed == i) ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0xF | 0x800 /* BF_RECT | BF_MIDDLE */);
-        RECT t = { r.left + 6, r.top, r.right - 6, r.bottom };
-        if (x.image >= 0 && (x.fmt & HDF_IMAGE) && d->il) { SIZE s = il_size(d->il); il_draw(d->il, x.image, dc, t.left, (r.top + r.bottom - s.cy) / 2, 0); t.left += s.cx + 4; }
-        if (x.fmt & (HDF_SORTUP | HDF_SORTDOWN)) {   /* a sort arrow at the right */
-            int cx = t.right - 5, cy = (r.top + r.bottom) / 2;
-            for (int k = 0; k < 4; k++) {
-                int y = (x.fmt & HDF_SORTUP) ? cy - 2 + k : cy + 1 - k;
-                g.line(cx - k, y, cx + k + 1, y + 1, syscolor(COLOR_BTNSHADOW));
+        if (d->items[i].fmt & 0x8000 /* HDF_OWNERDRAW */) {
+            if (!(cdrf & 0x4 /* CDRF_SKIPDEFAULT */)) {
+                UI("user32", GetDlgCtrlID, int (WINAPI *)(HWND));
+                struct { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; } dis = {};
+                dis.CtlType = 100 /* ODT_HEADER */; dis.CtlID = GetDlgCtrlID_ ? (UINT)GetDlgCtrlID_(d->hwnd) : 0u; dis.itemID = (UINT)i;
+                dis.itemAction = 1 /* ODA_DRAWENTIRE */; dis.hwndItem = d->hwnd; dis.hDC = dc; dis.rcItem = r; dis.itemData = (ULONG_PTR)d->items[i].lparam;
+                send(parent_of(d->hwnd), 0x002B /* WM_DRAWITEM */, dis.CtlID, (LPARAM)&dis);
+                if (d->dead) { g.mode(om); g.select(of); return; }
             }
-            t.right -= 14;
+            continue;
         }
-        UINT al = (x.fmt & 3) == HDF_RIGHT ? 0x2 : (x.fmt & 3) == HDF_CENTER ? 0x1 : 0;
-        g.text(x.text, t, al | 0x4 | 0x20 | 0x8000 /* DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS */);
+        LRESULT icdrf = 0;
+        LPARAM item_lp = d->items[i].lparam;
+        if (cdrf & 0x20 /* CDRF_NOTIFYITEMDRAW */) {
+            HD_CUSTOMDRAW_ inm = {};
+            inm.dwDrawStage = 0x10001 /* CDDS_ITEMPREPAINT */; inm.hdc = dc; inm.rc = r;
+            inm.dwItemSpec = (DWORD_PTR)i; inm.uItemState = (buttons && d->pressed == i) ? 1u /* CDIS_SELECTED */ : 0u;
+            inm.lItemlParam = item_lp;
+            icdrf = notify(d->hwnd, &inm.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+            if (d->dead) { g.mode(om); g.select(of); return; }
+        }
+        if (i < 0 || i >= (int)d->items.size()) continue;
+        if (!(cdrf & 0x4 /* CDRF_SKIPDEFAULT */) && !(icdrf & 0x4 /* CDRF_SKIPDEFAULT */)) {
+            const hd_item &x = d->items[i];
+            g.edge(r, (buttons && d->pressed == i) ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0xF | 0x800 /* BF_RECT | BF_MIDDLE */);
+            RECT t = { r.left + 6, r.top, r.right - 6, r.bottom };
+            if (x.image >= 0 && (x.fmt & HDF_IMAGE) && d->il) { SIZE s = il_size(d->il); il_draw(d->il, x.image, dc, t.left, (r.top + r.bottom - s.cy) / 2, 0); t.left += s.cx + 4; }
+            if (x.fmt & (HDF_SORTUP | HDF_SORTDOWN)) {   /* a sort arrow at the right */
+                int cx = t.right - 5, cy = (r.top + r.bottom) / 2;
+                for (int k = 0; k < 4; k++) {
+                    int y = (x.fmt & HDF_SORTUP) ? cy - 2 + k : cy + 1 - k;
+                    g.line(cx - k, y, cx + k + 1, y + 1, syscolor(COLOR_BTNSHADOW));
+                }
+                t.right -= 14;
+            }
+            UINT al = (x.fmt & 3) == HDF_RIGHT ? 0x2 : (x.fmt & 3) == HDF_CENTER ? 0x1 : 0;
+            g.text(x.text, t, al | 0x4 | 0x20 | 0x8000 /* DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS */);
+        }
+        if (icdrf & 0x10 /* CDRF_NOTIFYPOSTPAINT */) {
+            HD_CUSTOMDRAW_ pnm = {};
+            pnm.dwDrawStage = 0x10002 /* CDDS_ITEMPOSTPAINT */; pnm.hdc = dc; pnm.rc = r;
+            pnm.dwItemSpec = (DWORD_PTR)i;
+            pnm.lItemlParam = (i >= 0 && i < (int)d->items.size()) ? d->items[i].lparam : item_lp;
+            notify(d->hwnd, &pnm.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
+            if (d->dead) { g.mode(om); g.select(of); return; }
+        }
+    }
+    if (cdrf & 0x10 /* CDRF_NOTIFYPOSTPAINT */) {
+        HD_CUSTOMDRAW_ pnm = {};
+        pnm.dwDrawStage = 2 /* CDDS_POSTPAINT */; pnm.hdc = dc; pnm.rc = c;
+        notify(d->hwnd, &pnm.hdr, (UINT)-12 /* NM_CUSTOMDRAW */);
     }
     g.mode(om); g.select(of);
 }
@@ -266,9 +311,11 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1205: {                                                       /* HDM_LAYOUT */
         HDLAYOUT_ *l = (HDLAYOUT_ *)lp;
-        if (!l || !l->prc || !l->pwpos) return FALSE;
+        if (!l || !tt_mem_readable(l, sizeof *l) || !l->prc || !l->pwpos ||
+            !tt_mem_writable(l->prc, sizeof(*l->prc)) || !tt_mem_writable(l->pwpos, sizeof(*l->pwpos)))
+            return FALSE;
         int hh = (style_of(h) & 0x8 /* HDS_HIDDEN */) ? 0 : hd_height(d);
-        l->pwpos->hwnd = h; l->pwpos->after = nullptr;
+        l->pwpos->after = nullptr;
         l->pwpos->x = l->prc->left; l->pwpos->y = l->prc->top;
         l->pwpos->cx = l->prc->right - l->prc->left; l->pwpos->cy = hh;
         l->pwpos->flags = 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */;
@@ -2275,8 +2322,22 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             ensure_header(v);
             if (v->dead) return -1;
         }
+        if ((st & 0x0400 /* LVS_OWNERDRAWFIXED */) && view(v) == LV_REPORT && par) {
+            UI("user32", GetDlgCtrlID, int (WINAPI *)(HWND));
+            struct { UINT CtlType, CtlID, itemID, itemWidth, itemHeight; ULONG_PTR itemData; } mis = {};
+            mis.CtlType = 102 /* ODT_LISTVIEW */;
+            mis.CtlID = GetDlgCtrlID_ ? (UINT)GetDlgCtrlID_(h) : 0u;
+            mis.itemHeight = (UINT)lv_font_height(v);
+            send(par, 0x002C /* WM_MEASUREITEM */, mis.CtlID, (LPARAM)&mis);
+            if (v->dead) return -1;
+        }
         update_scroll(v);
         return 0;
+    }
+    case 0x0002: {   /* WM_DESTROY */
+        if (!owner_data(v)) delete_all(v, true);
+        else { v->items.clear(); v->od_state.clear(); v->od_count = 0; }
+        return defproc(h, m, wp, lp);
     }
     case 0x0018: {   /* WM_SHOWWINDOW */
         if (wp && view(v) == LV_REPORT) ensure_header(v);
@@ -2285,13 +2346,22 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0082: {
         if (v->bk_hbm) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(v->bk_hbm); v->bk_hbm = nullptr; }
         tt::ctl_detach<listview>(h);
-        delete_all(v, true);
         return defproc(h, m, wp, lp);
     }
     case 0x000F: {
         if (!v->redraw) { if (!wp) { painter p(h); } return 0; }
         flush_scroll(v); if (v->dead) return 0;
         if (wp) { paint(v, (HDC)wp); return 0; }
+        if (v->header && (style_of(v->header) & 0x10000000 /* WS_VISIBLE */)) {
+            update_window(v->header);
+            if (v->dead) return 0;
+            RECT hr = {};
+            client_rect(v->header, &hr);
+            if (hr.right > hr.left && hr.bottom > hr.top) {
+                UI("user32", ValidateRect, BOOL (WINAPI *)(HWND, const RECT *));
+                if (ValidateRect_) ValidateRect_(h, &hr);
+            }
+        }
         painter p(h); if (p.dc) paint(v, p.dc);
         return 0;
     }
@@ -2467,8 +2537,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         case -325: set_column_width(v, nh->iItem, -1, false); if (v->dead) return 0; break;   /* HDN_DIVIDERDBLCLICK: autosize first */
         case -310: if (!(v->ex & LVS_EX_HEADERDRAGDROP)) return 1; break;               /* HDN_BEGINDRAG: no reordering */
-        /* Windows keeps HDN_ITEMDBLCLICK, BEGINTRACK, BEGIN/ENDFILTEREDIT, ITEMSTATEICONCLICK and ITEMKEYDOWN inside */
-        case -323: case -326: case -314: case -315: case -316: case -317: return 0;
+        /* Windows keeps HDN_ITEMDBLCLICK, BEGINTRACK, BEGIN/ENDFILTEREDIT, ITEMSTATEICONCLICK, ITEMKEYDOWN and header NM_CUSTOMDRAW inside */
+        case -12: case -323: case -326: case -314: case -315: case -316: case -317: return 0;
         }
         LRESULT pr = v->hdr_quiet && (w == -320 || w == -321) ? 0 : forward_header(v, nh);
         if (v->dead) return pr;

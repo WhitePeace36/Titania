@@ -1588,6 +1588,7 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     bool uni = !w || w->unicode;   /* a system control: strings in the creating API's kind */
     auto def = [&] { return uni ? u->DefWindowProcW(h, m, wp, lp) : u->DefWindowProcA(h, m, wp, lp); };
     if (m == WM_NCCREATE_) {
+        tt_set_real_class(h, "MDIClient");
         { tt::ScopedLock l(mdi_lock); mdi_map[h] = mdi_info(); }
         return def();
     }
@@ -1596,7 +1597,7 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return def();
     }
     mdi_info ci;
-    if (!mdi_get(u, h, &ci)) return def();
+    if (!mdi_get(u, h, &ci)) { tt_set_real_class(h, "MDIClient"); return def(); }
     switch (m) {
     case WM_CREATE_: {   /* CREATESTRUCT.lpCreateParams: CLIENTCREATESTRUCT { hWindowMenu, idFirstChild } */
         void *ccs = nullptr;

@@ -1414,7 +1414,8 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 17: return p.bottom - p.top - 23;
     case 19: return 1;                                 /* SM_MOUSEPRESENT */
     case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
-    case 28: case 29: return 1;                        /* SM_CXMIN */
+    case 28: return 136;                               /* SM_CXMIN (Win11 26100 == SM_CXMINTRACK) */
+    case 29: return 39;                                /* SM_CYMIN (Win11 26100 == SM_CYMINTRACK) */
     case 30: tt_set_last_error(0); return 23;          /* SM_CXSIZE (Win11 clears LastError) */
     case 31: return 23;
     case 32: case 33: return 4 + padded_border();      /* SM_CXFRAME: SM_CXBORDER + SM_CXDLGFRAME + the padding */

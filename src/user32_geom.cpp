@@ -457,6 +457,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 
 static void update_now(tt_window *w, UINT f, int depth = 0);
 static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
+static bool foreground(tt_window *w, bool flash);
 WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move)
 {
     tt_window *w = tt_window_get(h);
@@ -566,6 +567,13 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
     bool child_activate = w->parent && tt_is_child(w) && !(flags & SWP_NOACTIVATE);
     if (child_activate) {
         send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
+    } else if (!w->parent && !tt_is_child(w) && !(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
+               (w->visible || !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) &&
+               !w->minimized && !w->message_only && !w->overlay && !w->wl_popup &&
+               !(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) && !(w->style & WS_DISABLED) &&
+               __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) {
+        foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     bool moved = force_move || old.left != w->rect.left || old.top != w->rect.top;
@@ -683,7 +691,7 @@ static inline void set_thread_active(tt_window *w, HWND val)
     if (tq && tq != &dead_queue) __atomic_store_n(&tq->active_hwnd, val, __ATOMIC_RELEASE);
 }
 /* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
-static void activate_change(tt_window *nw, bool click_active = false)
+void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
     HWND nh = nw ? nw->hwnd : NULL;
     if (nw && nw->thread == tt_ensure_thread()) {
@@ -1141,8 +1149,8 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
     pthread_mutex_unlock(&upd_lock);
     return true;
 }
-/* SetWindowPos/ShowWindow showing a window: WM_NCPAINT and WM_ERASEBKGND now (the window and its children) */
-void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_); }
+/* SetWindowPos/ShowWindow showing a window: WM_NCPAINT and WM_ERASEBKGND now (the window itself; children paint via WM_PAINT) */
+void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_ | RDW_NOCHILDREN_); }
 static void update_now_batched(tt_window *w, UINT f)
 {
     tt_gdi_defer(true);
@@ -1364,7 +1372,10 @@ static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_missing(H
 }
 static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_proc(tt_window *w, int idx, size_t size, bool unicode)
 {
-    if (idx == GWL_WNDPROC) return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+    if (idx == GWL_WNDPROC) {
+        bool edit_force = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"Edit") && w->proc == w->cls->proc;
+        return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode, edit_force);
+    }
     if (idx == GWL_STYLE)
         return (DWORD)(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);
     if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
@@ -1421,7 +1432,6 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
     LONG_PTR old = get_window_long(h, idx, size, unicode);
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
-        old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
         if (!v) break;    /* Windows ignores NULL WNDPROC (comctl32:animate) */
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1457,7 +1467,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
         DWORD changed = w->style ^ ss.styleNew; RECT old_client = w->client;
         bool old_custom = w->custom_frame;
-        w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED); w->exstyle = fix_exstyle(w->style, w->exstyle);
+        w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED); w->visible = (w->style & WS_VISIBLE) != 0; w->exstyle = fix_exstyle(w->style, w->exstyle);
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
          * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
         if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) {

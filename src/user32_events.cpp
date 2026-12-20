@@ -508,11 +508,17 @@ static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPA
     tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
     auto call = [&](UINT m2, WPARAM a, LPARAM b) -> LRESULT { return win ? call_proc_in_ctx(win, p, h, m2, a, b) : p(h, m2, a, b); };
     if (xlate_msg(m)) {
-        /* Titania's procedure is one image address for both kinds: the window's own, called through it, takes the
-         * kind dispatch gives it, not the caller's (bug: CallWindowProcA on a RichEdit20W window got UTF-16 text) */
-        if (!handle && win && runtime_proc((const void *)p) && proc_in(p) == win->proc) kind = win->proc_unicode;
-        bool to = takes_unicode(win, (const void *)p, kind, m);
-        if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
+        /* Edit's direct wndproc pointer skips A/W message translation when called directly via CallWindowProcA/W
+         * (Windows only translates Edit messages when called through a wndproc handle: user32:class:820,862). */
+        bool edit_direct = !handle && win && win->cls && !wcscmp_ci(win->cls->name, (const WCHAR *)u"Edit") &&
+                           runtime_proc((const void *)p) && proc_in(p) == win->cls->proc;
+        if (!edit_direct) {
+            /* Titania's procedure is one image address for both kinds: the window's own, called through it, takes the
+             * kind dispatch gives it, not the caller's (bug: CallWindowProcA on a RichEdit20W window got UTF-16 text) */
+            if (!handle && win && runtime_proc((const void *)p) && proc_in(p) == win->proc) kind = win->proc_unicode;
+            bool to = takes_unicode(win, (const void *)p, kind, m);
+            if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
+        }
     }
     return call(m, wp, lp);
 }
