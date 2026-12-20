@@ -2965,6 +2965,7 @@ run "wave_1322_vbscript_conformance (Wave 1322: vbscript Win11 26100 conformance
 run "wave_1331_msi_closure_conformance (Wave 1331: Complete Win11 26100 msi 298->0 BUGs 11/11 ok closure + Spooler STOP + FCI multi-cab splitting)" "WAVE_1331_MSI_CLOSURE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1331_msi_closure_conformance.exe
 run "wave_1330_vm_heap_conformance (Wave 1330: Win11 10.0.26100 ntdll:virtual/kernel32:virtual 0-BUG closure + kernel32:heap 61->1 closure + W1326-PRE)" "WAVE_1330_VM_HEAP_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1330_vm_heap_conformance.exe
 run "wave_1333_ole32_dplayx_closure (Wave 1333: Win11 26100 0-BUG closure of ole32:compobj/ole2/marshal & dplayx:dplayx — 326->0 BUGs)" "WAVE_1333_OLE32_DPLAYX_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1333_ole32_dplayx_closure.exe
+run "wave_1332_gdi_gdiplus_closure (Wave 1332: Win11 10.0.26100 gdi32:metafile/font & gdiplus:metafile/font closure + Pass-4 gdi_text probing)" "WAVE_1332_GDI_GDIPLUS_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1332_gdi_gdiplus_closure.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

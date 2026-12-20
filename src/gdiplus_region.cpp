@@ -990,6 +990,7 @@ static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
     if (!g || !b || !r) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(b, GP_KIND_BRUSH) || !gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
+    if (meta_is_recording(g)) { meta_rec_fill_region(g, b, r); return Ok; }
     INT win[4];
     if (!target_rect(g, win)) return Ok;
     Bands bands;
@@ -1015,7 +1016,9 @@ static WINAPI GpStatus tt_GdipSetClipRect(GpGraphics *g, REAL x, REAL y, REAL w,
 {
     if (!g) return InvalidParameter;
     GP_LOCK(g);   /* the device matrix too is read under the lock */
-    return set_clip(g, rn_transform(rn_rect(x, y, w, h), device_matrix(g)), mode);
+    GpStatus st = set_clip(g, rn_transform(rn_rect(x, y, w, h), device_matrix(g)), mode);
+    if (st == Ok && meta_is_emfplus(g)) { GpRectF r = { x, y, w, h }; meta_rec_clip_rect(g, &r, mode); }
+    return st;
 }
 static WINAPI GpStatus tt_GdipSetClipRectI(GpGraphics *g, INT x, INT y, INT w, INT h, INT mode) { return tt_GdipSetClipRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, mode); }
 static WINAPI GpStatus tt_GdipSetClipPath(GpGraphics *g, GpPath *p, INT mode)
@@ -1023,14 +1026,18 @@ static WINAPI GpStatus tt_GdipSetClipPath(GpGraphics *g, GpPath *p, INT mode)
     if (!g || !p) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter;
-    return set_clip(g, rn_transform(rn_path(*p), device_matrix(g)), mode);
+    GpStatus st = set_clip(g, rn_transform(rn_path(*p), device_matrix(g)), mode);
+    if (st == Ok && meta_is_emfplus(g)) meta_rec_clip_path(g, p, mode);
+    return st;
 }
 static WINAPI GpStatus tt_GdipSetClipRegion(GpGraphics *g, GpRegion *r, INT mode)
 {
     if (!g || !r) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
-    return set_clip(g, rn_transform(r->t, device_matrix(g)), mode);
+    GpStatus st = set_clip(g, rn_transform(r->t, device_matrix(g)), mode);
+    if (st == Ok && meta_is_emfplus(g)) meta_rec_clip_region(g, r, mode);
+    return st;
 }
 /* an HRGN is in device pixels already */
 static WINAPI GpStatus tt_GdipSetClipHrgn(GpGraphics *g, HANDLE h, INT mode)
@@ -1051,7 +1058,7 @@ static WINAPI GpStatus tt_GdipSetClipGraphics(GpGraphics *g, GpGraphics *src, IN
     if (!ls.ok) return ObjectBusy;
     return set_clip(g, src->st.clip ? src->st.clip : rn_infinite(), mode);
 }
-static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = g->st.base_clip; return Ok; }
+static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = g->st.base_clip; if (meta_is_emfplus(g)) meta_rec_reset_clip(g); return Ok; }
 /* the clip in world coordinates */
 static RTree world_clip(GpGraphics *g)
 {
@@ -1087,8 +1094,13 @@ static WINAPI GpStatus tt_GdipGetVisibleClipBounds(GpGraphics *g, GpRectF *out)
 {
     if (!g || !out) return InvalidParameter;
     GP_LOCK(g);
-    INT win[4];
     *out = {};
+    if (meta_is_recording(g)) {
+        if (!g->st.clip) { *out = { (REAL)RGN_INF_MIN, (REAL)RGN_INF_MIN, (REAL)(RGN_INF_MAX - RGN_INF_MIN), (REAL)(RGN_INF_MAX - RGN_INF_MIN) }; return Ok; }
+        if (!rn_bounds(world_clip(g), out)) *out = {};
+        return Ok;
+    }
+    INT win[4];
     if (!target_rect(g, win)) return Ok;
     RTree t = rn_combine(rn_rect((REAL)win[0], (REAL)win[1], (REAL)(win[2] - win[0]), (REAL)(win[3] - win[1])),
                          g->st.clip ? g->st.clip : rn_infinite(), CombineModeIntersect);
@@ -1131,6 +1143,7 @@ static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
 {
     if (!g) return InvalidParameter;
     GP_LOCK(g);
+    if (meta_is_emfplus(g)) meta_rec_offset_clip(g, dx, dy);
     if (!g->st.clip) return Ok;
     GpMatrix dm = device_matrix(g), m;
     m.m[4] = dx * dm.m[0] + dy * dm.m[2]; m.m[5] = dx * dm.m[1] + dy * dm.m[3];   /* world units */

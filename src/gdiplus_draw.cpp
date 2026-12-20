@@ -318,7 +318,7 @@ REAL gp_blend_factor(const GpBrush *b, REAL t)
 /* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
 std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
 {
-    std::shared_ptr<uint32_t[]> lut(new uint32_t[257]);
+    std::shared_ptr<uint32_t[]> lut(new uint32_t[1025]);
     auto lin = [](UINT v) { return powf(v / 255.f, 2.2f); };
     auto mix = [&](ARGB p, ARGB q, REAL k) {
         ARGB r = 0;
@@ -329,8 +329,8 @@ std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
         }
         return r;
     };
-    for (int i = 0; i <= 256; i++) {
-        REAL t = i / 256.f;
+    for (int i = 0; i <= 1024; i++) {
+        REAL t = i / 1024.f;
         ARGB c;
         if (!b->preset_c.empty()) {
             const std::vector<REAL> &p = b->preset_p;
@@ -412,7 +412,7 @@ struct Paint {
     const GpBrush *b;
     uint32_t solid;
     /* gradient: t = (x * gx + y * gy + g0) in device pixel centres; lut: the premultiplied colours of t in [0, 1] */
-    REAL gx = 0, gy = 0, g0 = 0;
+    REAL gx = 0, gy = 0, g0 = 0, gsh = 0.0f;
     uint32_t c1 = 0, c2 = 0;
     std::shared_ptr<uint32_t[]> lut;
     /* path gradient: device -> brush space, the boundary, its vertex colours */
@@ -431,8 +431,8 @@ struct Paint {
     bool clamp = false, flipx = false, flipy = false, bilinear = false;
     bool shift = false;      /* inv is a translation by whole texels: the integer path */
     int64_t du = 0, dv = 0;  /* that translation (texel = device pixel + d) */
-    Paint(const GpBrush *br, const GpMatrix &dm, INT origin_x = 0, INT origin_y = 0, INT interp = 5 /* NearestNeighbor */)
-        : b(br), solid(premul(br->color))
+    Paint(const GpBrush *br, const GpMatrix &dm, INT origin_x = 0, INT origin_y = 0, INT interp = 5 /* NearestNeighbor */, REAL grad_shift = 0.0f)
+        : b(br), solid(premul(br->color)), gsh(grad_shift)
     {
         if (b->type == BrushTypeHatchFill) {
             static const uint16_t kHatchFwd[8]  = { 0x4006, 0x0019, 0x0064, 0x0190, 0x0640, 0x1900, 0x6400, 0x9001 };
@@ -525,8 +525,8 @@ struct Paint {
                 s = fr >= 1 ? (s >= 1 ? 1 : 0) : s <= fr ? 0 : (s - fr) / (1 - fr);
             }
             double pos = 1 - std::min(s, 1.0);   /* blend position: 0 on the boundary, 1 at the centre */
-            UINT k8 = (UINT)(pos * 256 + 0.5);
-            if (!b->preset_c.empty()) return lut[k8 > 256 ? 256 : k8];
+            UINT k10 = (UINT)(pos * 1024 + 0.5);
+            if (!b->preset_c.empty()) return lut[k10 > 1024 ? 1024 : k10];
             /* the boundary colour between the two vertices, then towards the centre by the blend factor */
             ARGB ca = pgc[e], cb = pgc[f];
             UINT ku = (UINT)(u * 256 + 0.5);
@@ -643,13 +643,13 @@ struct Paint {
         }
         for (INT i = 0; i < n; i++) {
             INT x = x0 + i;
-            REAL t = (x + 0.5f) * gx + (y + 0.5f) * gy + g0;
+            REAL t = (x + gsh) * gx + (y + gsh) * gy + g0;
             REAL f = t - floorf(t);
             if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
             else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
             if (!(f >= 0)) f = 0;   /* NaN (a degenerate transform) */
-            UINT k = (UINT)(f * 256);
-            out[i] = lut[k > 256 ? 256 : k];
+            UINT k = (UINT)(f * 1024 + 0.5f);
+            out[i] = lut[k > 1024 ? 1024 : k];
         }
     }
 };
@@ -710,7 +710,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
     bool aa = antialias(g), copy = g->st.compositing == CompositingModeSourceCopy;
-    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp);
+    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp, 0.5f - centre_shift(g));
     INT w = x1 - x0;
     std::vector<REAL> cov(w + 1);
     std::vector<uint32_t> src(w);
@@ -830,7 +830,7 @@ GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush)
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
     bool copy = g->st.compositing == CompositingModeSourceCopy;
-    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp);
+    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp, 0.5f - centre_shift(g));
     std::vector<uint32_t> src((size_t)(x1 - x0));
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
@@ -1459,6 +1459,13 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     GP_LOCK(g);
     *out = nullptr;
     if (g->hdc) { *out = g->hdc; gp_lock_.hold_dc(); return Ok; }
+    if (meta_is_recording(g)) {
+        HDC dc = meta_get_dc(g);
+        if (!dc) return GenericError;
+        gp_lock_.hold_dc();
+        *out = dc;
+        return Ok;
+    }
     /* a bitmap: write-only DIB filled with Windows' 0x0c0b0d sentinel (R=0x0d, G=0x0b, B=0x0c) without reading b->bits */
     GpBitmap *b = g->bmp;
     if (b->locked) return WrongState;
@@ -1484,12 +1491,13 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
 {
     if (!g || !dc) return InvalidParameter;
     uintptr_t w = __atomic_load_n(&g->lockw, __ATOMIC_ACQUIRE);
-    if (!(w & 1) || (g->hdc ? dc != g->hdc : dc != g->outdc)) return InvalidParameter;
+    bool is_meta_dc = meta_is_rec_dc(g, dc);
+    if (!(w & 1) || (!is_meta_dc && (g->hdc ? dc != g->hdc : dc != g->outdc))) return InvalidParameter;
     /* take the lock over from GdipGetDC's thread (any thread may release) for the write-back */
     uintptr_t self = (uintptr_t)&gp::lock_tag;
     if (!__atomic_compare_exchange_n(&g->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return ObjectBusy;
     gp::GraphicsLock held(g, gp::GraphicsLock::Adopt{});   /* its end releases the lock */
-    if (g->hdc) return Ok;
+    if (g->hdc || is_meta_dc) return Ok;
     GpBitmap *b = g->bmp;
     GpStatus st = Ok;
     /* Only touch b->bits if GDI actually drew pixels different from the 0x0c0b0d sentinel */
@@ -1539,58 +1547,86 @@ GP_GET(GetPixelOffsetMode, pixel_offset)
 GP_GET(GetTextRenderingHint, text_hint)
 GP_GET(GetPageUnit, page_unit)
 static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = (UINT)g->st.text_contrast; return Ok; }
-static GpStatus set_state(GpGraphics *g, INT v, INT lo, INT hi, INT &field)
+static GpStatus set_state(GpGraphics *g, INT v, INT lo, INT hi, INT &field, WORD rec_type = 0)
 {
     if (!g) return InvalidParameter;
     GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
     if (v < lo || v > hi) return InvalidParameter;
+    bool changed = (field != v);
     field = v;
+    if (changed && rec_type && meta_is_emfplus(g)) {
+        WORD fl = (rec_type == 0x401E) ? (WORD)((v << 1) | ((v == 2 || v >= 4) ? 1 : 0)) : (WORD)v;
+        meta_rec_prop(g, rec_type, fl, nullptr, 0);
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetInterpolationMode(GpGraphics *g, INT v)
 {
     /* Windows: Default and LowQuality are Bilinear, HighQuality is HighQualityBicubic */
     if (v == 0 || v == 1) v = 3; else if (v == 2) v = 7;
-    return set_state(g, v, 3, 7, g ? g->st.interp : v);
+    return set_state(g, v, 3, 7, g ? g->st.interp : v, 0x4021);
 }
-static WINAPI GpStatus tt_GdipSetSmoothingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 6, g ? g->st.smoothing : v); }
-static WINAPI GpStatus tt_GdipSetCompositingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 1, g ? g->st.compositing : v); }
-static WINAPI GpStatus tt_GdipSetCompositingQuality(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.comp_quality : v); }
-static WINAPI GpStatus tt_GdipSetPixelOffsetMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.pixel_offset : v); }
-static WINAPI GpStatus tt_GdipSetTextRenderingHint(GpGraphics *g, INT v) { return set_state(g, v, 0, 5, g ? g->st.text_hint : v); }
+static WINAPI GpStatus tt_GdipSetSmoothingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 6, g ? g->st.smoothing : v, 0x401E); }
+static WINAPI GpStatus tt_GdipSetCompositingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 1, g ? g->st.compositing : v, 0x4023); }
+static WINAPI GpStatus tt_GdipSetCompositingQuality(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.comp_quality : v, 0x4024); }
+static WINAPI GpStatus tt_GdipSetPixelOffsetMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.pixel_offset : v, 0x4022); }
+static WINAPI GpStatus tt_GdipSetTextRenderingHint(GpGraphics *g, INT v) { return set_state(g, v, 0, 5, g ? g->st.text_hint : v, 0x401F); }
 static WINAPI GpStatus tt_GdipSetTextContrast(GpGraphics *g, UINT v)
 {
     if (!g || v > 12) return InvalidParameter;
     GP_LOCK(g);
-    g->st.text_contrast = (INT)v;
+    if (g->st.text_contrast != (INT)v) { g->st.text_contrast = (INT)v; if (meta_is_emfplus(g)) meta_rec_prop(g, 0x4020, (WORD)v, nullptr, 0); }
     return Ok;
 }
-static WINAPI GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v) { return set_state(g, v, 1, 6, g ? g->st.page_unit : v); }
+static WINAPI GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v)
+{
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
+    if (v < 1 || v > 6) return InvalidParameter;
+    g->st.page_unit = v;
+    if (meta_is_emfplus(g)) meta_rec_page_transform(g, g->st.page_unit, g->st.page_scale);
+    return Ok;
+}
 static WINAPI GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
 {
     if (!g) return InvalidParameter;
     GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
     if (!(v > 0) || v > 1e9f) return InvalidParameter;
     g->st.page_scale = v;
+    if (meta_is_emfplus(g)) meta_rec_page_transform(g, g->st.page_unit, g->st.page_scale);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPageScale(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->st.page_scale; return Ok; }
 static WINAPI GpStatus tt_GdipGetDpiX(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->dpix; return Ok; }
 static WINAPI GpStatus tt_GdipGetDpiY(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = g->dpiy; return Ok; }
-static WINAPI GpStatus tt_GdipSetRenderingOrigin(GpGraphics *g, INT x, INT y) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.origin_x = x; g->st.origin_y = y; return Ok; }
+static WINAPI GpStatus tt_GdipSetRenderingOrigin(GpGraphics *g, INT x, INT y)
+{
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);
+    if (g->st.origin_x != x || g->st.origin_y != y) {
+        g->st.origin_x = x; g->st.origin_y = y;
+        if (meta_is_emfplus(g)) { INT d[2] = { x, y }; meta_rec_prop(g, 0x401D, 0, d, 8); }
+    }
+    return Ok;
+}
 static WINAPI GpStatus tt_GdipGetRenderingOrigin(GpGraphics *g, INT *x, INT *y) { if (!g || !x || !y) return InvalidParameter; GP_LOCK(g); *x = g->st.origin_x; *y = g->st.origin_y; return Ok; }
 static WINAPI GpStatus tt_GdipSaveGraphics(GpGraphics *g, UINT *state)
 {
     if (!g || !state) return InvalidParameter; GP_LOCK(g);
     *state = next_state_id();
     g->saved.push_back({ *state, false, g->st });
+    if (meta_is_emfplus(g)) meta_rec_state(g, 0x4025, *state, 0, nullptr, nullptr);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipRestoreGraphics(GpGraphics *g, UINT state)
 {
     if (!g) return InvalidParameter; GP_LOCK(g);
     for (size_t i = g->saved.size(); i-- > 0;)
-        if (g->saved[i].id == state && !g->saved[i].container) { g->st = g->saved[i].st; g->saved.resize(i); return Ok; }
+        if (g->saved[i].id == state && !g->saved[i].container) {
+            g->st = g->saved[i].st; g->saved.resize(i);
+            if (meta_is_emfplus(g)) meta_rec_state(g, 0x4026, state, 0, nullptr, nullptr);
+            return Ok;
+        }
     return Ok;   /* Windows: an unknown state, or a BeginContainer one, is ignored */
 }
 
@@ -1683,13 +1719,13 @@ static WINAPI GpStatus tt_GdipTransformMatrixPoints(const GpMatrix *m, GpPointF 
     for (INT i = 0; i < n; i++) pts[i] = xf(*m, pts[i].X, pts[i].Y);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipSetWorldTransform(GpGraphics *g, const GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); g->st.world = *m; return Ok; }
+static WINAPI GpStatus tt_GdipSetWorldTransform(GpGraphics *g, const GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); g->st.world = *m; if (meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402A, 0, m->m, 6); return Ok; }
 static WINAPI GpStatus tt_GdipGetWorldTransform(GpGraphics *g, GpMatrix *m) { if (!g || !m) return InvalidParameter; GP_LOCK(g); *m = g->st.world; return Ok; }
-static WINAPI GpStatus tt_GdipResetWorldTransform(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.world = GpMatrix(); return Ok; }
-static WINAPI GpStatus tt_GdipTranslateWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, translation(x, y), order); return Ok; }
-static WINAPI GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, scaling(x, y), order); return Ok; }
-static WINAPI GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, rotation(a), order); return Ok; }
-static WINAPI GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!m) return Ok; if (!g || !gp_obj_valid(m, GP_KIND_MATRIX) || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, *m, order); return Ok; }
+static WINAPI GpStatus tt_GdipResetWorldTransform(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.world = GpMatrix(); if (meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402B, 0, nullptr, 0); return Ok; }
+static WINAPI GpStatus tt_GdipTranslateWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, translation(x, y), order); if (meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, 0x402D, order, d, 2); } return Ok; }
+static WINAPI GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, scaling(x, y), order); if (meta_is_emfplus(g)) { REAL d[2] = { x, y }; meta_rec_world_transform(g, 0x402E, order, d, 2); } return Ok; }
+static WINAPI GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT order) { if (!g || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, rotation(a), order); if (meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402F, order, &a, 1); return Ok; }
+static WINAPI GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!m) return Ok; if (!g || !gp_obj_valid(m, GP_KIND_MATRIX) || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, *m, order); if (meta_is_emfplus(g)) meta_rec_world_transform(g, 0x402C, order, m->m, 6); return Ok; }
 
 /* ---------------------------------------------------------------- brushes and pens */
 static WINAPI GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!out) return InvalidParameter; *out = nullptr; GpBrush *b = new (std::nothrow) GpBrush(); if (!b) return OutOfMemory; b->color = c; gp_obj_reg(b, GP_KIND_BRUSH); *out = b; return Ok; }
@@ -2062,6 +2098,7 @@ static WINAPI GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
 {
     if (!g) return InvalidParameter;
     GP_LOCK(g);
+    if (meta_is_recording(g)) { meta_rec_clear(g, c); return Ok; }
     INT x0 = -100000000, y0 = -100000000, x1 = 100000000, y1 = 100000000;
     if (!g->bmp) {
         INT tr[4];
@@ -2086,6 +2123,7 @@ static WINAPI GpStatus tt_GdipFillRectangle(GpGraphics *g, GpBrush *b, REAL x, R
     if (st != Ok) return st;
     GP_LOCK(g);
     if (w <= 0 || h <= 0) return Ok;   /* Windows draws nothing (and reports Ok) */
+    if (meta_is_recording(g)) { GpRectF r = { x, y, w, h }; meta_rec_fill_rects(g, b, &r, 1); return Ok; }
     return fill_polys(g, { rect_poly(device_matrix(g), x, y, w, h) }, false, b);
 }
 static WINAPI GpStatus tt_GdipFillRectangleI(GpGraphics *g, GpBrush *b, INT x, INT y, INT w, INT h) { return tt_GdipFillRectangle(g, b, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
@@ -2096,6 +2134,7 @@ static WINAPI GpStatus tt_GdipFillRectangles(GpGraphics *g, GpBrush *b, const Gp
     GP_LOCK(g);
     if (!gp_obj_valid(b, GP_KIND_BRUSH) || !r || n <= 0 || n > (1 << 20) ||
         !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (meta_is_recording(g)) { meta_rec_fill_rects(g, b, r, n); return Ok; }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangle(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
@@ -2107,6 +2146,12 @@ static WINAPI GpStatus tt_GdipFillRectanglesI(GpGraphics *g, GpBrush *b, const G
     GP_LOCK(g);
     if (!gp_obj_valid(b, GP_KIND_BRUSH) || !r || n <= 0 ||
         !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (meta_is_recording(g)) {
+        std::vector<GpRectF> rf((size_t)n);
+        for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
+        meta_rec_fill_rects(g, b, rf.data(), n);
+        return Ok;
+    }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangleI(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
@@ -2116,6 +2161,7 @@ static WINAPI GpStatus tt_GdipFillEllipse(GpGraphics *g, GpBrush *b, REAL x, REA
     if (st != Ok) return st;
     GP_LOCK(g);
     if (w == 0 || h == 0) return Ok;
+    if (meta_is_recording(g)) { meta_rec_fill_ellipse(g, b, x, y, w, h); return Ok; }
     return fill_polys(g, { ellipse_poly(device_matrix(g), x, y, w, h) }, false, b);
 }
 static WINAPI GpStatus tt_GdipFillEllipseI(GpGraphics *g, GpBrush *b, INT x, INT y, INT w, INT h) { return tt_GdipFillEllipse(g, b, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
@@ -2151,6 +2197,7 @@ static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPoint
     if (!p || n < 2 || n > (1 << 20) || !tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
     GP_LOCK(g);
     if (pen->unit == UnitPixel && pen->width <= 0.0f) return Ok;
+    if (meta_is_recording(g)) { meta_rec_draw_lines(g, pen, p, n); return Ok; }
     return stroke_world(g, pen, p, n, false);
 }
 static WINAPI GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
@@ -2192,6 +2239,7 @@ static WINAPI GpStatus tt_GdipDrawRectangle(GpGraphics *g, GpPen *pen, REAL x, R
     if (st != Ok) return st;
     GP_LOCK(g);
     if (w < 0 || h < 0) return Ok;
+    if (meta_is_recording(g)) { GpRectF r = { x, y, w, h }; meta_rec_draw_rects(g, pen, &r, 1); return Ok; }
     return stroke_ring(g, pen, x, y, w, h, false);
 }
 static WINAPI GpStatus tt_GdipDrawRectangleI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h) { return tt_GdipDrawRectangle(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
@@ -2202,6 +2250,7 @@ static WINAPI GpStatus tt_GdipDrawRectangles(GpGraphics *g, GpPen *pen, const Gp
     GP_LOCK(g);
     if (!gp_obj_valid(pen, GP_KIND_PEN) || !r || n <= 0 || n > (1 << 20) ||
         !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (meta_is_recording(g)) { meta_rec_draw_rects(g, pen, r, n); return Ok; }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangle(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
@@ -2213,6 +2262,12 @@ static WINAPI GpStatus tt_GdipDrawRectanglesI(GpGraphics *g, GpPen *pen, const G
     GP_LOCK(g);
     if (!gp_obj_valid(pen, GP_KIND_PEN) || !r || n <= 0 ||
         !tt_mem_readable(r, (size_t)n * sizeof(*r))) return InvalidParameter;
+    if (meta_is_recording(g)) {
+        std::vector<GpRectF> rf((size_t)n);
+        for (INT i = 0; i < n; i++) rf[(size_t)i] = { (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height };
+        meta_rec_draw_rects(g, pen, rf.data(), n);
+        return Ok;
+    }
     for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangleI(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
     return st;
 }
@@ -2221,6 +2276,7 @@ static WINAPI GpStatus tt_GdipDrawEllipse(GpGraphics *g, GpPen *pen, REAL x, REA
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     GP_LOCK(g);
+    if (meta_is_recording(g)) { meta_rec_draw_ellipse(g, pen, x, y, w, h); return Ok; }
     return stroke_ring(g, pen, x, y, w, h, true);
 }
 static WINAPI GpStatus tt_GdipDrawEllipseI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h) { return tt_GdipDrawEllipse(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
@@ -2385,6 +2441,10 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
 }
 GpStatus draw_rect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h, REAL sx, REAL sy, REAL sw, REAL sh, const GpImageAttributes *a)
 {
+    GpPointF wp[3] = { { x, y }, { x + w, y }, { x, y + h } };
+    if (meta_is_recording(g)) { meta_rec_draw_image_points(g, img, wp, 3, sx, sy, sw, sh, UnitPixel, a); return Ok; }
+    GpStatus mst = Ok;
+    if (img->type == ImageTypeMetafile && meta_draw_emfplus(g, (GpBitmap *)img, wp, sx, sy, sw, sh, a, &mst)) return mst;
     GpMatrix dm = device_matrix(g);
     GpPointF dp[3] = { xf(dm, x, y), xf(dm, x + w, y), xf(dm, x, y + h) };
     return draw_image(g, (GpBitmap *)img, dp, sx, sy, sw, sh, a);
@@ -2495,7 +2555,7 @@ static WINAPI GpStatus tt_GdipDrawImageRectRect(GpGraphics *g, GpImage *img, REA
 {
     (void)cb; (void)cbdata;
     GpStatus st = check(g, img);
-    if (st != Ok) return st;
+    if (!img || st != Ok) return st != Ok ? st : InvalidParameter;
     GP_LOCK(g);
     if (unit != UnitPixel) return NotImplemented;
     return draw_rect(g, img, x, y, w, h, sx, sy, sw, sh, a);
@@ -2508,7 +2568,7 @@ static WINAPI GpStatus tt_GdipDrawImageRectRectI(GpGraphics *g, GpImage *img, IN
 static WINAPI GpStatus tt_GdipDrawImageRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h)
 {
     GpStatus st = check(g, img);
-    if (st != Ok) return st;
+    if (!img || st != Ok) return st != Ok ? st : InvalidParameter;
     GP_LOCK(g);
     GpBitmap *b = (GpBitmap *)img;
     return draw_rect(g, img, x, y, w, h, 0, 0, (REAL)b->w, (REAL)b->h, nullptr);
@@ -2517,7 +2577,7 @@ static WINAPI GpStatus tt_GdipDrawImageRectI(GpGraphics *g, GpImage *img, INT x,
 static WINAPI GpStatus tt_GdipDrawImage(GpGraphics *g, GpImage *img, REAL x, REAL y)
 {
     GpStatus st = check(g, img);
-    if (st != Ok) return st;
+    if (!img || st != Ok) return st != Ok ? st : InvalidParameter;
     GP_LOCK(g);
     GpBitmap *b = (GpBitmap *)img;
     REAL w, h;
@@ -2528,7 +2588,7 @@ static WINAPI GpStatus tt_GdipDrawImageI(GpGraphics *g, GpImage *img, INT x, INT
 static WINAPI GpStatus tt_GdipDrawImagePointRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL sx, REAL sy, REAL sw, REAL sh, INT unit)
 {
     GpStatus st = check(g, img);
-    if (st != Ok) return st;
+    if (!img || st != Ok) return st != Ok ? st : InvalidParameter;
     GP_LOCK(g);
     if (unit != UnitPixel) return NotImplemented;
     REAL w, h;
@@ -2544,12 +2604,15 @@ static WINAPI GpStatus tt_GdipDrawImagePointsRect(GpGraphics *g, GpImage *img, c
 {
     (void)cb; (void)cbdata;
     GpStatus st = check(g, img);
-    if (st != Ok) return st;
+    if (!img || st != Ok) return st != Ok ? st : InvalidParameter;
     GP_LOCK(g);
     if (!p || (a && !gp_obj_valid(a, GP_KIND_IMGATTR))) return InvalidParameter;   /* e.g. disposed by an enumeration callback */
     if (n == 4) return NotImplemented;   /* Windows: perspective is not implemented either */
     if (n != 3) return InvalidParameter;
     if (unit != UnitPixel) return NotImplemented;
+    if (meta_is_recording(g)) { meta_rec_draw_image_points(g, img, p, 3, sx, sy, sw, sh, unit, a); return Ok; }
+    GpStatus mst = Ok;
+    if (img->type == ImageTypeMetafile && meta_draw_emfplus(g, (GpBitmap *)img, p, sx, sy, sw, sh, a, &mst)) return mst;
     GpMatrix dm = device_matrix(g);
     GpPointF dp[3] = { xf(dm, p[0].X, p[0].Y), xf(dm, p[1].X, p[1].Y), xf(dm, p[2].X, p[2].Y) };
     return draw_image(g, (GpBitmap *)img, dp, sx, sy, sw, sh, a);
@@ -2969,6 +3032,7 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
     if (flags & 2 /* Vertical */) return NotImplemented;   /* Windows: unsupported too */
     GP_LOCK(g);
     if (!n) return Ok;
+    if (meta_is_recording(g)) { meta_rec_draw_driver_string(g, text, n, font, brush, pos, flags, m); return Ok; }
     GpMatrix dm = device_matrix(g);
     if (m) dm = mul(*m, dm);
     if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* rotated text */

@@ -642,38 +642,43 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
     if (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) ||
         !tt_mem_readable(pos, (flags & DriverStringOptionsRealizedAdvance) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF))) return InvalidParameter;
     bool vert = (flags & DriverStringOptionsVertical) != 0;
-    REAL sx, sy, em = em_px(g, font, &sx, &sy);
-    FontDC fd(font->family.name, em, font->style);
-    if (!fd.ok()) return OutOfMemory;
+    REAL page_px = unit_px(g->st.page_unit, g->dpiy) * (g->st.page_scale > 0 ? g->st.page_scale : 1.f);
+    REAL em_world = (font->unit == UnitWorld) ? font->size : (font->size * unit_px(font->unit, g->dpiy) / (page_px > 0 ? page_px : 1.f));
     UINT dm_m[4];
-    REAL ascent = em, descent = em * 0.2f;
-    if (gp_design_metrics(&font->family, font->style, dm_m)) {
-        ascent = em * dm_m[1] / dm_m[0];
-        descent = em * dm_m[2] / dm_m[0];
+    bool have_dm = gp_design_metrics(&font->family, font->style, dm_m);
+    REAL ref_em = have_dm ? (REAL)dm_m[0] : (em_world > 1.f ? em_world : 1.f);
+    FontDC fd(font->family.name, ref_em, font->style);
+    if (!fd.ok()) return OutOfMemory;
+    REAL ascent = em_world, descent = em_world * 0.2f;
+    if (have_dm) {
+        ascent = em_world * dm_m[1] / dm_m[0];
+        descent = em_world * dm_m[2] / dm_m[0];
     } else {
         TEXTMETRICW_ tm = {};
         gdi().GetTextMetricsW(fd.dc, &tm);
-        ascent = (REAL)tm.tmAscent; descent = (REAL)tm.tmDescent;
+        ascent = (REAL)tm.tmAscent * em_world / ref_em; descent = (REAL)tm.tmDescent * em_world / ref_em;
     }
+    REAL adv_scale = em_world / ref_em;
     REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
-    REAL x = pos[0].X * sx, y = pos[0].Y * sy;
+    REAL x = pos[0].X, y = pos[0].Y;
     for (INT i = 0; i < n; i++) {
         SIZE_ sz{};
         int fit = 0, a = 0;
         if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
         else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
-        if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X * sx; y = pos[i].Y * sy; }
+        REAL adv = (REAL)sz.cx * adv_scale;
+        if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X; y = pos[i].Y; }
         if (vert) {
             minx = std::min(minx, x - ascent); maxx = std::max(maxx, x + descent);
-            miny = std::min(miny, y); maxy = std::max(maxy, y + sz.cx);
-            y += sz.cx;
+            miny = std::min(miny, y); maxy = std::max(maxy, y + adv);
+            y += adv;
         } else {
-            minx = std::min(minx, x); maxx = std::max(maxx, x + sz.cx);
+            minx = std::min(minx, x); maxx = std::max(maxx, x + adv);
             miny = std::min(miny, y - ascent); maxy = std::max(maxy, y + descent);
-            x += sz.cx;
+            x += adv;
         }
     }
-    GpRectF r{ minx / sx, miny / sy, (maxx - minx) / sx, (maxy - miny) / sy };
+    GpRectF r{ minx, miny, maxx - minx, maxy - miny };
     if (m && !is_identity(*m)) {
         GpPointF c[4] = { xf(*m, r.X, r.Y), xf(*m, r.X + r.Width, r.Y), xf(*m, r.X, r.Y + r.Height), xf(*m, r.X + r.Width, r.Y + r.Height) };
         REAL x0 = std::min({ c[0].X, c[1].X, c[2].X, c[3].X }), x1 = std::max({ c[0].X, c[1].X, c[2].X, c[3].X });

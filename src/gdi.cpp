@@ -109,38 +109,45 @@ static bool type_matches(int want, int have);
 /* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
 HGDIOBJ gdi_add(gdi_obj *o)
 {
-    gdi_guard g;
-    uint32_t i;
-    if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
-    else {
-        i = (uint32_t)table.size();
-        if (i >= GDI_MAX_HANDLES) {
-            if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    {
+        gdi_guard g;
+        uint32_t i;
+        if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
+        else {
+            i = (uint32_t)table.size();
+            if (i >= GDI_MAX_HANDLES) {
+                fh = tt_mf_detach_fh(o);
+                if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                goto table_full;
+            }
+            table.push_back(nullptr); gens.push_back(0);
         }
-        table.push_back(nullptr); gens.push_back(0);
+        table[i] = o;
+        if (o->stock) stock_count++;
+        if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
+        gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
+        if (!gens[i]) gens[i] = 1;
+        uint8_t ext = ntgdi_ext_type(o->type);
+        uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
+        o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
+        if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
+            gdi_handle_entry_ &e = shared[i];
+            /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
+            e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
+            e.ProcessId = o->stock ? 0 : (uint16_t)getpid();
+            e.LockCount = 0;
+            e.Unique = unique;
+            e.Type = (uint8_t)(ext & 0x1Fu);
+            e.Flags = 0;
+            e.UserPointer = 0;
+        }
+        return o->handle;
     }
-    table[i] = o;
-    if (o->stock) stock_count++;
-    if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
-    gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
-    if (!gens[i]) gens[i] = 1;
-    uint8_t ext = ntgdi_ext_type(o->type);
-    uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
-    o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
-    if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
-        gdi_handle_entry_ &e = shared[i];
-        /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
-        e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
-        e.ProcessId = o->stock ? 0 : (uint16_t)getpid();
-        e.LockCount = 0;
-        e.Unique = unique;
-        e.Type = (uint8_t)(ext & 0x1Fu);
-        e.Flags = 0;
-        e.UserPointer = 0;
-    }
-    return o->handle;
+table_full:
+    tt_mf_close_fh(fh);
+    return nullptr;
 }
 static bool type_matches(int want, int have)
 {
@@ -246,7 +253,7 @@ static void init_stock()
         if (i == 15) continue;
         gdi_font *f = new gdi_font(); f->type = G_FONT;
         bool fixed = i == 10 || i == 11 || i == 16;
-        f->lf.lfHeight = i == 17 ? -11 : 16; f->lf.lfWeight = i == 13 || i == 14 || i == 16 ? 700 : 400;
+        f->lf.lfHeight = i == 17 ? -11 : (i == 11 || i == 12) ? 12 : 16; f->lf.lfWeight = i == 13 || i == 14 || i == 16 ? 700 : 400;
         f->lf.lfCharSet = i == 10 ? 255 /* OEM */ : 0; f->lf.lfPitchAndFamily = fixed ? 0x31 : 0x22;
         const char16_t *face = i == 17 ? u"MS Shell Dlg" : fixed ? u"Courier" : i == 12 ? u"MS Sans Serif" : u"System";
         for (int k = 0; face[k] && k < 31; k++) f->lf.lfFaceName[k] = face[k];
@@ -348,6 +355,33 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     if (br->mono) {   /* keep 0/1 so the DC's text and background colours apply */
         for (int yy = 0; yy < b->h; yy++) for (int xx = 0; xx < b->w; xx++) br->pattern[(size_t)yy * b->w + xx] = (b->top[(long)yy * b->pitch + xx / 8] >> (7 - xx % 8)) & 1;
     } else bitmap_to32(b, 0, 0, b->w, b->h, br->pattern.data(), b->w);
+    /* Store bottom-up DIB representation for EMF/WMF pattern brush serialization */
+    {
+        uint32_t stride = (uint32_t)(((uint64_t)b->w * (uint64_t)b->bpp + 31u) / 32u * 4u);
+        uint32_t nbits = stride * (uint32_t)b->h;
+        BIH bi = {};
+        bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
+        bi.biCompression = (b->bpp == 16 || b->bpp == 32) && b->bitfields ? 3u : 0u;
+        bi.biSizeImage = nbits;
+        br->dib_bmi.assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+        if (b->bpp <= 8) {
+            int nc = 1 << b->bpp;
+            for (int i = 0; i < nc; i++) {
+                uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
+                uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
+                br->dib_bmi.insert(br->dib_bmi.end(), q, q + 4);
+            }
+        } else if (bi.biCompression == 3u) {
+            DWORD m[3] = { b->masks[0], b->masks[1], b->masks[2] };
+            br->dib_bmi.insert(br->dib_bmi.end(), (const uint8_t *)m, (const uint8_t *)m + 12);
+        }
+        br->dib_bits.assign(nbits, 0);
+        for (int yy = 0; yy < b->h; yy++) {
+            const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
+            memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
+        }
+        br->dib_usage = 0;
+    }
     HGDIOBJ h = gdi_add(br);
     if (h) brush_orig_hatch[h] = (ULONG_PTR)hb;
     return h;
@@ -1382,6 +1416,18 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     br->pw = view.w; br->ph = view.h;
     br->pattern.resize((size_t)view.w * view.h);
     bitmap_to32(&view, 0, 0, view.w, view.h, br->pattern.data(), view.w);
+    br->dib_usage = usage;
+    br->dib_bmi.assign((const uint8_t *)packed, (const uint8_t *)packed + d.info_size);
+    if (br->dib_bmi.size() >= 40) {
+        uint32_t bsz = 0, img = 0;
+        memcpy(&bsz, br->dib_bmi.data(), 4);
+        memcpy(&img, br->dib_bmi.data() + 20, 4);
+        if (bsz >= 40 && img == 0) {
+            uint32_t sz_img = (uint32_t)bits_bytes;
+            memcpy(br->dib_bmi.data() + 20, &sz_img, 4);
+        }
+    }
+    br->dib_bits.assign((const uint8_t *)packed + d.info_size, (const uint8_t *)packed + d.info_size + bits_bytes);
     std::vector<uint16_t> pal_idxs;
     if (usage == 1 && d.bpp <= 8) {
         int max_c = 1 << d.bpp;
@@ -1557,18 +1603,24 @@ static WINAPI DWORD tt_GetObjectType(HGDIOBJ h)
 }
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
-    gdi_guard g;
-    gdi_obj *o = gdi_get(h);
-    if (!o) return FALSE;
-    if (o->stock) return TRUE;
-    if (o->type == G_DC) return FALSE;
-    if (o->type == G_MEMDC || o->type == G_ENHMETADC || o->type == G_METADC) {   /* DeleteDC: recorder, selections, side maps */
-        dc_free(static_cast<gdi_dc *>(o));
-        return TRUE;
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    {
+        gdi_guard g;
+        gdi_obj *o = gdi_get(h);
+        if (!o) return FALSE;
+        if (o->stock) return TRUE;
+        if (o->type == G_DC) return FALSE;
+        if (o->type == G_MEMDC || o->type == G_ENHMETADC || o->type == G_METADC) {   /* DeleteDC: recorder, selections, side maps */
+            fh = tt_mf_detach_fh(o);
+            dc_free(static_cast<gdi_dc *>(o));
+        } else {
+            tt_mf_object_deleted(o->handle);
+            if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
+            fh = tt_mf_detach_fh(o);
+            destroy(o);
+        }
     }
-    tt_mf_object_deleted(o->handle);
-    if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
-    destroy(o);
+    tt_mf_close_fh(fh);
     return TRUE;
 }
 void tt_gdi::deselect(gdi_obj *o)

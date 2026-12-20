@@ -243,7 +243,10 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFF; }
-    if (dc->mf) { tt_mf_pixel(dc, x, y, c); return c; }
+    if (dc->mf) {
+        tt_mf_pixel(dc, x, y, c);
+        return dc->type == G_METADC ? 1u : 0xFFFFFFFFu;
+    }
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
     RECT ch = { px, py, px + 1, py + 1 };
@@ -267,6 +270,10 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->mf) {
+        tt_mf_floodfill(dc, x, y, c, type);
+        return TRUE;
+    }
     gdi_view v;
     if (!gdi_begin(dc, &v)) return FALSE;
     gdi_paint p;
@@ -688,6 +695,7 @@ static WINAPI int tt_SetICMMode(HDC h, int m)
     int cur = (it != gdi_icm_modes.end()) ? it->second : 1 /* ICM_OFF */;
     if (m == 3 /* ICM_QUERY */) return cur;
     if (m == 1 /* ICM_OFF */ || m == 2 /* ICM_ON */ || m == 4 /* ICM_DONE_OUTSIDEDC */) {
+        if (dc->mf && dc->type == G_ENHMETADC) tt_mf_icm(dc, m);
         gdi_icm_modes[dc->handle] = m;
         return cur;
     }

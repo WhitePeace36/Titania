@@ -405,6 +405,7 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     gdi_region *r = rgn ? get_region(rgn) : nullptr;
     if (rgn && !r) return 0;
+    if (dc->mf) tt_mf_clip_rgn(dc, r ? &r->r : nullptr, mode);
     return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
 }
 WINAPI int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }

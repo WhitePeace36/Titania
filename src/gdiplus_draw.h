@@ -318,6 +318,34 @@ void polys_to_bands(const std::vector<Poly> &polys, bool winding, const INT win[
 const Bands *clip_bands(GpGraphics *g, const INT r[4]);
 void band_op(const Bands &a, const Bands &b, int op, Bands &out);
 
+/* metafile EMF+ recording & direct vector playback (gdiplus_metafile.cpp) */
+bool meta_is_recording(const GpGraphics *g);
+bool meta_is_emfplus(const GpGraphics *g);
+HDC meta_get_dc(GpGraphics *g);
+bool meta_is_rec_dc(const GpGraphics *g, HDC dc);
+void meta_rec_clear(GpGraphics *g, ARGB c);
+void meta_rec_fill_rects(GpGraphics *g, const GpBrush *b, const GpRectF *r, INT n);
+void meta_rec_draw_rects(GpGraphics *g, const GpPen *p, const GpRectF *r, INT n);
+void meta_rec_fill_ellipse(GpGraphics *g, const GpBrush *b, REAL x, REAL y, REAL w, REAL h);
+void meta_rec_draw_ellipse(GpGraphics *g, const GpPen *p, REAL x, REAL y, REAL w, REAL h);
+void meta_rec_draw_lines(GpGraphics *g, const GpPen *p, const GpPointF *pts, INT n);
+void meta_rec_draw_path(GpGraphics *g, const GpPen *p, const GpPath *path);
+void meta_rec_fill_path(GpGraphics *g, const GpBrush *b, const GpPath *path);
+void meta_rec_fill_region(GpGraphics *g, const GpBrush *b, const GpRegion *rgn);
+void meta_rec_draw_image_points(GpGraphics *g, GpImage *img, const GpPointF *pts, INT n, REAL sx, REAL sy, REAL sw, REAL sh, INT src_unit, const GpImageAttributes *ia);
+void meta_rec_draw_driver_string(GpGraphics *g, const WORD *text, INT n, const GpFont *font, const GpBrush *brush, const GpPointF *pos, INT flags, const GpMatrix *m);
+void meta_rec_page_transform(GpGraphics *g, INT unit, REAL scale);
+void meta_rec_world_transform(GpGraphics *g, WORD rec_type, INT order, const REAL *data, UINT nfloats);
+void meta_rec_state(GpGraphics *g, WORD rec_type, UINT state, INT unit, const GpRectF *dst, const GpRectF *src);
+void meta_rec_clip_rect(GpGraphics *g, const GpRectF *r, INT mode);
+void meta_rec_clip_path(GpGraphics *g, const GpPath *p, INT mode);
+void meta_rec_clip_region(GpGraphics *g, const GpRegion *r, INT mode);
+void meta_rec_reset_clip(GpGraphics *g);
+void meta_rec_offset_clip(GpGraphics *g, REAL dx, REAL dy);
+void meta_rec_prop(GpGraphics *g, WORD rec_type, WORD flags, const void *data, UINT sz);
+bool meta_draw_emfplus(GpGraphics *g, GpBitmap *img, const GpPointF *world_pts, REAL sx, REAL sy, REAL sw, REAL sh, const GpImageAttributes *ia, GpStatus *out_st);
+
+
 /* the visible spans of row y within [xa, xb): f(x0, x1) for each; rows are visited top to bottom */
 struct ClipCursor {
     const Bands *b = nullptr;

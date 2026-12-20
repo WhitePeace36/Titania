@@ -717,16 +717,12 @@ static WINAPI BOOL tt_GetCharWidthInfo(HDC hdc, void *info_ptr)
 {
     struct CHAR_WIDTH_INFO_ { LONG lMaxNegA, lMaxNegC, lMinWidthD; };
     if (!valid_dc(hdc) || !info_ptr || !tt_mem_writable(info_ptr, sizeof(CHAR_WIDTH_INFO_))) return FALSE;
-    struct TM_ { LONG h, asc, desc, il, el, ave, max, wt, oh, dx, dy; BYTE pad[16]; };
-    typedef BOOL (WINAPI *gtm_t)(HDC, void *);
-    static void *slot_;
-    auto pGtm = g_fn<gtm_t>(&slot_, "gdi32", "GetTextMetricsW");
-    TM_ tm = {};
-    if (pGtm) pGtm(hdc, &tm);
+    int vals[3] = { 0, 0, 0 };
+    if (!gdi_char_width_info(hdc, vals)) return FALSE;
     CHAR_WIDTH_INFO_ *cwi = (CHAR_WIDTH_INFO_ *)info_ptr;
-    cwi->lMaxNegA = 0;
-    cwi->lMaxNegC = 0;
-    cwi->lMinWidthD = tm.ave > 0 ? tm.ave : 8;
+    cwi->lMaxNegA = vals[0];
+    cwi->lMaxNegC = vals[1];
+    cwi->lMinWidthD = vals[2];
     return TRUE;
 }
 

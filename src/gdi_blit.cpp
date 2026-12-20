@@ -58,6 +58,27 @@ WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !r) return 0;
+    if (dc->mf) {
+        if (r->right <= r->left || r->bottom <= r->top) return 1;
+        HGDIOBJ prev = dc->s.brush;
+        bool need_temp = false;
+        HGDIOBJ use = hb;
+        if ((uintptr_t)hb > 0 && (uintptr_t)hb <= 32) {
+            /* system color index + 1 */
+            typedef DWORD (WINAPI *gsc_t)(int);
+            static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+            use = tt_CreateSolidBrush(gsc ? gsc((int)((uintptr_t)hb - 1)) : 0xFFFFFF);
+            need_temp = true;
+        }
+        gdi_obj *bo = gdi_get(use, G_BRUSH);
+        if (bo) {
+            tt_mf_select(dc, bo->handle, bo);
+            tt_mf_patblt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, 0x00F00021 /* PATCOPY */);
+            if (gdi_obj *po = gdi_get(prev, G_BRUSH)) tt_mf_select(dc, po->handle, po);
+        }
+        if (need_temp && use) tt_DeleteObject(use);
+        return 1;
+    }
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return 1;
     fill_rect_with(dc, r, &p);
@@ -626,7 +647,12 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) {
-        gdi_dc *sdc = rop_uses_src(rop) ? gdi_get_dc(hs) : nullptr;
+        gdi_dc *sdc = gdi_get_dc(hs);
+        if (dc->type == G_METADC) {
+            if (hs && (!sdc || sdc->mf)) return FALSE;
+            tt_mf_blt(dc, x, y, w, h, hs, sx, sy, sw, sh, rop, true);
+            return TRUE;
+        }
         if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
         return TRUE;
@@ -678,7 +704,12 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
 {
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
-    { gdi_guard g; if (!gdi_get_dc(hd)) return FALSE; }
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hd);
+        if (!dc) return FALSE;
+        if (dc->mf && dc->type == G_ENHMETADC) return tt_mf_maskblt(dc, x, y, w, h, hs, sx, sy, mask, mx, my, rop) ? TRUE : FALSE;
+    }
     if (!mask) return tt_BitBlt(hd, x, y, w, h, hs, sx, sy, rop & 0xFFFFFF);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
@@ -739,7 +770,12 @@ static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, i
 {
     (void)mask; (void)mx; (void)my;
     if (!pts || !tt_mem_readable(pts, 3 * sizeof(POINT))) return FALSE;
-    { gdi_guard g; if (!gdi_get_dc(hd) || !gdi_get_dc(hs)) return FALSE; }
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hd);
+        if (!dc || !gdi_get_dc(hs)) return FALSE;
+        if (dc->mf && dc->type == G_ENHMETADC) return tt_mf_plgblt(dc, pts, hs, sx, sy, w, h, mask, mx, my) ? TRUE : FALSE;
+    }
     /* the axis-aligned case; rotated parallelograms are not supported */
     auto sat = [](long long v) { return (int)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
     if (pts[0].y == pts[1].y && pts[0].x == pts[2].x)
@@ -846,6 +882,11 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     src_info si;
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!sdc) return FALSE;
+    if (dc->mf && dc->type == G_ENHMETADC) {
+        if (sdc->mf || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
+        tt_mf_transparentblt(dc, x, y, w, h, hs, sx, sy, sw, sh, key);
+        return TRUE;
+    }
     if (!source_of(dc, sdc, &si) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
     double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
     RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);

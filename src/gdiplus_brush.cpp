@@ -488,7 +488,9 @@ static WINAPI GpStatus tt_GdipBeginContainer2(GpGraphics *g, UINT *state)
 {
     if (!g || !state) return InvalidParameter;
     GP_LOCK(g);
-    return begin_container(g, state);
+    GpStatus st = begin_container(g, state);
+    if (st == Ok && meta_is_emfplus(g)) meta_rec_state(g, 0x4028, *state, 0, nullptr, nullptr);
+    return st;
 }
 static WINAPI GpStatus tt_GdipBeginContainer(GpGraphics *g, const GpRectF *dst, const GpRectF *src, INT unit, UINT *state)
 {
@@ -503,6 +505,7 @@ static WINAPI GpStatus tt_GdipBeginContainer(GpGraphics *g, const GpRectF *dst, 
         m.m[4] = dst->X - src->X * sx * m.m[0]; m.m[5] = dst->Y - src->Y * sy * m.m[3];
     }
     g->st.world = m;
+    if (meta_is_emfplus(g)) meta_rec_state(g, 0x4027, *state, unit, dst, src);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipBeginContainerI(GpGraphics *g, const GpRect *dst, const GpRect *src, INT unit, UINT *state)
@@ -516,7 +519,11 @@ static WINAPI GpStatus tt_GdipEndContainer(GpGraphics *g, UINT state)
     if (!g) return InvalidParameter;
     GP_LOCK(g);
     for (size_t i = g->saved.size(); i-- > 0;)
-        if (g->saved[i].id == state && g->saved[i].container) { g->st = g->saved[i].st; g->saved.resize(i); return Ok; }
+        if (g->saved[i].id == state && g->saved[i].container) {
+            g->st = g->saved[i].st; g->saved.resize(i);
+            if (meta_is_emfplus(g)) meta_rec_state(g, 0x4029, state, 0, nullptr, nullptr);
+            return Ok;
+        }
     return Ok;   /* Windows: an unknown container, or a SaveGraphics state, is ignored */
 }
 /* a comment record: only metafiles keep them */

@@ -59,6 +59,9 @@ struct gdi_mf {
     SIZE dev_px = { 1920, 1080 }, dev_mm = { 508, 286 };
     std::u16string desc, file;
     HDC hdc = nullptr;
+    HANDLE fh = (HANDLE)(intptr_t)-1;   /* open write handle for disk-backed recording */
+    int dc_brush_slot = -1, dc_pen_slot = -1;
+    std::vector<uint32_t> eof_pal;
 };
 
 namespace {
@@ -112,13 +115,48 @@ int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
     switch (o->type) {
     case G_PEN: case G_EXTPEN: {
         gdi_pen *p = static_cast<gdi_pen *>(o);
-        if (m->emf) { begin(m, 38, 0, &s); put32(m->d, ei); put32(m->d, (uint32_t)p->style); put32(m->d, (uint32_t)p->width); put32(m->d, 0); put32(m->d, p->color); }
-        else { begin(m, 0, 0x02FA, &s); put16(m->d, p->style & 0xFFFF); put16(m->d, p->width); put16(m->d, 0); put32(m->d, p->color); }
+        if (m->emf && p->ext) {
+            uint32_t ns = (uint32_t)p->user_style.size();
+            uint32_t rec_sz = 56u + ns * 4u;   /* Win11: extra trailing 0 DWORD after elpStyleEntry[ns] */
+            begin(m, 95 /* EMR_EXTCREATEPEN */, 0, &s);
+            put32(m->d, ei); put32(m->d, rec_sz); put32(m->d, 0); put32(m->d, rec_sz); put32(m->d, 0);
+            put32(m->d, (uint32_t)p->style); put32(m->d, (uint32_t)p->width); put32(m->d, (uint32_t)p->brush_style);
+            put32(m->d, p->color); put32(m->d, (uint32_t)p->hatch); put32(m->d, ns);
+            for (DWORD st : p->user_style) put32(m->d, st);
+            put32(m->d, 0);
+        } else if (m->emf) {
+            begin(m, 38, 0, &s); put32(m->d, ei); put32(m->d, (uint32_t)p->style); put32(m->d, (uint32_t)p->width); put32(m->d, 0); put32(m->d, p->color);
+        } else {
+            begin(m, 0, 0x02FA, &s); put16(m->d, p->style & 0xFFFF); put16(m->d, p->width); put16(m->d, 0); put32(m->d, p->color);
+        }
         break;
     }
     case G_BRUSH: {
         gdi_brush *b = static_cast<gdi_brush *>(o);
-        int style = b->style == 3 || b->style == 5 ? 0 : b->style;     /* pattern brushes: their colour as solid (no pattern records yet) */
+        if ((b->style == 3 || b->style == 5) && !b->dib_bmi.empty()) {
+            if (m->emf) {
+                bool mono = b->mono;
+                uint32_t rt = mono ? 93u /* EMR_CREATEMONOBRUSH */ : 94u /* EMR_CREATEDIBPATTERNBRUSHPT */;
+                uint32_t usage = mono ? 2u /* DIB_PAL_INDICES */ : b->dib_usage;
+                size_t bmi_len = (mono && b->dib_bmi.size() >= 40) ? 40u : b->dib_bmi.size();
+                size_t bmi_pad = (bmi_len + 3u) & ~3u;
+                begin(m, rt, 0, &s);
+                put32(m->d, ei); put32(m->d, usage);
+                put32(m->d, 36u); put32(m->d, (uint32_t)bmi_len);
+                put32(m->d, (uint32_t)(36u + bmi_pad)); put32(m->d, (uint32_t)b->dib_bits.size());
+                put32(m->d, 0x20000000u);   /* Win11 4-byte reserved gap before BMI */
+                m->d.insert(m->d.end(), b->dib_bmi.begin(), b->dib_bmi.begin() + (long)bmi_len);
+                while ((m->d.size() - s) % 4) m->d.push_back(0);
+                m->d.insert(m->d.end(), b->dib_bits.begin(), b->dib_bits.end());
+            } else {
+                begin(m, 0, 0x0142 /* META_DIBCREATEPATTERNBRUSH */, &s);
+                put16(m->d, b->style == 3 ? 3 : 5); put16(m->d, (int)b->dib_usage);
+                m->d.insert(m->d.end(), b->dib_bmi.begin(), b->dib_bmi.end());
+                m->d.insert(m->d.end(), b->dib_bits.begin(), b->dib_bits.end());
+            }
+            break;
+        }
+        int style = b->style == 3 || b->style == 5 ? 0 : b->style;
         if (m->emf) { begin(m, 39, 0, &s); put32(m->d, ei); put32(m->d, (uint32_t)style); put32(m->d, b->color); put32(m->d, (uint32_t)b->hatch); }
         else { begin(m, 0, 0x02FC, &s); put16(m->d, style); put32(m->d, b->color); put16(m->d, b->hatch); }
         break;
@@ -142,9 +180,17 @@ int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
     }
     case G_PAL: {
         gdi_palette *p = static_cast<gdi_palette *>(o);
-        if (m->emf) { begin(m, 49, 0, &s); put32(m->d, ei); put16(m->d, 0x300); put16(m->d, (int)p->entries.size()); }
-        else { begin(m, 0, 0x00F7, &s); put16(m->d, 0x300); put16(m->d, (int)p->entries.size()); }
-        for (uint32_t e : p->entries) put32(m->d, e);
+        if (m->emf) {
+            begin(m, 49, 0, &s); put32(m->d, ei); put16(m->d, 0x300); put16(m->d, (int)p->entries.size());
+            for (uint32_t e : p->entries) {
+                uint32_t v = e & 0x00FFFFFFu;   /* Win11 clears peFlags in EMR_CREATEPALETTE */
+                put32(m->d, v);
+                m->eof_pal.push_back(v);
+            }
+        } else {
+            begin(m, 0, 0x00F7, &s); put16(m->d, 0x300); put16(m->d, (int)p->entries.size());
+            for (uint32_t e : p->entries) put32(m->d, e);
+        }
         break;
     }
     default: m->objs[slot] = nullptr; return -1;
@@ -156,6 +202,7 @@ int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
 
 /* ---------------------------------------------------------------- the recording side (gdi.h) */
 
+void tt_mf_grow(gdi_dc *dc, int x, int y) { if (dc && dc->mf) grow(dc, x, y); }
 void tt_mf_int(gdi_dc *dc, int o, int v)
 {
     gdi_mf *m = dc->mf; size_t s;
@@ -180,16 +227,21 @@ void tt_mf_rect(gdi_dc *dc, int o, int l, int t, int r, int b)
 {
     gdi_mf *m = dc->mf; size_t s;
     begin(m, emr_type[o], wmf_fn[o], &s);
-    if (m->emf) { put32(m->d, (uint32_t)l); put32(m->d, (uint32_t)t); put32(m->d, (uint32_t)r); put32(m->d, (uint32_t)b); }
-    else { put16(m->d, b); put16(m->d, r); put16(m->d, t); put16(m->d, l); }
+    if (m->emf) {
+        int adj = (dc->s.graphics == 1 && (o == O_RECTANGLE || o == O_ELLIPSE)) ? 1 : 0;
+        put32(m->d, (uint32_t)l); put32(m->d, (uint32_t)t); put32(m->d, (uint32_t)(r - adj)); put32(m->d, (uint32_t)(b - adj));
+    } else { put16(m->d, b); put16(m->d, r); put16(m->d, t); put16(m->d, l); }
     end(m, s);
     if (o == O_RECTANGLE || o == O_ELLIPSE) { grow(dc, l, t); grow(dc, r - 1, b - 1); }
 }
 void tt_mf_roundrect(gdi_dc *dc, int l, int t, int r, int b, int w, int h)
 {
     gdi_mf *m = dc->mf; size_t s;
-    if (m->emf) { begin(m, 44, 0, &s); for (int v : { l, t, r, b, w, h }) put32(m->d, (uint32_t)v); }
-    else { begin(m, 0, 0x061C, &s); for (int v : { h, w, b, r, t, l }) put16(m->d, v); }
+    if (m->emf) {
+        int adj = dc->s.graphics == 1 ? 1 : 0;
+        begin(m, 44, 0, &s);
+        for (int v : { l, t, r - adj, b - adj, w, h }) put32(m->d, (uint32_t)v);
+    } else { begin(m, 0, 0x061C, &s); for (int v : { h, w, b, r, t, l }) put16(m->d, v); }
     end(m, s);
     grow(dc, l, t); grow(dc, r - 1, b - 1);
 }
@@ -197,8 +249,10 @@ void tt_mf_arc(gdi_dc *dc, int o, int l, int t, int r, int b, int xs, int ys, in
 {
     gdi_mf *m = dc->mf; size_t s;
     begin(m, emr_type[o], wmf_fn[o], &s);
-    if (m->emf) for (int v : { l, t, r, b, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
-    else for (int v : { ye, xe, ys, xs, b, r, t, l }) put16(m->d, v);
+    if (m->emf) {
+        int adj = dc->s.graphics == 1 ? 1 : 0;
+        for (int v : { l, t, r - adj, b - adj, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
+    } else for (int v : { ye, xe, ys, xs, b, r, t, l }) put16(m->d, v);
     end(m, s);
     grow(dc, l, t); grow(dc, r - 1, b - 1);
 }
@@ -217,12 +271,17 @@ void tt_mf_poly(gdi_dc *dc, int o, const POINT *p, int n)
     bool small = m->emf && fits16(p, n);
     begin(m, emr_type[o] + (small ? 83 : 0), wmf_fn[o], &s);   /* EMR_POLY*16 when every point fits (Windows) */
     if (m->emf) {
-        RECT bb = { 0, 0, 0, 0 };
+        RECT bb = { 0, 0, -1, -1 };
         put32(m->d, 0); put32(m->d, 0); put32(m->d, 0); put32(m->d, 0);   /* rclBounds: filled below */
         size_t at = m->d.size() - 16;
         put32(m->d, (uint32_t)n);
-        for (int i = 0; i < n; i++) { if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
-            if (!i) bb = { p[i].x, p[i].y, p[i].x, p[i].y }; else { if (p[i].x < bb.left) bb.left = p[i].x; if (p[i].y < bb.top) bb.top = p[i].y; if (p[i].x > bb.right) bb.right = p[i].x; if (p[i].y > bb.bottom) bb.bottom = p[i].y; } }
+        for (int i = 0; i < n; i++) {
+            if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
+            if (!dc->path.open) {
+                if (!i) bb = { p[i].x, p[i].y, p[i].x, p[i].y };
+                else { if (p[i].x < bb.left) bb.left = p[i].x; if (p[i].y < bb.top) bb.top = p[i].y; if (p[i].x > bb.right) bb.right = p[i].x; if (p[i].y > bb.bottom) bb.bottom = p[i].y; }
+            }
+        }
         memcpy(&m->d[at], &bb, 16);
     } else {
         put16(m->d, n);
@@ -253,6 +312,181 @@ void tt_mf_polypolygon(gdi_dc *dc, const POINT *p, const int *counts, int npoly)
     end(m, s);
     for (int i = 0; i < total; i++) grow(dc, p[i].x, p[i].y);
 }
+void tt_mf_polypolyline(gdi_dc *dc, const POINT *p, const DWORD *counts, DWORD npoly)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    DWORD total = 0; bool valid_poly = npoly > 0;
+    for (DWORD i = 0; i < npoly; i++) { if (counts[i] < 2) valid_poly = false; total += counts[i]; }
+    bool small = fits16(p, (int)total);
+    begin(m, small ? 90 /* EMR_POLYPOLYLINE16 */ : 7 /* EMR_POLYPOLYLINE */, 0, &s);
+    RECT bb = { 0, 0, -1, -1 };
+    if (valid_poly && !dc->path.open) {
+        for (DWORD i = 0; i < total; i++) {
+            if (!i) bb = { p[i].x, p[i].y, p[i].x, p[i].y };
+            else { if (p[i].x < bb.left) bb.left = p[i].x; if (p[i].y < bb.top) bb.top = p[i].y; if (p[i].x > bb.right) bb.right = p[i].x; if (p[i].y > bb.bottom) bb.bottom = p[i].y; }
+        }
+    }
+    for (LONG v : { bb.left, bb.top, bb.right, bb.bottom }) put32(m->d, (uint32_t)v);
+    put32(m->d, npoly); put32(m->d, total);
+    for (DWORD i = 0; i < npoly; i++) put32(m->d, counts[i]);
+    for (DWORD i = 0; i < total; i++) {
+        if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
+    }
+    end(m, s);
+    if (valid_poly) for (DWORD i = 0; i < total; i++) grow(dc, p[i].x, p[i].y);
+}
+void tt_mf_polydraw(gdi_dc *dc, const POINT *p, const BYTE *types, int n)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    bool small = fits16(p, n);
+    begin(m, small ? 92 /* EMR_POLYDRAW16 */ : 56 /* EMR_POLYDRAW */, 0, &s);
+    RECT bb = { 0, 0, -1, -1 };
+    if (!dc->path.open) {
+        for (int i = 0; i < n; i++) {
+            if (!i) bb = { p[i].x, p[i].y, p[i].x, p[i].y };
+            else { if (p[i].x < bb.left) bb.left = p[i].x; if (p[i].y < bb.top) bb.top = p[i].y; if (p[i].x > bb.right) bb.right = p[i].x; if (p[i].y > bb.bottom) bb.bottom = p[i].y; }
+        }
+    }
+    for (LONG v : { bb.left, bb.top, bb.right, bb.bottom }) put32(m->d, (uint32_t)v);
+    put32(m->d, (uint32_t)n);
+    for (int i = 0; i < n; i++) {
+        if (small) { put16(m->d, p[i].x); put16(m->d, p[i].y); } else { put32(m->d, (uint32_t)p[i].x); put32(m->d, (uint32_t)p[i].y); }
+    }
+    for (int i = 0; i < n; i++) m->d.push_back(types[i]);
+    end(m, s);
+    for (int i = 0; i < n; i++) grow(dc, p[i].x, p[i].y);
+}
+void tt_mf_anglearc(gdi_dc *dc, int x, int y, DWORD radius, float start, float sweep)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    begin(m, 41 /* EMR_ANGLEARC */, 0, &s);
+    put32(m->d, (uint32_t)x); put32(m->d, (uint32_t)y); put32(m->d, radius);
+    uint32_t bs = 0, bw = 0; memcpy(&bs, &start, 4); memcpy(&bw, &sweep, 4);
+    put32(m->d, bs); put32(m->d, bw);
+    end(m, s);
+    grow(dc, x - (int)radius, y - (int)radius); grow(dc, x + (int)radius, y + (int)radius);
+}
+void tt_mf_arcto(gdi_dc *dc, int l, int t, int r, int b, int xs, int ys, int xe, int ye)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    int adj = dc->s.graphics == 1 ? 1 : 0;
+    begin(m, 55 /* EMR_ARCTO */, 0, &s);
+    for (int v : { l, t, r - adj, b - adj, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
+    end(m, s);
+    grow(dc, l, t); grow(dc, r - 1, b - 1);
+}
+void tt_mf_floodfill(gdi_dc *dc, int x, int y, COLORREF c, UINT type)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (m->emf) {
+        begin(m, 53 /* EMR_EXTFLOODFILL */, 0, &s);
+        put32(m->d, (uint32_t)x); put32(m->d, (uint32_t)y); put32(m->d, c); put32(m->d, type);
+    } else {
+        begin(m, 0, 0x0548 /* META_EXTFLOODFILL */, &s);
+        put16(m->d, (int)type); put32(m->d, c); put16(m->d, y); put16(m->d, x);
+    }
+    end(m, s);
+}
+void tt_mf_realize_palette(gdi_dc *dc)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (m->emf) begin(m, 52 /* EMR_REALIZEPALETTE */, 0, &s);
+    else begin(m, 0, 0x0035 /* META_REALIZEPALETTE */, &s);
+    end(m, s);
+}
+void tt_mf_xform(gdi_dc *dc, const float xf[6], DWORD mode, bool modify)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    begin(m, modify ? 36 /* EMR_MODIFYWORLDTRANSFORM */ : 35 /* EMR_SETWORLDTRANSFORM */, 0, &s);
+    const uint8_t *p = (const uint8_t *)xf;
+    m->d.insert(m->d.end(), p, p + 24);
+    if (modify) put32(m->d, mode);
+    end(m, s);
+}
+void tt_mf_icm(gdi_dc *dc, int mode)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    begin(m, 98 /* EMR_SETICMMODE */, 0, &s);
+    put32(m->d, (uint32_t)mode);
+    end(m, s);
+}
+void tt_mf_miter(gdi_dc *dc, float limit)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m || !m->emf) return;
+    uint32_t bits = 0; memcpy(&bits, &limit, 4);
+    begin(m, 58 /* EMR_SETMITERLIMIT */, 0, &s);
+    put32(m->d, bits);
+    end(m, s);
+}
+void tt_mf_clip_rgn(gdi_dc *dc, const pixman_region32_t *rgn, int mode)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!m) return;
+    if (m->emf) {
+        begin(m, 75 /* EMR_EXTSELECTCLIPRGN */, 0, &s);
+        if (!rgn) {
+            put32(m->d, 0); put32(m->d, (uint32_t)mode);
+        } else {
+            int n = 0;
+            const pixman_box32_t *boxes = pixman_region32_rectangles(const_cast<pixman_region32_t *>(rgn), &n);
+            const pixman_box32_t *ext = pixman_region32_extents(const_cast<pixman_region32_t *>(rgn));
+            uint32_t cb = 32u + (uint32_t)n * 16u;
+            put32(m->d, cb); put32(m->d, (uint32_t)mode);
+            put32(m->d, 32); put32(m->d, 1 /* RDH_RECTANGLES */); put32(m->d, (uint32_t)n); put32(m->d, (uint32_t)n * 16u);
+            put32(m->d, (uint32_t)ext->x1); put32(m->d, (uint32_t)ext->y1); put32(m->d, (uint32_t)ext->x2); put32(m->d, (uint32_t)ext->y2);
+            for (int i = 0; i < n; i++) {
+                put32(m->d, (uint32_t)boxes[i].x1); put32(m->d, (uint32_t)boxes[i].y1);
+                put32(m->d, (uint32_t)boxes[i].x2); put32(m->d, (uint32_t)boxes[i].y2);
+            }
+        }
+        end(m, s);
+        return;
+    }
+    /* WMF: META_CREATEREGION (0x06FF) + META_SELECTOBJECT (0x012D) when selecting a non-null region */
+    if (!rgn) return;
+    int n = 0;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(const_cast<pixman_region32_t *>(rgn), &n);
+    const pixman_box32_t *ext = pixman_region32_extents(const_cast<pixman_region32_t *>(rgn));
+    size_t slot = 0;
+    while (slot < m->objs.size() && m->objs[slot]) slot++;
+    if (slot == m->objs.size()) m->objs.push_back(nullptr);
+    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
+    /* group sorted boxes into horizontal scans */
+    struct scan_t { int y1, y2; std::vector<std::pair<int, int>> xs; };
+    std::vector<scan_t> scans;
+    for (int i = 0; i < n; i++) {
+        if (!scans.empty() && scans.back().y1 == boxes[i].y1 && scans.back().y2 == boxes[i].y2)
+            scans.back().xs.push_back({ boxes[i].x1, boxes[i].x2 });
+        else
+            scans.push_back({ boxes[i].y1, boxes[i].y2, { { boxes[i].x1, boxes[i].x2 } } });
+    }
+    int max_scan = 0;
+    uint16_t rgn_bytes = 24;
+    for (const auto &sc : scans) {
+        if ((int)sc.xs.size() * 2 > max_scan) max_scan = (int)sc.xs.size() * 2;
+        rgn_bytes = (uint16_t)(rgn_bytes + 8 + sc.xs.size() * 4);
+    }
+    begin(m, 0, 0x06FF /* META_CREATEREGION */, &s);
+    put16(m->d, 0); put16(m->d, 6); put16(m->d, 0x2F6); put16(m->d, 0);
+    put16(m->d, rgn_bytes); put16(m->d, (int)scans.size()); put16(m->d, max_scan);
+    put16(m->d, ext->x1); put16(m->d, ext->y1); put16(m->d, ext->x2); put16(m->d, ext->y2);
+    for (const auto &sc : scans) {
+        int c2 = (int)sc.xs.size() * 2;
+        put16(m->d, c2); put16(m->d, sc.y1); put16(m->d, sc.y2);
+        for (auto &x : sc.xs) { put16(m->d, x.first); put16(m->d, x.second); }
+        put16(m->d, c2);
+    }
+    end(m, s);
+    begin(m, 0, 0x012D /* META_SELECTOBJECT */, &s); put16(m->d, (int)slot); end(m, s);
+    begin(m, 0, 0x01F0 /* META_DELETEOBJECT */, &s); put16(m->d, (int)slot); end(m, s);
+}
 void tt_mf_pixel(gdi_dc *dc, int x, int y, COLORREF c)
 {
     gdi_mf *m = dc->mf; size_t s;
@@ -274,7 +508,20 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
         for (int i = 0; i < 6; i++) put32(m->d, 0);   /* crBkColorSrc, iUsageSrc, offBmiSrc, cbBmiSrc, offBitsSrc, cbBitsSrc */
     } else { begin(m, 0, 0x061D, &s); put32(m->d, rop); put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x); }
     end(m, s);
-    grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+    if (m->emf && !dc->path.open) {
+        G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+        POINT pts[2] = { { x, y }, { x + w, y + h } };
+        LPtoDP_((HDC)dc->handle, pts, 2);
+        LONG x0 = std::min(pts[0].x, pts[1].x), x1 = std::max(pts[0].x, pts[1].x) - 1;
+        LONG y0 = std::min(pts[0].y, pts[1].y), y1 = std::max(pts[0].y, pts[1].y) - 1;
+        if (x1 >= x0 && y1 >= y0) {
+            RECT &b = m->bounds;
+            if (x0 < b.left) b.left = x0;
+            if (y0 < b.top) b.top = y0;
+            if (x1 > b.right) b.right = x1;
+            if (y1 > b.bottom) b.bottom = y1;
+        }
+    }
 }
 /* a DIB drawn into the rectangle: META_STRETCHDIB / EMR_STRETCHDIBITS */
 static void mf_dib_sizes(const void *bih, UINT usage, size_t *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
@@ -307,7 +554,7 @@ static void emf_copy_bmi(bytes *out, const void *bih, UINT usage, size_t *out_st
         size_t stride = (((size_t)w * (size_t)bpp + 31u) / 32u) * 4u;
         BIH_ bi = {};
         bi.biSize = sizeof bi; bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = (WORD)bpp;
-        bi.biSizeImage = (DWORD)(stride * (size_t)h);
+        bi.biSizeImage = 0;   /* Win11 leaves biSizeImage=0 when upgrading BITMAPCOREHEADER */
         out->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
         if (bpp > 0 && bpp <= 8 && usage != 2) {
             int nc = 1 << bpp;
@@ -348,7 +595,20 @@ void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, i
     }
     const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
     end(m, s);
-    grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+    if (m->emf && !dc->path.open) {
+        G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+        POINT pts[2] = { { x, y }, { x + w, y + h } };
+        LPtoDP_((HDC)dc->handle, pts, 2);
+        LONG x0 = std::min(pts[0].x, pts[1].x), x1 = std::max(pts[0].x, pts[1].x) - 1;
+        LONG y0 = std::min(pts[0].y, pts[1].y), y1 = std::max(pts[0].y, pts[1].y) - 1;
+        if (x1 >= x0 && y1 >= y0) {
+            RECT &b = m->bounds;
+            if (x0 < b.left) b.left = x0;
+            if (y0 < b.top) b.top = y0;
+            if (x1 > b.right) b.right = x1;
+            if (y1 > b.bottom) b.bottom = y1;
+        }
+    }
 }
 void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
 {
@@ -474,9 +734,14 @@ static bool emf_pack_src_dib(gdi_dc *sdc, bytes *bmi_out, bytes *bits_out, XFORM
         bmi_out->insert(bmi_out->end(), (const uint8_t *)m, (const uint8_t *)m + 12);
     }
     bits_out->assign(nbits, 0);
+    size_t row_bytes = ((size_t)b->w * (size_t)b->bpp + 7u) / 8u;
+    uint8_t tail_mask = (b->bpp == 1 && (b->w & 7)) ? (uint8_t)(0xFFu << (8 - (b->w & 7))) : 0xFFu;
     for (int y = 0; y < b->h; y++) {
         const uint8_t *sr = b->top + (long)(b->h - 1 - y) * b->pitch;
-        memcpy(bits_out->data() + (size_t)y * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
+        uint8_t *dr = bits_out->data() + (size_t)y * stride;
+        size_t cp = std::min<size_t>(row_bytes, (size_t)b->stride);
+        memcpy(dr, sr, cp);
+        if (tail_mask != 0xFFu && cp > 0) dr[cp - 1] &= tail_mask;
     }
     return true;
 }
@@ -506,24 +771,148 @@ void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, 
         grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
         return;
     }
-    G32(CreateCompatibleDC, HDC (WINAPI *)(HDC));
-    G32(CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
-    G32(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ));
-    G32(BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
-    G32(DeleteDC, BOOL (WINAPI *)(HDC));
-    G32(DeleteObject, BOOL (WINAPI *)(HGDIOBJ));
-    BIH_ bi = { sizeof bi, sw, -sh, 1, 32, 0, 0, 0, 0, 0, 0 };
-    void *bits = nullptr;
-    HDC mem = CreateCompatibleDC_(nullptr);
-    HANDLE bmp = CreateDIBSection_(nullptr, &bi, 0, &bits, nullptr, 0);
-    if (mem && bmp) {
-        HGDIOBJ old = SelectObject_(mem, bmp);
-        BitBlt_(mem, 0, 0, sw, sh, src, sx, sy, 0x00CC0020 /* SRCCOPY */);
-        SelectObject_(mem, old);
-        tt_mf_dib(dc, x, y, w, h, 0, 0, sw, sh, bits, &bi, 0, rop);
+    gdi_dc *sdc = gdi_get_dc(src);
+    bytes bmi, bits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+    if (!emf_pack_src_dib(sdc, &bmi, &bits, &xf, &bk)) return;
+    size_t s;
+    begin(m, 0, stretch ? 0x0B41 /* META_DIBSTRETCHBLT */ : 0x0940 /* META_DIBBITBLT */, &s);
+    put32(m->d, rop);
+    if (stretch) { put16(m->d, sh); put16(m->d, sw); }
+    put16(m->d, sy); put16(m->d, sx); put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
+    m->d.insert(m->d.end(), bmi.begin(), bmi.end());
+    m->d.insert(m->d.end(), bits.begin(), bits.end());
+    end(m, s);
+}
+static bool emf_pack_bitmap_dib(gdi_bitmap *b, bytes *bmi_out, bytes *bits_out, bool no_palette = false)
+{
+    if (!b || !b->top || b->w <= 0 || b->h <= 0) return false;
+    uint32_t stride = (uint32_t)(((uint64_t)b->w * (uint64_t)b->bpp + 31u) / 32u * 4u);
+    uint32_t nbits = stride * (uint32_t)b->h;
+    BIH_ bi = {};
+    bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
+    bi.biCompression = (b->bpp == 16 || b->bpp == 32) ? 3u : 0u;
+    bi.biSizeImage = nbits;
+    bmi_out->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+    if (b->bpp <= 8 && !no_palette) {
+        int nc = 1 << b->bpp;
+        for (int i = 0; i < nc; i++) {
+            uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
+            uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
+            bmi_out->insert(bmi_out->end(), q, q + 4);
+        }
+    } else if (b->bpp == 16 || b->bpp == 32) {
+        DWORD m[3];
+        if (b->bitfields) { m[0] = b->masks[0]; m[1] = b->masks[1]; m[2] = b->masks[2]; }
+        else if (b->bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; }
+        else { m[0] = 0x7C00; m[1] = 0x03E0; m[2] = 0x001F; }
+        bmi_out->insert(bmi_out->end(), (const uint8_t *)m, (const uint8_t *)m + 12);
     }
-    if (bmp) DeleteObject_(bmp);
-    if (mem) DeleteDC_(mem);
+    bits_out->assign(nbits, 0);
+    size_t row_bytes = ((size_t)b->w * (size_t)b->bpp + 7u) / 8u;
+    uint8_t tail_mask = (b->bpp == 1 && (b->w & 7)) ? (uint8_t)(0xFFu << (8 - (b->w & 7))) : 0xFFu;
+    for (int y = 0; y < b->h; y++) {
+        const uint8_t *sr = b->top + (long)(b->h - 1 - y) * b->pitch;
+        uint8_t *dr = bits_out->data() + (size_t)y * stride;
+        size_t cp = std::min<size_t>(row_bytes, (size_t)b->stride);
+        memcpy(dr, sr, cp);
+        if (tail_mask != 0xFFu && cp > 0) dr[cp - 1] &= tail_mask;
+    }
+    return true;
+}
+void tt_mf_transparentblt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, UINT key)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return;
+    gdi_dc *sdc = gdi_get_dc(src);
+    bytes bmi, bits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+    if (!emf_pack_src_dib(sdc, &bmi, &bits, &xf, &bk)) return;
+    size_t s;
+    begin(m, 116 /* EMR_TRANSPARENTBLT */, 0, &s);
+    for (int v : { x, y, x + w - 1, y + h - 1, x, y, w, h }) put32(m->d, (uint32_t)v);
+    put32(m->d, key);
+    put32(m->d, (uint32_t)sx); put32(m->d, (uint32_t)sy);
+    const uint8_t *xp = (const uint8_t *)&xf; m->d.insert(m->d.end(), xp, xp + sizeof xf);
+    put32(m->d, bk); put32(m->d, 0 /* DIB_RGB_COLORS */);
+    put32(m->d, 108); put32(m->d, (uint32_t)bmi.size());
+    put32(m->d, 108 + (uint32_t)bmi.size()); put32(m->d, (uint32_t)bits.size());
+    put32(m->d, (uint32_t)sw); put32(m->d, (uint32_t)sh);
+    m->d.insert(m->d.end(), bmi.begin(), bmi.end());
+    m->d.insert(m->d.end(), bits.begin(), bits.end());
+    end(m, s);
+    grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+}
+bool tt_mf_maskblt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return false;
+    gdi_dc *sdc = gdi_get_dc(src);
+    bytes sbmi, sbits, mbmi, mbits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+    if (!emf_pack_src_dib(sdc, &sbmi, &sbits, &xf, &bk)) return false;
+    if (mask) {
+        gdi_bitmap *mb = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
+        if (!mb || mb->bpp != 1 || !emf_pack_bitmap_dib(mb, &mbmi, &mbits, true)) return false;
+    }
+    uint32_t off_sbmi = 128u, off_sbits = off_sbmi + (uint32_t)sbmi.size();
+    uint32_t off_mbmi = mbmi.empty() ? 0u : off_sbits + (uint32_t)sbits.size();
+    uint32_t off_mbits = mbits.empty() ? 0u : off_mbmi + (uint32_t)mbmi.size();
+    size_t s;
+    begin(m, 78 /* EMR_MASKBLT */, 0, &s);
+    for (int v : { x, y, x + w - 1, y + h - 1, x, y, w, h }) put32(m->d, (uint32_t)v);
+    put32(m->d, rop);
+    put32(m->d, (uint32_t)sx); put32(m->d, (uint32_t)sy);
+    const uint8_t *xp = (const uint8_t *)&xf; m->d.insert(m->d.end(), xp, xp + sizeof xf);
+    put32(m->d, bk); put32(m->d, 0);
+    put32(m->d, off_sbmi); put32(m->d, (uint32_t)sbmi.size());
+    put32(m->d, off_sbits); put32(m->d, (uint32_t)sbits.size());
+    put32(m->d, (uint32_t)mx); put32(m->d, (uint32_t)my); put32(m->d, 2u /* DIB_PAL_INDICES */);
+    put32(m->d, off_mbmi); put32(m->d, (uint32_t)mbmi.size());
+    put32(m->d, off_mbits); put32(m->d, (uint32_t)mbits.size());
+    m->d.insert(m->d.end(), sbmi.begin(), sbmi.end());
+    m->d.insert(m->d.end(), sbits.begin(), sbits.end());
+    m->d.insert(m->d.end(), mbmi.begin(), mbmi.end());
+    m->d.insert(m->d.end(), mbits.begin(), mbits.end());
+    end(m, s);
+    grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+    return true;
+}
+bool tt_mf_plgblt(gdi_dc *dc, const POINT *pts, HDC src, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return false;
+    gdi_dc *sdc = gdi_get_dc(src);
+    bytes sbmi, sbits, mbmi, mbits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+    if (!emf_pack_src_dib(sdc, &sbmi, &sbits, &xf, &bk)) return false;
+    if (mask) {
+        gdi_bitmap *mb = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
+        if (!mb || mb->bpp != 1 || !emf_pack_bitmap_dib(mb, &mbmi, &mbits, true)) return false;
+    }
+    POINT p3 = { pts[1].x + pts[2].x - pts[0].x, pts[1].y + pts[2].y - pts[0].y };
+    LONG bx0 = std::min(std::min(pts[0].x, pts[1].x), std::min(pts[2].x, p3.x));
+    LONG bx1 = std::max(std::max(pts[0].x, pts[1].x), std::max(pts[2].x, p3.x));
+    LONG by0 = std::min(std::min(pts[0].y, pts[1].y), std::min(pts[2].y, p3.y));
+    LONG by1 = std::max(std::max(pts[0].y, pts[1].y), std::max(pts[2].y, p3.y));
+    uint32_t off_sbmi = 140u, off_sbits = off_sbmi + (uint32_t)sbmi.size();
+    uint32_t off_mbmi = mbmi.empty() ? 0u : off_sbits + (uint32_t)sbits.size();
+    uint32_t off_mbits = mbits.empty() ? 0u : off_mbmi + (uint32_t)mbmi.size();
+    size_t s;
+    begin(m, 79 /* EMR_PLGBLT */, 0, &s);
+    for (LONG v : { bx0, by0, bx1, by1 }) put32(m->d, (uint32_t)v);
+    for (int i = 0; i < 3; i++) { put32(m->d, (uint32_t)pts[i].x); put32(m->d, (uint32_t)pts[i].y); }
+    put32(m->d, (uint32_t)sx); put32(m->d, (uint32_t)sy); put32(m->d, (uint32_t)w); put32(m->d, (uint32_t)h);
+    const uint8_t *xp = (const uint8_t *)&xf; m->d.insert(m->d.end(), xp, xp + sizeof xf);
+    put32(m->d, bk); put32(m->d, 0);
+    put32(m->d, off_sbmi); put32(m->d, (uint32_t)sbmi.size());
+    put32(m->d, off_sbits); put32(m->d, (uint32_t)sbits.size());
+    put32(m->d, (uint32_t)mx); put32(m->d, (uint32_t)my); put32(m->d, 2u /* DIB_PAL_INDICES */);
+    put32(m->d, off_mbmi); put32(m->d, (uint32_t)mbmi.size());
+    put32(m->d, off_mbits); put32(m->d, (uint32_t)mbits.size());
+    m->d.insert(m->d.end(), sbmi.begin(), sbmi.end());
+    m->d.insert(m->d.end(), sbits.begin(), sbits.end());
+    m->d.insert(m->d.end(), mbmi.begin(), mbmi.end());
+    m->d.insert(m->d.end(), mbits.begin(), mbits.end());
+    end(m, s);
+    grow(dc, bx0, by0); grow(dc, bx1, by1);
+    return true;
 }
 bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD bf, int dsw, int dsh)
 {
@@ -561,14 +950,22 @@ void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg, bool has_arg)
 }
 /* EMR_FILLPATH / EMR_STROKEANDFILLPATH / EMR_STROKEPATH: rclBounds then nothing
  * shortcut: empty bounds (the EMF DC keeps no path geometry), compute the stroked path's bounds when a program needs them */
-void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type)
+void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type, const RECT *bounds)
 {
     gdi_mf *m = dc->mf;
     if (!m || !m->emf) return;
+    RECT b = bounds ? *bounds : RECT{ 0, 0, -1, -1 };
     size_t s;
     begin(m, rec_type, 0, &s);
-    for (int32_t v : { 0, 0, -1, -1 }) put32(m->d, (uint32_t)v);
+    for (int32_t v : { (int32_t)b.left, (int32_t)b.top, (int32_t)b.right, (int32_t)b.bottom }) put32(m->d, (uint32_t)v);
     end(m, s);
+    if (b.right >= b.left && b.bottom >= b.top) {
+        RECT &mb = m->bounds;
+        if (b.left < mb.left) mb.left = b.left;
+        if (b.top < mb.top) mb.top = b.top;
+        if (b.right > mb.right) mb.right = b.right;
+        if (b.bottom > mb.bottom) mb.bottom = b.bottom;
+    }
 }
 void tt_mf_layout(gdi_dc *dc, DWORD layout)
 {
@@ -621,14 +1018,44 @@ bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx,
     grow(dc, b.left, b.top); grow(dc, b.right, b.bottom);
     return true;
 }
+void tt_mf_dc_color(gdi_dc *dc, bool pen, COLORREF c)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return;
+    G32(GetStockObject, HGDIOBJ (WINAPI *)(int));
+    if (pen && dc->s.pen != GetStockObject_(19 /* DC_PEN */)) return;
+    if (!pen && dc->s.brush != GetStockObject_(18 /* DC_BRUSH */)) return;
+    int &slot_ref = pen ? m->dc_pen_slot : m->dc_brush_slot;
+    size_t s;
+    if (slot_ref >= 0) {
+        begin(m, 40 /* EMR_DELETEOBJECT */, 0, &s); put32(m->d, (uint32_t)slot_ref + 1); end(m, s);
+        if ((size_t)slot_ref < m->objs.size()) m->objs[(size_t)slot_ref] = nullptr;
+        slot_ref = -1;
+    }
+    size_t slot = 0;
+    while (slot < m->objs.size() && m->objs[slot]) slot++;
+    if (slot == m->objs.size()) m->objs.push_back(nullptr);
+    m->objs[slot] = (HGDIOBJ)(uintptr_t)(pen ? 2 : 1);   /* sentinel reserving slot for DC_PEN/DC_BRUSH */
+    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
+    slot_ref = (int)slot;
+    uint32_t ei = (uint32_t)slot + 1;
+    if (pen) {
+        begin(m, 38 /* EMR_CREATEPEN */, 0, &s); put32(m->d, ei); put32(m->d, 0); put32(m->d, 0); put32(m->d, 0); put32(m->d, c); end(m, s);
+    } else {
+        begin(m, 39 /* EMR_CREATEBRUSHINDIRECT */, 0, &s); put32(m->d, ei); put32(m->d, 0); put32(m->d, c); put32(m->d, 0); end(m, s);
+    }
+    begin(m, 37 /* EMR_SELECTOBJECT */, 0, &s); put32(m->d, ei); end(m, s);
+}
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
 {
     gdi_mf *m = dc->mf; size_t s;
     if (o->type == G_PAL) {
-        int slot = object_slot(dc, h, o);
-        if (slot < 0) return;
-        if (m->emf) { begin(m, 48, 0, &s); put32(m->d, (uint32_t)slot + 1); }
-        else { begin(m, 0, 0x0234, &s); put16(m->d, slot); }
+        int stock = m->emf && o->stock ? stock_index(h) : -1;
+        uint32_t idx;
+        if (stock >= 0) idx = 0x80000000u | (uint32_t)stock;
+        else { int slot = object_slot(dc, h, o); if (slot < 0) return; idx = m->emf ? (uint32_t)slot + 1 : (uint32_t)slot; }
+        if (m->emf) { begin(m, 48, 0, &s); put32(m->d, idx); }
+        else { begin(m, 0, 0x0234, &s); put16(m->d, (int)idx); }
         end(m, s);
         return;
     }
@@ -641,10 +1068,12 @@ void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
     else { begin(m, 0, 0x012D, &s); put16(m->d, (int)idx); }
     end(m, s);
 }
-/* DeleteObject: every recording that holds it drops it from its table */
+/* DeleteObject: every recording that holds it drops it from its table (unless still selected in that metafile DC) */
 void tt_mf_object_deleted(HGDIOBJ h)
 {
-    for (gdi_mf *m : live)
+    for (gdi_mf *m : live) {
+        gdi_dc *mdc = m->hdc ? gdi_get_dc(m->hdc) : nullptr;
+        if (!m->emf && mdc && (mdc->s.pen == h || mdc->s.brush == h || mdc->s.font == h || mdc->s.palette == h)) continue;
         for (size_t i = 0; i < m->objs.size(); i++) if (m->objs[i] == h) {
             size_t s;
             if (m->emf) { begin(m, 40, 0, &s); put32(m->d, (uint32_t)i + 1); }
@@ -652,11 +1081,15 @@ void tt_mf_object_deleted(HGDIOBJ h)
             end(m, s);
             m->objs[i] = nullptr;
         }
+    }
 }
 
 /* ---------------------------------------------------------------- metafile objects */
 namespace {
-struct mf_obj : gdi_obj { bytes data; };
+struct mf_obj : gdi_obj {
+    bytes data;
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+};
 gdi_mf *new_recorder(bool emf, HDC ref)
 {
     gdi_mf *m = new gdi_mf(); m->emf = emf;
@@ -709,10 +1142,10 @@ bool read_file(const WCHAR *file, bytes *out)
     fclose(f);
     return true;
 }
-HGDIOBJ add_mf(int type, bytes d)
+HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 {
     gdi_guard g;
-    mf_obj *o = new mf_obj(); o->type = type; o->data = std::move(d);
+    mf_obj *o = new mf_obj(); o->type = type; o->data = std::move(d); o->fh = fh;
     return gdi_add(o);
 }
 mf_obj *get_mf(HGDIOBJ h, int type) { gdi_guard g; return static_cast<mf_obj *>(gdi_get(h, type)); }
@@ -724,7 +1157,13 @@ bytes finish(gdi_mf *m)
     bytes out;
     size_t s;
     if (m->emf) {
-        begin(m, 14, 0, &s); put32(m->d, 0); put32(m->d, 16); put32(m->d, 20); end(m, s);   /* EMR_EOF */
+        if (m->dc_brush_slot >= 0) { begin(m, 40, 0, &s); put32(m->d, (uint32_t)m->dc_brush_slot + 1); end(m, s); m->dc_brush_slot = -1; }
+        if (m->dc_pen_slot >= 0) { begin(m, 40, 0, &s); put32(m->d, (uint32_t)m->dc_pen_slot + 1); end(m, s); m->dc_pen_slot = -1; }
+        uint32_t npal = (uint32_t)m->eof_pal.size();
+        uint32_t eof_sz = 20u + npal * 4u;
+        begin(m, 14, 0, &s); put32(m->d, npal); put32(m->d, 16);
+        for (uint32_t e : m->eof_pal) put32(m->d, e);
+        put32(m->d, eof_sz); end(m, s);   /* EMR_EOF */
         if (m->bounds.left > m->bounds.right) m->bounds = { 0, 0, -1, -1 };
         RECT fr = m->frame;
         if (!m->have_frame) {   /* the bounds in .01 mm of the reference device */
@@ -742,7 +1181,7 @@ bytes finish(gdi_mf *m)
         put16(out, (int)m->maxobjs + 1); put16(out, 0);
         size_t nchars = m->desc.empty() ? 0 : m->desc.size();
         put32(out, (uint32_t)(m->desc.empty() ? 0 : nchars)); put32(out, desc.empty() ? 0 : 108);
-        put32(out, 0);                                                     /* nPalEntries */
+        put32(out, npal);                                                  /* nPalEntries */
         put32(out, (uint32_t)m->dev_px.cx); put32(out, (uint32_t)m->dev_px.cy);
         put32(out, (uint32_t)m->dev_mm.cx); put32(out, (uint32_t)m->dev_mm.cy);
         put32(out, 0); put32(out, 0); put32(out, 0);                       /* cbPixelFormat, offPixelFormat, bOpenGL */
@@ -751,7 +1190,7 @@ bytes finish(gdi_mf *m)
         out.insert(out.end(), m->d.begin(), m->d.end());
     } else {
         begin(m, 0, 0, &s); end(m, s);                                    /* the end record */
-        put16(out, m->file.empty() ? 1 : 2); put16(out, 9); put16(out, 0x300);
+        put16(out, 1); put16(out, 9); put16(out, 0x300);
         put32(out, (uint32_t)(9 + m->d.size() / 2)); put16(out, (int)m->maxobjs); put32(out, m->maxrec); put16(out, 0);
         out.insert(out.end(), m->d.begin(), m->d.end());
     }
@@ -771,20 +1210,50 @@ HGDIOBJ close_recording(HDC h, bool emf)
         gdi_free_dc(dc);
     }
     bytes d = finish(m);
-    bool ok = write_file(m->file, d);
+    bool ok = true;
+    HANDLE ro_fh = (HANDLE)(intptr_t)-1;
+    if (!m->file.empty()) {
+        auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+        auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+        auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (m->fh != (HANDLE)(intptr_t)-1 && m->fh != nullptr) {
+            DWORD written = 0;
+            ok = wf(m->fh, d.data(), (DWORD)d.size(), &written, nullptr) && written == d.size();
+            ch(m->fh);
+            m->fh = (HANDLE)(intptr_t)-1;
+        } else {
+            ok = write_file(m->file, d);
+        }
+        if (ok) ro_fh = cf((const WCHAR *)m->file.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    }
     delete m;
-    if (!ok) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
-    return add_mf(emf ? G_ENHMETAFILE : G_METAFILE, std::move(d));
+    if (!ok) {
+        if (ro_fh != (HANDLE)(intptr_t)-1 && ro_fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(ro_fh);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return nullptr;
+    }
+    return add_mf(emf ? G_ENHMETAFILE : G_METAFILE, std::move(d), ro_fh);
 }
 const uint8_t *wmf_records(const bytes &d, size_t *n) { if (d.size() < 18) { *n = 0; return nullptr; } size_t hs = get16(&d[2]) * 2u; *n = d.size() > hs ? d.size() - hs : 0; return d.data() + hs; }
-bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
+bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && !(n & 1) && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
 bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && !(n & 3) && get32(p) == 1 && get32(p + 40) == 0x464D4520 && !(get32(p + 48) & 3); }
+HANDLE open_mf_write(const WCHAR *file)
+{
+    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    return cf(file, 0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0 /* exclusive */, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+}
 }
 
 static WINAPI HDC tt_CreateMetaFileW(const WCHAR *file)
 {
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    if (file && file[0]) {
+        fh = open_mf_write(file);
+        if (fh == (HANDLE)(intptr_t)-1) return nullptr;
+    }
     gdi_mf *m = new_recorder(false, nullptr);
     m->file = w16(file);
+    m->fh = fh;
     return make_dc(m);
 }
 static WINAPI HDC tt_CreateMetaFileA(const char *file) { std::u16string f = a16(file); return tt_CreateMetaFileW(file ? (const WCHAR *)f.c_str() : nullptr); }
@@ -793,8 +1262,14 @@ static WINAPI HGDIOBJ tt_CloseMetaFile(HDC h) { return close_recording(h, false)
 static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *r, const WCHAR *desc)
 {
     if (ref && !gdi_get_dc(ref)) return nullptr;
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    if (file && file[0]) {
+        fh = open_mf_write(file);
+        if (fh == (HANDLE)(intptr_t)-1) return nullptr;
+    }
     gdi_mf *m = new_recorder(true, ref);
     m->file = w16(file);
+    m->fh = fh;
     if (r) { m->frame = *r; m->have_frame = true; }
     if (desc) { const WCHAR *p = desc; while (*p || p[1]) p++; m->desc.assign((const char16_t *)desc, (size_t)(p - desc) + 2); }   /* both NULs */
     return make_dc(m, ref);
@@ -807,8 +1282,32 @@ static WINAPI HDC tt_CreateEnhMetaFileA(HDC ref, const char *file, const RECT *r
 }
 static WINAPI HGDIOBJ tt_CloseEnhMetaFile(HDC h) { return close_recording(h, true); }
 
-static WINAPI BOOL tt_DeleteMetaFile(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h, G_METAFILE); if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } gdi_destroy_obj(o); return TRUE; }
-static WINAPI BOOL tt_DeleteEnhMetaFile(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h, G_ENHMETAFILE); if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } gdi_destroy_obj(o); return TRUE; }
+static WINAPI BOOL tt_DeleteMetaFile(HGDIOBJ h)
+{
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    {
+        gdi_guard g;
+        mf_obj *o = get_mf(h, G_METAFILE);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        fh = o->fh; o->fh = (HANDLE)(intptr_t)-1;
+        gdi_destroy_obj(o);
+    }
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+    return TRUE;
+}
+static WINAPI BOOL tt_DeleteEnhMetaFile(HGDIOBJ h)
+{
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    {
+        gdi_guard g;
+        mf_obj *o = get_mf(h, G_ENHMETAFILE);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        fh = o->fh; o->fh = (HANDLE)(intptr_t)-1;
+        gdi_destroy_obj(o);
+    }
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+    return TRUE;
+}
 static UINT get_bits(HGDIOBJ h, int type, UINT n, BYTE *out)
 {
     gdi_guard g;
@@ -823,12 +1322,18 @@ static WINAPI UINT tt_GetMetaFileBitsEx(HGDIOBJ h, UINT n, BYTE *out) { return g
 static WINAPI UINT tt_GetEnhMetaFileBits(HGDIOBJ h, UINT n, BYTE *out) { return get_bits(h, G_ENHMETAFILE, n, out); }
 static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 {
-    if (!p || !valid_wmf(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    return add_mf(G_METAFILE, bytes(p, p + n));
+    if (!p || n < 18 || n > (256u << 20) || !tt_mem_readable(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (n & 1) return nullptr;   /* Win11: odd byte size fails without modifying LastError */
+    if (!valid_wmf(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    bytes d(p, p + n);
+    uint32_t words = n / 2;
+    memcpy(&d[6], &words, 4);   /* Win11 normalizes mtSize to n / 2 */
+    return add_mf(G_METAFILE, std::move(d));
 }
 static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
 {
-    if (!p || !valid_emf(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 88 || n > (256u << 20) || !tt_mem_readable(p, n) || get32(p) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!valid_emf(p, n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
     return add_mf(G_ENHMETAFILE, bytes(p, p + n));
 }
 static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
@@ -891,10 +1396,10 @@ static WINAPI UINT tt_GetEnhMetaFilePaletteEntries(HGDIOBJ h, UINT n, void *out)
 static HGDIOBJ copy_to(int type, const bytes &d, const std::u16string &file)
 {
     bytes c = d;
+    if (type == G_METAFILE && c.size() >= 2) c[0] = 1;
     if (!file.empty()) {
-        if (type == G_METAFILE && c.size() >= 2) c[0] = 2;      /* mtType: on disk */
         if (!write_file(file, c)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
-    } else if (type == G_METAFILE && c.size() >= 2) c[0] = 1;
+    }
     return add_mf(type, std::move(c));
 }
 static WINAPI HGDIOBJ tt_CopyMetaFileW(HGDIOBJ h, const WCHAR *file)
@@ -970,12 +1475,14 @@ struct gdi_fns {
     F(CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
     F(SetBrushOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *)); F(ExtCreatePen, HGDIOBJ (WINAPI *)(DWORD, DWORD, const void *, DWORD, const DWORD *));
     F(SetArcDirection, int (WINAPI *)(HDC, int)); F(GetDeviceCaps, int (WINAPI *)(HDC, int));
+    F(ExtCreateRegion, HGDIOBJ (WINAPI *)(const XFORM_ *, DWORD, const void *)); F(ExtSelectClipRgn, int (WINAPI *)(HDC, HGDIOBJ, int));
+    F(CreateDIBPatternBrushPt, HGDIOBJ (WINAPI *)(const void *, UINT)); F(GetGraphicsMode, int (WINAPI *)(HDC));
 #undef F
 };
 const gdi_fns &fns() { static gdi_fns *f; if (!f) f = new gdi_fns(); return *f; }
 void store(HGDIOBJ *table, UINT n, HGDIOBJ obj)
 {
-    for (UINT i = 0; i < n; i++) if (!table[i]) { table[i] = obj; return; }
+    if (table) for (UINT i = 0; i < n; i++) if (!table[i]) { table[i] = obj; return; }
     fns().DeleteObject(obj);                           /* no free slot */
 }
 /* do the pixels a BITMAPINFOHEADER describes fit in 'have' bytes? */
@@ -1027,8 +1534,62 @@ static bool wmf_dib_bmi(const uint8_t *src, uint64_t avail, UINT usage, BIH_ &bi
     memcpy(bmi.data(), src, (size_t)bmi_sz);
     return true;
 }
-thread_local XFORM_ emf_init = { 1, 0, 0, 1, 0, 0 };
-thread_local bool emf_playing;
+struct emf_map_state {
+    int mapmode = 1;
+    POINT wnd_org = { 0, 0 }, vp_org = { 0, 0 };
+    SIZE wnd_ext = { 1, 1 }, vp_ext = { 1, 1 };
+    XFORM_ world = { 1, 0, 0, 1, 0, 0 };
+};
+struct emf_play_state {
+    HDC hdc = nullptr;
+    XFORM_ init_xf = { 1, 0, 0, 1, 0, 0 };
+    SIZE dev_px = { 1920, 1080 }, dev_mm = { 508, 286 };
+    emf_map_state cur;
+    std::vector<emf_map_state> saved;
+    emf_play_state *prev = nullptr;
+};
+thread_local emf_play_state *emf_cur = nullptr;
+
+XFORM_ emf_page_xform(const emf_map_state &s)
+{
+    float sx = s.wnd_ext.cx ? (float)s.vp_ext.cx / (float)s.wnd_ext.cx : 1.0f;
+    float sy = s.wnd_ext.cy ? (float)s.vp_ext.cy / (float)s.wnd_ext.cy : 1.0f;
+    return { sx, 0.0f, 0.0f, sy, (float)s.vp_org.x - sx * (float)s.wnd_org.x, (float)s.vp_org.y - sy * (float)s.wnd_org.y };
+}
+void emf_fix_isotropic(emf_map_state &s)
+{
+    if (s.mapmode != 7 || !s.wnd_ext.cx || !s.wnd_ext.cy || !s.vp_ext.cx || !s.vp_ext.cy) return;
+    double xr = (double)s.vp_ext.cx / s.wnd_ext.cx, yr = (double)s.vp_ext.cy / s.wnd_ext.cy;
+    auto mr = [](double v, double sign) { return (LONG)(floor(fabs(v) + 0.5) * (sign < 0 ? -1.0 : 1.0)); };
+    if (fabs(xr) < fabs(yr)) s.vp_ext.cy = mr(s.wnd_ext.cy * fabs(xr), s.vp_ext.cy);
+    else s.vp_ext.cx = mr(s.wnd_ext.cx * fabs(yr), s.vp_ext.cx);
+}
+void emf_apply_xform(HDC h, const emf_play_state &st)
+{
+    const gdi_fns &g = fns();
+    XFORM_ pg = emf_page_xform(st.cur), t1, comb;
+    g.CombineTransform(&t1, &st.cur.world, &pg);
+    g.CombineTransform(&comb, &t1, &st.init_xf);
+    g.SetWorldTransform(h, &comb);
+}
+bool emf_set_mapmode(emf_play_state &st, int m)
+{
+    if (m < 1 || m > 8) return false;
+    int o = st.cur.mapmode;
+    int hs = std::max<int>(1, st.dev_mm.cx), vs = std::max<int>(1, st.dev_mm.cy);
+    int hr = std::max<int>(1, st.dev_px.cx), vr = std::max<int>(1, st.dev_px.cy);
+    switch (m) {
+    case 1: st.cur.wnd_ext = { 1, 1 }; st.cur.vp_ext = { 1, 1 }; break;
+    case 7: if (o == 7) break; [[fallthrough]];
+    case 2: st.cur.wnd_ext = { hs * 10, vs * 10 }; st.cur.vp_ext = { hr, -vr }; break;
+    case 3: st.cur.wnd_ext = { hs * 100, vs * 100 }; st.cur.vp_ext = { hr, -vr }; break;
+    case 4: st.cur.wnd_ext = { (LONG)lround(hs * 1000.0 / 254.0), (LONG)lround(vs * 1000.0 / 254.0) }; st.cur.vp_ext = { hr, -vr }; break;
+    case 5: st.cur.wnd_ext = { (LONG)lround(hs * 10000.0 / 254.0), (LONG)lround(vs * 10000.0 / 254.0) }; st.cur.vp_ext = { hr, -vr }; break;
+    case 6: st.cur.wnd_ext = { (LONG)lround(hs * 14400.0 / 254.0), (LONG)lround(vs * 14400.0 / 254.0) }; st.cur.vp_ext = { hr, -vr }; break;
+    }
+    st.cur.mapmode = m;
+    return true;
+}
 }
 
 /* one WMF record (rec: DWORD size in words, WORD function, parameters) */
@@ -1110,10 +1671,10 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         store(table, nobjs, g.CreatePalette(lp.data()));
         break;
     }
-    case 0x012D: { UINT i = (UINT)(uint16_t)P(0); if (i < nobjs && table[i]) g.SelectObject(h, table[i]); break; }
-    case 0x0234: { UINT i = (UINT)(uint16_t)P(0); if (i < nobjs && table[i]) g.SelectPalette(h, table[i], FALSE); break; }
+    case 0x012D: { UINT i = (UINT)(uint16_t)P(0); if (table && i < nobjs && table[i]) g.SelectObject(h, table[i]); break; }
+    case 0x0234: { UINT i = (UINT)(uint16_t)P(0); if (table && i < nobjs && table[i]) g.SelectPalette(h, table[i], FALSE); break; }
     case 0x0035: g.RealizePalette(h); break;
-    case 0x01F0: { UINT i = (UINT)(uint16_t)P(0); if (i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
+    case 0x01F0: { UINT i = (UINT)(uint16_t)P(0); if (table && i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
     case 0x0F43: {   /* STRETCHDIB: rop, usage, sh, sw, sy, sx, h, w, y, x, BITMAPINFO, bits */
         if (np < 11 + 20) return FALSE;
         uint64_t nbytes = (uint64_t)np * 2;
@@ -1163,14 +1724,16 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
 /* GdiIsPlayMetafileDC: a DC counts as played into while a metafile's records go to it */
 static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr) dc->playing += d; }
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
-static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
+static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_dc = true)
 {
     bytes d;
     { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) return FALSE; d = m->data; }
     UINT nobjs = get16(&d[10]);
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
-    int saved = h ? g.SaveDC(h) : 0;
+    bool target_is_wmf = false;
+    if (h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); target_is_wmf = (dc && dc->type == G_METADC); }
+    int saved = (h && save_dc && !target_is_wmf) ? g.SaveDC(h) : 0;
     dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
@@ -1183,7 +1746,7 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
         off += sz;
     }
     dc_playing(h, -1);
-    if (h) { g.RestoreDC(h, saved); }
+    if (h && !target_is_wmf) { g.RestoreDC(h, saved); }
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
 }
@@ -1202,42 +1765,90 @@ static WINAPI BOOL tt_PlayMetaFile(HDC h, HGDIOBJ hmf)
 /* one EMF record */
 static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *recp, UINT nobjs)
 {
-    if (!h || !recp) return FALSE;
+    if (!recp) return FALSE;
     const gdi_fns &g = fns();
     const uint8_t *rec = (const uint8_t *)recp;
     DWORD type = get32(rec), size = get32(rec + 4);
+    if (!h && type != 1 && type != 14 && type != 70 && type != 38 && type != 39 && type != 40 &&
+        type != 49 && type != 82 && type != 93 && type != 94 && type != 95) return FALSE;
     const uint8_t *p = rec + 8;
     size_t np = size >= 8 ? (size - 8) / 4 : 0;
     auto L = [&](size_t i) -> int32_t { return i < np ? s32(p + i * 4) : 0; };
-    auto obj = [&](uint32_t i) -> HGDIOBJ { if (i & 0x80000000u) return g.GetStockObject((int)(i & 0x7FFFFFFF)); return i < nobjs ? table[i] : nullptr; };
+    auto obj = [&](uint32_t i) -> HGDIOBJ { if (i & 0x80000000u) return g.GetStockObject((int)(i & 0x7FFFFFFF)); return table && i < nobjs ? table[i] : nullptr; };
     switch (type) {
     case 1: case 14: case 70: return TRUE;                           /* header, EOF, comment */
     case 18: g.SetBkMode(h, L(0)); break;
     case 20: g.SetROP2(h, L(0)); break;
     case 19: g.SetPolyFillMode(h, L(0)); break;
     case 21: g.SetStretchBltMode(h, L(0)); break;
-    case 17: if (!g.SetMapMode(h, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; } break;   /* Win11 26100 */
+    case 17: {
+        if (emf_cur && emf_cur->hdc == h) {
+            if (!emf_set_mapmode(*emf_cur, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
+            emf_apply_xform(h, *emf_cur);
+        } else if (!g.SetMapMode(h, L(0))) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return FALSE; }
+        break;
+    }
     case 22: g.SetTextAlign(h, (UINT)L(0)); break;
     case 16: g.SetMapperFlags(h, (DWORD)L(0)); break;
-    case 33: g.SaveDC(h); break;
-    case 34: g.RestoreDC(h, L(0)); break;
+    case 33:
+        if (emf_cur && emf_cur->hdc == h) emf_cur->saved.push_back(emf_cur->cur);
+        g.SaveDC(h);
+        break;
+    case 34: {
+        int lv = L(0);
+        if (emf_cur && emf_cur->hdc == h && !emf_cur->saved.empty()) {
+            int n = (int)emf_cur->saved.size();
+            int target = lv < 0 ? n + lv : lv - 1;
+            if (target >= 0 && target < n) {
+                emf_cur->cur = emf_cur->saved[(size_t)target];
+                emf_cur->saved.resize((size_t)target);
+            }
+        }
+        g.RestoreDC(h, lv);
+        if (emf_cur && emf_cur->hdc == h) emf_apply_xform(h, *emf_cur);
+        break;
+    }
     case 24: g.SetTextColor(h, (COLORREF)L(0)); break;
     case 25: g.SetBkColor(h, (COLORREF)L(0)); break;
-    case 10: g.SetWindowOrgEx(h, L(0), L(1), nullptr); break;
-    case 9: g.SetWindowExtEx(h, L(0), L(1), nullptr); break;
-    case 12: g.SetViewportOrgEx(h, L(0), L(1), nullptr); break;
-    case 11: g.SetViewportExtEx(h, L(0), L(1), nullptr); break;
+    case 10:
+        if (emf_cur && emf_cur->hdc == h) { emf_cur->cur.wnd_org = { L(0), L(1) }; emf_apply_xform(h, *emf_cur); }
+        else g.SetWindowOrgEx(h, L(0), L(1), nullptr);
+        break;
+    case 9:
+        if (emf_cur && emf_cur->hdc == h) {
+            if (emf_cur->cur.mapmode >= 7 && L(0) && L(1)) { emf_cur->cur.wnd_ext = { L(0), L(1) }; emf_fix_isotropic(emf_cur->cur); emf_apply_xform(h, *emf_cur); }
+        } else g.SetWindowExtEx(h, L(0), L(1), nullptr);
+        break;
+    case 12:
+        if (emf_cur && emf_cur->hdc == h) { emf_cur->cur.vp_org = { L(0), L(1) }; emf_apply_xform(h, *emf_cur); }
+        else g.SetViewportOrgEx(h, L(0), L(1), nullptr);
+        break;
+    case 11:
+        if (emf_cur && emf_cur->hdc == h) {
+            if (emf_cur->cur.mapmode >= 7 && L(0) && L(1)) { emf_cur->cur.vp_ext = { L(0), L(1) }; emf_fix_isotropic(emf_cur->cur); emf_apply_xform(h, *emf_cur); }
+        } else g.SetViewportExtEx(h, L(0), L(1), nullptr);
+        break;
     case 13: g.SetBrushOrgEx(h, L(0), L(1), nullptr); break;
     case 27: g.MoveToEx(h, L(0), L(1), nullptr); break;
     case 54: g.LineTo(h, L(0), L(1)); break;
-    case 43: g.Rectangle(h, L(0), L(1), L(2), L(3)); break;
-    case 42: g.Ellipse(h, L(0), L(1), L(2), L(3)); break;
+    case 43: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Rectangle(h, L(0), L(1), L(2) + a, L(3) + a); break; }
+    case 42: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Ellipse(h, L(0), L(1), L(2) + a, L(3) + a); break; }
     case 30: g.IntersectClipRect(h, L(0), L(1), L(2), L(3)); break;
     case 29: g.ExcludeClipRect(h, L(0), L(1), L(2), L(3)); break;
-    case 44: g.RoundRect(h, L(0), L(1), L(2), L(3), L(4), L(5)); break;
-    case 45: g.Arc(h, L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7)); break;
-    case 46: g.Chord(h, L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7)); break;
-    case 47: g.Pie(h, L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7)); break;
+    case 75: {   /* EMR_EXTSELECTCLIPRGN: cbRgnData, iMode, RGNDATA */
+        if (np < 2) return FALSE;
+        uint32_t cb = (uint32_t)L(0); int mode = L(1);
+        if (cb == 0) { g.ExtSelectClipRgn(h, nullptr, mode); break; }
+        if ((uint64_t)16u + cb > size) return FALSE;
+        const XFORM_ *xf = (emf_cur && emf_cur->hdc == h) ? &emf_cur->init_xf : nullptr;
+        HGDIOBJ rgn = g.ExtCreateRegion(xf, cb, p + 8);
+        if (rgn) { g.ExtSelectClipRgn(h, rgn, mode); g.DeleteObject(rgn); }
+        break;
+    }
+    case 44: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.RoundRect(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5)); break; }
+    case 45: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Arc(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
+    case 46: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Chord(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
+    case 47: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Pie(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
     case 15: g.SetPixel(h, L(0), L(1), (COLORREF)L(2)); break;
     case 118: {   /* EMR_GRADIENTFILL: rclBounds, nVer, nTri, ulMode, the vertices, the indexes */
         uint32_t nv = (uint32_t)L(4), nt = (uint32_t)L(5), mode = (uint32_t)L(6);
@@ -1285,12 +1896,12 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         g.PolyPolygon(h, pts.data(), counts.data(), (int)npoly);
         break;
     }
-    case 38: { uint32_t i = (uint32_t)L(0); if (i < nobjs) { if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePen(L(1), L(2), (COLORREF)L(4)); } break; }
+    case 38: { uint32_t i = (uint32_t)L(0); if (table && i < nobjs) { if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePen(L(1), L(2), (COLORREF)L(4)); } break; }
     case 95: {   /* EXTCREATEPEN: ihPen, offBmi, cbBmi, offBits, cbBits, EXTLOGPEN32 (style, width, brush style, color, hatch, entries, styles) */
         if (np < 11) return FALSE;
         uint32_t i = (uint32_t)L(0), ns = (uint32_t)L(10);
         if (ns > np - 11) return FALSE;
-        if (i < nobjs) {
+        if (table && i < nobjs) {
             struct { UINT style; COLORREF c; ULONG_PTR hatch; } lb = { (UINT)L(7), (COLORREF)L(8), (ULONG_PTR)(uint32_t)L(9) };
             std::vector<DWORD> st(ns); for (uint32_t k = 0; k < ns; k++) st[k] = (DWORD)L(11 + k);
             if (table[i]) g.DeleteObject(table[i]);
@@ -1298,29 +1909,66 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         }
         break;
     }
-    case 39: { uint32_t i = (uint32_t)L(0); if (i < nobjs) { struct { UINT style; COLORREF c; ULONG_PTR hatch; } lb = { (UINT)L(1), (COLORREF)L(2), (ULONG_PTR)(uint32_t)L(3) }; if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreateBrushIndirect(&lb); } break; }
+    case 39: { uint32_t i = (uint32_t)L(0); if (table && i < nobjs) { struct { UINT style; COLORREF c; ULONG_PTR hatch; } lb = { (UINT)L(1), (COLORREF)L(2), (ULONG_PTR)(uint32_t)L(3) }; if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreateBrushIndirect(&lb); } break; }
+    case 93: case 94: {   /* EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT */
+        if (np < 6) return FALSE;
+        uint32_t i = (uint32_t)L(0); UINT usage = (UINT)L(1);
+        uint64_t offbmi = (uint32_t)L(2), cbbmi = (uint32_t)L(3), offbits = (uint32_t)L(4), cbbits = (uint32_t)L(5);
+        if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage)) return FALSE;
+        if (table && i < nobjs) {
+            if (table[i]) g.DeleteObject(table[i]);
+            if (offbits == offbmi + cbbmi) {
+                table[i] = g.CreateDIBPatternBrushPt(rec + offbmi, usage);
+            } else {
+                bytes packed(cbbmi + cbbits);
+                memcpy(packed.data(), rec + offbmi, (size_t)cbbmi);
+                memcpy(packed.data() + cbbmi, rec + offbits, (size_t)cbbits);
+                table[i] = g.CreateDIBPatternBrushPt(packed.data(), usage);
+            }
+        }
+        break;
+    }
     case 82: {
         uint32_t i = (uint32_t)L(0);
-        if (i < nobjs && size >= 12 + sizeof(LOGFONTW_)) { LOGFONTW_ lf; memcpy(&lf, p + 4, sizeof lf); if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreateFontIndirectW(&lf); }
+        if (table && i < nobjs && size >= 12 + sizeof(LOGFONTW_)) { LOGFONTW_ lf; memcpy(&lf, p + 4, sizeof lf); if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreateFontIndirectW(&lf); }
         break;
     }
     case 49: {
         uint32_t i = (uint32_t)L(0), n = np >= 2 ? (uint32_t)get16(p + 6) : 0;
-        if (i < nobjs && 2 + n <= np) { std::vector<uint8_t> lp(4 + n * 4); memcpy(lp.data(), p + 4, lp.size()); if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePalette(lp.data()); }
+        if (table && i < nobjs && 2 + n <= np) { std::vector<uint8_t> lp(4 + n * 4); memcpy(lp.data(), p + 4, lp.size()); if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePalette(lp.data()); }
         break;
     }
     case 37: { HGDIOBJ o = obj((uint32_t)L(0)); if (o) g.SelectObject(h, o); break; }
     case 48: { HGDIOBJ o = obj((uint32_t)L(0)); if (o) g.SelectPalette(h, o, FALSE); break; }
     case 52: g.RealizePalette(h); break;
-    case 40: { uint32_t i = (uint32_t)L(0); if (i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
+    case 40: { uint32_t i = (uint32_t)L(0); if (table && i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
     case 35: case 36: {   /* SETWORLDTRANSFORM / MODIFYWORLDTRANSFORM: relative to the playback's own mapping */
         if (size < 8 + sizeof(XFORM_) || (type == 36 && np < 7)) return FALSE;
         XFORM_ x; memcpy(&x, p, sizeof x);
-        if (type == 35 || (L(6) == 1 /* MWT_IDENTITY */)) {
-            XFORM_ r;
-            if (type == 36) x = { 1, 0, 0, 1, 0, 0 };
-            if (emf_playing) { g.CombineTransform(&r, &x, &emf_init); g.SetWorldTransform(h, &r); } else g.SetWorldTransform(h, &x);
-        } else g.ModifyWorldTransform(h, &x, (DWORD)L(6));
+        if (emf_cur && emf_cur->hdc == h) {
+            if (type == 35) {
+                emf_cur->cur.world = x;
+                emf_apply_xform(h, *emf_cur);
+            } else {
+                DWORD mode = (DWORD)L(6);
+                if (mode == 1 /* MWT_IDENTITY */) {
+                    emf_cur->cur.world = { 1, 0, 0, 1, 0, 0 };
+                    emf_apply_xform(h, *emf_cur);
+                } else if (mode == 2 /* MWT_LEFTMULTIPLY */) {
+                    XFORM_ r; g.CombineTransform(&r, &x, &emf_cur->cur.world); emf_cur->cur.world = r;
+                    g.ModifyWorldTransform(h, &x, 2);
+                } else if (mode == 3 /* MWT_RIGHTMULTIPLY */) {
+                    XFORM_ r; g.CombineTransform(&r, &emf_cur->cur.world, &x); emf_cur->cur.world = r;
+                    emf_apply_xform(h, *emf_cur);
+                } else if (mode == 4 /* MWT_SET */) {
+                    emf_cur->cur.world = x;
+                    emf_apply_xform(h, *emf_cur);
+                }
+            }
+        } else {
+            if (type == 35) g.SetWorldTransform(h, &x);
+            else g.ModifyWorldTransform(h, &x, (DWORD)L(6));
+        }
         break;
     }
     case 76: case 77: case 81: {   /* BITBLT / STRETCHBLT (from a DIB in the record) / STRETCHDIBITS */
@@ -1431,7 +2079,9 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     UINT nobjs = get16(&d[56]);
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
-    int saved = 0; XFORM_ old_init = emf_init; bool old_playing = emf_playing;
+    int saved = 0;
+    emf_play_state st;
+    bool pushed = false;
     if (h) {
         saved = g.SaveDC(h);
         g.SetTextAlign(h, 0);
@@ -1446,7 +2096,13 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         g.GetWorldTransform(h, &cur);
         g.CombineTransform(&comb, &f, &cur);
         g.SetWorldTransform(h, &comb);
-        emf_init = comb; emf_playing = true;
+        st.hdc = h;
+        st.init_xf = comb;
+        st.dev_px = { s32(d.data() + 72), s32(d.data() + 76) };
+        st.dev_mm = { s32(d.data() + 80), s32(d.data() + 84) };
+        st.prev = emf_cur;
+        emf_cur = &st;
+        pushed = true;
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
@@ -1458,8 +2114,8 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         off += sz;
     }
     dc_playing(h, -1);
+    if (pushed) emf_cur = st.prev;
     if (h) g.RestoreDC(h, saved);
-    emf_init = old_init; emf_playing = old_playing;
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
 }
@@ -1527,18 +2183,56 @@ bool extract_wmfc_emf(const BYTE *bits, UINT n, bytes *out)
 }
 static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, const METAFILEPICT_ *mfp)
 {
-    if (!bits || !valid_wmf(bits, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!bits || n < 18 || n > (256u << 20) || !tt_mem_readable(bits, n) || (mfp && !tt_mem_readable(mfp, sizeof *mfp)) || !valid_wmf(bits, n)) {
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
     bytes embedded;
     if (extract_wmfc_emf(bits, n, &embedded))
         return tt_SetEnhMetaFileBits((UINT)embedded.size(), embedded.data());
     HGDIOBJ wmf = tt_SetMetaFileBitsEx(n, bits);
     if (!wmf) return nullptr;
     RECT frame, *pf = nullptr;
-    if (mfp && (mfp->mm == 8 /* MM_ANISOTROPIC */ || mfp->mm == 7) && mfp->xExt > 0 && mfp->yExt > 0) { frame = { 0, 0, mfp->xExt, mfp->yExt }; pf = &frame; }
+    int mm = (mfp && mfp->mm) ? (int)mfp->mm : 8 /* MM_ANISOTROPIC */;
+    bool have_ext = mfp && (mm == 7 || mm == 8) && mfp->xExt > 0 && mfp->yExt > 0;
+    if (have_ext) { frame = { 0, 0, mfp->xExt, mfp->yExt }; pf = &frame; }
     HDC rec = tt_CreateEnhMetaFileW(ref, nullptr, pf, nullptr);
-    if (mfp && mfp->mm) fns().SetMapMode(rec, (int)mfp->mm);
-    tt_PlayMetaFile(rec, wmf);
+    if (!rec) { tt_DeleteMetaFile(wmf); return nullptr; }
+    const gdi_fns &gf = fns();
+    if (mm == 7 || mm == 8) {
+        /* Embed original WMF inside EMR_GDICOMMENT("GDIC" / EMR_COMMENT_WINDOWS_METAFILE) */
+        bytes cmt;
+        put32(cmt, 0x43494447u /* "GDIC" */);
+        put32(cmt, 0x80000001u /* EMR_COMMENT_WINDOWS_METAFILE */);
+        put32(cmt, 0x00000300u);
+        put32(cmt, 0u);   /* checksum */
+        put32(cmt, 0u);   /* flags */
+        put32(cmt, n);
+        cmt.insert(cmt.end(), bits, bits + n);
+        G32(GdiComment, BOOL (WINAPI *)(HDC, UINT, const BYTE *));
+        GdiComment_(rec, (UINT)cmt.size(), cmt.data());
+        gf.SetMapMode(rec, mm);
+    } else if (mm != 1 /* MM_TEXT */) {
+        gf.SetMapMode(rec, mm);
+    }
+    if (mm == 1 || mm == 7 || mm == 8) {
+        int dpx = gf.GetDeviceCaps(rec, 8 /* HORZRES */), dpy = gf.GetDeviceCaps(rec, 10 /* VERTRES */);
+        int dmx = gf.GetDeviceCaps(rec, 4 /* HORZSIZE */), dmy = gf.GetDeviceCaps(rec, 6 /* VERTSIZE */);
+        int vx = have_ext ? mf_muldiv(mfp->xExt, dpx, std::max(1, dmx) * 100) : dpx;
+        int vy = have_ext ? mf_muldiv(mfp->yExt, dpy, std::max(1, dmy) * 100) : dpy;
+        if (vx <= 0) vx = dpx;
+        if (vy <= 0) vy = dpy;
+        gf.SetViewportExtEx(rec, vx, vy, nullptr);
+        gf.SetWindowExtEx(rec, vx, vy, nullptr);
+    }
+    enum_wmf(rec, wmf, play_wmf_proc, 0, false);
     tt_DeleteMetaFile(wmf);
+    /* Win11: SetWinMetaFileBits resets stock pen/brush/palette and clip region before closing */
+    gf.SelectObject(rec, gf.GetStockObject(7 /* BLACK_PEN */));
+    gf.SelectObject(rec, gf.GetStockObject(0 /* WHITE_BRUSH */));
+    gf.SelectPalette(rec, gf.GetStockObject(15 /* DEFAULT_PALETTE */), FALSE);
+    G32(ExtSelectClipRgn, int (WINAPI *)(HDC, HGDIOBJ, int));
+    ExtSelectClipRgn_(rec, nullptr, 5 /* RGN_COPY */);
     return tt_CloseEnhMetaFile(rec);
 }
 /* EMF -> WMF: embeds raw EMF in WMFC MFCOMMENT chunks (0x2000 B each) + mapping setup + replayed WMF records */
@@ -1670,7 +2364,31 @@ TT_EXPORTS("gdi32", gdi_metafile,
     TT_X(GetEnhMetaFileA), TT_X(PlayMetaFileRecord), TT_X(EnumMetaFile), TT_X(PlayMetaFile), TT_X(PlayEnhMetaFileRecord),
     TT_X(EnumEnhMetaFile), TT_X(PlayEnhMetaFile), TT_X(SetWinMetaFileBits), TT_X(GetWinMetaFileBits))
 
-/* DeleteDC on a recording DC throws the recording away */
+/* Detach any backing file handle from a metafile object/DC under gdi_lock so caller closes outside lock */
+HANDLE tt_mf_detach_fh(gdi_obj *o)
+{
+    if (!o) return (HANDLE)(intptr_t)-1;
+    if (o->type == G_METAFILE || o->type == G_ENHMETAFILE) {
+        mf_obj *m = static_cast<mf_obj *>(o);
+        HANDLE fh = m->fh; m->fh = (HANDLE)(intptr_t)-1;
+        return fh;
+    }
+    if (o->type == G_METADC || o->type == G_ENHMETADC) {
+        gdi_dc *dc = static_cast<gdi_dc *>(o);
+        if (dc->mf) {
+            HANDLE fh = dc->mf->fh; dc->mf->fh = (HANDLE)(intptr_t)-1;
+            return fh;
+        }
+    }
+    return (HANDLE)(intptr_t)-1;
+}
+void tt_mf_close_fh(HANDLE fh)
+{
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr)
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+}
+
+/* DeleteDC on a recording DC throws the recording away (caller detaches & closes fh outside gdi_lock) */
 void tt_mf_discard(gdi_dc *dc)
 {
     gdi_mf *m = dc->mf;

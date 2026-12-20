@@ -73,6 +73,7 @@ struct gdi_brush : gdi_obj {
     COLORREF color = 0;
     int hatch = 0;
     std::vector<uint32_t> pattern; int pw = 0, ph = 0; bool mono = false;   /* pattern pixels, top-down */
+    std::vector<uint8_t> dib_bmi, dib_bits; UINT dib_usage = 0;             /* packed DIB for EMF/WMF pattern serialization */
 };
 
 struct gdi_palette : gdi_obj { std::vector<uint32_t> entries; };   /* PALETTEENTRY as 0x00BBGGRR | flags << 24 */
@@ -160,21 +161,38 @@ void tt_mf_roundrect(gdi_dc *dc, int l, int t, int r, int b, int w, int h);
 void tt_mf_arc(gdi_dc *dc, int op, int l, int t, int r, int b, int xs, int ys, int xe, int ye);
 void tt_mf_poly(gdi_dc *dc, int op, const POINT *p, int n);
 void tt_mf_polypolygon(gdi_dc *dc, const POINT *p, const int *counts, int npoly);
+void tt_mf_polypolyline(gdi_dc *dc, const POINT *p, const DWORD *counts, DWORD npoly);
+void tt_mf_polydraw(gdi_dc *dc, const POINT *p, const BYTE *types, int n);
+void tt_mf_anglearc(gdi_dc *dc, int x, int y, DWORD radius, float start, float sweep);
+void tt_mf_arcto(gdi_dc *dc, int l, int t, int r, int b, int xs, int ys, int xe, int ye);
 void tt_mf_pixel(gdi_dc *dc, int x, int y, COLORREF c);
+void tt_mf_floodfill(gdi_dc *dc, int x, int y, COLORREF c, UINT type);
 void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop);
 void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop, bool stretch = true);
 void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg = 0, bool has_arg = false);
-void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type);
+void tt_mf_path_bounds(gdi_dc *dc, uint32_t rec_type, const RECT *bounds = nullptr);
 void tt_mf_layout(gdi_dc *dc, DWORD layout);
 bool tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data);   /* EMF only (n readable bytes); false: too big */
 void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx = nullptr, const RECT *bounds = nullptr);
 bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD bf, int dsw, int dsh);
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
+void tt_mf_dc_color(gdi_dc *dc, bool pen, COLORREF c);
+void tt_mf_transparentblt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, UINT key);
+bool tt_mf_maskblt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop);
+bool tt_mf_plgblt(gdi_dc *dc, const POINT *pts, HDC src, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my);
+void tt_mf_realize_palette(gdi_dc *dc);
+void tt_mf_xform(gdi_dc *dc, const float xf[6], DWORD mode, bool modify);
+void tt_mf_icm(gdi_dc *dc, int mode);
+void tt_mf_miter(gdi_dc *dc, float limit);
+void tt_mf_clip_rgn(gdi_dc *dc, const pixman_region32_t *rgn, int mode);
 void tt_mf_object_deleted(HGDIOBJ h);
 void tt_mf_dc_erase(HDC h);   /* per-DC SetMapperFlags state */
+HANDLE tt_mf_detach_fh(gdi_obj *o);   /* detach file handle under gdi_lock so caller closes outside lock */
+void tt_mf_close_fh(HANDLE fh);
 /* EMR_GRADIENTFILL (vert: TRIVERTEX[nvert], idx: 2 or 3 indexes per mesh); false for an old-style metafile */
 bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
+void tt_mf_grow(gdi_dc *dc, int x, int y);
 void gdi_lock(void);
 void gdi_unlock(void);
 int  gdi_unlock_all(void);
@@ -255,4 +273,5 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
 
 /* ---- text (gdi_text.cpp) */
 void gdi_text_init(void);
+bool gdi_char_width_info(HDC hdc, int out[3]);
 void gdi_font_destroy(gdi_font *f);

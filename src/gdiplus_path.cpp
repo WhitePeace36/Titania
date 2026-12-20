@@ -980,6 +980,7 @@ static WINAPI GpStatus tt_GdipDrawPath(GpGraphics *g, GpPen *pen, GpPath *p)
     if (st != Ok) return st;
     GP_LOCK(g);
     if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter;
+    if (meta_is_recording(g)) { meta_rec_draw_path(g, pen, p); return Ok; }
     return draw_path(g, pen, *p);
 }
 static WINAPI GpStatus tt_GdipFillPath(GpGraphics *g, GpBrush *b, GpPath *p)
@@ -988,6 +989,7 @@ static WINAPI GpStatus tt_GdipFillPath(GpGraphics *g, GpBrush *b, GpPath *p)
     if (st != Ok) return st;
     GP_LOCK(g);
     if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter;
+    if (meta_is_recording(g)) { meta_rec_fill_path(g, b, p); return Ok; }
     return fill_path(g, b, *p);
 }
 static WINAPI GpStatus tt_GdipDrawArc(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
