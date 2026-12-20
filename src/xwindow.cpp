@@ -168,9 +168,14 @@ int tt_session_shm_open(const char *name)
         if (fd < 0) return -1;
         int r;
         do r = flock(fd, LOCK_SH); while (r < 0 && errno == EINTR);
+        struct stat a = {};
+        if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != getuid() || (a.st_mode & 077) != 0) {
+            close(fd);
+            return -1;
+        }
         char path[160]; snprintf(path, sizeof path, "/dev/shm%s", name);
-        struct stat a, b;
-        if (r || fstat(fd, &a) || (!stat(path, &b) && a.st_ino == b.st_ino && a.st_nlink > 0)) return fd;   /* (no flock: as before) */
+        struct stat b = {};
+        if (r || (!stat(path, &b) && a.st_ino == b.st_ino && a.st_nlink > 0)) return fd;   /* (no flock: as before) */
         close(fd);   /* unlinked meanwhile: the one at that name now */
     }
     return -1;

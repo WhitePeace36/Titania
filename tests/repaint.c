@@ -330,7 +330,7 @@ static void test_update_region(void)
     erases = 0; InvalidateRect(top, NULL, TRUE);
     CHECK(!GetUpdateRect(child, NULL, FALSE));
     pump();
-    CHECK(px(top, 50, 50) == green && px(top, 10, 10) == blue);
+    CHECK(px(child, 10, 10) == green && px(top, 50, 50) == CLR_INVALID && px(top, 10, 10) == blue);
     SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) & ~WS_CLIPCHILDREN);
     SetRect(&r, 0, 0, 60, 60);   /* half over the child */
     InvalidateRect(top, &r, TRUE);
@@ -340,7 +340,7 @@ static void test_update_region(void)
     /* GetDC clips the children away with WS_CLIPCHILDREN only */
     SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) | WS_CLIPCHILDREN);
     fill(top, grey);
-    CHECK(px(top, 50, 50) == green && px(top, 10, 10) == grey);
+    CHECK(px(child, 10, 10) == green && px(top, 50, 50) == CLR_INVALID && px(top, 10, 10) == grey);
     SetWindowLongW(top, GWL_STYLE, GetWindowLongW(top, GWL_STYLE) & ~WS_CLIPCHILDREN);
     /* WS_CLIPSIBLINGS: a child does not draw over the sibling above it */
     HWND over = region_win(WS_CHILD | WS_VISIBLE, top, RGB(0xFF, 0xFF, 0), 70, 50, 50, 50);   /* created last: below `child` */

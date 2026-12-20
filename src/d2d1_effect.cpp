@@ -1753,7 +1753,7 @@ public:
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return e->AddRef(); }
         ULONG WINAPI Release() override { return e->Release(); }
-        void WINAPI GetFactory(ID2D1Factory **f) override { *f = e->dev->factory; e->dev->factory->AddRef(); }
+        void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = e->dev->factory; e->dev->factory->AddRef(); }
     } output;
     LONG refs = 1;
     Device *dev;

@@ -50,7 +50,7 @@ struct Mesh final : tt::Com<Mesh, ID2D1Mesh> {
         if (*piid == IID_TT_D2D1Mesh) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1Mesh });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI Open(ID2D1TessellationSink **out) override;
 };
 

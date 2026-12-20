@@ -584,10 +584,22 @@ pthread_mutex_t tt_user32::upd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void upd_lock_region(void) { tt_mutex_region(&tt_user32::upd_lock); }
 int tt_user32::client_w(const tt_window *w) { return w->client.right - w->client.left; }
 int tt_user32::client_h(const tt_window *w) { return w->client.bottom - w->client.top; }
+static bool upd_has_client_dirty(const tt_window *w)
+{
+    if (!w->update || !pixman_region32_not_empty(w->update)) return false;
+    int cw = client_w(w), ch = client_h(w);
+    if (cw <= 0 || ch <= 0) return false;
+    pixman_region32_t cl;
+    pixman_region32_init_rect(&cl, 0, 0, (unsigned)cw, (unsigned)ch);
+    pixman_region32_intersect(&cl, &cl, w->update);
+    bool nonempty = pixman_region32_not_empty(&cl);
+    pixman_region32_fini(&cl);
+    return nonempty;
+}
 /* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */
 void tt_user32::upd_changed(tt_window *w)
 {
-    bool need = (w->update && pixman_region32_not_empty(w->update)) || w->internal_paint;
+    bool need = upd_has_client_dirty(w) || w->internal_paint;
     bool was = w->needs_paint;
     w->needs_paint = need;
     if (!need) w->erase_pending = false;
@@ -603,14 +615,31 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
 {
     if (!w->update) { w->update = new pixman_region32_t; pixman_region32_init(w->update); }
     pixman_region32_t c; pixman_region32_init_rect(&c, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
-    if (r) pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
-    if (pixman_region32_not_empty(&c)) { pixman_region32_union(w->update, w->update, &c); if (erase) w->erase_pending = true; }
+    if (r) {
+        pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
+        if (pixman_region32_not_empty(&c)) {
+            pixman_region32_union(w->update, w->update, (pixman_region32_t *)r);
+            if (erase) w->erase_pending = true;
+        }
+    } else {
+        w->update_full = true;
+        if (pixman_region32_not_empty(&c)) {
+            pixman_region32_union(w->update, w->update, &c);
+            if (erase) w->erase_pending = true;
+        }
+    }
     pixman_region32_fini(&c);
     upd_changed(w);
 }
 static void upd_sub(tt_window *w, const pixman_region32_t *r)
 {
-    if (w->update) { if (r) pixman_region32_subtract(w->update, w->update, (pixman_region32_t *)r); else pixman_region32_clear(w->update); }
+    if (w->update) {
+        if (r) {
+            pixman_region32_subtract(w->update, w->update, (pixman_region32_t *)r);
+            if (!upd_has_client_dirty(w)) pixman_region32_clear(w->update);
+        } else pixman_region32_clear(w->update);
+    }
+    w->update_full = false;
     upd_changed(w);
 }
 /* the visible child windows of w */
@@ -640,12 +669,12 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
             w->internal_paint = true;
             if (f & RDW_ERASE_) w->erase_pending = true;
         }
-        upd_add(w, rgn ? &win : nullptr, f & RDW_ERASE_);
+        upd_add(w, rgn, f & RDW_ERASE_);
     } else if (f & RDW_VALIDATE_) {
         if (f & RDW_NOFRAME_) w->needs_ncpaint = false;
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
         if (f & RDW_NOERASE_) w->erase_pending = false;
-        upd_sub(w, rgn ? &win : nullptr);
+        upd_sub(w, rgn);
     } else {
         if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
@@ -694,12 +723,13 @@ void tt_user32::redraw_parent_area(tt_window *child, RECT r)
     redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
     pixman_region32_fini(&g);
 }
-bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase)
+bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase, bool *full_out)
 {
     pthread_mutex_lock(&upd_lock);
     if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
     *erase = w->erase_pending;
-    w->erase_pending = false; w->internal_paint = false;
+    if (full_out) *full_out = w->update_full;
+    w->erase_pending = false; w->internal_paint = false; w->update_full = false;
     if (w->update) pixman_region32_clear(w->update);
     upd_changed(w);
     pthread_mutex_unlock(&upd_lock);
@@ -710,7 +740,12 @@ bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase)
 void tt_window_copy_update(tt_window *w, pixman_region32_t *out)
 {
     pthread_mutex_lock(&upd_lock);
-    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    if (w->update) {
+        pixman_region32_t cl;
+        pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
+        pixman_region32_intersect(out, w->update, &cl);
+        pixman_region32_fini(&cl);
+    } else pixman_region32_clear(out);
     pthread_mutex_unlock(&upd_lock);
 }
 /* screen rectangles of a window and of its client area */

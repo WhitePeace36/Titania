@@ -1008,20 +1008,47 @@ void RT::begin_draw()
             for (size_t i = 0; i < (size_t)dib_w * dib_h; i++) bits[i * 4 + 3] = 0xff;
         d3d::update(dev->ctx, target->tex, nullptr, bits, dib_w * 4);
     } else if (kind == RT_WIC) {
-        if (wic_lock) { wic_lock->Release(); wic_lock = nullptr; }
-        if (wic && target && target->wic_target) {
+        if (wic_lock) {
+            IWICBitmapLock_ *old = wic_lock;
+            wic_lock = nullptr;
+            FUnlock u(factory);
+            old->Release();
+        }
+        if (drawing && wic && target && target->wic_target) {
             WICRect r = { 0, 0, (INT)width(), (INT)height() };
-            HRESULT hr = wic->Lock(&r, 3 /* WICBitmapLockRead | WICBitmapLockWrite */, &wic_lock);
-            if (SUCCEEDED(hr) && wic_lock) {
-                UINT stride = 0, size = 0;
-                BYTE *data = nullptr;
-                hr = wic_lock->GetStride(&stride);
-                if (SUCCEEDED(hr)) hr = wic_lock->GetDataPointer(&size, &data);
-                if (SUCCEEDED(hr)) hr = wic_lock_fits(width(), height(), stride, size, data);
-                if (SUCCEEDED(hr)) d3d::update(dev->ctx, target->tex, nullptr, data, stride);
-                else set_error(hr);
+            IWICBitmap_ *wb = wic;
+            wb->AddRef();
+            IWICBitmapLock_ *lk = nullptr;
+            UINT stride = 0, size = 0;
+            BYTE *data = nullptr;
+            HRESULT hr;
+            {
+                FUnlock u(factory);
+                hr = wb->Lock(&r, 3 /* WICBitmapLockRead | WICBitmapLockWrite */, &lk);
+                if (SUCCEEDED(hr) && lk) {
+                    hr = lk->GetStride(&stride);
+                    if (SUCCEEDED(hr)) hr = lk->GetDataPointer(&size, &data);
+                }
+                wb->Release();
+            }
+            if (SUCCEEDED(hr) && lk) {
+                if (wic_lock) {
+                    IWICBitmapLock_ *old = wic_lock;
+                    wic_lock = nullptr;
+                    FUnlock u(factory);
+                    old->Release();
+                }
+                if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
+                    FUnlock u(factory);
+                    lk->Release();
+                    return;
+                }
+                wic_lock = lk;
+                hr = wic_lock_fits(width(), height(), stride, size, data);
+                if (SUCCEEDED(hr) && target->tex) d3d::update(dev->ctx, target->tex, nullptr, data, stride);
+                else if (FAILED(hr)) set_error(hr);
             } else {
-                wic_lock = nullptr;
+                if (lk) { FUnlock u(factory); lk->Release(); }
                 set_error(FAILED(hr) ? hr : E_FAIL);
             }
         }
@@ -1047,6 +1074,11 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     leave();
     drawing = false;
     effects_end_frame();
+    HRESULT frame_err = error;
+    D2D1_TAG et1 = etag1, et2 = etag2;
+    auto note_err = [&](HRESULT hr) {
+        if (frame_err == S_OK) { frame_err = hr; et1 = tag1; et2 = tag2; }
+    };
     if (kind == RT_HWND && swapchain && target) {
         typedef BOOL (WINAPI *ii_t)(HWND);
         ii_t iconic = (ii_t)tt_builtin_lookup("user32", "IsIconic");
@@ -1059,36 +1091,53 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             if (SUCCEEDED(hr)) {
                 d3d::copy_resource(dev->ctx, back, target->tex);
                 d3d::release(back);
-                hr = d3d::sc_present(swapchain, present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1, 0);
+                void *sc = swapchain;
+                UINT sync = present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
+                d3d::addref(sc);
+                {
+                    FUnlock u(factory);
+                    hr = d3d::sc_present(sc, sync, 0);
+                    d3d::release(sc);
+                }
             }
             occluded = hr == d3d::DXGI_STATUS_OCCLUDED;
-            if (hr == d3d::DXGI_ERROR_DEVICE_REMOVED || hr == d3d::DXGI_ERROR_DEVICE_RESET || hr == d3d::DXGI_ERROR_DEVICE_HUNG) set_error(D2DERR_RECREATE_TARGET);
-            else if (FAILED(hr)) set_error(hr);
+            if (hr == d3d::DXGI_ERROR_DEVICE_REMOVED || hr == d3d::DXGI_ERROR_DEVICE_RESET || hr == d3d::DXGI_ERROR_DEVICE_HUNG) note_err(D2DERR_RECREATE_TARGET);
+            else if (FAILED(hr)) note_err(hr);
         }
     } else if (kind == RT_DC && hdc && memdc && target) {
         HRESULT hr = readback(bits, dib_w * 4);
         if (SUCCEEDED(hr)) ((bitblt_t)tt_builtin_lookup("gdi32", "BitBlt"))(hdc, dc_rect.left, dc_rect.top, dib_w, dib_h, memdc, 0, 0, SRCCOPY_);
-        else set_error(hr);
+        else note_err(hr);
     } else if (kind == RT_WIC) {
         if (wic_lock) {
-            HRESULT hr = S_OK;
-            if (target && target->wic_target) {
-                UINT stride = 0, size = 0;
-                BYTE *data = nullptr;
-                hr = wic_lock->GetStride(&stride);
-                if (SUCCEEDED(hr)) hr = wic_lock->GetDataPointer(&size, &data);
-                if (SUCCEEDED(hr)) hr = wic_lock_fits(width(), height(), stride, size, data);
-                if (SUCCEEDED(hr)) hr = readback(data, stride);
-            }
-            wic_lock->Release();
+            IWICBitmapLock_ *old = wic_lock;
             wic_lock = nullptr;
-            if (FAILED(hr)) set_error(hr);
+            HRESULT hr = S_OK;
+            UINT stride = 0, size = 0;
+            BYTE *data = nullptr;
+            bool want_readback = target && target->wic_target;
+            if (want_readback) {
+                {
+                    FUnlock u(factory);
+                    hr = old->GetStride(&stride);
+                    if (SUCCEEDED(hr)) hr = old->GetDataPointer(&size, &data);
+                }
+                if (SUCCEEDED(hr) && target && target->wic_target) {
+                    hr = wic_lock_fits(width(), height(), stride, size, data);
+                    if (SUCCEEDED(hr)) hr = readback(data, stride);
+                }
+            }
+            {
+                FUnlock u(factory);
+                old->Release();
+            }
+            if (FAILED(hr)) note_err(hr);
         }
     } else d3d::flush(dev->ctx);
-    if (d3d::removed_reason(dev->dev) != S_OK) { error = S_OK; set_error(D2DERR_RECREATE_TARGET); }
-    if (t1) *t1 = FAILED(error) ? etag1 : 0;
-    if (t2) *t2 = FAILED(error) ? etag2 : 0;
-    return error;
+    if (d3d::removed_reason(dev->dev) != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
+    if (t1) *t1 = FAILED(frame_err) ? et1 : 0;
+    if (t2) *t2 = FAILED(frame_err) ? et2 : 0;
+    return frame_err;
 }
 
 /* ---- text: IDWriteTextLayout::Draw calls back into this renderer ---- */
@@ -1321,7 +1370,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 #define RECORD(call) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return r->list->call; }); return; } } while (0)
 template <class I> struct RTFront : I {
     RT *r = nullptr;
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = r->factory; r->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = r->factory; r->factory->AddRef(); }
     HRESULT WINAPI CreateBitmap(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1734,8 +1783,15 @@ template <class I> struct RTFront : I {
     void WINAPI PushAxisAlignedClip(const D2D1_RECT_F *rc, UINT32 mode) override { RTL; r->push_clip(rc, mode); }
     void WINAPI PopAxisAlignedClip() override { RTL; r->pop_clip(); }
     void WINAPI Clear(const D2D1_COLOR_F *c) override { RTL; r->clear(c); }
-    void WINAPI BeginDraw() override { RTL; r->begin_draw(); }
-    HRESULT WINAPI EndDraw(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; return r->end_draw(t1, t2); }
+    void WINAPI BeginDraw() override { this->AddRef(); { RTL; r->begin_draw(); } this->Release(); }
+    HRESULT WINAPI EndDraw(D2D1_TAG *t1, D2D1_TAG *t2) override
+    {
+        this->AddRef();
+        HRESULT hr;
+        { RTL; hr = r->end_draw(t1, t2); }
+        this->Release();
+        return hr;
+    }
     D2D1_PIXEL_FORMAT *WINAPI GetPixelFormat(D2D1_PIXEL_FORMAT *ret) override { *ret = r->pf; return ret; }
     void WINAPI SetDpi(FLOAT x, FLOAT y) override { RTL; r->set_dpi(x, y); }
     void WINAPI GetDpi(FLOAT *x, FLOAT *y) override { if (x) *x = r->dpix; if (y) *y = r->dpiy; }

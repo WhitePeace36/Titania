@@ -96,9 +96,23 @@ static void hook_put(tt_hook *h)
  * Only addresses of the current stack are compared: another fiber's hook may still be running. */
 enum { HOOK_DEPTH = 25 };   /* Windows' limit of nested hook calls */
 struct hook_frame { uintptr_t sp; const volatile uintptr_t *mark; uintptr_t serial; tt_hook *hook; bool unicode /* the kind its parameters are in */; };
-static __thread hook_frame frames[HOOK_DEPTH];
+static pthread_key_t hook_frames_key;
+static bool hook_frames_key_ok = false;
+static pthread_once_t hook_frames_once = PTHREAD_ONCE_INIT;
+static __thread hook_frame *frames;
 static __thread int nframes;
 static __thread uintptr_t frame_serial;
+static void hook_frames_dtor(void *p) { frames = NULL; free(p); }
+static void hook_frames_init(void) { hook_frames_key_ok = pthread_key_create(&hook_frames_key, hook_frames_dtor) == 0; }
+static hook_frame *ensure_frames(void)
+{
+    if (frames) return frames;
+    pthread_once(&hook_frames_once, hook_frames_init);
+    if (!hook_frames_key_ok) return NULL;
+    hook_frame *f = (hook_frame *)calloc(HOOK_DEPTH, sizeof(hook_frame));
+    if (f) { frames = f; pthread_setspecific(hook_frames_key, f); }
+    return f;
+}
 static bool on_stack(uintptr_t sp) { return sp >= TEB_FIELD(uintptr_t, TEB_StackLimit) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
 static void frame_drop(int i)   /* and the hook's hold */
 {
@@ -109,12 +123,13 @@ static void frame_drop(int i)   /* and the hook's hold */
 }
 static void frames_unwound(uintptr_t sp)
 {
-    if (!on_stack(sp)) return;
+    if (!frames || !on_stack(sp)) return;
     for (int i = nframes - 1; i >= 0; i--)
         if (on_stack(frames[i].sp) && (frames[i].sp <= sp || *frames[i].mark != frames[i].serial)) { frame_drop(i); i = nframes; }   /* (a DllMain may have called hooks) */
 }
 static const hook_frame *current_frame(uintptr_t sp)
 {
+    if (!frames) return NULL;
     for (int i = nframes - 1; i >= 0; i--) if (!on_stack(sp) || on_stack(frames[i].sp)) return &frames[i];
     return NULL;
 }
@@ -136,7 +151,7 @@ static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARA
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     frames_unwound(sp);
-    if (nframes == HOOK_DEPTH) { hook_put(h); return 0; }
+    if (nframes == HOOK_DEPTH || !ensure_frames()) { hook_put(h); return 0; }
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
     volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
     frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode };

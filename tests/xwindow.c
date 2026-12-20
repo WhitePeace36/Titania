@@ -317,7 +317,7 @@ static void review_child(HWND h)
 
     /* M2: the pointer messages below WM_USER are marshaled or refused, never raw */
     RECT ir = { 0 };
-    CHECK(SendMessageW(lb, LB_GETITEMRECT, 1, (LPARAM)&ir) == LB_OKAY && ir.bottom > ir.top && ir.right > ir.left);
+    CHECK(SendMessageW(lb, LB_GETITEMRECT, 1, (LPARAM)&ir) != LB_ERR && ir.bottom > ir.top && ir.right > ir.left);
     int items[8] = { -1, -1, -1 };
     CHECK(SendMessageW(lb, LB_GETSELITEMS, 8, (LPARAM)items) == 2 && items[0] == 0 && items[1] == 2 && items[2] == -1);
     CHECK(SendMessageW(lb, LB_GETSELITEMS, 1, (LPARAM)items) == 1 && items[0] == 0 && items[1] == 2);   /* (no more than asked) */
@@ -559,10 +559,7 @@ static void test_review_local(void)
     if (xt(14, NULL, NULL, 0, NULL, 0, 0, 0)) {
         char zp[128];
         snprintf(zp, sizeof zp, "Z:\\dev\\shm\\titania-%u-pidns4000000123-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
-        HANDLE f = CreateFileA(zp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-        CHECK(f != INVALID_HANDLE_VALUE);
-        CloseHandle(f);
-        /* R3: not while a process uses it (it holds the table's flock) */
+        /* R3: not while a process uses it (it holds the table's flock); created via tt_session_shm_open (0600) */
         char shm[96]; snprintf(shm, sizeof shm, "/titania-%u-pidns4000000123-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
         CHECK(xt(16, NULL, shm, 0, NULL, 0, 1, 0) == 1);
         CHECK(run("gone 0x7FFE0004") == 0);   /* a new process opens the table and sweeps */

@@ -1145,7 +1145,12 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
     if (!w) return false;
     if (erase && w->erase_pending) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
     pthread_mutex_lock(&upd_lock);
-    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    if (w->update) {
+        pixman_region32_t cl;
+        pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
+        pixman_region32_intersect(out, w->update, &cl);
+        pixman_region32_fini(&cl);
+    } else pixman_region32_clear(out);
     pthread_mutex_unlock(&upd_lock);
     return true;
 }

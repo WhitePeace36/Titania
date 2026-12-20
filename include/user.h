@@ -102,12 +102,14 @@ typedef struct tt_window {
     bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */
     bool has_normal_rect;                /* normal_rect holds the saved floating rect */
     bool ctl_attached;                   /* a builtin control's state pointer is in extra (controls_ref.h); before that the bytes are the program's */
+    bool update_full;                    /* RedrawWindow(NULL, RDW_INVALIDATE): full-client update expands on resize during BeginPaint */
     RECT normal_rect;
     uint32_t lw_key, ulw_key;
     pixman_region32_t *wrgn;
     uint8_t touch;             /* RegisterTouchWindow: 0x80 | its TWF_* flags, 0 when not registered (user32_ext.cpp) */
     uint8_t touch_hit_testing; /* RegisterTouchHitTestingWindow: TOUCH_HIT_TESTING_DEFAULT(0)/CLIENT(1)/NONE(2) */
     uint32_t feedback;         /* SetWindowFeedbackSetting: bit t = type t is configured, bit 16 + t = its BOOL (user32_pointer.cpp) */
+    uint32_t display_affinity; /* SetWindowDisplayAffinity: WDA_NONE (0) / WDA_MONITOR (1) / WDA_EXCLUDEFROMCAPTURE (0x11) */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
@@ -124,7 +126,7 @@ static inline bool tt_window_wants_ssd(const tt_window *w)
 }
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
-bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase);   /* BeginPaint: the update region, now validated */
+bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase, bool *full_out = nullptr);   /* BeginPaint: the update region, now validated */
 void tt_window_copy_update(tt_window *w, pixman_region32_t *client_rgn);   /* GetDCEx(DCX_INTERSECTUPDATE): a copy, taken under the update lock */
 void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool clip_siblings, pixman_region32_t *out);   /* surface pixels */
 /* gdi32 helpers for user32: a region handle's contents (device units); presentation batches */

@@ -598,7 +598,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0150: return send(c->list, LB_GETITEMDATA, wp, 0);                                          /* CB_GETITEMDATA */
     case 0x0151: return send(c->list, LB_SETITEMDATA, wp, lp);                                         /* CB_SETITEMDATA */
     case 0x0152: {                                                                                      /* CB_GETDROPPEDCONTROLRECT */
-        if (!lp) return CB_ERR;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return CB_ERR;
         FN("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
         RECT *r = (RECT *)lp, wr;
         GetWindowRect_(c->hwnd, &wr);
@@ -609,7 +609,9 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0153:                                                                                        /* CB_SETITEMHEIGHT */
         if ((int)lp <= 0 || lp > 32767) return CB_ERR;
         if ((int)wp == -1) {
+            int old_fh = c->field_h;
             c->field_h = (int)lp;
+            if (drops(c)) c->dropped_h += c->field_h - old_fh;
             if (drops(c) && !c->dropped) { c->resizing = true; set_pos(c->hwnd, nullptr, 0, 0, width(c), closed_h(c), 0x16); c->resizing = false; }
             layout(c);
             invalidate(c->hwnd);
@@ -682,7 +684,9 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (c->edit) send(c->edit, m, wp, 0);
         send(c->list, m, wp, 0);
         if (!(c->style & CBS_OWNERDRAWFIXED)) {
+            int old_fh = c->field_h;
             measure(c);
+            if (drops(c)) c->dropped_h += c->field_h - old_fh;
             if (drops(c) && !c->dropped) { c->resizing = true; set_pos(h, nullptr, 0, 0, width(c), closed_h(c), 0x16); c->resizing = false; }
         }
         layout(c);

@@ -366,8 +366,13 @@ std::u16string normalize(const std::u16string &s, bool single_line, bool verbati
 std::u16string from_param(re *e, const void *p)
 {
     if (!p) return u"";
-    if (unicode_window(e->hwnd)) return std::u16string((const char16_t *)p);
-    return cp_decode(0, (const char *)p, strlen((const char *)p));
+    size_t n = 0;
+    if (unicode_window(e->hwnd)) {
+        if (!tt_safe_cwcsnlen((const WCHAR *)p, 1u << 24, &n)) return u"";
+        return std::u16string((const char16_t *)p, n);
+    }
+    if (!tt_safe_cstrnlen((const char *)p, 1u << 24, &n)) return u"";
+    return cp_decode(0, (const char *)p, n);
 }
 /* copy to a caller's buffer of n characters of the window's character set; a "\r\n" is never
  * split; the characters (bytes) copied */
@@ -378,6 +383,7 @@ int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
     if (!ansi) {
         long k = std::min((long)s.size(), n - 1);
         if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
         memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
         return (int)k;
     }
@@ -390,6 +396,7 @@ int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
         for (const char *q = a.c_str(); *q; ) { const char *nx = tt_cp_next_char(tt_acp, q); if (nx - a.c_str() > k) break; b = (long)(nx - a.c_str()); q = nx; }
         k = b;
     }
+    if (!tt_mem_writable(buf, (size_t)(k + 1))) return 0;
     memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
     return (int)k;
 }
@@ -1531,8 +1538,9 @@ DWORD cf_diff(const CF &a, const CF &b)
 }
 LRESULT get_char_format(re *e, WPARAM flags, void *p)
 {
-    if (!p || !cf_size_ok(((CHARFORMAT_HEAD *)p)->cbSize)) return 0;
+    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
     UINT cb = ((CHARFORMAT_HEAD *)p)->cbSize;
+    if (!cf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
     DWORD full = cf_is_2(cb) ? CFM_ALL2 : CFM_ALL;
     if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
     int raw_lo = sel_lo(e), raw_hi = sel_hi(e), n = len(e);
@@ -1556,7 +1564,9 @@ int word_start(re *e, int p) { while (p > 0 && is_word_char(e->d.text[(size_t)p 
 int word_end(re *e, int p) { int n = len(e); while (p < n && is_word_char(e->d.text[(size_t)p])) p++; return p; }
 LRESULT set_char_format(re *e, WPARAM flags, const void *p)
 {
-    if (!p || !cf_size_ok(((const CHARFORMAT_HEAD *)p)->cbSize)) return 0;
+    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
+    UINT cb = ((const CHARFORMAT_HEAD *)p)->cbSize;
+    if (!cf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
     /* plain text has one format: only SCF_ALL and SCF_DEFAULT apply */
     if ((e->text_mode & TM_PLAINTEXT) && (flags & (SCF_SELECTION | SCF_WORD)) && !(flags & SCF_ALL)) return 0;
     doc &d = e->d;
@@ -1672,7 +1682,9 @@ std::vector<int> sel_paras(re *e)
 }
 LRESULT get_para_format(re *e, PARAFORMAT2_ *p)
 {
-    if (!p || !pf_size_ok(p->cbSize)) return 0;
+    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
+    UINT cb = p->cbSize;
+    if (!pf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
     DWORD full = p->cbSize == PARAFORMAT_SIZE ? PFM_ALL : PFM_ALL2;
     std::vector<int> ps = sel_paras(e);
     const PF &first = e->d.para_pf(ps[0]);
@@ -1683,7 +1695,9 @@ LRESULT get_para_format(re *e, PARAFORMAT2_ *p)
 }
 LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 {
-    if (!p || !pf_size_ok(p->cbSize)) return 0;
+    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
+    UINT cb = p->cbSize;
+    if (!pf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
     doc &d = e->d;
     std::vector<re_ole_item> dead;
     if (!e->in_notify) push_undo(e, false, &dead);
@@ -1705,7 +1719,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 
 LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
 {
-    if (!gt || !buf || !gt->cb) return 0;
+    if (!gt || !buf || !tt_mem_readable(gt, sizeof *gt) || !gt->cb) return 0;
     if (gt->defchar && gt->codepage == 1200) return 0;
     bool use_crlf = (gt->flags & GT_USECRLF) != 0;
     std::u16string s = (gt->flags & GT_SELECTION) ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf)
@@ -1715,19 +1729,21 @@ LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
         if (n <= 0) return 0;
         long k = std::min((long)s.size(), n - 1);
         if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
+        if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
         memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
         return k;
     }
     std::string a = cp_encode(tt_cp_resolve(gt->codepage), s);
     long k = std::min((long)a.size(), (long)gt->cb - 1);
     if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
+    if (!tt_mem_writable(buf, (size_t)(k + 1))) return 0;
     memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
-    if (gt->useddef) *gt->useddef = FALSE;
+    if (gt->useddef && tt_mem_writable(gt->useddef, sizeof *gt->useddef)) *gt->useddef = FALSE;
     return k;
 }
 LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
 {
-    if (!gl) return E_INVALIDARG_;
+    if (!gl || !tt_mem_readable(gl, sizeof *gl)) return E_INVALIDARG_;
     if ((gl->flags & GTL_NUMCHARS) && (gl->flags & GTL_NUMBYTES)) return E_INVALIDARG_;
     std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
     if ((gl->flags & GTL_NUMBYTES) && !(gl->flags & GTL_PRECISE)) {
@@ -1743,20 +1759,28 @@ LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
 }
 LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
 {
-    if (!st) return 0;
+    if (!st || !tt_mem_readable(st, sizeof *st)) return 0;
     bool sel = (st->flags & ST_SELECTION) != 0, keep = (st->flags & ST_KEEPUNDO) != 0;
-    if (text && is_rtf((const char *)text, strlen((const char *)text) < 6 ? strlen((const char *)text) : 6)) {
-        int r = load_rtf(e, (const char *)text, strlen((const char *)text), sel, keep);
-        if (r < 0) return 0;
-        if (!sel) e->modified = keep;
-        return sel ? r : 1;
+    if (text && tt_mem_readable(text, 1) && *(const char *)text == '{') {
+        size_t alen = 0;
+        if (!tt_safe_cstrnlen((const char *)text, 1u << 24, &alen)) return 0;
+        if (is_rtf((const char *)text, alen < 6 ? alen : 6)) {
+            int r = load_rtf(e, (const char *)text, alen, sel, keep);
+            if (r < 0) return 0;
+            if (!sel) e->modified = keep;
+            return sel ? r : 1;
+        }
     }
     std::u16string s;
     if (text) {
-        if (st->codepage == 1200) s = (const char16_t *)text;
-        else {
+        if (st->codepage == 1200) {
+            size_t wlen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)text, 1u << 24, &wlen)) return 0;
+            s.assign((const char16_t *)text, wlen);
+        } else {
             const char *a = (const char *)text;
-            size_t n = strlen(a);
+            size_t n = 0;
+            if (!tt_safe_cstrnlen(a, 1u << 24, &n)) return 0;
             if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; s = cp_decode(65001, a, n); }
             else s = cp_decode(tt_cp_resolve(st->codepage), a, n);
         }
@@ -2584,13 +2608,13 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
 
     case EM_GETSEL_: {
         int lo = sel_lo(e), hi = sel_hi(e);
-        if (wp) *(DWORD *)wp = (DWORD)lo;
-        if (lp) *(DWORD *)lp = (DWORD)hi;
+        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) *(DWORD *)wp = (DWORD)lo;
+        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) *(DWORD *)lp = (DWORD)hi;
         return (lo > 0xFFFF || hi > 0xFFFF) ? -1 : UI_MAKELONG(lo, hi);
     }
     case EM_SETSEL_: { int r = set_selection(e, (int)(INT_PTR)wp, (int)(INT_PTR)lp); return r; }
-    case EM_EXGETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (r) { r->cpMin = sel_lo(e); r->cpMax = sel_hi(e); } return 0; }
-    case EM_EXSETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (!r) return sel_hi(e); return set_selection(e, r->cpMin, r->cpMax); }
+    case EM_EXGETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (r && tt_mem_writable(r, sizeof *r)) { r->cpMin = sel_lo(e); r->cpMax = sel_hi(e); } return 0; }
+    case EM_EXSETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (!r || !tt_mem_readable(r, sizeof *r)) return sel_hi(e); return set_selection(e, r->cpMin, r->cpMax); }
     case EM_HIDESELECTION_: e->hidesel = wp != 0; invalidate(h); return 0;
     case EM_SELECTIONTYPE_: return re_selection_type(e);
     case EM_GETSELTEXT_: {
@@ -2600,7 +2624,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     }
     case EM_GETTEXTRANGE_: {
         TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
-        if (!tr || !tr->text) return 0;
+        if (!tr || !tt_mem_readable(tr, sizeof *tr) || !tr->text) return 0;
         int n = len(e), from = tr->chrg.cpMin, to = tr->chrg.cpMax;
         if (from < 0) return 0;
         if (to == -1 && from == 0) to = n;
@@ -2615,21 +2639,25 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             bool is_u = unicode_window(h);
             if (!is_u) {
                 const char *raw = (const char *)lp;
-                if (is_rtf(raw, strnlen(raw, 6))) {
-                    int r = load_rtf(e, raw, strlen(raw), true, wp != 0);
+                size_t raw_len = 0;
+                if (tt_safe_cstrnlen(raw, 1u << 24, &raw_len) && is_rtf(raw, raw_len < 6 ? raw_len : 6)) {
+                    int r = load_rtf(e, raw, raw_len, true, wp != 0);
                     if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
                     if (r >= 0) return (LRESULT)r;
                 }
             } else {
                 const WCHAR *ws = (const WCHAR *)lp;
-                bool rtf_u = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'u' && ws[3] == 'r' && ws[4] == 't' && ws[5] == 'f';
-                bool rtf_a = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'r' && ws[3] == 't' && ws[4] == 'f';
-                if (rtf_u || rtf_a) {
-                    std::u16string u((const char16_t *)ws);
-                    std::string enc = cp_encode(rtf_u ? 65001u : 0u, u);
-                    int r = load_rtf(e, enc.data(), enc.size(), true, wp != 0);
-                    if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
-                    if (r >= 0) return (LRESULT)r;
+                size_t wlen = 0;
+                if (tt_safe_cwcsnlen(ws, 1u << 24, &wlen) && wlen >= 5) {
+                    bool rtf_u = wlen >= 6 && ws[0] == '{' && ws[1] == '\\' && ws[2] == 'u' && ws[3] == 'r' && ws[4] == 't' && ws[5] == 'f';
+                    bool rtf_a = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'r' && ws[3] == 't' && ws[4] == 'f';
+                    if (rtf_u || rtf_a) {
+                        std::u16string u((const char16_t *)ws, wlen);
+                        std::string enc = cp_encode(rtf_u ? 65001u : 0u, u);
+                        int r = load_rtf(e, enc.data(), enc.size(), true, wp != 0);
+                        if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
+                        if (r >= 0) return (LRESULT)r;
+                    }
                 }
             }
         }
@@ -2767,7 +2795,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_GETLINE_: {
         ensure_layout(e);
         int l = (int)wp;
-        if (!lp) return 0;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(WORD))) return 0;
         WORD cap = *(WORD *)lp;
         if (l < 0 || l >= (int)e->lines.size()) { if (cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; } return 0; }
         const line &L = e->lines[(size_t)l];
@@ -2778,16 +2806,20 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (!cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
         if (e->version == 1 && cap == 1) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
         if (unicode_window(h)) {
-            int k = std::min<int>((int)s.size(), cap);
-            memcpy((void *)lp, s.data(), (size_t)k * 2);
-            if (k < cap) ((WCHAR *)lp)[k] = 0;
-            return k;
+            size_t k = std::min<size_t>(s.size(), (size_t)cap);
+            size_t need = (k + (k < (size_t)cap ? 1u : 0u)) * 2u;
+            if (need && !tt_mem_writable((void *)lp, need)) return 0;
+            if (k) memcpy((void *)lp, s.data(), k * 2u);
+            if (k < (size_t)cap) ((WCHAR *)lp)[k] = 0;
+            return (LRESULT)k;
         }
         std::string a = cp_encode(0, s);
-        int k = std::min<int>((int)a.size(), cap);
-        memcpy((void *)lp, a.data(), (size_t)k);
-        if (k < cap) ((char *)lp)[k] = 0;
-        return k;
+        size_t k = std::min<size_t>(a.size(), (size_t)cap);
+        size_t need = k + (k < (size_t)cap ? 1u : 0u);
+        if (need && !tt_mem_writable((void *)lp, need)) return 0;
+        if (k) memcpy((void *)lp, a.data(), k);
+        if (k < (size_t)cap) ((char *)lp)[k] = 0;
+        return (LRESULT)k;
     }
     case EM_GETFIRSTVISIBLELINE_: return multiline(h) ? first_visible(e) : 0;
     case EM_LINESCROLL_: {
@@ -2894,13 +2926,25 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         free_fonts(e); relayout(e); invalidate(h);
         return TRUE;
     }
-    case EM_GETZOOM_: { if (wp) *(int *)wp = e->zoom_num; if (lp) *(int *)lp = e->zoom_den; return TRUE; }
+    case EM_GETZOOM_: {
+        if (wp && tt_mem_writable((void *)wp, sizeof(int))) *(int *)wp = e->zoom_num;
+        if (lp && tt_mem_writable((void *)lp, sizeof(int))) *(int *)lp = e->zoom_den;
+        return TRUE;
+    }
     case EM_FINDTEXT_: case EM_FINDTEXTW_: case EM_FINDTEXTEX_: case EM_FINDTEXTEXW_: {
         FINDTEXTEX_ *ft = (FINDTEXTEX_ *)lp;
-        if (!ft || !ft->text) return -1;
-        bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || unicode_window(h);
-        std::u16string pat = w ? std::u16string((const char16_t *)ft->text) : cp_decode(0, (const char *)ft->text, strlen((const char *)ft->text));
         bool ex = m == EM_FINDTEXTEX_ || m == EM_FINDTEXTEXW_;
+        if (!ft || (ex ? !tt_mem_writable(ft, sizeof *ft) : !tt_mem_readable(ft, offsetof(FINDTEXTEX_, found))) || !ft->text) return -1;
+        bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || unicode_window(h);
+        size_t plen = 0;
+        std::u16string pat;
+        if (w) {
+            if (!tt_safe_cwcsnlen((const WCHAR *)ft->text, 1u << 20, &plen)) return -1;
+            pat.assign((const char16_t *)ft->text, plen);
+        } else {
+            if (!tt_safe_cstrnlen((const char *)ft->text, 1u << 20, &plen)) return -1;
+            pat = cp_decode(0, (const char *)ft->text, plen);
+        }
         int n = len(e);
         bool down = (wp & 1 /* FR_DOWN */) != 0, whole = (wp & 2) != 0, mcase = (wp & 4) != 0;
         int from = ft->chrg.cpMin, to = ft->chrg.cpMax;
@@ -3790,8 +3834,8 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_GETSEL_: {
         int lo = sel_lo(e), hi = sel_hi(e);
-        if (wp) *(DWORD *)wp = (DWORD)lo;
-        if (lp) *(DWORD *)lp = (DWORD)hi;
+        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) *(DWORD *)wp = (DWORD)lo;
+        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) *(DWORD *)lp = (DWORD)hi;
         res = UI_MAKELONG(lo & 0xFFFF, hi & 0xFFFF);
         break;
     }
@@ -3814,13 +3858,13 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_EXGETSEL_: {
         CHARRANGE_ *cr = (CHARRANGE_ *)lp;
-        if (cr) { cr->cpMin = sel_lo(e); cr->cpMax = sel_hi(e); }
+        if (cr && tt_mem_writable(cr, sizeof *cr)) { cr->cpMin = sel_lo(e); cr->cpMax = sel_hi(e); }
         break;
     }
     case EM_EXSETSEL_: {
         int old_lo = sel_lo(e), old_hi = sel_hi(e);
         const CHARRANGE_ *cr = (const CHARRANGE_ *)lp;
-        if (cr) {
+        if (cr && tt_mem_readable(cr, sizeof *cr)) {
             int a = cr->cpMin, b = cr->cpMax;
             if (a == 0 && b == -1) { a = 0; b = len(e) + 1; }
             else { if (a < 0) a = len(e) + 1; if (b < 0) b = len(e) + 1; }
@@ -3838,7 +3882,12 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_REPLACESEL_: {
-        std::u16string t = lp ? std::u16string((const char16_t *)lp) : u"";
+        std::u16string t;
+        if (lp) {
+            size_t wlen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)lp, 1u << 24, &wlen)) { res = 0; break; }
+            t.assign((const char16_t *)lp, wlen);
+        }
         std::vector<re_ole_item> dead;
         if (wp) push_undo(e, false, &dead);
         else { re_ole_detach_snaps(e->undo, dead); re_ole_detach_snaps(e->redo, dead); }
@@ -3870,7 +3919,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_GETTEXTEX_: {
         const GETTEXTEX_ *gt = (const GETTEXTEX_ *)wp;
-        if (!gt || !lp || !gt->cb) { res = 0; break; }
+        if (!gt || !lp || !tt_mem_readable(gt, sizeof *gt) || !gt->cb) { res = 0; break; }
         bool sel_only = (gt->flags & GT_SELECTION) != 0;
         bool use_crlf = (gt->flags & GT_USECRLF) != 0;
         std::u16string t = sel_only ? range_text(e, sel_lo(e), sel_hi(e), use_crlf, false, (gt->flags & GT_NOHIDDENTEXT) != 0, use_crlf)
@@ -3879,6 +3928,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         else {
             std::string enc = cp_encode(tt_cp_resolve(gt->codepage), t);
             size_t k = std::min(enc.size(), (size_t)gt->cb - 1);
+            if (!tt_mem_writable((void *)lp, k + 1)) { res = 0; break; }
             memcpy((void *)lp, enc.data(), k);
             ((char *)lp)[k] = 0;
             res = (LRESULT)k;
@@ -3887,12 +3937,19 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_SETTEXTEX_: {
         const SETTEXTEX_ *st = (const SETTEXTEX_ *)wp;
+        if (st && !tt_mem_readable(st, sizeof *st)) { res = 0; break; }
         UINT cp = st ? st->codepage : 1200;
         bool sel_only = st && (st->flags & ST_SELECTION);
         std::u16string t;
         if (lp) {
-            if (cp == 1200) t = std::u16string((const char16_t *)lp);
-            else t = cp_decode(tt_cp_resolve(cp), (const char *)lp, strlen((const char *)lp));
+            size_t slen = 0;
+            if (cp == 1200) {
+                if (!tt_safe_cwcsnlen((const WCHAR *)lp, 1u << 24, &slen)) { res = 0; break; }
+                t.assign((const char16_t *)lp, slen);
+            } else {
+                if (!tt_safe_cstrnlen((const char *)lp, 1u << 24, &slen)) { res = 0; break; }
+                t = cp_decode(tt_cp_resolve(cp), (const char *)lp, slen);
+            }
         }
         if (sel_only) {
             std::vector<re_ole_item> dead;
@@ -3915,10 +3972,11 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_GETTEXTRANGE_: {
         TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
-        if (!tr || !tr->text) { res = 0; break; }
+        if (!tr || !tt_mem_readable(tr, sizeof *tr) || !tr->text) { res = 0; break; }
         int a = tr->chrg.cpMin, b = tr->chrg.cpMax;
         if (b == -1) b = len(e);
         std::u16string t = range_text(e, a, b, false, false, false, true);
+        if (!tt_mem_writable(tr->text, (t.size() + 1) * 2)) { res = 0; break; }
         memcpy(tr->text, t.data(), t.size() * 2);
         ((WCHAR *)tr->text)[t.size()] = 0;
         res = (LRESULT)t.size();
@@ -3926,7 +3984,10 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_GETSELTEXT_: {
         std::u16string t = range_text(e, sel_lo(e), sel_hi(e), false, false, false, true);
-        if (lp) { memcpy((void *)lp, t.data(), t.size() * 2); ((WCHAR *)lp)[t.size()] = 0; }
+        if (lp) {
+            if (!tt_mem_writable((void *)lp, (t.size() + 1) * 2)) { res = 0; break; }
+            memcpy((void *)lp, t.data(), t.size() * 2); ((WCHAR *)lp)[t.size()] = 0;
+        }
         res = (LRESULT)t.size();
         break;
     }

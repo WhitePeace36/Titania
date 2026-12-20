@@ -413,15 +413,27 @@ static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
 {
     auto gdw = u32<HWND (WINAPI *)(void)>("GetDesktopWindow");
     if (gdw && h == gdw()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!a) return FALSE;
-    *a = 0;
+    tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!a || !tt_mem_writable(a, sizeof *a)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *a = w ? __atomic_load_n(&w->display_affinity, __ATOMIC_ACQUIRE) : 0u;
     return TRUE;
 }
 static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a)
 {
-    (void)a;
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    auto gdw = u32<HWND (WINAPI *)(void)>("GetDesktopWindow");
+    if (gdw && h == gdw()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt_window *w = tt_window_get(h);
+    if (!w) {
+        tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (tt_is_child(w)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (a != 0u /* WDA_NONE */ && a != 1u /* WDA_MONITOR */ && a != 0x11u /* WDA_EXCLUDEFROMCAPTURE */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    __atomic_store_n(&w->display_affinity, a, __ATOMIC_RELEASE);
     return TRUE;
 }
 static WINAPI BOOL tt_IsWindowArranged(HWND h)

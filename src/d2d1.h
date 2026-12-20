@@ -288,8 +288,35 @@ typedef D2D1_MATRIX_3X2_F Mat;
 constexpr Mat IDENTITY = { 1, 0, 0, 1, 0, 0 };
 static inline Pt apply(const Mat &m, Pt p) { return { p.x * m._11 + p.y * m._21 + m._31, p.x * m._12 + p.y * m._22 + m._32 }; }
 Mat mul(const Mat &a, const Mat &b);   /* a then b */
-bool invert(const Mat &m, Mat *out);
-float max_scale(const Mat &m);         /* the largest stretch of the linear part */
+static inline float fast_sqrtf(float x)
+{
+#if defined(__SSE__)
+    float r;
+    __asm__("sqrtss %1, %0" : "=x"(r) : "xm"(x));
+    return r;
+#else
+    return sqrtf(x);
+#endif
+}
+static inline bool invert(const Mat &m, Mat *out)
+{
+    float det = m._11 * m._22 - m._12 * m._21;
+    if (det == 0.f || !__builtin_isfinite(det)) return false;
+    float i = 1.f / det;
+    Mat r = { m._22 * i, -m._12 * i, -m._21 * i, m._11 * i, 0.f, 0.f };
+    r._31 = -(m._31 * r._11 + m._32 * r._21);
+    r._32 = -(m._31 * r._12 + m._32 * r._22);
+    *out = r;
+    return true;
+}
+static inline float max_scale(const Mat &m)   /* the largest stretch of the linear part */
+{
+    float a = m._11, b = m._12, c = m._21, d = m._22;
+    float s1 = a * a + b * b + c * c + d * d, det = a * d - b * c;
+    float diff = s1 * s1 - 4.f * det * det;
+    float disc = fast_sqrtf(diff > 0.f ? diff : 0.f);
+    return fast_sqrtf((s1 + disc) * 0.5f);
+}
 
 /* a figure: pts[0] is the start point; each segment is a line (1 point) or a cubic Bezier (3 points) */
 enum : uint8_t { SEG_LINE = 0, SEG_BEZIER = 1, SEG_UNSTROKED = 0x80 };

@@ -664,7 +664,7 @@ template <class D, class I> struct AttrT : tt::Com<D, I>, AttrBase {
         if (out && p && *p == IID_TT_D2D1SvgAttr) { this->AddRef(); *out = static_cast<AttrBase *>(this); return S_OK; }
         return this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (f) { *f = factory_iface(life->f); factory_addref(life->f); } }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     void WINAPI GetElement(ID2D1SvgElement **e) override;
     HRESULT WINAPI Clone(ID2D1SvgAttribute **out) override
     {
@@ -901,7 +901,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (out && p && *p == IID_TT_D2D1SvgElem) { AddRef(); *out = this; return S_OK; }
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgElement });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (f) { *f = factory_iface(life->f); factory_addref(life->f); } }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     void WINAPI GetDocument(ID2D1SvgDocument **d) override;
     HRESULT WINAPI GetTagName(WCHAR *s, UINT32 n) override { FLock l(life->f); return to_w(tag, s, n); }
     UINT32 WINAPI GetTagNameLength() override { FLock l(life->f); return wlen(tag); }
@@ -1157,7 +1157,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!r) { if (old) old->Release(); life_unref(life); delete this; }
         return (ULONG)r;
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (f) { *f = factory_iface(life->f); factory_addref(life->f); } }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     HRESULT WINAPI SetViewportSize(D2D1_SIZE_F s) override
     {
         if (!(s.width >= 0 && s.height >= 0) || !isfinite(s.width) || !isfinite(s.height)) return E_INVALIDARG;

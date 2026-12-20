@@ -159,7 +159,7 @@ void service_winsta_name(char *out, size_t n)
 }
 DWORD map_winsta_access(DWORD a)
 {
-    DWORD r = a & 0x01FFFFFFu;
+    DWORD r = a & 0x000F037Fu;
     if (a & 0x80000000u) r |= 0x00020303u;   /* GENERIC_READ */
     if (a & 0x40000000u) r |= 0x0002001Cu;   /* GENERIC_WRITE */
     if (a & 0x20000000u) r |= 0x00020060u;   /* GENERIC_EXECUTE */
@@ -168,7 +168,7 @@ DWORD map_winsta_access(DWORD a)
 }
 DWORD map_desktop_access(DWORD a)
 {
-    DWORD r = a & 0x01FFFFFFu;
+    DWORD r = a & 0x000F01FFu;
     if (a & 0x80000000u) r |= 0x00020041u;   /* GENERIC_READ */
     if (a & 0x40000000u) r |= 0x000200BEu;   /* GENERIC_WRITE */
     if (a & 0x20000000u) r |= 0x00020100u;   /* GENERIC_EXECUTE */
@@ -237,9 +237,13 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             if (*p == '\\') { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return NULL; }
         }
     }
+    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return NULL;
+    }
     DWORD mapped = desktop ? map_desktop_access(access) : map_winsta_access(access);
     if (desktop) {
-        if (create && !mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if ((create || access != 0) && !mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         if (!create) mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     } else {
         if (!mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
@@ -456,7 +460,13 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
 {
     ensure_user_objects_init();
     if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
-    DWORD mapped = map_desktop_access(access) | 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
+    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return NULL;
+    }
+    DWORD mapped = map_desktop_access(access);
+    if (access != 0 && !mapped) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     tt::ScopedLock l(user_objects_lock);
     user_object *pws = user_obj_locked(process_winsta);
     if (!pws || pws->desktop || !pws->interactive) { tt_set_last_error(ERROR_INVALID_FUNCTION); return NULL; }
@@ -632,6 +642,7 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
         cur_input = input_desktop_obj;
     }
     if (!TT_64 && (index < 1 || index > 6)) return FALSE;   /* WoW64 thunk rejects unknown indices before touching last error or *needed */
+    if (needed && !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (needed) *needed = 0;
     BYTE tmp[256]; DWORD n = 0;
     switch (index) {
@@ -655,6 +666,7 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
     }
     if (needed) *needed = n;
     if (len < n || (n && !buf)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (n) memcpy(buf, tmp, n);
     return TRUE;
 }
@@ -664,9 +676,13 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     WCHAR w[128]; DWORD wn = 0;
     if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
     char *a = tt_w2acp(w, -1); DWORD n = (DWORD)strlen(a) + 1;
+    if (needed && !tt_mem_writable(needed, sizeof *needed)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL ok = buf && len >= n;
     if (needed) *needed = ok ? n : wn;   /* too small a buffer: Windows answers the Unicode size */
-    if (ok) memcpy(buf, a, n); else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    if (ok) {
+        if (!tt_mem_writable(buf, n)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        memcpy(buf, a, n);
+    } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(a);
     return ok;
 }
@@ -731,8 +747,18 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
     HANDLE nh = NULL;
     if (dst) {
         int oi = uh->obj;
+        if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
+            if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+                tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+                return false;
+            }
+        }
         DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? uh->access
                        : (user_objects[oi].desktop ? map_desktop_access(access) : map_winsta_access(access));
+        if (!(opts & 2 /* DUPLICATE_SAME_ACCESS */) && access != 0 && !want_acc) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return false;
+        }
         uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
         nh = alloc_user_handle_locked(oi, fl, want_acc);
         if (!nh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
@@ -752,15 +778,17 @@ bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HAND
 static WINAPI BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
 static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)
 {
-    (void)what;
     {
         tt::ScopedLock l(user_objects_lock);
         if (!user_obj_locked(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
+    if (what && !tt_mem_readable(what, sizeof *what)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (needed && !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     /* an absolute descriptor without owner or DACL: unrestricted */
     const DWORD sz = TT_64 ? 40 : 20;   /* SECURITY_DESCRIPTOR: revision, control, 4 pointers */
     if (needed) *needed = sz;
     if (!sd || len < sz) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(sd, sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(sd, 0, sz); ((BYTE *)sd)[0] = 1;
     return TRUE;
 }
@@ -2000,7 +2028,8 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
     const WCHAR *src = tmp;
     int len = 0;
     char xrc[256] = {};
-    const char *rc = tt_window_get(h) ? tt_lookup_real_class(h) : (tt_xproc_real_class(h, xrc, sizeof xrc) && xrc[0] ? xrc : nullptr);
+    const char *rc = tt_window_get(h) ? tt_lookup_real_class(h)
+                   : ((h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX) && tt_xproc_real_class(h, xrc, sizeof xrc) && xrc[0]) ? xrc : nullptr);
     if (rc) {
         for (; rc[len] && len < 255; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
         tmp[len] = 0;

@@ -679,7 +679,7 @@ struct SvgGlyphStyle final : tt::Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         if (*piid == IID_TT_D2D1SvgGlyphStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgGlyphStyle });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f) return; *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI SetFill(ID2D1Brush *b) override
     {
         if (b) {
@@ -801,7 +801,7 @@ struct GradientMesh final : tt::Com<GradientMesh, ID2D1GradientMesh> {
         if (*piid == IID_TT_D2D1GradientMesh) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientMesh });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f) return; *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     UINT32 WINAPI GetPatchCount() override { return (UINT32)patches.size(); }
     HRESULT WINAPI GetPatches(UINT32 start, D2D1_GRADIENT_MESH_PATCH *out, UINT32 n) override
     {
@@ -915,7 +915,7 @@ struct GdiMetafile final : tt::Com<GdiMetafile, ID2D1GdiMetafile1> {
         if (*piid == IID_TT_D2D1GdiMetafile) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GdiMetafile, &IID_ID2D1GdiMetafile1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f) return; *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI Stream(ID2D1GdiMetafileSink *sink) override
     {
         if (!sink || !safe_com_vtable(sink)) return E_INVALIDARG;
@@ -1252,7 +1252,7 @@ static WINAPI BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
 }
 static WINAPI void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c) { if (s) *s = sinf(a); if (c) *c = cosf(a); }
 static WINAPI FLOAT tt_D2D1Tan(FLOAT a) { return tanf(a); }
-static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return sqrtf(x * x + y * y + z * z); }
+static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return fast_sqrtf(x * x + y * y + z * z); }
 static WINAPI FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m) { return m ? max_scale(*m) : 0; }
 static WINAPI D2D1_COLOR_F tt_D2D1ConvertColorSpace(UINT32 src, UINT32 dst, const D2D1_COLOR_F *c)
 {

@@ -135,6 +135,7 @@ struct gdi_dc : gdi_obj {
     DWORD dcex_flags = 0;                      /* DCX_INTERSECTRGN / DCX_EXCLUDERGN */
     pthread_t owner_thread = 0;                /* thread that acquired this window DC */
     bool in_paint = false;                     /* BeginPaint active: preserve paint clip on own/class DC until EndPaint */
+    pixman_region32_t *paint_rgn = nullptr;    /* BeginPaint explicit update region (client coords); NULL when full-client */
     struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
     struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
     int playing = 0;                           /* metafiles being played into it (GdiIsPlayMetafileDC) */

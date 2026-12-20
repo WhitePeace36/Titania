@@ -533,7 +533,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 size, IDWriteFontFileStream **stream) override
     {
-        if (!stream) return E_INVALIDARG;
+        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
         if (key && size && (size > 65536 || !tt_mem_readable(key, size))) return E_INVALIDARG;
         std::string ckey;
@@ -650,7 +650,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     }
     HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 size, IDWriteFontFileStream **stream) override
     {
-        if (!stream) return E_INVALIDARG;
+        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
         if (!key || size != sizeof(uint32_t) || !tt_mem_readable(key, sizeof(uint32_t))) return E_INVALIDARG;
         uint32_t id = 0;
@@ -3786,7 +3786,7 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
     }
     HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 size, IDWriteFontFileStream **stream) override
     {
-        if (!stream) return E_INVALIDARG;
+        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
         if (!key || size != sizeof(uint32_t) || !tt_mem_readable(key, sizeof(uint32_t))) return E_INVALIDARG;
         uint32_t id = 0;
@@ -3893,7 +3893,7 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     }
     HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 key_size, IDWriteFontFileStream **stream) override
     {
-        if (!stream) return E_INVALIDARG;
+        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
         IDWriteRemoteFontFileStream *rs = NULL;
         HRESULT hr = CreateRemoteStreamFromKey(key, key_size, &rs);
@@ -3902,7 +3902,7 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     }
     HRESULT WINAPI CreateRemoteStreamFromKey(const void *key, UINT32 key_size, IDWriteRemoteFontFileStream **stream) override
     {
-        if (!stream) return E_INVALIDARG;
+        if (!stream || !tt_mem_writable(stream, sizeof *stream)) return E_INVALIDARG;
         *stream = NULL;
         if (!key || key_size < 2 || (key_size & 1) || !tt_mem_readable(key, key_size)) return E_INVALIDARG;
         auto *rs = new (std::nothrow) RemoteFontFileStream();

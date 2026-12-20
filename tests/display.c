@@ -216,7 +216,11 @@ static void test_display_config(void)
     CHECK(DisplayConfigGetDeviceInfo(&pm.header) == ERROR_SUCCESS && pm.width == 1920 && pm.height == 1080);
     CHECK(pm.targetMode.targetVideoSignalInfo.pixelRate == 148500000 && pm.targetMode.targetVideoSignalInfo.totalSize.cx == 2200);
     DISPLAYCONFIG_ADAPTER_NAME an = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof an, tt_luid, ~0u } };
-    CHECK(DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && !_wcsicmp(an.adapterDevicePath, adapter_path));
+    WCHAR arrival_path[256];
+    wcscpy(arrival_path, adapter_path);
+    WCHAR *ap_guid = wcsrchr(arrival_path, L'#');
+    if (ap_guid) wcscpy(ap_guid, L"#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}");
+    CHECK(DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && !_wcsicmp(an.adapterDevicePath, arrival_path));
     DISPLAYCONFIG_TARGET_BASE_TYPE bt = { { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE, sizeof bt, tt_luid, 0 } };
     CHECK(DisplayConfigGetDeviceInfo(&bt.header) == ERROR_SUCCESS && bt.baseOutputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER);
     DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO ci = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof ci, tt_luid, 0 } };

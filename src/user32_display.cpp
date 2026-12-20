@@ -824,10 +824,13 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         p->mode = signal_of((int)h->id, w, hh);
         return 0;
     }
-    case 4: {   /* GET_ADAPTER_NAME */
+    case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */
         tt_display_adapter a;
         tt_display_adapter_info(&a);
-        put_w((WCHAR *)body, 128, tt_devenum_iface_path(tt_display_adapter_id(a)).c_str());
+        std::string p = tt_devenum_iface_path(tt_display_adapter_id(a));
+        size_t pos = p.rfind("#{");
+        if (pos != std::string::npos) p.replace(pos, std::string::npos, "#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}");
+        put_w((WCHAR *)body, 128, p.c_str());
         return 0;
     }
     case 6:   /* GET_TARGET_BASE_TYPE */

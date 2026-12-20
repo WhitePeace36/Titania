@@ -4416,6 +4416,7 @@ static WINAPI ULONG_PTR tt_NtUserGetUpdatedClipboardFormats(ULONG_PTR a1, ULONG_
 static WINAPI ULONG_PTR tt_NtUserGetWindowContextHelpId(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", GetWindowContextHelpId, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetWindowDC(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", GetWindowDC, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetWindowDisplayAffinity(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", GetWindowDisplayAffinity, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
+static WINAPI ULONG_PTR tt_NtUserSetWindowDisplayAffinity(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", SetWindowDisplayAffinity, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtUserGetWindowPlacement(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "user32", GetWindowPlacement, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtUserHideCaret(ULONG_PTR a1) { W32_FN(ULONG_PTR, "user32", HideCaret, ULONG_PTR); return fn ? fn(a1) : 0; }
 static WINAPI ULONG_PTR tt_NtUserHiliteMenuItem(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { W32_FN(ULONG_PTR, "user32", HiliteMenuItem, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4) : 0; }
@@ -5080,6 +5081,7 @@ TT_EXPORTS("win32u", win32u_ext,
     TT_X(NtUserGetWindowContextHelpId),
     TT_X(NtUserGetWindowDC),
     TT_X(NtUserGetWindowDisplayAffinity),
+    TT_X(NtUserSetWindowDisplayAffinity),
     TT_X(NtUserGetWindowPlacement),
     TT_X(NtUserGetWindowRgnEx),
     TT_X(NtUserHideCaret),

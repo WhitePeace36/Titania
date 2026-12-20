@@ -853,6 +853,7 @@ static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
 }
 static bool queue_owns_cursor(DWORD tid)
 {
+    if (tt_xembed_pointer_inside()) return true;
     tt_window *pw = nullptr;
     pthread_mutex_lock(&input_state_lock);
     pw = pointer_window;

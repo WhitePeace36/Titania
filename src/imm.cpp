@@ -637,7 +637,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
             tt::ScopedLock l(imm_lock);
             update_ui_himc_locked(hwnd_tid(new_focus), c.get());
         }
-        if (c) {
+        if (c && !thread_disabled(current_tid())) {
             tt_ImmSetActiveContext(new_focus, c.get(), TRUE);
             report_cursor(new_focus);
         }

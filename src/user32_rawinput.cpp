@@ -945,7 +945,12 @@ static void inject_mouse(const MOUSEINPUT_ &m)
 static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
 {
     if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    size_t total = 0;
+    NTSTATUS pst = 0;
+    if (!in || __builtin_mul_overflow((size_t)n, sizeof(INPUT_), &total) || !tt_probe_read_range(in, total, &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return 0;
+    }
     if (!tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     note_input();
     bool prev_in = in_send_input;

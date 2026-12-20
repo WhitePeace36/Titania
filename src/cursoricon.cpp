@@ -97,6 +97,7 @@ struct shm_cursor_table {
 };
 static pthread_once_t shm_cur_once = PTHREAD_ONCE_INIT;
 static shm_cursor_table *shm_cur = nullptr;
+static int shm_cur_fd = -1;
 static uintptr_t my_icon_base = ICON_BASE;
 
 static void shm_cur_init_once(void)
@@ -105,19 +106,20 @@ static void shm_cur_init_once(void)
     uint64_t cookie = 0;
     int fd = tt_session_shm_name(name, sizeof name, "cursors", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) return;
-    if (ftruncate(fd, (off_t)sizeof(shm_cursor_table)) != 0) { close(fd); return; }
+    if (!tt_fd_fill(fd, sizeof(shm_cursor_table))) { close(fd); return; }
     void *p = mmap(nullptr, sizeof(shm_cursor_table), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) return;
+    if (p == MAP_FAILED) { close(fd); return; }
     shm_cursor_table *t = (shm_cursor_table *)p;
     uint32_t expected = 0;
     if (__atomic_compare_exchange_n(&t->magic, &expected, SHM_CUR_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
         expected == SHM_CUR_MAGIC) {
         shm_cur = t;
+        shm_cur_fd = fd; /* pin fd open for process lifetime so LOCK_SH protects the table from sweep_stale_tables */
         uint32_t ps = (__atomic_fetch_add(&t->next_proc, 1u, __ATOMIC_RELAXED) % 63u) + 1u;
         __atomic_store_n(&my_icon_base, ICON_BASE + (uintptr_t)ps * ICON_STRIDE, __ATOMIC_RELEASE);
     } else {
         munmap(p, sizeof(shm_cursor_table));
+        close(fd);
     }
 }
 static shm_cursor_table *shm_cur_get(void)
@@ -181,8 +183,8 @@ static void shm_unpublish(int slot)
         __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELEASE);
     }
 }
 static bool shm_has_foreign(HICON h)
@@ -554,6 +556,7 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
 {
     if (!bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     if (size < 12u) return nullptr;   /* bad data: NULL, LastError untouched (Windows 26100, oracle p13.res.icon.truncated) */
+    if (!tt_mem_readable(bits, size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     /* RIFF ACON (.ani) resources start directly with "RIFF....ACON" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
     if (!memcmp(bits, "RIFF", 4) && !memcmp(bits + 8, "ACON", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
     if (size < (icon ? 12u : 16u)) return nullptr;
@@ -877,7 +880,13 @@ static WINAPI HCURSOR tt_LoadCursorA(HINSTANCE i, LPCSTR n)
     tt::A16 w(n); return tt_LoadCursorW(i, w.c_str());
 }
 static WINAPI HCURSOR tt_LoadCursorFromFileW(LPCWSTR f) { return (HCURSOR)tt_cursoricon_load(nullptr, f, 2, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE); }
-static WINAPI HCURSOR tt_LoadCursorFromFileA(LPCSTR f) { if (!f) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; } tt::A16 w(f); return tt_LoadCursorFromFileW(w.c_str()); }
+static WINAPI HCURSOR tt_LoadCursorFromFileA(LPCSTR f)
+{
+    size_t flen = 0;
+    if (!f || !tt_safe_cstrnlen(f, 32768, &flen)) { tt_set_last_error(f ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER_); return nullptr; }
+    tt::A16 w(f);
+    return tt_LoadCursorFromFileW(w.c_str());
+}
 
 /* ---- from bitmaps ---- */
 namespace {
@@ -905,6 +914,7 @@ bool bitmap_size(HBITMAP b, int *w, int *h, int *bpp)
 static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 {
     int mw, mh, mbpp, cw = 0, ch = 0, cbpp = 0;
+    if (ii && !tt_mem_readable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     if (!ii || !ii->hbmMask || !bitmap_size(ii->hbmMask, &mw, &mh, &mbpp)) {
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii && ii->fIcon, 0, 0, 0, 0, !ii ? "null" : "bad-mask");
         if (!ii || ii->hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
@@ -966,9 +976,14 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *and_bits, const BYTE *xor_bits, int xor_bpp)
 {
     if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || !and_bits || !xor_bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    icon_obj *o = new icon_obj();
-    o->is_icon = is_icon; o->w = w; o->h = h; o->hx = hx; o->hy = hy;
     size_t astride = (((size_t)w + 15) / 16) * 2, xstride = (((size_t)w * xor_bpp + 15) / 16) * 2;
+    if (!tt_mem_readable(and_bits, astride * (size_t)h) || !tt_mem_readable(xor_bits, xstride * (size_t)h)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    o->is_icon = is_icon; o->w = w; o->h = h; o->hx = hx; o->hy = hy;
     o->argb.assign((size_t)w * h, 0); o->and_mask.assign((size_t)w * h, 0);
     if (xor_bpp == 1) o->xor_mono.resize((size_t)w * h);
     bool any_alpha = false;
@@ -1133,6 +1148,7 @@ HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second hal
 static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
 {
     if (!ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_mem_writable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     icon_ref o = get_icon(h);
     if (!o) {
         if (!is_stock(h)) {
@@ -1192,7 +1208,10 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
 template <class C> struct ICONINFOEX_ { DWORD cbSize; BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; WORD wResID; C szModName[260]; C szResName[260]; };
 template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
 {
-    if (!ii || ii->cbSize != sizeof *ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_mem_readable(&ii->cbSize, sizeof ii->cbSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (ii->cbSize != sizeof *ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_mem_writable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     ICONINFO_ base;
     if (!tt_GetIconInfo(h, &base)) return FALSE;
     ii->fIcon = base.fIcon; ii->xHotspot = base.xHotspot; ii->yHotspot = base.yHotspot; ii->hbmMask = base.hbmMask; ii->hbmColor = base.hbmColor;
@@ -1458,6 +1477,10 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     (void)reserved;
     icon_ref o = get_icon((HICON)c);
     if (!o || !rate || !steps) return nullptr;
+    if (!tt_mem_writable(rate, sizeof *rate) || !tt_mem_writable(steps, sizeof *steps)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
     if (o->seq.empty()) { *rate = 0; *steps = 1; return c; }
     if (step >= o->seq.size()) return nullptr;
     /* a one-frame animation is the cursor itself, at rate 0 (Windows, Wine cursoricon.c tests; bug: a frame copy) */

@@ -5526,3 +5526,22 @@ src/pipe.cpp              ^wave_1339_livegame_regressions\b
 src/iocp.cpp              ^wave_1339_livegame_regressions\b
 src/nt_io.cpp             ^wave_1339_livegame_regressions\b
 src/uring.cpp             ^wave_1339_livegame_regressions\b
+# wave_1342_ui_pass4_combo_dce: UI Pass-4 audit + Pass-2 #1/#9 + W1333-IMM + display GUID + user32:dce/combo + comctl32:combo
+tests/wave_1342_ui_pass4_combo_dce.c ^wave_1342_ui_pass4_combo_dce\b
+src/xwindow.cpp           ^(xwindow|wave_1342_ui_pass4_combo_dce)\b
+src/cursoricon.cpp        ^(cursoricon|wave_1342_ui_pass4_combo_dce)\b
+src/user32_rawinput.cpp   ^(rawinput|wave_1342_ui_pass4_combo_dce)\b
+src/user32_misc.cpp       ^(wave_1325_track2_pass3_winstation_cursor|wave_1342_ui_pass4_combo_dce)\b
+src/user32_hooks.cpp      ^(user32_hooks|wave_1342_ui_pass4_combo_dce)\b
+src/user32_ext.cpp        ^(user32ext|wave_898|wave_916|wave_1342_ui_pass4_combo_dce)\b
+src/user32_display.cpp    ^(display|dxcore|wave_1342_ui_pass4_combo_dce)\b
+src/user32_window.cpp     ^(repaint|window|wave_1342_ui_pass4_combo_dce)\b
+src/user32_geom.cpp       ^(repaint|window|wave_1342_ui_pass4_combo_dce)\b
+src/gdi_region.cpp        ^(gdi|repaint|wave_1342_ui_pass4_combo_dce)\b
+src/combobox.cpp          ^(combobox|comctl32|wave_1342_ui_pass4_combo_dce)\b
+src/richedit.cpp          ^(richedit|wave_1342_ui_pass4_combo_dce)\b
+src/imm.cpp               ^(ime|com_conformance_586|wave_1342_ui_pass4_combo_dce)\b
+src/dwrite.cpp            ^(dwrite|wave_1342_ui_pass4_combo_dce)\b
+src/d2d1.cpp              ^(d2d1|wave_1342_ui_pass4_combo_dce)\b
+src/d2d1_target.cpp       ^(d2d1|wave_1342_ui_pass4_combo_dce)\b
+src/d2d1_geom.cpp         ^(d2d1_geom|wave_1342_ui_pass4_combo_dce)\b

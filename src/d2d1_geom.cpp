@@ -20,25 +20,6 @@ Mat mul(const Mat &a, const Mat &b)
              a._21 * b._11 + a._22 * b._21, a._21 * b._12 + a._22 * b._22,
              a._31 * b._11 + a._32 * b._21 + b._31, a._31 * b._12 + a._32 * b._22 + b._32 };
 }
-bool invert(const Mat &m, Mat *out)
-{
-    float det = m._11 * m._22 - m._12 * m._21;
-    if (det == 0 || !isfinite(det)) return false;
-    float i = 1 / det;
-    Mat r = { m._22 * i, -m._12 * i, -m._21 * i, m._11 * i, 0, 0 };
-    r._31 = -(m._31 * r._11 + m._32 * r._21);
-    r._32 = -(m._31 * r._12 + m._32 * r._22);
-    *out = r;
-    return true;
-}
-float max_scale(const Mat &m)
-{
-    /* largest singular value of the 2x2 part */
-    float a = m._11, b = m._12, c = m._21, d = m._22;
-    float s1 = a * a + b * b + c * c + d * d, det = a * d - b * c;
-    float disc = sqrtf(fmaxf(s1 * s1 - 4 * det * det, 0));
-    return sqrtf((s1 + disc) / 2);
-}
 
 /* ---- path building ---- */
 void path_transform(Path &p, const Mat &m)
@@ -697,7 +678,7 @@ struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
         if (*piid == IID_TT_D2D1StrokeStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
     UINT32 WINAPI GetStartCap() override { return p.start_cap; }
     UINT32 WINAPI GetEndCap() override { return p.end_cap; }
     UINT32 WINAPI GetDashCap() override { return p.dash_cap; }
@@ -836,7 +817,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         if (iid == IID_ID2D1Resource || iid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
         return this->qi(iid, out, extra);
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
     {
         core.sync();

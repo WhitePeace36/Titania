@@ -714,6 +714,13 @@ struct FLock {
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
+struct FUnlock {
+    Factory *f;
+    explicit FUnlock(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) pthread_mutex_unlock(&f->lock); }
+    ~FUnlock() { if (f) pthread_mutex_lock(&f->lock); }
+    FUnlock(const FUnlock &) = delete;
+    FUnlock &operator=(const FUnlock &) = delete;
+};
 
 struct Multithread final : tt::Com<Multithread, ID2D1Multithread> {
     Factory *f;
@@ -915,7 +922,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Device, &IID_ID2D1Device1, &IID_ID2D1Device2, &IID_ID2D1Device3,
                               &IID_ID2D1Device4, &IID_ID2D1Device5, &IID_ID2D1Device6, &IID_ID2D1Device7 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) override { return CreateDeviceContext1(options, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out) override;
     HRESULT WINAPI CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props, tt::IUnknown **out) override;
@@ -971,7 +978,7 @@ struct ColorContext final : tt::Com<ColorContext, ID2D1ColorContext1> {
         if (*piid == IID_TT_D2D1ColorContext) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext, &IID_ID2D1ColorContext1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     UINT32 WINAPI GetColorSpace() override { return space; }
     UINT32 WINAPI GetProfileSize() override { return (UINT32)profile.size(); }
     HRESULT WINAPI GetProfile(BYTE *out, UINT32 n) override
@@ -1018,7 +1025,7 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
         if (*piid == IID_TT_D2D1Bitmap) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = { w * 96.f / dpix, h * 96.f / dpiy }; return r; }
     D2D1_SIZE_U *WINAPI GetPixelSize(D2D1_SIZE_U *r) override { *r = { w, h }; return r; }
     D2D1_PIXEL_FORMAT *WINAPI GetPixelFormat(D2D1_PIXEL_FORMAT *r) override { *r = pf; return r; }
@@ -1077,7 +1084,7 @@ struct GradientStops final : tt::Com<GradientStops, ID2D1GradientStopCollection1
         if (*piid == IID_TT_D2D1Gradient) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientStopCollection, &IID_ID2D1GradientStopCollection1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     UINT32 WINAPI GetGradientStopCount() override { return (UINT32)stops.size(); }
     void WINAPI GetGradientStops(D2D1_GRADIENT_STOP *s, UINT32 n) override
     {
@@ -1165,7 +1172,7 @@ template <class D, class I> struct BrushT : tt::Com<D, I> {
         if (iid == IID_ID2D1Resource_ || iid == IID_ID2D1Brush) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
         return this->qi(iid, out, extra);
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = core.factory; core.factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = core.factory; core.factory->AddRef(); }
     void WINAPI SetOpacity(FLOAT o) override { if (core.frozen) return; core.opacity = o; }
     void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (core.frozen) return; if (m) core.xf = *m; }
     FLOAT WINAPI GetOpacity() override { return core.opacity; }
@@ -1260,7 +1267,7 @@ struct Layer final : tt::Com<Layer, ID2D1Layer> {
         if (*piid == IID_TT_D2D1Layer) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Layer });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = size; return r; }
 };
 struct StateBlock final : tt::Com<StateBlock, ID2D1DrawingStateBlock1> {
@@ -1277,7 +1284,7 @@ struct StateBlock final : tt::Com<StateBlock, ID2D1DrawingStateBlock1> {
         if (*piid == IID_TT_D2D1StateBlock) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override { if (o) memcpy(o, &d, sizeof *o); }
     void WINAPI SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override { if (i) memcpy(&d, i, sizeof *i); }
     void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override { if (p) p->AddRef(); if (params) params->Release(); params = p; }
@@ -1304,7 +1311,7 @@ struct Realization final : tt::Com<Realization, ID2D1GeometryRealization> {
         if (*piid == IID_TT_D2D1Realization) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
 };
 /* ---- command lists (src/d2d1_list.cpp) ---- */
 /* the drawing state of a render target; a list records it when a drawing call finds it changed */
@@ -1350,7 +1357,7 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
         if (*piid == IID_TT_D2D1CommandList) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     HRESULT WINAPI Stream(ID2D1CommandSink *sink) override;
     HRESULT WINAPI Close() override;
     /* recording; a failure is the drawing call's error */

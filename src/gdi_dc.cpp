@@ -174,6 +174,7 @@ void tt_gdi::dc_free(gdi_dc *dc)
     for (gdi_dcstate &s : dc->saved) state_release(s);
     dc->saved.clear();
     if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
+    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
     if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
     if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */

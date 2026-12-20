@@ -65,7 +65,7 @@ struct InkStyle final : tt::Com<InkStyle, ID2D1InkStyle> {
         if (*piid == IID_TT_D2D1InkStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) xf = *m; }
     void WINAPI GetNibTransform(D2D1_MATRIX_3X2_F *m) override { FLock l(factory); if (m) *m = xf; }
     void WINAPI SetNibShape(UINT32 s) override { FLock l(factory); if (s <= NIB_SQUARE) shape = s; }
@@ -86,7 +86,7 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
         if (*piid == IID_TT_D2D1Ink) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override { FLock l(factory); if (p) start = *p; }
     D2D1_INK_POINT *WINAPI GetStartPoint(D2D1_INK_POINT *ret) override { FLock l(factory); *ret = start; return ret; }
     /* [at, at + n) are segments there are */
@@ -323,7 +323,7 @@ struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
         if (*piid == IID_TT_D2D1SpriteBatch) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1SpriteBatch });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     bool there(UINT32 at, UINT32 n) const { return at <= sprites.size() && n <= sprites.size() - at; }
     /* the given arrays (NULL: not given) can be read for n > 0 sprites */
     static bool given(UINT32 n, const D2D1_RECT_F *dst, const D2D1_RECT_U *src, const D2D1_COLOR_F *col, const D2D1_MATRIX_3X2_F *xf,
@@ -450,7 +450,7 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (!wic && *piid == IID_ID2D1ImageSourceFromWic) { *out = nullptr; return E_NOINTERFACE; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     /* the cache goes while it can be decoded again; it is not drawn until reclaimed, which never finds it lost */
     HRESULT WINAPI OfferResources() override
     {
