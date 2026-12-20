@@ -823,7 +823,7 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, i
 void tt_cursoricon_set_shape(int idc);
 uint64_t tt_cursoricon_epoch(void);
 uint64_t tt_cursoricon_gen(HCURSOR c);
-HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply);
+HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread);
 static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
 static bool cursor_applied_visible;
 static uint64_t cursor_applied_gen;
@@ -831,7 +831,79 @@ static uint64_t cursor_applied_epoch;
 /* the generation of current_cursor's object when it was set (0: system cursor): a slot reused after DestroyCursor of
  * the active cursor is another object, not the current cursor */
 static uint64_t current_cursor_gen, current_cursor_gen_epoch;
-HCURSOR tt_current_cursor(uint64_t *gen) { *gen = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED); return current_cursor; }
+
+/* Per-thread cursor & ShowCursor delta (Windows: initial thread cursor is IDC_WAIT; AttachThreadInput shares
+ * cursor & sums ShowCursor deltas across attached threads; GetCursorInfo reads the global desktop cursor). */
+struct thread_cursor_state {
+    DWORD tid;
+    HCURSOR cursor;
+    uint64_t gen;
+    int show_delta;
+};
+static const HCURSOR DEFAULT_THREAD_CURSOR = (HCURSOR)(uintptr_t)32514 /* IDC_WAIT */;
+static pthread_mutex_t cursor_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<thread_cursor_state> thread_cursors;
+
+static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
+{
+    for (auto &s : thread_cursors) if (s.tid == tid) return &s;
+    if (!create) return nullptr;
+    thread_cursors.push_back({ tid, DEFAULT_THREAD_CURSOR, 0, 0 });
+    return &thread_cursors.back();
+}
+static bool queue_owns_cursor(DWORD tid)
+{
+    tt_window *pw = nullptr;
+    pthread_mutex_lock(&input_state_lock);
+    pw = pointer_window;
+    pthread_mutex_unlock(&input_state_lock);
+    if (pw && !pw->destroyed && pw->thread && same_input_queue(tid, (DWORD)pw->thread->tid)) return true;
+    HWND ah = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (tt_window *aw = ah ? tt_window_get(ah) : nullptr; aw && !aw->destroyed && aw->thread && same_input_queue(tid, (DWORD)aw->thread->tid))
+        return true;
+    return false;
+}
+void tt_user32::cursor_on_attach(DWORD from, DWORD to)
+{
+    std::vector<DWORD> tids;
+    attached_queue_tids(to, tids);
+    bool has_from = false;
+    for (DWORD x : tids) if (x == from) { has_from = true; break; }
+    if (!has_from) tids.push_back(from);
+    pthread_mutex_lock(&cursor_state_lock);
+    HCURSOR fc = DEFAULT_THREAD_CURSOR;
+    uint64_t fg = 0;
+    if (thread_cursor_state *fs = find_tcs_locked(from, false)) { fc = fs->cursor; fg = fs->gen; }
+    for (DWORD x : tids) {
+        thread_cursor_state *s = find_tcs_locked(x, true);
+        s->cursor = fc;
+        s->gen = fg;
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+}
+void tt_user32::cursor_thread_exit(DWORD tid)
+{
+    if (!tid) return;
+    pthread_mutex_lock(&cursor_state_lock);
+    for (size_t i = 0; i < thread_cursors.size(); i++) {
+        if (thread_cursors[i].tid == tid) {
+            thread_cursors[i] = thread_cursors.back();
+            thread_cursors.pop_back();
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+}
+HCURSOR tt_current_cursor(uint64_t *gen)
+{
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    pthread_mutex_lock(&cursor_state_lock);
+    thread_cursor_state *s = find_tcs_locked(tid, false);
+    HCURSOR c = s ? s->cursor : DEFAULT_THREAD_CURSOR;
+    *gen = s ? s->gen : 0;
+    pthread_mutex_unlock(&cursor_state_lock);
+    return c;
+}
 static __attribute__((noinline, cold)) void log_cursor_change(HCURSOR c, int show, bool custom, bool blank, int idc, int w, int h, int hx, int hy)
 {
     static unsigned n;
@@ -862,7 +934,26 @@ void tt_user_cursor_reapply(void)
     if (!w) w = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED));
     if (!w || !tt_post_thread_call(w->thread, cursor_reapply_run, NULL)) cursor_reapply_run(NULL);
 }
-HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply)
+static int queue_show_count_for(DWORD tid)
+{
+    std::vector<DWORD> tids;
+    attached_queue_tids(tid, tids);
+    int total = 0;
+    pthread_mutex_lock(&cursor_state_lock);
+    for (DWORD x : tids) {
+        if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+    return total;
+}
+void tt_user32::sync_queue_cursor_state(DWORD tid)
+{
+    if (!tid) return;
+    int total = queue_show_count_for(tid);
+    show_cursor_count = total;
+    tt_set_cursor_internal(current_cursor, true, false);
+}
+HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
 {
     HCURSOR o = current_cursor;
     if (!reapply) {
@@ -871,6 +962,22 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply)
         else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
             current_cursor_gen_epoch = ep;
             __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
+        }
+        if (sync_thread) {
+            DWORD tid = (DWORD)tt_ensure_thread()->tid;
+            uint64_t cg = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED);
+            std::vector<DWORD> tids;
+            attached_queue_tids(tid, tids);
+            int total = 0;
+            pthread_mutex_lock(&cursor_state_lock);
+            for (DWORD x : tids) {
+                thread_cursor_state *s = find_tcs_locked(x, true);
+                s->cursor = c;
+                s->gen = cg;
+                total += s->show_delta;
+            }
+            pthread_mutex_unlock(&cursor_state_lock);
+            show_cursor_count = total;
         }
     }
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
@@ -901,21 +1008,64 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply)
 }
 static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
 {
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    std::vector<DWORD> tids;
+    attached_queue_tids(tid, tids);
+    HCURSOR prev = DEFAULT_THREAD_CURSOR;
+    uint64_t prev_gen = 0;
+    pthread_mutex_lock(&cursor_state_lock);
+    if (thread_cursor_state *s = find_tcs_locked(tid, false)) { prev = s->cursor; prev_gen = s->gen; }
+    pthread_mutex_unlock(&cursor_state_lock);
     /* not a cursor (neither a system one nor one of ours): NULL with ERROR_INVALID_CURSOR_HANDLE, the cursor stays
      * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
     uintptr_t v = (uintptr_t)c;
-    if (v && c != current_cursor && (v < 32512 || v >= 32700) && !tt_cursoricon_gen(c)) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
-    uint64_t prev_gen = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED);
-    HCURSOR prev = tt_set_cursor_internal(c);
+    uint64_t new_gen = 0;
+    if (v) {
+        if (c == prev) new_gen = prev_gen;
+        else if (v >= 32512 && v < 32700) new_gen = 0;
+        else {
+            new_gen = tt_cursoricon_gen(c);
+            if (!new_gen) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
+        }
+    }
+    pthread_mutex_lock(&cursor_state_lock);
+    for (DWORD x : tids) {
+        thread_cursor_state *s = find_tcs_locked(x, true);
+        s->cursor = c;
+        s->gen = new_gen;
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+    if (queue_owns_cursor(tid)) tt_set_cursor_internal(c, false, false);
     /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
     return (uintptr_t)prev >= 0x10000 && (!prev_gen || tt_cursoricon_gen(prev) != prev_gen) ? NULL : prev;
 }
-static WINAPI HCURSOR tt_GetCursor(void) { return current_cursor; }
+static WINAPI HCURSOR tt_GetCursor(void)
+{
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    pthread_mutex_lock(&cursor_state_lock);
+    thread_cursor_state *s = find_tcs_locked(tid, false);
+    HCURSOR c = s ? s->cursor : DEFAULT_THREAD_CURSOR;
+    pthread_mutex_unlock(&cursor_state_lock);
+    return c;
+}
 static WINAPI int tt_ShowCursor(BOOL show)
 {
-    show_cursor_count += show ? 1 : -1;
-    tt_set_cursor_internal(current_cursor, true);
-    return show_cursor_count;
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    std::vector<DWORD> tids;
+    attached_queue_tids(tid, tids);
+    int total = 0;
+    pthread_mutex_lock(&cursor_state_lock);
+    thread_cursor_state *me = find_tcs_locked(tid, true);
+    me->show_delta += show ? 1 : -1;
+    for (DWORD x : tids) {
+        if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+    if (queue_owns_cursor(tid)) {
+        show_cursor_count = total;
+        tt_set_cursor_internal(current_cursor, true, false);
+    }
+    return total;
 }
 typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;
 /* cbSize must be sizeof(CURSORINFO) (24, 20 on i386), else ERROR_INVALID_PARAMETER with nothing written.
@@ -1184,8 +1334,13 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
             if (od) {
                 if (dw == ds.bm.w && dh == ds.bm.h)
                     ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(dst, 0, 0, dw, dh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
-                else
+                else {
+                    if (ds.bm.bpp > 1) {
+                        typedef int (WINAPI *ssm_t)(HDC, int);
+                        ((ssm_t)tt_builtin_lookup("gdi32", "SetStretchBltMode"))(dst, 3 /* COLORONCOLOR */);
+                    }
                     ((sblt_t)tt_builtin_lookup("gdi32", "StretchBlt"))(dst, 0, 0, dw, dh, src, 0, 0, ds.bm.w, ds.bm.h, 0x00CC0020 /* SRCCOPY */);
+                }
                 ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, od);
             } else {
                 ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(copy);

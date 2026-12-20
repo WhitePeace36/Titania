@@ -499,7 +499,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp
  * procedure and its kind; a plain pointer is taken to be of the caller's kind. The message is translated
  * when the kinds differ; Titania's control procedures take characters as UTF-16 (an ANSI subclass handing
  * WM_CHAR on to a builtin control: bug, the byte arrived as a UTF-16 code; topic 67) */
-static LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
+static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
 {
     bool kind = unicode;
     const bool handle = proc_is_handle((const void *)p);
@@ -526,8 +526,11 @@ LRESULT tt_call_proc_raw(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
     tt_window *win = tt_window_get(h);
     return win ? call_proc_in_ctx(win, p, h, m, wp, lp) : p(h, m, wp, lp);
 }
-static WINAPI LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, true); }
-static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, false); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI TT_NOSP LRESULT tt_CallWindowProcW(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, true); }
+static WINAPI TT_NOSP LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LPARAM l) { return call_window_proc(p, h, m, w, l, false); }
 
 /* ------------------------------------------------------------------ backend events (Wayland thread) */
 

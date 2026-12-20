@@ -81,12 +81,13 @@ static WINAPI void *tt_ILCreateFromPathA(const char *path)
 static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
 {
     (void)flags;
-    if (!out || !n) return FALSE;
+    if (!out || !n || !tt_mem_writable(out, sizeof(WCHAR))) return FALSE;
     out[0] = 0;
     wstr p = pidl_path(pidl);
     if (p.empty()) return FALSE;
     /* Win11: a path that does not fit is cut to n - 1 characters and FALSE returned */
     size_t k = p.size() < n ? p.size() : n - 1;
+    if (!tt_mem_writable(out, (k + 1) * sizeof(WCHAR))) return FALSE;
     memcpy(out, p.c_str(), k * 2);
     out[k] = 0;
     return k == p.size();
@@ -95,11 +96,11 @@ static WINAPI BOOL tt_SHGetPathFromIDListW(const void *pidl, WCHAR *out) { retur
 static WINAPI BOOL tt_SHGetPathFromIDListA(const void *pidl, char *out)
 {
     WCHAR w[260];
-    if (!out) return FALSE;
+    if (!out || !tt_mem_writable(out, 1)) return FALSE;
     out[0] = 0;
     if (!tt_SHGetPathFromIDListEx(pidl, w, 260, 0)) return FALSE;
     std::string s = to_a(w);
-    if (s.size() >= 260) return FALSE;
+    if (s.size() >= 260 || !tt_mem_writable(out, s.size() + 1)) return FALSE;
     memcpy(out, s.c_str(), s.size() + 1);
     return TRUE;
 }

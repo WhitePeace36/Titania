@@ -1294,16 +1294,16 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 28: ansi = true; [[fallthrough]];
     case 0x0400 + 77: return add_strings(t, (HINSTANCE)wp, lp, ansi);   /* TB_ADDSTRINGA/W */
     case 0x0400 + 29: {   /* TB_GETITEMRECT: by index */
-        if ((int)wp < 0 || wp >= t->buttons.size() || !lp) return FALSE;
+        if ((int)wp < 0 || wp >= t->buttons.size() || !lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
         const button &b = t->buttons[wp];
         if (b.state & TBSTATE_HIDDEN) return FALSE;
-        *(RECT *)lp = b.rect;
+        memcpy((void *)lp, &b.rect, sizeof(RECT));
         return TRUE;
     }
     case 0x0400 + 51: {   /* TB_GETRECT: by command */
         int i = index_of(t, (int)wp, false);
-        if (i < 0 || !lp) return FALSE;
-        *(RECT *)lp = t->buttons[(size_t)i].rect;
+        if (i < 0 || !lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
+        memcpy((void *)lp, &t->buttons[(size_t)i].rect, sizeof(RECT));
         return TRUE;
     }
     case 0x0400 + 30: t->struct_size = (UINT)wp; return 0;   /* TB_BUTTONSTRUCTSIZE */
@@ -1348,7 +1348,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (++k % per == 0 && i + 1 < t->buttons.size()) t->buttons[i].state |= TBSTATE_WRAP;
         }
         layout(t);
-        if (lp) *(RECT *)lp = t->bound;
+        if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) memcpy((void *)lp, &t->bound, sizeof(RECT));
         invalidate(h);
         return 0;
     }
@@ -1452,7 +1452,11 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 65: return get_button_info(t, wp, (TBBUTTONINFO_ *)lp, true);                  /* TB_GETBUTTONINFOA */
     case 0x0400 + 64: return set_button_info(t, wp, (const TBBUTTONINFO_ *)lp, false);          /* TB_SETBUTTONINFOW */
     case 0x0400 + 66: return set_button_info(t, wp, (const TBBUTTONINFO_ *)lp, true);           /* TB_SETBUTTONINFOA */
-    case 0x0400 + 69: return lp ? hit_test(t, *(const POINT *)lp, nullptr) : NOWHERE;            /* TB_HITTEST */
+    case 0x0400 + 69: {   /* TB_HITTEST */
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(POINT))) return NOWHERE;
+        POINT pt; memcpy(&pt, (const void *)lp, sizeof pt);
+        return hit_test(t, pt, nullptr);
+    }
     case 0x0400 + 70: { DWORD o = t->dt_flags; t->dt_flags = (t->dt_flags & ~(DWORD)wp) | ((DWORD)lp & (DWORD)wp); invalidate(h); return o; }   /* TB_SETDRAWTEXTFLAGS */
     case 0x0400 + 71: return t->hot;   /* TB_GETHOTITEM */
     case 0x0400 + 72: case 0x0400 + 94: {   /* TB_SETHOTITEM, TB_SETHOTITEM2 */
@@ -1465,25 +1469,28 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 74: return t->anchor;
     case 0x0400 + 78: case 0x0400 + 90: {   /* TB_MAPACCELERATORA/W */
         int id = map_accelerator(t, (WCHAR)wp);
-        if (id == -1 || !lp) return FALSE;
-        *(UINT *)lp = (UINT)id;
+        if (id == -1 || !lp || !tt_mem_writable((void *)lp, sizeof(UINT))) return FALSE;
+        UINT uid = (UINT)id;
+        memcpy((void *)lp, &uid, sizeof uid);
         return TRUE;
     }
-    case 0x0400 + 79: if (lp) *(TBINSERTMARK_ *)lp = t->mark; return 0;   /* TB_GETINSERTMARK */
-    case 0x0400 + 80: if (lp) { invalidate_button(t, t->mark.iButton); t->mark = *(const TBINSERTMARK_ *)lp; invalidate_button(t, t->mark.iButton); } return 0;   /* TB_SETINSERTMARK */
+    case 0x0400 + 79: if (lp && tt_mem_writable((void *)lp, sizeof(TBINSERTMARK_))) memcpy((void *)lp, &t->mark, sizeof(TBINSERTMARK_)); return 0;   /* TB_GETINSERTMARK */
+    case 0x0400 + 80: if (lp && tt_mem_readable((const void *)lp, sizeof(TBINSERTMARK_))) { invalidate_button(t, t->mark.iButton); memcpy(&t->mark, (const void *)lp, sizeof(TBINSERTMARK_)); invalidate_button(t, t->mark.iButton); } return 0;   /* TB_SETINSERTMARK */
     case 0x0400 + 81: {   /* TB_INSERTMARKHITTEST */
-        if (!wp || !lp) return FALSE;
-        POINT p = *(const POINT *)wp;
-        TBINSERTMARK_ *im = (TBINSERTMARK_ *)lp;
+        if (!wp || !lp || !tt_mem_readable((const void *)wp, sizeof(POINT)) || !tt_mem_writable((void *)lp, sizeof(TBINSERTMARK_))) return FALSE;
+        POINT p; memcpy(&p, (const void *)wp, sizeof p);
+        TBINSERTMARK_ im = {};
         for (size_t i = 0; i < t->buttons.size(); i++) {
             const RECT &r = t->buttons[i].rect;
             if (p.y < r.top || p.y >= r.bottom) continue;
             if (p.x >= r.left && p.x < r.right) {
-                im->iButton = (int)i; im->dwFlags = p.x >= (r.left + r.right) / 2 ? 1 : 0;
+                im.iButton = (int)i; im.dwFlags = p.x >= (r.left + r.right) / 2 ? 1 : 0;
+                memcpy((void *)lp, &im, sizeof im);
                 return TRUE;
             }
         }
-        im->iButton = t->buttons.empty() ? -1 : (int)t->buttons.size() - 1; im->dwFlags = 1 | 0x80000000 /* TBIMHT_AFTER | TBIMHT_BACKGROUND */;
+        im.iButton = t->buttons.empty() ? -1 : (int)t->buttons.size() - 1; im.dwFlags = 1 | 0x80000000 /* TBIMHT_AFTER | TBIMHT_BACKGROUND */;
+        memcpy((void *)lp, &im, sizeof im);
         return FALSE;
     }
     case 0x0400 + 82: {   /* TB_MOVEBUTTON */
@@ -1497,17 +1504,18 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x0400 + 83: {   /* TB_GETMAXSIZE */
-        if (!lp) return FALSE;
-        SIZE *s = (SIZE *)lp;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(SIZE))) return FALSE;
         int w = 0, hh = 0;
         for (const button &b : t->buttons) { if (b.state & TBSTATE_HIDDEN) continue; w = std::max(w, (int)b.rect.right); hh = std::max(hh, (int)b.rect.bottom); }
-        s->cx = w; s->cy = hh;
+        SIZE s = { w, hh };
+        memcpy((void *)lp, &s, sizeof s);
         return TRUE;
     }
     case 0x0400 + 99: {   /* TB_GETIDEALSIZE: wParam TRUE the height */
-        if (!lp) return FALSE;
-        SIZE *s = (SIZE *)lp;
-        if (wp) s->cy = t->rows * t->btn_h; else { int w = 0; for (const button &b : t->buttons) if (!(b.state & TBSTATE_HIDDEN)) w += b.rect.right - b.rect.left; s->cx = w + t->indent; }
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(SIZE)) || !tt_mem_writable((void *)lp, sizeof(SIZE))) return FALSE;
+        SIZE s; memcpy(&s, (const void *)lp, sizeof s);
+        if (wp) s.cy = t->rows * t->btn_h; else { int w = 0; for (const button &b : t->buttons) if (!(b.state & TBSTATE_HIDDEN)) w += b.rect.right - b.rect.left; s.cx = w + t->indent; }
+        memcpy((void *)lp, &s, sizeof s);
         return TRUE;
     }
     case 0x0400 + 84: {   /* TB_SETEXTENDEDSTYLE */
@@ -1535,16 +1543,18 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 96: t->list_gap = (int)wp; refresh(t); return 0;   /* TB_SETLISTGAP */
     case 0x0400 + 101: {   /* TB_GETMETRICS */
-        TBMETRICS_ *mt = (TBMETRICS_ *)lp;
-        if (!mt) return 0;
-        if (mt->dwMask & 1) { mt->cxPad = t->pad.cx; mt->cyPad = t->pad.cy; }
-        if (mt->dwMask & 2) { mt->cxBarPad = 0; mt->cyBarPad = 0; }
-        if (mt->dwMask & 4) { mt->cxButtonSpacing = 0; mt->cyButtonSpacing = 0; }
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(TBMETRICS_)) || !tt_mem_writable((void *)lp, sizeof(TBMETRICS_))) return 0;
+        TBMETRICS_ mt; memcpy(&mt, (const void *)lp, sizeof mt);
+        if (mt.dwMask & 1) { mt.cxPad = t->pad.cx; mt.cyPad = t->pad.cy; }
+        if (mt.dwMask & 2) { mt.cxBarPad = 0; mt.cyBarPad = 0; }
+        if (mt.dwMask & 4) { mt.cxButtonSpacing = 0; mt.cyButtonSpacing = 0; }
+        memcpy((void *)lp, &mt, sizeof mt);
         return 0;
     }
     case 0x0400 + 102: {   /* TB_SETMETRICS */
-        const TBMETRICS_ *mt = (const TBMETRICS_ *)lp;
-        if (mt && (mt->dwMask & 1)) { t->pad.cx = mt->cxPad; t->pad.cy = mt->cyPad; refresh(t); }
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(TBMETRICS_))) return 0;
+        TBMETRICS_ mt; memcpy(&mt, (const void *)lp, sizeof mt);
+        if (mt.dwMask & 1) { t->pad.cx = mt.cxPad; t->pad.cy = mt.cyPad; refresh(t); }
         return 0;
     }
     case 0x2005: { bool o = t->unicode; t->unicode = wp != 0; return o; }   /* TB_SETUNICODEFORMAT */

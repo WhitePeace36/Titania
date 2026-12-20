@@ -2172,24 +2172,34 @@ bool is_custom_effect(tt::IUnknown *o)
     return ce.get() != nullptr;
 }
 
-static __thread const CustomEffect *tl_ce_bounds[MAX_LIST_DEPTH];
-static __thread int tl_ce_bounds_n = 0;
-static __thread const CustomEffect *tl_ce_draw[MAX_LIST_DEPTH];
-static __thread int tl_ce_draw_n = 0;
-
 struct EffectCycleGuard {
-    const CustomEffect **arr;
-    int *depth;
+    const CustomEffect *node;
+    EffectCycleGuard *prev;
+    EffectCycleGuard **head;
     bool ok = false;
-    EffectCycleGuard(const CustomEffect **a, int *d, const CustomEffect *p) : arr(a), depth(d)
+    tt_unwind_entry on_unwind;
+    static void unwind_drop(void *p)
     {
-        if (*depth >= MAX_LIST_DEPTH) return;
-        for (int i = 0; i < *depth; i++) if (arr[i] == p) return;
-        arr[(*depth)++] = p;
+        EffectCycleGuard *g = (EffectCycleGuard *)p;
+        if (g->ok) { *g->head = g->prev; g->ok = false; }
+    }
+    __attribute__((always_inline)) EffectCycleGuard(EffectCycleGuard **h, const CustomEffect *p)
+        : node(p), prev(*h), head(h), on_unwind(this, unwind_drop)
+    {
+        int depth = 0;
+        for (EffectCycleGuard *c = prev; c; c = c->prev) {
+            if (c->node == p || ++depth >= MAX_LIST_DEPTH) return;
+        }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+        *head = this;
+#pragma GCC diagnostic pop
         ok = true;
     }
-    ~EffectCycleGuard() { if (ok) --(*depth); }
+    __attribute__((always_inline)) ~EffectCycleGuard() { if (ok) *head = prev; }
 };
+static __thread EffectCycleGuard *tl_ce_bounds_head = nullptr;
+static __thread EffectCycleGuard *tl_ce_draw_head = nullptr;
 
 static D2D1_RECT_L_ rectf_to_rectl(const D2D1_RECT_F &r)
 {
@@ -2224,7 +2234,7 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
     tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
     if (!ce || !out) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
-    EffectCycleGuard cg(tl_ce_bounds, &tl_ce_bounds_n, ce.get());
+    EffectCycleGuard cg(&tl_ce_bounds_head, ce.get());
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {
@@ -2297,7 +2307,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     if (!ce) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     if (ce->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    EffectCycleGuard cg(tl_ce_draw, &tl_ce_draw_n, ce.get());
+    EffectCycleGuard cg(&tl_ce_draw_head, ce.get());
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {

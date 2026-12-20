@@ -106,7 +106,10 @@ void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, -4
 void tt_user32::set_active(tt_window *w)
 {
     HWND h = w ? w->hwnd : NULL;
-    if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) window_event(EVENT_SYSTEM_FOREGROUND_, w);
+    if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) {
+        if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
+        window_event(EVENT_SYSTEM_FOREGROUND_, w);
+    }
 }
 static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void *fn, DWORD idproc, DWORD idthread, DWORD flags)
 {
@@ -266,8 +269,13 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * ANSI resource-ordinal escape {0xFF, lo, hi} (used by Static SS_BITMAP/SS_ICON) maps to {0xFFFF, id, 0}. */
     WCHAR *text = nullptr;
     if (title) {
+        bool static_res_ord = !unicode && !wcscmp_ci(cls_now.name, (const WCHAR *)u"static") &&
+                              ((style & 0x1Fu) == 0x03u /* SS_ICON */ || (style & 0x1Fu) == 0x0Eu /* SS_BITMAP */);
         if (unicode) text = wcs_dup((const WCHAR *)title);
-        else if (WCHAR *ord = (WCHAR *)xl_ansi_ordinal(title, true)) text = ord;
+        else if (static_res_ord) {
+            if (WCHAR *ord = (WCHAR *)xl_ansi_ordinal(title, true)) text = ord;
+            else text = tt_acp2w((const char *)title, -1);
+        }
         else text = tt_acp2w((const char *)title, -1);   /* the ANSI code page */
     }
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)cls_now.wnd_extra + 8);
@@ -306,6 +314,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     DWORD norm_ex = window_exstyle(style, ex);
     w->hwnd = hwnd;
     w->cls = cls; w->proc = win_proc; w->style = style & ~WS_VISIBLE /* shown after WM_CREATE: not yet in the CBT hook */; w->exstyle = cs_ex & ~0x80000u /* WS_EX_LAYERED */; w->thread = me; w->inst = inst; w->menu = menu;
+    desktop_window_created(w->hwnd, me);
     tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
@@ -969,6 +978,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pointer_window_destroyed(h);
     rawinput_window_destroyed(h);
     ::tt_timers_window_destroyed(w->thread, h);
+    desktop_window_destroyed(h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */

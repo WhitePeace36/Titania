@@ -1496,8 +1496,8 @@ static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd)
     return g_print_redirected.count(hwnd) ? TRUE : FALSE;
 }
 
-extern UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys);
-extern BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
+extern WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys);
+extern WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
 static WINAPI UINT_PTR tt_SetSystemTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, void *lpTimerFunc)
 {
     return tt_set_timer_ex(hWnd, nIDEvent, uElapse, lpTimerFunc, 0, true);

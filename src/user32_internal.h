@@ -262,7 +262,7 @@ extern pthread_mutex_t tt_wrgn_lock;
 extern void tt_gl_window_destroyed(HWND, bool);
 extern void tt_gdi_window_destroyed(tt_window *);
 extern bool tt_gdi_erase_background(HWND, HDC);
-extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false);
+extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false, bool sync_thread = true);
 extern bool tt_vk_window_has_wayland_surface(HWND);
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC 100 ns timestamp (0 XMM spills) */
@@ -438,9 +438,13 @@ ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int 
 __attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m);
 LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
-LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
+WINAPI LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
 void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
+void attached_queue_tids(DWORD tid, std::vector<DWORD> &out);
+void cursor_on_attach(DWORD from, DWORD to);
+void cursor_thread_exit(DWORD tid);
+void sync_queue_cursor_state(DWORD tid);
 void attach_thread_exit(DWORD tid);
 void send_size_move(tt_window *w);
 void send_create_size(tt_window *w, bool shown);
@@ -456,7 +460,7 @@ WINAPI LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsig
 #endif
 bool extra_ok(const tt_window *w, int idx, size_t size);   /* a program may touch these window extra bytes */
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
-BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
+WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
 void placement_forget(HWND h);
 void placement_on_show(tt_window *w, bool was_min, bool was_max);
 bool placement_get_min_pos(HWND h, POINT *pt);
@@ -518,6 +522,12 @@ void windows_thread_exit(tt_thread *t);
 void kbd_thread_exit(tt_thread *t);
 void desktop_thread_exit(tt_thread *t);
 HANDLE get_input_desktop(void);
+int get_input_desktop_obj(void);
+int get_thread_desktop_obj(tt_thread *t);
+bool thread_on_input_desktop(void);
+void desktop_window_created(HWND h, tt_thread *t);
+void desktop_window_destroyed(HWND h);
+int desktop_window_obj(HWND h);
 HANDLE thread_hkl_of(tt_thread *t);
 void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me);
 void wev_run(tt_sent *s);
@@ -721,7 +731,9 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
         if (!lp) return call(m, wp, lp);
         xl_cs cs = *(const xl_cs *)lp;
-        void *name = xl_ansi_ordinal(cs.name, to_uni);
+        bool static_ord = !to_uni || (w && w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"static") &&
+            (((DWORD)cs.style & 0x1Fu) == 0x03u /* SS_ICON */ || ((DWORD)cs.style & 0x1Fu) == 0x0Eu /* SS_BITMAP */));
+        void *name = static_ord ? xl_ansi_ordinal(cs.name, to_uni) : nullptr;
         if (!name) name = xl_str(cs.name, to_uni);
         void *cls = xl_str(cs.cls, to_uni);
         if (name) cs.name = name;

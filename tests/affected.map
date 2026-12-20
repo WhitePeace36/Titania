@@ -5321,3 +5321,18 @@ src/mfplat.cpp            ^wave_1324_track4_pass3_ddraw\b
 src/winmm_wave.cpp        ^wave_1324_track4_pass3_ddraw\b
 src/dsound_capture.cpp    ^wave_1324_track4_pass3_ddraw\b
 src/ddraw.cpp             ^wave_1324_track4_pass3_ddraw\b
+# wave_1325: Track 2 Pass-3 P0/P1 audit fixes + winstation/cursoricon/ntdll:om Win11 26100 parity
+tests/wave_1325_track2_pass3_winstation_cursor.c ^wave_1325_track2_pass3_winstation_cursor\b
+src/user32_rawinput.cpp   ^(wave_1325_track2_pass3_winstation_cursor|rawinput)\b
+src/user32_display.cpp    ^(wave_1325_track2_pass3_winstation_cursor|display)\b
+src/user32_misc.cpp       ^wave_1325_track2_pass3_winstation_cursor\b
+src/user32_input.cpp      ^(wave_1325_track2_pass3_winstation_cursor|cursoricon)\b
+src/cursoricon.cpp        ^(wave_1325_track2_pass3_winstation_cursor|cursoricon)\b
+src/toolbar.cpp           ^(wave_1325_track2_pass3_winstation_cursor|comctl32)\b
+src/winspool.cpp          ^(wave_1325_track2_pass3_winstation_cursor|printing)\b
+src/comdlg.cpp            ^(wave_1325_track2_pass3_winstation_cursor|filedlg)\b
+src/imm.cpp               ^(wave_1325_track2_pass3_winstation_cursor|ime)\b
+src/gdi_text.cpp          ^(wave_1325_track2_pass3_winstation_cursor|gdifont)\b
+src/d2d1_effect.cpp       ^(wave_1325_track2_pass3_winstation_cursor|d2d1_effect)\b
+src/user32_window.cpp     ^(wave_1325_track2_pass3_winstation_cursor|codepage)\b
+src/user32_internal.h     ^(wave_1325_track2_pass3_winstation_cursor|codepage|cursoricon)\b

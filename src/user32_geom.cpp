@@ -457,7 +457,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 
 static void update_now(tt_window *w, UINT f, int depth = 0);
 static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
-BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move)
+WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread moves it (SWP_ASYNCWINDOWPOS: without waiting) */
@@ -649,7 +649,7 @@ BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx
     tt_xembed_relayout();   /* children of other processes embedded under it move along */
     return TRUE;
 }
-WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
+WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     return set_window_pos_internal(h, after, x, y, cx, cy, flags, false);
 }
@@ -670,7 +670,7 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
-static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
+static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
 /* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
@@ -792,6 +792,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
     }
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (desktop_window_obj(h) != get_input_desktop_obj()) return FALSE;
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets
@@ -857,7 +858,13 @@ static inline bool own_input_queue(const tt_window *w)
     return w && w->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)w->thread->tid);
 }
 HWND tt_user_focus_window(void) { return __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE); }
-static WINAPI HWND tt_GetForegroundWindow(void) { return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE); }
+static WINAPI HWND tt_GetForegroundWindow(void)
+{
+    if (!thread_on_input_desktop()) return NULL;
+    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (h && desktop_window_obj(h) != get_input_desktop_obj()) return NULL;
+    return h;
+}
 static WINAPI HWND tt_GetActiveWindow(void)
 {
     HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);

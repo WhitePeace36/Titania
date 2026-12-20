@@ -1054,21 +1054,27 @@ static WINAPI BOOL tt_GetPrinterDriverA(HANDLE h, LPSTR env, DWORD level, BYTE *
 static WINAPI BOOL tt_GetDefaultPrinterW(LPWSTR buf, DWORD *size)
 {
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(size, sizeof *size) || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_wstr d = tt_printer_default();
     DWORD n = (DWORD)d.size() + 1;
-    if (!buf || *size < n) { *size = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, d.c_str(), n * 2);
-    *size = n;
+    DWORD cap = 0; memcpy(&cap, size, sizeof cap);
+    if (!buf || cap < n) { memcpy(size, &n, sizeof n); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, (size_t)n * 2)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    memcpy(buf, d.c_str(), (size_t)n * 2);
+    memcpy(size, &n, sizeof n);
     return TRUE;
 }
 static WINAPI BOOL tt_GetDefaultPrinterA(LPSTR buf, DWORD *size)
 {
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(size, sizeof *size) || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::string d = to_acp(tt_printer_default());
     DWORD n = (DWORD)d.size() + 1;
-    if (!buf || *size < n) { *size = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    DWORD cap = 0; memcpy(&cap, size, sizeof cap);
+    if (!buf || cap < n) { memcpy(size, &n, sizeof n); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(buf, d.c_str(), n);
-    *size = n;
+    memcpy(size, &n, sizeof n);
     return TRUE;
 }
 /* NULL or "": the first printer */
@@ -1344,11 +1350,12 @@ static WINAPI BOOL tt_WritePrinter(HANDLE hp, void *data, DWORD n, DWORD *writte
     handle_use h(hp);
     if (!h) return FALSE;
     if (!written) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
-    *written = 0;
+    if (!tt_mem_writable(written, sizeof *written)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DWORD zero = 0; memcpy(written, &zero, sizeof zero);
     if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
-    if (n && !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!data || !tt_mem_readable(data, n))) { tt_set_last_error(data ? 998u : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_print_job_write(h->job, data, n)) return FALSE;
-    *written = n;
+    memcpy(written, &n, sizeof n);
     tt_ext_job_update_size((DWORD)tt_print_job_id(h->job), n);
     return TRUE;
 }

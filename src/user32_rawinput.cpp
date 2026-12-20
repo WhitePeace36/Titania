@@ -518,11 +518,46 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
     for (size_t i = 0; i < js.size(); i++) l[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
     return count;
 }
+struct raw_guid { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
+static bool raw_pnp_instance(const raw_guid &cls, char *out, size_t n)
+{
+    DWORD saved_le = tt_get_last_error();
+    struct devinfo { DWORD cb; raw_guid cls; DWORD inst; ULONG_PTR res; };
+    typedef HANDLE (WINAPI *gcd_t)(const raw_guid *, const char *, HWND, DWORD);
+    typedef BOOL (WINAPI *edi_t)(HANDLE, DWORD, devinfo *);
+    typedef BOOL (WINAPI *gid_t)(HANDLE, devinfo *, char *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *dil_t)(HANDLE);
+    auto gcd = (gcd_t)tt_builtin_lookup("setupapi", "SetupDiGetClassDevsA");
+    auto edi = (edi_t)tt_builtin_lookup("setupapi", "SetupDiEnumDeviceInfo");
+    auto gid = (gid_t)tt_builtin_lookup("setupapi", "SetupDiGetDeviceInstanceIdA");
+    auto dil = (dil_t)tt_builtin_lookup("setupapi", "SetupDiDestroyDeviceInfoList");
+    if (!gcd || !edi || !gid || !dil) { tt_set_last_error(saved_le); return false; }
+    HANDLE h = gcd(&cls, nullptr, nullptr, 2 /* DIGCF_PRESENT */);
+    if (h == INVALID_HANDLE_VALUE) { tt_set_last_error(saved_le); return false; }
+    devinfo d = {}; d.cb = sizeof d;
+    bool ok = edi(h, 0, &d) && gid(h, &d, out, (DWORD)n, nullptr) && out[0] != 0;
+    dil(h);
+    tt_set_last_error(saved_le);
+    return ok;
+}
 static bool raw_device_name(HANDLE dev, char *out, size_t n)
 {
     uintptr_t v = (uintptr_t)dev;
-    if (v == 1) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0001#7&1b3c5d7f&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
-    if (v == 2) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0002#7&2a4c6e80&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    if (v == 1 || v == 2) {
+        static const raw_guid mouse_cls = { 0x4d36e96f, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+        static const raw_guid kbd_cls   = { 0x4d36e96b, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+        char inst[256] = {};
+        if (!raw_pnp_instance(v == 1 ? mouse_cls : kbd_cls, inst, sizeof inst)) {
+            snprintf(inst, sizeof inst, "%s",
+                     v == 1 ? "HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000"
+                            : "HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
+        }
+        for (char *p = inst; *p; p++) if (*p == '\\') *p = '#';
+        snprintf(out, n, "\\\\?\\%s#{%s}", inst,
+                 v == 1 ? "378de44c-56ef-11d1-bc8c-00a0c91405dd"
+                        : "884b96c3-56ef-11d1-bc8c-00a0c91405dd");
+        return true;
+    }
     tt_joy_info j;
     if (v < RAW_JOY_BASE || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j)) return false;
     tt_joy_hid_path(&j, out, n);
@@ -911,6 +946,7 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
 {
     if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (!tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     note_input();
     bool prev_in = in_send_input;
     ULONG_PTR prev_extra = injected_extra;

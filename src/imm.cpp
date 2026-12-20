@@ -2786,10 +2786,13 @@ static bool valid_imr_request(WPARAM wParam, LPARAM lParam)
         return ((const CANDIDATEFORM_ *)lParam)->dwIndex <= 3;
     case 4 /* IMR_RECONVERTSTRING */:
     case 5 /* IMR_CONFIRMRECONVERTSTRING */:
-    case 7 /* IMR_DOCUMENTFEED */:
+    case 7 /* IMR_DOCUMENTFEED */: {
         if (!lParam) return true;
         if (!tt_mem_readable((const void *)lParam, sizeof(DWORD))) return false;
-        return *(const DWORD *)lParam >= 32u /* sizeof(RECONVERTSTRING) */;
+        DWORD cb = 0;
+        memcpy(&cb, (const void *)lParam, sizeof cb);
+        return cb >= 32u /* sizeof(RECONVERTSTRING) */;
+    }
     default:
         return false;
     }

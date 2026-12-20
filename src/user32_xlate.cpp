@@ -387,6 +387,11 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     *res = 0;
     tt_window *w = tt_window_get(h);
     if (!w) {
+        if (h == tt_GetDesktopWindow()) {
+            if (m == WM_NCHITTEST) *res = 1 /* HTCLIENT */;
+            else if (m == WM_ERASEBKGND) *res = 1;
+            return true;
+        }
         if (tt_xwin_owner(h, NULL)) return xproc_send(h, m, wp, lp, from, flags, timeout, res);
         if (from) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
@@ -470,7 +475,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     return true;
 }
-LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w && w->thread == tt_ensure_thread(), 1)) {   /* the fast path: no change since the translation came */

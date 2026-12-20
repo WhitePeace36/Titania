@@ -498,7 +498,12 @@ static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD
 /* ---- QueryDisplayConfig: one source and one target per monitor on the D3DKMT adapter (misc.cpp's LUID) ---- */
 namespace {
 struct DC_LUID { DWORD LowPart; LONG HighPart; };
-const DC_LUID dc_luid = { 0x54540001, 0 };
+static DC_LUID get_dc_luid()
+{
+    tt_display_adapter a;
+    tt_display_adapter_info(&a);
+    return { a.luid_low ? a.luid_low : 0x54540001u, a.luid_high };
+}
 struct DC_RATIONAL { UINT Numerator, Denominator; };
 struct DC_PATH {
     struct { DC_LUID adapterId; UINT id, modeInfoIdx, statusFlags; } src;
@@ -572,6 +577,7 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
     if (*np < n || *nm < 2 * n) return ERROR_INSUFFICIENT_BUFFER;
     bool virt = f & QDC_VIRTUAL_MODE_AWARE;
     bool internal = false;
+    const DC_LUID dc_luid = get_dc_luid();
     for (UINT i = 0; i < n; i++) {
         tt_monitor *m = tt_wl_monitor((int)i);
         tt_display_mon dm;
@@ -670,6 +676,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
 
     UINT n = (UINT)tt_wl_monitor_count();
     if (!n) return 31;   /* ERROR_GEN_FAILURE */
+    const DC_LUID dc_luid = get_dc_luid();
 
     if (flags & SDC_USE_SUPPLIED_DISPLAY_CONFIG) {
         if (flags & 0x1Fu) return ERROR_INVALID_PARAMETER;
@@ -786,6 +793,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
     if (!known) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write_range(h, h->size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+    const DC_LUID dc_luid = get_dc_luid();
     if (h->adapterId.LowPart != dc_luid.LowPart || h->adapterId.HighPart != dc_luid.HighPart) return 31;
     int n = tt_wl_monitor_count();
     if (h->type != 4 && h->id >= (UINT)n) return ERROR_INVALID_PARAMETER;
@@ -863,6 +871,7 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
     for (const auto &s : specs) if (s.type == hdr.type) { expected_size = s.size; break; }
     if (!expected_size || hdr.size != expected_size) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(h, expected_size)) return ERROR_NOACCESS;
+    const DC_LUID dc_luid = get_dc_luid();
     if (hdr.adapterId.LowPart != dc_luid.LowPart || hdr.adapterId.HighPart != dc_luid.HighPart) return 31; /* ERROR_GEN_FAILURE */
     int n = tt_wl_monitor_count();
     if (hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;

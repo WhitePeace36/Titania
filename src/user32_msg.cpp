@@ -18,7 +18,7 @@ static void broadcast_local_targets(std::vector<HWND> &list)
     }
     pthread_mutex_unlock(&win_lock);
 }
-static __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
+static WINAPI __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
 {
     if (!is_broadcast_msg(m)) return;
     std::vector<HWND> list;
@@ -1288,7 +1288,7 @@ static WINAPI BOOL tt_IsGUIThread(BOOL convert)
  * TIMERV_DEFAULT_COALESCING (0), TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX
  * (0x7FFFFFF5) with clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF). */
 static constexpr int MAX_QUEUE_TIMERS = 10000;
-UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
+WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
 {
     if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1351,7 +1351,7 @@ UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bo
     tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
-BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
+WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
 {
     tt_window *tw = nullptr;
     if (h) {
@@ -1407,15 +1407,15 @@ void tt_timers_window_destroyed(tt_thread *th, HWND h)
     if (removed) timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
 }
-static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
+static WINAPI TT_NOSP UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
 {
     return tt_set_timer_ex(h, id, ms, proc, tol, false);
 }
-static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
+static WINAPI TT_NOSP UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
 {
     return tt_set_timer_ex(h, id, ms, proc, 0 /* TIMERV_DEFAULT_COALESCING */, false);
 }
-static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
+static WINAPI TT_NOSP BOOL tt_KillTimer(HWND h, UINT_PTR id)
 {
     return tt_kill_timer_ex(h, id, false);
 }

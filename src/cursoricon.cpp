@@ -26,6 +26,9 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <new>
 
 typedef HANDLE HBITMAP;
@@ -49,13 +52,15 @@ enum : UINT { DI_MASK = 1, DI_IMAGE = 2, DI_NORMAL = 3, DI_COMPAT = 4, DI_DEFAUL
 
 struct icon_obj {
     uint32_t refs = 1;                        /* under icons_lock (table slot holds 1) */
-    int w = 0, h = 0, hx = 0, hy = 0;
+    int w = 0, h = 0, hx = 0, hy = 0, mask_h = 0;
+    int shm_slot = -1;
     uint64_t gen = 0;
     int8_t blank_state = -1;                  /* cached once under icons_lock (-1 unknown, 0 visible, 1 blank) */
     bool is_icon = true;
     std::vector<uint32_t> argb;               /* 0xAARRGGBB, straight alpha, top-down */
     std::vector<uint8_t> and_mask;            /* 1 = transparent; w x h, one byte per pixel */
     std::vector<uint8_t> xor_mono;            /* monochrome images: the XOR plane (1 = white), else empty */
+    std::vector<uint8_t> extra_mask;          /* odd-height mono mask trailing row, if any */
     bool alpha = false;                       /* argb carries real alpha */
     bool shared = false;
     HMODULE module = nullptr;
@@ -65,21 +70,188 @@ struct icon_obj {
     std::vector<HICON> frame_handles;         /* lazily materialized per-frame HCURSORs for GetCursorFrameInfo */
 };
 pthread_mutex_t icons_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<icon_obj *> icons;                /* handle = BASE + 4 * index */
+std::vector<icon_obj *> icons;                /* handle = my_icon_base + 4 * index */
 uint64_t icon_next_gen = 0;                   /* under icons_lock: monotonic generation across slot reuse */
 std::atomic<uint64_t> icon_epoch{ 1 };        /* bumped on add/destroy so SetCursor skips locking when unchanged */
 constexpr uintptr_t ICON_BASE = 0x00E00000;
+constexpr uintptr_t ICON_STRIDE = 0x8000;     /* 8192 concurrent icons/cursors per process across 63 process slots */
+
+/* Session-shared cursor snapshot table for cross-process GetIconInfo / DestroyCursor (ERROR_DESTROY_OBJECT_OF_OTHER_THREAD). */
+constexpr uint32_t SHM_CUR_MAGIC = 0x54544352u;   /* "TTCR" */
+constexpr size_t SHM_CUR_SLOTS = 64;
+constexpr int SHM_CUR_MAX_DIM = 64;
+struct shm_cursor_slot {
+    uint32_t seq;
+    uint32_t owner_pid;
+    uint32_t handle;
+    int32_t w, h, hx, hy, mask_h;
+    uint8_t is_icon, has_color, alpha, pad;
+    uint32_t argb[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
+    uint8_t and_mask[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
+    uint8_t xor_mono[SHM_CUR_MAX_DIM * SHM_CUR_MAX_DIM];
+};
+struct shm_cursor_table {
+    uint32_t magic;
+    uint32_t next_proc;
+    shm_cursor_slot slots[SHM_CUR_SLOTS];
+};
+static pthread_once_t shm_cur_once = PTHREAD_ONCE_INIT;
+static shm_cursor_table *shm_cur = nullptr;
+static uintptr_t my_icon_base = ICON_BASE;
+
+static void shm_cur_init_once(void)
+{
+    char name[96];
+    uint64_t cookie = 0;
+    int fd = tt_session_shm_name(name, sizeof name, "cursors", &cookie) ? tt_session_shm_open(name) : -1;
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)sizeof(shm_cursor_table)) != 0) { close(fd); return; }
+    void *p = mmap(nullptr, sizeof(shm_cursor_table), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return;
+    shm_cursor_table *t = (shm_cursor_table *)p;
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&t->magic, &expected, SHM_CUR_MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+        expected == SHM_CUR_MAGIC) {
+        shm_cur = t;
+        uint32_t ps = (__atomic_fetch_add(&t->next_proc, 1u, __ATOMIC_RELAXED) % 63u) + 1u;
+        __atomic_store_n(&my_icon_base, ICON_BASE + (uintptr_t)ps * ICON_STRIDE, __ATOMIC_RELEASE);
+    } else {
+        munmap(p, sizeof(shm_cursor_table));
+    }
+}
+static shm_cursor_table *shm_cur_get(void)
+{
+    pthread_once(&shm_cur_once, shm_cur_init_once);
+    return shm_cur;
+}
+static inline bool icon_index(HICON h, size_t *idx)
+{
+    uintptr_t base = __atomic_load_n(&my_icon_base, __ATOMIC_ACQUIRE);
+    uintptr_t v = (uintptr_t)h;
+    if (v < base || v >= base + ICON_STRIDE || ((v - base) & 3u)) return false;
+    *idx = (size_t)((v - base) / 4u);
+    return true;
+}
+static inline HICON icon_handle(size_t idx)
+{
+    return (HICON)(__atomic_load_n(&my_icon_base, __ATOMIC_ACQUIRE) + 4u * idx);
+}
+static inline bool shm_valid_handle(HICON h)
+{
+    uintptr_t v = (uintptr_t)h;
+    return v >= ICON_BASE && v < ICON_BASE + 64u * ICON_STRIDE && (v & 3u) == 0;
+}
+
+static int shm_publish(HICON h, const icon_obj *o)
+{
+    shm_cursor_table *t = shm_cur_get();
+    if (!t || !o || o->shared || o->w <= 0 || o->h <= 0 || o->w > SHM_CUR_MAX_DIM || o->h > SHM_CUR_MAX_DIM) return -1;
+    uint32_t pid = (uint32_t)getpid();
+    uint32_t hv = (uint32_t)(uintptr_t)h;
+    for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
+        shm_cursor_slot &s = t->slots[i];
+        uint32_t cur = __atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE);
+        if (cur != 0 && (cur == pid || kill((pid_t)cur, 0) == 0)) continue;
+        if (!__atomic_compare_exchange_n(&s.owner_pid, &cur, pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&s.handle, hv, __ATOMIC_RELAXED);
+        s.w = o->w; s.h = o->h; s.hx = o->hx; s.hy = o->hy; s.mask_h = o->mask_h;
+        s.is_icon = o->is_icon ? 1 : 0;
+        s.has_color = o->xor_mono.empty() ? 1 : 0;
+        s.alpha = o->alpha ? 1 : 0;
+        size_t px = (size_t)o->w * (size_t)o->h;
+        if (o->argb.size() >= px) memcpy(s.argb, o->argb.data(), px * 4);
+        if (o->and_mask.size() >= px) memcpy(s.and_mask, o->and_mask.data(), px);
+        if (!o->xor_mono.empty() && o->xor_mono.size() >= px) memcpy(s.xor_mono, o->xor_mono.data(), px);
+        __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
+        return (int)i;
+    }
+    return -1;
+}
+static void shm_unpublish(int slot)
+{
+    if (slot < 0 || (size_t)slot >= SHM_CUR_SLOTS || !shm_cur) return;
+    shm_cursor_slot &s = shm_cur->slots[slot];
+    uint32_t pid = (uint32_t)getpid();
+    if (__atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE) == pid) {
+        uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, (seq & ~1u) + 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.owner_pid, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, (seq & ~1u) + 2u, __ATOMIC_RELEASE);
+    }
+}
+static bool shm_has_foreign(HICON h)
+{
+    if (!shm_valid_handle(h)) return false;
+    shm_cursor_table *t = shm_cur_get();
+    if (!t) return false;
+    uint32_t pid = (uint32_t)getpid();
+    uint32_t hv = (uint32_t)(uintptr_t)h;
+    for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
+        shm_cursor_slot &s = t->slots[i];
+        uint32_t s1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        uint32_t op = __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED);
+        uint32_t sh = __atomic_load_n(&s.handle, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2 && op != 0 && op != pid && sh == hv && kill((pid_t)op, 0) == 0)
+            return true;
+    }
+    return false;
+}
+static bool shm_read_foreign(HICON h, shm_cursor_slot *out)
+{
+    if (!shm_valid_handle(h) || !out) return false;
+    shm_cursor_table *t = shm_cur_get();
+    if (!t) return false;
+    uint32_t pid = (uint32_t)getpid();
+    uint32_t hv = (uint32_t)(uintptr_t)h;
+    for (size_t i = 0; i < SHM_CUR_SLOTS; i++) {
+        shm_cursor_slot &s = t->slots[i];
+        uint32_t op = __atomic_load_n(&s.owner_pid, __ATOMIC_ACQUIRE);
+        if (op == 0 || op == pid) continue;
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) != hv ||
+                __atomic_load_n(&s.owner_pid, __ATOMIC_RELAXED) != op) break;
+            memcpy(out, &s, sizeof *out);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint32_t s2 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+            if (s1 == s2 && out->owner_pid == op && out->handle == hv &&
+                out->w > 0 && out->w <= SHM_CUR_MAX_DIM && out->h > 0 && out->h <= SHM_CUR_MAX_DIM &&
+                kill((pid_t)op, 0) == 0)
+                return true;
+        }
+    }
+    return false;
+}
 
 HICON add_icon(icon_obj *o)
 {
+    shm_cur_get();
     pthread_mutex_lock(&icons_lock);
-    o->gen = ++icon_next_gen;
     size_t i = 0;
     while (i < icons.size() && icons[i]) i++;
+    if (i >= ICON_STRIDE / 4u) {
+        pthread_mutex_unlock(&icons_lock);
+        delete o;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    o->gen = ++icon_next_gen;
     if (i == icons.size()) icons.push_back(o); else icons[i] = o;
+    HICON h = icon_handle(i);
+    o->shm_slot = shm_publish(h, o);
     icon_epoch.fetch_add(1, std::memory_order_release);
     pthread_mutex_unlock(&icons_lock);
-    return (HICON)(ICON_BASE + 4 * i);
+    return h;
 }
 static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frames,
                                  std::vector<std::pair<uintptr_t, uint64_t>> &inval)
@@ -87,12 +259,11 @@ static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frame
     if (o->frame_handles.empty()) return;
     bool cleared = false;
     for (HICON fh : o->frame_handles) {
-        uintptr_t fv = (uintptr_t)fh;
-        if (fv >= ICON_BASE && (fv - ICON_BASE) % 4 == 0) {
-            size_t fi = (fv - ICON_BASE) / 4;
+        size_t fi = 0;
+        if (icon_index(fh, &fi)) {
             if (fi < icons.size() && icons[fi]) {
                 icon_obj *fo = icons[fi];
-                inval.push_back({ fv, fo->gen });
+                inval.push_back({ (uintptr_t)fh, fo->gen });
                 icons[fi] = nullptr;
                 cleared = true;
                 if (--fo->refs == 0) del_frames.push_back(fo);
@@ -134,9 +305,8 @@ struct icon_ref {
 /* the object behind a handle, refcounted so a concurrent DestroyIcon cannot free it mid-use */
 icon_ref get_icon(HICON h)
 {
-    uintptr_t v = (uintptr_t)h;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return {};
-    size_t i = (v - ICON_BASE) / 4;
+    size_t i = 0;
+    if (!icon_index(h, &i)) return {};
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     if (o) o->refs++;
@@ -446,7 +616,7 @@ HICON find_shared(HMODULE m, LPCWSTR name, bool icon, int cx, int cy)
         icon_obj *o = icons[i];
         if (o && o->shared && o->is_icon == icon && same_name(o, m, name) && (!cx || o->w == cx) && (!cy || o->h == cy)) {
             pthread_mutex_unlock(&icons_lock);
-            return (HICON)(ICON_BASE + 4 * i);
+            return icon_handle(i);
         }
     }
     pthread_mutex_unlock(&icons_lock);
@@ -497,11 +667,14 @@ HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fla
 /* a frame's temporary handle: the object goes, its copy stays in the animation */
 void drop_temp(HICON h)
 {
-    uintptr_t i = ((uintptr_t)h - ICON_BASE) / 4;
+    size_t i = 0;
+    if (!icon_index(h, &i)) return;
     icon_obj *del = nullptr;
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     if (o) {
+        shm_unpublish(o->shm_slot);
+        o->shm_slot = -1;
         icons[i] = nullptr;
         if (--o->refs == 0) del = o;
     }
@@ -768,12 +941,18 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         for (size_t i = 0; i < o->argb.size(); i++)
             o->argb[i] = any_alpha ? color[i] : ((color[i] & 0xFFFFFF) | (o->and_mask[i] ? 0u : 0xFF000000u));
     } else {                                                   /* monochrome: AND over XOR */
+        o->mask_h = mh;
         o->xor_mono.resize((size_t)w * h);
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
             size_t i = (size_t)y * w + x;
             bool xr = (mask[(size_t)(y + h) * mw + x] & 0xFFFFFF) != 0;
             o->xor_mono[i] = xr;
             o->argb[i] = (xr ? 0xFFFFFFu : 0u) | (o->and_mask[i] ? 0u : 0xFF000000u);
+        }
+        if (mh > 2 * h) {
+            o->extra_mask.resize((size_t)w, 0);
+            for (int x = 0; x < w && x < mw; x++)
+                o->extra_mask[x] = (mask[(size_t)(mh - 1) * mw + x] & 0xFFFFFF) != 0;
         }
     }
     if (ii->fIcon) { o->hx = w / 2; o->hy = h / 2; } else { o->hx = (int)ii->xHotspot; o->hy = (int)ii->yHotspot; }
@@ -852,9 +1031,8 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
     }
     HICON r = copy_icon((HICON)h, cx, cy, flags);
     if (r && (flags & LR_COPYDELETEORG) && r != h) {
-        uintptr_t v = (uintptr_t)h;
-        if (v >= ICON_BASE && (v - ICON_BASE) % 4 == 0) {
-            size_t idx = (v - ICON_BASE) / 4;
+        size_t idx = 0;
+        if (icon_index((HICON)h, &idx)) {
             icon_obj *del = nullptr;
             std::vector<icon_obj *> del_frames;
             std::vector<std::pair<uintptr_t, uint64_t>> inval;
@@ -863,6 +1041,8 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
                 icon_obj *o = icons[idx];
                 gone_gen = o->gen;
+                shm_unpublish(o->shm_slot);
+                o->shm_slot = -1;
                 icons[idx] = nullptr;
                 detach_frames_locked(o, del_frames, inval);
                 icon_epoch.fetch_add(1, std::memory_order_release);
@@ -872,7 +1052,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             for (icon_obj *fo : del_frames) delete fo;
             delete del;
             for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
-            if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
+            if (gone_gen) tt_wl_invalidate_cursor_cache((uintptr_t)h, gone_gen);
         }
     }
     return r;
@@ -882,13 +1062,12 @@ static WINAPI HICON tt_CopyIcon(HICON h) { return copy_icon(h, 0, 0, 0); }
 HCURSOR tt_current_cursor(uint64_t *gen);   /* user32_input.cpp */
 static WINAPI BOOL destroy(HICON h)
 {
-    uintptr_t v = (uintptr_t)h;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) {
+    size_t idx = 0;
+    if (!icon_index(h, &idx)) {
         if (is_stock(h)) return TRUE;
-        tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
+        tt_set_last_error(shm_has_foreign(h) ? 1435 /* ERROR_DESTROY_OBJECT_OF_OTHER_THREAD */ : ERROR_INVALID_CURSOR_HANDLE_);
         return FALSE;
     }
-    size_t idx = (v - ICON_BASE) / 4;
     /* the active cursor goes too, yet the call says FALSE without an error (Windows, Wine cursoricon.c tests; bug: kept).
      * Active: the very object SetCursor took, not a later one in its reused slot. */
     uint64_t cur_gen = 0;
@@ -908,6 +1087,8 @@ static WINAPI BOOL destroy(HICON h)
     if (!shared) {
         icon_obj *o = icons[idx];
         gone_gen = o->gen;
+        shm_unpublish(o->shm_slot);
+        o->shm_slot = -1;
         icons[idx] = nullptr;
         detach_frames_locked(o, del_frames, inval);
         icon_epoch.fetch_add(1, std::memory_order_release);
@@ -917,7 +1098,7 @@ static WINAPI BOOL destroy(HICON h)
     for (icon_obj *fo : del_frames) delete fo;
     delete del;
     for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
-    if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
+    if (gone_gen) tt_wl_invalidate_cursor_cache((uintptr_t)h, gone_gen);
     return shared || !active;
 }
 static WINAPI BOOL tt_DestroyIcon(HICON h) { return destroy(h); }
@@ -937,13 +1118,13 @@ HBITMAP make_dib(int w, int h, const uint32_t *px, void **bits_out)
     return b;
 }
 /* a monochrome bitmap from 0/1 rows (1 = white) */
-HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second half or null */)
+HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second half or null */, const uint8_t *extra = nullptr)
 {
-    int rows = b ? 2 * h : h;
+    int rows = (b ? 2 * h : h) + (extra ? 1 : 0);
     size_t stride = (((size_t)w + 15) / 16) * 2;
     std::vector<BYTE> bits(stride * rows, 0);
     for (int y = 0; y < rows; y++) {
-        const uint8_t *src = y < h ? a + (size_t)y * w : b + (size_t)(y - h) * w;
+        const uint8_t *src = y < h ? a + (size_t)y * w : (b && y < 2 * h) ? b + (size_t)(y - h) * w : extra;
         for (int x = 0; x < w; x++) if (src[x]) bits[stride * y + x / 8] |= (BYTE)(0x80 >> (x % 8));
     }
     return api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(w, rows, 1, 1, bits.data());
@@ -954,7 +1135,30 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
     if (!ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     icon_ref o = get_icon(h);
     if (!o) {
-        if (!is_stock(h)) { tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_); return FALSE; }
+        if (!is_stock(h)) {
+            shm_cursor_slot *snap = (shm_cursor_slot *)malloc(sizeof *snap);
+            bool foreign = snap && shm_read_foreign(h, snap);
+            if (foreign) {
+                ii->fIcon = snap->is_icon ? TRUE : FALSE;
+                ii->xHotspot = (DWORD)snap->hx;
+                ii->yHotspot = (DWORD)snap->hy;
+                if (!snap->has_color) {
+                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, snap->xor_mono);
+                    ii->hbmColor = nullptr;
+                } else {
+                    ii->hbmMask = make_mono(snap->w, snap->h, snap->and_mask, nullptr);
+                    size_t px = (size_t)snap->w * (size_t)snap->h;
+                    std::vector<uint32_t> c(snap->argb, snap->argb + px);
+                    if (!snap->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
+                    ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(snap->w, snap->h, 1, 32, c.data());
+                }
+                free(snap);
+                return TRUE;
+            }
+            free(snap);
+            tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
+            return FALSE;
+        }
         /* system cursors and icons are drawn by the compositor/theme: an empty 32x32 image. IDI_APPLICATION
          * and IDC_ARROW share their value, so a system handle reports a cursor. */
         std::vector<uint8_t> ones(32 * 32, 1), zero(32 * 32, 0);
@@ -971,7 +1175,11 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         std::vector<uint8_t> z((size_t)mw, 0);
         ii->hbmMask = make_mono(mw, 1, z.data(), nullptr);
         ii->hbmColor = nullptr;
-    } else if (!o->xor_mono.empty()) { ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), o->xor_mono.data()); ii->hbmColor = nullptr; }
+    } else if (!o->xor_mono.empty()) {
+        const uint8_t *extra = (o->mask_h > 2 * o->h && (int)o->extra_mask.size() == o->w) ? o->extra_mask.data() : nullptr;
+        ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), o->xor_mono.data(), extra);
+        ii->hbmColor = nullptr;
+    }
     else {
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), nullptr);
         std::vector<uint32_t> c(o->argb);
@@ -1135,9 +1343,8 @@ void *animate(void *p)
  * table lock, so a DestroyIcon meanwhile cannot free them under us */
 bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *hh)
 {
-    uintptr_t v = (uintptr_t)h;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
-    size_t i = (v - ICON_BASE) / 4;
+    size_t i = 0;
+    if (!icon_index(h, &i)) return false;
     bool ok = false;
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
@@ -1151,10 +1358,9 @@ bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *h
  * wlhints.cpp leaves the desktop entry's icon instead of sending this stock picture (rev-590 M3) */
 bool tt_cursoricon_is_application(HICON h)
 {
-    uintptr_t v = (uintptr_t)h;
-    if (v == 32512) return true;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
-    size_t i = (v - ICON_BASE) / 4;
+    if ((uintptr_t)h == 32512) return true;
+    size_t i = 0;
+    if (!icon_index(h, &i)) return false;
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     bool app = o && o->is_icon && !o->module && o->res_id == 32512;
@@ -1164,9 +1370,8 @@ bool tt_cursoricon_is_application(HICON h)
 uint64_t tt_cursoricon_epoch(void) { return icon_epoch.load(std::memory_order_acquire); }
 uint64_t tt_cursoricon_gen(HCURSOR c)
 {
-    uintptr_t v = (uintptr_t)c;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return 0;
-    size_t i = (v - ICON_BASE) / 4;
+    size_t i = 0;
+    if (!icon_index((HICON)c, &i)) return 0;
     pthread_mutex_lock(&icons_lock);
     uint64_t g = (i < icons.size() && icons[i]) ? icons[i]->gen : 0;
     pthread_mutex_unlock(&icons_lock);
@@ -1186,8 +1391,8 @@ void tt_cursoricon_set_shape(int idc)
 bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, int *out_h, int *out_hx, int *out_hy)
 {
     uintptr_t v = (uintptr_t)c;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
-    size_t idx = (v - ICON_BASE) / 4;
+    size_t idx = 0;
+    if (!icon_index((HICON)c, &idx)) return false;
     std::vector<uint32_t> pm;
     int w = 0, h = 0, hx = 0, hy = 0;
     uint64_t obj_gen = 0;
@@ -1273,12 +1478,18 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
                 fo->argb = src.argb; fo->and_mask = src.and_mask; fo->xor_mono = src.xor_mono;
                 fo->alpha = src.alpha;
                 fo->shared = true;
-                fo->gen = ++icon_next_gen;
                 size_t slot = 0;
                 while (slot < icons.size() && icons[slot]) slot++;
+                if (slot >= ICON_STRIDE / 4u) {
+                    pthread_mutex_unlock(&icons_lock);
+                    delete fo;
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
+                fo->gen = ++icon_next_gen;
                 if (slot == icons.size()) icons.push_back(fo); else icons[slot] = fo;
                 icon_epoch.fetch_add(1, std::memory_order_release);
-                fh = (HICON)(ICON_BASE + 4 * slot);
+                fh = icon_handle(slot);
                 o->frame_handles[fi] = fh;
             }
         }

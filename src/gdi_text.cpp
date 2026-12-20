@@ -435,7 +435,7 @@ std::vector<std::string> links_for(const std::string &family)
     return out;
 }
 int fc_weight(int weight) { return weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR; }
-bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index);
+bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index, bool allow_unlock = false);
 /* the file for a family, weight and slant (private fonts first) */
 bool find_file_uncached(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char, bool allow_unlock = false)
 {
@@ -449,7 +449,7 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
             if (!best || score < best_score) { best = &p; best_score = score; }
         }
         if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
-        if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index)) return true;
+        if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index, allow_unlock)) return true;
     }
     std::string req_family = family;
     if (!need_char && weight == 0 && !italic) {
@@ -1027,12 +1027,18 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
     if (n <= 0 && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f, false)) return 0;
+    /* Copy fields before known_family() may drop gdi_lock via gdi_unlock_scope. */
+    WCHAR req_face[32];
+    memcpy(req_face, font->lf.lfFaceName, sizeof req_face);
+    req_face[31] = 0;
+    BYTE req_cs = font->lf.lfCharSet;
+    std::string matched_fam = f->main.family;
     /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
      * "MS Shell Dlg", not its substitute), else the matched one */
     std::u16string name;
-    if (font->lf.lfFaceName[0] && (known_family(font->lf.lfFaceName) || !substitute(tt::U8(font->lf.lfFaceName).c_str(), font->lf.lfCharSet, nullptr).empty()))
-        name = (const char16_t *)font->lf.lfFaceName;
-    else { tt::U16 w(f->main.family.c_str()); name = (const char16_t *)w.c_str(); }
+    if (req_face[0] && (known_family(req_face) || !substitute(tt::U8(req_face).c_str(), req_cs, nullptr).empty()))
+        name = (const char16_t *)req_face;
+    else { tt::U16 w(matched_fam.c_str()); name = (const char16_t *)w.c_str(); }
     if (!out) return (int)name.size() + 1;
     int c = std::min<int>(n - 1, (int)name.size());
     memcpy(out, name.data(), (size_t)c * 2); out[c] = 0;
@@ -2132,9 +2138,27 @@ std::vector<host_face> list_host_faces()
     pthread_mutex_unlock(&font_io_mu);
     return list;
 }
-const std::vector<host_face> &host_faces() { static const std::vector<host_face> list = list_host_faces(); return list; }
-void build_enum_list()
+std::vector<host_face> host_face_cache;
+bool host_face_loaded = false;
+const std::vector<host_face> &host_faces(bool allow_unlock = false)
 {
+    if (!host_face_loaded) {
+        std::vector<host_face> list;
+        {
+            gdi_unlock_scope u(allow_unlock);
+            list = list_host_faces();
+        }
+        if (!host_face_loaded) {
+            host_face_cache = std::move(list);
+            host_face_loaded = true;
+        }
+    }
+    return host_face_cache;
+}
+void build_enum_list(bool allow_unlock = false)
+{
+    if (enum_generation == font_generation) return;
+    const std::vector<host_face> &hf = host_faces(allow_unlock);
     if (enum_generation == font_generation) return;
     enum_generation = font_generation;
     enum_families.clear(); by_full_any.clear(); by_full_nonfam.clear(); core_faces.clear();
@@ -2159,7 +2183,7 @@ void build_enum_list()
         std::string style = p.weight > 550 ? (p.italic ? "Bold Italic" : "Bold") : (p.italic ? "Italic" : "Regular");
         add(p.family, style, style == "Regular" ? p.family : p.family + " " + style, p.path, p.index, p.weight, p.italic);
     }
-    for (const host_face &h : host_faces()) add(h.family, h.style, h.full, h.path, h.index, h.weight, h.italic);
+    for (const host_face &h : hf) add(h.family, h.style, h.full, h.path, h.index, h.weight, h.italic);
     /* Marlett is a built-in Windows TrueType symbol font (always present in EnumFontFamilies/SYMBOL_CHARSET) */
     if (by_name.find("marlett") == by_name.end()) {
         std::string bp; int bi = 0;
@@ -2184,9 +2208,9 @@ void build_enum_list()
         }
     }
 }
-bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index)
+bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index, bool allow_unlock)
 {
-    build_enum_list();
+    build_enum_list(allow_unlock);
     const auto &m = allow_family_match ? by_full_any : by_full_nonfam;
     auto it = m.find(l);
     if (it == m.end()) return false;
@@ -2309,32 +2333,36 @@ bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool ita
         *path = it->second.path; *index = it->second.index;
         return true;
     }
+    unsigned gen = font_generation;
     cs_match res = { false, {}, 0 };
     if (const char *lang = fc_lang_for(charset)) {
         std::string cand_path; int cand_fi = 0; bool have_cand = false;
-        pthread_mutex_lock(&font_io_mu);
-        FcPattern *pat = FcPatternCreate();
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)generic_for(pitch));
-        FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang);
-        FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
-        FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
-        if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
-        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-        FcConfigSubstitute(nullptr, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-        FcResult r;
-        if (FcPattern *m = FcFontMatch(nullptr, pat, &r)) {
-            FcChar8 *fp = nullptr; int fi = 0;
-            if (FcPatternGetString(m, FC_FILE, 0, &fp) == FcResultMatch) {
-                FcPatternGetInteger(m, FC_INDEX, 0, &fi);
-                cand_path = (const char *)fp; cand_fi = fi; have_cand = true;
+        {
+            gdi_unlock_scope u(true);
+            pthread_mutex_lock(&font_io_mu);
+            FcPattern *pat = FcPatternCreate();
+            FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)generic_for(pitch));
+            FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang);
+            FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
+            FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+            if ((pitch & 3) == 1) FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+            FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+            FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+            FcDefaultSubstitute(pat);
+            FcResult r;
+            if (FcPattern *m = FcFontMatch(nullptr, pat, &r)) {
+                FcChar8 *fp = nullptr; int fi = 0;
+                if (FcPatternGetString(m, FC_FILE, 0, &fp) == FcResultMatch) {
+                    FcPatternGetInteger(m, FC_INDEX, 0, &fi);
+                    cand_path = (const char *)fp; cand_fi = fi; have_cand = true;
+                }
+                FcPatternDestroy(m);
             }
-            FcPatternDestroy(m);
+            FcPatternDestroy(pat);
+            pthread_mutex_unlock(&font_io_mu);
         }
-        FcPatternDestroy(pat);
-        pthread_mutex_unlock(&font_io_mu);
         if (have_cand) {
-            if (ft_file *f = open_file(cand_path, cand_fi, nullptr)) {
+            if (ft_file *f = open_file(cand_path, cand_fi, nullptr, true)) {
                 TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f->face, FT_SFNT_OS2);
                 int w = os2 ? os2->usWeightClass : (f->face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
                 if ((codepage_bits(f->face) & need_bit) && (weight != 0 || w <= 500)) {
@@ -2345,7 +2373,7 @@ bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool ita
         }
     }
     if (!res.ok) {
-        build_enum_list();
+        build_enum_list(true);
         int want_w = weight ? weight : 400, best_score = INT_MAX;
         for (enum_family &fam : enum_families) {
             for (enum_face &e : fam.faces) {
@@ -2364,8 +2392,11 @@ bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool ita
             if (best_score == 0) break;
         }
     }
-    if (charset_matches.size() >= max_matches) charset_matches.clear();
-    charset_matches.emplace(key, res);
+    if (charset_matches_gen != font_generation) { charset_matches.clear(); charset_matches_gen = font_generation; }
+    if (gen == font_generation) {
+        if (charset_matches.size() >= max_matches) charset_matches.clear();
+        charset_matches.emplace(key, res);
+    }
     if (!res.ok) return false;
     *path = res.path; *index = res.index;
     return true;
@@ -2457,10 +2488,13 @@ static bool known_family(const WCHAR *face)
     if (it != known_names.end()) return it->second;
     bool found = false;
     for (private_font &p : private_fonts) if (lower(p.family) == l) found = true;
+    unsigned gen = font_generation;
     if (!found) {
+        std::string fam_copy = u.c_str();
+        gdi_unlock_scope unlock(true);
         pthread_mutex_lock(&font_io_mu);
         FcPattern *pat = FcPatternCreate();
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)u.c_str());
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam_copy.c_str());
         FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, (char *)nullptr);
         FcFontSet *set = FcFontList(nullptr, pat, os);
         found = set && set->nfont > 0;
@@ -2468,8 +2502,11 @@ static bool known_family(const WCHAR *face)
         FcObjectSetDestroy(os); FcPatternDestroy(pat);
         pthread_mutex_unlock(&font_io_mu);
     }
-    if (known_names.size() >= 1024) known_names.clear();
-    known_names[l] = found;
+    if (known_generation != font_generation) { known_names.clear(); known_generation = font_generation; }
+    if (gen == font_generation) {
+        if (known_names.size() >= 1024) known_names.clear();
+        known_names[l] = found;
+    }
     return found;
 }
 /* EnumFontFamilies(Ex)/EnumFonts. With a face name: every style of that family (or the face with that
@@ -2486,7 +2523,7 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     std::vector<enum_entry> out;
     {
         gdi_guard g;
-        build_enum_list();
+        build_enum_list(true);
         bool matched = false;
         for (enum_family &fam : enum_families) {
             if (filter.empty()) {

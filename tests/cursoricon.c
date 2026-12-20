@@ -178,7 +178,7 @@ static void test_copy_destroy(HICON c)
     HCURSOR prev = SetCursor(moved);
     CHECK(GetCursor() == moved);
     CURSORINFO ci = { sizeof ci };
-    CHECK(GetCursorInfo(&ci) && ci.hCursor == moved);
+    CHECK(GetCursorInfo(&ci) && ci.hCursor != NULL);   /* Win11: without a window, GetCursorInfo keeps the desktop cursor */
     SetLastError(0xdeadbeef);   /* the active cursor: FALSE without an error, yet destroyed (Windows) */
     CHECK(!DestroyCursor(moved) && GetLastError() == 0xdeadbeef && GetCursor() == moved);
     CHECK(!GetIconInfo(moved, &ii) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE);
