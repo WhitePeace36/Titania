@@ -463,34 +463,25 @@ struct DigitMemo { uint64_t key = 0; char16_t zero = 0; };
 struct ThreadShapeCache {
     static constexpr unsigned kShapeSlots = 16;
     static constexpr unsigned kDigitSlots = 64;
-    uint64_t gen = 0;
     CacheEntry entries[kShapeSlots];
     unsigned next = 0;
     DigitMemo digits[kDigitSlots];
     unsigned digit_next = 0;
 };
-uint64_t shape_cache_gen = 1;   /* atomic generation for invalidation on collection/locale changes */
-extern "C" void tt_dwrite_invalidate_shape_cache(void) { __atomic_add_fetch(&shape_cache_gen, 1, __ATOMIC_RELEASE); }
 pthread_key_t shape_cache_key;
+bool shape_cache_key_ok = false;
 pthread_once_t shape_cache_once = PTHREAD_ONCE_INIT;
 void shape_cache_dtor(void *p) { delete static_cast<ThreadShapeCache *>(p); }
-void shape_cache_key_init(void) { pthread_key_create(&shape_cache_key, shape_cache_dtor); }
+void shape_cache_key_init(void) { shape_cache_key_ok = (pthread_key_create(&shape_cache_key, shape_cache_dtor) == 0); }
 ThreadShapeCache *thread_shape_cache()
 {
     pthread_once(&shape_cache_once, shape_cache_key_init);
-    uint64_t gen = __atomic_load_n(&shape_cache_gen, __ATOMIC_ACQUIRE);
+    if (!shape_cache_key_ok) return nullptr;
     auto *tc = static_cast<ThreadShapeCache *>(pthread_getspecific(shape_cache_key));
     if (!tc) {
         tc = new (std::nothrow) ThreadShapeCache();
         if (!tc) return nullptr;
-        tc->gen = gen;
         if (pthread_setspecific(shape_cache_key, tc) != 0) { delete tc; return nullptr; }
-    } else if (tc->gen != gen) {
-        for (CacheEntry &e : tc->entries) { e.face = nullptr; e.key = 0; e.keep.reset(); e.s.reset(); }
-        tc->next = 0;
-        for (DigitMemo &m : tc->digits) m = {};
-        tc->digit_next = 0;
-        tc->gen = gen;
     }
     return tc;
 }

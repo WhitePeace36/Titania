@@ -25,6 +25,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/poll_eintr.h` | EINTR-safe `poll()` preserving remaining `CLOCK_MONOTONIC` deadline so repeated signals never extend finite timeouts | `tt_poll_eintr` |
 | `src/util/clock_sync.h` | Single-read coherent QPC / biased / unbiased InterruptTime snapshots and bracketed process-wide cached boot FILETIME (eliminates dual-clock `CLOCK_BOOTTIME`/`CLOCK_MONOTONIC` and `CLOCK_REALTIME`/`CLOCK_BOOTTIME` jitter) | `tt_clock_sample`, `tt_suspend_bias_100ns`, `tt_interrupt_time_precise_100ns`, `tt_clock_sample_now`, `tt_unbiased_interrupt_time_precise_100ns`, `tt_boot_filetime_100ns` |
 | `src/util/rwlock.h` | Suspend-safe RAII read/write lock guards for `pthread_rwlock_t` (`tt_nosuspend_enter/leave` + `tt_ns_blocked` on contended blocking waits + optional early `unlock()`) | `tt::ScopedRdLock`, `tt::ScopedWrLock` |
+| `src/util/dib.h` | Overflow-safe 64-bit DWORD-aligned DIB row stride and total image byte-size helpers shared by GDI (`src/gdi.cpp`, `src/gdi_dc.cpp`) and GDI+ (`src/gdiplus.cpp`) | `tt_dib_stride`, `tt_dib_bytes`, `tt_dib_size` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.

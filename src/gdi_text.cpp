@@ -83,7 +83,8 @@ unsigned font_generation = 1;
  *   that create and delete the same fonts every frame hit it instead of fontconfig.
  * Matches: family/weight/slant/pitch (or a fallback character) -> font file, fontconfig's answer. */
 struct char_range { WCHAR first_w, last_w, brk, def; BYTE first_a, last_a; };
-/* Each ft_file owns an isolated FT_Library + FT_Face guarded by its recursive mutex mu.
+/* Each ft_file owns an isolated FT_Library + FT_Face guarded by its non-recursive mutex mu
+ * (PTHREAD_MUTEX_INITIALIZER participates in tt_nosuspend automatically).
  * Lock order: never acquire gdi_lock while holding ft_file::mu (either gdi_lock -> mu, or mu alone). */
 struct ft_file {
     std::string key, path;
@@ -95,15 +96,8 @@ struct ft_file {
     int refs = 0;
     bool have_range = false;
     char_range range{};
-    pthread_mutex_t mu;
-    ft_file()
-    {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&mu, &a);
-        pthread_mutexattr_destroy(&a);
-    }
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    ft_file() = default;
     ~ft_file() { pthread_mutex_destroy(&mu); }
     ft_file(const ft_file &) = delete;
     ft_file &operator=(const ft_file &) = delete;
@@ -1365,7 +1359,7 @@ void advances(double sx, int charextra, int break_count, int break_extra, gdi_fa
         int breaks = 0;
         for (int i = 0; i < n; i++) if (is_brk(s[i])) breaks++;
         int left = (int)lround(break_extra * sx);
-        for (int i = 0, k = 0; i < n && breaks; i++) if (is_brk(s[i])) { int add = left / (breaks - k); out[i] += add; left -= add; k++; }
+        for (int i = 0, k = 0; i < n && k < breaks; i++) if (is_brk(s[i])) { int add = left / (breaks - k); out[i] += add; left -= add; k++; }
     }
 }
 int dev_to_log_x(gdi_dc *dc, double v) { double s = gdi_scale_x(dc); return (int)lround(s ? v / s : v); }
@@ -1566,15 +1560,19 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     tm->tmInternalLeading = std::max<LONG>(0, tm->tmHeight - dev_to_log_y(dc, m.em));
     tm->tmExternalLeading = dev_to_log_y(dc, m.ext_leading);
     tm->tmAveCharWidth = dev_to_log_x(dc, m.avg_width); tm->tmMaxCharWidth = dev_to_log_x(dc, m.max_width);
-    tt::ScopedLock fl(m.file->mu);
-    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
-    tm->tmWeight = font->lf.lfWeight ? font->lf.lfWeight : os2 ? os2->usWeightClass : (m.face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+    bool fixed = false;
+    BYTE family = 0;
+    {
+        tt::ScopedLock fl(m.file->mu);
+        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
+        tm->tmWeight = font->lf.lfWeight ? font->lf.lfWeight : os2 ? os2->usWeightClass : (m.face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+        fixed = fixed_pitch(m.face);
+        family = family_bits(m.face);
+    }
     tm->tmDigitizedAspectX = tm->tmDigitizedAspectY = 96;
     char_range cr = font_char_range(m.file);
     tm->tmFirstChar = cr.first_w; tm->tmLastChar = cr.last_w; tm->tmDefaultChar = cr.def; tm->tmBreakChar = cr.brk;
     tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
-    bool fixed = fixed_pitch(m.face);
-    BYTE family = family_bits(m.face);
     if (raster) {
         tm->tmPitchAndFamily = (BYTE)(family | (raster_fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */));
         if (m.synth_bold) {
@@ -1735,7 +1733,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
         for (int k = at; k < i; k++) {
             if (k == at) total_dev += adv;
             int ex = charextra;
-            if (has_justify && breaks && is_brk(s[k])) { int add = left / (breaks - brk_k); ex += add; left -= add; brk_k++; }
+            if (has_justify && brk_k < breaks && is_brk(s[k])) { int add = left / (breaks - brk_k); ex += add; left -= add; brk_k++; }
             total_log_extra += ex;
             int lt = d2lx(total_dev) + total_log_extra;
             if (dx) dx[k] = lt;
@@ -2431,14 +2429,16 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0;
     gdi_face_impl &m = f->main;
-    tt::ScopedLock fl(m.file->mu);
     tt::U16 fam(m.family.c_str()), sty(m.style.c_str());
     std::u16string family = (const char16_t *)fam.c_str(), style = (const char16_t *)sty.c_str();
     std::u16string face_name = family, unique_id = family + u" " + style;
-    sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
-    sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
-    if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
-    sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+    {
+        tt::ScopedLock fl(m.file->mu);
+        sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
+        sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
+        if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
+        sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+    }
     if (!m.alias_family.empty()) {
         tt::U16 af(m.alias_family.c_str()), as(m.alias_style.c_str());
         family = (const char16_t *)af.c_str();
@@ -2457,28 +2457,31 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     UINT ret = std::min<UINT>(n, need);
     o.otmSize = ret;
     fill_metrics(dc, font, f, &o.otmTextMetrics);
-    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
-    TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
-    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
-    double s = (double)m.em / m.face->units_per_EM;
-    auto L = [&](double v) { return dev_to_log_y(dc, v * s); };
-    if (os2) {
-        memcpy(o.otmPanoseNumber.b, os2->panose, 10);
-        o.otmfsSelection = os2->fsSelection; o.otmfsType = os2->fsType & 0x30eu;
-        if (m.synth_bold) { o.otmfsSelection |= 0x20u; o.otmfsSelection &= ~0x40u; }
-        if (m.synth_italic) { o.otmfsSelection |= 0x01u; o.otmfsSelection &= ~0x40u; }
-        o.otmAscent = L(os2->sTypoAscender); o.otmDescent = L(os2->sTypoDescender); o.otmLineGap = (UINT)L(os2->sTypoLineGap);
-        o.otmsCapEmHeight = (UINT)dev_to_log_y(dc, (m.em + 1) / 2);
-        o.otmsXHeight = (UINT)dev_to_log_y(dc, (m.em + 2) / 4);
-        o.otmptSubscriptSize = { L(os2->ySubscriptXSize), L(os2->ySubscriptYSize) }; o.otmptSubscriptOffset = { L(os2->ySubscriptXOffset), L(os2->ySubscriptYOffset) };
-        o.otmptSuperscriptSize = { L(os2->ySuperscriptXSize), L(os2->ySuperscriptYSize) }; o.otmptSuperscriptOffset = { L(os2->ySuperscriptXOffset), L(os2->ySuperscriptYOffset) };
-        o.otmsStrikeoutSize = (UINT)L(os2->yStrikeoutSize); o.otmsStrikeoutPosition = L(os2->yStrikeoutPosition);
-    } else { o.otmAscent = o.otmTextMetrics.tmAscent; o.otmDescent = -o.otmTextMetrics.tmDescent; }
-    o.otmsCharSlopeRise = 1; o.otmsCharSlopeRun = 0;
-    if (post) { o.otmItalicAngle = (int)(post->italicAngle >> 16) * 10; o.otmsUnderscoreSize = L(post->underlineThickness); o.otmsUnderscorePosition = L(post->underlinePosition); }
-    o.otmEMSquare = m.face->units_per_EM;
-    o.otmrcFontBox = { L(m.face->bbox.xMin), L(m.face->bbox.yMax), L(m.face->bbox.xMax), L(m.face->bbox.yMin) };
-    if (hh) { o.otmMacAscent = L(hh->Ascender); o.otmMacDescent = L(hh->Descender); o.otmMacLineGap = (UINT)L(hh->Line_Gap); }
+    {
+        tt::ScopedLock fl(m.file->mu);
+        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
+        TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
+        TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
+        double s = (double)m.em / m.face->units_per_EM;
+        auto L = [&](double v) { return dev_to_log_y(dc, v * s); };
+        if (os2) {
+            memcpy(o.otmPanoseNumber.b, os2->panose, 10);
+            o.otmfsSelection = os2->fsSelection; o.otmfsType = os2->fsType & 0x30eu;
+            if (m.synth_bold) { o.otmfsSelection |= 0x20u; o.otmfsSelection &= ~0x40u; }
+            if (m.synth_italic) { o.otmfsSelection |= 0x01u; o.otmfsSelection &= ~0x40u; }
+            o.otmAscent = L(os2->sTypoAscender); o.otmDescent = L(os2->sTypoDescender); o.otmLineGap = (UINT)L(os2->sTypoLineGap);
+            o.otmsCapEmHeight = (UINT)dev_to_log_y(dc, (m.em + 1) / 2);
+            o.otmsXHeight = (UINT)dev_to_log_y(dc, (m.em + 2) / 4);
+            o.otmptSubscriptSize = { L(os2->ySubscriptXSize), L(os2->ySubscriptYSize) }; o.otmptSubscriptOffset = { L(os2->ySubscriptXOffset), L(os2->ySubscriptYOffset) };
+            o.otmptSuperscriptSize = { L(os2->ySuperscriptXSize), L(os2->ySuperscriptYSize) }; o.otmptSuperscriptOffset = { L(os2->ySuperscriptXOffset), L(os2->ySuperscriptYOffset) };
+            o.otmsStrikeoutSize = (UINT)L(os2->yStrikeoutSize); o.otmsStrikeoutPosition = L(os2->yStrikeoutPosition);
+        } else { o.otmAscent = o.otmTextMetrics.tmAscent; o.otmDescent = -o.otmTextMetrics.tmDescent; }
+        o.otmsCharSlopeRise = 1; o.otmsCharSlopeRun = 0;
+        if (post) { o.otmItalicAngle = (int)(post->italicAngle >> 16) * 10; o.otmsUnderscoreSize = L(post->underlineThickness); o.otmsUnderscorePosition = L(post->underlinePosition); }
+        o.otmEMSquare = m.face->units_per_EM;
+        o.otmrcFontBox = { L(m.face->bbox.xMin), L(m.face->bbox.yMax), L(m.face->bbox.xMax), L(m.face->bbox.yMin) };
+        if (hh) { o.otmMacAscent = L(hh->Ascender); o.otmMacDescent = L(hh->Descender); o.otmMacLineGap = (UINT)L(hh->Line_Gap); }
+    }
     o.otmusMinimumPPEM = 9;
     /* the strings follow the structure; the pointers are offsets from its start */
     size_t off = sizeof(OTM_);

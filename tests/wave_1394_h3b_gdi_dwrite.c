@@ -384,6 +384,137 @@ static void test_gdi_text_alloc_and_concurrency(void)
     for (int i = 0; i < 4; i++) CloseHandle(th[i]);
 }
 
+/* ---- 2B. Review #514 regressions: SuspendThread under ft_file::mu + SetTextJustification concurrent space mutation ---- */
+
+static volatile LONG g_susp_stop = 0;
+
+static DWORD WINAPI suspend_font_worker(LPVOID arg)
+{
+    int tid = (int)(INT_PTR)arg;
+    HDC dc = CreateCompatibleDC(NULL);
+    void *bits = NULL;
+    HBITMAP bm = make_dib(128, 64, 32, &bits);
+    HBITMAP obm = (HBITMAP)SelectObject(dc, bm);
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -(14 + tid * 2);
+    lstrcpynW(lf.lfFaceName, L"Arial", 32);
+    HFONT hf = CreateFontIndirectW(&lf);
+    HFONT oldf = (HFONT)SelectObject(dc, hf);
+    MAT2 mat = { {0, 1}, {0, 0}, {0, 0}, {0, 1} };
+    BYTE gbuf[4096];
+    int iter = 0;
+    while (!InterlockedCompareExchange(&g_susp_stop, 0, 0)) {
+        WCHAR s[8];
+        for (int k = 0; k < 6; k++) s[k] = (WCHAR)(0x0021 + ((iter * 7 + tid * 19 + k) % 90));
+        s[6] = 0;
+        ExtTextOutW(dc, 2, 2, 0, NULL, s, 6, NULL);
+        GLYPHMETRICS gm;
+        GetGlyphOutlineW(dc, s[0], GGO_GRAY8_BITMAP, &gm, sizeof(gbuf), gbuf, &mat);
+        TEXTMETRICW tm;
+        GetTextMetricsW(dc, &tm);
+        OUTLINETEXTMETRICW otm;
+        GetOutlineTextMetricsW(dc, sizeof(otm), &otm);
+        iter++;
+    }
+    SelectObject(dc, oldf);
+    DeleteObject(hf);
+    SelectObject(dc, obm);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    return 0;
+}
+
+static volatile LONG g_just_stop = 0;
+static WCHAR g_just_buf[128];
+
+static DWORD WINAPI justify_mutator_thread(LPVOID arg)
+{
+    (void)arg;
+    unsigned step = 0;
+    while (!InterlockedCompareExchange(&g_just_stop, 0, 0)) {
+        /* Rapidly flip characters between non-space and ' ' so breaks count mismatches during unlocked render() */
+        for (int i = 0; i < 96; i++) {
+            g_just_buf[i] = ((step + (unsigned)i) & 1u) ? L' ' : (WCHAR)(0x0041 + ((step + (unsigned)i) % 26));
+        }
+        step++;
+    }
+    return 0;
+}
+
+static void test_review_514_regressions(void)
+{
+    /* 1. Concurrent SuspendThread/ResumeThread against threads holding ft_file::mu (must not deadlock GDI) */
+    InterlockedExchange(&g_susp_stop, 0);
+    HANDLE workers[2];
+    for (int i = 0; i < 2; i++) workers[i] = CreateThread(NULL, 0, suspend_font_worker, (LPVOID)(INT_PTR)i, 0, NULL);
+    /* Main thread also queries the exact same font file while suspending/resuming workers */
+    HDC mdc = CreateCompatibleDC(NULL);
+    LOGFONTW mlf;
+    memset(&mlf, 0, sizeof(mlf));
+    mlf.lfHeight = -18;
+    lstrcpynW(mlf.lfFaceName, L"Arial", 32);
+    HFONT mhf = CreateFontIndirectW(&mlf);
+    HFONT mold = (HFONT)SelectObject(mdc, mhf);
+    MAT2 mat = { {0, 1}, {0, 0}, {0, 0}, {0, 1} };
+    for (int r = 0; r < 60; r++) {
+        HANDLE target = workers[r & 1];
+        DWORD prev = SuspendThread(target);
+        if (prev != (DWORD)-1) {
+            /* If target had been suspended while holding ft_file::mu, these calls on the same font would deadlock */
+            TEXTMETRICW tm;
+            OUTLINETEXTMETRICW otm;
+            GLYPHMETRICS gm;
+            SIZE sz = { 0, 0 };
+            GetTextMetricsW(mdc, &tm);
+            GetOutlineTextMetricsW(mdc, sizeof(otm), &otm);
+            GetGlyphOutlineW(mdc, (UINT)(L'A' + (r % 26)), GGO_BITMAP, &gm, 0, NULL, &mat);
+            GetTextExtentPoint32W(mdc, L"SuspendTest", 11, &sz);
+            ResumeThread(target);
+        }
+        Sleep(1);
+    }
+    InterlockedExchange(&g_susp_stop, 1);
+    DWORD wres = WaitForMultipleObjects(2, workers, TRUE, 15000);
+    CHECK(wres == WAIT_OBJECT_0, "SuspendThread under ft_file::mu completed without deadlock (wres=%#lx)", (unsigned long)wres);
+    for (int i = 0; i < 2; i++) CloseHandle(workers[i]);
+    SelectObject(mdc, mold);
+    DeleteObject(mhf);
+    DeleteDC(mdc);
+
+    /* 2. SetTextJustification with concurrent guest-buffer space mutation (must not SIGFPE divide-by-zero) */
+    for (int i = 0; i < 96; i++) g_just_buf[i] = (i & 3) ? L'A' : L' ';
+    g_just_buf[96] = 0;
+    InterlockedExchange(&g_just_stop, 0);
+    HANDLE mut = CreateThread(NULL, 0, justify_mutator_thread, NULL, 0, NULL);
+
+    HDC jdc = CreateCompatibleDC(NULL);
+    void *jbits = NULL;
+    HBITMAP jbm = make_dib(256, 32, 32, &jbits);
+    HBITMAP jobm = (HBITMAP)SelectObject(jdc, jbm);
+    SetTextJustification(jdc, 40, 4);
+    for (int r = 0; r < 40; r++) {
+        LOGFONTW jlf;
+        memset(&jlf, 0, sizeof(jlf));
+        jlf.lfHeight = -(10 + (r % 16));   /* vary size to trigger cold glyph cache misses + unlocks */
+        lstrcpynW(jlf.lfFaceName, L"Arial", 32);
+        HFONT jhf = CreateFontIndirectW(&jlf);
+        HFONT jold = (HFONT)SelectObject(jdc, jhf);
+        SIZE sz = { 0, 0 };
+        int dx[96], fit = 0;
+        CHECK(GetTextExtentExPointW(jdc, g_just_buf, 96, 500, &fit, dx, &sz), "justified mut extent r=%d", r);
+        CHECK(ExtTextOutW(jdc, 0, 0, 0, NULL, g_just_buf, 96, NULL), "justified mut textout r=%d", r);
+        SelectObject(jdc, jold);
+        DeleteObject(jhf);
+    }
+    InterlockedExchange(&g_just_stop, 1);
+    WaitForSingleObject(mut, 15000);
+    CloseHandle(mut);
+    SelectObject(jdc, jobm);
+    DeleteObject(jbm);
+    DeleteDC(jdc);
+}
+
 /* ---- 4 & 5. DirectWrite per-thread shape_cache + bounded fallback_lists LRU ---- */
 
 typedef struct {
@@ -682,6 +813,7 @@ int main(void)
 
     test_gdi_unlocked_blits_and_races();
     test_gdi_text_alloc_and_concurrency();
+    test_review_514_regressions();
     test_dwrite_caches();
     test_dib_overflow_safety();
 
