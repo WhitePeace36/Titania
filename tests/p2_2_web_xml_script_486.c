@@ -1226,8 +1226,9 @@ static void test_activescript_and_scriptcontrol(void)
         if (pp2) IUnknown_Release(pp2);
 
         LONG st = -1;
-        CHECK(as->lpVtbl->SetScriptState(as, 1 /* STARTED */) == S_OK);
-        CHECK(as->lpVtbl->GetScriptState(as, &st) == S_OK && st == 1);
+        /* Win11 10.0.26100: SetScriptState(STARTED) before SetScriptSite returns E_UNEXPECTED */
+        CHECK(as->lpVtbl->SetScriptState(as, 1 /* STARTED */) == E_UNEXPECTED);
+        CHECK(as->lpVtbl->GetScriptState(as, &st) == S_OK && st == 0 /* UNINITIALIZED */);
         CHECK(as->lpVtbl->Close(as) == S_OK);
         CHECK(as->lpVtbl->GetScriptState(as, &st) == S_OK && st == 4 /* CLOSED */);
         as->lpVtbl->Release(as);

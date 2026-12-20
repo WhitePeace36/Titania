@@ -5412,3 +5412,6 @@ src/dwrite_text.cpp       ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwr
 src/dwrite_fontset.cpp    ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite3)\b
 src/dwrite_fallback.cpp   ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
 src/dwrite_layout.cpp     ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwrite3)\b
+# wave_1322_vbscript_conformance: vbscript Win11 26100 conformance closure
+tests/wave_1322_vbscript_conformance.c ^wave_1322_vbscript_conformance\b
+src/p2_web_script_classes.cpp ^wave_1322_vbscript_conformance\b

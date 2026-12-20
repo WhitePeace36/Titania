@@ -2961,6 +2961,7 @@ if have_dll d3d11.dll && have_dll dxgi.dll; then
 else
     run "wave_1329_d2d1_dwrite_conformance (Wave 1329: Win11 10.0.26100 d2d1 + dwrite conformance burn-down without a GPU)" "WAVE_1329_D2D1_DWRITE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1329_d2d1_dwrite_conformance.exe nogpu
 fi
+run "wave_1322_vbscript_conformance (Wave 1322: vbscript Win11 26100 conformance closure — 349 -> 0 Win11 BUGs)" "WAVE_1322 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1322_vbscript_conformance.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
