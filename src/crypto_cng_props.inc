@@ -70,6 +70,7 @@ NTSTATUS_ put_oid_list(const char *alg, BYTE *out, ULONG cb, ULONG *res)
         *res = need;
         if (!out) return ST_OK;
         if (cb < need) return ST_BUFFER_TOO_SMALL;
+        if (!tt_mem_writable(out, need)) return ST_INVALID_PARAMETER;
         memset(out, 0, need);
         BYTE *ent = out + hdr, *d = ent + ents;
         memcpy(out, &n, 4);
@@ -93,6 +94,7 @@ NTSTATUS_ put_curve_list(bool ecdh, BYTE *out, ULONG cb, ULONG *res)
     *res = need;
     if (!out) return ST_OK;
     if (cb < need) return ST_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(out, need)) return ST_INVALID_PARAMETER;
     memcpy(out, &n, 4);
     BYTE *arr = out + hdr; void *pa = arr; memcpy(out + hdr - ps, &pa, ps);
     WCHAR *s = (WCHAR *)(arr + n * ps);

@@ -421,13 +421,7 @@ std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".
 std::string sd_path(const std::string &n) { return dir() + "/" + lower(n) + ".sd"; }
 void write_atomic(const std::string &path, const std::string &data)
 {
-    static uint64_t seq;
-    std::string tmp = path + ".tmp" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    FILE *f = fopen(tmp.c_str(), "we");
-    if (!f) return;
-    fwrite(data.data(), 1, data.size(), f);
-    fclose(f);
-    rename(tmp.c_str(), path.c_str());
+    (void)tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false);
 }
 std::string escape(const std::string &s) { std::string r; for (char c : s) { if (c == '\n') r += "\\n"; else if (c == '\\') r += "\\\\"; else r += c; } return r; }
 std::string unescape(const std::string &s) { std::string r; for (size_t i = 0; i < s.size(); i++) { if (s[i] == '\\' && i + 1 < s.size()) { r += s[i + 1] == 'n' ? '\n' : s[i + 1]; i++; } else r += s[i]; } return r; }
@@ -567,10 +561,21 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
         *out += c;
     }
 }
+int ctl_connect(int fd, const sockaddr *a, socklen_t al)
+{
+    int rc;
+    do { rc = connect(fd, a, al); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
 bool ctl_write(int fd, const std::string &s)
 {
     size_t at = 0;
-    while (at < s.size()) { ssize_t n = send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL); if (n <= 0) return false; at += (size_t)n; }
+    while (at < s.size()) {
+        ssize_t n;
+        do { n = send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        at += (size_t)n;
+    }
     return true;
 }
 
@@ -1575,7 +1580,7 @@ static bool send_scm_control(const std::string &name, DWORD code)
     if (fd < 0) return false;
     struct timeval tv = { 0, 500000 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    bool ok = !connect(fd, (sockaddr *)&a, al) && tt_hb_peer_ok(fd);
+    bool ok = !ctl_connect(fd, (sockaddr *)&a, al) && tt_hb_peer_ok(fd);
     if (ok) {
         char req[32];
         snprintf(req, sizeof req, "%s\t%u\n", CTL_TAG, (unsigned)code);
@@ -1870,7 +1875,7 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
     }
     socklen_t al; sockaddr_un a;
     int fd = control_addr(v.name, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    if (fd < 0 || connect(fd, (sockaddr *)&a, al) || !tt_hb_peer_ok(fd)) {   /* the dispatcher: a Titania process of ours */
+    if (fd < 0 || ctl_connect(fd, (sockaddr *)&a, al) || !tt_hb_peer_ok(fd)) {   /* the dispatcher: a Titania process of ours */
         if (fd >= 0) close(fd);
         emit(v.st);
         tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
@@ -2225,7 +2230,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             umask(um);
             if (!b || errno != EADDRINUSE) break;
             int t = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            bool live = t >= 0 && !connect(t, (sockaddr *)&a, al);
+            bool live = t >= 0 && !ctl_connect(t, (sockaddr *)&a, al);
             int e = errno;
             if (t >= 0) close(t);
             if (!live && e == ECONNREFUSED) { unlink(a.sun_path); continue; }

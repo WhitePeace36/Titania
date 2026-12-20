@@ -1259,10 +1259,15 @@ static __attribute__((noinline, cold)) void lfh_retire_slabs_ctx(xheap *h, lfh_s
     lfh_unlink_slabs(h->lfh, dead);
     if (heap_locked) {
         lfh_queue_dead_locked(h, dead);
-    } else if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) == pthread_self()) {
+    } else if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0) {
+        /* Defer slab unmap/reuse whenever ANY thread holds HeapLock (e.g. concurrent HeapWalk on private LFH). */
         pthread_mutex_lock(&h->inner);
-        lfh_queue_dead_locked(h, dead);
+        if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0) {
+            lfh_queue_dead_locked(h, dead);
+            dead = NULL;
+        }
         pthread_mutex_unlock(&h->inner);
+        if (dead) lfh_free_unlinked_slabs(dead);
     } else {
         lfh_free_unlinked_slabs(dead);
     }
@@ -1376,7 +1381,7 @@ retry:
     }
     bool dirty = ns != NULL;
     DWORD err = 0;
-    if (!ns) ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
+    if (!ns) ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
     if (!ns) {
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         return NULL;
@@ -1594,6 +1599,8 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     if (first > tt_max_app_address() / 2) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size_t area, sz, init_commit = 0;
     if (ext_base) {
+        /* xheap_lookup/xheap_destroy/xh_chunk_heap require 64 KiB heap-base alignment; never link misaligned ext_base. */
+        if ((uintptr_t)ext_base & 0xFFFFu) return NULL;
         init_commit = initial >= 0x1000 ? ((initial + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000;
         sz = maximum >= init_commit ? ((maximum + 0xFFFu) & ~(size_t)0xFFFu) : init_commit;
         if (init_commit <= XHEAP_HDR + XFENCE + XMIN) return NULL;
@@ -2140,7 +2147,7 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_other(HANDLE h, s
     xheap *x = xheap_lookup(h);
     if (!x) x = process_heap();
     if (!x) return NULL;
-    if (__builtin_expect(!__atomic_load_n(&x->lfh_on, __ATOMIC_RELAXED), 0) && !x->is_process && n <= 0x4000 && !(x->flags & 1) && !x->fixed)
+    if (__builtin_expect(!__atomic_load_n(&x->lfh_on, __ATOMIC_RELAXED), 0) && !x->is_process && n <= 0x4000 && !(x->flags & 1) && !x->fixed && !x->external_base)
         lfh_auto_note(x, h, n);
     lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE);
     return lfh && n <= LFH_MAX_SIZE ? lfh_alloc(x, n, zero) : xh_alloc(x, n, zero);
@@ -2262,7 +2269,7 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         /* the value is checked first: 0/1 fail with ERROR_GEN_FAILURE on a HEAP_NO_SERIALIZE heap too (Win11 26100) */
         if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
-        if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed || x->external_base) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xheap_request_lfh(x);
         heap_compat_set(h, 2u);
         return TRUE;
@@ -3055,7 +3062,7 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         if (!tt_probe_read_val((const ULONG *)info, &val, &pst)) return pst;
         /* as HeapSetInformation: LFH only, not on a HEAP_NO_SERIALIZE or fixed-size heap */
         if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
-        if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+        if ((x->flags & 1) || x->fixed || x->external_base) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
         xheap_request_lfh(x);
         heap_compat_set(h, 2u);
         return 0;

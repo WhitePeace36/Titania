@@ -343,7 +343,10 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
     if (type != M_DATA && type != M_SIGNED && type != M_ENVELOPED && type != M_HASHED) { tt_set_last_error(E_INVALID_MSG_TYPE); return nullptr; }
     std::unique_ptr<msg_t> m(new msg_t);
     m->encode = true; m->flags = flags; m->type = type; m->length_only = length_only;
-    if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
+    if (stream) {
+        if (!tt_mem_readable(stream, sizeof(STREAM_INFO_))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        m->streamed = true; m->si = *(const STREAM_INFO_ *)stream;
+    }
     if (inner && type != M_DATA) {
         if (!oid_ok(inner)) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
         m->inner = inner;
@@ -354,19 +357,28 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         break;
     case M_HASHED: {
         const HASHED_ENCODE_INFO_ *hi = (const HASHED_ENCODE_INFO_ *)info;
-        if (!hi || hi->cbSize != sizeof *hi) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (!hi || !tt_mem_readable(hi, sizeof *hi) || hi->cbSize != sizeof *hi) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         const char *oid = hi->HashAlgorithm.pszObjId;
-        const EVP_MD *md = oid ? hash_md(oid) : nullptr;
+        const EVP_MD *md = (oid && tt_safe_cstrnlen(oid, 256, nullptr)) ? hash_md(oid) : nullptr;
         if (!md || !algid_from_oid(oid)) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
         m->hash_alg.oid = oid;
-        m->hash_alg.par.assign(hi->HashAlgorithm.Parameters.pbData, hi->HashAlgorithm.Parameters.pbData + hi->HashAlgorithm.Parameters.cbData);
+        if (hi->HashAlgorithm.Parameters.cbData) {
+            if (!hi->HashAlgorithm.Parameters.pbData ||
+                !tt_mem_readable(hi->HashAlgorithm.Parameters.pbData, hi->HashAlgorithm.Parameters.cbData)) {
+                tt_set_last_error(E_INVALIDARG_);
+                return nullptr;
+            }
+            m->hash_alg.par.assign(hi->HashAlgorithm.Parameters.pbData, hi->HashAlgorithm.Parameters.pbData + hi->HashAlgorithm.Parameters.cbData);
+        }
         if (!m->hash.init(md)) { tt_set_last_error(NTE_BAD_ALGID_); return nullptr; }
         if (flags & F_RELEASE) m->release_prov = hi->hCryptProv;
         break;
     }
     case M_SIGNED: {
         const SIGNED_ENCODE_INFO_ *si = (const SIGNED_ENCODE_INFO_ *)info;
-        if (!si || (si->cbSize != SIGNED_V1_SIZE && si->cbSize != sizeof *si)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (!si || !tt_mem_readable(si, sizeof(DWORD)) ||
+            (si->cbSize != SIGNED_V1_SIZE && si->cbSize != sizeof *si) ||
+            !tt_mem_readable(si, si->cbSize)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         if ((si->cSigners && !si->rgSigners) || (si->cCertEncoded && !si->rgCertEncoded) || (si->cCrlEncoded && !si->rgCrlEncoded) ||
             (si->cbSize == sizeof *si && si->cAttrCertEncoded && !si->rgAttrCertEncoded)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         for (DWORD i = 0; i < si->cSigners; i++) {
@@ -399,7 +411,9 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
     }
     case M_ENVELOPED: {
         const ENVELOPED_ENCODE_INFO_ *ei = (const ENVELOPED_ENCODE_INFO_ *)info;
-        if (!ei || (ei->cbSize != ENVELOPED_V1_SIZE && ei->cbSize != sizeof *ei)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        if (!ei || !tt_mem_readable(ei, sizeof(DWORD)) ||
+            (ei->cbSize != ENVELOPED_V1_SIZE && ei->cbSize != sizeof *ei) ||
+            !tt_mem_readable(ei, ei->cbSize)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         bool cms = ei->cbSize == sizeof *ei;
         DWORD err = 0;
         algid_t ca; ca.oid = ei->ContentEncryptionAlgorithm.pszObjId ? ei->ContentEncryptionAlgorithm.pszObjId : "";
@@ -508,7 +522,6 @@ namespace tt_cmsg {
 bool encode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
 {
     if (m->st == S_FINAL) return fail(E_MSG_ERROR);
-    if (n && !d) return fail(E_INVALIDARG_);
     bool det = m->flags & F_DETACHED;
     switch (m->type) {
     case M_DATA:
@@ -629,6 +642,7 @@ WINAPI BOOL tt_cmsg::tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL fin
 {
     msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
+    if (n && (!d || !tt_mem_readable(d, n))) return fail(E_INVALIDARG_);
     return m->encode ? encode_update(m.get(), d, n, final) : decode_update(m.get(), d, n, final);
 }
 
@@ -637,6 +651,7 @@ WINAPI void *tt_cmsg::tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type
 {
     (void)recipient;
     if ((enc & 0xFFFF0000) != 0x10000) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    if (stream && !tt_mem_readable(stream, sizeof(STREAM_INFO_))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
     msg_t *m = new (std::nothrow) msg_t;
     if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     m->flags = flags; m->type = m->open_type = type;

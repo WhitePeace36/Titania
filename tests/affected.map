@@ -5658,3 +5658,15 @@ src/console_input.cpp     ^wave_1345_winstack_livegame_regressions\b
 src/ndr.cpp               ^wave_1345_winstack_livegame_regressions\b
 src/syscall.cpp           ^wave_1345_winstack_livegame_regressions\b
 src/writewatch.cpp        ^wave_1345_winstack_livegame_regressions\b
+
+# wave_1347_net_crypto_heap_tp_siblings: Pass-4C Net/Crypto + Pass-4B Heap/TP + Pass-3C Services 7 sibling fixes
+tests/wave_1347_net_crypto_heap_tp_siblings.c ^wave_1347_net_crypto_heap_tp_siblings\b
+src/wininet.cpp           ^(wininet|wave_1347_net_crypto_heap_tp_siblings)\b
+src/crypt_chain.cpp       ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
+src/crypt_int.h           ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
+src/crypto_cng_props.inc  ^(bcrypt|wave_1347_net_crypto_heap_tp_siblings)\b
+src/crypt_cmsg.cpp        ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
+src/crypt_cmsg_encode.cpp ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
+src/kernel32_heap.cpp     ^(heapexec|wave_1330_vm_heap_conformance|wave_1347_net_crypto_heap_tp_siblings)\b
+src/threadpool.cpp        ^(ntdll|wave_1347_net_crypto_heap_tp_siblings)\b
+src/services.cpp          ^(services|wave_1347_net_crypto_heap_tp_siblings)\b

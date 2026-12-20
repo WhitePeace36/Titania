@@ -25,6 +25,7 @@
 #include <openssl/evp.h>
 #include <poll.h>
 #include <set>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -303,6 +304,7 @@ struct inet {
     bool ftp_busy = false;
     int ftp_list_fd = -1;
     int ftp_ctrl = -1;
+    int wake_fd = -1;
     std::string ftp_buf;
     std::string ftp_cwd = "/";
     bool ftp_transfer_active = false;
@@ -320,6 +322,7 @@ struct inet {
         scrub_string(pass);
         if (data_fd >= 0) { close(data_fd); data_fd = -1; }
         if (ftp_ctrl >= 0) { close(ftp_ctrl); ftp_ctrl = -1; }
+        if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
         if (req) delete req;
         if (worker) delete worker;
         if (parent) unref(parent);
@@ -663,9 +666,36 @@ BOOL run(inet *h, std::function<DWORD()> op, std::function<DWORD_PTR()> result =
 }
 
 /* ---- POSIX TCP + RFC 959 FTP / RFC 1436 Gopher engine ---- */
-int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long recv_ms = 0)
+int inet_wake_fd(inet *ch)
+{
+    if (!ch) return -1;
+    pthread_mutex_lock(&ch->mu);
+    if (ch->io_closing) {
+        pthread_mutex_unlock(&ch->mu);
+        return -2;
+    }
+    if (ch->wake_fd < 0)
+        ch->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int wfd = ch->wake_fd;
+    pthread_mutex_unlock(&ch->mu);
+    return wfd;
+}
+bool inet_is_closing(inet *ch)
+{
+    if (!ch) return false;
+    pthread_mutex_lock(&ch->mu);
+    bool c = ch->io_closing;
+    pthread_mutex_unlock(&ch->mu);
+    return c;
+}
+int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long recv_ms = 0, inet *ch = nullptr)
 {
     if (host.empty() || port == 0) return -1;
+    int wfd = inet_wake_fd(ch);
+    if (wfd == -2) {
+        tt_set_last_error(ERR(17) /* ERROR_INTERNET_OPERATION_CANCELLED */);
+        return -1;
+    }
     struct addrinfo hints = {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -679,11 +709,14 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
     int ms = (connect_ms > 0 && connect_ms < 300000) ? (int)connect_ms : 15000;
     int rcv_ms = (recv_ms > 0 && recv_ms < 300000) ? (int)recv_ms : ms;
     int fd = -1;
+    bool aborted = false;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (inet_is_closing(ch)) { aborted = true; break; }
         int s = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
         if (s < 0) continue;
         int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) {
+            if (inet_is_closing(ch)) { close(s); aborted = true; break; }
             fd = s;
             break;
         }
@@ -693,9 +726,11 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
             int pr = 0;
             int rem = ms;
             for (;;) {
-                struct pollfd pfd = { s, POLLOUT, 0 };
-                pr = poll(&pfd, 1, rem);
+                struct pollfd pfds[2] = { { s, POLLOUT, 0 }, { wfd, POLLIN, 0 } };
+                nfds_t nfds = (wfd >= 0) ? 2 : 1;
+                pr = poll(pfds, nfds, rem);
                 if (pr < 0 && errno == EINTR) {
+                    if (inet_is_closing(ch)) { aborted = true; break; }
                     clock_gettime(CLOCK_MONOTONIC, &now);
                     int64_t elapsed = (int64_t)(now.tv_sec - t0.tv_sec) * 1000 +
                                       (int64_t)(now.tv_nsec - t0.tv_nsec) / 1000000;
@@ -703,6 +738,14 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
                     rem = (int)(ms - elapsed);
                     continue;
                 }
+                if (pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+                    aborted = true;
+                    break;
+                }
+                break;
+            }
+            if (aborted) {
+                close(s);
                 break;
             }
             int so_err = 0;
@@ -716,7 +759,7 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
     }
     freeaddrinfo(res);
     if (fd < 0) {
-        tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
+        tt_set_last_error(aborted ? (DWORD)ERR(17) /* ERROR_INTERNET_OPERATION_CANCELLED */ : (DWORD)ERROR_INTERNET_CANNOT_CONNECT);
         return -1;
     }
     int fl = fcntl(fd, F_GETFL, 0);
@@ -840,7 +883,7 @@ int ftp_open_pasv(inet *ch)
                 h1 <= 255 && h2 <= 255 && h3 <= 255 && h4 <= 255 && p1 <= 255 && p2 <= 255) {
                 WORD dport = (WORD)((p1 << 8) | p2);
                 if (dport > 0)
-                    return tcp_connect_host(dhost, dport, ch->connect_ms, ch->recv_ms);
+                    return tcp_connect_host(dhost, dport, ch->connect_ms, ch->recv_ms, ch);
             }
         }
     }
@@ -851,7 +894,7 @@ int ftp_open_pasv(inet *ch)
         if (lp != std::string::npos) {
             unsigned dport = (unsigned)strtoul(reply.c_str() + lp + 3, nullptr, 10);
             if (dport > 0 && dport <= 65535)
-                return tcp_connect_host(dhost, (WORD)dport, ch->connect_ms, ch->recv_ms);
+                return tcp_connect_host(dhost, (WORD)dport, ch->connect_ms, ch->recv_ms, ch);
         }
     }
     set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, reply);
@@ -1054,7 +1097,7 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
         }
         WORD p = port ? port : 21;
         h->port = p;
-        int fd = tcp_connect_host(host, p, h->connect_ms, h->recv_ms);
+        int fd = tcp_connect_host(host, p, h->connect_ms, h->recv_ms, sh.get());
         if (fd < 0) return nullptr;
         h->ftp_ctrl = fd;
         std::string rep;
@@ -2320,6 +2363,12 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     if (h->req) tt_http_cancel(h->req);
     pthread_mutex_lock(&h->mu);
     h->io_closing = true;
+    if (h->wake_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr;
+        do { wr = write(h->wake_fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
+        (void)wr;
+    }
     bool has_data = h->data_fd >= 0;
     if (h->data_fd >= 0) (void)shutdown(h->data_fd, SHUT_RDWR);
     if (h->ftp_list_fd >= 0) (void)shutdown(h->ftp_list_fd, SHUT_RDWR);
@@ -4589,7 +4638,7 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
         host = lh; port = lp;
     }
     if (has_gopher_bad(host) || has_gopher_bad(sel)) { tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR); return nullptr; }
-    int fd = tcp_connect_host(host, port, ch->connect_ms, ch->recv_ms);
+    int fd = tcp_connect_host(host, port, ch->connect_ms, ch->recv_ms, ch.get());
     if (fd < 0) return nullptr;
     std::string req = sel;
     if (!search.empty()) { req.push_back('\t'); req += search; }
@@ -4646,7 +4695,7 @@ HANDLE gopher_open_file_impl(HANDLE c, const std::string &locator, const std::st
         tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR);
         return nullptr;
     }
-    int fd = tcp_connect_host(host, port, ch->connect_ms, ch->recv_ms);
+    int fd = tcp_connect_host(host, port, ch->connect_ms, ch->recv_ms, ch.get());
     if (fd < 0) return nullptr;
     std::string req = sel;
     if (!view.empty()) { req += "\t+"; req += view; }

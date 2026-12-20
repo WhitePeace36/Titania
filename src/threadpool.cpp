@@ -1157,6 +1157,7 @@ static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    if (!env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     item_owner *o = new (std::nothrow) item_owner();
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work; o->free_mem = free_work;
@@ -1324,7 +1325,7 @@ static void destroy_timer(item_owner *o)
 }
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tp_timer *t = new (std::nothrow) tp_timer();
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer; t->owner.free_mem = free_timer;
@@ -1406,7 +1407,7 @@ static void destroy_wait(item_owner *o)
 }
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     wait_state *w = new (std::nothrow) wait_state();
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait; w->owner.free_mem = free_wait;
@@ -1792,6 +1793,9 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
 #ifndef STATUS_TOO_MANY_THREADS
 #define STATUS_TOO_MANY_THREADS ((NTSTATUS)0xC0000129)
 #endif
+#ifndef STATUS_ACCESS_VIOLATION
+#define STATUS_ACCESS_VIOLATION ((NTSTATUS)0xC0000005)
+#endif
 
 /* starts the minimum at once (a higher minimum raises the maximum); NTSTATUS without touching LastError
  * (Windows' ntdll!TpSetPoolMinThreads returns NTSTATUS; kernelbase!SetThreadpoolThreadMinimum wraps it) */
@@ -1969,32 +1973,37 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
 {
     if (reserved) raise_invalid_parameter();
     if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     *out = tt_CreateThreadpool(reserved);
     return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     *out = tt_CreateThreadpoolWork(cb, ctx, env);
-    return 0;
+    return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     *out = tt_CreateThreadpoolTimer(cb, ctx, env);
-    return 0;
+    return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     *out = tt_CreateThreadpoolWait(cb, ctx, env);
-    return 0;
+    return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocCleanupGroup(cleanup_group **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     *out = tt_CreateThreadpoolCleanupGroup();
-    return 0;
+    return *out ? 0 : STATUS_NO_MEMORY;
 }
 /* the file handle comes second here (CreateThreadpoolIo: first) */
 static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_IO_CALLBACK cb, void *ctx, const callback_env *env)
@@ -2008,12 +2017,16 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
 }
 static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!cb || !tt_mem_readable((const void *)cb, 1) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     return tt_TrySubmitThreadpoolCallback(cb, ctx, env) ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in)
 {
-    if (!in) return STATUS_INVALID_PARAMETER;
+    if (!in || !tt_mem_writable(in, sizeof *in) || !in->pool ||
+        (in->pool != default_pool_get() && !tp_valid(in->pool, TP_KIND_POOL)))
+        return STATUS_INVALID_PARAMETER;
+    keep_last_error kle;
     return tt_CallbackMayRunLong(in) ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS;
 }
 static WINAPI NTSTATUS tt_TpSetPoolMinThreads(tp_pool *p, DWORD n)
@@ -2023,15 +2036,17 @@ static WINAPI NTSTATUS tt_TpSetPoolMinThreads(tp_pool *p, DWORD n)
 }
 static WINAPI NTSTATUS tt_TpSetPoolStackInformation(tp_pool *p, const SIZE_T *info)
 {
-    if (!p || !info) return STATUS_INVALID_PARAMETER;
-    tt_SetThreadpoolStackInformation(p, info);
-    return 0;
+    if (!p || !info || !tp_valid(p, TP_KIND_POOL)) return STATUS_INVALID_PARAMETER;
+    if (!tt_mem_readable(info, 2 * sizeof(SIZE_T))) return STATUS_ACCESS_VIOLATION;
+    keep_last_error kle;
+    return tt_SetThreadpoolStackInformation(p, info) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 static WINAPI NTSTATUS tt_TpQueryPoolStackInformation(tp_pool *p, SIZE_T *info)
 {
-    if (!p || !info) return STATUS_INVALID_PARAMETER;
-    tt_QueryThreadpoolStackInformation(p, info);
-    return 0;
+    if (!p || !info || !tp_valid(p, TP_KIND_POOL)) return STATUS_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, 2 * sizeof(SIZE_T))) return STATUS_ACCESS_VIOLATION;
+    keep_last_error kle;
+    return tt_QueryThreadpoolStackInformation(p, info) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 #define TP_ALIAS(tp, k32) { #tp, (void *)tt_##k32 }

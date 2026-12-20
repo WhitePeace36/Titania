@@ -148,10 +148,12 @@ struct packer {
 template <class F> BOOL fill_out(void *buf, DWORD *len, F build)
 {
     if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     packer sz{ nullptr, 0 };
     size_t need = build(sz);
     if (!buf) { *len = (DWORD)need; return TRUE; }
     if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
+    if (need && !tt_mem_writable(buf, need)) return fail(E_ACCESS_VIOLATION);
     memset(buf, 0, need);
     packer pk{ (BYTE *)buf, *len };
     build(pk);

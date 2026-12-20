@@ -743,7 +743,9 @@ chain_holder *holder_of_safe(const CHAIN *c) {
     if (!c) return nullptr;
     chain_holder *h = (chain_holder *)c;
     tt::ScopedLock l(g_chains_lock);
-    return g_chains.count(h) && h->magic == CHAIN_MAGIC ? h : nullptr;
+    if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return nullptr;
+    __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);   /* caller drops temporary pin via tt_CertFreeCertificateChain */
+    return h;
 }
 
 const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext")(c); }
@@ -1534,10 +1536,15 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     const CERT_CONTEXT *start = nullptr;
     if (prev) {
         chain_holder *ph = holder_of_safe(prev);
-        if (!ph || !ph->ctx.cChain || !ph->ctx.rgpChain[0]->cElement)
+        if (!ph)
             return (const CHAIN *)(intptr_t)fail(!s ? E_NOT_FOUND : E_INVALIDARG_);
+        if (!ph->ctx.cChain || !ph->ctx.rgpChain[0]->cElement) {
+            tt_CertFreeCertificateChain(prev);   /* drop temporary pin */
+            return (const CHAIN *)(intptr_t)fail(!s ? E_NOT_FOUND : E_INVALIDARG_);
+        }
         start = dupc(ph->ctx.rgpChain[0]->rgpElement[0]->pCertContext);
-        tt_CertFreeCertificateChain(prev);
+        tt_CertFreeCertificateChain(prev);   /* drop temporary pin */
+        tt_CertFreeCertificateChain(prev);   /* consume caller's prev reference */
     }
     if (!s) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND); }
     if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para || !tt_mem_readable(para, sizeof(DWORD))) {
