@@ -2243,7 +2243,9 @@ namespace {
 struct wsock {
     tt_ws_conn *conn = nullptr;
     std::atomic<int> state{ WS_OPEN };
-    pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;   /* one frame at a time (data, pong, close) */
+    pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;   /* guards sending_/send_cancelled/send_frag; never held across blocking send */
+    pthread_cond_t send_cv = PTHREAD_COND_INITIALIZER;
+    bool sending_ = false, send_cancelled = false;
     int send_frag = 0;                                     /* 0 none, WS_OP_BINARY / WS_OP_TEXT: a fragmented message is open */
     /* receive side (one receive at a time) */
     std::string rbuf; size_t rpos = 0;
@@ -2253,7 +2255,7 @@ struct wsock {
     std::atomic<bool> recv_pending{ false }, send_pending{ false };
     pthread_mutex_t worker_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_worker *rworker = nullptr, *sworker = nullptr;
-    ~wsock() { delete rworker; delete sworker; tt_ws_free(conn); pthread_mutex_destroy(&send_mu); pthread_mutex_destroy(&close_mu); pthread_mutex_destroy(&worker_mu); }
+    ~wsock() { delete rworker; delete sworker; tt_ws_free(conn); pthread_cond_destroy(&send_cv); pthread_mutex_destroy(&send_mu); pthread_mutex_destroy(&close_mu); pthread_mutex_destroy(&worker_mu); }
 };
 tt_http_worker *ws_sworker(wsock *w)
 {
@@ -2313,11 +2315,29 @@ static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *f
     *flen = at + n;
     return f;
 }
-static DWORD ws_send_built(wsock *w, char *f, size_t len)
+static bool ws_send_begin(wsock *w)
 {
     pthread_mutex_lock(&w->send_mu);
-    bool ok = tt_ws_send_all(w->conn, f, len);
+    while (w->sending_ && !w->send_cancelled) pthread_cond_wait(&w->send_cv, &w->send_mu);
+    if (w->send_cancelled) { pthread_mutex_unlock(&w->send_mu); return false; }
+    w->sending_ = true;
     pthread_mutex_unlock(&w->send_mu);
+    return true;
+}
+static void ws_send_end(wsock *w)
+{
+    pthread_mutex_lock(&w->send_mu);
+    w->sending_ = false;
+    pthread_cond_broadcast(&w->send_cv);
+    pthread_mutex_unlock(&w->send_mu);
+}
+static DWORD ws_send_built(wsock *w, char *f, size_t len)
+{
+    bool ok = false;
+    if (ws_send_begin(w)) {
+        ok = tt_ws_send_all(w->conn, f, len);
+        ws_send_end(w);
+    }
     free(f);
     return ok ? 0 : ERROR_WINHTTP_CONNECTION_ERROR;
 }
@@ -2495,14 +2515,18 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     bool text = type >= WS_UTF8_MESSAGE, fin = type == WS_BINARY_MESSAGE || type == WS_UTF8_MESSAGE;
     if (!h->async) {
         pthread_mutex_lock(&w->send_mu);
+        while (w->sending_ && !w->send_cancelled) pthread_cond_wait(&w->send_cv, &w->send_mu);
+        if (w->send_cancelled) { pthread_mutex_unlock(&w->send_mu); return ERROR_WINHTTP_CONNECTION_ERROR; }
         if (w->state.load() != WS_OPEN || w->close_received) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_OPERATION; }
         if (!ws_type_ok(w->send_frag, type)) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_PARAMETER; }
         int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
         size_t flen; char *f = ws_build_frame(op, fin, snap.get(), len, &flen);
         if (!f) { pthread_mutex_unlock(&w->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
         w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
-        bool ok = tt_ws_send_all(w->conn, f, flen);
+        w->sending_ = true;
         pthread_mutex_unlock(&w->send_mu);
+        bool ok = tt_ws_send_all(w->conn, f, flen);
+        ws_send_end(w);
         free(f);
         return ok ? 0 : ERROR_WINHTTP_CONNECTION_ERROR;
     }
@@ -2686,6 +2710,10 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
 {
         wsock *w = h->ws;
         tt_ws_cancel(w->conn);
+        pthread_mutex_lock(&w->send_mu);
+        w->send_cancelled = true;
+        pthread_cond_broadcast(&w->send_cv);
+        pthread_mutex_unlock(&w->send_mu);
         /* closed is set: no call enters any more; those inside see the cancel and leave. Only then are
            the workers counted (bug: a call still inside could make one and post a job that ran after
            the free). */
@@ -3488,9 +3516,11 @@ static WINAPI DWORD tt_WinHttpProtocolSend(void *s, uint64_t flags, void *buf, D
     }
     ws_use use(h.get());
     if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
-    pthread_mutex_lock(&use.w->send_mu);
-    bool ok = tt_ws_send_all(use.w->conn, snap.get(), len);
-    pthread_mutex_unlock(&use.w->send_mu);
+    bool ok = false;
+    if (ws_send_begin(use.w)) {
+        ok = tt_ws_send_all(use.w->conn, snap.get(), len);
+        ws_send_end(use.w);
+    }
     return ok ? 0 : ERROR_WINHTTP(30);
 }
 static WINAPI DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf, DWORD len, DWORD *got)

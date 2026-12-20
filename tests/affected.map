@@ -5778,3 +5778,17 @@ src/spawn.cpp                  ^wave_1361_xproc_section_sd\b
 src/file_map.cpp               ^wave_1361_xproc_section_sd\b
 src/sync.cpp                   ^wave_1361_xproc_section_sd\b
 src/kernel32.cpp               ^wave_1362_bo4_isdebuggerpresent\b
+# wave_1356_hunt1_net_pipe_reg: Hunt-1 Pipe, Winsock, WinHTTP, Registry, Crypto & Services Perf/Locks/Safety
+tests/wave_1356_hunt1_net_pipe_reg.c ^wave_1356_hunt1_net_pipe_reg\b
+src/ws2_32.cpp                 ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
+src/ws2_32_sock.cpp            ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
+src/ws2_32_internal.h          ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
+src/pipe.cpp                   ^(pipe|wave_1349_reg_pipe_net_dshow|wave_1356_hunt1_net_pipe_reg)\b
+src/winhttp.cpp                ^(winhttp|winhttpws|wave_1356_hunt1_net_pipe_reg)\b
+src/http.cpp                   ^(winhttp|winhttpws|wave_1356_hunt1_net_pipe_reg)\b
+src/registry.cpp               ^(registry|wave_1349_reg_pipe_net_dshow|wave_1356_hunt1_net_pipe_reg)\b
+src/services.cpp               ^(services|wave_1356_hunt1_net_pipe_reg)\b
+src/crypto.cpp                 ^(bcrypt|crypt32|wave_1356_hunt1_net_pipe_reg)\b
+src/crypto_cng.inc             ^(bcrypt|wave_1356_hunt1_net_pipe_reg)\b
+src/crypt_keys.cpp             ^(crypt32|wave_1356_hunt1_net_pipe_reg)\b
+src/msxml_http.cpp             ^(msxml|wave_1356_hunt1_net_pipe_reg)\b

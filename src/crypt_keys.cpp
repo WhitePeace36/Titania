@@ -54,8 +54,14 @@ EVP_PKEY *key_of_handle(ULONG_PTR h, DWORD spec)
 static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, DWORD flags, void *para, ULONG_PTR *out, DWORD *spec_out, BOOL *caller_free)
 {
     (void)para;
-    if (out) *out = 0;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof *out)) return fail(E_ACCESS_VIOLATION);
+        *out = 0;
+    }
     if (!c || !out) return fail(E_INVALIDARG_);
+    if (!tt_mem_readable(c, sizeof *c)) return fail(E_ACCESS_VIOLATION);
+    if (spec_out && !tt_mem_writable(spec_out, sizeof *spec_out)) return fail(E_ACCESS_VIOLATION);
+    if (caller_free && !tt_mem_writable(caller_free, sizeof *caller_free)) return fail(E_ACCESS_VIOLATION);
     DWORD ncmode = flags & (ACQ_ALLOW_NCRYPT | ACQ_PREFER_NCRYPT | ACQ_ONLY_NCRYPT);
     getprop_t getprop = api<getprop_t>("crypt32", "CertGetCertificateContextProperty");
     /* a cached key context comes back as is (the certificate owns it) */
@@ -140,6 +146,7 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoEx(ULONG_PTR h, DWORD spec, DWORD 
 {
     (void)oid; (void)flags; (void)aux;
     if (!h || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     EVP_PKEY *k = nullptr;
     if (ncrypt_is_key(h)) k = ncrypt_key_pkey(h);
@@ -179,10 +186,12 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
 {
     (void)extra;
     if (!alg || !len) return fail(E_INVALIDARG_);
+    if (!tt_mem_readable(alg, sizeof *alg) || !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     if (!alg->pszObjId) return fail(NTE_BAD_ALGID_);
+    if (!tt_safe_cstrnlen(alg->pszObjId, 256, nullptr)) return fail(E_ACCESS_VIOLATION);
     if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (n && (!tbs || !tt_mem_readable(tbs, n))) return fail(E_ACCESS_VIOLATION);
     if (!h && is_plain_hash_oid(alg->pszObjId)) {
-        if (n && (!tbs || !tt_mem_readable(tbs, n))) return fail(E_ACCESS_VIOLATION);
         const EVP_MD *md = md_of_oid(alg->pszObjId);
         BYTE hbuf[EVP_MAX_MD_SIZE]; unsigned hl = 0;
         if (!md || EVP_Digest(tbs, n, hbuf, &hl, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
@@ -201,6 +210,7 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
 static WINAPI BOOL tt_CryptSignAndEncodeCertificate(ULONG_PTR h, DWORD spec, DWORD enc, const char *type, const void *info, ALGID *alg, const void *extra, BYTE *out, DWORD *len)
 {
     if (!alg || !len) return fail(E_INVALIDARG_);
+    if (!tt_mem_readable(alg, sizeof *alg) || !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     if ((enc & 0xFFFF) != 1 || !type) return fail(ERROR_FILE_NOT_FOUND);
     uintptr_t id = (uintptr_t)type;
     if (id != 2 && id != 3 && id != 4) return fail(ERROR_FILE_NOT_FOUND);
@@ -223,18 +233,59 @@ static WINAPI BOOL tt_CryptSignAndEncodeCertificate(ULONG_PTR h, DWORD spec, DWO
 /* CertCreateSelfSignCertificate: a v3 certificate for the key of the handle, of the key provider info,
  * or of a new key container (AT_SIGNATURE RSA key) */
 struct SYSTEMTIME_ { WORD y, m, dow, d, h, mi, s, ms; };
-static uint64_t ft_of_st(const SYSTEMTIME_ *st)
+static bool ft_of_st(const SYSTEMTIME_ *st, uint64_t *out)
 {
+    if (!st || st->y < 1601 || st->y > 30827 || st->m < 1 || st->m > 12 ||
+        st->h > 23 || st->mi > 59 || st->s > 59 || st->ms > 999)
+        return false;
+    static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    bool leap = (st->y % 4 == 0 && (st->y % 100 != 0 || st->y % 400 == 0));
+    unsigned maxd = mdays[st->m - 1] + (st->m == 2 && leap ? 1u : 0u);
+    if (st->d < 1 || st->d > maxd) return false;
     int64_t y = st->y, m = st->m;
     y -= m <= 2;
     int64_t era = (y >= 0 ? y : y - 399) / 400;
     unsigned yoe = (unsigned)(y - era * 400), doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + st->d - 1), doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     int64_t days = era * 146097 + (int64_t)doe - 719468 + 134774;
-    return (uint64_t)(days * 86400 + st->h * 3600 + st->mi * 60 + st->s) * 10000000ull + (uint64_t)st->ms * 10000ull;
+    if (days < 0) return false;
+    *out = (uint64_t)(days * 86400 + st->h * 3600 + st->mi * 60 + st->s) * 10000000ull + (uint64_t)st->ms * 10000ull;
+    return true;
 }
 static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, BLOB *subject, DWORD flags, KEY_PROV_INFO *kpi, ALGID *alg, SYSTEMTIME_ *start, SYSTEMTIME_ *end, EXTS *exts)
 {
     if (!subject) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+    if (!tt_mem_readable(subject, sizeof *subject) ||
+        (subject->cbData && (!subject->pbData || !tt_mem_readable(subject->pbData, subject->cbData))))
+        return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    if (kpi) {
+        if (!tt_mem_readable(kpi, sizeof *kpi)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (kpi->pwszContainerName && !tt_safe_cwcsnlen(kpi->pwszContainerName, 32768, nullptr))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (kpi->pwszProvName && !tt_safe_cwcsnlen(kpi->pwszProvName, 32768, nullptr))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    }
+    if (alg) {
+        if (!tt_mem_readable(alg, sizeof *alg)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (alg->pszObjId && !tt_safe_cstrnlen(alg->pszObjId, 256, nullptr))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (alg->Parameters.cbData && (!alg->Parameters.pbData || !tt_mem_readable(alg->Parameters.pbData, alg->Parameters.cbData)))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    }
+    uint64_t nb_ft = 0, na_ft = 0;
+    if (start) {
+        if (!tt_mem_readable(start, sizeof *start)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (!ft_of_st(start, &nb_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+    }
+    if (end) {
+        if (!tt_mem_readable(end, sizeof *end)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (!ft_of_st(end, &na_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+    }
+    if (exts) {
+        if (!tt_mem_readable(exts, sizeof *exts)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (exts->cExtension && (exts->cExtension > 1024u || !exts->rgExtension ||
+            !tt_mem_readable(exts->rgExtension, (size_t)exts->cExtension * sizeof(EXT))))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    }
     bool own_prov = false; DWORD spec = AT_SIGNATURE_DEFAULT;
     std::vector<WCHAR> cont, pname;
     KEY_PROV_INFO made = {};
@@ -305,8 +356,8 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     ci.SignatureAlgorithm = sa;
     ci.Issuer = *subject; ci.Subject = *subject;
     uint64_t now = now_ft();
-    ci.NotBefore = ft_of(start ? ft_of_st(start) : now);
-    ci.NotAfter = ft_of(end ? ft_of_st(end) : ft64(ci.NotBefore) + 365ull * 86400 * 10000000);
+    ci.NotBefore = ft_of(start ? nb_ft : now);
+    ci.NotAfter = ft_of(end ? na_ft : ft64(ci.NotBefore) + 365ull * 86400 * 10000000);
     ci.SubjectPublicKeyInfo = *spki;
     if (exts) { ci.cExtension = exts->cExtension; ci.rgExtension = exts->rgExtension; }
     std::vector<BYTE> tbs;
@@ -340,13 +391,17 @@ static void load_pfx_providers(void)
 }
 bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
 {
-    if (!b || !b->pbData) return false;
+    if (!b || !tt_mem_readable(b, sizeof *b)) return false;
+    BLOB bl;
+    memcpy(&bl, b, sizeof bl);
+    if (!bl.pbData || !bl.cbData || bl.cbData > (64u << 20)) return false;
+    if (!tt_mem_readable(bl.pbData, bl.cbData)) return false;
+    if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return false;
     pthread_once(&pfx_prov_once, load_pfx_providers);
-    const unsigned char *p = b->pbData;
-    PKCS12 *p12 = d2i_PKCS12(NULL, &p, (long)b->cbData);
+    const unsigned char *p = bl.pbData;
+    PKCS12 *p12 = d2i_PKCS12(NULL, &p, (long)bl.cbData);
     if (!p12) return false;
     *out = p12;
-    (void)pw;
     return true;
 }
 /* the password as OpenSSL wants it; NULL and "" both stand for the empty password */
@@ -476,6 +531,8 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
 {
     (void)res;
     if (!out || (flags & ~0x33F7u)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(out, sizeof *out)) return fail(E_ACCESS_VIOLATION);
+    if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return fail(E_ACCESS_VIOLATION);
     if (!store_is(store)) return fail(store ? E_INVALIDARG_ : ERROR_INVALID_PARAMETER);
     std::string u = pw ? w2u(pw) : "";
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);
@@ -545,6 +602,7 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     if (!ok) return fail(err);
     if (!out->pbData) { out->cbData = (DWORD)der.size(); return TRUE; }
     if (out->cbData < der.size()) { out->cbData = (DWORD)der.size(); return fail(0 /* ERROR_SUCCESS on Win11 */); }
+    if (!tt_mem_writable(out->pbData, der.size())) return fail(E_ACCESS_VIOLATION);
     memcpy(out->pbData, der.data(), der.size()); out->cbData = (DWORD)der.size();
     return TRUE;
 }

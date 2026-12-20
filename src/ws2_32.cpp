@@ -591,6 +591,16 @@ void tt_ws2::signal_event(tt_object *ev)
 bool tt_ws2::selected(const tt_sock *s) { return s->ev || s->hwnd; }
 /* s->m held: arming failed, so what waits for readiness would wait for good: it ends with the error.
  * The caller finishes out (in a finishing span) and pout after unlocking. */
+static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiters, uint32_t v)
+{
+    if (v == 0u) {
+        __atomic_store_n(qlen, 0u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(waiters, __ATOMIC_SEQ_CST))
+            tt_futex_wake(qlen, INT32_MAX);
+    } else {
+        __atomic_store_n(qlen, v, __ATOMIC_RELEASE);
+    }
+}
 void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
 {
     DWORD st = errno_status(err);
@@ -598,10 +608,8 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
         for (sock_op *op : *q) out.push_back({ op, st });
         q->clear();
     }
-    __atomic_store_n(&s->rq_len, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->wq_len, 0u, __ATOMIC_RELEASE);
-    tt_futex_wake(&s->rq_len, INT32_MAX);
-    tt_futex_wake(&s->wq_len, INT32_MAX);
+    qlen_store_wake(&s->rq_len, &s->rq_waiters, 0u);
+    qlen_store_wake(&s->wq_len, &s->wq_waiters, 0u);
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1612,7 +1620,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
         if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
             as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
-            __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
+            qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
             pthread_mutex_unlock(&as->m);
             *st = errno_status(err);
             return 1;
@@ -1623,15 +1631,14 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     }
     return 0;
 }
-static void run_queue(tt_sock *s, std::deque<sock_op *> &q, uint32_t *qlen, std::vector<done_op> &out)
+static void run_queue(tt_sock *s, std::deque<sock_op *> &q, uint32_t *qlen, uint32_t *waiters, std::vector<done_op> &out)
 {
     while (!q.empty()) {
         sock_op *op = q.front(); DWORD st = 0;
         int a = attempt(s, op, &st);
         if (a == 0) break;
         q.pop_front();
-        __atomic_store_n(qlen, (uint32_t)q.size(), __ATOMIC_RELEASE);
-        if (q.empty()) tt_futex_wake(qlen, INT32_MAX);
+        qlen_store_wake(qlen, waiters, (uint32_t)q.size());
         if (a == 1) out.push_back({ op, st });
     }
 }
@@ -1680,11 +1687,11 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if ((e & EPOLLERR) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
     bool was_connecting = s->state == ST_CONNECTING;
     bool had_accept_op = (s->state == ST_LISTENING && !s->rq.empty());
-    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, out);
+    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiters, out);
     bool snd_drained = true;
     if ((e & EPOLLOUT) && s->snd_buf) snd_drained = drain_snd_buf_locked(s, fd);
     if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP)))) {
-        run_queue(s, s->wq, &s->wq_len, out);
+        run_queue(s, s->wq, &s->wq_len, &s->wq_waiters, out);
         if (s->snd_shut_pending && !s->snd_buf && s->wq.empty()) {
             s->snd_shut_pending = false;
             shutdown(fd, SHUT_WR);
@@ -2362,6 +2369,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
 {
     WSAOV *ov = op->ov;
     if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    struct ObjRelGuard { tt_object *o = nullptr; ~ObjRelGuard() { if (o) tt_object_release(o); } } old_ls;
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (op->kind == OP_ACCEPT && op->acc && op->acc->u.file.sock) {
@@ -2369,7 +2377,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         pthread_mutex_lock(&as->m);
         bool dead_acc = as->closed;
         if (!dead_acc) {
-            if (as->accept_listener) tt_object_release(as->accept_listener);
+            old_ls.o = as->accept_listener;
             as->accept_listener = op->owner;
             __atomic_add_fetch(&op->owner->refs, 1, __ATOMIC_ACQ_REL);
         }
@@ -2437,8 +2445,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
                 if (*ait == op) {
                     as->rq.erase(ait);
-                    __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
-                    if (as->rq.empty()) tt_futex_wake(&as->rq_len, INT32_MAX);
+                    qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
                     update_interest(as);
                     found = true;
                     if (!fin) { finishing_begin(); fin = true; }
@@ -2461,11 +2468,9 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
-    __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
-    __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
-    if (s->rq.empty()) tt_futex_wake(&s->rq_len, INT32_MAX);
+    qlen_store_wake(&s->rq_len, &s->rq_waiters, (uint32_t)s->rq.size());
+    qlen_store_wake(&s->wq_len, &s->wq_waiters, (uint32_t)s->wq.size());
     if (s->wq.empty()) {
-        tt_futex_wake(&s->wq_len, INT32_MAX);
         if (s->snd_shut_pending && !s->snd_buf && o->u.file.fd >= 0) {
             s->snd_shut_pending = false;
             shutdown(o->u.file.fd, SHUT_WR);
@@ -3224,7 +3229,10 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
                 }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            tt_futex_wait(&r.s->rq_len, cur, &ts);
+            __atomic_add_fetch(&r.s->rq_waiters, 1u, __ATOMIC_SEQ_CST);
+            uint32_t cur2 = __atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST);
+            if (cur2) tt_futex_wait(&r.s->rq_len, cur2, &ts);
+            __atomic_sub_fetch(&r.s->rq_waiters, 1u, __ATOMIC_RELAXED);
         }
     }
     for (;;) {
@@ -3392,7 +3400,10 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 if (rem <= 0) { errno = ETIMEDOUT; return -1; }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            tt_futex_wait(&r.s->wq_len, wcur, &ts);
+            __atomic_add_fetch(&r.s->wq_waiters, 1u, __ATOMIC_SEQ_CST);
+            uint32_t wcur2 = __atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST);
+            if (wcur2) tt_futex_wait(&r.s->wq_len, wcur2, &ts);
+            __atomic_sub_fetch(&r.s->wq_waiters, 1u, __ATOMIC_RELAXED);
         }
     }
     for (;;) {

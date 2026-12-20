@@ -348,10 +348,10 @@ static void sock_teardown(tt_object *o)
     for (sock_op *op : s->notes) c.push_back(op);
     s->rq.clear(); s->wq.clear(); s->notes.clear();
     bool note_armed = s->note_armed; s->note_armed = false;
-    __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
-    tt_futex_wake(&s->rq_len, INT32_MAX);
-    tt_futex_wake(&s->wq_len, INT32_MAX);
+    __atomic_store_n(&s->rq_len, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&s->wq_len, 0u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s->rq_waiters, __ATOMIC_SEQ_CST)) tt_futex_wake(&s->rq_len, INT32_MAX);
+    if (__atomic_load_n(&s->wq_waiters, __ATOMIC_SEQ_CST)) tt_futex_wake(&s->wq_len, INT32_MAX);
     bool fin = false;
     if (!c.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
@@ -411,7 +411,13 @@ static void sock_teardown(tt_object *o)
                 else ++it;
             }
             if (!ac.empty()) {
-                __atomic_store_n(&ls->rq_len, (uint32_t)ls->rq.size(), __ATOMIC_RELEASE);
+                uint32_t nsz = (uint32_t)ls->rq.size();
+                if (nsz == 0u) {
+                    __atomic_store_n(&ls->rq_len, 0u, __ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&ls->rq_waiters, __ATOMIC_SEQ_CST)) tt_futex_wake(&ls->rq_len, INT32_MAX);
+                } else {
+                    __atomic_store_n(&ls->rq_len, nsz, __ATOMIC_RELEASE);
+                }
                 finishing_begin();
                 update_interest(ls);
             }

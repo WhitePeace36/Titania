@@ -130,6 +130,7 @@ struct pipe_dir_q {
     std::vector<int> sync_rd_efds;
     size_t write_bytes = 0;
     uint32_t flush_seq = 0;
+    uint32_t flush_waiters = 0;
     uint32_t broken = 0;   /* 1: peer closed with pending writes, 2: disconnected */
 };
 struct pipe_conn {
@@ -284,7 +285,13 @@ bool lk(int fd, int cmd, short type, int byte)
     struct flock f = {};
     f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
     int r;
-    do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+    if (cmd == F_OFD_SETLKW) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    } else {
+        do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+    }
     return r == 0;
 }
 bool slot_alive(ns *n, int i)
@@ -293,8 +300,10 @@ bool slot_alive(ns *n, int i)
     f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + i; f.l_len = 1;
     return !fcntl(n->fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK;
 }
-void guard(ns *n) { tt_nosuspend_enter(); pthread_mutex_lock(&n->lock); lk(n->fd, F_OFD_SETLKW, F_WRLCK, 0); }
-void unguard(ns *n) { lk(n->fd, F_OFD_SETLK, F_UNLCK, 0); pthread_mutex_unlock(&n->lock); tt_nosuspend_leave(); }
+/* pthread_mutex_lock already enters tt_nosuspend (level 1); nest a second level for the OFD lock so
+ * a suspend during F_OFD_SETLKW uses susp_in=4 (immediate ack, deferred stop) instead of freezing while holding n->lock. */
+void guard(ns *n) { pthread_mutex_lock(&n->lock); tt_nosuspend_enter(); lk(n->fd, F_OFD_SETLKW, F_WRLCK, 0); }
+void unguard(ns *n) { lk(n->fd, F_OFD_SETLK, F_UNLCK, 0); tt_nosuspend_leave(); pthread_mutex_unlock(&n->lock); }
 void bump(ns *n)
 {
     __atomic_add_fetch(&n->pg->seq, 1, __ATOMIC_RELEASE);
@@ -465,6 +474,7 @@ struct tt_pipe {
     uint32_t pend_reads = 0;                          /* atomic: pending overlapped reads on this pipe end */
     uint64_t pend_read_bytes = 0;                     /* atomic: total byte capacity of pending overlapped reads */
     uint32_t read_seq = 0;                            /* atomic/futex: bumped when a pending read progresses or finishes */
+    uint32_t read_waiters = 0;                        /* Dekker-paired waiter count for read_seq futex wakes */
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
@@ -1376,8 +1386,9 @@ void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t rd_gen)
         }
         __atomic_sub_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
     }
-    __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_RELEASE);
-    tt_futex_wake(&p->read_seq, INT32_MAX);
+    __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->read_waiters, __ATOMIC_SEQ_CST))
+        tt_futex_wake(&p->read_seq, INT32_MAX);
 }
 static uint64_t peer_pending_read_bytes(tt_pipe *p)
 {
@@ -1428,7 +1439,12 @@ void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any)
             struct timespec ts = { 0, 50 * 1000000 };   /* 50 ms safety cap; normally wakes in ~10 us */
             if (__atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) == s.seq &&
                 __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
-                tt_futex_wait(&cp->read_seq, s.seq, &ts);
+                __atomic_add_fetch(&cp->read_waiters, 1u, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&cp->read_seq, __ATOMIC_SEQ_CST) == s.seq &&
+                    __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
+                    tt_futex_wait(&cp->read_seq, s.seq, &ts);
+                }
+                __atomic_sub_fetch(&cp->read_waiters, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -1446,8 +1462,9 @@ static uint64_t conn_sock_used(ns_slot *sl, int d)
 }
 static void conn_wake_flush(pipe_dir_q &q)
 {
-    __atomic_add_fetch(&q.flush_seq, 1u, __ATOMIC_RELEASE);
-    tt_futex_wake(&q.flush_seq, INT32_MAX);
+    __atomic_add_fetch(&q.flush_seq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&q.flush_waiters, __ATOMIC_SEQ_CST))
+        tt_futex_wake(&q.flush_seq, INT32_MAX);
     for (int efd : q.sync_rd_efds) {
         if (efd >= 0) { uint64_t one = 1; (void)!write(efd, &one, sizeof one); }
     }
@@ -2756,7 +2773,10 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 if (progressed) continue;
                 if (sio.cancelled()) { wst = ST_CANCELLED; break; }
                 struct timespec ts = { 0, 5000000 };
-                tt_futex_wait(&c->dir[d].flush_seq, fseq, &ts);
+                __atomic_add_fetch(&c->dir[d].flush_waiters, 1u, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&c->dir[d].flush_seq, __ATOMIC_SEQ_CST) == fseq)
+                    tt_futex_wait(&c->dir[d].flush_seq, fseq, &ts);
+                __atomic_sub_fetch(&c->dir[d].flush_waiters, 1u, __ATOMIC_RELAXED);
             }
             if (fell_shared) {
                 flush_pipe_done(done);

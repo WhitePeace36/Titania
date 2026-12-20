@@ -712,6 +712,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                             return S_OK;
                         }
                         __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);   /* we hold another: not the last */
+                        l.unlock();
                         delete j;
                         tt_http_stop(r); delete r;
                         return E_OUTOFMEMORY;

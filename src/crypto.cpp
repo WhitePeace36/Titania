@@ -44,6 +44,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 #include <memory>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <new>
 #include <errno.h>
 
@@ -223,6 +224,35 @@ struct hasher {
     }
 };
 
+struct CryptoRdLock {
+    pthread_rwlock_t *l_;
+    explicit CryptoRdLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_tryrdlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_rdlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~CryptoRdLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
+    CryptoRdLock(const CryptoRdLock &) = delete;
+    CryptoRdLock &operator=(const CryptoRdLock &) = delete;
+};
+struct CryptoWrLock {
+    pthread_rwlock_t *l_;
+    explicit CryptoWrLock(pthread_rwlock_t &l) : l_(&l) {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_trywrlock(l_) != 0, 0)) {
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_wrlock(l_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    ~CryptoWrLock() { pthread_rwlock_unlock(l_); tt_nosuspend_leave(); }
+    CryptoWrLock(const CryptoWrLock &) = delete;
+    CryptoWrLock &operator=(const CryptoWrLock &) = delete;
+};
+
 } // namespace
 
 /* ================================================================== CNG (bcrypt) */
@@ -354,16 +384,25 @@ capi_hash::~capi_hash()
     OPENSSL_cleanse(mac_buf, sizeof mac_buf);
     capi_put(prov);
 }
-/* the live CryptoAPI objects: a handle is validated and retained under capi_live_lock before anything
- * behind it is read, so concurrent Destroy/Release never frees an object under a running call, and
- * external handle counts (handles) are separated from lifetime references (refs). */
-pthread_mutex_t capi_live_lock = PTHREAD_MUTEX_INITIALIZER;
-std::set<const void *> *capi_live;
+/* the live CryptoAPI objects: 64 cache-line-aligned rwlock shards keyed by pointer hash so
+ * concurrent readers never serialize; external handle counts (handles) are separated from lifetime refs. */
+struct alignas(64) CapiShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_set<const void *> *set = nullptr;
+};
+CapiShard capi_shards[64];
+static inline CapiShard &capi_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return capi_shards[h & 63];
+}
 template <class T> T *capi_reg(T *o)
 {
-    tt::ScopedLock l(capi_live_lock);
-    if (!capi_live) capi_live = new std::set<const void *>();
-    capi_live->insert(o);
+    CapiShard &sh = capi_shard(o);
+    CryptoWrLock l(sh.lock);
+    if (!sh.set) sh.set = new std::unordered_set<const void *>();
+    sh.set->insert(o);
     return o;
 }
 template <class T> struct capi_ref {
@@ -380,8 +419,10 @@ template <class T> struct capi_ref {
 };
 template <class T> capi_ref<T> capi_get(ULONG_PTR h, DWORD magic)
 {
-    tt::ScopedLock l(capi_live_lock);
-    if (!h || !capi_live || !capi_live->count((const void *)h)) return capi_ref<T>();
+    if (!h) return capi_ref<T>();
+    CapiShard &sh = capi_shard((const void *)h);
+    CryptoRdLock l(sh.lock);
+    if (!sh.set || !sh.set->count((const void *)h)) return capi_ref<T>();
     T *t = (T *)h;
     if (t->magic != magic) return capi_ref<T>();
     t->refs.fetch_add(1, std::memory_order_relaxed);
@@ -393,20 +434,30 @@ capi_ref<capi_key> as_ckey(ULONG_PTR h) { return capi_get<capi_key>(h, CAPI_KEY_
 BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
 BOOL capi_release_prov(ULONG_PTR hp, DWORD bad_err)
 {
+    if (!hp) return fail(bad_err);
     capi_prov *p = nullptr;
-    std::vector<capi_obj *> dead_hashes;
+    bool dead = false;
     {
-        tt::ScopedLock l(capi_live_lock);
-        if (!hp || !capi_live || !capi_live->count((const void *)hp)) return fail(bad_err);
+        CapiShard &sh = capi_shard((const void *)hp);
+        CryptoWrLock l(sh.lock);
+        if (!sh.set || !sh.set->count((const void *)hp)) return fail(bad_err);
         p = (capi_prov *)hp;
         if (p->magic != CAPI_PROV_MAGIC) return fail(bad_err);
         if (--p->handles <= 0) {
-            capi_live->erase(p);
-            for (auto it = capi_live->begin(); it != capi_live->end(); ) {
+            sh.set->erase(p);
+            dead = true;
+        }
+    }
+    std::vector<capi_obj *> dead_hashes;
+    if (dead) {
+        for (CapiShard &sh : capi_shards) {
+            CryptoWrLock l(sh.lock);
+            if (!sh.set) continue;
+            for (auto it = sh.set->begin(); it != sh.set->end(); ) {
                 const capi_obj *o = (const capi_obj *)*it;
                 if (o->magic == CAPI_HASH_MAGIC && ((const capi_hash *)o)->prov == p) {
                     dead_hashes.push_back((capi_obj *)o);
-                    it = capi_live->erase(it);
+                    it = sh.set->erase(it);
                 } else {
                     ++it;
                 }
@@ -419,28 +470,32 @@ BOOL capi_release_prov(ULONG_PTR hp, DWORD bad_err)
 }
 BOOL capi_destroy_key(ULONG_PTR hk, const uint64_t *req_prov_id)
 {
+    if (!hk) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
     capi_key *k = nullptr;
     {
-        tt::ScopedLock l(capi_live_lock);
-        if (!hk || !capi_live || !capi_live->count((const void *)hk)) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
+        CapiShard &sh = capi_shard((const void *)hk);
+        CryptoWrLock l(sh.lock);
+        if (!sh.set || !sh.set->count((const void *)hk)) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
         k = (capi_key *)hk;
         if (k->magic != CAPI_KEY_MAGIC) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
         if (req_prov_id && k->prov_id != *req_prov_id) return fail(NTE_BAD_KEY);
-        capi_live->erase(k);
+        sh.set->erase(k);
     }
     capi_put(k);
     return TRUE;
 }
 BOOL capi_destroy_hash(ULONG_PTR hh, const uint64_t *req_prov_id)
 {
+    if (!hh) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
     capi_hash *h = nullptr;
     {
-        tt::ScopedLock l(capi_live_lock);
-        if (!hh || !capi_live || !capi_live->count((const void *)hh)) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
+        CapiShard &sh = capi_shard((const void *)hh);
+        CryptoWrLock l(sh.lock);
+        if (!sh.set || !sh.set->count((const void *)hh)) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
         h = (capi_hash *)hh;
         if (h->magic != CAPI_HASH_MAGIC) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
         if (req_prov_id && h->prov_id != *req_prov_id) return fail(NTE_BAD_HASH);
-        capi_live->erase(h);
+        sh.set->erase(h);
     }
     capi_put(h);
     return TRUE;
@@ -507,8 +562,10 @@ static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags)
 {
     if (res) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS);
-    tt::ScopedLock l(capi_live_lock);
-    if (!h || !capi_live || !capi_live->count((const void *)h)) return fail(ERROR_INVALID_PARAMETER);
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
+    CapiShard &sh = capi_shard((const void *)h);
+    CryptoWrLock l(sh.lock);
+    if (!sh.set || !sh.set->count((const void *)h)) return fail(ERROR_INVALID_PARAMETER);
     capi_prov *p = (capi_prov *)h;
     if (p->magic != CAPI_PROV_MAGIC) return fail(ERROR_INVALID_PARAMETER);
     p->handles++;

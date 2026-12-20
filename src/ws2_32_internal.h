@@ -207,6 +207,7 @@ struct alignas(64) tt_sock {
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
+    uint32_t rq_waiters = 0, wq_waiters = 0;   /* Dekker-paired waiter counts for rq_len/wq_len futex wakes */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables

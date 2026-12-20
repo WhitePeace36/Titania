@@ -55,21 +55,32 @@ template <class T> struct pooled {
 /* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values
  * ending in 1) or garbage (bug: BCRYPT_SHA256_ALG_HANDLE and friends crashed every function) */
 bool small_handle(const void *h) { return (uintptr_t)h < 0x10000; }
-pthread_mutex_t cng_handle_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<void *> *cng_handles;
+struct alignas(64) CngShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_set<void *> *set = nullptr;
+};
+CngShard cng_shards[64];
+static inline CngShard &cng_shard(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 6;
+    return cng_shards[h & 63];
+}
 void publish(cng_obj *o, DWORD magic)
 {
-    tt::ScopedLock l(cng_handle_lock);
-    if (!cng_handles) cng_handles = new std::unordered_set<void *>();
+    CngShard &sh = cng_shard(o);
+    CryptoWrLock l(sh.lock);
+    if (!sh.set) sh.set = new std::unordered_set<void *>();
     o->magic.store(magic, std::memory_order_release);
-    cng_handles->insert(o);
+    sh.set->insert(o);
 }
 /* a counted reference to the object behind h if it is a live object of that type */
 template <class T> T *obj_get(void *h, DWORD magic)
 {
     if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
-    tt::ScopedLock l(cng_handle_lock);
-    if (!cng_handles || !cng_handles->count(h)) return nullptr;
+    CngShard &sh = cng_shard(h);
+    CryptoRdLock l(sh.lock);
+    if (!sh.set || !sh.set->count(h)) return nullptr;
     T *o = (T *)h;
     if (o->magic.load(std::memory_order_acquire) != magic) return nullptr;
     if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed);
@@ -83,14 +94,15 @@ template <class T> bool obj_destroy(void *h, DWORD magic)
     if (small_handle(h) || ((uintptr_t)h & 3)) return false;
     T *o;
     {
-        tt::ScopedLock l(cng_handle_lock);
-        if (!cng_handles) return false;
-        auto it = cng_handles->find(h);
-        if (it == cng_handles->end()) return false;
+        CngShard &sh = cng_shard(h);
+        CryptoWrLock l(sh.lock);
+        if (!sh.set) return false;
+        auto it = sh.set->find(h);
+        if (it == sh.set->end()) return false;
         o = (T *)h;
         if (o->immortal || o->magic.load(std::memory_order_acquire) != magic) return false;
         o->magic.store(0, std::memory_order_release);
-        cng_handles->erase(it);
+        sh.set->erase(it);
     }
     obj_put(o);
     return true;

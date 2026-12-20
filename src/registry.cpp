@@ -225,7 +225,7 @@ struct Key {
 };
 
 struct Registry {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     Key machine, users;
     Key *current_user = nullptr;
     Key *default_user = nullptr;
@@ -250,6 +250,7 @@ struct Registry {
         bool wrote = false;              /* this process appended to the log since the last compaction */
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
+        pthread_mutex_t compact_mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t compact_cv = PTHREAD_COND_INITIALIZER;
         std::string pending;             /* records of the current write, appended when it ends */
     } hv[2];
@@ -257,16 +258,51 @@ struct Registry {
 } reg;
 uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
-/* Non-recursive mutex with thread-local ownership flag so tt_reg_key_closed() invoked from ~tt::Ref()
- * while reg.lock is already held on the current thread never self-deadlocks; never held across guest code. */
-static thread_local bool reg_lock_held;
+/* Suspend-safe rwlock wrappers for reg.lock: readers take rdlock concurrently when hive gen[] is
+ * current and upgrade to wrlock only on writes or cross-process log catch-up. */
+static inline void reg_rdlock()
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_tryrdlock(&reg.lock) != 0, 0)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_rdlock(&reg.lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+}
+static inline void reg_wrlock()
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_trywrlock(&reg.lock) != 0, 0)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_wrlock(&reg.lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+}
+static inline void reg_unlock()
+{
+    pthread_rwlock_unlock(&reg.lock);
+    tt_nosuspend_leave();
+}
 struct RegLock {
-    RegLock() { pthread_mutex_lock(&reg.lock); reg_lock_held = true; }
-    ~RegLock() { reg_lock_held = false; pthread_mutex_unlock(&reg.lock); }
+    RegLock() { reg_wrlock(); }
+    ~RegLock() { reg_unlock(); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
 };
-__attribute__((constructor)) static void reg_lock_region(void) { tt_mutex_region(&reg.lock); }
+struct RegRdLock {
+    bool wr = false;
+    RegRdLock() { reg_rdlock(); }
+    ~RegRdLock() { reg_unlock(); }
+    void upgrade()
+    {
+        if (wr) return;
+        reg_unlock();
+        reg_wrlock();
+        wr = true;
+    }
+    RegRdLock(const RegRdLock &) = delete;
+    RegRdLock &operator=(const RegRdLock &) = delete;
+};
 
 uint64_t now_ft() { return tt_now_ft100(); }
 
@@ -344,6 +380,10 @@ struct Watch {
     bool agnostic;                       /* REG_NOTIFY_THREAD_AGNOSTIC */
     NotifyDone done;
 };
+/* Leaf lock for watches (order: reg.lock -> watches_lock) so tt_reg_key_closed from ~tt::Ref()
+ * never needs reg.lock whether invoked under rdlock, wrlock, or unlocked. */
+pthread_mutex_t watches_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t watches_n = 0;
 std::vector<Watch> watches;
 /* bumped by every change of a key's subkeys: an HKCR handle with a missing half looks for it again then */
 uint32_t key_births;
@@ -352,10 +392,8 @@ bool copy_user(void *dst, const void *src, size_t n);
 struct KeyApc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
 WINAPI void key_apc(ULONG_PTR p) { KeyApc a = *(KeyApc *)p; free((void *)p); a.fn(a.ctx, a.io, 0); }
 const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
-void fire(size_t i, NTSTATUS st = NOTIFY_ENUM_DIR)
+void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)
 {
-    Watch w = watches[i];
-    watches.erase(watches.begin() + (long)i);
     if (w.done.io && tt_mem_writable(w.done.io, 2 * sizeof(ULONG_PTR))) {
         tt_ov_store(w.done.io, (DWORD)st, 0);
         tt_ov_wake_if_needed(w.done.io);
@@ -371,6 +409,8 @@ void notify(Key *k, DWORD what)
 {
     __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
     if (what & NOTIFY_NAME) key_births++;
+    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock wl(watches_lock);
     for (size_t i = 0; i < watches.size();) {
         Watch &w = watches[i];
         if (w.cr && (!w.key2 || w.key2->deleted) && w.gen != key_births && !w.key->deleted) {
@@ -382,11 +422,25 @@ void notify(Key *k, DWORD what)
             if (w.key == k || w.key2 == k) hit = true;
             else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key || (w.key2 && a == w.key2);
         }
-        if (hit) fire(i); else i++;
+        if (hit) { Watch fired = w; watches.erase(watches.begin() + (long)i); fire_watch(fired); }
+        else i++;
     }
+    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
 }
 /* a deleted key completes every notification pending on it */
-void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k || watches[i].key2 == k) fire(i); else i++; }
+void notify_deleted(Key *k)
+{
+    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock wl(watches_lock);
+    for (size_t i = 0; i < watches.size();) {
+        if (watches[i].key == k || watches[i].key2 == k) {
+            Watch fired = watches[i];
+            watches.erase(watches.begin() + (long)i);
+            fire_watch(fired);
+        } else i++;
+    }
+    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+}
 
 Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr, bool vol = false, bool live = true, bool mounted = false)
 {
@@ -919,14 +973,32 @@ int lock_fd(int hive)
                                                : open((hive_path(hive) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     return h.lock_fd;
 }
+static inline void flock_retry_ns(int fd, int op)
+{
+    /* reg.lock (wrlock) is already held (tt_nosuspend >= 1): enter a nested nosuspend level so
+     * suspend_handler uses susp_in=4 (immediate ack, deferred stop) instead of freezing while holding reg.lock. */
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    while (flock(fd, op) < 0 && errno == EINTR) {}
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+}
 void hive_lock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (exclusive) while (h.compacting) { reg_lock_held = false; pthread_cond_wait(&h.compact_cv, &reg.lock); reg_lock_held = true; }
+    if (exclusive) {
+        while (h.compacting) {
+            reg_unlock();
+            pthread_mutex_lock(&h.compact_mu);
+            while (h.compacting) pthread_cond_wait(&h.compact_cv, &h.compact_mu);
+            pthread_mutex_unlock(&h.compact_mu);
+            reg_wrlock();
+        }
+    }
     if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
     if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
     int fd = lock_fd(hive);
-    if (fd >= 0) while (flock(fd, exclusive ? LOCK_EX : LOCK_SH) && errno == EINTR) {}
+    if (fd >= 0) flock_retry_ns(fd, exclusive ? LOCK_EX : LOCK_SH);
     if (exclusive) h.ex_depth++; else h.sh_depth++;
 }
 void hive_unlock(int hive, bool exclusive)
@@ -934,7 +1006,7 @@ void hive_unlock(int hive, bool exclusive)
     Registry::Hive &h = reg.hv[hive];
     if (exclusive) h.ex_depth--; else h.sh_depth--;
     if (h.ex_depth || h.sh_depth) {
-        if (!h.ex_depth && exclusive && h.lock_fd >= 0) while (flock(h.lock_fd, LOCK_SH) < 0 && errno == EINTR) {}   /* back to the shared lock held around it */
+        if (!h.ex_depth && exclusive && h.lock_fd >= 0) flock_retry_ns(h.lock_fd, LOCK_SH);   /* back to the shared lock held around it */
         return;
     }
     if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);
@@ -1186,15 +1258,17 @@ void compact(int hive)
     if (ok) {
         /* Drop reg.lock across the blocking write+fsync+rename so concurrent readers never stall;
          * h.compacting serializes any in-process writer while flock(LOCK_EX) holds cross-process exclusion. */
+        pthread_mutex_lock(&h.compact_mu);
         h.compacting = true;
-        reg_lock_held = false;
-        pthread_mutex_unlock(&reg.lock);
+        pthread_mutex_unlock(&h.compact_mu);
+        reg_unlock();
         ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
         if (ok) log_ok = tt_write_file_atomic(lpath.c_str(), body.data(), body.size(), 0644, false);
-        pthread_mutex_lock(&reg.lock);
-        reg_lock_held = true;
+        reg_wrlock();
+        pthread_mutex_lock(&h.compact_mu);
         h.compacting = false;
         pthread_cond_broadcast(&h.compact_cv);
+        pthread_mutex_unlock(&h.compact_mu);
     }
     free(sbuf);
     if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); return; }
@@ -2473,12 +2547,14 @@ void seed_defaults()
     seed_locale(m, tk);
 }
 
+void make_top();
 void ensure_loaded()
 {
     if (__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&reg.loaded, true, __ATOMIC_RELEASE);
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.hive = 1;
+    make_top();
     u16 user_sid_w = utf16(tt_fp::user_sid_string());
     reg.loading = true;
     reg.default_user = walk(&reg.users, u".DEFAULT", true);
@@ -2627,8 +2703,18 @@ bool hkcr_overridden() { return overrides[0] && !overrides[0]->deleted; }
 
 /* resolve an HKEY (predefined or opened) to a node and its view; caller holds reg.lock. An HKCR key
  * resolves to the key it stands for (the user's half if there is one); cr gets both halves. */
-LONG key_err;   /* why key_of found none */
+thread_local LONG key_err;   /* why key_of found none */
 LONG no_key() { return key_err; }
+bool reg_needs_write_refresh()
+{
+    if (!reg.loaded || !reg.gen) return true;
+    for (int i = 0; i < 2; i++) {
+        if (!reg.hv[i].ex_depth && !reg.hv[i].compacting &&
+            __atomic_load_n(&reg.gen[i], __ATOMIC_ACQUIRE) != reg.hv[i].seen_gen)
+            return true;
+    }
+    return false;
+}
 /* "\REGISTRY" itself (NtOpenKey), above the two trees: can be listed and opened from, nothing else (top_ok: a call that does one of these) */
 const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
 Key top_key;
@@ -2679,6 +2765,72 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
     if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
     return k;
+}
+/* Read-only key_of under RegRdLock: stays on rdlock whenever hive gen[] is current and no lazy
+ * handle/cache mutation is needed; transparently upgrades to wrlock otherwise. */
+Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false, DWORD want_access = 0)
+{
+    if (l.wr || reg_needs_write_refresh()) {
+        l.upgrade();
+        return key_of(h, view, cr, top_ok, want_access);
+    }
+    key_err = ERROR_INVALID_HANDLE;
+    HANDLE ph = predefined(h);
+    if (ph == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
+        Key *m = classes_cache[0];
+        if (!m || m->deleted) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
+        Key *u = (classes_cache[1] && !classes_cache[1]->deleted) ? classes_cache[1]
+                                                                  : walk(reg.current_user, u"Software\\Classes", false);
+        if (view) *view = NATIVE_VIEW;
+        if (cr) { cr->on = true; cr->user = u; cr->mach = m; }
+        return u ? u : m;
+    }
+    if (ph == HKEY_CURRENT_CONFIG && !(overrides[5] && !overrides[5]->deleted)) {
+        Key *cc = walk(&reg.machine, u"System\\ControlSet001\\Hardware Profiles\\Current", false);
+        if (!cc) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access); }
+        if (view) *view = NATIVE_VIEW;
+        return cc;
+    }
+    if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
+    bool need_upgrade = false;
+    Key *ret = nullptr;
+    {
+        tt::Ref o = tt::handle(h, TT_OBJ_KEY);
+        if (!o) return nullptr;
+        if (want_access) {
+            DWORD a = tt_handle_access(h);
+            if ((a & KEY_TRACKED) && (a & want_access) != want_access) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
+        }
+        if (o->u.key.pend) {
+            need_upgrade = true;
+        } else {
+            if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
+            Key *k = (Key *)o->u.key.node;
+            if (o->u.key.cr) {
+                Key *m = (Key *)o->u.key.mnode;
+                Key *prim = o->u.key.cr_user ? k : m;
+                if (!prim || prim->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
+                Key *other = o->u.key.cr_user ? m : k;
+                if ((!other || other->deleted) && o->u.key.cr_gen != key_births) {
+                    need_upgrade = true;
+                } else {
+                    if (k && k->deleted) k = nullptr;
+                    if (m && m->deleted) m = nullptr;
+                    if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
+                    ret = k ? k : m;
+                }
+            } else {
+                if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
+                if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
+                ret = k;
+            }
+        }
+    }
+    if (need_upgrade) {
+        l.upgrade();
+        return key_of(h, view, cr, top_ok, want_access);
+    }
+    return ret;
 }
 
 HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
@@ -3278,7 +3430,6 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
         if (pos == to.size()) return ERROR_FILE_NOT_FOUND;
         to = path_of(to.substr(pos)) + u'\\' + rest;
         bufs.link.swap(to);   /* (sub may be in the old one) */
-        if (top_key.children.empty()) make_top();
         *p = &top_key; *sub = bufs.link.c_str();
     }
 }
@@ -3401,10 +3552,11 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) { *out = nullptr; return ERROR_INVALID_PARAMETER; }
-    RegLock l;
+    RegRdLock l;
+    if (create) l.upgrade();
     int pview;
     Cr cr;
-    Key *p = key_of(parent, &pview, &cr, true);
+    Key *p = create ? key_of(parent, &pview, &cr, true) : key_of_ro(l, parent, &pview, &cr, true);
     if (!p) { *out = nullptr; return no_key(); }
     int view = open_view(sam, pview);
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
@@ -3754,12 +3906,14 @@ struct EnumCache {
         std::vector<const T *> items;
         uint64_t stamp = 0;
     };
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     Slot slots[16];
     uint64_t clock = 0;
 
     const T *at(const TrackedMap<T> &a, const TrackedMap<T> *b, size_t idx, size_t *count = nullptr)
     {
         if (b == &a) b = nullptr;
+        tt::ScopedLock ecl(mu);
         uint64_t ida = a.id, idb = b ? b->id : 0, ga = a.gen, gb = b ? b->gen : 0;
         Slot *hit = nullptr, *victim = &slots[0];
         for (auto &s : slots) {
@@ -3828,7 +3982,8 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     if (is_performance(h)) {
         ULONG_PTR ph = (ULONG_PTR)predefined(h);
         if (ph == 0x80000050u || ph == 0x80000060u) {
-            RegLock l;
+            RegRdLock l;
+            if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
             Key *k = nullptr; bool cr_unused = false;
             if (find_key(&reg.machine, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", 0, false, 0, &k, &cr_unused, false) == ERROR_SUCCESS && k) {
                 if (const Value *found = find_value(k, Cr{}, name)) {
@@ -3840,11 +3995,11 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
         }
         return query_performance(name, type, data, len, ansi);
     }
-    RegLock l;
+    RegRdLock l;
     Cr cr;
     /* a failed query of a non-NULL handle: REG_NONE (W) and, without a buffer, size 0 (Win11 26100) */
     auto none = [&](LONG e) { if (!ansi) put_u32(type, 0); if (!data) put_u32(len, 0); return e; };
-    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
+    Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return h ? none(no_key()) : no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
@@ -3914,8 +4069,6 @@ bool type_allowed(DWORD flags, DWORD type)
 
 LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags, DWORD *type, void *data, DWORD *len, bool ansi, bool pad_small = true)
 {
-    HANDLE k = h;
-    HANDLE opened = nullptr;
     /* RRF_SUBKEY_WOW6464KEY / RRF_SUBKEY_WOW6432KEY: the view of sub; both at once is invalid (Windows 10) */
     if (!(flags & 0xFFFFu)) return ERROR_INVALID_PARAMETER;
     DWORD wow = flags & 0x30000;
@@ -3930,55 +4083,199 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         }
         return e;
     };
-    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam | KEY_QUERY); if (r) return zero_fail(r); k = opened; }
-    /* the whole value first: strings get a terminator (stored data may lack one) and expansion */
-    DWORD t = 0, n = 0;
-    LONG r = query_value(k, name, &t, nullptr, &n, ansi);
-    std::vector<uint8_t> v;
-    while (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {   /* (again when it grew in between) */
-        /* HKEY_PERFORMANCE_DATA's MORE_DATA says nothing about the size (bug: endless) */
-        if (r == ERROR_MORE_DATA && n + 2 <= v.size()) n = (DWORD)v.size() * 2;
-        v.resize(n + 2);
-        if ((r = query_value(k, name, &t, v.data(), &n, ansi)) == ERROR_SUCCESS) break;
+    DWORD t = 0;
+    uint8_t sbuf[516];
+    std::vector<uint8_t> hbuf;
+    uint8_t *vptr = sbuf;
+    size_t vlen = 0;
+    bool using_heap = false;
+    LONG r = ERROR_SUCCESS;
+    bool sub_failed = false;
+    bool perf_fallback = false;
+    if (is_performance(h)) {
+        if (sub && *sub) return zero_fail(performance_key(h, ERROR_INVALID_HANDLE));
+        DWORD n = 0;
+        r = query_value(h, name, &t, nullptr, &n, ansi);
+        while (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {
+            if (r == ERROR_MORE_DATA && n + 2 <= hbuf.size()) n = (DWORD)hbuf.size() * 2;
+            hbuf.resize(n + 2);
+            if ((r = query_value(h, name, &t, hbuf.data(), &n, ansi)) == ERROR_SUCCESS) break;
+        }
+        if (r == ERROR_SUCCESS) { hbuf.resize(n); vptr = hbuf.data(); vlen = n; using_heap = true; }
+    } else {
+        bool has_sub = sub && *sub;
+        if (has_sub) {
+            mmdevices_open(sub);
+            pnp_enum_open(h, sub);
+            fonts_open(h, sub);
+        }
+        bool sub_not_found = false;
+        {
+            RegRdLock l;
+            int pview = NATIVE_VIEW;
+            Cr cr;
+            Key *p = key_of_ro(l, h, &pview, &cr, has_sub, has_sub ? 0u : KEY_QUERY);
+            if (!p) {
+                r = no_key();
+                sub_failed = has_sub;
+            } else {
+                Key *target = p;
+                Cr target_cr = cr;
+                if (has_sub) {
+                    if (tt_reg_depth > 0 && tt_reg_app) {
+                        int imp = tt_thread_impersonation_level();
+                        if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
+                            r = imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+                            sub_failed = true;
+                        }
+                    }
+                    const char16_t *s = sub;
+                    if (!r && *s == u'\\') {
+                        if (predefined(h) != HKEY_CLASSES_ROOT) { r = ERROR_BAD_PATHNAME; sub_failed = true; }
+                        else while (*s == u'\\') s++;
+                    }
+                    if (!r && *s) {
+                        int view = open_view(sam, pview);
+                        if (cr.on) {
+                            Key *u = nullptr, *m = nullptr; bool cr_unused = false;
+                            if (cr.user) find_key(cr.user, s, view, false, 0, &u, &cr_unused);
+                            if (cr.mach) find_key(cr.mach, s, view, false, 0, &m, &cr_unused);
+                            if (!u && !m) { r = ERROR_FILE_NOT_FOUND; sub_failed = true; sub_not_found = true; }
+                            else { target = u ? u : m; target_cr = { true, u, m }; }
+                        } else {
+                            bool cr_unused = false;
+                            r = find_key(p, s, view, false, 0, &target, &cr_unused, false);
+                            if (r) {
+                                sub_failed = true;
+                                sub_not_found = (r == ERROR_FILE_NOT_FOUND);
+                            } else if (target->hive == 0) {
+                                LowerBuf lnm(target->name);
+                                if (lnm.sv == u"009" || lnm.sv == u"currentlanguage") {
+                                    int hv = 0; u16 kp;
+                                    if (key_path(target, &hv, &kp) && hv == 0) {
+                                        u16 lp = lower(kp);
+                                        if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                                            lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                                            lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
+                                            lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage")
+                                            perf_fallback = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!r) {
+                        if (LONG e = need_key(target, KEY_QUERY)) { r = e; sub_failed = true; }
+                    }
+                } else {
+                    if (LONG e = need(h, p, KEY_QUERY)) r = e;
+                }
+                if (!r) {
+                    const Value *found = find_value(target, target_cr, name);
+                    if (!found) {
+                        if (!perf_fallback) r = ERROR_FILE_NOT_FOUND;
+                    } else {
+                        perf_fallback = false;
+                        t = found->type;
+                        vlen = found->data.size();
+                        if (vlen <= 512) {
+                            if (vlen) memcpy(sbuf, found->data.data(), vlen);
+                            vptr = sbuf; using_heap = false;
+                        } else {
+                            hbuf.assign(found->data.begin(), found->data.end());
+                            vptr = hbuf.data(); using_heap = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (sub_not_found) {
+            size_t sn = 0;
+            while (sub[sn]) sn++;
+            if (sn && sub[sn - 1] == u'}') tt_redist_key_missing(tt::U8((const WCHAR *)sub).c_str());
+        }
+        if (sub_failed) return zero_fail(r);
+        if (perf_fallback) {
+            DWORD n = 0;
+            HANDLE ph = (HANDLE)(LONG_PTR)(LONG)0x80000050u;
+            r = query_value(ph, name, &t, nullptr, &n, ansi);
+            while (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {
+                if (r == ERROR_MORE_DATA && n + 2 <= hbuf.size()) n = (DWORD)hbuf.size() * 2;
+                hbuf.resize(n + 2);
+                if ((r = query_value(ph, name, &t, hbuf.data(), &n, ansi)) == ERROR_SUCCESS) break;
+            }
+            if (r == ERROR_SUCCESS) { hbuf.resize(n); vptr = hbuf.data(); vlen = n; using_heap = true; }
+        } else if (r == ERROR_SUCCESS && ansi && is_string_type(t)) {
+            size_t wc = vlen / 2;
+            if (!wc) {
+                vlen = 0;
+            } else {
+                int need_a = tt_utf16_to_acp((const WCHAR *)vptr, (int)wc, nullptr, 0);
+                if (need_a <= 512) {
+                    uint8_t tmp_a[516];
+                    if (need_a > 0) tt_utf16_to_acp((const WCHAR *)vptr, (int)wc, (char *)tmp_a, need_a);
+                    if (need_a > 0) memcpy(sbuf, tmp_a, (size_t)need_a);
+                    vptr = sbuf; vlen = (size_t)(need_a > 0 ? need_a : 0); using_heap = false;
+                } else {
+                    std::vector<uint8_t> tmp_a((size_t)need_a);
+                    tt_utf16_to_acp((const WCHAR *)vptr, (int)wc, (char *)tmp_a.data(), need_a);
+                    hbuf.swap(tmp_a);
+                    vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true;
+                }
+            }
+        }
     }
-    if (opened) tt_handle_close(opened);
     /* the value is handed out even when its type is not the one asked for; RRF_ZEROONFAILURE clears the buffer (Windows) */
     auto done = zero_fail;
     /* a missing value reports size 0 when no buffer was given; with one the size stays (Windows) */
     if (r != ERROR_SUCCESS) { if (type) *type = 0; if (len && !data) *len = 0; return done(r); }
     LONG bad = !type_allowed(flags, t) ? ERROR_UNSUPPORTED_TYPE : 0;
     DWORD rt = flags & 0xFFFF;
-    if (t == REG_BINARY && ((rt == 0x18 && n != 4) || (rt == 0x48 && n != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
-    DWORD raw_stored = n;
-    v.resize(n);
+    if (t == REG_BINARY && ((rt == 0x18 && vlen != 4) || (rt == 0x48 && vlen != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
+    DWORD raw_stored = (DWORD)vlen;
+    auto push_zeroes = [&](size_t cnt) {
+        if (!using_heap && vlen + cnt <= sizeof sbuf) {
+            memset(sbuf + vlen, 0, cnt);
+            vlen += cnt;
+        } else {
+            if (!using_heap) { hbuf.assign(sbuf, sbuf + vlen); using_heap = true; }
+            hbuf.insert(hbuf.end(), cnt, 0);
+            vptr = hbuf.data(); vlen = hbuf.size();
+        }
+    };
     if (is_string_type(t)) {
         size_t unit = ansi ? 1 : 2;
-        if (n < unit || v[n - 1] || (unit == 2 && v[n - 2])) v.insert(v.end(), unit, 0);
+        if (vlen < unit || vptr[vlen - 1] || (unit == 2 && vptr[vlen - 2])) push_zeroes(unit);
         /* a REG_MULTI_SZ ends in two terminators: "one\0two\0" comes back with one more (Win11 26100) */
-        size_t m = v.size();
-        if (t == REG_MULTI_SZ && m >= 2 * unit && (v[m - unit - 1] || (unit == 2 && v[m - unit - 2]))) v.insert(v.end(), unit, 0);
+        if (t == REG_MULTI_SZ && vlen >= 2 * unit && (vptr[vlen - unit - 1] || (unit == 2 && vptr[vlen - unit - 2]))) push_zeroes(unit);
     }
     bool was_expand = t == REG_EXPAND_SZ;
-    DWORD raw_need = (DWORD)v.size();
+    DWORD raw_need = (DWORD)vlen;
     if (t == REG_EXPAND_SZ && !(flags & 0x10000000)) {
         /* expand %VAR% (RRF_NOEXPAND not set); RegGetValueA too (bug: it returned the raw string) */
         if (!ansi) {
             DWORD (WINAPI *exp)(LPCWSTR, LPWSTR, DWORD) = (DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
-            DWORD need = exp((LPCWSTR)v.data(), nullptr, 0);
+            DWORD need = exp((LPCWSTR)vptr, nullptr, 0);
             std::vector<WCHAR> tmp(need ? need : 1);
-            need = exp((LPCWSTR)v.data(), tmp.data(), (DWORD)tmp.size());
-            if (need <= tmp.size()) { v.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need)); t = REG_SZ; }
+            need = exp((LPCWSTR)vptr, tmp.data(), (DWORD)tmp.size());
+            if (need <= tmp.size()) {
+                hbuf.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need));
+                vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+            }
         } else {
             DWORD (WINAPI *exp)(LPCSTR, LPSTR, DWORD) = (DWORD (WINAPI *)(LPCSTR, LPSTR, DWORD))tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsA");
-            DWORD need = exp((LPCSTR)v.data(), nullptr, 0);
+            DWORD need = exp((LPCSTR)vptr, nullptr, 0);
             std::vector<char> tmp(need ? need : 1);
-            need = exp((LPCSTR)v.data(), tmp.data(), (DWORD)tmp.size());
-            if (need <= tmp.size()) { v.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need)); t = REG_SZ; }
+            need = exp((LPCSTR)vptr, tmp.data(), (DWORD)tmp.size());
+            if (need <= tmp.size()) {
+                hbuf.assign((uint8_t *)tmp.data(), (uint8_t *)(tmp.data() + need));
+                vptr = hbuf.data(); vlen = hbuf.size(); using_heap = true; t = REG_SZ;
+            }
         }
     }
     if (type) *type = t;
     if (!len) return bad;
-    DWORD need = (DWORD)v.size();
+    DWORD need = (DWORD)vlen;
     DWORD ret_need = need;
     bool expanded = was_expand && !(flags & 0x10000000);
     if (ansi && was_expand) {
@@ -3998,7 +4295,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     /* need (what is copied) can exceed ret_need when a refused type reports the raw size */
     if (data && *len < std::max(ret_need, need)) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
     if (data && !mem_out(data, need)) return ERROR_NOACCESS;
-    if (data && need) memcpy(data, v.data(), need);
+    if (data && need) memcpy(data, vptr, need);
     *len = ret_need;
     return bad ? done(bad) : ERROR_SUCCESS;
 }
@@ -4007,9 +4304,9 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
 {
     if (!nlen) return ERROR_INVALID_PARAMETER;
     if (is_performance(h)) return performance_key(h, ERROR_NO_MORE_ITEMS);
-    RegLock l;
+    RegRdLock l;
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr, true, KEY_ENUM);
+    Key *k = key_of_ro(l, h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     const Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
@@ -4051,9 +4348,9 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
         bool ok = ansi ? copy_user(aname, pa[idx], 7) : copy_user(name, pn[idx], 14);
         return ok && put_u32(nlen, 6) ? ERROR_SUCCESS : ERROR_NOACCESS;
     }
-    RegLock l;
+    RegRdLock l;
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
+    Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
@@ -4780,8 +5077,8 @@ DWORD tt_key_need(HANDLE k, DWORD rights)
 /* NtQueryKey (ntdll.cpp): the key's name, its class, its time and its path below hive 0 HKLM, 1 the user's hive, 2 HKEY_USERS, 3 an application hive, 4 \REGISTRY */
 LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint64_t *time)
 {
-    RegLock l;
-    Key *k = key_of(h, nullptr, nullptr, true, time ? KEY_QUERY : 0u);
+    RegRdLock l;
+    Key *k = key_of_ro(l, h, nullptr, nullptr, true, time ? KEY_QUERY : 0u);
     if (!k) return no_key();
     if (time) { if (LONG e = need(h, k, KEY_QUERY)) return e; *time = k->write_time; }
     *name = k->name; *cls = k->cls;
@@ -4794,8 +5091,8 @@ LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint6
 /* NtQueryKey KeyFlagsInformation (ntdll.cpp): Wow64Flags/UserFlags in *user_flags, KeyFlags returned (REG_FLAG_VOLATILE 1, REG_FLAG_LINK 2) */
 uint32_t tt_reg_key_flags(HANDLE h, uint32_t *user_flags)
 {
-    RegLock l;
-    Key *k = key_of(h, nullptr, nullptr, true, 0u);
+    RegRdLock l;
+    Key *k = key_of_ro(l, h, nullptr, nullptr, true, 0u);
     if (user_flags) *user_flags = k ? k->user_flags : 0u;
     return k ? (k->vol && !k->mounted ? 1u : 0u) | (k->link ? 2u : 0u) : 0u;   /* (a loaded hive is vol only for system.reg) */
 }
@@ -4803,10 +5100,10 @@ uint32_t tt_reg_key_flags(HANDLE h, uint32_t *user_flags)
 LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 {
     TT_REG_CALL;
-    RegLock l;
+    RegRdLock l;
     int view;
     Cr cr;
-    Key *k = key_of(h, &view, &cr, true, KEY_ENUM);
+    Key *k = key_of_ro(l, h, &view, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, index);
@@ -4819,9 +5116,9 @@ void tt_reg_counted_name(u16 *n) { *n = path_of(*n); }
 LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<uint8_t> *data, u16 *stored_name)
 {
     TT_REG_CALL;
-    RegLock l;
+    RegRdLock l;
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
+    Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     u16 path = path_of(name);
@@ -4836,9 +5133,9 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
 LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data)
 {
     TT_REG_CALL;
-    RegLock l;
+    RegRdLock l;
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
+    Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     for (auto &n : names) {
@@ -5269,7 +5566,6 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
         return ERROR_ACCESS_DENIED;
     RegLock l;
     refresh_all();
-    if (top_key.children.empty()) make_top();
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
@@ -5487,9 +5783,9 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
     else {
         extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security_objects.cpp */
         if (sd) sd_len = (DWORD)tt_key_sd(k, 7, &sd_err).size();
-        RegLock l;
+        RegRdLock l;
         Cr cr;
-        Key *key = key_of(k, nullptr, &cr, true, KEY_QUERY); if (!key) return no_key();
+        Key *key = key_of_ro(l, k, nullptr, &cr, true, KEY_QUERY); if (!key) return no_key();
         if (LONG e = need(k, key, KEY_QUERY)) return e;
         name = key->cls;
         time = key->write_time;
@@ -5548,9 +5844,9 @@ static void *registry_watcher(void *)
     uint32_t *w = change_word();
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
-        {
+        if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
             RegLock l;
-            if (!watches.empty()) { refresh(0); refresh(1); }
+            if (__atomic_load_n(&watches_n, __ATOMIC_RELAXED)) { refresh(0); refresh(1); }
         }
         __atomic_add_fetch(w + 1, 1, __ATOMIC_ACQ_REL);   /* writers wake only when someone waits */
         syscall(SYS_futex, w, FUTEX_WAIT, v, NULL, NULL, 0);
@@ -5588,18 +5884,28 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (ev) tt_event_reset(ev.get());
     if (done.io) { const ULONG_PTR pending[2] = { 0x103 /* STATUS_PENDING */, 0 }; copy_user(done.io, pending, sizeof pending); }
     if (thread) thread->reg_watches = 1;
-    watches.push_back({ key, second ? second : cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
-                        cr.on && !second, key_births, o.get(), thread, agnostic, done });
+    {
+        tt::ScopedLock wl(watches_lock);
+        watches.push_back({ key, second ? second : cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
+                            cr.on && !second, key_births, o.get(), thread, agnostic, done });
+        __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+    }
     start_watcher();
     return ERROR_SUCCESS;
 }
 /* object_destroy (sync.cpp): a watched key's last handle closed */
 void tt_reg_key_closed(tt_object *o)
 {
-    bool locked = !reg_lock_held;
-    if (locked) { pthread_mutex_lock(&reg.lock); reg_lock_held = true; }
-    for (size_t i = 0; i < watches.size();) if (watches[i].handle == o) fire(i, NOTIFY_CLEANUP); else i++;
-    if (locked) { reg_lock_held = false; pthread_mutex_unlock(&reg.lock); }
+    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock wl(watches_lock);
+    for (size_t i = 0; i < watches.size();) {
+        if (watches[i].handle == o) {
+            Watch fired = watches[i];
+            watches.erase(watches.begin() + (long)i);
+            fire_watch(fired, NOTIFY_CLEANUP);
+        } else i++;
+    }
+    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
 }
 static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
 {
@@ -5617,7 +5923,8 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
  * agnostic ones stay armed without the ended thread's APC, dropping IO_STATUS_BLOCK only if it lay on its stack */
 void tt_reg_thread_exit(tt_thread *t)
 {
-    RegLock l;
+    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock wl(watches_lock);
     for (size_t i = 0; i < watches.size();)
         if (watches[i].thread == t) {
             watches[i].thread = nullptr;
@@ -5626,10 +5933,13 @@ void tt_reg_thread_exit(tt_thread *t)
                 if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
                 i++;
             } else {
-                watches[i].done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
-                fire(i, NOTIFY_CLEANUP);
+                Watch fired = watches[i];
+                fired.done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
+                watches.erase(watches.begin() + (long)i);
+                fire_watch(fired, NOTIFY_CLEANUP);
             }
         } else i++;
+    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
 }
 /* RegNotifyChangeKeyValue: asynchronous calls signal the event once; synchronous ones block until a
  * change, made by this process or another one */

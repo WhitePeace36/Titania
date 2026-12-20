@@ -1406,7 +1406,9 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     if (b < 0 || !builtins[b].host) return false;
     int fd = open_lock(lower(name) + ".lock");
     if (fd < 0) return false;
-    if (flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB)) { close(fd); return !wait; }   /* (no wait: another process starts it) */
+    int fl;
+    do fl = flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB); while (fl < 0 && errno == EINTR);
+    if (fl) { close(fd); return !wait; }   /* (no wait: another process starts it) */
     if (running()) { close(fd); return true; }
     std::string a;
     for (const std::string &x : args) a += x + '\n';
