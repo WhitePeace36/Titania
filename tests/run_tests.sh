@@ -3002,6 +3002,7 @@ run "wave_1350_core_pass5c_siblings (Wave 1350: Pass-5C signal/stack/fiber/VM/lo
     if [ "$ok" = 1 ]; then echo "WAVE_1350_CORE_PASS5C_SIBLINGS OK"; else echo "o0=$o0"; cat w1350_0_$$.log w1350_1_$$.log 2>/dev/null; fi
     rm -f w1350_0_$$.log w1350_1_$$.log
 '
+run "wave_1352_ui_opengl_reg_p5 (Wave 1352: Hunter #2/#4 + Pass-5A/5B UI/Wayland/Focus/Visibility + OpenGL Regression & Sibling Closure)" "WAVE_1352_UI_OPENGL_REG_P5 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1352_ui_opengl_reg_p5.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

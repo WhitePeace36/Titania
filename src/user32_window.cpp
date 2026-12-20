@@ -905,21 +905,25 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 }
             }
         } else {
-            bool was_active = false;
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-                call_wndproc(w, WM_NCACTIVATE, FALSE, 0);
-                if (!tt_window_get(h) || w->destroyed) return TRUE;
-                call_wndproc(w, WM_ACTIVATE, 0 /* WA_INACTIVE */, 0);
-                if (!tt_window_get(h) || w->destroyed) return TRUE;
-                HWND exp = h;
-                if (__atomic_compare_exchange_n(&active_hwnd, &exp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    was_active = true;
-                    if (w->thread) {
-                        if (struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); tq && tq != &dead_queue) {
-                            HWND texp = h;
-                            __atomic_compare_exchange_n(&tq->active_hwnd, &texp, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                tt_window *next_w = nullptr;
+                if (w->owner) {
+                    tt_window *ow = tt_window_get(w->owner);
+                    if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && ow->thread == w->thread)
+                        next_w = ow;
+                }
+                if (!next_w) {
+                    FOR_WINDOWS(c) {
+                        if (c != w && tt_can_activate_window(c) && c->visible &&
+                            c->thread == w->thread && !tt_imm_is_ime_window(c->hwnd)) {
+                            next_w = c;
+                            break;
                         }
                     }
+                }
+                activate_change(next_w);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+                if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
                     pthread_mutex_lock(&input_state_lock);
                     lock_from_warp = false;
                     pthread_mutex_unlock(&input_state_lock);
@@ -930,30 +934,6 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             if (focus_within(h)) {
                 tt_SetFocus(NULL);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
-            }
-            if (was_active && !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
-                HWND next_act = NULL;
-                if (w->owner) {
-                    tt_window *ow = tt_window_get(w->owner);
-                    if (ow && !ow->destroyed && !ow->destroying && ow->visible && !(ow->style & WS_DISABLED) && ow->thread == w->thread)
-                        next_act = ow->hwnd;
-                }
-                if (!next_act) {
-                    FOR_WINDOWS(c) {
-                        if (c != w && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->destroying &&
-                            c->visible && !c->message_only && !tt_is_child(c) && !(c->style & WS_DISABLED) &&
-                            !(c->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) &&
-                            c->thread == w->thread && !tt_imm_is_ime_window(c->hwnd)) {
-                            next_act = c->hwnd;
-                            break;
-                        }
-                    }
-                }
-                if (next_act) {
-                    typedef HWND (WINAPI *saw_t)(HWND);
-                    if (auto saw = (saw_t)tt_builtin_lookup("user32", "SetActiveWindow")) saw(next_act);
-                    if (!tt_window_get(h) || w->destroyed) return TRUE;
-                }
             }
         }
     }
@@ -1102,7 +1082,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (hooked(WH_CBT_) && (cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */
         || ((w->minimized || w->maximized) && (cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */)))
         && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || w->destroyed)) return w->visible ? 0x18 : FALSE;
-    bool was = w->visible, was_min = w->minimized, was_max = w->maximized;
+    bool hide_no_activate = (from_swp && cmd == -1);
+    if (hide_no_activate) cmd = SW_HIDE;
+    bool was = w->visible && !w->no_redraw, was_min = w->minimized, was_max = w->maximized;
     bool show = cmd != SW_HIDE;
     auto send = [&](UINT msg, WPARAM wp, LPARAM lp) {
         if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, msg, wp, lp);
@@ -1130,6 +1112,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         }
     }
     if (!show && was) overlay_uncover(w);
+    w->no_redraw = false;
     w->visible = show;
     if (!show) w->cfg_maximized = false;
     if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
@@ -1161,8 +1144,13 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
      * Likewise, if a tray/notification ProvideXdgActivationToken just arrived and the app activates an
      * already-visible background window via ShowWindow(SW_SHOW/SW_SHOWNORMAL/SW_RESTORE/SW_SHOWMAXIMIZED),
      * consume the token to raise and focus it. */
-    if (w->wl && !w->minimized && cmd != 4 && cmd != 8 && (was_min || (was && show && tt_wl_has_runtime_token())))
-        tt_wl_activate(w->wl);
+    bool wl_activated = false;
+    if (w->wl && !w->minimized && cmd != 4 && cmd != 8 &&
+        !(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) && !(w->style & WS_DISABLED) &&
+        !w->overlay && !w->wl_popup &&
+        (was_min || (was && show && tt_wl_has_runtime_token()))) {
+        wl_activated = tt_wl_activate(w->wl) != 0;
+    }
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
     /* not a window created or shown minimized: a compositor may focus that one as it maps it */
     w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);
@@ -1315,26 +1303,23 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (show && !was) redraw_tree(w);                                      /* it and its children */
     if (!show && was && (tt_is_child(w))) redraw_parent_area(w, w->rect);   /* what it uncovers */
     bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ &&
-                    cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ && !w->overlay && !w->wl_popup;   /* (those activate the next window) */
+                    cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ &&
+                    !w->overlay && !w->wl_popup && !w->message_only &&
+                    !(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) && !(w->style & WS_DISABLED);   /* (those activate the next window) */
     if (show && !from_swp && !tt_is_child(w) && !w->message_only && (!was || (activate && !w->minimized))) {
         set_zorder(w, (HWND)0 /* HWND_TOP */, false, nullptr);
     }
-    if (!show && was && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+    if (!show && was && !hide_no_activate && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
         tt_window *next_w = nullptr;
         if (w->owner) {
             tt_window *ow = tt_window_get(w->owner);
-            if (ow && ow != w && !__atomic_load_n(&ow->destroyed, __ATOMIC_ACQUIRE) && !ow->destroying &&
-                ow->visible && !ow->minimized && !ow->message_only && !tt_is_child(ow) &&
-                !(ow->style & WS_DISABLED) && !(ow->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */))
+            if (ow && ow != w && tt_can_activate_window(ow) && ow->visible)
                 next_w = ow;
         }
         if (!next_w) {
             tt_window *fallback = nullptr;
             FOR_WINDOWS(c) {
-                if (c != w && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && !c->destroying &&
-                    c->visible && !c->minimized && !c->message_only && !tt_is_child(c) &&
-                    !(c->style & WS_DISABLED) && !(c->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) &&
-                    !tt_imm_is_ime_window(c->hwnd)) {
+                if (c != w && tt_can_activate_window(c) && c->visible && !tt_imm_is_ime_window(c->hwnd)) {
                     if (c->thread == w->thread) { next_w = c; break; }
                     if (!fallback) fallback = c;
                 }
@@ -1346,33 +1331,21 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
     bool want_act = show && !tt_is_child(w) && activate &&
                     (!was || was_min || (!w->minimized && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h));
-    if (want_act && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
-        HWND prev = active_hwnd;
-        if (prev && prev != h) {
-            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
-                if (pw->thread) {
-                    if (struct tt_msgq *pq = __atomic_load_n(&pw->thread->msgq, __ATOMIC_ACQUIRE); pq && pq != &dead_queue)
-                        __atomic_store_n(&pq->active_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
-                }
-                if (!pw->thread || pw->thread == tt_ensure_thread()) {
-                    call_wndproc(pw, WM_NCACTIVATE, FALSE, (LPARAM)h);
-                    if (tt_window_get(prev) && !pw->destroyed) call_wndproc(pw, WM_ACTIVATE, 0, (LPARAM)h);
-                    if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-                }
-            }
-        }
-        set_active(w);
-        if (w->thread) {
-            if (struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); tq && tq != &dead_queue)
-                __atomic_store_n(&tq->active_hwnd, h, __ATOMIC_RELEASE);
-        }
+    if (want_act && was && tt_wl_available() && !wl_activated) {
+        if (w->wl ? !tt_wl_activate(w->wl) : !tt_wl_may_activate()) want_act = false;
+    }
+    if (want_act && !(hooked(WH_CBT_) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
-        call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
-        call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
-        call_wndproc(w, WM_ACTIVATE, w->minimized ? 0x10001 : 1, (LPARAM)prev);   /* HIWORD: fMinimized */
-        /* DefWindowProc's WM_ACTIVATE gave it the focus; a procedure that kept WM_ACTIVATE from it gets it now (unless
-         * the focus is inside already: a dialog's WM_ACTIVATE puts it back on the control its WM_INITDIALOG chose) */
-        if (w == tt_window_get(h) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h && !focus_within(h)) tt_SetFocus(h);
+        if (was_min && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+            send_notify(h, WM_NCACTIVATE, TRUE, 0);
+            if ((w = tt_window_get(h)) && !w->destroyed)
+                send_notify(h, WM_ACTIVATE, 1 /* WA_ACTIVE */, 0);
+            if ((w = tt_window_get(h)) && !w->destroyed && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h && !focus_within(h))
+                tt_SetFocus(h);
+        } else {
+            activate_change(w);
+        }
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     }
     if (show != was) {
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
@@ -1487,6 +1460,9 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     bool was = w->enabled, now = e != FALSE;
     if (was && !now) {
         tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
+        if (!(w = tt_window_get(h)) || w->destroyed) return !was;
+        w->enabled = false;
+        w->style |= WS_DISABLED;
         HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         if (cur_focus) {
             bool inside = (cur_focus == h);
@@ -1494,12 +1470,26 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
             for (tt_window *fw = inside ? nullptr : tt_window_get(cur_focus); fw && tt_is_child(fw) && d < 64; fw = tt_window_get(fw->parent), d++) {
                 if (fw->parent == h) { inside = true; break; }
             }
-            if (inside) tt_SetFocus(nullptr);
+            if (inside) {
+                tt_window *fw = tt_window_get(cur_focus);
+                if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid)) {
+                    tt_SetFocus(nullptr);
+                } else {
+                    HWND expected = cur_focus;
+                    if (__atomic_compare_exchange_n(&focus_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        if (!fw) tt_xembed_take_focus(cur_focus);
+                        if (HWND oe = embed_root(fw)) tt_xembed_focus(oe, NULL, false);
+                        if (fw && !fw->destroyed) send_notify(cur_focus, WM_KILLFOCUS, 0, 0);
+                        tt_imm_focus_changed(fw ? cur_focus : NULL, NULL);
+                    }
+                }
+            }
         }
+    } else {
+        w->enabled = now;
+        if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
     }
     if (!(w = tt_window_get(h))) return !was;
-    w->enabled = now;
-    if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
     if (was != now) {
         tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
         tt_window *w2 = tt_window_get(h);

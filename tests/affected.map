@@ -5747,3 +5747,14 @@ src/wininet.cpp           ^(wininet|wave_1353_heap_web_mailslot_siblings)\b
 src/winhttp.cpp           ^(winhttp|wave_1353_heap_web_mailslot_siblings)\b
 src/http.cpp              ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
 include/http.h            ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
+# wave_1352_ui_opengl_reg_p5: Hunter #2/#4 + Pass-5A/5B UI/Wayland/Focus/Visibility + OpenGL Regression & Sibling Closure
+tests/wave_1352_ui_opengl_reg_p5.c ^wave_1352_ui_opengl_reg_p5\b
+src/opengl.cpp            ^(opengl|wave_1335_track4_pass4_opengl32|wave_1352_ui_opengl_reg_p5)\b
+src/user32_window.cpp     ^(window|winhier|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
+src/user32_geom.cpp       ^(window|winhier|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
+src/user32_input.cpp      ^(cursoricon|window|wave_1352_ui_opengl_reg_p5)\b
+src/user32_events.cpp     ^(window|wave_1352_ui_opengl_reg_p5)\b
+src/user32_misc.cpp       ^(window|user32ext|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
+src/user32_ui_ext.cpp     ^(user32ext|wave_1352_ui_opengl_reg_p5)\b
+src/user32_rawinput.cpp   ^(rawinput|wave_1352_ui_opengl_reg_p5)\b
+include/user.h            ^(window|winhier|cursoricon|user32ext|wave_1352_ui_opengl_reg_p5)\b

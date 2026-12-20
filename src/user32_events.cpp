@@ -12,6 +12,12 @@ void tt_menu_cancel_mode(HWND h);                               /* menu.cpp */
 void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp */
 bool tt_menu_in_mode(void);
 HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child); /* shell_ext.cpp */
+void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
+{
+    for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
+    return w ? w->wl : NULL;
+}
 /* ------------------------------------------------------------------ moving and sizing toplevels
  * Wayland clients cannot place their windows: the compositor moves and resizes them
  * (xdg_toplevel.move/resize) with the serial of the button press that started the drag. Windows'
@@ -354,15 +360,34 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x000B: {   /* WM_SETREDRAW: FALSE clears WS_VISIBLE without hiding (nothing paints), TRUE sets it again */
         tt_window *w = tt_window_get(h);
         if (!w) return 0;
+        bool was_vis = w->visible;
         w->no_redraw = !wp;
-        if (wp) { if (w->visible) w->style |= WS_VISIBLE; pthread_mutex_lock(&upd_lock); upd_changed(w); pthread_mutex_unlock(&upd_lock); }
-        else w->style &= ~WS_VISIBLE;
+        if (wp) {
+            w->visible = true;
+            w->style |= WS_VISIBLE;
+            if (!was_vis) {
+                if (w->wl && !w->wl_parked) {
+                    sync_backend(w);
+                    tt_wlhints_before_show(w);
+                    tt_wl_show(w->wl, true);
+                }
+                if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
+            }
+            pthread_mutex_lock(&upd_lock);
+            upd_changed(w);
+            pthread_mutex_unlock(&upd_lock);
+        } else {
+            w->style &= ~WS_VISIBLE;
+        }
+        embed_sync(w);
         return 0;
     }
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: {
-        /* a child lets its parent decide; caption clicks do not activate here (the frame does) */
+        /* a child lets its parent decide; WS_EX_NOACTIVATE top-levels and caption clicks do not activate */
         if (w && (tt_is_child(w)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
+        tt_window *tw = wp ? tt_window_get((HWND)wp) : w;
+        if (tw && (tw->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */)) return 3 /* MA_NOACTIVATE */;
         return HIWORD_(lp) == WM_LBUTTONDOWN && LOWORD_(lp) == 2 /* HTCAPTION */ ? 3 /* MA_NOACTIVATE */ : 1 /* MA_ACTIVATE */;
     }
     case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
@@ -769,6 +794,17 @@ static void cbt_focus_note(void *h)
 static tt_window *alive(tt_window *w) { return w && !__atomic_load_n(&w->destroyed, __ATOMIC_SEQ_CST) ? w : NULL; }
 static void focus_event(tt_window *w, bool focused)
 {
+    auto set_q_active = [](tt_window *tw, HWND val) {
+        if (!tw || !tw->thread) return;
+        struct tt_msgq *tq = __atomic_load_n(&tw->thread->msgq, __ATOMIC_ACQUIRE);
+        if (tq && tq != &dead_queue) __atomic_store_n(&tq->active_hwnd, val, __ATOMIC_RELEASE);
+    };
+    auto clear_q_active = [](tt_window *tw, HWND expected) {
+        if (!tw || !tw->thread) return;
+        struct tt_msgq *tq = __atomic_load_n(&tw->thread->msgq, __ATOMIC_ACQUIRE);
+        if (tq && tq != &dead_queue)
+            __atomic_compare_exchange_n(&tq->active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    };
     if (focused) {
         if (!alive(w)) return;   /* (the event may have waited behind a low-level hook) */
         if (hooked(WH_CBT_) && active_hwnd != w->hwnd) tt_post_thread_call(w->thread, cbt_focus_note, w->hwnd);
@@ -776,7 +812,12 @@ static void focus_event(tt_window *w, bool focused)
          * compositor activated the window, or it had it when the window was deactivated) */
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
+        HWND prev_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        if (prev_act && prev_act != w->hwnd) {
+            if (tt_window *pw = tt_window_get(prev_act)) clear_q_active(pw, prev_act);
+        }
         set_active(w);
+        set_q_active(w, w->hwnd);
         __atomic_store_n(&focus_hwnd, keep, __ATOMIC_SEQ_CST);   /* before the second look at `destroyed` below */
         tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
@@ -785,6 +826,7 @@ static void focus_event(tt_window *w, bool focused)
         if (!alive(w)) {   /* destroyed meanwhile: destroy_window may have looked before all this was set */
             HWND a = w->hwnd, k = back ? back : keep;
             __atomic_compare_exchange_n(&active_hwnd, &a, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            clear_q_active(w, w->hwnd);
             __atomic_compare_exchange_n(&focus_hwnd, &k, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
             if (!__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED)) tt_wnf_foreground(false);
             return;
@@ -809,24 +851,41 @@ static void focus_event(tt_window *w, bool focused)
         if (held) sync_released(alive(w), tt_window_get(focus_hwnd), false);   /* the thread the keys went to, after them */
         __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
         __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
+        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
+        bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));
+        HWND kill_h = focus_in_w ? cur_f : (alive(w) ? w->hwnd : NULL);
+        tt_window *kill_w = focus_in_w ? fw : alive(w);
+        if (focus_in_w) {
+            HWND exp_f = cur_f;
+            __atomic_compare_exchange_n(&focus_hwnd, &exp_f, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
         if (alive(w)) {
-            queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized ? 0x10000 : 0, 0);   /* HIWORD: fMinimized */
+            if (kill_w && kill_w->thread) queue_post(kill_w->thread, kill_h, WM_KILLFOCUS, 0, 0);
+            queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized ? 0x10000 : 0, 0);   /* HIWORD: fMinimized */
             if (w->minimized) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
             queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        } else if (focus_in_w && kill_w && !kill_w->destroyed && kill_w->thread) {
+            queue_post(kill_w->thread, kill_h, WM_KILLFOCUS, 0, 0);
         }
-        if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == w->hwnd) {
-            __atomic_store_n(&active_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
-            pthread_mutex_lock(&input_state_lock);
-            lock_from_warp = false;
-            set_pointer_locked(false);
-            pointer_mode_cache_invalidate_locked();
-            pthread_mutex_unlock(&input_state_lock);
-            tt_wl_pointer_unlock_nowarp();
-            tt_wnf_foreground(false);
+        clear_q_active(w, w->hwnd);
+        if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == w->hwnd) {
+            HWND exp_a = w->hwnd;
+            if (__atomic_compare_exchange_n(&active_hwnd, &exp_a, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                pthread_mutex_lock(&input_state_lock);
+                lock_from_warp = false;
+                set_pointer_locked(false);
+                pointer_mode_cache_invalidate_locked();
+                pthread_mutex_unlock(&input_state_lock);
+                tt_wl_pointer_unlock_nowarp();
+                tt_wnf_foreground(false);
+            }
         }
-        if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
-        if (HWND gone = tt_xembed_activate(w->hwnd, false)) if (focus_hwnd == gone) focus_hwnd = NULL;
+        if (HWND gone = tt_xembed_activate(w->hwnd, false)) {
+            HWND exp_g = gone;
+            __atomic_compare_exchange_n(&focus_hwnd, &exp_g, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
     }
 }
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */

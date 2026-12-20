@@ -1384,17 +1384,18 @@ bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *vis
  * swapchain on it presents to nothing; a swapchain made after the re-parent goes to the host). */
 void tt_user32::sync_toplevel(tt_window *w)
 {
-    if (!w || w->destroyed || w->in_create || w->overlay || w->wl_popup || w->message_only) return;
-    bool foreign = w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
+    if (!w || w->destroyed || w->in_create || w->overlay || w->wl_popup) return;
+    bool foreign = !w->message_only && w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
     bool embedded = tt_is_child(w) && foreign;
-    if (embedded && w->wl) {
+    bool drop_wl = w->message_only || (w->parent && !foreign) || embedded;
+    if (drop_wl && w->wl) {
         if (tt_vk_window_has_wayland_surface(w->hwnd)) {
-            TT_TRACE("window %p: embedded in another process's window, its surface (a Vulkan surface's) unmapped\n", w->hwnd);
+            TT_TRACE("window %p: reparented off desktop, its surface (a Vulkan surface's) unmapped\n", w->hwnd);
             tt_wl_show(w->wl, false);
             w->wl_parked = true;   /* and stays unmapped across ShowWindow (review 107 R-L4: the black toplevel came back) */
             return;
         }
-        TT_TRACE("window %p: embedded in another process's window, its own surface goes\n", w->hwnd);
+        TT_TRACE("window %p: reparented off desktop, its own surface goes\n", w->hwnd);
         struct tt_wl_window *old_wl = __atomic_exchange_n(&w->wl, (struct tt_wl_window *)NULL, __ATOMIC_ACQ_REL);
         { tt_gl_window_destroyed(w->hwnd, true); }
         tt_wlhints_destroyed(w);
@@ -1405,11 +1406,10 @@ void tt_user32::sync_toplevel(tt_window *w)
         pthread_mutex_lock(&input_state_lock);
         if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
         pthread_mutex_unlock(&input_state_lock);
-    } else if (!embedded && w->wl && w->wl_parked && (!w->parent || foreign)) {   /* a top-level window again: its kept surface maps again
-                                                                                  * (not under a window of its own process: stays parked, R2-L4) */
+    } else if (!drop_wl && w->wl && w->wl_parked) {   /* a top-level window again: its kept surface maps again */
         w->wl_parked = false;
         if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
-    } else if (!embedded && !w->wl && (!w->parent || foreign) && tt_wl_available()) {
+    } else if (!drop_wl && !w->wl && tt_wl_available()) {
         /* review 107 L1: a top-level window again, also with WS_CHILD left set (SetParent(h, NULL): the desktop's
          * child), or a non-child window under another process's window */
         struct tt_wl_window *new_wl = tt_wl_create_toplevel(w);
@@ -1587,15 +1587,12 @@ static void send_parent_notify(tt_window *w, UINT event, POINT spt)
  * WM_ACTIVATE with WA_CLICKACTIVE); the compositor's focus event that follows finds it active */
 static bool mouse_activate(tt_window *top)   /* false: a WH_CBT hook refused it */
 {
-    if (!top || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == top->hwnd) return true;
-    if (hooked(WH_CBT_) && (cbt_refuses_activation(top->hwnd, true) || top->destroyed)) return false;
-    HWND prev = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    tt_window *pw = tt_window_get(prev);
-    set_active(top);
-    if (pw && pw->thread == top->thread) { send_notify(prev, WM_NCACTIVATE, FALSE, 0); send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE, HIWORD fMinimized */, (LPARAM)top->hwnd); }
-    send_notify(top->hwnd, WM_NCACTIVATE, TRUE, 0);
-    send_notify(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
-    tt_wl_activate(top->wl);
+    if (!top || !tt_can_activate_window(top)) return true;
+    HWND th = top->hwnd;
+    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == th) return true;
+    if (hooked(WH_CBT_) && (cbt_refuses_activation(th, true) || top->destroyed)) return false;
+    activate_change(top, true);
+    if (tt_window *t2 = tt_window_get(th); t2 && !t2->destroyed && t2->wl) tt_wl_activate(t2->wl);
     return true;
 }
 /* the last button press of this thread, for double clicks */
@@ -1667,20 +1664,20 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     bool eat = false;
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
-        if (!tt_window_get(w->hwnd)) return false;
-        if (w->hwnd != __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
-            tt_window *top = w;
-            while ((tt_is_child(top)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
-            if ((top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
-                LRESULT ma = 0;
-                if (w->thread == tt_ensure_thread()) ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-                else send_message_ex(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht), 2, 0x0002 /* SMTO_ABORTIFHUNG */, 500, &ma);
-                switch (ma) {
-                case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
-                case 3: break;                                  /* MA_NOACTIVATE */
-                case 2: eat = true; mouse_activate(top); break; /* MA_ACTIVATEANDEAT */
-                default: eat = !mouse_activate(top); break;     /* MA_ACTIVATE, 0 */
-                }
+        if (!(w = tt_window_get(w->hwnd))) return false;
+        tt_window *top = w;
+        for (int d = 0; d < 64 && tt_is_child(top) && tt_window_get(top->parent); d++) top = tt_window_get(top->parent);
+        HWND top_h = top->hwnd;
+        if (top_h != __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) && (top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
+            LRESULT ma = 0;
+            if (w->thread == tt_ensure_thread()) ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+            else send_message_ex(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht), 2, 0x0002 /* SMTO_ABORTIFHUNG */, 500, &ma);
+            top = tt_window_get(top_h);
+            switch (ma) {
+            case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
+            case 3: break;                                  /* MA_NOACTIVATE */
+            case 2: eat = true; mouse_activate(top); break; /* MA_ACTIVATEANDEAT */
+            default: eat = !mouse_activate(top); break;     /* MA_ACTIVATE, 0 */
             }
         }
     }
@@ -1747,20 +1744,16 @@ struct defer_entry { HWND h, after; int x, y, cx, cy; UINT flags; };
 struct defer_set { DWORD magic; std::vector<defer_entry> v; };
 #define ERROR_INVALID_DWP_HANDLE 1405
 static std::vector<defer_set *> dwp_live;                    /* valid HDWPs (win_lock): never dereference a bad one */
-static defer_set *dwp_of(HANDLE d)
+static defer_set *dwp_take_locked(HANDLE d)
 {
-    pthread_mutex_lock(&win_lock);
-    defer_set *r = nullptr;
-    for (defer_set *s : dwp_live) if ((HANDLE)s == d) r = s;
-    pthread_mutex_unlock(&win_lock);
-    return r;
-}
-static void dwp_free(defer_set *s)
-{
-    pthread_mutex_lock(&win_lock);
-    for (size_t i = 0; i < dwp_live.size(); i++) if (dwp_live[i] == s) { dwp_live.erase(dwp_live.begin() + (long)i); break; }
-    pthread_mutex_unlock(&win_lock);
-    delete s;
+    for (size_t i = 0; i < dwp_live.size(); i++) {
+        if ((HANDLE)dwp_live[i] == d) {
+            defer_set *s = dwp_live[i];
+            dwp_live.erase(dwp_live.begin() + (long)i);
+            return s;
+        }
+    }
+    return nullptr;
 }
 static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 {
@@ -1774,30 +1767,45 @@ static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 }
 static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    defer_set *s = dwp_of(d);
-    if (!s) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return NULL; }
-    if (!tt_window_get(h)) {                                    /* Windows frees the whole set on a bad window */
-        dwp_free(s);
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return NULL;
+    defer_set *dead = nullptr;
+    bool found = false, bad_win = false;
+    pthread_mutex_lock(&win_lock);
+    defer_set *s = nullptr;
+    for (defer_set *cur : dwp_live) if ((HANDLE)cur == d) { s = cur; break; }
+    if (s) {
+        found = true;
+        if (!tt_window_get(h)) {                                /* Windows frees the whole set on a bad window */
+            dead = dwp_take_locked(d);
+            bad_win = true;
+        } else {
+            bool updated = false;
+            for (auto &e : s->v) if (e.h == h) {                /* the same window again: the new values win */
+                if (!(flags & 0x0001 /* SWP_NOSIZE */)) { e.cx = cx; e.cy = cy; e.flags &= ~0x0001u; }
+                if (!(flags & 0x0002 /* SWP_NOMOVE */)) { e.x = x; e.y = y; e.flags &= ~0x0002u; }
+                if (!(flags & 0x0004 /* SWP_NOZORDER */)) { e.after = after; e.flags &= ~0x0004u; }
+                e.flags |= flags & ~0x0007u;
+                updated = true;
+                break;
+            }
+            if (!updated) s->v.push_back({ h, after, x, y, cx, cy, flags });
+        }
     }
-    for (auto &e : s->v) if (e.h == h) {                      /* the same window again: the new values win */
-        if (!(flags & 0x0001 /* SWP_NOSIZE */)) { e.cx = cx; e.cy = cy; e.flags &= ~0x0001u; }
-        if (!(flags & 0x0002 /* SWP_NOMOVE */)) { e.x = x; e.y = y; e.flags &= ~0x0002u; }
-        if (!(flags & 0x0004 /* SWP_NOZORDER */)) { e.after = after; e.flags &= ~0x0004u; }
-        e.flags |= flags & ~0x0007u;
-        return d;
-    }
-    s->v.push_back({ h, after, x, y, cx, cy, flags });
+    pthread_mutex_unlock(&win_lock);
+    delete dead;
+    if (!found) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return NULL; }
+    if (bad_win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     return d;
 }
 static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)
 {
-    defer_set *s = dwp_of(d);
+    std::vector<defer_entry> v;
+    pthread_mutex_lock(&win_lock);
+    defer_set *s = dwp_take_locked(d);
+    if (s) v.swap(s->v);
+    pthread_mutex_unlock(&win_lock);
     if (!s) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return FALSE; }
+    delete s;                                                   /* freed first: a window procedure may defer again */
     BOOL ok = TRUE;
-    std::vector<defer_entry> v; v.swap(s->v);
-    dwp_free(s);                                                /* freed first: a window procedure may defer again */
     /* Windows requires all deferred windows in one batch to share the same parent; mixed parents do nothing and return TRUE. */
     if (v.size() > 1) {
         tt_window *first = nullptr;

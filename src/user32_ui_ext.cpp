@@ -81,6 +81,14 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     if (g_shell_lv_hwnd == h) g_shell_lv_hwnd = nullptr;
     if (g_logon_notify_hwnd == h) g_logon_notify_hwnd = nullptr;
 }
+extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
+{
+    if (!tid) return;
+    tt::ScopedLock l(uext_lock);
+    g_sys_thread_flags.erase(tid);
+    g_msg_queue_size.erase(tid);
+    g_touchpad_threads.erase(tid);
+}
 DWORD g_max_touchpad_sensitivity = 0;
 int32_t g_imm_entry_table_init = 0;
 HINSTANCE g_user32_hinst = nullptr;

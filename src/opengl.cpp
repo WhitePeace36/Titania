@@ -91,7 +91,7 @@ enum : DWORD {
 #define EGL_FUNCS(X) X(eglGetProcAddress) X(eglGetPlatformDisplay) X(eglInitialize) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
     X(eglGetConfigAttrib) X(eglCreateContext) X(eglDestroyContext) X(eglMakeCurrent) X(eglCreatePlatformWindowSurface) \
     X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapBuffers) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
-    X(eglSurfaceAttrib)
+    X(eglSurfaceAttrib) X(eglQuerySurface)
 #define X(n) static decltype(&::n) h_##n;
 EGL_FUNCS(X)
 #undef X
@@ -103,7 +103,7 @@ struct pixfmt {
     int color_bits, r_bits, g_bits, b_bits, alpha;
     int r_shift, g_shift, b_shift, a_shift;
     int depth, stencil, samples;
-    bool dbl, bitmap, gdi;
+    bool dbl, bitmap, gdi, has_win_cfg;
     EGLConfig cfg;
     EGLConfig pbuf_cfg;
     EGLConfig sl_cfg;   /* config on pbuf_dpy (surfaceless) for bitmap DCs */
@@ -240,7 +240,7 @@ static void build_formats()
                     if (!sl_cfg && pbuf_dpy != dpy) sl_cfg = find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 8, d[0], d[1], sm);
                     bool can_bmp = (!dbl && sm == 0 && (sl_cfg != nullptr || pbuf_cfg != nullptr));
                     fmts.push_back({ 32, 8, 8, 8, want_al, 16, 8, 0, want_al ? 24 : 0,
-                                     d[0], d[1], sm, dbl != 0, can_bmp, can_bmp, cfg, pbuf_cfg, sl_cfg });
+                                     d[0], d[1], sm, dbl != 0, can_bmp, can_bmp, gl_wayland, cfg, pbuf_cfg, sl_cfg });
                 }
     /* 16-bit X1R5G5B5 single-buffered bitmap-capable pixel formats (backed by an 8-8-8-8 pbuffer). */
     for (auto &d : ds) {
@@ -249,7 +249,7 @@ static void build_formats()
         EGLConfig sl_cfg = (pbuf_dpy == dpy) ? pcfg : find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 8, d[0], d[1], 0);
         if (!sl_cfg && pbuf_dpy != dpy) sl_cfg = find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 0, d[0], d[1], 0);
         if (!pcfg && !sl_cfg) continue;
-        fmts.push_back({ 16, 5, 5, 5, 0, 10, 5, 0, 0, d[0], d[1], 0, false, true, true, pcfg ? pcfg : sl_cfg, pcfg, sl_cfg });
+        fmts.push_back({ 16, 5, 5, 5, 0, 10, 5, 0, 0, d[0], d[1], 0, false, true, true, false, pcfg ? pcfg : sl_cfg, pcfg, sl_cfg });
     }
 }
 
@@ -257,7 +257,7 @@ struct gl_share_group {
     bool has_objects = false;
     uintptr_t next_sync = 1;
     std::unordered_map<uintptr_t, GLsync> syncs;
-    std::unordered_set<GLuint> gen_fbos, gen_rbos;
+    std::unordered_set<GLuint> gen_rbos;
 };
 struct gl_state_snap {
     uint32_t mask = 0;
@@ -281,7 +281,6 @@ struct gl_state_snap {
 struct glctx;
 static __thread glctx *cur_ctx;
 static __thread HDC cur_dc, cur_rdc;
-static __thread GLenum tls_pending_gl_error;
 
 static GLenum (*real_glGetError)(void);
 static void (*real_glGetIntegerv)(GLenum, GLint *);
@@ -316,13 +315,17 @@ static void (*real_glBindRenderbuffer)(GLenum, GLuint);
 static void (*real_glBindRenderbufferEXT)(GLenum, GLuint);
 static void (*real_glGenBuffers)(GLsizei, GLuint *);
 static void (*real_glGenBuffersARB)(GLsizei, GLuint *);
+static void (*real_glCreateBuffers)(GLsizei, GLuint *);
 static void (*real_glBindBuffer)(GLenum, GLuint);
 static void (*real_glBindBufferARB)(GLenum, GLuint);
 static void (*real_glGenTextures)(GLsizei, GLuint *);
 static void (*real_glGenTexturesEXT)(GLsizei, GLuint *);
+static void (*real_glCreateTextures)(GLenum, GLsizei, GLuint *);
 static void (*real_glBindTexture)(GLenum, GLuint);
 static void (*real_glBindTextureEXT)(GLenum, GLuint);
 static void (*real_glGenSamplers)(GLsizei, GLuint *);
+static void (*real_glCreateSamplers)(GLsizei, GLuint *);
+static void (*real_glBindSampler)(GLuint, GLuint);
 static GLuint (*real_glGenLists)(GLsizei);
 static void (*real_glNewList)(GLuint, GLenum);
 static void (*real_glGenProgramsARB)(GLsizei, GLuint *);
@@ -331,9 +334,14 @@ static GLuint (*real_glCreateProgram)(void);
 static GLhandleARB (*real_glCreateProgramObjectARB)(void);
 static GLuint (*real_glCreateShader)(GLenum);
 static GLhandleARB (*real_glCreateShaderObjectARB)(GLenum);
+static GLuint (*real_glCreateShaderProgramv)(GLenum, GLsizei, const GLchar *const *);
 static void (*real_glCreateMemoryObjectsEXT)(GLsizei, GLuint *);
+static void (*real_glGenSemaphoresEXT)(GLsizei, GLuint *);
 static void (*real_glReadBuffer)(GLenum);
 static void (*real_glDrawBuffer)(GLenum);
+static void (*real_glDrawBuffers)(GLsizei, const GLenum *);
+static void (*real_glGetFramebufferParameteriv)(GLenum, GLenum, GLint *);
+static void (*real_glGetNamedFramebufferParameteriv)(GLuint, GLenum, GLint *);
 static GLsync (*real_glFenceSync)(GLenum, GLbitfield);
 static GLboolean (*real_glIsSync)(GLsync);
 static void (*real_glDeleteSync)(GLsync);
@@ -355,6 +363,15 @@ static void gl_bmp_before_readpixels();
 static bool gl_ctx_is_peer();
 static void gl_sync_peer_if_needed();
 static bool gl_ctx_clamp_version(GLenum pname, GLint *p);
+static bool gl_override_state_int(GLenum pname, GLint *out);
+static bool gl_is_wl_single_buf(bool is_read = false);
+static GLint gl_fbo_binding(bool is_read);
+static bool gl_ctx_is_core();
+static void gl_sb_set_draw(GLenum mode);
+static void gl_sb_set_read(GLenum mode);
+static void gl_set_pending_error(GLenum err);
+static GLenum gl_take_pending_error();
+static void gl_present_single_buf();
 static GLsync gl_sync_add(GLsync real_s);
 static GLsync gl_sync_lookup(GLsync guest_s, bool erase);
 
@@ -363,28 +380,57 @@ static GLenum wrap_glGetError(void)
     if (!cur_ctx) return GL_INVALID_OPERATION;
     auto fn = __atomic_load_n(&real_glGetError, __ATOMIC_ACQUIRE);
     GLenum drv = fn ? fn() : GL_NO_ERROR;
-    if (drv != GL_NO_ERROR) {
-        tls_pending_gl_error = GL_NO_ERROR;
-        return drv;
-    }
-    if (tls_pending_gl_error != GL_NO_ERROR) {
-        GLenum e = tls_pending_gl_error;
-        tls_pending_gl_error = GL_NO_ERROR;
-        return e;
-    }
-    return GL_NO_ERROR;
+    if (drv != GL_NO_ERROR) return drv;
+    return gl_take_pending_error();
 }
 static inline bool is_win32_mem_enum(GLenum pname) { return pname == 0x9599 /* GL_DEVICE_LUID_EXT */ || pname == 0x959A /* GL_DEVICE_NODE_MASK_EXT */; }
 static void wrap_glGetIntegerv(GLenum pname, GLint *p)
 {
+    GLint ov = 0;
+    if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
     __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
     if (p && (pname == 0x821B /* GL_MAJOR_VERSION */ || pname == 0x821C /* GL_MINOR_VERSION */))
         gl_ctx_clamp_version(pname, p);
 }
-static void wrap_glGetInteger64v(GLenum pname, int64_t *p) { __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetBooleanv(GLenum pname, GLboolean *p) { __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetFloatv(GLenum pname, GLfloat *p) { __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetDoublev(GLenum pname, GLdouble *p) { __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetInteger64v(GLenum pname, int64_t *p)
+{
+    GLint ov = 0;
+    if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
+    __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+}
+static void wrap_glGetBooleanv(GLenum pname, GLboolean *p)
+{
+    GLint ov = 0;
+    if (p && gl_override_state_int(pname, &ov)) { *p = ov ? GL_TRUE : GL_FALSE; return; }
+    __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+}
+static void wrap_glGetFloatv(GLenum pname, GLfloat *p)
+{
+    GLint ov = 0;
+    if (p && gl_override_state_int(pname, &ov)) { *p = (GLfloat)ov; return; }
+    __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+}
+static void wrap_glGetDoublev(GLenum pname, GLdouble *p)
+{
+    GLint ov = 0;
+    if (p && gl_override_state_int(pname, &ov)) { *p = (GLdouble)ov; return; }
+    __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p);
+}
+static void wrap_glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint *params)
+{
+    __atomic_load_n(&real_glGetFramebufferParameteriv, __ATOMIC_ACQUIRE)(target, pname, params);
+    if (params && *params == GL_TRUE && pname == 0x0C32 /* GL_DOUBLEBUFFER */ &&
+        (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER)) {
+        bool is_read = (target == GL_READ_FRAMEBUFFER);
+        if (gl_is_wl_single_buf(is_read) && gl_fbo_binding(is_read) == 0) *params = GL_FALSE;
+    }
+}
+static void wrap_glGetNamedFramebufferParameteriv(GLuint fb, GLenum pname, GLint *params)
+{
+    __atomic_load_n(&real_glGetNamedFramebufferParameteriv, __ATOMIC_ACQUIRE)(fb, pname, params);
+    if (params && fb == 0 && pname == 0x0C32 /* GL_DOUBLEBUFFER */ && gl_is_wl_single_buf(false))
+        *params = GL_FALSE;
+}
 static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p) { __atomic_load_n(&real_glGetUnsignedBytevEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
 static void wrap_glGetIntegeri_v(GLenum target, GLuint index, GLint *p) { __atomic_load_n(&real_glGetIntegeri_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
 static void wrap_glGetInteger64i_v(GLenum target, GLuint index, int64_t *p) { __atomic_load_n(&real_glGetInteger64i_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
@@ -402,12 +448,18 @@ static bool gl_skip_wl_pbuf_flush();
 static void wrap_glFinish(void)
 {
     if (!gl_skip_wl_pbuf_flush()) __atomic_load_n(&real_glFinish, __ATOMIC_ACQUIRE)();
-    if (cur_ctx) gl_bmp_on_flush();
+    if (cur_ctx) {
+        gl_bmp_on_flush();
+        gl_present_single_buf();
+    }
 }
 static void wrap_glFlush(void)
 {
     if (!gl_skip_wl_pbuf_flush()) __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)();
-    if (cur_ctx) gl_bmp_on_flush();
+    if (cur_ctx) {
+        gl_bmp_on_flush();
+        gl_present_single_buf();
+    }
 }
 static void wrap_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, GLvoid *px)
 {
@@ -419,13 +471,70 @@ static void wrap_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt
 }
 static void wrap_glReadBuffer(GLenum mode)
 {
+    if (gl_is_wl_single_buf(true) && gl_fbo_binding(true) == 0) {
+        if (mode == GL_NONE || mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_LEFT) {
+            gl_sb_set_read(mode);
+            __atomic_load_n(&real_glReadBuffer, __ATOMIC_ACQUIRE)(mode == GL_NONE ? GL_NONE : GL_BACK);
+            return;
+        }
+        if (mode == GL_BACK || mode == GL_BACK_LEFT || mode == GL_BACK_RIGHT || mode == GL_RIGHT ||
+            mode == GL_FRONT_RIGHT || mode == GL_FRONT_AND_BACK) {
+            gl_set_pending_error(GL_INVALID_OPERATION);
+            return;
+        }
+    }
     if (mode == GL_BACK && gl_ctx_is_peer()) mode = GL_FRONT;
     __atomic_load_n(&real_glReadBuffer, __ATOMIC_ACQUIRE)(mode);
 }
 static void wrap_glDrawBuffer(GLenum mode)
 {
+    if (gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0) {
+        if (mode == GL_NONE || mode == GL_FRONT || mode == GL_FRONT_LEFT || mode == GL_LEFT || mode == GL_FRONT_AND_BACK) {
+            gl_sb_set_draw(mode);
+            __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE)(mode == GL_NONE ? GL_NONE : GL_BACK);
+            return;
+        }
+        if (mode == GL_BACK || mode == GL_BACK_LEFT || mode == GL_BACK_RIGHT || mode == GL_RIGHT || mode == GL_FRONT_RIGHT) {
+            gl_set_pending_error(GL_INVALID_OPERATION);
+            return;
+        }
+    }
     if (mode == GL_BACK && gl_ctx_is_peer()) mode = GL_FRONT;
     __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE)(mode);
+}
+static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
+{
+    if (gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0 && n >= 0) {
+        auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+        GLint max_db = 8;
+        if (get_iv) get_iv(GL_MAX_DRAW_BUFFERS, &max_db);
+        if (n > max_db) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+        if (n == 0) {
+            gl_sb_set_draw(GL_NONE);
+            __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(0, bufs);
+            return;
+        }
+        if (!bufs) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+        int front_cnt = 0;
+        for (GLsizei i = 0; i < n; i++) {
+            GLenum b = bufs[i];
+            if (b == GL_NONE) continue;
+            if (b == GL_FRONT_LEFT) { front_cnt++; continue; }
+            if (b == GL_BACK_LEFT || b == GL_FRONT_RIGHT || b == GL_BACK_RIGHT) {
+                gl_set_pending_error(GL_INVALID_OPERATION);
+                return;
+            }
+            gl_set_pending_error(GL_INVALID_ENUM);
+            return;
+        }
+        if (front_cnt > 1) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
+        gl_sb_set_draw(bufs[0] == GL_FRONT_LEFT ? GL_FRONT_LEFT : GL_NONE);
+        std::vector<GLenum> mapped((size_t)n);
+        for (GLsizei i = 0; i < n; i++) mapped[(size_t)i] = (bufs[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : bufs[i];
+        __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, mapped.data());
+        return;
+    }
+    __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, bufs);
 }
 static void wrap_glCreateMemoryObjectsEXT(GLsizei n, GLuint *ids)
 {
@@ -439,8 +548,8 @@ static void wrap_glDeleteFramebuffers(GLsizei n, const GLuint *ids) { gl_erase_f
 static void wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint *ids) { gl_erase_fbos(n, ids); __atomic_load_n(&real_glDeleteFramebuffersEXT, __ATOMIC_ACQUIRE)(n, ids); }
 static void wrap_glBindFramebuffer(GLenum target, GLuint fb)
 {
-    if (fb && cur_ctx && !gl_has_fbo(fb)) { tls_pending_gl_error = GL_INVALID_OPERATION; return; }
-    if (fb) gl_mark_shared_obj();
+    if (fb && cur_ctx && !gl_has_fbo(fb)) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
+    if (fb && !gl_ctx_is_core()) gl_mark_shared_obj();
     __atomic_load_n(&real_glBindFramebuffer, __ATOMIC_ACQUIRE)(target, fb);
 }
 static void wrap_glBindFramebufferEXT(GLenum target, GLuint fb)
@@ -455,7 +564,7 @@ static void wrap_glDeleteRenderbuffers(GLsizei n, const GLuint *ids) { gl_erase_
 static void wrap_glDeleteRenderbuffersEXT(GLsizei n, const GLuint *ids) { gl_erase_rbos(n, ids); __atomic_load_n(&real_glDeleteRenderbuffersEXT, __ATOMIC_ACQUIRE)(n, ids); }
 static void wrap_glBindRenderbuffer(GLenum target, GLuint rb)
 {
-    if (rb && cur_ctx && !gl_has_rbo(rb)) { tls_pending_gl_error = GL_INVALID_OPERATION; return; }
+    if (rb && cur_ctx && !gl_has_rbo(rb)) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
     if (rb) gl_mark_shared_obj();
     __atomic_load_n(&real_glBindRenderbuffer, __ATOMIC_ACQUIRE)(target, rb);
 }
@@ -466,13 +575,17 @@ static void wrap_glBindRenderbufferEXT(GLenum target, GLuint rb)
 }
 static void wrap_glGenBuffers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenBuffers, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
 static void wrap_glGenBuffersARB(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenBuffersARB, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
+static void wrap_glCreateBuffers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glCreateBuffers, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
 static void wrap_glBindBuffer(GLenum t, GLuint id) { if (id) gl_mark_shared_obj(); __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE)(t, id); }
 static void wrap_glBindBufferARB(GLenum t, GLuint id) { if (id) gl_mark_shared_obj(); __atomic_load_n(&real_glBindBufferARB, __ATOMIC_ACQUIRE)(t, id); }
 static void wrap_glGenTextures(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenTextures, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
 static void wrap_glGenTexturesEXT(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenTexturesEXT, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
+static void wrap_glCreateTextures(GLenum t, GLsizei n, GLuint *ids) { __atomic_load_n(&real_glCreateTextures, __ATOMIC_ACQUIRE)(t, n, ids); if (n > 0) gl_mark_shared_obj(); }
 static void wrap_glBindTexture(GLenum t, GLuint id) { if (id) gl_mark_shared_obj(); __atomic_load_n(&real_glBindTexture, __ATOMIC_ACQUIRE)(t, id); }
 static void wrap_glBindTextureEXT(GLenum t, GLuint id) { if (id) gl_mark_shared_obj(); __atomic_load_n(&real_glBindTextureEXT, __ATOMIC_ACQUIRE)(t, id); }
 static void wrap_glGenSamplers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenSamplers, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
+static void wrap_glCreateSamplers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glCreateSamplers, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
+static void wrap_glBindSampler(GLuint unit, GLuint id) { if (id) gl_mark_shared_obj(); __atomic_load_n(&real_glBindSampler, __ATOMIC_ACQUIRE)(unit, id); }
 static GLuint wrap_glGenLists(GLsizei r) { GLuint res = __atomic_load_n(&real_glGenLists, __ATOMIC_ACQUIRE)(r); if (res) gl_mark_shared_obj(); return res; }
 static void wrap_glNewList(GLuint list, GLenum mode) { if (list) gl_mark_shared_obj(); __atomic_load_n(&real_glNewList, __ATOMIC_ACQUIRE)(list, mode); }
 static void wrap_glGenProgramsARB(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenProgramsARB, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
@@ -481,6 +594,8 @@ static GLuint wrap_glCreateProgram(void) { GLuint r = __atomic_load_n(&real_glCr
 static GLhandleARB wrap_glCreateProgramObjectARB(void) { GLhandleARB r = __atomic_load_n(&real_glCreateProgramObjectARB, __ATOMIC_ACQUIRE)(); if (r) gl_mark_shared_obj(); return r; }
 static GLuint wrap_glCreateShader(GLenum t) { GLuint r = __atomic_load_n(&real_glCreateShader, __ATOMIC_ACQUIRE)(t); if (r) gl_mark_shared_obj(); return r; }
 static GLhandleARB wrap_glCreateShaderObjectARB(GLenum t) { GLhandleARB r = __atomic_load_n(&real_glCreateShaderObjectARB, __ATOMIC_ACQUIRE)(t); if (r) gl_mark_shared_obj(); return r; }
+static GLuint wrap_glCreateShaderProgramv(GLenum t, GLsizei n, const GLchar *const *s) { GLuint r = __atomic_load_n(&real_glCreateShaderProgramv, __ATOMIC_ACQUIRE)(t, n, s); if (r) gl_mark_shared_obj(); return r; }
+static void wrap_glGenSemaphoresEXT(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenSemaphoresEXT, __ATOMIC_ACQUIRE)(n, ids); if (n > 0) gl_mark_shared_obj(); }
 static GLsync wrap_glFenceSync(GLenum cond, GLbitfield flags)
 {
     GLsync rs = __atomic_load_n(&real_glFenceSync, __ATOMIC_ACQUIRE)(cond, flags);
@@ -496,7 +611,7 @@ static inline void gl_set_driver_invalid_value()
 {
     /* Trigger GL_INVALID_VALUE in the host GL context's real error queue without modifying state. */
     if (p_glViewport && (void *)p_glViewport != (void *)gl_noop) p_glViewport(0, 0, -1, 0);
-    else if (tls_pending_gl_error == GL_NO_ERROR) tls_pending_gl_error = GL_INVALID_VALUE;
+    else gl_set_pending_error(GL_INVALID_VALUE);
 }
 static void wrap_glDeleteSync(GLsync s)
 {
@@ -537,16 +652,18 @@ static void *wrap_gl_win32_get(const char *name, void *p)
     WRAP_GL(glGetIntegerv) WRAP_GL(glGetInteger64v) WRAP_GL(glGetBooleanv) WRAP_GL(glGetFloatv)
     WRAP_GL(glGetDoublev) WRAP_GL(glGetUnsignedBytevEXT) WRAP_GL(glGetIntegeri_v) WRAP_GL(glGetInteger64i_v)
     WRAP_GL(glGetBooleani_v) WRAP_GL(glGetFloati_v) WRAP_GL(glGetDoublei_v) WRAP_GL(glGetUnsignedBytei_vEXT)
-    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer)
+    WRAP_GL(glClear) WRAP_GL(glFinish) WRAP_GL(glFlush) WRAP_GL(glReadPixels) WRAP_GL(glReadBuffer) WRAP_GL(glDrawBuffer) WRAP_GL(glDrawBuffers)
+    WRAP_GL(glGetFramebufferParameteriv) WRAP_GL(glGetNamedFramebufferParameteriv)
     WRAP_GL(glGenFramebuffers) WRAP_GL(glGenFramebuffersEXT) WRAP_GL(glCreateFramebuffers)
     WRAP_GL(glDeleteFramebuffers) WRAP_GL(glDeleteFramebuffersEXT) WRAP_GL(glBindFramebuffer) WRAP_GL(glBindFramebufferEXT)
     WRAP_GL(glGenRenderbuffers) WRAP_GL(glGenRenderbuffersEXT) WRAP_GL(glCreateRenderbuffers)
     WRAP_GL(glDeleteRenderbuffers) WRAP_GL(glDeleteRenderbuffersEXT) WRAP_GL(glBindRenderbuffer) WRAP_GL(glBindRenderbufferEXT)
-    WRAP_GL(glGenBuffers) WRAP_GL(glGenBuffersARB) WRAP_GL(glBindBuffer) WRAP_GL(glBindBufferARB)
-    WRAP_GL(glGenTextures) WRAP_GL(glGenTexturesEXT) WRAP_GL(glBindTexture) WRAP_GL(glBindTextureEXT)
-    WRAP_GL(glGenSamplers) WRAP_GL(glGenLists) WRAP_GL(glNewList) WRAP_GL(glGenProgramsARB) WRAP_GL(glBindProgramARB)
+    WRAP_GL(glGenBuffers) WRAP_GL(glGenBuffersARB) WRAP_GL(glCreateBuffers) WRAP_GL(glBindBuffer) WRAP_GL(glBindBufferARB)
+    WRAP_GL(glGenTextures) WRAP_GL(glGenTexturesEXT) WRAP_GL(glCreateTextures) WRAP_GL(glBindTexture) WRAP_GL(glBindTextureEXT)
+    WRAP_GL(glGenSamplers) WRAP_GL(glCreateSamplers) WRAP_GL(glBindSampler)
+    WRAP_GL(glGenLists) WRAP_GL(glNewList) WRAP_GL(glGenProgramsARB) WRAP_GL(glBindProgramARB)
     WRAP_GL(glCreateProgram) WRAP_GL(glCreateProgramObjectARB) WRAP_GL(glCreateShader) WRAP_GL(glCreateShaderObjectARB)
-    WRAP_GL(glCreateMemoryObjectsEXT)
+    WRAP_GL(glCreateShaderProgramv) WRAP_GL(glCreateMemoryObjectsEXT) WRAP_GL(glGenSemaphoresEXT)
     WRAP_GL(glFenceSync) WRAP_GL(glIsSync) WRAP_GL(glDeleteSync) WRAP_GL(glClientWaitSync) WRAP_GL(glWaitSync) WRAP_GL(glGetSynciv)
     return p;
 }
@@ -678,6 +795,10 @@ struct glctx {
     pid_t owner;   /* thread it is current on, 0: none */
     int8_t win32_mem_ext = -1;   /* cached GL_EXT_memory_object_win32 check (-1 unchecked, 0 absent, 1 present) */
     uintptr_t dbg_id = 0;
+    GLenum pending_gl_error = GL_NO_ERROR;
+    GLenum sb_draw_buf = GL_FRONT;
+    GLenum sb_read_buf = GL_FRONT;
+    std::unordered_set<GLuint> gen_fbos;   /* Core Profile FBOs are per-context container objects (not shared across wglShareLists) */
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 struct glsurf {   /* never freed: a pending frame callback may still increment frame_seq */
@@ -692,6 +813,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     void *wls = nullptr;
     void *detached_wls = nullptr;
     bool wayland = false;
+    bool swap_preserved = false;
     bool dead = false;
     uint32_t refs = 1;
     uint32_t in_swap = 0;
@@ -803,30 +925,94 @@ static bool gl_skip_wl_pbuf_flush()
     return gl_wayland && cur_ctx && cur_ctx->edpy == dpy && cur_draw && !cur_draw->wayland;
 }
 
+static void gl_set_pending_error(GLenum err)
+{
+    if (cur_ctx && cur_ctx->pending_gl_error == GL_NO_ERROR)
+        cur_ctx->pending_gl_error = err;
+}
+static GLenum gl_take_pending_error()
+{
+    if (!cur_ctx || cur_ctx->pending_gl_error == GL_NO_ERROR) return GL_NO_ERROR;
+    GLenum e = cur_ctx->pending_gl_error;
+    cur_ctx->pending_gl_error = GL_NO_ERROR;
+    return e;
+}
+static bool gl_is_wl_single_buf(bool is_read)
+{
+    glsurf *s = is_read ? cur_read : cur_draw;
+    return cur_ctx && cur_ctx->api == EGL_OPENGL_API && !cur_ctx->is_peer && !cur_ctx->is_bitmap &&
+           s && s->wayland && s->fmt > 0 && (size_t)s->fmt <= fmts.size() && !fmts[s->fmt - 1].dbl;
+}
+static GLint gl_fbo_binding(bool is_read)
+{
+    auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+    GLint fb = 0;
+    if (get_iv) get_iv(is_read ? GL_READ_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    return fb;
+}
+static bool gl_ctx_is_core() { return cur_ctx && (cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API); }
+static void gl_sb_set_draw(GLenum mode) { if (cur_ctx) cur_ctx->sb_draw_buf = mode; }
+static void gl_sb_set_read(GLenum mode) { if (cur_ctx) cur_ctx->sb_read_buf = mode; }
+static bool gl_ctx_is_es2()
+{
+    if (!cur_ctx || cur_ctx->api != EGL_OPENGL_ES_API) return false;
+    for (size_t i = 0; i + 1 < cur_ctx->attrs.size() && cur_ctx->attrs[i] != EGL_NONE; i += 2)
+        if (cur_ctx->attrs[i] == EGL_CONTEXT_MAJOR_VERSION) return cur_ctx->attrs[i + 1] < 3;
+    return true;
+}
+static bool gl_override_state_int(GLenum pname, GLint *out)
+{
+    if (!cur_ctx || cur_ctx->api != EGL_OPENGL_API) return false;
+    if (pname == 0x0C32 /* GL_DOUBLEBUFFER */) {
+        int fmt = cur_draw ? cur_draw->fmt : (cur_ctx->is_bitmap ? cur_ctx->fmt : 0);
+        if (fmt <= 0 || (size_t)fmt > fmts.size()) return false;
+        *out = fmts[fmt - 1].dbl ? 1 : 0;
+        return true;
+    }
+    if ((pname == GL_DRAW_BUFFER || pname == 0x8825 /* GL_DRAW_BUFFER0 */) &&
+        gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0) {
+        *out = (GLint)cur_ctx->sb_draw_buf;
+        return true;
+    }
+    if (pname >= 0x8826 /* GL_DRAW_BUFFER1 */ && pname <= 0x8834 /* GL_DRAW_BUFFER15 */ &&
+        gl_is_wl_single_buf(false) && gl_fbo_binding(false) == 0) {
+        auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+        GLint v = GL_NONE;
+        if (get_iv) get_iv(pname, &v);
+        *out = (v == GL_BACK || v == GL_BACK_LEFT) ? GL_FRONT_LEFT : v;
+        return true;
+    }
+    if (pname == GL_READ_BUFFER && gl_is_wl_single_buf(true) && gl_fbo_binding(true) == 0) {
+        *out = (GLint)cur_ctx->sb_read_buf;
+        return true;
+    }
+    return false;
+}
 static void gl_mark_shared_obj()
 {
     if (cur_ctx && cur_ctx->group) __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
 }
 static void gl_record_fbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
+    if (!cur_ctx || n <= 0 || !ids) return;
     pthread_mutex_lock(&gl_lock);
-    __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
-    for (GLsizei i = 0; i < n; i++) if (ids[i]) cur_ctx->group->gen_fbos.insert(ids[i]);
+    if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API && cur_ctx->group)
+        __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
+    for (GLsizei i = 0; i < n; i++) if (ids[i]) cur_ctx->gen_fbos.insert(ids[i]);
     pthread_mutex_unlock(&gl_lock);
 }
 static void gl_erase_fbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || !cur_ctx->group || n <= 0 || !ids) return;
+    if (!cur_ctx || n <= 0 || !ids) return;
     pthread_mutex_lock(&gl_lock);
-    for (GLsizei i = 0; i < n; i++) cur_ctx->group->gen_fbos.erase(ids[i]);
+    for (GLsizei i = 0; i < n; i++) cur_ctx->gen_fbos.erase(ids[i]);
     pthread_mutex_unlock(&gl_lock);
 }
 static bool gl_has_fbo(GLuint id)
 {
-    if (!cur_ctx || !cur_ctx->group) return false;
+    if (!cur_ctx) return false;
     pthread_mutex_lock(&gl_lock);
-    bool has = cur_ctx->group->gen_fbos.count(id) != 0;
+    bool has = cur_ctx->gen_fbos.count(id) != 0;
     pthread_mutex_unlock(&gl_lock);
     return has;
 }
@@ -881,20 +1067,134 @@ static GLsync gl_sync_lookup(GLsync guest_s, bool erase)
     return rs;
 }
 
-/* Upload a GL RGBA8 buffer (bottom-up, w x h) into the current default framebuffer using glDrawPixels. */
-static void gl_upload_rgba_buffer(int w, int h, const uint8_t *rgba)
+/* Core-safe RGBA8 upload via temporary texture + FBO + glBlitFramebuffer (no compat APIs or raster pos). */
+static void gl_upload_rgba_buffer_core(int w, int h, const uint8_t *rgba)
 {
-    if (w <= 0 || h <= 0 || !rgba || !p_glDrawPixels || !p_glWindowPos2i || !p_glPixelStorei) return;
+    if (!cur_ctx || cur_ctx->api == EGL_OPENGL_ES_API) return;
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     auto get_bv = __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE);
-    GLint ua = 4, url = 0, usp = 0, usr = 0, db = GL_FRONT;
+    auto bind_fb = __atomic_load_n(&real_glBindFramebuffer, __ATOMIC_ACQUIRE);
+    auto gen_fb = __atomic_load_n(&real_glGenFramebuffers, __ATOMIC_ACQUIRE);
+    auto del_fb = __atomic_load_n(&real_glDeleteFramebuffers, __ATOMIC_ACQUIRE);
+    auto bind_buf = __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE);
+    auto draw_buf = __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE);
+    auto gen_tex = __atomic_load_n(&real_glGenTextures, __ATOMIC_ACQUIRE);
+    auto bind_tex = __atomic_load_n(&real_glBindTexture, __ATOMIC_ACQUIRE);
+    if (!get_iv || !bind_fb || !gen_fb || !del_fb || !gen_tex || !bind_tex || !p_glPixelStorei ||
+        !p_glTexImage2D || (void *)p_glTexImage2D == (void *)gl_noop ||
+        !p_glFramebufferTexture2D || (void *)p_glFramebufferTexture2D == (void *)gl_noop ||
+        !p_glBlitFramebuffer || (void *)p_glBlitFramebuffer == (void *)gl_noop ||
+        !p_glDeleteTextures || (void *)p_glDeleteTextures == (void *)gl_noop)
+        return;
+
+    GLint read_fbo = 0, draw_fbo = 0, unpack_pbo = 0, tex2d = 0, prev_db = -1;
+    GLint ua = 4, url = 0, usp = 0, usr = 0, uswap = 0, ulsb = 0;
+    GLboolean cm[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+    get_iv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    get_iv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    get_iv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_pbo);
+    get_iv(GL_TEXTURE_BINDING_2D, &tex2d);
+    get_iv(GL_UNPACK_ALIGNMENT, &ua);
+    get_iv(GL_UNPACK_ROW_LENGTH, &url);
+    get_iv(GL_UNPACK_SKIP_PIXELS, &usp);
+    get_iv(GL_UNPACK_SKIP_ROWS, &usr);
+    get_iv(GL_UNPACK_SWAP_BYTES, &uswap);
+    get_iv(GL_UNPACK_LSB_FIRST, &ulsb);
+    if (get_bv) get_bv(GL_COLOR_WRITEMASK, cm);
+    bool en_sc = p_glIsEnabled(GL_SCISSOR_TEST) != 0;
+    bool en_di = p_glIsEnabled(GL_DITHER) != 0;
+    bool en_srgb = p_glIsEnabled(0x8DB9 /* GL_FRAMEBUFFER_SRGB */) != 0;
+
+    if (draw_fbo) bind_fb(GL_DRAW_FRAMEBUFFER, 0);
+    GLenum want_db = 0;
+    if (draw_buf) {
+        get_iv(GL_DRAW_BUFFER, &prev_db);
+        GLboolean drv_dbl = GL_FALSE;
+        if (get_bv) get_bv(GL_DOUBLEBUFFER, &drv_dbl);
+        want_db = drv_dbl ? GL_BACK : GL_FRONT;
+        if ((GLenum)prev_db != want_db) draw_buf(want_db);
+    }
+    if (unpack_pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
+    p_glDisable(GL_SCISSOR_TEST);
+    p_glDisable(GL_DITHER);
+    if (en_srgb) p_glDisable(0x8DB9);
+    p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
+    p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
+
+    GLuint tex = 0, fbo = 0;
+    gen_tex(1, &tex);
+    gen_fb(1, &fbo);
+    if (tex && fbo) {
+        bind_tex(GL_TEXTURE_2D, tex);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        bind_fb(GL_READ_FRAMEBUFFER, fbo);
+        p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        p_glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    bind_fb(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+    if (fbo) del_fb(1, &fbo);
+    bind_tex(GL_TEXTURE_2D, (GLuint)tex2d);
+    if (tex) p_glDeleteTextures(1, &tex);
+
+    p_glPixelStorei(GL_UNPACK_ALIGNMENT, ua);
+    p_glPixelStorei(GL_UNPACK_ROW_LENGTH, url);
+    p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, usp);
+    p_glPixelStorei(GL_UNPACK_SKIP_ROWS, usr);
+    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, uswap);
+    p_glPixelStorei(GL_UNPACK_LSB_FIRST, ulsb);
+    if (unpack_pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack_pbo);
+    p_glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    if (en_sc) p_glEnable(GL_SCISSOR_TEST);
+    if (en_di) p_glEnable(GL_DITHER);
+    if (en_srgb) p_glEnable(0x8DB9);
+    if (draw_buf && want_db && prev_db >= 0 && (GLenum)prev_db != want_db) draw_buf((GLenum)prev_db);
+    if (draw_fbo) bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
+}
+
+/* Upload a GL RGBA8 buffer (bottom-up, w x h) into the current default framebuffer. */
+static void gl_upload_rgba_buffer(int w, int h, const uint8_t *rgba)
+{
+    if (!cur_ctx || w <= 0 || h <= 0 || !rgba) return;
+    if (cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API) {
+        gl_upload_rgba_buffer_core(w, h, rgba);
+        return;
+    }
+    if (!p_glDrawPixels || !p_glWindowPos2i || !p_glPixelStorei) return;
+    auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+    auto get_bv = __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE);
+    auto get_fv = __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE);
+    auto bind_fb = __atomic_load_n(&real_glBindFramebuffer, __ATOMIC_ACQUIRE);
+    auto bind_buf = __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE);
+    auto draw_buf = __atomic_load_n(&real_glDrawBuffer, __ATOMIC_ACQUIRE);
+    GLint draw_fbo = 0, unpack_pbo = 0, cur_prog = 0, prev_db = -1;
+    GLint ua = 4, url = 0, usp = 0, usr = 0, uswap = 0, ulsb = 0;
     GLboolean cm[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
     if (get_iv) {
+        get_iv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+        get_iv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_pbo);
+        get_iv(GL_CURRENT_PROGRAM, &cur_prog);
         get_iv(GL_UNPACK_ALIGNMENT, &ua); get_iv(GL_UNPACK_ROW_LENGTH, &url);
         get_iv(GL_UNPACK_SKIP_PIXELS, &usp); get_iv(GL_UNPACK_SKIP_ROWS, &usr);
-        get_iv(GL_DRAW_BUFFER, &db);
+        get_iv(GL_UNPACK_SWAP_BYTES, &uswap); get_iv(GL_UNPACK_LSB_FIRST, &ulsb);
     }
     if (get_bv) get_bv(GL_COLOR_WRITEMASK, cm);
+    if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, 0);
+    GLenum want_db = 0;
+    if (get_iv && draw_buf) {
+        get_iv(GL_DRAW_BUFFER, &prev_db);
+        GLboolean drv_dbl = GL_FALSE;
+        if (get_bv) get_bv(GL_DOUBLEBUFFER, &drv_dbl);
+        want_db = drv_dbl ? GL_BACK : GL_FRONT;
+        if ((GLenum)prev_db != want_db) draw_buf(want_db);
+    }
+    if (unpack_pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
+    bool unbind_prog = cur_prog != 0 && p_glUseProgram && (void *)p_glUseProgram != (void *)gl_noop;
+    if (unbind_prog) p_glUseProgram(0);
     bool en_dt = p_glIsEnabled(GL_DEPTH_TEST), en_st = p_glIsEnabled(GL_STENCIL_TEST);
     bool en_sc = p_glIsEnabled(GL_SCISSOR_TEST), en_bl = p_glIsEnabled(GL_BLEND);
     bool en_at = p_glIsEnabled(GL_ALPHA_TEST), en_fg = p_glIsEnabled(GL_FOG), en_di = p_glIsEnabled(GL_DITHER);
@@ -903,15 +1203,29 @@ static void gl_upload_rgba_buffer(int w, int h, const uint8_t *rgba)
     p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4); p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0); p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0); p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
+    /* Preserve GL_CURRENT_RASTER_POSITION (+ validity) across glWindowPos2i. */
+    GLint attr_depth = 0, attr_max = 0;
+    if (get_iv) { get_iv(GL_ATTRIB_STACK_DEPTH, &attr_depth); get_iv(GL_MAX_ATTRIB_STACK_DEPTH, &attr_max); }
+    bool pushed_cur = (attr_max > 0 && attr_depth < attr_max && p_glPushAttrib && p_glPopAttrib);
+    GLfloat saved_rpos[4] = { 0, 0, 0, 1 };
+    if (pushed_cur) p_glPushAttrib(GL_CURRENT_BIT);
+    else if (get_fv) get_fv(GL_CURRENT_RASTER_POSITION, saved_rpos);
     p_glWindowPos2i(0, 0);
     p_glDrawPixels(w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (pushed_cur) p_glPopAttrib();
+    else if (p_glWindowPos3f && (void *)p_glWindowPos3f != (void *)gl_noop) p_glWindowPos3f(saved_rpos[0], saved_rpos[1], saved_rpos[2]);
     p_glPixelStorei(GL_UNPACK_ALIGNMENT, ua); p_glPixelStorei(GL_UNPACK_ROW_LENGTH, url);
     p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, usp); p_glPixelStorei(GL_UNPACK_SKIP_ROWS, usr);
+    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, uswap); p_glPixelStorei(GL_UNPACK_LSB_FIRST, ulsb);
+    if (unpack_pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, (GLuint)unpack_pbo);
+    if (unbind_prog) p_glUseProgram((GLuint)cur_prog);
     p_glColorMask(cm[0], cm[1], cm[2], cm[3]);
     if (en_dt) p_glEnable(GL_DEPTH_TEST); if (en_st) p_glEnable(GL_STENCIL_TEST);
     if (en_sc) p_glEnable(GL_SCISSOR_TEST); if (en_bl) p_glEnable(GL_BLEND);
     if (en_at) p_glEnable(GL_ALPHA_TEST); if (en_fg) p_glEnable(GL_FOG); if (en_di) p_glEnable(GL_DITHER);
-    (void)db;
+    if (draw_buf && want_db && prev_db >= 0 && (GLenum)prev_db != want_db) draw_buf((GLenum)prev_db);
+    if (draw_fbo && bind_fb) bind_fb(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
 }
 struct gl_rgba_buf {
     uint8_t *p = nullptr;
@@ -989,26 +1303,14 @@ static void gl_bmp_upload_if_needed(bool force_if_kmt)
     cur_ctx->synced_bmp = cur_hbmp;
     cur_ctx->bmp_dirty = false;
 }
+static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out);
 static void gl_bmp_on_flush()
 {
     if (!cur_ctx || !cur_ctx->is_bitmap || !cur_dc) return;
     int bw = cur_ctx->bmp_w, bh = cur_ctx->bmp_h;
     if (bw <= 0 || bh <= 0) return;
-    auto rp = __atomic_load_n(&real_glReadPixels, __ATOMIC_ACQUIRE);
-    auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
-    if (!rp || !p_glPixelStorei) return;
     gl_rgba_buf rgba;
-    if (!rgba.alloc(bw, bh, false)) return;
-    GLint pa = 4, prl = 0, psp = 0, psr = 0;
-    if (get_iv) {
-        get_iv(GL_PACK_ALIGNMENT, &pa); get_iv(GL_PACK_ROW_LENGTH, &prl);
-        get_iv(GL_PACK_SKIP_PIXELS, &psp); get_iv(GL_PACK_SKIP_ROWS, &psr);
-    }
-    p_glPixelStorei(GL_PACK_ALIGNMENT, 4); p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    p_glPixelStorei(GL_PACK_SKIP_PIXELS, 0); p_glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-    rp(0, 0, bw, bh, GL_RGBA, GL_UNSIGNED_BYTE, rgba.p);
-    p_glPixelStorei(GL_PACK_ALIGNMENT, pa); p_glPixelStorei(GL_PACK_ROW_LENGTH, prl);
-    p_glPixelStorei(GL_PACK_SKIP_PIXELS, psp); p_glPixelStorei(GL_PACK_SKIP_ROWS, psr);
+    if (!gl_read_back_rgba(bw, bh, &rgba)) return;
 
     int fmt_bpp = (cur_ctx->fmt > 0 && (size_t)cur_ctx->fmt <= fmts.size()) ? fmts[cur_ctx->fmt - 1].color_bits : 32;
     int pack_bpp = cur_ctx->bmp_bpp;
@@ -1054,19 +1356,66 @@ static void gl_bmp_on_flush()
 static bool gl_ctx_is_peer() { return cur_ctx && cur_ctx->is_peer; }
 static bool gl_read_back_rgba(int w, int h, gl_rgba_buf *out)
 {
+    if (!cur_ctx) return false;
     auto rp = __atomic_load_n(&real_glReadPixels, __ATOMIC_ACQUIRE);
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+    auto get_bv = __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE);
+    auto bind_fb = __atomic_load_n(&real_glBindFramebuffer, __ATOMIC_ACQUIRE);
+    auto bind_buf = __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE);
+    auto read_buf = __atomic_load_n(&real_glReadBuffer, __ATOMIC_ACQUIRE);
     if (!rp || !p_glPixelStorei || !out->alloc(w, h, false)) return false;
-    GLint pa = 4, prl = 0, psp = 0, psr = 0;
+    bool is_es = (cur_ctx->api == EGL_OPENGL_ES_API);
+    bool is_es2 = gl_ctx_is_es2();
+    GLint read_fbo = 0, pack_pbo = 0, prev_rb = -1;
+    GLint pa = 4, prl = 0, psp = 0, psr = 0, pswap = 0, plsb = 0;
     if (get_iv) {
-        get_iv(GL_PACK_ALIGNMENT, &pa); get_iv(GL_PACK_ROW_LENGTH, &prl);
-        get_iv(GL_PACK_SKIP_PIXELS, &psp); get_iv(GL_PACK_SKIP_ROWS, &psr);
+        get_iv(is_es2 ? GL_FRAMEBUFFER_BINDING : GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+        if (!is_es2) get_iv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_pbo);
+        get_iv(GL_PACK_ALIGNMENT, &pa);
+        if (!is_es2) {
+            get_iv(GL_PACK_ROW_LENGTH, &prl);
+            get_iv(GL_PACK_SKIP_PIXELS, &psp);
+            get_iv(GL_PACK_SKIP_ROWS, &psr);
+        }
+        if (!is_es) {
+            get_iv(GL_PACK_SWAP_BYTES, &pswap);
+            get_iv(GL_PACK_LSB_FIRST, &plsb);
+        }
     }
-    p_glPixelStorei(GL_PACK_ALIGNMENT, 4); p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    p_glPixelStorei(GL_PACK_SKIP_PIXELS, 0); p_glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    if (read_fbo && bind_fb) bind_fb(is_es2 ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER, 0);
+    GLenum want_rb = 0;
+    if (!is_es && get_iv && read_buf) {
+        get_iv(GL_READ_BUFFER, &prev_rb);
+        GLboolean drv_dbl = GL_FALSE;
+        if (get_bv) get_bv(GL_DOUBLEBUFFER, &drv_dbl);
+        want_rb = drv_dbl ? GL_BACK : GL_FRONT;
+        if ((GLenum)prev_rb != want_rb) read_buf(want_rb);
+    }
+    if (pack_pbo && bind_buf) bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+    p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    if (!is_es2) {
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        p_glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+        p_glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    }
+    if (!is_es) {
+        p_glPixelStorei(GL_PACK_SWAP_BYTES, 0);
+        p_glPixelStorei(GL_PACK_LSB_FIRST, 0);
+    }
     rp(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out->p);
-    p_glPixelStorei(GL_PACK_ALIGNMENT, pa); p_glPixelStorei(GL_PACK_ROW_LENGTH, prl);
-    p_glPixelStorei(GL_PACK_SKIP_PIXELS, psp); p_glPixelStorei(GL_PACK_SKIP_ROWS, psr);
+    p_glPixelStorei(GL_PACK_ALIGNMENT, pa);
+    if (!is_es2) {
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, prl);
+        p_glPixelStorei(GL_PACK_SKIP_PIXELS, psp);
+        p_glPixelStorei(GL_PACK_SKIP_ROWS, psr);
+    }
+    if (!is_es) {
+        p_glPixelStorei(GL_PACK_SWAP_BYTES, pswap);
+        p_glPixelStorei(GL_PACK_LSB_FIRST, plsb);
+    }
+    if (pack_pbo && bind_buf) bind_buf(GL_PIXEL_PACK_BUFFER, (GLuint)pack_pbo);
+    if (!is_es && read_buf && want_rb && prev_rb >= 0 && (GLenum)prev_rb != want_rb) read_buf((GLenum)prev_rb);
+    if (read_fbo && bind_fb) bind_fb(is_es2 ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
     return true;
 }
 static void gl_flush_peer_to_surf()
@@ -1111,7 +1460,8 @@ static void gl_sync_peer_if_needed()
 }
 static void gl_exchange_front_back(glsurf *s)
 {
-    if (!cur_ctx || cur_ctx->is_peer || cur_draw != s || s->fmt <= 0 || (size_t)s->fmt > fmts.size() || !fmts[s->fmt - 1].dbl) return;
+    if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API || cur_ctx->is_peer ||
+        cur_draw != s || s->fmt <= 0 || (size_t)s->fmt > fmts.size() || !fmts[s->fmt - 1].dbl) return;
     int w = s->w, h = s->h;
     if (w <= 0 || h <= 0) return;
     gl_rgba_buf back_px;
@@ -1142,7 +1492,7 @@ static void gl_bmp_before_readpixels()
     else gl_bmp_upload_if_needed(true);
 }
 
-static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
+static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool no_compat, bool is_es)
 {
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     auto get_fv = __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE);
@@ -1156,7 +1506,7 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
         st->en_scissor_test = p_glIsEnabled(GL_SCISSOR_TEST) != 0;
         st->en_stencil_test = p_glIsEnabled(GL_STENCIL_TEST) != 0;
         st->en_dither = p_glIsEnabled(GL_DITHER) != 0;
-        if (!is_core) {
+        if (!no_compat) {
             st->en_alpha_test = p_glIsEnabled(GL_ALPHA_TEST) != 0;
             st->en_lighting = p_glIsEnabled(GL_LIGHTING) != 0;
             st->en_normalize = p_glIsEnabled(GL_NORMALIZE) != 0;
@@ -1167,7 +1517,12 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
     if (mask & GL_DEPTH_BUFFER_BIT) {
         if (get_iv) get_iv(GL_DEPTH_FUNC, &st->depth_func);
         if (get_bv) get_bv(GL_DEPTH_WRITEMASK, &st->depth_writemask);
-        if (get_dv) get_dv(GL_DEPTH_CLEAR_VALUE, &st->depth_clear);
+        if (is_es) {
+            GLfloat dc = 1.0f;
+            if (get_fv) { get_fv(GL_DEPTH_CLEAR_VALUE, &dc); st->depth_clear = (GLdouble)dc; }
+        } else if (get_dv) {
+            get_dv(GL_DEPTH_CLEAR_VALUE, &st->depth_clear);
+        }
     }
     if (mask & GL_COLOR_BUFFER_BIT) {
         if (get_fv) get_fv(GL_COLOR_CLEAR_VALUE, st->clear_color);
@@ -1178,9 +1533,11 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
     }
     if (mask & GL_HINT_BIT) {
         if (get_iv) {
-            get_iv(GL_LINE_SMOOTH_HINT, &st->hint_line);
-            get_iv(GL_POLYGON_SMOOTH_HINT, &st->hint_poly);
-            if (!is_core) {
+            if (!is_es) {
+                get_iv(GL_LINE_SMOOTH_HINT, &st->hint_line);
+                get_iv(GL_POLYGON_SMOOTH_HINT, &st->hint_poly);
+            }
+            if (!no_compat) {
                 get_iv(GL_PERSPECTIVE_CORRECTION_HINT, &st->hint_persp);
                 get_iv(GL_POINT_SMOOTH_HINT, &st->hint_point);
                 get_iv(GL_FOG_HINT, &st->hint_fog);
@@ -1189,7 +1546,7 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
             if (st->has_hint_ms_nv) get_iv(0x8534 /* GL_MULTISAMPLE_FILTER_HINT_NV */, &st->hint_ms_nv);
         }
     }
-    if ((mask & GL_LIGHTING_BIT) && !is_core) {
+    if ((mask & GL_LIGHTING_BIT) && !no_compat) {
         if (get_iv) {
             get_iv(GL_SHADE_MODEL, &st->shade_model);
             get_iv(GL_LIGHT_MODEL_TWO_SIDE, &st->light_two_side);
@@ -1197,7 +1554,7 @@ static void snapshot_gl_state(gl_state_snap *st, uint32_t mask, bool is_core)
         if (get_fv) get_fv(GL_LIGHT_MODEL_AMBIENT, st->light_ambient);
     }
 }
-static void apply_gl_state(const gl_state_snap &st, bool is_core)
+static void apply_gl_state(const gl_state_snap &st, bool no_compat, bool is_es)
 {
     auto set_en = [](GLenum cap, bool on) { if (on) p_glEnable(cap); else p_glDisable(cap); };
     if (st.mask & GL_ENABLE_BIT) {
@@ -1207,7 +1564,7 @@ static void apply_gl_state(const gl_state_snap &st, bool is_core)
         set_en(GL_SCISSOR_TEST, st.en_scissor_test);
         set_en(GL_STENCIL_TEST, st.en_stencil_test);
         set_en(GL_DITHER, st.en_dither);
-        if (!is_core) {
+        if (!no_compat) {
             set_en(GL_ALPHA_TEST, st.en_alpha_test);
             set_en(GL_LIGHTING, st.en_lighting);
             set_en(GL_NORMALIZE, st.en_normalize);
@@ -1218,7 +1575,12 @@ static void apply_gl_state(const gl_state_snap &st, bool is_core)
     if (st.mask & GL_DEPTH_BUFFER_BIT) {
         p_glDepthFunc(st.depth_func);
         p_glDepthMask(st.depth_writemask);
-        p_glClearDepth(st.depth_clear);
+        if (is_es) {
+            if (p_glClearDepthf && (void *)p_glClearDepthf != (void *)gl_noop)
+                p_glClearDepthf((GLfloat)st.depth_clear);
+        } else {
+            p_glClearDepth(st.depth_clear);
+        }
     }
     if (st.mask & GL_COLOR_BUFFER_BIT) {
         p_glClearColor(st.clear_color[0], st.clear_color[1], st.clear_color[2], st.clear_color[3]);
@@ -1228,16 +1590,18 @@ static void apply_gl_state(const gl_state_snap &st, bool is_core)
         p_glViewport(st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
     }
     if (st.mask & GL_HINT_BIT) {
-        p_glHint(GL_LINE_SMOOTH_HINT, st.hint_line);
-        p_glHint(GL_POLYGON_SMOOTH_HINT, st.hint_poly);
-        if (!is_core) {
+        if (!is_es) {
+            p_glHint(GL_LINE_SMOOTH_HINT, st.hint_line);
+            p_glHint(GL_POLYGON_SMOOTH_HINT, st.hint_poly);
+        }
+        if (!no_compat) {
             p_glHint(GL_PERSPECTIVE_CORRECTION_HINT, st.hint_persp);
             p_glHint(GL_POINT_SMOOTH_HINT, st.hint_point);
             p_glHint(GL_FOG_HINT, st.hint_fog);
         }
         if (st.has_hint_ms_nv) p_glHint(0x8534 /* GL_MULTISAMPLE_FILTER_HINT_NV */, st.hint_ms_nv);
     }
-    if ((st.mask & GL_LIGHTING_BIT) && !is_core) {
+    if ((st.mask & GL_LIGHTING_BIT) && !no_compat) {
         p_glShadeModel(st.shade_model);
         p_glLightModelfv(GL_LIGHT_MODEL_AMBIENT, st.light_ambient);
         p_glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, st.light_two_side);
@@ -1282,7 +1646,7 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
     tt_window *w = tt_window_get(hwnd);
     tt_window *top = top_level(w);
     struct tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : nullptr;
-    if (gl_wayland && ww && f.dbl) {
+    if (gl_wayland && ww && f.has_win_cfg) {
         void *display = NULL;
         bool is_child = w && w != top;
         struct tt_wl_child *ch = is_child ? tt_wl_child_create(ww, hwnd, &display) : nullptr;
@@ -1303,7 +1667,14 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
                     s->wls = nullptr;
                     if (d) tt_wl_destroy_detached_surface(d);
                 }
-            } else { s->wayland = true; s->edpy = dpy; }
+            } else {
+                s->wayland = true; s->edpy = dpy;
+                if (!f.dbl && h_eglSurfaceAttrib && h_eglQuerySurface) {
+                    h_eglSurfaceAttrib(dpy, s->surf, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
+                    EGLint sb = 0;
+                    s->swap_preserved = h_eglQuerySurface(dpy, s->surf, EGL_SWAP_BEHAVIOR, &sb) && sb == EGL_BUFFER_PRESERVED;
+                }
+            }
         } else if (ch) tt_wl_child_destroy(ch);
     }
     if (s->surf == EGL_NO_SURFACE) {
@@ -1354,6 +1725,37 @@ static bool track_size(glsurf *s)
     return true;
 }
 static EGLSurface egl_surf(glsurf *s) { return s ? s->surf : EGL_NO_SURFACE; }
+static void gl_present_single_buf()
+{
+    if (!cur_ctx || cur_ctx->is_peer || !cur_draw || !cur_draw->wayland) return;
+    glsurf *s = cur_draw;
+    if (s->fmt <= 0 || (size_t)s->fmt > fmts.size() || fmts[s->fmt - 1].dbl) return;
+    if (gl_fbo_binding(false) != 0) return;
+    pthread_mutex_lock(&gl_lock);
+    if (s->dead || !s->ww || s->surf == EGL_NO_SURFACE) { pthread_mutex_unlock(&gl_lock); return; }
+    int shown_st = s->wl_child ? (sync_child_locked(s) ? tt_wl_shown_state(s->ww) : 0) : tt_wl_shown_state(s->ww);
+    if (shown_st == 0 || (shown_st == 1 && s->preconfig_swapped)) {
+        track_size(s);
+        pthread_mutex_unlock(&gl_lock);
+        return;
+    }
+    s->preconfig_swapped = (shown_st == 1);
+    EGLSurface surf = s->surf;
+    int w = s->w, h = s->h;
+    bool preserved = s->swap_preserved;
+    glsurf_ref_locked(s);
+    s->in_swap++;
+    pthread_mutex_unlock(&gl_lock);
+    gl_rgba_buf saved;
+    bool restore = !preserved && w > 0 && h > 0 && gl_read_back_rgba(w, h, &saved);
+    if (h_eglSwapBuffers(cur_ctx->edpy, surf)) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+    if (restore && saved.p) gl_upload_rgba_buffer(w, h, saved.p);
+    pthread_mutex_lock(&gl_lock);
+    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    track_size(s);
+    glsurf_unref_locked(s);
+    pthread_mutex_unlock(&gl_lock);
+}
 static inline EGLSurface ctx_cur_surf(glctx *c, glsurf *s)
 {
     if (!c) return EGL_NO_SURFACE;
@@ -1606,12 +2008,13 @@ static bool fmts_compatible(int fa, int fb)
         bool apply_st = c->has_pending_state;
         gl_state_snap st = c->pending_state;
         c->has_pending_state = false;
-        bool is_core = c->is_core;
+        bool no_compat = c->is_core || c->api == EGL_OPENGL_ES_API;
+        bool is_es = (c->api == EGL_OPENGL_ES_API);
         cur_ctx = c; cur_dc = draw_dc; cur_rdc = read_dc; cur_draw = ds; cur_read = rs;
         glsurf_unref_locked(od);
         glsurf_unref_locked(or_);
         pthread_mutex_unlock(&gl_lock);
-        if (apply_st) apply_gl_state(st, is_core);
+        if (apply_st) apply_gl_state(st, no_compat, is_es);
         if (!became_peer) gl_sync_peer_if_needed();
         return true;
     }
@@ -2354,10 +2757,15 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     if (!c && err != ERROR_INVALID_OPERATION_)
         c = create_ctx(share_h, build_attrs(major, minor, false), api, fmt, &err);
     if (!c) { tt_set_last_error(err); return nullptr; }
-    if (api == EGL_OPENGL_API) {
-        c->is_core = (!used_compat_31 && (major > 3 || (major == 3 && minor >= 2)) && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB);
+    if (api == EGL_OPENGL_ES_API) {
+        c->is_core = true;
+    } else if (api == EGL_OPENGL_API) {
+        bool fwd = (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) != 0;
+        c->is_core = (!used_compat_31 && (major > 3 || (major == 3 && minor >= 2)) && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB) ||
+                     (major == 3 && (minor == 0 || minor == 1) && fwd) ||
+                     (!used_compat_31 && major == 3 && minor == 1);
         /* Match Windows 11 ICD version reporting for explicit 3.0 fwd, 3.1, and 3.2+ core requests. */
-        bool exact_ver = (major == 3 && minor == 0 && (flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB)) ||
+        bool exact_ver = (major == 3 && minor == 0 && fwd) ||
                          (major == 3 && minor == 1) ||
                          ((major > 3 || (major == 3 && minor >= 2)) && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB);
         if (exact_ver) { c->report_major = major; c->report_minor = minor; }
@@ -2381,8 +2789,6 @@ static WINAPI void *tt_wglCreateContext(HDC dc)
         gdi_dc *gdc = gdi_get_dc(dc);
         gdi_bitmap *b = gdc ? gdc->surface : nullptr;
         if (b && b->w > 0 && b->h > 0) { bw = b->w; bh = b->h; bbpp = b->bpp; }
-    } else if (gl_wayland && !fmts[fmt - 1].dbl) {
-        use_sl = true;
     }
     glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, nullptr, use_sl);
     if (!c) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
@@ -2447,8 +2853,10 @@ static WINAPI HDC tt_wglGetCurrentReadDCARB(void) { return cur_rdc; }
 /* Snapshot GL state from an arbitrary context (gl_lock NOT held; ctx must not be owned by another thread). */
 static bool snapshot_ctx_state(glctx *target, uint32_t mask, gl_state_snap *out)
 {
+    bool no_compat = target->is_core || target->api == EGL_OPENGL_ES_API;
+    bool is_es = (target->api == EGL_OPENGL_ES_API);
     if (target == cur_ctx) {
-        snapshot_gl_state(out, mask, target->is_core);
+        snapshot_gl_state(out, mask, no_compat, is_es);
         return true;
     }
     if (!target->used) return false;
@@ -2465,7 +2873,7 @@ static bool snapshot_ctx_state(glctx *target, uint32_t mask, gl_state_snap *out)
     if (ok) {
         glctx *saved_cur = cur_ctx;
         cur_ctx = target;
-        snapshot_gl_state(out, mask, target->is_core);
+        snapshot_gl_state(out, mask, no_compat, is_es);
         cur_ctx = saved_cur;
     }
     if (cur_ctx) {
@@ -2568,6 +2976,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     EGLContext old = b->ctx;
     b->edpy = edpy;
     b->ctx = nc;
+    b->gen_fbos.clear();
     b->share = a;
     b->group = a->group;
     b->owner = b_prev_owner;
@@ -2580,7 +2989,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
         if (old_edpy != edpy) h_eglMakeCurrent(old_edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         h_eglBindAPI(b_api);
         h_eglMakeCurrent(edpy, cur_ds, cur_rs, nc);
-        if (have_st) apply_gl_state(saved_st, b_core);
+        if (have_st) apply_gl_state(saved_st, b_core || b_api == EGL_OPENGL_ES_API, b_api == EGL_OPENGL_ES_API);
     }
     h_eglDestroyContext(old_edpy, old);
     return TRUE;
@@ -2865,17 +3274,46 @@ static BOOL use_font_bitmaps_gdi(HDC dc, DWORD first, DWORD count, DWORD base)
 }
 static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
 {
-    if (!cur_ctx || !p_glNewList) { tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
+    if (!cur_ctx || cur_ctx->is_core || cur_ctx->api == EGL_OPENGL_ES_API || !p_glNewList) {
+        tt_set_last_error(ERROR_INVALID_OPERATION_);
+        return FALSE;
+    }
     static const struct { WORD f; short v; } mat[4] = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };   /* identity MAT2 */
-    GLint align; p_glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+    auto bind_buf = __atomic_load_n(&real_glBindBuffer, __ATOMIC_ACQUIRE);
+    GLint align = 4, rl = 0, sp = 0, sr = 0, lsb = 0, swap = 0, pbo = 0;
+    if (get_iv) {
+        get_iv(GL_UNPACK_ALIGNMENT, &align);
+        get_iv(GL_UNPACK_ROW_LENGTH, &rl);
+        get_iv(GL_UNPACK_SKIP_PIXELS, &sp);
+        get_iv(GL_UNPACK_SKIP_ROWS, &sr);
+        get_iv(GL_UNPACK_LSB_FIRST, &lsb);
+        get_iv(GL_UNPACK_SWAP_BYTES, &swap);
+        get_iv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    }
+    if (pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, 0);
     p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    p_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    p_glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
+    p_glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
+    auto restore_unpack = [&]() {
+        p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+        p_glPixelStorei(GL_UNPACK_ROW_LENGTH, rl);
+        p_glPixelStorei(GL_UNPACK_SKIP_PIXELS, sp);
+        p_glPixelStorei(GL_UNPACK_SKIP_ROWS, sr);
+        p_glPixelStorei(GL_UNPACK_LSB_FIRST, lsb);
+        p_glPixelStorei(GL_UNPACK_SWAP_BYTES, swap);
+        if (pbo && bind_buf) bind_buf(GL_PIXEL_UNPACK_BUFFER, (GLuint)pbo);
+    };
     std::vector<uint8_t> buf, flip;
     for (DWORD i = 0; i < count; i++) {
         GLYPHMETRICS_ gm = {};
         DWORD n = tt_gdi_glyph_outline(dc, first + i, 1 /* GGO_BITMAP */, &gm, 0, nullptr, mat);
         if (n == 0xFFFFFFFF) {
             BOOL ok = (i == 0) ? use_font_bitmaps_gdi(dc, first, count, base) : FALSE;
-            p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+            restore_unpack();
             return ok;
         }
         buf.assign(n ? n : 4, 0);
@@ -2891,7 +3329,7 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base)
         }
         p_glEndList();
     }
-    p_glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+    restore_unpack();
     return TRUE;
 }
 static WINAPI BOOL tt_wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base); }
@@ -3080,11 +3518,13 @@ typedef EGLBoolean (*export_query_t)(EGLDisplay, void *, int *, int *, uint64_t 
 typedef EGLBoolean (*export_t)(EGLDisplay, void *, int *, EGLint *, EGLint *);
 typedef void *(*create_image_t)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const intptr_t *);
 typedef EGLBoolean (*destroy_image_t)(EGLDisplay, void *);
-static bool dmabuf_export_ready(export_query_t *q, export_t *e, create_image_t *c, destroy_image_t *d)
+static bool dmabuf_export_ready(EGLDisplay edpy, export_query_t *q, export_t *e, create_image_t *c, destroy_image_t *d)
 {
     pthread_once(&gl_once, gl_init);
-    if (!gl_ok || dpy == EGL_NO_DISPLAY) return false;
-    const char *ext = h_eglQueryString(dpy, EGL_EXTENSIONS);
+    if (!gl_ok) return false;
+    if (edpy == EGL_NO_DISPLAY) edpy = dpy;
+    if (edpy == EGL_NO_DISPLAY) return false;
+    const char *ext = h_eglQueryString(edpy, EGL_EXTENSIONS);
     if (!ext || !strstr(ext, "EGL_MESA_image_dma_buf_export") || !strstr(ext, "EGL_KHR_gl_texture_2D_image")) return false;
     *q = (export_query_t)h_eglGetProcAddress("eglExportDMABUFImageQueryMESA");
     *e = (export_t)h_eglGetProcAddress("eglExportDMABUFImageMESA");
@@ -3095,22 +3535,23 @@ static bool dmabuf_export_ready(export_query_t *q, export_t *e, create_image_t *
 static WINAPI BOOL tt_wglWineDmaBufExportSupportedWINE(void)
 {
     export_query_t q; export_t e; create_image_t c; destroy_image_t d;
-    return dmabuf_export_ready(&q, &e, &c, &d);
+    return dmabuf_export_ready(cur_ctx ? cur_ctx->edpy : dpy, &q, &e, &c, &d);
 }
 static WINAPI BOOL tt_wglWineExportDmaBufWINE(unsigned texture, unsigned target, wgl_dmabuf_desc_ *desc, int *fd)
 {
     if (fd) *fd = -1;
     if (!desc || !fd || !texture || target != 0x0DE1 /* GL_TEXTURE_2D */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     export_query_t q; export_t e; create_image_t c; destroy_image_t d;
-    if (!cur_ctx || !dmabuf_export_ready(&q, &e, &c, &d)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    EGLDisplay edpy = cur_ctx ? cur_ctx->edpy : EGL_NO_DISPLAY;
+    if (!cur_ctx || edpy == EGL_NO_DISPLAY || !dmabuf_export_ready(edpy, &q, &e, &c, &d)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     const intptr_t attrs[] = { 0x30BC /* EGL_GL_TEXTURE_LEVEL */, 0, EGL_NONE };
-    void *img = c(dpy, cur_ctx->ctx, 0x30B1 /* EGL_GL_TEXTURE_2D */, (EGLClientBuffer)(uintptr_t)texture, attrs);
+    void *img = c(edpy, cur_ctx->ctx, 0x30B1 /* EGL_GL_TEXTURE_2D */, (EGLClientBuffer)(uintptr_t)texture, attrs);
     if (!img) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     int fourcc = 0, planes = 0, fds[4] = { -1, -1, -1, -1 };
     uint64_t mod[4] = {};
     EGLint strides[4] = {}, offsets[4] = {};
-    BOOL ok = q(dpy, img, &fourcc, &planes, mod) && planes == 1 && e(dpy, img, fds, strides, offsets);
-    d(dpy, img);
+    BOOL ok = q(edpy, img, &fourcc, &planes, mod) && planes == 1 && e(edpy, img, fds, strides, offsets);
+    d(edpy, img);
     if (!ok || fds[0] < 0) {
         for (int f : fds) if (f >= 0) close(f);
         tt_set_last_error(ERROR_NOT_SUPPORTED);   /* multi-plane or unexportable images */

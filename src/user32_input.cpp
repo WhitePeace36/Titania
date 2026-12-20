@@ -839,6 +839,7 @@ struct thread_cursor_state {
     HCURSOR cursor;
     uint64_t gen;
     int show_delta;
+    bool cursor_set = false;
 };
 static const HCURSOR DEFAULT_THREAD_CURSOR = (HCURSOR)(uintptr_t)32514 /* IDC_WAIT */;
 static pthread_mutex_t cursor_state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -848,7 +849,7 @@ static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
 {
     for (auto &s : thread_cursors) if (s.tid == tid) return &s;
     if (!create) return nullptr;
-    thread_cursors.push_back({ tid, DEFAULT_THREAD_CURSOR, 0, 0 });
+    thread_cursors.push_back({ tid, DEFAULT_THREAD_CURSOR, 0, 0, false });
     return &thread_cursors.back();
 }
 static bool queue_owns_cursor(DWORD tid)
@@ -874,11 +875,13 @@ void tt_user32::cursor_on_attach(DWORD from, DWORD to)
     pthread_mutex_lock(&cursor_state_lock);
     HCURSOR fc = DEFAULT_THREAD_CURSOR;
     uint64_t fg = 0;
-    if (thread_cursor_state *fs = find_tcs_locked(from, false)) { fc = fs->cursor; fg = fs->gen; }
+    bool fset = false;
+    if (thread_cursor_state *fs = find_tcs_locked(from, false)) { fc = fs->cursor; fg = fs->gen; fset = fs->cursor_set; }
     for (DWORD x : tids) {
         thread_cursor_state *s = find_tcs_locked(x, true);
         s->cursor = fc;
         s->gen = fg;
+        s->cursor_set = fset;
     }
     pthread_mutex_unlock(&cursor_state_lock);
 }
@@ -952,7 +955,15 @@ void tt_user32::sync_queue_cursor_state(DWORD tid)
     if (!tid) return;
     int total = queue_show_count_for(tid);
     show_cursor_count = total;
-    tt_set_cursor_internal(current_cursor, true, false);
+    HCURSOR tc = current_cursor;
+    bool has_tc = false;
+    pthread_mutex_lock(&cursor_state_lock);
+    if (thread_cursor_state *s = find_tcs_locked(tid, false); s && s->cursor_set) {
+        tc = s->cursor;
+        has_tc = true;
+    }
+    pthread_mutex_unlock(&cursor_state_lock);
+    tt_set_cursor_internal(tc, !has_tc, false);
 }
 HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
 {
@@ -975,6 +986,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
                 thread_cursor_state *s = find_tcs_locked(x, true);
                 s->cursor = c;
                 s->gen = cg;
+                s->cursor_set = true;
                 total += s->show_delta;
             }
             pthread_mutex_unlock(&cursor_state_lock);
@@ -1034,6 +1046,7 @@ static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
         thread_cursor_state *s = find_tcs_locked(x, true);
         s->cursor = c;
         s->gen = new_gen;
+        s->cursor_set = true;
     }
     pthread_mutex_unlock(&cursor_state_lock);
     if (queue_owns_cursor(tid)) tt_set_cursor_internal(c, false, false);

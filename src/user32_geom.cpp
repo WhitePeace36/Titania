@@ -521,7 +521,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         }
     }
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
-    if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) {
+        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+        else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    }
     if (!tt_window_get(h) || w->destroyed) return TRUE;
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     if (!(flags & SWP_NOZORDER)) {
@@ -561,17 +564,16 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         tt_gdi_window_resized(h);
     bool show_size = false, was_visible = w->visible;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
-    else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
+    else if (flags & SWP_HIDEWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? -1 /* SW_HIDE + no_activate */ : SW_HIDE, true, nullptr);
     if (w->destroyed) return TRUE;
     if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
     bool child_activate = w->parent && tt_is_child(w) && !(flags & SWP_NOACTIVATE);
     if (child_activate) {
         send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
-    } else if (!w->parent && !tt_is_child(w) && !(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
+    } else if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
+               tt_can_activate_window(w) &&
                (w->visible || !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) &&
-               !w->minimized && !w->message_only && !w->overlay && !w->wl_popup &&
-               !(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) && !(w->style & WS_DISABLED) &&
                __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) {
         foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -801,6 +803,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (desktop_window_obj(h) != get_input_desktop_obj()) return FALSE;
+    if (tt_is_child(w) || !w->enabled || (w->style & WS_DISABLED) || w->message_only) return FALSE;
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets
@@ -813,7 +816,7 @@ static WINAPI BOOL tt_BringWindowToTop(HWND h)
         return tt_SetWindowPos(h, (HWND)0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     if (!tt_SetWindowPos(h, (HWND)0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return FALSE;
     if (!(w = tt_window_get(h))) return TRUE;   /* destroyed by its WM_WINDOWPOSCHANGING */
-    if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) foreground(w, false);   /* (not a hidden one) */
+    if (tt_can_activate_window(w) && w->visible && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) foreground(w, false);
     return TRUE;
 }
 /* SwitchToThisWindow: restores a visible minimized window when alt_tab (fUnknown) is TRUE,
@@ -842,7 +845,7 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
     if (!(w = tt_window_get(h)) || !(top = tt_window_get(top_hwnd))) return;
     if (tt_is_child_style(w->style)) send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
     if (!(top = tt_window_get(top_hwnd))) return;
-    if ((top->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != top_hwnd)
+    if (tt_can_activate_window(top) && top->visible && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != top_hwnd)
         foreground(top, true);
 }
 /* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
@@ -889,11 +892,12 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *ow = o ? tt_window_get(o) : nullptr;
-    bool fg_mine = !ow || ow->destroyed || own_input_queue(ow);
+    bool owns_fg = !ow || ow->destroyed || own_input_queue(ow);
+    bool fg_mine = owns_fg && (!tt_wl_available() || tt_wl_may_activate());
     HWND prev = tt_GetActiveWindow();
     if (!h) {
         if (!prev) return NULL;
-        if (fg_mine) {
+        if (owns_fg) {
             activate_change(nullptr);
         } else {
             struct tt_msgq *q = my_queue();
@@ -909,6 +913,15 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     if (h == tt_GetDesktopWindow()) return NULL;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (tt_is_child(w)) {
+        for (int d = 0; d < 64 && w && tt_is_child(w); d++) {
+            if (!w->parent) return NULL;
+            w = tt_window_get(w->parent);
+        }
+        if (!w || w->destroyed || tt_is_child(w)) return NULL;
+        h = w->hwnd;
+    }
+    if (!w->enabled || (w->style & WS_DISABLED) || w->message_only) return NULL;
     if (!own_input_queue(w)) return NULL;
     if (hooked(WH_CBT_) && h != prev && cbt_refuses_activation(h, false)) return NULL;
     if (!fg_mine) {
@@ -968,13 +981,17 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (nw) {
         nw = tt_window_get(h);
         if (!nw || nw->destroyed) return NULL;
-        /* If h's top-level ancestor is not active, activate it first (Win11: SetFocus on child activates parent) */
+        /* Walk child ancestors: reject disabled, message-only, or parentless WS_CHILD chains per Win11. */
         tt_window *top = nw;
-        for (int d = 0; d < 64 && top->parent && tt_is_child(top); d++) {
+        for (int d = 0; d < 64; d++) {
+            if (!top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
+            if (!tt_is_child(top)) break;
+            if (!top->parent) return NULL;
             tt_window *p = tt_window_get(top->parent);
-            if (!p) break;
+            if (!p || p->destroyed) return NULL;
             top = p;
         }
+        if (tt_is_child(top) || !top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
         bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
@@ -982,28 +999,29 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             /* Background thread cannot steal foreground activation or global focus from another thread (DD3). */
             return NULL;
         }
-        if (top && top->hwnd != cur_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
+        bool can_fg = !tt_wl_available() || tt_wl_may_activate();
+        HWND prev_act = can_fg ? cur_act : tt_GetActiveWindow();
+        if (top && top->hwnd != prev_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
             HWND orig_cur = cur;
             HWND top_h = top->hwnd;
             bool refused = hooked(WH_CBT_) && cbt_refuses_activation(top_h, false);
             top = tt_window_get(top_h);
             if (!refused && top && !top->destroyed) {
-                if (cur_act && cur_act != top_h) {
-                    if (tt_window *pw = tt_window_get(cur_act); pw && !pw->destroyed) {
+                if (prev_act && prev_act != top_h) {
+                    if (tt_window *pw = tt_window_get(prev_act); pw && !pw->destroyed) {
                         set_thread_active(pw, NULL);
-                        if (!pw->thread || pw->thread == tt_ensure_thread()) {
-                            send_notify(cur_act, WM_NCACTIVATE, FALSE, (LPARAM)top_h);
-                            if (tt_window *pw2 = tt_window_get(cur_act); pw2 && !pw2->destroyed) send_notify(cur_act, WM_ACTIVATE, 0, (LPARAM)top_h);
-                        }
+                        send_notify(prev_act, WM_NCACTIVATE, FALSE, (LPARAM)top_h);
+                        if (tt_window *pw2 = tt_window_get(prev_act); pw2 && !pw2->destroyed)
+                            send_notify(prev_act, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, (LPARAM)top_h);
                     }
                 }
                 top = tt_window_get(top_h);
                 if (!top || top->destroyed) return NULL;
-                set_active(top);
+                if (can_fg) set_active(top);
                 set_thread_active(top, top_h);
                 send_notify(top_h, WM_NCACTIVATE, TRUE, 0);
                 if (tt_window *tw = tt_window_get(top_h); tw && !tw->destroyed)
-                    send_notify(top_h, WM_ACTIVATE, tw->minimized ? 0x10001 : 1, (LPARAM)cur_act);
+                    send_notify(top_h, WM_ACTIVATE, tw->minimized ? 0x10001 : 1, (LPARAM)prev_act);
                 nw = tt_window_get(h);
                 if (!nw || nw->destroyed) return NULL;
                 if (__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h) {
@@ -1472,7 +1490,17 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
         DWORD changed = w->style ^ ss.styleNew; RECT old_client = w->client;
         bool old_custom = w->custom_frame;
-        w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED); w->visible = (w->style & WS_VISIBLE) != 0; w->exstyle = fix_exstyle(w->style, w->exstyle);
+        bool prev_vis = w->visible && !w->no_redraw;
+        w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED);
+        if (w->no_redraw) {
+            if (w->style & WS_VISIBLE) {
+                w->no_redraw = false;
+                w->visible = true;
+            }
+        } else {
+            w->visible = (w->style & WS_VISIBLE) != 0;
+        }
+        w->exstyle = fix_exstyle(w->style, w->exstyle);
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
          * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
         if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) {
@@ -1486,10 +1514,24 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         /* the backend follows now, as for SetWindowPos: SDL's borderless fullscreen strips WS_CAPTION from a visible
          * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
          * Only for the bits it uses: other style tweaks (some programs make them every frame) send nothing */
+        bool vis_changed = !w->no_redraw && ((changed & WS_VISIBLE) != 0);
         bool backend = (changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &w->client, sizeof old_client) || w->custom_frame != old_custom;
-        if (w->wl && backend) {
-            if (w->visible) sync_backend(w);
-            else tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+        if (w->wl && !w->wl_parked) {
+            if (vis_changed) {
+                if (w->visible) {
+                    sync_backend(w);
+                    tt_wlhints_before_show(w);
+                }
+                tt_wl_show(w->wl, w->visible);
+            } else if (backend) {
+                if (w->visible) sync_backend(w);
+                else tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+            }
+        }
+        if (vis_changed) {
+            if (w->visible && !prev_vis) redraw_tree(w);
+            else if (!w->visible && prev_vis && tt_is_child(w)) redraw_parent_area(w, w->rect);
+            if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         }
         w = tt_window_get(h);
         if (!w) return old;

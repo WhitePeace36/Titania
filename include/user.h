@@ -124,6 +124,14 @@ static inline bool tt_window_wants_ssd(const tt_window *w)
 {
     return w && !w->fullscreen && !w->custom_frame && !tt_is_child(w) && (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
 }
+static inline bool tt_can_activate_window(const tt_window *w)
+{
+    return w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !w->destroying &&
+           !w->parent && !tt_is_child(w) && !w->minimized && !w->message_only &&
+           !w->overlay && !w->wl_popup &&
+           !(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */) &&
+           !(w->style & 0x08000000u /* WS_DISABLED */);
+}
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
 bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase, bool *full_out = nullptr);   /* BeginPaint: the update region, now validated */
@@ -422,3 +430,4 @@ void tt_menu_window_attach(HWND h, HMENU menu);                      /* menu.cpp
 void tt_menu_window_destroyed(HWND h, HMENU menu);                   /* menu.cpp: frees h's window menu and its menu bar (or NULL) */
 int  tt_menu_bar_height(HWND h, int width);                     /* menu.cpp: height of h's menu bar laid out for width */
 bool comctl_v6_active(void);                                    /* comctl32.cpp: true when comctl32 v6 ActCtx is active */
+extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid);        /* user32_ui_ext.cpp: clean per-thread UI ext maps on exit */
