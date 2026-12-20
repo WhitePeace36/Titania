@@ -151,6 +151,19 @@ struct VMRPRESENTATIONINFO7_ {
     DWORD dwInterlaceFlags;
 };
 struct DDSCAPS2_VMR7 { DWORD dwCaps, dwCaps2, dwCaps3, dwCaps4; };
+struct DDPIXELFORMAT_r_ {
+    DWORD dwSize, dwFlags, dwFourCC, dwRGBBitCount, dwRBitMask, dwGBitMask, dwBBitMask, dwRGBAlphaBitMask;
+};
+struct DDSURFACEDESC2_r_ {
+    DWORD dwSize, dwFlags, dwHeight, dwWidth;
+    LONG lPitch;
+    DWORD dwBackBufferCount, dwMipMapCount, dwAlphaBitDepth, dwReserved;
+    void *lpSurface;
+    DWORD ddckCKDestOverlay[2], ddckCKDestBlt[2], ddckCKSrcOverlay[2], ddckCKSrcBlt[2];
+    DDPIXELFORMAT_r_ ddpfPixelFormat;
+    DDSCAPS2_VMR7 ddsCaps;
+    DWORD dwTextureStage;
+};
 struct IDirectDrawSurface7_r_ : tt::IUnknown {
     virtual HRESULT WINAPI AddAttachedSurface(void *) = 0;
     virtual HRESULT WINAPI AddOverlayDirtyRect(RECT *) = 0;
@@ -162,6 +175,26 @@ struct IDirectDrawSurface7_r_ : tt::IUnknown {
     virtual HRESULT WINAPI EnumOverlayZOrders(DWORD, void *, void *) = 0;
     virtual HRESULT WINAPI Flip(void *, DWORD) = 0;
     virtual HRESULT WINAPI GetAttachedSurface(DDSCAPS2_VMR7 *caps, IDirectDrawSurface7_r_ **out) = 0;
+    virtual HRESULT WINAPI GetBltStatus(DWORD) = 0;
+    virtual HRESULT WINAPI GetCaps(DDSCAPS2_VMR7 *) = 0;
+    virtual HRESULT WINAPI GetClipper(void **) = 0;
+    virtual HRESULT WINAPI GetColorKey(DWORD, void *) = 0;
+    virtual HRESULT WINAPI GetDC(HDC *) = 0;
+    virtual HRESULT WINAPI GetFlipStatus(DWORD) = 0;
+    virtual HRESULT WINAPI GetOverlayPosition(LONG *, LONG *) = 0;
+    virtual HRESULT WINAPI GetPalette(void **) = 0;
+    virtual HRESULT WINAPI GetPixelFormat(DDPIXELFORMAT_r_ *) = 0;
+    virtual HRESULT WINAPI GetSurfaceDesc(DDSURFACEDESC2_r_ *) = 0;
+    virtual HRESULT WINAPI Initialize(void *, DDSURFACEDESC2_r_ *) = 0;
+    virtual HRESULT WINAPI IsLost() = 0;
+    virtual HRESULT WINAPI Lock(RECT *, DDSURFACEDESC2_r_ *, DWORD, HANDLE) = 0;
+    virtual HRESULT WINAPI ReleaseDC(HDC) = 0;
+    virtual HRESULT WINAPI Restore() = 0;
+    virtual HRESULT WINAPI SetClipper(void *) = 0;
+    virtual HRESULT WINAPI SetColorKey(DWORD, void *) = 0;
+    virtual HRESULT WINAPI SetOverlayPosition(LONG, LONG) = 0;
+    virtual HRESULT WINAPI SetPalette(void *) = 0;
+    virtual HRESULT WINAPI Unlock(RECT *) = 0;
 };
 struct IVMRImagePresenter7_ : tt::IUnknown {
     virtual HRESULT WINAPI StartPresenting(DWORD_PTR id) = 0;
@@ -930,11 +963,19 @@ public:
     std::vector<uint8_t> frame_;  /* the frame shown, top-down 32 bpp */
     BITMAPINFOHEADER_ raw_bih_ = {};
     std::vector<uint8_t> raw_frame_;
+    GUID raw_sub_ = {};
+    size_t raw_stride_ = 0;
+    LONG raw_src_h_ = 0;
+    bool raw_bottom_up_ = false;
     REFERENCE_TIME frame_start_ = 0, frame_end_ = 0;
     /* the next one, copied before its time and shown at it (bug: copied straight into frame_, so a repaint
      * or GetCurrentImage showed a frame not yet due) */
     std::vector<uint8_t> next_;
     std::vector<uint8_t> next_raw_;
+    GUID next_raw_sub_ = {};
+    size_t next_raw_stride_ = 0;
+    LONG next_raw_src_h_ = 0;
+    bool next_raw_bottom_up_ = false;
     REFERENCE_TIME next_start_ = 0, next_end_ = 0;
     bool have_next_ = false;
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
@@ -1306,17 +1347,18 @@ public:
         if (!b) return S_FALSE;
         if (kind_ == KIND_VMR7) {
             if (mt->subtype == MEDIASUBTYPE_RGB8) return S_FALSE;
+            bool known_rgb = (mt->subtype == MEDIASUBTYPE_RGB32 || mt->subtype == MEDIASUBTYPE_ARGB32 ||
+                              mt->subtype == MEDIASUBTYPE_RGB24 || mt->subtype == MEDIASUBTYPE_RGB565 ||
+                              mt->subtype == MEDIASUBTYPE_RGB555);
+            bool known_yuv = (mt->subtype == MEDIASUBTYPE_UYVY_r) ||
+                             (mode_ == VMRMode_Renderless && mt->subtype == MEDIASUBTYPE_YUY2);
+            if (!known_rgb && !known_yuv) return S_FALSE;
             if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
             if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
             LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
             if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
-            bool known_rgb = (mt->subtype == MEDIASUBTYPE_RGB32 || mt->subtype == MEDIASUBTYPE_ARGB32 ||
-                              mt->subtype == MEDIASUBTYPE_RGB24 || mt->subtype == MEDIASUBTYPE_RGB565 ||
-                              mt->subtype == MEDIASUBTYPE_RGB555);
-            if (b->biBitCount == 32 || b->biBitCount == 24) return S_OK;
-            if (known_rgb && (b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
-            if (mt->subtype == MEDIASUBTYPE_UYVY_r && b->biBitCount == 16) return S_OK;
-            if (mode_ == VMRMode_Renderless && mt->subtype == MEDIASUBTYPE_YUY2 && b->biBitCount == 16) return S_OK;
+            if (known_rgb && (b->biBitCount == 32 || b->biBitCount == 24 || b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
+            if (known_yuv && b->biBitCount == 16) return S_OK;
             return S_FALSE;
         }
         if (kind_ == KIND_VMR9) {
@@ -1372,6 +1414,10 @@ public:
             frame_.clear();
             raw_frame_.clear();
             next_raw_.clear();
+            raw_sub_ = {}; next_raw_sub_ = {};
+            raw_stride_ = 0; next_raw_stride_ = 0;
+            raw_src_h_ = 0; next_raw_src_h_ = 0;
+            raw_bottom_up_ = false; next_raw_bottom_up_ = false;
         }
         if (windowed()) {
             if (!hwnd_) create_window();
@@ -1426,6 +1472,10 @@ public:
         frame_.clear();
         raw_frame_.clear();
         next_raw_.clear();
+        raw_sub_ = {}; next_raw_sub_ = {};
+        raw_stride_ = 0; next_raw_stride_ = 0;
+        raw_src_h_ = 0; next_raw_src_h_ = 0;
+        raw_bottom_up_ = false; next_raw_bottom_up_ = false;
         have_next_ = false;
     }
 
@@ -1438,11 +1488,44 @@ public:
         if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return;
         LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
         if (b->biWidth > 16384 || rows > 16384) return;
+        const GUID &sub = in_->mt_.subtype;
+        bool is_nv12 = (sub == MEDIASUBTYPE_NV12);
+        bool is_yv12 = (sub == MEDIASUBTYPE_YV12);
+        bool is_yuy2 = (sub == MEDIASUBTYPE_YUY2);
+        bool is_uyvy = (sub == MEDIASUBTYPE_UYVY_r);
         if (mode_ == VMRMode_Renderless && (kind_ == KIND_VMR7 || kind_ == KIND_VMR9) &&
-            (b->biBitCount == 0 || b->biBitCount == 12 || in_->mt_.subtype == MEDIASUBTYPE_UYVY_r ||
-             in_->mt_.subtype == MEDIASUBTYPE_YUY2 || in_->mt_.subtype == MEDIASUBTYPE_NV12 ||
-             in_->mt_.subtype == MEDIASUBTYPE_YV12)) {
+            (b->biBitCount == 0 || b->biBitCount == 12 || is_uyvy || is_yuy2 || is_nv12 || is_yv12)) {
+            size_t src_stride = 0;
+            uint64_t total64 = 0;
+            if (is_nv12) {
+                src_stride = (size_t)(uint32_t)b->biWidth;
+                uint64_t uv_h = ((uint64_t)(uint32_t)rows + 1ull) / 2ull;
+                total64 = (uint64_t)src_stride * ((uint64_t)(uint32_t)rows + uv_h);
+            } else if (is_yv12) {
+                src_stride = (size_t)(uint32_t)b->biWidth;
+                uint64_t uv_stride = ((uint64_t)src_stride + 1ull) / 2ull;
+                uint64_t uv_h = ((uint64_t)(uint32_t)rows + 1ull) / 2ull;
+                total64 = (uint64_t)src_stride * (uint64_t)(uint32_t)rows + 2ull * uv_stride * uv_h;
+            } else if (is_yuy2 || is_uyvy) {
+                src_stride = (size_t)(((uint64_t)(uint32_t)b->biWidth * 2ull + 3ull) & ~3ull);
+                total64 = (uint64_t)src_stride * (uint64_t)(uint32_t)rows;
+            }
+            LONG actual = s->GetActualDataLength();
             tt::ScopedLock l(frame_lock_);
+            next_.clear();
+            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 && total64 <= 256ull * 1024ull * 1024ull) {
+                next_raw_.assign(p, p + (size_t)total64);
+                next_raw_sub_ = sub;
+                next_raw_stride_ = src_stride;
+                next_raw_src_h_ = rows;
+                next_raw_bottom_up_ = false;
+            } else {
+                next_raw_.clear();
+                next_raw_sub_ = {};
+                next_raw_stride_ = 0;
+                next_raw_src_h_ = 0;
+                next_raw_bottom_up_ = false;
+            }
             next_start_ = next_end_ = 0;
             next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
             have_next_ = true;
@@ -1461,7 +1544,6 @@ public:
         if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
         next_.resize((size_t)dst_bytes);
         size_t wu = (size_t)(uint32_t)w_;
-        bool is_uyvy = (in_->mt_.subtype == MEDIASUBTYPE_UYVY_r);
         for (LONG y = 0; y < h_; y++) {
             const BYTE *row = (!is_uyvy && b->biHeight > 0) ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
             BYTE *dst = next_.data() + (size_t)y * wu * 4u;
@@ -1492,19 +1574,27 @@ public:
                     dst[(x + 1) * 4u + 3] = 0xff;
                 }
             } else if (bpp == 2) {
-                bool is565 = (in_->mt_.subtype == MEDIASUBTYPE_RGB565);
+                bool is565 = (sub == MEDIASUBTYPE_RGB565);
+                bool is1555 = (sub == MEDIASUBTYPE_ARGB1555_r);
+                bool is4444 = (sub == MEDIASUBTYPE_ARGB4444_r);
                 for (size_t x = 0; x < wu; x++) {
                     uint16_t v = (uint16_t)(row[x * 2u] | (row[x * 2u + 1] << 8));
                     if (is565) {
                         dst[x * 4u + 0] = (BYTE)((v & 0x1f) << 3);
                         dst[x * 4u + 1] = (BYTE)(((v >> 5) & 0x3f) << 2);
                         dst[x * 4u + 2] = (BYTE)(((v >> 11) & 0x1f) << 3);
+                        dst[x * 4u + 3] = 0xff;
+                    } else if (is4444) {
+                        dst[x * 4u + 0] = (BYTE)((v & 0x0f) * 17u);
+                        dst[x * 4u + 1] = (BYTE)(((v >> 4) & 0x0f) * 17u);
+                        dst[x * 4u + 2] = (BYTE)(((v >> 8) & 0x0f) * 17u);
+                        dst[x * 4u + 3] = (BYTE)(((v >> 12) & 0x0f) * 17u);
                     } else {
                         dst[x * 4u + 0] = (BYTE)((v & 0x1f) << 3);
                         dst[x * 4u + 1] = (BYTE)(((v >> 5) & 0x1f) << 3);
                         dst[x * 4u + 2] = (BYTE)(((v >> 10) & 0x1f) << 3);
+                        dst[x * 4u + 3] = is1555 ? ((v & 0x8000u) ? 0xff : 0x00) : 0xff;
                     }
-                    dst[x * 4u + 3] = 0xff;
                 }
             } else {
                 for (size_t x = 0; x < wu; x++) {
@@ -1513,8 +1603,13 @@ public:
                 }
             }
         }
-        if (kind_ == KIND_VR && total64 <= 256ull * 1024ull * 1024ull)
+        if ((kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) && total64 <= 256ull * 1024ull * 1024ull) {
             next_raw_.assign(p, p + (size_t)total64);
+            next_raw_sub_ = sub;
+            next_raw_stride_ = stride;
+            next_raw_src_h_ = rows;
+            next_raw_bottom_up_ = (!is_uyvy && b->biHeight > 0);
+        }
         next_start_ = next_end_ = 0;
         next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
         have_next_ = true;
@@ -1530,7 +1625,12 @@ public:
             tt::ScopedLock l(frame_lock_);
             if (have_next_) {
                 if (!next_.empty()) frame_.swap(next_);
+                else if (!next_raw_.empty()) frame_.clear();
                 raw_frame_.swap(next_raw_);
+                raw_sub_ = next_raw_sub_;
+                raw_stride_ = next_raw_stride_;
+                raw_src_h_ = next_raw_src_h_;
+                raw_bottom_up_ = next_raw_bottom_up_;
                 frame_start_ = next_start_; frame_end_ = next_end_;
                 frame_time_valid_ = next_time_valid_;
                 have_next_ = false;
@@ -1893,6 +1993,11 @@ public:
         if (surf) {
             static_cast<IVMRSurfaceAllocator7_ *>(a7_box->p)->PrepareSurface(id, surf, 0);
             VMRPRESENTATIONINFO7_ pi{};
+            std::vector<uint8_t> pixels, raw;
+            GUID raw_sub = {};
+            size_t raw_stride = 0;
+            LONG fw = 0, fh = 0, raw_src_h = 0;
+            bool raw_bottom_up = false;
             {
                 tt::ScopedLock l(frame_lock_);
                 pi.dwFlags = frame_time_valid_ ? 8u /* VMRSample_TimeValid */ : 0u;
@@ -1900,6 +2005,39 @@ public:
                 pi.rtStart = frame_start_;
                 pi.rtEnd = frame_end_;
                 pi.szAspectRatio = { arx_, ary_ };
+                fw = w_; fh = h_;
+                if (!frame_.empty()) pixels = frame_;
+                if (!raw_frame_.empty()) {
+                    raw = raw_frame_;
+                    raw_sub = raw_sub_;
+                    raw_stride = raw_stride_;
+                    raw_src_h = raw_src_h_;
+                    raw_bottom_up = raw_bottom_up_;
+                }
+            }
+            if (!pixels.empty() || !raw.empty()) {
+                DDSURFACEDESC2_r_ ddsd{};
+                ddsd.dwSize = sizeof(ddsd);
+                if (surf->Lock(nullptr, &ddsd, 0x00000001u /* DDLOCK_WAIT */ | 0x00000020u /* DDLOCK_WRITEONLY */, nullptr) >= 0) {
+                    if (ddsd.lpSurface && ddsd.lPitch > 0) {
+                        UINT dfmt = D3DFMT_UNKNOWN;
+                        const DDPIXELFORMAT_r_ &pf = ddsd.ddpfPixelFormat;
+                        if (pf.dwFlags & 0x00000004u /* DDPF_FOURCC */) {
+                            dfmt = pf.dwFourCC;
+                        } else if (pf.dwFlags & 0x00000040u /* DDPF_RGB */) {
+                            if (pf.dwRGBBitCount == 32) dfmt = (pf.dwFlags & 1u) ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
+                            else if (pf.dwRGBBitCount == 24) dfmt = D3DFMT_R8G8B8;
+                            else if (pf.dwRGBBitCount == 16) dfmt = (pf.dwGBitMask == 0x07E0u) ? D3DFMT_R5G6B5 : D3DFMT_X1R5G5B5;
+                        }
+                        if (dfmt == D3DFMT_UNKNOWN) dfmt = subtype_to_d3dfmt(raw_sub);
+                        LONG dw = (ddsd.dwWidth && (LONG)ddsd.dwWidth < fw) ? (LONG)ddsd.dwWidth : fw;
+                        LONG dh = (ddsd.dwHeight && (LONG)ddsd.dwHeight < fh) ? (LONG)ddsd.dwHeight : fh;
+                        UINT sh = ddsd.dwHeight ? ddsd.dwHeight : (UINT)dh;
+                        if (can_upload_surface(dfmt, pixels, raw, raw_sub) && dw > 0 && dh > 0)
+                            write_surface_bits((BYTE *)ddsd.lpSurface, (INT)ddsd.lPitch, dfmt, sh, dw, dh, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
+                    }
+                    surf->Unlock(nullptr);
+                }
             }
             if (p7_box) static_cast<IVMRImagePresenter7_ *>(p7_box->p)->PresentImage(id, &pi);
         }
@@ -2030,19 +2168,28 @@ public:
         }
         VMR9PresentationInfo pi = {};
         pi.lpSurf = surf;
-        std::vector<uint8_t> pixels;
-        LONG fw = 0, fh = 0;
+        std::vector<uint8_t> pixels, raw;
+        GUID raw_sub = {};
+        size_t raw_stride = 0;
+        LONG fw = 0, fh = 0, raw_src_h = 0;
+        bool raw_bottom_up = false;
         {
             tt::ScopedLock l(frame_lock_);
             pi.dwFlags = frame_time_valid_ ? 8u /* VMR9Sample_TimeValid */ : 0u;
             pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
             pi.szAspectRatio = { arx_, ary_ };
-            if (!frame_.empty()) {
-                pixels = frame_;
-                fw = w_; fh = h_;
+            fw = w_; fh = h_;
+            if (!frame_.empty()) pixels = frame_;
+            if (!raw_frame_.empty()) {
+                raw = raw_frame_;
+                raw_sub = raw_sub_;
+                raw_stride = raw_stride_;
+                raw_src_h = raw_src_h_;
+                raw_bottom_up = raw_bottom_up_;
             }
         }
-        if (!pixels.empty()) old_staging = upload(surf, pixels, fw, fh);
+        if (!pixels.empty() || !raw.empty())
+            old_staging = upload(surf, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up, fw, fh);
         if (pres_b) static_cast<IVMRImagePresenter9_ *>(pres_b->p)->PresentImage(id, &pi);
         if (old_staging) old_staging->Release();
         if (release_surf) surf->Release();
@@ -2059,17 +2206,177 @@ public:
             else memcpy(d, s, (size_t)w * 4);
         }
     }
-    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels, LONG fw, LONG fh)
+    static UINT subtype_to_d3dfmt(const GUID &sub)
+    {
+        if (sub == MEDIASUBTYPE_RGB32) return D3DFMT_X8R8G8B8;
+        if (sub == MEDIASUBTYPE_ARGB32) return D3DFMT_A8R8G8B8;
+        if (sub == MEDIASUBTYPE_RGB24) return D3DFMT_R8G8B8;
+        if (sub == MEDIASUBTYPE_RGB565) return D3DFMT_R5G6B5;
+        if (sub == MEDIASUBTYPE_RGB555) return D3DFMT_X1R5G5B5;
+        if (sub == MEDIASUBTYPE_ARGB1555_r) return D3DFMT_A1R5G5B5;
+        if (sub == MEDIASUBTYPE_ARGB4444_r) return D3DFMT_A4R4G4B4;
+        if (sub == MEDIASUBTYPE_NV12) return D3DFMT_NV12;
+        if (sub == MEDIASUBTYPE_YV12) return D3DFMT_YV12;
+        if (sub == MEDIASUBTYPE_YUY2) return D3DFMT_YUY2;
+        if (sub == MEDIASUBTYPE_UYVY_r) return D3DFMT_UYVY;
+        return D3DFMT_UNKNOWN;
+    }
+    static bool can_upload_surface(UINT dst_fmt, const std::vector<uint8_t> &pixels,
+                                   const std::vector<uint8_t> &raw, const GUID &raw_sub)
+    {
+        if (!raw.empty() && subtype_to_d3dfmt(raw_sub) == dst_fmt && dst_fmt != D3DFMT_UNKNOWN) return true;
+        if (dst_fmt == D3DFMT_X8R8G8B8 || dst_fmt == D3DFMT_A8R8G8B8) {
+            if (!pixels.empty()) return true;
+            UINT rf = subtype_to_d3dfmt(raw_sub);
+            return !raw.empty() && (rf == D3DFMT_NV12 || rf == D3DFMT_YV12 || rf == D3DFMT_YUY2 || rf == D3DFMT_UYVY);
+        }
+        return false;
+    }
+    static void write_surface_bits(BYTE *dst, INT dst_pitch, UINT dst_fmt, UINT surf_h, LONG w, LONG h,
+                                   const std::vector<uint8_t> &pixels, const std::vector<uint8_t> &raw,
+                                   const GUID &raw_sub, size_t raw_stride, LONG raw_src_h, bool raw_bottom_up)
+    {
+        if (dst_pitch <= 0 || w <= 0 || h <= 0) return;
+        UINT rf = subtype_to_d3dfmt(raw_sub);
+        if (!raw.empty() && rf == dst_fmt && raw_stride > 0 && raw_src_h >= h) {
+            if (dst_fmt == D3DFMT_NV12) {
+                size_t uv_src_h = ((size_t)raw_src_h + 1u) / 2u;
+                size_t uv_h = ((size_t)h + 1u) / 2u;
+                size_t uv_row = ((size_t)w + 1u) & ~1u;
+                if (raw.size() >= raw_stride * ((size_t)raw_src_h + uv_src_h)) {
+                    size_t y_copy = std::min((size_t)w, std::min(raw_stride, (size_t)dst_pitch));
+                    for (LONG y = 0; y < h; y++)
+                        memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, y_copy);
+                    const BYTE *src_uv = raw.data() + (size_t)raw_src_h * raw_stride;
+                    BYTE *dst_uv = dst + (size_t)surf_h * (size_t)dst_pitch;
+                    size_t uv_copy = std::min(uv_row, std::min(raw_stride, (size_t)dst_pitch));
+                    for (size_t y = 0; y < uv_h; y++)
+                        memcpy(dst_uv + y * (size_t)dst_pitch, src_uv + y * raw_stride, uv_copy);
+                }
+                return;
+            }
+            if (dst_fmt == D3DFMT_YV12) {
+                size_t uv_src_stride = (raw_stride + 1u) / 2u;
+                size_t uv_src_h = ((size_t)raw_src_h + 1u) / 2u;
+                size_t uv_dst_pitch = (size_t)dst_pitch / 2u;
+                size_t uv_w = ((size_t)w + 1u) / 2u;
+                size_t uv_h = ((size_t)h + 1u) / 2u;
+                if (raw.size() >= raw_stride * (size_t)raw_src_h + 2u * uv_src_stride * uv_src_h) {
+                    size_t y_copy = std::min((size_t)w, std::min(raw_stride, (size_t)dst_pitch));
+                    for (LONG y = 0; y < h; y++)
+                        memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, y_copy);
+                    const BYTE *src_v = raw.data() + (size_t)raw_src_h * raw_stride;
+                    const BYTE *src_u = src_v + uv_src_h * uv_src_stride;
+                    BYTE *dst_v = dst + (size_t)surf_h * (size_t)dst_pitch;
+                    BYTE *dst_u = dst_v + (((size_t)surf_h + 1u) / 2u) * uv_dst_pitch;
+                    size_t uv_copy = std::min(uv_w, std::min(uv_src_stride, uv_dst_pitch));
+                    for (size_t y = 0; y < uv_h; y++) {
+                        memcpy(dst_v + y * uv_dst_pitch, src_v + y * uv_src_stride, uv_copy);
+                        memcpy(dst_u + y * uv_dst_pitch, src_u + y * uv_src_stride, uv_copy);
+                    }
+                }
+                return;
+            }
+            if (dst_fmt == D3DFMT_YUY2 || dst_fmt == D3DFMT_UYVY) {
+                size_t row_bytes = std::min((((size_t)w + 1u) & ~1u) * 2u, std::min(raw_stride, (size_t)dst_pitch));
+                if (raw.size() >= raw_stride * (size_t)raw_src_h) {
+                    for (LONG y = 0; y < h; y++)
+                        memcpy(dst + (size_t)y * (size_t)dst_pitch, raw.data() + (size_t)y * raw_stride, row_bytes);
+                }
+                return;
+            }
+            size_t bpp = (dst_fmt == D3DFMT_R8G8B8) ? 3u
+                       : (dst_fmt == D3DFMT_X8R8G8B8 || dst_fmt == D3DFMT_A8R8G8B8) ? 4u : 2u;
+            size_t row_bytes = std::min((size_t)w * bpp, std::min(raw_stride, (size_t)dst_pitch));
+            if (raw.size() >= raw_stride * (size_t)raw_src_h) {
+                for (LONG y = 0; y < h; y++) {
+                    size_t sy = raw_bottom_up ? (size_t)(raw_src_h - 1 - y) : (size_t)y;
+                    BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
+                    const BYTE *srow = raw.data() + sy * raw_stride;
+                    if (dst_fmt == D3DFMT_X8R8G8B8) {
+                        uint32_t *d32 = (uint32_t *)drow;
+                        const uint32_t *s32 = (const uint32_t *)srow;
+                        for (size_t x = 0; x < row_bytes / 4u; x++) d32[x] = s32[x] | 0xFF000000u;
+                    } else {
+                        memcpy(drow, srow, row_bytes);
+                    }
+                }
+            }
+            return;
+        }
+        if (dst_fmt != D3DFMT_X8R8G8B8 && dst_fmt != D3DFMT_A8R8G8B8) return;
+        if (!pixels.empty()) {
+            copy_rows(dst, dst_pitch, pixels.data(), w, h, dst_fmt == D3DFMT_X8R8G8B8);
+            return;
+        }
+        if (raw.empty() || raw_stride == 0 || raw_src_h < h) return;
+        auto clamp8 = [](int v) -> BYTE { return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v)); };
+        auto yuv_to_bgra = [&](BYTE *px, int Y, int U, int V) {
+            int c = 298 * (Y - 16), u = U - 128, v = V - 128;
+            px[0] = clamp8((c + 516 * u + 128) >> 8);
+            px[1] = clamp8((c - 100 * u - 208 * v + 128) >> 8);
+            px[2] = clamp8((c + 409 * v + 128) >> 8);
+            px[3] = 0xff;
+        };
+        if (rf == D3DFMT_NV12) {
+            size_t uv_src_h = ((size_t)raw_src_h + 1u) / 2u;
+            if (raw.size() < raw_stride * ((size_t)raw_src_h + uv_src_h)) return;
+            const BYTE *src_uv = raw.data() + (size_t)raw_src_h * raw_stride;
+            for (LONG y = 0; y < h; y++) {
+                const BYTE *yrow = raw.data() + (size_t)y * raw_stride;
+                const BYTE *uvrow = src_uv + (size_t)(y / 2) * raw_stride;
+                BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
+                for (LONG x = 0; x < w && (size_t)x < raw_stride; x++) {
+                    size_t uvo = (size_t)(x & ~1);
+                    if (uvo + 1 >= raw_stride) break;
+                    yuv_to_bgra(drow + (size_t)x * 4u, yrow[x], uvrow[uvo], uvrow[uvo + 1]);
+                }
+            }
+        } else if (rf == D3DFMT_YV12) {
+            size_t uv_src_stride = (raw_stride + 1u) / 2u;
+            size_t uv_src_h = ((size_t)raw_src_h + 1u) / 2u;
+            if (raw.size() < raw_stride * (size_t)raw_src_h + 2u * uv_src_stride * uv_src_h) return;
+            const BYTE *src_v = raw.data() + (size_t)raw_src_h * raw_stride;
+            const BYTE *src_u = src_v + uv_src_h * uv_src_stride;
+            for (LONG y = 0; y < h; y++) {
+                const BYTE *yrow = raw.data() + (size_t)y * raw_stride;
+                const BYTE *vrow = src_v + (size_t)(y / 2) * uv_src_stride;
+                const BYTE *urow = src_u + (size_t)(y / 2) * uv_src_stride;
+                BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
+                for (LONG x = 0; x < w && (size_t)x < raw_stride; x++) {
+                    size_t cx = (size_t)(x / 2);
+                    if (cx >= uv_src_stride) break;
+                    yuv_to_bgra(drow + (size_t)x * 4u, yrow[x], urow[cx], vrow[cx]);
+                }
+            }
+        } else if (rf == D3DFMT_YUY2 || rf == D3DFMT_UYVY) {
+            if (raw.size() < raw_stride * (size_t)raw_src_h) return;
+            for (LONG y = 0; y < h; y++) {
+                const BYTE *srow = raw.data() + (size_t)y * raw_stride;
+                BYTE *drow = dst + (size_t)y * (size_t)dst_pitch;
+                for (LONG x = 0; x + 1 < w && (size_t)x * 2u + 3u < raw_stride; x += 2) {
+                    int y0, u, y1, v;
+                    if (rf == D3DFMT_YUY2) { y0 = srow[x * 2 + 0]; u = srow[x * 2 + 1]; y1 = srow[x * 2 + 2]; v = srow[x * 2 + 3]; }
+                    else { u = srow[x * 2 + 0]; y0 = srow[x * 2 + 1]; v = srow[x * 2 + 2]; y1 = srow[x * 2 + 3]; }
+                    yuv_to_bgra(drow + (size_t)x * 4u, y0, u, v);
+                    yuv_to_bgra(drow + (size_t)(x + 1) * 4u, y1, u, v);
+                }
+            }
+        }
+    }
+    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels,
+                               const std::vector<uint8_t> &raw, const GUID &raw_sub,
+                               size_t raw_stride, LONG raw_src_h, bool raw_bottom_up, LONG fw, LONG fh)
     {
         D3DSURFACE_DESC_ d = {};
         if (surf->GetDesc(&d) < 0) return nullptr;
-        if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) return nullptr;
+        if (!can_upload_surface(d.Format, pixels, raw, raw_sub)) return nullptr;
         LONG w = (LONG)d.Width < fw ? (LONG)d.Width : fw, h = (LONG)d.Height < fh ? (LONG)d.Height : fh;
         if (w <= 0 || h <= 0) return nullptr;
         D3DLOCKED_RECT_ lr;
         /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
         if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
-            copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
+            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
             surf->UnlockRect();
             return nullptr;
         }
@@ -2092,11 +2399,11 @@ public:
         }
         if (!stg && dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &stg, nullptr) < 0) stg = nullptr;
         if (stg && stg->LockRect(&lr, nullptr, 0) >= 0) {
-            copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
+            write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
             stg->UnlockRect();
             if (dev->UpdateSurface(stg, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
                 /* a surface UpdateSurface cannot write (not in the default pool): lock it */
-                copy_rows((BYTE *)lr.pBits, lr.Pitch, pixels.data(), w, h, true);
+                write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
                 surf->UnlockRect();
             }
         }
@@ -3299,6 +3606,27 @@ public:
     {
         return audio_end_stream_ > last_end_ ? audio_end_stream_ : last_end_;
     }
+    struct __attribute__((packed)) WAVEFORMATEXTENSIBLE_DS {
+        WAVEFORMATEX_DS Format;
+        WORD wValidBitsPerSample;
+        DWORD dwChannelMask;
+        GUID SubFormat;
+    };
+    static_assert(sizeof(WAVEFORMATEXTENSIBLE_DS) == 40, "WAVEFORMATEXTENSIBLE layout");
+    static DWORD default_channel_mask(WORD ch)
+    {
+        switch (ch) {
+        case 1: return 0x0004u;
+        case 2: return 0x0003u;
+        case 3: return 0x0007u;
+        case 4: return 0x0033u;
+        case 5: return 0x0037u;
+        case 6: return 0x003Fu;
+        case 7: return 0x013Fu;
+        case 8: return 0x063Fu;
+        default: return 0;
+        }
+    }
     HRESULT accept(const AM_MEDIA_TYPE *mt) override
     {
         if (!(mt->majortype == MEDIATYPE_Audio) || !(mt->formattype == FORMAT_WaveFormatEx) || !mt->pbFormat || mt->cbFormat < 16) return S_FALSE;
@@ -3306,7 +3634,16 @@ public:
         bool sub_ok = mt->subtype == MEDIASUBTYPE_PCM || mt->subtype == GUID_NULL_;
         bool pcm = sub_ok && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16 || wf->wBitsPerSample == 24 || wf->wBitsPerSample == 32);
         bool fl = (mt->subtype == MEDIASUBTYPE_IEEE_FLOAT || sub_ok) && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
-        if ((!pcm && !fl) || !wf->nChannels || wf->nChannels > 8 || !wf->nSamplesPerSec || !wf->nBlockAlign || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
+        bool ext = false;
+        if (wf->wFormatTag == 0xFFFEu && mt->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE_DS) && wf->cbSize >= 22) {
+            WAVEFORMATEXTENSIBLE_DS wfe{};
+            memcpy(&wfe, mt->pbFormat, sizeof(wfe));
+            bool ext_pcm = (wfe.SubFormat == MEDIASUBTYPE_PCM) && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16 || wf->wBitsPerSample == 24 || wf->wBitsPerSample == 32);
+            bool ext_fl = (wfe.SubFormat == MEDIASUBTYPE_IEEE_FLOAT) && wf->wBitsPerSample == 32;
+            bool sub_match = (mt->subtype == GUID_NULL_) || (ext_pcm && mt->subtype == MEDIASUBTYPE_PCM) || (ext_fl && mt->subtype == MEDIASUBTYPE_IEEE_FLOAT);
+            ext = sub_match && (ext_pcm || ext_fl) && wfe.wValidBitsPerSample <= wf->wBitsPerSample;
+        }
+        if ((!pcm && !fl && !ext) || !wf->nChannels || wf->nChannels > 8 || !wf->nSamplesPerSec || !wf->nBlockAlign || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
         if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
     }
@@ -3331,6 +3668,24 @@ public:
         if (!bps || bps > 0x0FFFFFFFull) return VFW_E_TYPE_NOT_ACCEPTED;
         /* normalize nAvgBytesPerSec from nSamplesPerSec * nBlockAlign so 0 or undersized values never cause SIGFPE */
         wf_.nAvgBytesPerSec = (DWORD)bps;
+        WAVEFORMATEXTENSIBLE_DS wfex{};
+        bool use_ext = (wf_.wFormatTag == 0xFFFEu || wf_.nChannels > 2);
+        if (use_ext) {
+            if (wf_.wFormatTag == 0xFFFEu && mt->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE_DS)) {
+                memcpy(&wfex, mt->pbFormat, sizeof(wfex));
+                wfex.Format.cbSize = 22;
+                wfex.Format.nAvgBytesPerSec = (DWORD)bps;
+                if (!wfex.wValidBitsPerSample) wfex.wValidBitsPerSample = wfex.Format.wBitsPerSample;
+            } else {
+                wfex.Format = wf_;
+                wfex.Format.wFormatTag = 0xFFFEu;
+                wfex.Format.cbSize = 22;
+                wfex.wValidBitsPerSample = wf_.wBitsPerSample;
+                wfex.dwChannelMask = default_channel_mask(wf_.nChannels);
+                wfex.SubFormat = (wf_.wFormatTag == 3) ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
+            }
+        }
+        WAVEFORMATEX_DS *open_wf = use_ext ? &wfex.Format : &wf_;
         IDirectSound_ *failed_ds = nullptr;
         HRESULT res = S_OK;
         {
@@ -3348,7 +3703,7 @@ public:
                 d.dwSize = sizeof d;
                 d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
                 d.dwBufferBytes = size_;
-                d.lpwfxFormat = &wf_;
+                d.lpwfxFormat = open_wf;
                 if (ds_->CreateSoundBuffer(&d, &buf_, nullptr) < 0) { buf_ = nullptr; failed_ds = ds_; ds_ = nullptr; res = VFW_E_NO_AUDIO_HARDWARE; }
                 else reset_buffer();
             } else {
@@ -3356,7 +3711,7 @@ public:
                 L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
                 L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
 #undef L
-                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, 0xFFFFFFFF /* WAVE_MAPPER */, &wf_, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
+                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, 0xFFFFFFFF /* WAVE_MAPPER */, open_wf, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
                 mm_.waveOutPause(wo_);
             }
             if (res >= 0) apply_volume();

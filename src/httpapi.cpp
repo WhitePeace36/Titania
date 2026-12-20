@@ -920,7 +920,7 @@ struct HttpUrlReg {
     HttpUrlGroup *v2_group = nullptr;  /* non-null for v2 HttpAddUrlToUrlGroup */
 };
 
-enum class OpKind { RecvReq, RecvBody, SendTx };
+enum class OpKind { RecvReq, RecvBody, SendTx, WaitDisc };
 
 struct PendingOp {
     OpKind kind = OpKind::RecvReq;
@@ -937,6 +937,7 @@ struct PendingOp {
     void *ov = nullptr;                /* nullptr => synchronous */
     /* Synchronous completion fields (live on waiter's stack when ov == nullptr) */
     pthread_cond_t *sync_cv = nullptr;
+    int sync_efd = -1;
     bool sync_done = false;
     ULONG sync_err = NO_ERROR;
     ULONG sync_bytes = 0;
@@ -1047,6 +1048,7 @@ struct HttpConn {
     bool tx_error = false;
     bool disconnect_after_tx = false;
     std::deque<PendingOp *> tx_ops;
+    std::deque<PendingOp *> disc_ops;
 
     size_t tx_pending() const { return tx_buf.size() - tx_off; }
 
@@ -1238,8 +1240,55 @@ void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG byt
         op->sync_err = win_err;
         op->sync_bytes = bytes;
         op->sync_done = true;
+        if (op->sync_efd >= 0) {
+            uint64_t one = 1;
+            (void)!write(op->sync_efd, &one, sizeof one);
+        }
         if (op->sync_cv) pthread_cond_signal(op->sync_cv);
     }
+}
+
+/* Wait for a synchronous PendingOp under g_mu (released before return), waking on CancelSynchronousIo. */
+void wait_sync_op_unlock(PendingOp &op, std::deque<PendingOp *> &list)
+{
+    if (op.sync_done) {
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) {
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        op.sync_cv = &cv;
+        while (!op.sync_done) pthread_cond_wait(&cv, &g_mu);
+        op.sync_cv = nullptr;
+        pthread_mutex_unlock(&g_mu);
+        pthread_cond_destroy(&cv);
+        return;
+    }
+    op.sync_efd = efd;
+    tt::SyncIo sio(true);
+    while (!op.sync_done) {
+        pthread_mutex_unlock(&g_mu);
+        struct pollfd pf = { efd, POLLIN, 0 };
+        int pr = sio.poll(&pf, 1, -1);
+        int se = errno;
+        if (pr > 0 && (pf.revents & POLLIN)) {
+            uint64_t sink = 0;
+            (void)!read(efd, &sink, sizeof sink);
+        }
+        pthread_mutex_lock(&g_mu);
+        if (!op.sync_done && pr < 0 && se == ECANCELED) {
+            for (auto it = list.begin(); it != list.end(); ++it) {
+                if (*it == &op) { list.erase(it); break; }
+            }
+            op.sync_err = ERR_OPERATION_ABORTED;
+            op.sync_bytes = 0;
+            op.sync_done = true;
+        }
+    }
+    op.sync_efd = -1;
+    pthread_mutex_unlock(&g_mu);
+    close(efd);
 }
 
 /* ================================================================== Listener management */
@@ -2290,6 +2339,11 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         conn->tx_ops.pop_front();
         complete_op_locked(op, ERR_NETNAME_DELETED, ST_CONNECTION_DISCONNECTED, 0, done);
     }
+    while (!conn->disc_ops.empty()) {
+        PendingOp *op = conn->disc_ops.front();
+        conn->disc_ops.pop_front();
+        complete_op_locked(op, NO_ERROR, 0, 0, done);
+    }
 
     int fd = conn->fd;
     conn->fd = -1;
@@ -2574,6 +2628,17 @@ void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::
     }
     for (const auto &kv : g_conns) {
         HttpConn *c = kv.second;
+        for (auto it = c->disc_ops.begin(); it != c->disc_ops.end();) {
+            PendingOp *op = *it;
+            bool match = op->queue == q && (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
+            if (match && (ov || !only_issuer || op->ov)) {
+                it = c->disc_ops.erase(it);
+                complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
+                any = true;
+            } else {
+                ++it;
+            }
+        }
         if (c->queue != q) continue;
         for (auto it = c->body_ops.begin(); it != c->body_ops.end();) {
             PendingOp *op = *it;
@@ -3898,7 +3963,6 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
         return ERR_IO_PENDING;
     }
 
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     PendingOp op;
     op.kind = OpKind::RecvReq;
     op.queue_obj = qobj.get();
@@ -3909,12 +3973,8 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
     op.buf_len = req_buf_len;
     op.issuer = tt_issuer();
     op.ov = nullptr;
-    op.sync_cv = &cv;
     q->recv_ops.push_back(&op);
-    while (!op.sync_done)
-        pthread_cond_wait(&cv, &g_mu);
-    pthread_mutex_unlock(&g_mu);
-    pthread_cond_destroy(&cv);
+    wait_sync_op_unlock(op, q->recv_ops);
     if (bytes_returned && (op.sync_err == NO_ERROR || op.sync_err == ERR_MORE_DATA))
         memcpy(bytes_returned, &op.sync_bytes, sizeof op.sync_bytes);
     return op.sync_err;
@@ -4046,7 +4106,6 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
         return ERR_IO_PENDING;
     }
 
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     PendingOp op;
     op.kind = OpKind::RecvBody;
     op.queue_obj = qobj.get();
@@ -4058,7 +4117,6 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     op.buf_written = pre_written;
     op.issuer = tt_issuer();
     op.ov = nullptr;
-    op.sync_cv = &cv;
     conn->body_ops.push_back(&op);
     wake_io_locked();
     if (!done.empty()) {
@@ -4066,10 +4124,8 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
         flush_async_done(done);
         pthread_mutex_lock(&g_mu);
     }
-    while (!op.sync_done)
-        pthread_cond_wait(&cv, &g_mu);
-    pthread_mutex_unlock(&g_mu);
-    pthread_cond_destroy(&cv);
+    if (op.sync_done) pthread_mutex_unlock(&g_mu);
+    else wait_sync_op_unlock(op, conn->body_ops);
     if (bytes_returned && (op.sync_err == NO_ERROR || op.sync_err == ERR_HANDLE_EOF))
         memcpy(bytes_returned, &op.sync_bytes, sizeof op.sync_bytes);
     return op.sync_err;
@@ -4280,7 +4336,6 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_IO_PENDING;
     }
 
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     PendingOp op;
     op.kind = OpKind::SendTx;
     op.queue_obj = qobj.get();
@@ -4290,19 +4345,16 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     op.tx_end_seq = end_seq;
     op.issuer = tt_issuer();
     op.ov = nullptr;
-    op.sync_cv = &cv;
     conn->tx_ops.push_back(&op);
     wake_io_locked();
-    /* Flush any prior async completions BEFORE blocking in pthread_cond_wait (M2) */
+    /* Flush any prior async completions BEFORE blocking (M2) */
     if (!done.empty()) {
         pthread_mutex_unlock(&g_mu);
         flush_async_done(done);
         pthread_mutex_lock(&g_mu);
     }
-    while (!op.sync_done)
-        pthread_cond_wait(&cv, &g_mu);
-    pthread_mutex_unlock(&g_mu);
-    pthread_cond_destroy(&cv);
+    if (op.sync_done) pthread_mutex_unlock(&g_mu);
+    else wait_sync_op_unlock(op, conn->tx_ops);
     if (bytes_sent && op.sync_err == NO_ERROR)
         memcpy(bytes_sent, &op.sync_bytes, sizeof op.sync_bytes);
     return op.sync_err;
@@ -4412,7 +4464,6 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
         return ERR_IO_PENDING;
     }
 
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     PendingOp op;
     op.kind = OpKind::SendTx;
     op.queue_obj = qobj.get();
@@ -4422,7 +4473,6 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     op.tx_end_seq = end_seq;
     op.issuer = tt_issuer();
     op.ov = nullptr;
-    op.sync_cv = &cv;
     conn->tx_ops.push_back(&op);
     wake_io_locked();
     if (!done.empty()) {
@@ -4430,10 +4480,8 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
         flush_async_done(done);
         pthread_mutex_lock(&g_mu);
     }
-    while (!op.sync_done)
-        pthread_cond_wait(&cv, &g_mu);
-    pthread_mutex_unlock(&g_mu);
-    pthread_cond_destroy(&cv);
+    if (op.sync_done) pthread_mutex_unlock(&g_mu);
+    else wait_sync_op_unlock(op, conn->tx_ops);
     if (bytes_sent && op.sync_err == NO_ERROR)
         memcpy(bytes_sent, &op.sync_bytes, sizeof op.sync_bytes);
     return op.sync_err;
@@ -4691,10 +4739,37 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
         return ERR_OPERATION_ABORTED;
     }
     auto cit = g_conns.find(conn_id);
-    bool alive = (cit != g_conns.end() && cit->second && !cit->second->closing);
-    pthread_mutex_unlock(&g_mu);
-    if (!alive) return ERR_CONNECTION_INVALID;
-    return ERR_NOT_SUPPORTED;
+    HttpConn *conn = (cit != g_conns.end() && cit->second && !cit->second->closing) ? cit->second : nullptr;
+    if (!conn) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_CONNECTION_INVALID;
+    }
+    if (ov) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op) { pthread_mutex_unlock(&g_mu); return ERR_OUTOFMEMORY; }
+        tt_overlapped_start(ov);
+        auto *ovp = (OVERLAPPED_ *)ov;
+        ovp->InternalHigh = 0;
+        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+        op->kind = OpKind::WaitDisc;
+        op->queue_obj = qobj.get();
+        __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
+        op->queue = q;
+        op->issuer = tt_issuer();
+        op->ov = ov;
+        conn->disc_ops.push_back(op);
+        pthread_mutex_unlock(&g_mu);
+        return ERR_IO_PENDING;
+    }
+    PendingOp op;
+    op.kind = OpKind::WaitDisc;
+    op.queue_obj = qobj.get();
+    op.queue = q;
+    op.issuer = tt_issuer();
+    op.ov = nullptr;
+    conn->disc_ops.push_back(&op);
+    wait_sync_op_unlock(op, conn->disc_ops);
+    return op.sync_err;
 }
 
 static WINAPI ULONG tt_HttpWaitForDisconnect(HANDLE queue, uint64_t conn_id, void *ov)

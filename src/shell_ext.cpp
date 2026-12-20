@@ -4369,28 +4369,15 @@ pthread_mutex_t acc_lres_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<AccLresEntry> acc_lres_table;
 uint32_t acc_lres_next = 0;
 
-bool acc_ensure_private_dir(const std::string &path)
-{
-    struct stat st = {};
-    if (lstat(path.c_str(), &st) == 0) {
-        if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
-        return access(path.c_str(), R_OK | W_OK | X_OK) == 0;
-    }
-    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
-    if (lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
-    return access(path.c_str(), R_OK | W_OK | X_OK) == 0;
-}
-
 std::string acc_lres_dir()
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && rt[0] == '/') {
+    if (rt && rt[0] == '/' && tt_safe_parent_dir(rt)) {
         std::string d = std::string(rt) + "/titania-oleacc-" + std::to_string((unsigned long)getuid());
-        if (acc_ensure_private_dir(d)) return d;
+        if (tt_private_dir(d.c_str())) return d;
     }
-    std::string fb = "/tmp/titania-oleacc-" + std::to_string((unsigned long)getuid());
-    if (acc_ensure_private_dir(fb)) return fb;
-    return {};
+    char b[4096];
+    return tt_tmp_private_dir("titania-oleacc", b, sizeof b) ? std::string(b) : std::string();
 }
 
 std::string acc_lres_file_path(const std::string &dir, uint32_t tok)

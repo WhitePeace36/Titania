@@ -418,8 +418,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         *(SOCKET *)out = h; return done(sizeof(SOCKET));
     case 0x98000004: {   /* SIO_KEEPALIVE_VALS: { onoff, keepalivetime ms, keepaliveinterval ms } */
         if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
-        if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
         if (!in || inl < 12) return ov ? keep_fail(WSAEFAULT) : (set_wsa(WSAEFAULT), SOCKET_ERROR);
+        if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
         const ULONG *k = (const ULONG *)in;
         int on = k[0] != 0, idle = (int)(k[1] / 1000), intvl = (int)(k[2] / 1000);
         setsockopt(r.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);

@@ -556,9 +556,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     int of = O_CLOEXEC;
+    bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: every write at the end, atomic across writers (O_APPEND) */
-    of |= ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    of |= (max_allow && !append ? O_RDWR : (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     size_t wl = strlen(wpath);
     bool trailing = wl && (wpath[wl - 1] == '\\' || wpath[wl - 1] == '/');
     /* the last component a symlink (one lstat for anything else): FILE_FLAG_OPEN_REPARSE_POINT on a reparse point (a
@@ -770,9 +771,20 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_err(1920 /* ERROR_CANT_ACCESS_FILE */, (NTSTATUS)0xC0000279 /* STATUS_IO_REPARSE_TAG_NOT_HANDLED */);
         return INVALID_HANDLE_VALUE;
     }
-    bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !truncate) || S_ISSOCK(st.st_mode));
+    bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow && !truncate) || S_ISSOCK(st.st_mode));
     int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
-    if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
+    if (fd < 0 && (errno == EACCES || errno == EROFS) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
+        /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
+        fd = open(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
+        if (fd >= 0) {
+            rights &= ~0x00000116u;   /* strip FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES */
+            granted &= ~0x00000116u;
+        }
+    }
+    if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) {
+        fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
+        if (fd >= 0 && max_allow) { rights &= ~0x00000117u; granted &= ~0x00000117u; }
+    }
     struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
     if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }
     if (fd < 0 && (of & O_NOFOLLOW) && errno == ELOOP) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
@@ -1017,12 +1029,20 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
         return h;
     }
+    bool max_allow = (acc & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile */
-    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | (max_allow && !append ? O_RDWR : (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
-    int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
-    if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
+    int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
+    if (fd < 0 && (errno == EACCES || errno == EROFS) && max_allow && !wr) {
+        fd = open(up, (of & ~O_ACCMODE) | O_RDONLY, 0644);
+        if (fd >= 0) { rights &= ~0x00000116u; granted &= ~0x00000116u; }
+    }
+    if (fd < 0 && errno == EACCES && !rd && !wr) {
+        fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
+        if (fd >= 0 && max_allow) { rights &= ~0x00000117u; granted &= ~0x00000117u; }
+    }
     if (fd < 0) {
         tt_set_last_error(errno == ENOENT || errno == ELOOP ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno));
         return INVALID_HANDLE_VALUE;
@@ -1424,11 +1444,11 @@ static inline bool io_locked(tt_object *o, int fd, const OVERLAPPED *ov, bool se
  * size Titania reports) or fail with ERROR_INVALID_PARAMETER, as on Windows; the position is the OVERLAPPED's offset,
  * else the file pointer. (The buffer's own alignment, which Windows checks against the device, is not checked.)
  * u.file.unbuffered is set for regular files only. */
-static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLAPPED *ov, DWORD n, bool write)
+static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLAPPED *ov, DWORD n, bool write, bool append = false)
 {
     uint64_t at = ov ? ((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : (uint64_t)lseek(fd, 0, SEEK_CUR);
-    struct stat st;   /* FILE_WRITE_TO_END_OF_FILE: the real end must be aligned (a read at ~0 stays rejected) */
-    if (write && ov && (ov->Offset & ov->OffsetHigh) == ~0u) at = fstat(fd, &st) ? 1 : (uint64_t)st.st_size;
+    struct stat st;   /* FILE_WRITE_TO_END_OF_FILE / FILE_APPEND_DATA: the real end must be aligned (a read at ~0 stays rejected) */
+    if (write && (append || (ov && (ov->Offset & ov->OffsetHigh) == ~0u))) at = fstat(fd, &st) ? 1 : (uint64_t)st.st_size;
     return (at | n) & 511;
 }
 /* A synchronous handle's transfer that can wait (a pipe, FIFO, terminal or device: CreatePipe's ends, a FIFO or /dev
@@ -1532,9 +1552,12 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (nread) *nread = (DWORD)r;
     bool eof = r == 0 && n;
     if (!seek && eof && !isatty(fd)) {   /* a pipe whose writer closed */
-        if (ov) tt_overlapped_complete(o.get(), ov, 0xC000014B /* STATUS_PIPE_BROKEN */, 0, false);
-        struct stat st; if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) { set_file_err(109 /* ERROR_BROKEN_PIPE */, (NTSTATUS)0xC000014B); return FALSE; }
-        return TRUE;
+        struct stat st;
+        if (!fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) {
+            if (ov) tt_overlapped_complete(o.get(), ov, 0xC000014B /* STATUS_PIPE_BROKEN */, 0, false);
+            set_file_err(109 /* ERROR_BROKEN_PIPE */, (NTSTATUS)0xC000014B);
+            return FALSE;
+        }
     }
     /* an unbuffered overlapped read without io_uring: done, but reported pending with its packet, as there */
     bool pend = ov && seek && o->u.file.overlapped && o->u.file.unbuffered;
@@ -1698,7 +1721,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
     bool to_end = seek && (ov->Offset & ov->OffsetHigh) == ~0u;   /* FILE_WRITE_TO_END_OF_FILE (bug: pwrite(-1) EINVAL, or offset 0 via io_uring) */
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, true)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, true, o->u.file.append)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
@@ -1711,7 +1734,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
-    else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
+    else if (!o->u.file.append && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else if (to_end) r = write_at_end(fd, buf, n, !o->u.file.overlapped);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
@@ -1762,12 +1785,14 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (!o) return FALSE;
     if (n && !b) { tt_set_last_error(write ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
     int fd = o->u.file.fd;
-    bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && !o->u.file.pipe && !o->u.file.append && seekable(o.get(), fd);
+    if (o->u.file.pipe) {
+        extern BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ov, io_completion_t cb, bool write);
+        return tt_pipe_io_ex(h, o.get(), b, n, ov, cb, write);
+    }
+    bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && seekable(o.get(), fd);
     DWORD last = tt_get_last_error();
-    /* a server end whose client is not accepted yet has no fd: still a pipe (bug: it went the device path, FALSE/997) */
-    bool is_pipe = o->u.file.pipe != nullptr;
-    if (!file && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && (fd >= 0 || is_pipe)) {
-        if (o->u.file.overlapped && (fd > 2 || is_pipe)) {   /* pipes, devices: pend without a thread, the routine as an APC */
+    if (!file && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && fd >= 0) {
+        if (o->u.file.overlapped && fd > 2) {   /* pipes, devices: pend without a thread, the routine as an APC */
             int u = tt_async_io(h, o.get(), ov, b, n, write, NULL, cb);
             if (u == 0) return FALSE;
             tt_set_last_error(last);
@@ -1790,21 +1815,28 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     }
     if (!file) {   /* HID and comm devices */
         DWORD r = 0;
-        BOOL ok = write ? tt_WriteFile(h, b, n, &r, ov) : tt_ReadFile(h, b, n, &r, ov);
-        if (ok) queue_ex_apc(cb, 0, r, ov);
+        BOOL ok = write ? tt_WriteFile(h, b, n, &r, o->u.file.overlapped ? ov : NULL)
+                        : tt_ReadFile(h, b, n, &r, o->u.file.overlapped ? ov : NULL);
+        if (ok) {
+            ov->InternalHigh = r;
+            __atomic_store_n(&ov->Internal, 0, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
+            queue_ex_apc(cb, 0, r, ov);
+            tt_set_last_error(last);
+        }
         return ok;
     }
     /* sector-aligned as for ReadFile (bug: unchecked, a misaligned ReadFileEx succeeded) */
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, write)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, write, o->u.file.append)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }   /* no routine */
-    if (o->u.file.overlapped) {
+    if (o->u.file.overlapped && !(write && o->u.file.append)) {
         int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
         if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }
         if (u == 0) return FALSE;
     }
     off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
     int64_t r;
-    if (write && off == -1) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE (uring.cpp leaves it here) */
+    if (write && (o->u.file.append || off == -1)) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE / FILE_APPEND_DATA */
     else {
         do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
         r = write ? write_rest(fd, b, n, r, off) : read_rest(fd, b, n, r, off);   /* (as file_read/file_write) */

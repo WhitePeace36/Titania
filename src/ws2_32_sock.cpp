@@ -228,7 +228,7 @@ void tt_ws2::excl_bind_remove(tt_sock *s, uint16_t *out_port)
 void tt_ws2::excl_bind_promote_port(uint16_t port)
 {
     if (!port) return;
-    struct cand { tt::Ref o; tt_sock *s; bool do_bind, do_listen; int backlog; sockaddr_storage ss; socklen_t ss_len; };
+    struct cand { tt::Ref o; tt_sock *s; bool do_bind, do_listen, reuse, excl; int backlog; sockaddr_storage ss; socklen_t ss_len; };
     std::vector<cand> todo;
     {
         tt::ScopedLock lk(excl_bind_m);
@@ -248,7 +248,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
             int refs = __atomic_load_n(&e.o->refs, __ATOMIC_RELAXED);
             while (refs > 0 && !__atomic_compare_exchange_n(&e.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
             if (refs <= 0) continue;
-            todo.push_back({ tt::Ref(e.o), e.s, need_bind, need_listen, e.backlog, e.ss, e.ss_len });
+            todo.push_back({ tt::Ref(e.o), e.s, need_bind, need_listen, e.reuse, e.excl, e.backlog, e.ss, e.ss_len });
         }
     }
     for (auto &c : todo) {
@@ -258,9 +258,9 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
         if (fd < 0) { pthread_mutex_unlock(&c.s->m); continue; }
         bool bound_ok = !c.do_bind;
         if (c.do_bind) {
-            int one = 1;
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+            int opt = (c.reuse && !c.excl) ? 1 : 0;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
             if (!bind(fd, (const sockaddr *)&c.ss, c.ss_len)) {
                 bound_ok = true;
                 mark_bound(c.s, fd);
@@ -283,8 +283,10 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                 }
             }
             if (can_listen) {
-                int one = 1;
-                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                if (c.reuse && !c.excl) {
+                    int one = 1;
+                    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                }
                 if (listen(fd, c.backlog)) {
                     tt::ScopedLock lk(excl_bind_m);
                     for (auto &e : excl_binds) if (e.s == c.s) { e.active_listener = false; break; }
@@ -348,6 +350,8 @@ static void sock_teardown(tt_object *o)
     bool note_armed = s->note_armed; s->note_armed = false;
     __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
+    tt_futex_wake(&s->rq_len, INT32_MAX);
+    tt_futex_wake(&s->wq_len, INT32_MAX);
     bool fin = false;
     if (!c.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
@@ -501,7 +505,7 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
             bool defer_shut = false;
             {
                 tt::ScopedLock l(r.s->m);
-                if (r.s->snd_buf) { r.s->snd_shut_pending = true; defer_shut = true; }
+                if (r.s->snd_buf || !r.s->wq.empty()) { r.s->snd_shut_pending = true; defer_shut = true; }
             }
             if (!defer_shut && shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) return fail();
         }
@@ -537,22 +541,52 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
         }
     }
     bool is_tcp_ip = r.s->type == SOCK_STREAM && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6);
+    bool is_udp_ip = r.s->type == SOCK_DGRAM && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6);
+    bool is_ip_bind = is_tcp_ip || is_udp_ip;
     bool win_reuse = emu_get(r.s, 0xFFFF, 0x0004) != 0;
     bool win_excl = emu_get(r.s, 0xFFFF, ~0x0004) != 0;
     tcp_bind_ent bent = {};
     bool deferred = false;
-    if (is_tcp_ip) {
+    if (is_ip_bind) {
         bent = make_bind_ent(r.s, r.fd, ss, n, win_reuse, win_excl);
         if (int cerr = tcp_bind_reserve(bent)) { set_wsa(cerr); return SOCKET_ERROR; }
-        /* Keep kernel SO_REUSEADDR=1 + SO_REUSEPORT=1 on TCP/IP sockets so Linux allows Windows-legal
-         * wildcard+specific simultaneous bind/listen and SO_REUSEADDR binds; Windows conflict rules and
-         * FIFO standby listener handoff are enforced via excl_binds above. */
-        int one = 1;
-        setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        /* Apply Win11 reuse semantics on the kernel socket: only enable kernel SO_REUSEADDR +
+         * SO_REUSEPORT when SO_REUSEADDR is explicitly set without SO_EXCLUSIVEADDRUSE, preserving
+         * cross-process bind()/listen() exclusivity and SO_EXCLUSIVEADDRUSE enforcement. */
+        int opt = (win_reuse && !win_excl) ? 1 : 0;
+        setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+        setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
     }
     if (bind(r.fd, (sockaddr *)&ss, n)) {
         int e = errno;
+        if (e == EADDRINUSE && is_udp_ip && !win_excl) {
+            /* In-process UDP wildcard + specific bind (e.g. 0.0.0.0:P + 127.0.0.1:P) already passed
+             * Windows conflict rules in tcp_bind_reserve above; enable SO_REUSEADDR on both sockets
+             * so Linux allows both to bind and receive packets. */
+            std::vector<tt::Ref> peers;
+            {
+                tt::ScopedLock lk(excl_bind_m);
+                for (const auto &ex : excl_binds) {
+                    if (ex.s == r.s || ex.type != SOCK_DGRAM || ex.port != bent.port || !ex.o || ex.excl) continue;
+                    int ov = bind_overlap(ex, bent);
+                    if (ov == 2 || ov == 3) {
+                        int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
+                        while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                        if (refs > 0) peers.push_back(tt::Ref(ex.o));
+                    }
+                }
+            }
+            if (!peers.empty()) {
+                int one = 1;
+                for (auto &po : peers) {
+                    int pfd = __atomic_load_n(&po->u.file.fd, __ATOMIC_ACQUIRE);
+                    if (pfd >= 0) setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                }
+                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
+                else e = errno;
+            }
+        }
         if (e == EADDRINUSE && is_tcp_ip) {
             /* If no Windows conflict exists (checked above), Linux EADDRINUSE happens only when
              * another socket in this process overlaps this address/port (e.g. SO_REUSEADDR same-addr
@@ -569,23 +603,37 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 bent.deferred_bind = true;
                 tcp_bind_update(bent);
                 e = 0;
+            } else if (!win_reuse && !win_excl) {
+                /* Windows allows binding over a prior connection's TIME_WAIT without SO_REUSEADDR;
+                 * retry briefly with SO_REUSEADDR=1 (keeping SO_REUSEPORT=0) then clear it back to 0. */
+                int one = 1, zero = 0;
+                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
+                else e = errno;
+                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
             }
         }
-        if (e == EADDRINUSE && !is_tcp_ip) {
-            int ru = 0; socklen_t rl = sizeof ru;
-            if (!getsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &ru, &rl) && ru) {
+        if (e == EADDRINUSE) {
+            if (is_ip_bind && win_reuse) {
+                excl_bind_remove(r.s);
                 set_wsa(WSAEACCES); return SOCKET_ERROR;
+            }
+            if (!is_ip_bind) {
+                int ru = 0; socklen_t rl = sizeof ru;
+                if (!getsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &ru, &rl) && ru) {
+                    set_wsa(WSAEACCES); return SOCKET_ERROR;
+                }
             }
         }
         if (e) {
-            if (is_tcp_ip) excl_bind_remove(r.s);
+            if (is_ip_bind) excl_bind_remove(r.s);
             errno = e;
             return fail();
         }
     }
     if (!deferred) mark_bound(r.s, r.fd);
     dup_unbound_clear(h);
-    if (is_tcp_ip && !bent.port && !deferred) {
+    if (is_ip_bind && !bent.port && !deferred) {
         sockaddr_storage got = {}; socklen_t gl = sizeof got;
         if (!getsockname(r.fd, (sockaddr *)&got, &gl)) {
             bent = make_bind_ent(r.s, r.fd, got, gl, win_reuse, win_excl);
@@ -908,7 +956,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
         if (__builtin_expect(tt_debug >= 3, 0)) trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
-        if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
+        if (!(flags & 8) || (flags & 3) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
     }
     return wsa_ok((int)got);
 }
@@ -930,13 +978,21 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) a = nullptr, alen = nullptr;   /* ignored, left untouched */
-    sockaddr_storage ss; iovec v = { b, (size_t)(len > 0 ? len : 0) };
-    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
-    ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
-    if (k < 0) return fail();
-    if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
-    if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
-    return wsa_ok((int)k);
+    size_t got = 0, want = len > 0 ? (size_t)len : 0;
+    sockaddr_storage ss;
+    msghdr m = {};
+    for (;;) {
+        iovec v = { b + got, want - got };
+        memset(&m, 0, sizeof m);
+        m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
+        ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
+        if (k < 0) { if (got) break; return fail(); }
+        if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
+        if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
+        got += (size_t)k;
+        if (!(flags & 8) || (flags & 3) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
+    }
+    return wsa_ok((int)got);
 }
 static bool unbound_addr(const sockaddr_storage *a)
 {
@@ -1471,14 +1527,14 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
     case 0x0004: case ~0x0004: {   /* SO_REUSEADDR and SO_EXCLUSIVEADDRUSE exclude each other */
-        bool is_tcp_ip = r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6);
+        bool is_ip = (r.s->type == SOCK_STREAM || r.s->type == SOCK_DGRAM) && (r.s->family == AF_INET || r.s->family == AF_INET6);
         int ru = 0;
-        if (is_tcp_ip) ru = emu_get(r.s, 0xFFFF, 0x0004);
+        if (is_ip) ru = emu_get(r.s, 0xFFFF, 0x0004);
         else { socklen_t n = sizeof ru; getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &ru, &n); }
         if (v && (opt == 0x0004 ? emu_get(r.s, 0xFFFF, ~0x0004) : ru)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         if (opt == 0x0004) {
             emu_set(r.s, 0xFFFF, 0x0004, v != 0);
-            if (!is_tcp_ip) return sso(s, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v);
+            if (!is_ip) return sso(s, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v);
             return 0;
         }
         emu_set(r.s, 0xFFFF, ~0x0004, v != 0);
@@ -1697,7 +1753,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
     case 0x0004:
-        if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6))
+        if ((r.s->type == SOCK_STREAM || r.s->type == SOCK_DGRAM) && (r.s->family == AF_INET || r.s->family == AF_INET6))
             return put_val(emu_get(r.s, 0xFFFF, 0x0004) != 0);
         if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR;
         return put_val(v != 0);
@@ -2330,9 +2386,37 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(r.s, bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
-    msghdr m = {}; m.msg_iov = v.p; m.msg_iovlen = n;
-    if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
-    ssize_t k = do_recvmsg(r, &m, hf, true, ov != nullptr);
+    msghdr m = {};
+    bool waitall = ((*flags & 8u) != 0) && !(*flags & 3u) && r.s->type == SOCK_STREAM && (!r.s->nonblock || ov != nullptr);
+    size_t want = 0;
+    for (DWORD i = 0; i < n; i++) want += v.p[i].iov_len;
+    size_t got = 0, idx = 0, off = 0;
+    ssize_t k = 0;
+    for (;;) {
+        iovec head_saved{};
+        bool patched = false;
+        if (off) {
+            head_saved = v.p[idx];
+            v.p[idx].iov_base = (char *)v.p[idx].iov_base + off;
+            v.p[idx].iov_len -= off;
+            patched = true;
+        }
+        memset(&m, 0, sizeof m);
+        m.msg_iov = v.p + idx; m.msg_iovlen = (size_t)n - idx;
+        if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
+        k = do_recvmsg(r, &m, hf, true, ov != nullptr);
+        if (patched) v.p[idx] = head_saved;
+        if (k < 0) { if (got) k = (ssize_t)got; break; }
+        got += (size_t)k;
+        if (!waitall || !k || got >= want) { k = (ssize_t)got; break; }
+        size_t adv = (size_t)k;
+        while (idx < n && adv >= v.p[idx].iov_len - off) {
+            adv -= v.p[idx].iov_len - off;
+            off = 0;
+            idx++;
+        }
+        off += adv;
+    }
     if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
         static unsigned wsa_recv_n;
         int e = errno;

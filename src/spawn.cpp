@@ -262,6 +262,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
             uint32_t pflags = 0;
             if (!tt_pipe_inherit_info(o, &src, path, &pflags)) return false;
             e->flags |= pflags;
+            if (pflags & 64) { *fd_out = export_dup(src); close(src); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
             break;
         }
         src = o->u.file.fd;

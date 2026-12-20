@@ -5682,3 +5682,15 @@ src/dsound.cpp            ^(dsound|wave_1346_gfx_wsi_audio_siblings)\b
 src/dsound_internal.h     ^(dsound|wave_1346_gfx_wsi_audio_siblings)\b
 src/winmm_wave.cpp        ^(winmm|wave_1346_gfx_wsi_audio_siblings)\b
 src/winmm_midi.cpp        ^(midi|wave_1346_gfx_wsi_audio_siblings)\b
+# wave_1349_reg_pipe_net_dshow: Wave 1349 regression hunt fixes & file/pipe/net/dshow siblings
+tests/wave_1349_reg_pipe_net_dshow.c ^wave_1349_reg_pipe_net_dshow\b
+src/pipe.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/ws2_32_sock.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/ws2_32.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/ws2_32_ext.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/urlmon.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/dshow_render.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/file.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/httpapi.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/ntdll_sysinfo.cpp ^wave_1349_reg_pipe_net_dshow\b
+src/shell_ext.cpp ^wave_1349_reg_pipe_net_dshow\b

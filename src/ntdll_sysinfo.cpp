@@ -42,6 +42,7 @@ extern int tt_process_is_32bit(HANDLE h);
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 
 void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);
@@ -976,7 +977,7 @@ static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULON
 namespace {
 pthread_mutex_t cpuset_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ULONG> process_sets;                            /* SetProcessDefaultCpuSets */
-std::unordered_map<pid_t, std::vector<ULONG>> thread_sets;  /* SetThreadSelectedCpuSets, by tid */
+std::unordered_map<uint64_t, std::vector<ULONG>> thread_sets;  /* SetThreadSelectedCpuSets, by t->serial */
 
 /* ids -> a mask of logical indexes; false: an unknown id */
 bool sets_mask(const ULONG *ids, ULONG n, uint64_t *mask)
@@ -1077,8 +1078,19 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     if (!copy_ids(ids, count, local, &mask)) return FALSE;
     tt::ScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
-    if (count) thread_sets[t->tid] = std::move(local);
-    else thread_sets.erase(t->tid);   /* back to the process default */
+    if (count) {
+        if (thread_sets.size() > 64) {
+            std::unordered_set<uint64_t> live;
+            pthread_mutex_lock(&tt_threads_lock);
+            for (tt_thread *lt = tt_threads; lt; lt = lt->next)
+                if (!lt->finished) live.insert(lt->serial);
+            pthread_mutex_unlock(&tt_threads_lock);
+            for (auto it = thread_sets.begin(); it != thread_sets.end(); )
+                if (live.find(it->first) == live.end()) it = thread_sets.erase(it);
+                else ++it;
+        }
+        thread_sets[t->serial] = std::move(local);
+    } else thread_sets.erase(t->serial);   /* back to the process default */
     __atomic_store_n(&t->cpu_sets, mask, __ATOMIC_RELAXED);
     tt_thread_apply_affinity(t);
     return TRUE;
@@ -1092,7 +1104,7 @@ static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG 
     std::vector<ULONG> snap;
     {
         tt::ScopedLock l(cpuset_lock);
-        auto it = thread_sets.find(t->tid);
+        auto it = thread_sets.find(t->serial);
         if (it != thread_sets.end()) snap = it->second;
     }
     return give_ids(snap, ids, count, required);

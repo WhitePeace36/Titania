@@ -3609,6 +3609,105 @@ static const DefaultZoneDef g_default_zones[5] = {
     { u"Restricted sites", u"This zone contains Web sites that could potentially damage your computer or data.", u"inetcpl.cpl#00004481", 0x12000, 0x12000, 0x12000, 0x03 },
 };
 
+static const struct { DWORD action; DWORD pol[5]; } k_win11_zone_pols[] = {
+    /* Zones: 0=LocalMachine, 1=Intranet, 2=Trusted, 3=Internet, 4=Untrusted */
+    { 0x1001, { 0, 1, 1, 1, 3 } }, /* URLACTION_DOWNLOAD_SIGNED_ACTIVEX */
+    { 0x1004, { 0, 3, 1, 3, 3 } }, /* URLACTION_DOWNLOAD_UNSIGNED_ACTIVEX */
+    { 0x1200, { 0, 0, 0, 0, 3 } }, /* URLACTION_ACTIVEX_RUN */
+    { 0x1201, { 0, 3, 1, 3, 3 } }, /* URLACTION_ACTIVEX_OVERRIDE_OBJECT_SAFETY */
+    { 0x1203, { 3, 3, 3, 3, 3 } }, /* URLACTION_ACTIVEX_OVERRIDE_SCRIPT_SAFETY */
+    { 0x1204, { 0, 1, 0, 3, 3 } }, /* URLACTION_ACTIVEX_OVERRIDE_DATA_SAFETY */
+    { 0x1206, { 0, 0, 0, 3, 3 } }, /* URLACTION_ACTIVEX_ALLOW_TDC */
+    { 0x1208, { 0, 0, 0, 0, 3 } }, /* URLACTION_ACTIVEX_NO_WEBOC_SCRIPT */
+    { 0x1209, { 0, 3, 3, 3, 3 } }, /* URLACTION_ACTIVEX_OVERRIDE_REPURPOSEDETECTION */
+    { 0x120A, { 0, 3, 3, 3, 3 } }, /* URLACTION_ACTIVEX_OVERRIDE_OPTIN */
+    { 0x120B, { 0, 0, 0, 3, 3 } }, /* URLACTION_ACTIVEX_SCRIPTLET_RUN */
+    { 0x120C, { 0, 0, 0, 3, 3 } }, /* URLACTION_ACTIVEX_DYNSRC_VIDEO_AND_ANIMATION */
+    { 0x1400, { 0, 0, 0, 0, 3 } }, /* URLACTION_SCRIPT_RUN */
+    { 0x1401, { 3, 3, 3, 3, 3 } }, /* URLACTION_SCRIPT_OVERRIDE_SAFETY */
+    { 0x1402, { 0, 0, 0, 0, 3 } }, /* URLACTION_SCRIPT_JAVA_USE */
+    { 0x1405, { 0, 0, 0, 0, 3 } }, /* URLACTION_SCRIPT_SAFE_ACTIVEX */
+    { 0x1406, { 0, 1, 1, 3, 3 } }, /* URLACTION_CROSS_DOMAIN_DATA */
+    { 0x1407, { 0, 0, 0, 1, 3 } }, /* URLACTION_SCRIPT_PASTE */
+    { 0x1408, { 0, 0, 0, 0, 3 } }, /* URLACTION_ALLOW_XDOMAIN_SUBFRAME_RESIZE */
+    { 0x1409, { 3, 3, 3, 0, 0 } }, /* URLACTION_SCRIPT_XSSFILTER */
+    { 0x1601, { 0, 0, 0, 0, 1 } }, /* URLACTION_HTML_SUBMIT_FORMS */
+    { 0x1604, { 0, 0, 0, 0, 1 } }, /* URLACTION_HTML_FONT_DOWNLOAD */
+    { 0x1605, { 0, 0, 0, 0, 3 } }, /* URLACTION_HTML_JAVA_RUN */
+    { 0x1606, { 0, 0, 0, 0, 3 } }, /* URLACTION_HTML_USERDATA_SAVE */
+    { 0x1607, { 0, 0, 0, 0, 3 } }, /* URLACTION_HTML_SUBFRAME_NAVIGATE */
+    { 0x1608, { 0, 0, 0, 0, 3 } }, /* URLACTION_HTML_META_REFRESH */
+    { 0x1609, { 0, 1, 1, 1, 1 } }, /* URLACTION_HTML_MIXED_CONTENT */
+    { 0x160A, { 0, 0, 0, 3, 3 } }, /* URLACTION_HTML_INCLUDE_FILE_PATH */
+    { 0x1800, { 0, 1, 1, 1, 3 } }, /* URLACTION_SHELL_INSTALL_DTITEMS */
+    { 0x1802, { 0, 0, 0, 0, 1 } }, /* URLACTION_SHELL_MOVE_OR_COPY */
+    { 0x1803, { 0, 0, 0, 0, 3 } }, /* URLACTION_SHELL_FILE_DOWNLOAD */
+    { 0x1804, { 0, 0, 0, 1, 3 } }, /* URLACTION_SHELL_VERB */
+    { 0x1805, { 0, 0, 0, 1, 3 } }, /* URLACTION_SHELL_WEBVIEW_VERB */
+    { 0x1806, { 0, 0, 1, 1, 3 } }, /* URLACTION_SHELL_SHELLEXECUTE / EXECUTE_HIGHRISK */
+    { 0x1807, { 0, 0, 0, 1, 3 } }, /* URLACTION_SHELL_EXECUTE_MODRISK */
+    { 0x1808, { 0, 0, 0, 0, 1 } }, /* URLACTION_SHELL_EXECUTE_LOWRISK */
+    { 0x1809, { 3, 3, 3, 0, 0 } }, /* URLACTION_SHELL_POPUPMGR */
+    { 0x180A, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_RTF_OBJECTS_LOAD */
+    { 0x180B, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_ENHANCED_DRAGDROP_SECURITY */
+    { 0x180C, { 0, 0, 0, 0, 0 } }, /* URLACTION_SHELL_EXTENSIONSECURITY */
+    { 0x180D, { 0, 0, 0, 0, 3 } }, /* URLACTION_SHELL_SECURE_DRAGSOURCE */
+    { 0x180E, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_REMOTEQUERY */
+    { 0x180F, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_PREVIEW */
+    { 0x1810, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_SHARE */
+    { 0x1811, { 0, 0, 0, 3, 3 } }, /* URLACTION_SHELL_ALLOW_CROSS_SITE_SHARE */
+    { 0x1A00, { 0x00000000u, 0x00020000u, 0x00020000u, 0x00020000u, 0x00030000u } }, /* URLACTION_CREDENTIALS_USE */
+    { 0x1A02, { 0, 0, 0, 0, 3 } }, /* URLACTION_COOKIES */
+    { 0x1A03, { 0, 0, 0, 0, 3 } }, /* URLACTION_COOKIES_SESSION */
+    { 0x1A04, { 0, 0, 0, 3, 3 } }, /* URLACTION_CLIENT_CERT_PROMPT */
+    { 0x1A05, { 0, 0, 0, 0, 3 } }, /* URLACTION_COOKIES_THIRD_PARTY */
+    { 0x1A06, { 0, 0, 0, 0, 3 } }, /* URLACTION_COOKIES_SESSION_THIRD_PARTY */
+    { 0x1A10, { 0, 0, 0, 1, 3 } }, /* URLACTION_COOKIES_ENABLED */
+    { 0x1C00, { 0x00010000u, 0x00010000u, 0x00020000u, 0x00010000u, 0x00000000u } }, /* URLACTION_JAVA_PERMISSIONS */
+    { 0x1E05, { 0x00030000u, 0x00020000u, 0x00020000u, 0x00020000u, 0x00010000u } }, /* URLACTION_CHANNEL_SOFTDIST_PERMISSIONS */
+    { 0x2000, { 0, 0, 0, 0, 0x00010000u } }, /* URLACTION_BEHAVIOR_RUN */
+    { 0x2001, { 0, 0, 0, 0, 3 } }, /* URLACTION_MANAGED_SIGNED */
+    { 0x2004, { 0, 0, 0, 3, 3 } }, /* URLACTION_MANAGED_UNSIGNED */
+    { 0x2005, { 0, 0, 0, 0, 3 } }, /* URLACTION_DOTNET_USERCONTROLS */
+    { 0x2007, { 0, 0, 0, 3, 3 } }, /* URLACTION_ACTIVEX_CONFIRM_NOOBJECTSAFETY */
+    { 0x2100, { 0, 0, 0, 0, 3 } }, /* URLACTION_FEATURE_MIME_SNIFFING */
+    { 0x2101, { 0, 0, 0, 3, 3 } }, /* URLACTION_FEATURE_ZONE_ELEVATION */
+    { 0x2102, { 3, 3, 3, 0, 0 } }, /* URLACTION_FEATURE_WINDOW_RESTRICTIONS */
+    { 0x2103, { 0, 0, 0, 3, 3 } }, /* URLACTION_FEATURE_SCRIPT_STATUS_BAR */
+    { 0x2104, { 3, 3, 3, 0, 0 } }, /* URLACTION_FEATURE_FORCE_ADDR_AND_STATUS */
+    { 0x2105, { 0, 0, 0, 3, 3 } }, /* URLACTION_FEATURE_BLOCK_INPUT_PROMPTS */
+    { 0x2106, { 0, 0, 0, 3, 3 } }, /* URLACTION_FEATURE_DATA_BINDING */
+    { 0x2107, { 0, 0, 0, 3, 3 } }, /* URLACTION_FEATURE_CROSSDOMAIN_FOCUS_CHANGE */
+    { 0x2200, { 0, 3, 0, 3, 3 } }, /* URLACTION_AUTOMATIC_DOWNLOAD_UI */
+    { 0x2201, { 0, 3, 0, 3, 3 } }, /* URLACTION_AUTOMATIC_ACTIVEX_UI */
+    { 0x2300, { 0, 1, 1, 1, 1 } }, /* URLACTION_ALLOW_RESTRICTEDPROTOCOLS */
+    { 0x2301, { 3, 3, 3, 0, 0 } }, /* URLACTION_ALLOW_APEVALUATION */
+    { 0x2400, { 0, 0, 0, 0, 3 } }, /* URLACTION_WINDOWS_BROWSER_APPLICATIONS */
+    { 0x2401, { 0, 0, 0, 0, 3 } }, /* URLACTION_XPS_DOCUMENTS */
+    { 0x2402, { 0, 0, 0, 0, 3 } }, /* URLACTION_LOOSE_XAML */
+    { 0x2500, { 3, 3, 3, 0, 0 } }, /* URLACTION_LOWRIGHTS */
+    { 0x2600, { 0, 0, 0, 0, 3 } }, /* URLACTION_WINFX_SETUP */
+    { 0x2700, { 3, 3, 3, 0, 0 } }, /* URLACTION_INPRIVATE_BLOCKING */
+    { 0x2701, { 0, 0, 0, 0, 3 } }, /* URLACTION_ALLOW_AUDIO_VIDEO */
+    { 0x2702, { 3, 3, 3, 0, 0 } }, /* URLACTION_ALLOW_ACTIVEX_FILTERING */
+    { 0x2703, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_STRUCTURED_STORAGE_SNIFFING */
+    { 0x2704, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_AUDIO_VIDEO_PLUGINS */
+    { 0x2708, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_CROSSDOMAIN_DROP_WITHIN_WINDOW */
+    { 0x2709, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_CROSSDOMAIN_DROP_ACROSS_WINDOWS */
+    { 0x270B, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_RENDER_LEGACY_DXTFILTERS */
+    { 0x270C, { 0, 0, 0, 0, 0 } }, /* URLACTION_ALLOW_ANTIMALWARE_SCANNING_OF_ACTIVEX */
+    { 0x270D, { 0, 0, 0, 3, 3 } }, /* URLACTION_ALLOW_CSS_EXPRESSIONS */
+};
+
+static bool win11_default_zone_policy(DWORD zone, DWORD action, DWORD *out_pol)
+{
+    if (zone > URLZONE_UNTRUSTED_) return false;
+    for (const auto &e : k_win11_zone_pols) {
+        if (e.action == action) { *out_pol = e.pol[zone]; return true; }
+    }
+    return false;
+}
+
 static void ensure_ie_zones_reg_once()
 {
     auto fn_create = (pRegCreateKeyExW_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
@@ -3636,45 +3735,29 @@ static void ensure_ie_zones_reg_once()
         fn_close(hk);
     }
 
-    static const struct { const char16_t *val; DWORD pol; } z3_pols[] = {
-        { u"1004", 3 /* URLPOLICY_DISALLOW */ },
-        { u"1200", 0 /* URLPOLICY_ALLOW */ },
-        { u"1201", 3 /* URLPOLICY_DISALLOW */ },
-        { u"1203", 3 /* URLPOLICY_DISALLOW */ },
-        { u"1209", 3 /* URLPOLICY_DISALLOW */ },
-        { u"1400", 0 /* URLPOLICY_ALLOW */ },
-        { u"1401", 3 /* URLPOLICY_DISALLOW */ },
-        { u"180B", 3 /* URLPOLICY_DISALLOW */ },
-        { u"1A00", 0x00020000u /* URLPOLICY_CREDENTIALS_CONDITIONAL_PROMPT */ },
-        { u"1E05", 0x00020000u /* URLPOLICY_CHANNEL_SOFTDIST_PRECACHE */ },
-        { u"2101", 3 /* URLPOLICY_DISALLOW */ },
-    };
-
-    for (int i = 0; i < 5; i++) {
-        std::u16string path = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\";
-        path.push_back((char16_t)(u'0' + i));
-        HANDLE zk = nullptr;
-        if (fn_create(HKEY_CU_UM, (const WCHAR *)path.c_str(), 0, nullptr, 0,
-                      KEY_READ_UM | KEY_WRITE_UM, nullptr, &zk, nullptr) == 0 && zk) {
-            set_sz_if_missing(zk, u"DisplayName", g_default_zones[i].name);
-            set_sz_if_missing(zk, u"Description", g_default_zones[i].desc);
-            set_sz_if_missing(zk, u"Icon", g_default_zones[i].icon);
-            set_dw_if_missing(zk, u"MinLevel", g_default_zones[i].min_lvl);
-            set_dw_if_missing(zk, u"RecommendedLevel", g_default_zones[i].rec_lvl);
-            set_dw_if_missing(zk, u"CurrentLevel", g_default_zones[i].cur_lvl);
-            set_dw_if_missing(zk, u"Flags", g_default_zones[i].flags);
-            if (i == 3) {
-                for (const auto &p : z3_pols) set_dw_if_missing(zk, p.val, p.pol);
-            } else if (i == 4) {
-                set_dw_if_missing(zk, u"1400", 3);
-                set_dw_if_missing(zk, u"1200", 3);
-                set_dw_if_missing(zk, u"1A00", 0x00030000u);
-            } else {
-                set_dw_if_missing(zk, u"1400", 0);
-                set_dw_if_missing(zk, u"1200", 0);
-                set_dw_if_missing(zk, u"1A00", 0x00020000u);
+    HANDLE zone_roots[2] = { HKEY_CU_UM, HKEY_LM_UM };
+    for (int ri = 0; ri < 2; ri++) {
+        for (int i = 0; i < 5; i++) {
+            std::u16string path = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\";
+            path.push_back((char16_t)(u'0' + i));
+            HANDLE zk = nullptr;
+            if (fn_create(zone_roots[ri], (const WCHAR *)path.c_str(), 0, nullptr, 0,
+                          KEY_READ_UM | KEY_WRITE_UM, nullptr, &zk, nullptr) == 0 && zk) {
+                set_sz_if_missing(zk, u"DisplayName", g_default_zones[i].name);
+                set_sz_if_missing(zk, u"Description", g_default_zones[i].desc);
+                set_sz_if_missing(zk, u"Icon", g_default_zones[i].icon);
+                set_dw_if_missing(zk, u"MinLevel", g_default_zones[i].min_lvl);
+                set_dw_if_missing(zk, u"RecommendedLevel", g_default_zones[i].rec_lvl);
+                set_dw_if_missing(zk, u"CurrentLevel", g_default_zones[i].cur_lvl);
+                set_dw_if_missing(zk, u"Flags", g_default_zones[i].flags);
+                for (const auto &p : k_win11_zone_pols) {
+                    char abuf[16];
+                    snprintf(abuf, sizeof abuf, "%X", (unsigned)p.action);
+                    std::u16string vn = tt_ascii_to_u16(abuf);
+                    set_dw_if_missing(zk, vn.c_str(), p.pol[i]);
+                }
+                fn_close(zk);
             }
-            fn_close(zk);
         }
     }
 }
@@ -3695,8 +3778,8 @@ static bool reg_read_zone_policy(DWORD zone, DWORD action, DWORD urlZoneReg, DWO
     auto fn_open  = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto fn_query = (pRegQueryValueExW_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     auto fn_close = (pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!fn_open || !fn_query || !fn_close) return false;
-
+    if (!fn_open || !fn_query || !fn_close)
+        return win11_default_zone_policy(zone, action, out_pol);
     char zbuf[32], abuf[16];
     snprintf(zbuf, sizeof zbuf, "%u", (unsigned)zone);
     snprintf(abuf, sizeof abuf, "%X", (unsigned)action);

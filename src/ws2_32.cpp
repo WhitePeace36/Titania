@@ -600,6 +600,8 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
     }
     __atomic_store_n(&s->rq_len, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, 0u, __ATOMIC_RELEASE);
+    tt_futex_wake(&s->rq_len, INT32_MAX);
+    tt_futex_wake(&s->wq_len, INT32_MAX);
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1349,7 +1351,7 @@ static bool drain_snd_buf_locked(tt_sock *s, int fd)
     }
     free(s->snd_buf); s->snd_buf = nullptr; s->snd_len = s->snd_off = 0;
     __atomic_store_n(&s->snd_buf_len, (size_t)0, __ATOMIC_RELEASE);
-    if (s->snd_shut_pending) {
+    if (s->snd_shut_pending && s->wq.empty()) {
         s->snd_shut_pending = false;
         shutdown(fd, SHUT_WR);
     }
@@ -1629,6 +1631,7 @@ static void run_queue(tt_sock *s, std::deque<sock_op *> &q, uint32_t *qlen, std:
         if (a == 0) break;
         q.pop_front();
         __atomic_store_n(qlen, (uint32_t)q.size(), __ATOMIC_RELEASE);
+        if (q.empty()) tt_futex_wake(qlen, INT32_MAX);
         if (a == 1) out.push_back({ op, st });
     }
 }
@@ -1680,8 +1683,13 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, out);
     bool snd_drained = true;
     if ((e & EPOLLOUT) && s->snd_buf) snd_drained = drain_snd_buf_locked(s, fd);
-    if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP))))
+    if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP)))) {
         run_queue(s, s->wq, &s->wq_len, out);
+        if (s->snd_shut_pending && !s->snd_buf && s->wq.empty()) {
+            s->snd_shut_pending = false;
+            shutdown(fd, SHUT_WR);
+        }
+    }
     LONG fire = 0;
     bool peek_eagain = false;
     if (s->state == ST_CONNECTING) {
@@ -1850,6 +1858,22 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
             apc_args *a = (apc_args *)malloc(sizeof *a);
             if (a) { *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a); }
         }
+    } else if (op->busy_owner && op->ov && !tt_is_nt_req(op->ov)) {
+        void *hevp = nullptr;
+        tt_peek_ptr(&op->ov->hEvent, &hevp);
+        uintptr_t hev = (uintptr_t)hevp;
+        bool no_port = (hev & 1) != 0;
+        HANDLE ev = (HANDLE)(hev & ~(uintptr_t)1);
+        tt::Ref e;
+        if (ev) e = tt::handle(ev, TT_OBJ_EVENT);
+        tt_object *o = op->owner;
+        tt_object *port = o && !no_port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
+        ULONG_PTR key = port ? o->port_key : 0;
+        tt_ov_store(op->ov, status, bytes);
+        op_clear_busy(op);
+        tt_ov_wake_if_needed(op->ov);
+        if (e) tt_event_set(e.get());
+        if (port) tt_iocp_post(port, key, op->ov, status, bytes);
     } else tt_overlapped_complete(op->owner, op->ov, status, bytes, sync);
     discard(op);
 }
@@ -2414,6 +2438,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
                 if (*ait == op) {
                     as->rq.erase(ait);
                     __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
+                    if (as->rq.empty()) tt_futex_wake(&as->rq_len, INT32_MAX);
                     update_interest(as);
                     found = true;
                     if (!fin) { finishing_begin(); fin = true; }
@@ -2438,6 +2463,14 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
+    if (s->rq.empty()) tt_futex_wake(&s->rq_len, INT32_MAX);
+    if (s->wq.empty()) {
+        tt_futex_wake(&s->wq_len, INT32_MAX);
+        if (s->snd_shut_pending && !s->snd_buf && o->u.file.fd >= 0) {
+            s->snd_shut_pending = false;
+            shutdown(o->u.file.fd, SHUT_WR);
+        }
+    }
     if (!c.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, ov, only, c, fin);
     if (!c.empty()) update_interest(s);
@@ -3157,6 +3190,43 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
     }
     if (udp_icmp_recv_pending(r.s)) { if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; } int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
     m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
+    /* Serialize sync TCP recv behind pending overlapped WSARecv ops so we never steal their stream bytes. */
+    if (r.s->type == SOCK_STREAM && !(flags & (MSG_OOB | MSG_PEEK)) && __atomic_load_n(&r.s->rq_len, __ATOMIC_ACQUIRE)) {
+        if (!force_block && r.s->nonblock) {
+            if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+            errno = EAGAIN;
+            return -1;
+        }
+        int64_t end = r.s->rcv_ms ? mono_ns() + (int64_t)r.s->rcv_ms * 1000000LL : 0;
+        tt::SyncIo sio(r.s->sync_io);
+        sio.begin();
+        for (;;) {
+            uint32_t cur = __atomic_load_n(&r.s->rq_len, __ATOMIC_ACQUIRE);
+            if (!cur) break;
+            if (__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) {
+                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+                errno = ECONNABORTED; return -1;
+            }
+            if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) {
+                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+                errno = ESHUTDOWN; return -1;
+            }
+            if (sio.cancelled()) {
+                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+                errno = ECANCELED; return -1;
+            }
+            struct timespec ts = { 0, 5000000 };
+            if (end) {
+                int64_t rem = end - mono_ns();
+                if (rem <= 0) {
+                    if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+                    errno = ETIMEDOUT; return -1;
+                }
+                if (rem < 5000000LL) ts.tv_nsec = (long)rem;
+            }
+            tt_futex_wait(&r.s->rq_len, cur, &ts);
+        }
+    }
     for (;;) {
         n = recvmsg(r.fd, m, flags | MSG_DONTWAIT);
         if (n >= 0) break;
@@ -3229,7 +3299,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         /* Serialize non-blocking TCP send + snd_buf tail under s->m so concurrent sends never
          * reorder or overwrite snd_buf; sendmsg(MSG_DONTWAIT) never blocks. */
         pthread_mutex_lock(&r.s->m);
-        if (r.s->snd_buf && !drain_snd_buf_locked(r.s, r.fd)) {
+        if ((r.s->snd_buf && !drain_snd_buf_locked(r.s, r.fd)) || !r.s->wq.empty()) {
             reenable_locked(r.s, WS_FD_WRITE, true, true);
             pthread_mutex_unlock(&r.s->m);
             errno = EAGAIN;
@@ -3294,13 +3364,35 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         if (!afd_done.empty()) afd_finish(afd_done);
         return (ssize_t)sent;
     }
-    if (r.s->type == SOCK_STREAM && !(flags & MSG_OOB) && !ctl_len && __atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE)) {
+    if (r.s->type == SOCK_STREAM && !(flags & MSG_OOB) && !ctl_len &&
+        (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE) || __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE))) {
+        int64_t end = r.s->snd_ms ? mono_ns() + (int64_t)r.s->snd_ms * 1000000LL : 0;
+        tt::SyncIo sio(r.s->sync_io);
+        sio.begin();
         for (;;) {
-            pthread_mutex_lock(&r.s->m);
-            bool drained = !r.s->snd_buf || drain_snd_buf_locked(r.s, r.fd);
-            pthread_mutex_unlock(&r.s->m);
-            if (drained) break;
-            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) return -1;
+            if (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_lock(&r.s->m);
+                bool drained = !r.s->snd_buf || drain_snd_buf_locked(r.s, r.fd);
+                pthread_mutex_unlock(&r.s->m);
+                if (!drained) {
+                    if (!force_block && r.s->nonblock) { errno = EAGAIN; return -1; }
+                    if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) return -1;
+                    continue;
+                }
+            }
+            uint32_t wcur = __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE);
+            if (!wcur) break;
+            if (!force_block && r.s->nonblock) { errno = EAGAIN; return -1; }
+            if (__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) { errno = ECONNABORTED; return -1; }
+            if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { errno = ESHUTDOWN; return -1; }
+            if (sio.cancelled()) { errno = ECANCELED; return -1; }
+            struct timespec ts = { 0, 5000000 };
+            if (end) {
+                int64_t rem = end - mono_ns();
+                if (rem <= 0) { errno = ETIMEDOUT; return -1; }
+                if (rem < 5000000LL) ts.tv_nsec = (long)rem;
+            }
+            tt_futex_wait(&r.s->wq_len, wcur, &ts);
         }
     }
     for (;;) {
