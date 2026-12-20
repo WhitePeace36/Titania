@@ -220,6 +220,7 @@ const VideoFormat video_formats[] = {
     { fcc('I','Y','U','V'), 12, 0, 0, 1 }, { fcc('N','V','1','1'), 12, 0, 0, 1 }, { fcc('N','V','1','2'), 12, 0, 0, 1 },
     { fcc('P','0','1','0'), 24, 0, 0, 1 }, { fcc('U','Y','V','Y'), 16, 0, 0, 1 }, { fcc('Y','U','Y','2'), 16, 0, 0, 1 },
     { fcc('Y','V','1','2'), 12, 0, 0, 1 }, { fcc('Y','V','Y','U'), 16, 0, 0, 1 },
+    { fcc('Y','2','1','6'), 32, 0, 0, 1 }, { fcc('v','4','1','0'), 32, 0, 0, 1 }, { fcc('Y','4','1','P'), 12, 0, 0, 1 },
 };
 const VideoFormat *find_code(DWORD code)
 {
@@ -257,6 +258,7 @@ uint64_t stride_for64(const VideoFormat *f, UINT width)
 {
     if (f->bpp < 8) return (((uint64_t)width * f->bpp + 7) / 8 + f->align) & ~(uint64_t)f->align;
     if (f->code == fcc('P','0','1','0')) return (uint64_t)width * 2;
+    if (f->code == fcc('Y','4','1','P')) return (((uint64_t)width + 7) / 8) * 12;
     return ((uint64_t)width * (f->bpp / 8) + f->align) & ~(uint64_t)f->align;
 }
 UINT stride_for(const VideoFormat *f, UINT width) { return (UINT)stride_for64(f, width); }

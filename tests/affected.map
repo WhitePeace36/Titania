@@ -5289,3 +5289,13 @@ src/user32_input.cpp      ^wave_1319_imm32_wayland\b
 src/user32_msg.cpp        ^wave_1319_imm32_wayland\b
 src/win32u_ext.cpp        ^wave_1319_imm32_wayland\b
 include/user.h            ^wave_1319_imm32_wayland\b
+# wave_1318_mf_conformance: Win11 26100 mf:topology (0 BUG) & mf:transform burn-down (msdmo, CWMAudioAEC, CResizerDMO, H264/WMV/MP3/ColorConv, TopoLoader)
+tests/wave_1318_mf_conformance.c ^wave_1318_mf_conformance\b
+src/mftransform.cpp       ^wave_1318_mf_conformance\b
+src/mfav.cpp              ^wave_1318_mf_conformance\b
+src/mf_ffmpeg.h           ^wave_1318_mf_conformance\b
+src/mfformat.cpp          ^wave_1318_mf_conformance\b
+src/mfsession.cpp         ^wave_1318_mf_conformance\b
+src/msdmo.cpp             ^wave_1318_mf_conformance\b
+src/p4_com_classes.cpp    ^wave_1318_mf_conformance\b
+src/dshow_classes.cpp     ^wave_1318_mf_conformance\b

@@ -611,22 +611,131 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
     return removed_any ? S_OK : S_FALSE;
 }
 
+namespace {
+constexpr GUID dmo_fourcc_guid(DWORD fcc)
+{
+    return { fcc, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+}
+constexpr GUID kMediaTypeAudio = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+constexpr GUID kMediaTypeVideo = { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+constexpr GUID kSubPCM = dmo_fourcc_guid(0x00000001);
+constexpr GUID kSubFloat = dmo_fourcc_guid(0x00000003);
+constexpr GUID kSubMP3 = dmo_fourcc_guid(0x00000055);
+constexpr GUID kSubMSAudio1 = dmo_fourcc_guid(0x00000160);
+constexpr GUID kSubWMA2 = dmo_fourcc_guid(0x00000161);
+constexpr GUID kSubWMA3 = dmo_fourcc_guid(0x00000162);
+constexpr GUID kSubWMALossless = dmo_fourcc_guid(0x00000163);
+constexpr GUID kSubWMV1 = dmo_fourcc_guid(0x31564D57);
+constexpr GUID kSubWMV2 = dmo_fourcc_guid(0x32564D57);
+constexpr GUID kSubWMV3 = dmo_fourcc_guid(0x33564D57);
+constexpr GUID kSubWMVA = dmo_fourcc_guid(0x41564D57);
+constexpr GUID kSubWVC1 = dmo_fourcc_guid(0x31435657);
+constexpr GUID kSubWMVP = dmo_fourcc_guid(0x50564D57);
+constexpr GUID kSubWVP2 = dmo_fourcc_guid(0x32505657);
+constexpr GUID kSubVC1S = dmo_fourcc_guid(0x53314356);
+constexpr GUID kSubYV12 = dmo_fourcc_guid(0x32315659);
+constexpr GUID kSubYUY2 = dmo_fourcc_guid(0x32595559);
+constexpr GUID kSubUYVY = dmo_fourcc_guid(0x59565955);
+constexpr GUID kSubYVYU = dmo_fourcc_guid(0x55595659);
+constexpr GUID kSubNV11 = dmo_fourcc_guid(0x3131564E);
+constexpr GUID kSubNV12 = dmo_fourcc_guid(0x3231564E);
+constexpr GUID kSubAYUV = dmo_fourcc_guid(0x56555941);
+constexpr GUID kSubI420 = dmo_fourcc_guid(0x30323449);
+constexpr GUID kSubIYUV = dmo_fourcc_guid(0x56555949);
+constexpr GUID kSubV216 = dmo_fourcc_guid(0x36313256);
+constexpr GUID kSubV410 = dmo_fourcc_guid(0x30313456);
+constexpr GUID kSubY41P = dmo_fourcc_guid(0x50313459);
+constexpr GUID kSubY41T = dmo_fourcc_guid(0x54313459);
+constexpr GUID kSubY42T = dmo_fourcc_guid(0x54323459);
+constexpr GUID kSubYVU9 = dmo_fourcc_guid(0x39555659);
+constexpr GUID kSubRGB32 = { 0xE436EB7E, 0x524F, 0x11CE, { 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+constexpr GUID kSubRGB24 = { 0xE436EB7D, 0x524F, 0x11CE, { 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+constexpr GUID kSubRGB565 = { 0xE436EB7B, 0x524F, 0x11CE, { 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+constexpr GUID kSubRGB555 = { 0xE436EB7C, 0x524F, 0x11CE, { 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+constexpr GUID kSubRGB8 = { 0xE436EB7A, 0x524F, 0x11CE, { 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+
+struct BuiltinDmoInfo {
+    GUID clsid;
+    const char16_t *name;
+    GUID major;
+    const GUID *in_subs;
+    size_t n_in;
+    const GUID *out_subs;
+    size_t n_out;
+};
+
+static const GUID kDmoPcmFloat[] = { kSubPCM, kSubFloat };
+static const GUID kDmoMp3In[] = { kSubMP3 };
+static const GUID kDmoMp3Out[] = { kSubPCM };
+static const GUID kDmoWmaIn[] = { kSubMSAudio1, kSubWMA2, kSubWMA3, kSubWMALossless };
+static const GUID kDmoWmvIn[] = { kSubWMV1, kSubWMV2, kSubWMV3, kSubWMVA, kSubWVC1, kSubWMVP, kSubWVP2, kSubVC1S };
+static const GUID kDmoWmvOut[] = {
+    kSubYV12, kSubYUY2, kSubUYVY, kSubYVYU, kSubNV11, kSubNV12,
+    kSubRGB32, kSubRGB24, kSubRGB565, kSubRGB555, kSubRGB8
+};
+static const GUID kDmoColorIn[] = {
+    kSubYV12, kSubYUY2, kSubUYVY, kSubAYUV, kSubNV12, kSubRGB32, kSubRGB565, kSubI420,
+    kSubIYUV, kSubYVYU, kSubRGB24, kSubRGB555, kSubRGB8, kSubV216, kSubV410, kSubNV11,
+    kSubY41P, kSubY41T, kSubY42T, kSubYVU9
+};
+static const GUID kDmoColorOut[] = {
+    kSubYV12, kSubYUY2, kSubUYVY, kSubAYUV, kSubNV12, kSubRGB32, kSubRGB565, kSubI420,
+    kSubIYUV, kSubYVYU, kSubRGB24, kSubRGB555, kSubRGB8, kSubV216, kSubV410, kSubNV11
+};
+static const GUID kDmoResizerTypes[] = {
+    kSubIYUV, kSubYUY2, kSubUYVY, kSubI420, kSubRGB32, kSubRGB24, kSubRGB565,
+    kSubRGB8, kSubRGB555, kSubAYUV, kSubV216, kSubYV12, kSubYVU9
+};
+
+static const BuiltinDmoInfo kBuiltinDmos[] = {
+    { { 0x745057C7, 0xF353, 0x4F2D, { 0xA7, 0xEE, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0E } },
+      u"AEC", kMediaTypeAudio, kDmoPcmFloat, 2, kDmoPcmFloat, 2 },
+    { { 0xF447B69E, 0x1884, 0x4A7E, { 0x80, 0x55, 0x34, 0x6F, 0x74, 0xD6, 0xED, 0xB3 } },
+      u"Resampler DMO", kMediaTypeAudio, kDmoPcmFloat, 2, kDmoPcmFloat, 2 },
+    { { 0xBBEEA841, 0x0A63, 0x4F52, { 0xA7, 0xAB, 0xA9, 0xB3, 0xA8, 0x4E, 0xD3, 0x8A } },
+      u"MP3 Decoder DMO", kMediaTypeAudio, kDmoMp3In, 1, kDmoMp3Out, 1 },
+    { { 0x2EEB4ADF, 0x4578, 0x4D10, { 0xBC, 0xA7, 0xBB, 0x95, 0x5F, 0x56, 0x32, 0x0A } },
+      u"WMAudio Decoder DMO", kMediaTypeAudio, kDmoWmaIn, 4, kDmoPcmFloat, 2 },
+    { { 0x82D353DF, 0x90BD, 0x4382, { 0x8B, 0xC2, 0x3F, 0x61, 0x92, 0xB7, 0x6E, 0x34 } },
+      u"WMVideo Decoder DMO", kMediaTypeVideo, kDmoWmvIn, 8, kDmoWmvOut, 11 },
+    { { 0x98230571, 0x0087, 0x4204, { 0xB0, 0x20, 0x32, 0x82, 0x53, 0x8E, 0x57, 0xD3 } },
+      u"Color Converter DMO", kMediaTypeVideo, kDmoColorIn, 20, kDmoColorOut, 16 },
+    { { 0x1EA1EA14, 0x48F4, 0x4054, { 0xAD, 0x1A, 0xE8, 0xAE, 0xE1, 0x0A, 0xC8, 0x05 } },
+      u"Resizer DMO", kMediaTypeVideo, kDmoResizerTypes, 13, kDmoResizerTypes, 13 },
+};
+
+static const BuiltinDmoInfo *find_builtin_dmo(const GUID &clsid)
+{
+    for (const auto &b : kBuiltinDmos)
+        if (tt_guid_eq(b.clsid, clsid)) return &b;
+    return nullptr;
+}
+} // namespace
+
 static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
 {
     if (!clsidDMO) return E_POINTER;
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
-    if (g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
-                            0, KEY_READ_, root.put()) != ERROR_SUCCESS_)
-        return E_FAIL;
-
-    WCHAR dmo_str[37];
-    format_dmo_guid(*clsidDMO, dmo_str);
-
     RegKey dmo_key;
-    if (g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) != ERROR_SUCCESS_)
-        return E_FAIL;
+    bool have_key = g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
+                                        0, KEY_READ_, root.put()) == ERROR_SUCCESS_;
+    if (have_key) {
+        WCHAR dmo_str[37];
+        format_dmo_guid(*clsidDMO, dmo_str);
+        have_key = g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) == ERROR_SUCCESS_;
+    }
+    if (!have_key) {
+        const BuiltinDmoInfo *bi = find_builtin_dmo(*clsidDMO);
+        if (!bi) return E_FAIL;
+        if (!szName) return E_POINTER;
+        size_t len = 0;
+        while (bi->name[len] && len < DMO_GETNAME_CAP - 1) len++;
+        if (len) memcpy(szName, bi->name, len * sizeof(WCHAR));
+        szName[len] = 0;
+        return S_OK;
+    }
 
     if (!szName) return E_POINTER;
 
@@ -657,16 +766,32 @@ static WINAPI HRESULT tt_DMOGetTypes(
     if (!ensure_reg_api()) return E_FAIL;
 
     RegKey root;
-    if (g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
-                            0, KEY_READ_, root.put()) != ERROR_SUCCESS_)
-        return E_FAIL;
-
-    WCHAR dmo_str[37];
-    format_dmo_guid(*clsidDMO, dmo_str);
-
     RegKey dmo_key;
-    if (g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) != ERROR_SUCCESS_)
-        return E_FAIL;
+    bool have_key = g_reg.RegOpenKeyExW(hkcr_handle(), wstr_u16(u"DirectShow\\MediaObjects"),
+                                        0, KEY_READ_, root.put()) == ERROR_SUCCESS_;
+    if (have_key) {
+        WCHAR dmo_str[37];
+        format_dmo_guid(*clsidDMO, dmo_str);
+        have_key = g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) == ERROR_SUCCESS_;
+    }
+
+    if (!have_key) {
+        const BuiltinDmoInfo *bi = find_builtin_dmo(*clsidDMO);
+        if (!bi) return E_FAIL;
+        if (pulInputTypesSupplied) *pulInputTypesSupplied = 0;
+        if (pulOutputTypesSupplied) *pulOutputTypesSupplied = 0;
+        if (ulInputTypesRequested > 0) {
+            ULONG n = (ULONG)std::min<size_t>(bi->n_in, (size_t)ulInputTypesRequested);
+            for (ULONG i = 0; i < n; i++) pInTypes[i] = { bi->major, bi->in_subs[i] };
+            *pulInputTypesSupplied = n;
+        }
+        if (ulOutputTypesRequested > 0) {
+            ULONG n = (ULONG)std::min<size_t>(bi->n_out, (size_t)ulOutputTypesRequested);
+            for (ULONG i = 0; i < n; i++) pOutTypes[i] = { bi->major, bi->out_subs[i] };
+            *pulOutputTypesSupplied = n;
+        }
+        return S_OK;
+    }
 
     if (pulInputTypesSupplied) *pulInputTypesSupplied = 0;
     if (pulOutputTypesSupplied) *pulOutputTypesSupplied = 0;

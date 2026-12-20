@@ -28,7 +28,7 @@ extern "C" {
     X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_parameters_to_context) X(avc, avcodec_open2) \
     X(avc, avcodec_send_packet) X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) \
     X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) \
-    X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_malloc) X(avu, av_free) \
+    X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_frame_ref) X(avu, av_malloc) X(avu, av_free) \
     X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \
     X(sws, sws_getContext) X(sws, sws_scale) X(sws, sws_freeContext) \
@@ -74,8 +74,11 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb);
 struct TtAvOut {
     bool video = false;
     AVPixelFormat pix = AV_PIX_FMT_NONE; bool swap_uv = false; int w = 0, h = 0;
+    bool flip_out = false;
+    int src_x = 0, src_y = 0, src_w = 0, src_h = 0;   /* optional source aperture crop (0 = full frame) */
+    int dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;   /* optional output aperture rect (0 = full frame) */
     AVSampleFormat sfmt = AV_SAMPLE_FMT_NONE; int rate = 0, channels = 0;
-    SwsContext *sws = nullptr; int sws_w = 0, sws_h = 0, sws_fmt = -1;
+    SwsContext *sws = nullptr; int sws_w = 0, sws_h = 0, sws_dw = 0, sws_dh = 0, sws_fmt = -1;
     SwrContext *swr = nullptr;
     std::vector<uint8_t> audio_tmp;   /* reused scratch for swr_convert */
     LONGLONG next_ts = -1;            /* audio: for frames without a timestamp */
@@ -84,6 +87,9 @@ struct TtAvOut {
     {
         reset();
         video = o.video; pix = o.pix; swap_uv = o.swap_uv; w = o.w; h = o.h;
+        flip_out = o.flip_out;
+        src_x = o.src_x; src_y = o.src_y; src_w = o.src_w; src_h = o.src_h;
+        dst_x = o.dst_x; dst_y = o.dst_y; dst_w = o.dst_w; dst_h = o.dst_h;
         sfmt = o.sfmt; rate = o.rate; channels = o.channels;
     }
     ~TtAvOut() { reset(); }

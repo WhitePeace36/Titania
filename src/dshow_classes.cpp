@@ -16324,7 +16324,13 @@ static HRESULT create_MPEGLayer3Decoder(tt::IUnknown *outer, const GUID &iid, vo
 }
 
 /* vidreszr (1) */
-static HRESULT create_CResizerDMO(tt::IUnknown *outer, const GUID &iid, void **out)      { return create_simple<CResizerDMOImpl>(outer, iid, out); }
+extern "C" HRESULT tt_mf_create_resizer_dmo(tt::IUnknown *outer, const GUID &iid, void **out);
+static HRESULT create_CResizerDMO(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    HRESULT hr = tt_mf_create_resizer_dmo(outer, iid, out);
+    if (hr != (HRESULT)0x80040154) return hr;
+    return create_simple<CResizerDMOImpl>(outer, iid, out);
+}
 
 /* wmp (1) */
 static HRESULT create_WindowsMediaPlayer(tt::IUnknown *outer, const GUID &iid, void **out) { return create_simple<WindowsMediaPlayerImpl>(outer, iid, out); }

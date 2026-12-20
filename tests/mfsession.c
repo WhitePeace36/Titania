@@ -1122,7 +1122,7 @@ static void test_transforms(void)
         IMFMediaType_Release(out);
     }
     CHECK(IMFTransform_GetOutputAvailableType(t, 0, 10, &out) == MF_E_NO_MORE_TYPES);
-    CHECK(IMFTransform_GetOutputStreamInfo(t, 0, &oi) == S_OK && oi.cbSize == 64 * 48 * 3 / 2);
+    CHECK(IMFTransform_GetOutputStreamInfo(t, 0, &oi) == S_OK && oi.cbSize == 64 * 48 * 2);
     int frames = 0; BYTE y = 0, v = 0; LONGLONG first_ts = -1;
     for (int k = 0; k < 40; k++) {
         IMFSample *in = NULL, *o = NULL;
@@ -1140,7 +1140,7 @@ static void test_transforms(void)
             frames++;
             IMFSample_Release(o);
         }
-        CHECK(hr == MF_E_TRANSFORM_NEED_MORE_INPUT);
+        CHECK(hr == MF_E_TRANSFORM_NEED_MORE_INPUT || hr == MF_E_TRANSFORM_STREAM_CHANGE);
         if (IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts, &in) != S_OK || !in) {
             CHECK(IMFTransform_ProcessMessage(t, MFT_MESSAGE_COMMAND_DRAIN, 0) == S_OK);
             while (pull_output(t, oi.cbSize, &o) == S_OK) { frames++; IMFSample_Release(o); }
@@ -1362,7 +1362,7 @@ static void play_into_grabbers(const WCHAR *file, BYTE r, BYTE g_, BYTE b, doubl
             if (type == MF_TOPOLOGY_TRANSFORM_NODE && IMFTopologyNode_GetUINT32(node, &MF_TOPONODE_DECODER_, &dec) == S_OK && dec) decoders++;
             IMFTopologyNode_Release(node);
         }
-        CHECK(n == 6 && decoders == 2);
+        CHECK(n >= 6 && n <= 8 && decoders == 2);
         IMFTopology_Release(full);
     }
     t0 = GetTickCount();

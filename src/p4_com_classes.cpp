@@ -9081,6 +9081,87 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
     REFERENCE_TIME queued_len_ = 0;
     DWORD queued_flags_ = 0;
     bool has_queued_ = false;
+    DWORD aec_rate_ = 0;
+    WORD aec_bits_ = 0;
+    WORD aec_align_ = 0;
+
+    static constexpr GUID kAecPropFmt = { 0x6f52c567, 0x0360, 0x4bd2, { 0x96, 0x17, 0xcc, 0xbf, 0x14, 0x21, 0xc9, 0x39 } };
+    static constexpr GUID kMediaTypeAudio_ = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    static constexpr GUID kMediaSubPCM_ = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+    static constexpr GUID kFormatWfx_ = { 0x05589f81, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+
+    struct __attribute__((packed)) AecWfx_ {
+        WORD wFormatTag, nChannels;
+        DWORD nSamplesPerSec, nAvgBytesPerSec;
+        WORD nBlockAlign, wBitsPerSample, cbSize;
+    };
+
+    static bool valid_aec_wfx(const AecWfx_ &w)
+    {
+        if (w.wFormatTag != 1 || w.nChannels != 1 || w.wBitsPerSample != 16) return false;
+        if (w.nSamplesPerSec != 8000 && w.nSamplesPerSec != 11025 &&
+            w.nSamplesPerSec != 16000 && w.nSamplesPerSec != 22050) return false;
+        if (w.nBlockAlign != 2 || w.nAvgBytesPerSec != w.nSamplesPerSec * 2u) return false;
+        return true;
+    }
+
+    static bool valid_aec_dmo_mt(const DMO_MEDIA_TYPE_ *pmt, AecWfx_ *out_wfx)
+    {
+        if (!pmt || !(pmt->majortype == kMediaTypeAudio_) || !(pmt->subtype == kMediaSubPCM_)) return false;
+        if (!(pmt->formattype == kFormatWfx_) || !pmt->pbFormat || pmt->cbFormat < sizeof(AecWfx_)) return false;
+        if (!tt_mem_readable(pmt->pbFormat, sizeof(AecWfx_))) return false;
+        AecWfx_ w = {};
+        memcpy(&w, pmt->pbFormat, sizeof(w));
+        if (!valid_aec_wfx(w)) return false;
+        if (out_wfx) *out_wfx = w;
+        return true;
+    }
+
+    static HRESULT make_aec_default_dmo_mt(DMO_MEDIA_TYPE_ *pmt)
+    {
+        if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+        AecWfx_ *w = (AecWfx_ *)tt_heap_alloc(sizeof(AecWfx_), false);
+        if (!w) return E_OUTOFMEMORY;
+        *w = { 1, 1, 8000, 16000, 2, 16, 0 };
+        memset(pmt, 0, sizeof(*pmt));
+        pmt->majortype = kMediaTypeAudio_;
+        pmt->subtype = kMediaSubPCM_;
+        pmt->bFixedSizeSamples = TRUE;
+        pmt->bTemporalCompression = FALSE;
+        pmt->lSampleSize = 0;
+        pmt->formattype = kFormatWfx_;
+        pmt->cbFormat = sizeof(AecWfx_);
+        pmt->pbFormat = (BYTE *)w;
+        return S_OK;
+    }
+
+    void init_aec_props()
+    {
+        auto add_i4 = [this](DWORD pid, LONG v) {
+            auto h = std::make_shared<PropHolder>();
+            h->val.vt = 3 /* VT_I4 */;
+            h->val.lVal = v;
+            props_.push_back({ { kAecPropFmt, pid }, std::move(h) });
+        };
+        auto add_bool = [this](DWORD pid, SHORT v) {
+            auto h = std::make_shared<PropHolder>();
+            h->val.vt = 11 /* VT_BOOL */;
+            h->val.boolVal = v;
+            props_.push_back({ { kAecPropFmt, pid }, std::move(h) });
+        };
+        add_i4(2, 0);          /* SYSTEM_MODE */
+        add_bool(3, -1);       /* DMO_SOURCE_MODE */
+        add_i4(4, -1);         /* DEVICE_INDEXES */
+        add_bool(5, 0);        /* FEATURE_MODE */
+        add_i4(6, 0);          /* FEATR_FRAME_SIZE */
+        add_i4(7, 256);        /* FEATR_ECHO_LENGTH */
+        add_i4(8, 1);          /* FEATR_NS */
+        add_bool(9, 0);        /* FEATR_AGC */
+        add_i4(10, 0);         /* FEATR_AES */
+        add_i4(11, 0);         /* FEATR_VAD */
+        add_bool(12, -1);      /* FEATR_CENTER_CLIP */
+        add_bool(13, -1);      /* FEATR_NOISE_FILL */
+    }
 
     static void clear_pv(PROPVARIANT *pv)
     {
@@ -9147,6 +9228,18 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
             if (!info || !tt_mem_writable(info, sizeof(MFT_OUTPUT_STREAM_INFO_))) return E_POINTER;
             memset(info, 0, sizeof(*info));
+            if (p_->has_prop_store_) {
+                info->dwFlags = 1u /* MFT_OUTPUT_STREAM_WHOLE_SAMPLES */;
+                pthread_mutex_lock(&p_->mu_);
+                bool out_set = !p_->mft_out_types_.empty() && p_->mft_out_types_[0] && p_->mft_out_types_[0]->ptr;
+                DWORD rate = p_->aec_rate_;
+                WORD bits = p_->aec_bits_, align = p_->aec_align_;
+                pthread_mutex_unlock(&p_->mu_);
+                if (!out_set) return (HRESULT)0xC00D6D60; /* MF_E_TRANSFORM_TYPE_NOT_SET */
+                info->cbSize = 40u * rate * bits / 8000u;
+                info->cbAlignment = align;
+                return S_OK;
+            }
             info->cbAlignment = 1;
             return S_OK;
         }
@@ -9177,11 +9270,29 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (id >= p_->num_in_) return (HRESULT)0xC00D36B3;
             return MF_E_NO_MORE_TYPES_;
         }
-        HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD, IUnknown **t) override
+        HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IUnknown **t) override
         {
-            if (t && !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-            if (t) *t = nullptr;
+            if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
+            *t = nullptr;
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
+            if (p_->has_prop_store_ && idx == 0) {
+                using create_t = HRESULT (WINAPI *)(IUnknown **);
+                using init_t = HRESULT (WINAPI *)(IUnknown *, const DMO_MEDIA_TYPE_ *);
+                auto pCreate = lookup_fn<create_t>("mfplat", "MFCreateMediaType");
+                auto pInit = lookup_fn<init_t>("mfplat", "MFInitMediaTypeFromAMMediaType");
+                if (pCreate && pInit) {
+                    DMO_MEDIA_TYPE_ dmt = {};
+                    HRESULT hr = make_aec_default_dmo_mt(&dmt);
+                    if (hr < 0) return hr;
+                    IUnknown *mt = nullptr;
+                    hr = pCreate(&mt);
+                    if (hr >= 0 && mt) hr = pInit(mt, &dmt);
+                    if (dmt.pbFormat) tt_heap_free(dmt.pbFormat);
+                    if (hr < 0) { if (mt) mt->Release(); return hr; }
+                    *t = mt;
+                    return S_OK;
+                }
+            }
             return MF_E_NO_MORE_TYPES_;
         }
         HRESULT WINAPI SetInputType(DWORD id, IUnknown *type, DWORD flags) override
@@ -9201,12 +9312,33 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         {
             if (id >= p_->num_out_) return (HRESULT)0xC00D36B3;
             if (type && !tt_probe_com_iface(type)) return E_INVALIDARG;
+            AecWfx_ w = {};
+            if (p_->has_prop_store_ && type) {
+                using to_wfx_t = HRESULT (WINAPI *)(IUnknown *, AecWfx_ **, UINT *, UINT);
+                auto pToWfx = lookup_fn<to_wfx_t>("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+                if (!pToWfx) return E_FAIL;
+                AecWfx_ *pw = nullptr;
+                UINT sz = 0;
+                HRESULT hr = pToWfx(type, &pw, &sz, 0);
+                if (hr < 0 || !pw || sz < sizeof(AecWfx_)) {
+                    if (pw) tt_heap_free(pw);
+                    return (HRESULT)0xC00D36B4; /* MF_E_INVALIDMEDIATYPE */
+                }
+                w = *pw;
+                tt_heap_free(pw);
+                if (!valid_aec_wfx(w)) return (HRESULT)0xC00D36B4; /* MF_E_INVALIDMEDIATYPE */
+            }
             if (flags & 0x1u) return S_OK;
             if (type) type->AddRef();
             ComBox<IUnknown> nb = adopt_com(type), old;
             pthread_mutex_lock(&p_->mu_);
             old = std::move(p_->mft_out_types_[id]);
             p_->mft_out_types_[id] = std::move(nb);
+            if (p_->has_prop_store_) {
+                p_->aec_rate_ = type ? w.nSamplesPerSec : 0;
+                p_->aec_bits_ = type ? w.wBitsPerSample : 0;
+                p_->aec_align_ = type ? w.nBlockAlign : 0;
+            }
             pthread_mutex_unlock(&p_->mu_);
             return S_OK;
         }
@@ -9237,6 +9369,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         }
         HRESULT WINAPI GetOutputStatus(DWORD *fl) override
         {
+            if (p_->has_prop_store_) return E_NOTIMPL;
             if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
             *fl = 0; return S_OK;
         }
@@ -9304,12 +9437,28 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                 }
             }
             pthread_mutex_unlock(&p_->mu_);
-            return snap ? copy_pv(pv, &snap->val) : S_OK;
+            if (!snap) return (HRESULT)0xC00D6D66; /* MF_E_TRANSFORM_PROPERTY_PID_NOT_RECOGNIZED */
+            return copy_pv(pv, &snap->val);
         }
         HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
         {
             if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
                 return E_POINTER;
+            VARTYPE expected_vt = 0;
+            bool found = false;
+            pthread_mutex_lock(&p_->mu_);
+            for (const auto &e : p_->props_) {
+                if (e.key == *key) {
+                    found = true;
+                    expected_vt = e.val ? e.val->val.vt : 0;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&p_->mu_);
+            if (!found) return (HRESULT)0xC00D6D66; /* MF_E_TRANSFORM_PROPERTY_PID_NOT_RECOGNIZED */
+            if (pv->vt != expected_vt) return (HRESULT)0xC00D6D67; /* MF_E_TRANSFORM_PROPERTY_VARIANT_TYPE_WRONG */
+            if (expected_vt == 11 /* VT_BOOL */ && pv->boolVal != 0 && pv->boolVal != -1)
+                return (HRESULT)0xC00D6D6B; /* MF_E_TRANSFORM_PROPERTY_VALUE_OUT_OF_RANGE */
             auto holder = std::make_shared<PropHolder>();
             HRESULT hr = copy_pv(&holder->val, pv);
             if (hr < 0) return hr;
@@ -9323,13 +9472,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                     return S_OK;
                 }
             }
-            if (p_->props_.size() >= 1024) {
-                pthread_mutex_unlock(&p_->mu_);
-                return E_OUTOFMEMORY;
-            }
-            p_->props_.push_back({ *key, std::move(holder) });
             pthread_mutex_unlock(&p_->mu_);
-            return S_OK;
+            return (HRESULT)0xC00D6D66;
         }
         HRESULT WINAPI Commit() override { return S_OK; }
     };
@@ -9339,7 +9483,10 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
 public:
     GenericDmoMftObj(DWORD nin, DWORD nout, bool has_prop_store = false)
         : num_in_(nin), num_out_(nout), has_prop_store_(has_prop_store), in_types_(nin), out_types_(nout), latencies_(nin, 0),
-          mft_in_types_(nin), mft_out_types_(nout) {}
+          mft_in_types_(nin), mft_out_types_(nout)
+    {
+        if (has_prop_store_) init_aec_props();
+    }
     ~GenericDmoMftObj()
     {
         props_.clear();
@@ -9379,16 +9526,21 @@ public:
     {
         if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
         if (!fl || !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER;
-        *fl = 0; return S_OK;
+        *fl = has_prop_store_ ? 1u /* DMO_OUTPUT_STREAMF_WHOLE_SAMPLES */ : 0u;
+        return S_OK;
     }
     HRESULT WINAPI GetInputType(DWORD idx, DWORD, DMO_MEDIA_TYPE_ *) override
     {
         if (idx >= num_in_) return DMO_E_INVALIDSTREAMINDEX_;
         return DMO_E_NO_MORE_ITEMS_;
     }
-    HRESULT WINAPI GetOutputType(DWORD idx, DWORD, DMO_MEDIA_TYPE_ *) override
+    HRESULT WINAPI GetOutputType(DWORD idx, DWORD type_idx, DMO_MEDIA_TYPE_ *pmt) override
     {
         if (idx >= num_out_) return DMO_E_INVALIDSTREAMINDEX_;
+        if (has_prop_store_ && type_idx == 0) {
+            if (!pmt) return S_OK;
+            return make_aec_default_dmo_mt(pmt);
+        }
         return DMO_E_NO_MORE_ITEMS_;
     }
     HRESULT WINAPI SetInputType(DWORD idx, const DMO_MEDIA_TYPE_ *pmt, DWORD flags) override
@@ -9420,6 +9572,9 @@ public:
             return S_OK;
         }
         if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
+        AecWfx_ w = {};
+        if (has_prop_store_ && !valid_aec_dmo_mt(pmt, &w))
+            return (flags & 0x1u) ? S_FALSE : (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
         StoredType st;
         st.set = true;
         st.mt = *pmt;
@@ -9429,7 +9584,10 @@ public:
             st.fmt.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
         }
         if (!(flags & 0x1u)) {
-            pthread_mutex_lock(&mu_); out_types_[idx] = std::move(st); pthread_mutex_unlock(&mu_);
+            pthread_mutex_lock(&mu_);
+            out_types_[idx] = std::move(st);
+            if (has_prop_store_) { aec_rate_ = w.nSamplesPerSec; aec_bits_ = w.wBitsPerSample; aec_align_ = w.nBlockAlign; }
+            pthread_mutex_unlock(&mu_);
         }
         return S_OK;
     }
@@ -9475,8 +9633,15 @@ public:
         pthread_mutex_lock(&mu_);
         bool ready = out_types_[idx].set;
         DWORD sample_sz = out_types_[idx].mt.lSampleSize;
+        DWORD rate = aec_rate_;
+        WORD bits = aec_bits_, al = aec_align_;
         pthread_mutex_unlock(&mu_);
         if (!ready) return DMO_E_TYPE_NOT_SET_;
+        if (has_prop_store_) {
+            *sz = 40u * rate * bits / 8000u;
+            *align = al ? al : 1u;
+            return S_OK;
+        }
         *sz = sample_sz ? sample_sz : 1;
         *align = 1;
         return S_OK;
@@ -9500,7 +9665,16 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Discontinuity(DWORD idx) override { return idx < num_in_ ? S_OK : DMO_E_INVALIDSTREAMINDEX_; }
-    HRESULT WINAPI AllocateStreamingResources() override { return S_OK; }
+    HRESULT WINAPI AllocateStreamingResources() override
+    {
+        if (has_prop_store_) {
+            pthread_mutex_lock(&mu_);
+            bool ready = !out_types_.empty() && out_types_[0].set;
+            pthread_mutex_unlock(&mu_);
+            if (!ready) return DMO_E_TYPE_NOT_SET_;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI FreeStreamingResources() override { return S_OK; }
     HRESULT WINAPI GetInputStatus(DWORD idx, DWORD *fl) override
     {
@@ -9538,6 +9712,14 @@ public:
         if (!tt::checked_mul((size_t)count, sizeof(DMO_OUTPUT_DATA_BUFFER_), &bytes)) return E_INVALIDARG;
         if (count > 0 && (!out || !tt_mem_writable(out, bytes))) return E_POINTER;
         for (DWORD i = 0; i < count; i++) out[i].dwStatus = 0;
+
+        if (has_prop_store_) {
+            pthread_mutex_lock(&mu_);
+            bool ready = !out_types_.empty() && out_types_[0].set;
+            pthread_mutex_unlock(&mu_);
+            if (!ready) return DMO_E_TYPE_NOT_SET_;
+            if (count > 0 && !out[0].pBuffer) return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED */
+        }
 
         IMediaBuffer_ *dst_buf = (count > 0) ? out[0].pBuffer : nullptr;
         if (dst_buf && !tt_probe_com_iface(dst_buf, 6)) return E_POINTER;
@@ -14715,7 +14897,7 @@ static HRESULT create_dhtmlsafe(const GUID &i, void **o) { return create_com_obj
 /* msvdsp (2) & mfwmaaec (1) */
 static HRESULT create_color_ctrl_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
 static HRESULT create_fps_conv_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
-static HRESULT create_wma_aec_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 2u, 1u, true); }
+static HRESULT create_wma_aec_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 0u, 1u, true); }
 
 /* msttsengine (1), objsel (1), rtscom (1), msident (1), dsuiext (1), mmcndmgr (1) */
 static HRESULT create_tts_engine(const GUID &i, void **o) { return create_com_obj<TTSEngineComObj>(i, o); }

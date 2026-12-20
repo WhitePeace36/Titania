@@ -616,6 +616,8 @@ static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD 
 
 /* ================================================================== the topology loader */
 
+static WINAPI HRESULT tt_MFCreateSampleCopierMFT(IMFTransform_ **out);
+
 namespace {
 /* does the (complete) type `have` carry every attribute `want` sets, with the same value */
 bool type_covers(IMFMediaType_ *want, IMFMediaType_ *have)
@@ -658,12 +660,22 @@ HRESULT bind_sink(Node *n, IMFStreamSink_ **out)
     return hr;
 }
 
-/* the media types to try on a sink, best first */
-std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h)
+extern "C" HRESULT tt_mf_create_transform_for_topo(IMFMediaType_ *in, bool allow_decoder, bool allow_converter,
+                                                   bool prefer_xvp, GUID *clsid_out, IMFTransform_ **out);
+
+/* the media types to try on a sink: current type only if set; otherwise enumerate all */
+static std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h, bool *enumerated_out = nullptr)
 {
     std::vector<IMFMediaType_ *> v;
+    if (enumerated_out) *enumerated_out = false;
     IMFMediaType_ *t = nullptr;
-    if (h->GetCurrentMediaType(&t) >= 0) v.push_back(t);
+    HRESULT cur_hr = h->GetCurrentMediaType(&t);
+    if (cur_hr >= 0 && t) {
+        v.push_back(t);
+        return v;
+    }
+    if (cur_hr == E_FAIL) return v;   /* sink explicitly has no media types to enumerate */
+    if (enumerated_out) *enumerated_out = true;
     for (DWORD i = 0; i < 64; i++) {
         t = nullptr;
         if (h->GetMediaTypeByIndex(i, &t) < 0 || !t) break;
@@ -673,21 +685,520 @@ std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h)
 }
 
 class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
-    Topology *topo_ = nullptr;
+    static constexpr GUID MF_TOPONODE_CONNECT_METHOD_ = { 0x494bbcf1, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+    static constexpr GUID MF_TOPONODE_MARKIN_HERE_ = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+    static constexpr GUID MF_TOPONODE_MARKOUT_HERE_ = { 0x494bbd01, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+    static constexpr GUID MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_ = { 0x6248c36d, 0x5d0b, 0x4f40, { 0xa0, 0xbb, 0xb0, 0xb3, 0x05, 0xf7, 0x76, 0x98 } };
+    static constexpr GUID MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_ = { 0x1967731f, 0xcd78, 0x42fc, { 0xb0, 0x26, 0x09, 0x92, 0xa5, 0x6e, 0x56, 0x93 } };
+    static constexpr GUID MF_TOPOLOGY_DXVA_MODE_ = { 0x1e8d34f6, 0xf5ab, 0x4e23, { 0xbb, 0x88, 0x87, 0x4a, 0xa3, 0xa1, 0xa7, 0x4d } };
+    static constexpr GUID MF_SA_D3D_AWARE_ = { 0xeaa35c29, 0x775e, 0x488e, { 0x9b, 0x61, 0xb3, 0x28, 0x3e, 0x49, 0x58, 0x3b } };
+    static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
+    static constexpr GUID MR_VIDEO_ACCELERATION_SERVICE_ = { 0xefef5175, 0x5c7d, 0x4ce2, { 0xbb, 0xbd, 0x34, 0xff, 0x8b, 0xca, 0x65, 0x54 } };
+    static constexpr GUID IID_IDirect3DDeviceManager9_ = { 0xa0cade0f, 0x06d5, 0x4cf4, { 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75 } };
+    static constexpr GUID IID_IMFDXGIDeviceManager_ = { 0xeb533d5d, 0x2db6, 0x40f8, { 0x97, 0xa9, 0x49, 0x46, 0x92, 0x01, 0x4f, 0x07 } };
+    static constexpr HRESULT MF_E_TRANSFORM_NOT_POSSIBLE_ = (HRESULT)0xC00D6D6F;
+    static constexpr DWORD MF_CONNECT_DIRECT_ = 0x0;
+    static constexpr DWORD MF_CONNECT_ALLOW_CONVERTER_ = 0x1;
+    static constexpr DWORD MF_CONNECT_ALLOW_DECODER_ = 0x3;
+    static constexpr DWORD MF_CONNECT_RESOLVE_INDEPENDENT_ = 0x4;
+    static constexpr DWORD MF_CONNECT_AS_OPTIONAL_ = 0x10000;
+    static constexpr DWORD MF_CONNECT_AS_OPTIONAL_BRANCH_ = 0x20000;
+
+    struct LoadCtx {
+        Topology *topo = nullptr;
+        bool optional_rejected = false;
+        bool xvp_on = false;
+        std::vector<Node *> visiting;
+    };
+
+    static UINT32 node_connect_method(Node *n)
+    {
+        UINT32 m = MF_CONNECT_ALLOW_DECODER_;
+        if (n) n->GetUINT32(MF_TOPONODE_CONNECT_METHOD_, &m);
+        return m;
+    }
+    static bool is_optional_node(Node *n)
+    {
+        return n && n->type_ == MF_TOPOLOGY_TRANSFORM_NODE &&
+               (node_connect_method(n) & (MF_CONNECT_AS_OPTIONAL_ | MF_CONNECT_AS_OPTIONAL_BRANCH_)) != 0;
+    }
+    static bool is_converter_clsid(const GUID &g)
+    {
+        return guid_eq(g, CLSID_CColorConvertDMO) || guid_eq(g, CLSID_CResamplerMediaObject) || guid_eq(g, CLSID_VideoProcessorMFT);
+    }
+    static IMFMediaType_ *clone_with_frame_size(IMFMediaType_ *want, IMFMediaType_ *src_ref)
+    {
+        ULONGLONG src_fs = 0, want_fs = 0;
+        if (!src_ref || src_ref->GetUINT64(MF_MT_FRAME_SIZE, &src_fs) < 0 || !(src_fs >> 32) || !(UINT)src_fs) return nullptr;
+        if (want->GetUINT64(MF_MT_FRAME_SIZE, &want_fs) >= 0 && (want_fs >> 32) && (UINT)want_fs) return nullptr;
+        IMFMediaType_ *c = nullptr;
+        if (tt_mf_create_media_type(&c) < 0 || !c) return nullptr;
+        want->CopyAllItems(c);
+        c->SetUINT64(MF_MT_FRAME_SIZE, src_fs);
+        return c;
+    }
+    static HRESULT get_node_transform(Node *n, IMFTransform_ **out)
+    {
+        *out = nullptr;
+        tt::IUnknown *obj = nullptr;
+        if (n->GetObject(&obj) < 0 || !obj) return MF_E_TOPO_UNSUPPORTED;
+        IMFTransform_ *t = nullptr;
+        HRESULT hr = obj->QueryInterface(IID_IMFTransform, (void **)&t);
+        if (hr < 0) {
+            IMFActivate_ *act = nullptr;
+            if (obj->QueryInterface(IID_IMFActivate, (void **)&act) >= 0 && act) {
+                hr = act->ActivateObject(IID_IMFTransform, (void **)&t);
+                if (hr >= 0 && t) n->SetObject(t);
+                act->Release();
+            }
+        }
+        obj->Release();
+        if (hr < 0 || !t) return MF_E_TOPO_UNSUPPORTED;
+        *out = t;
+        return S_OK;
+    }
+    static bool try_set_output_matching_want(IMFTransform_ *t, IMFMediaType_ *src_ref, IMFMediaType_ *want, IMFMediaType_ **full_out)
+    {
+        *full_out = nullptr;
+        IMFMediaType_ *cloned = clone_with_frame_size(want, src_ref);
+        IMFMediaType_ *cand = cloned ? cloned : want;
+        bool ok = false;
+        if (t->SetOutputType(0, cand, 0) >= 0) {
+            IMFMediaType_ *full = nullptr;
+            if (t->GetOutputCurrentType(0, &full) >= 0 && full) {
+                if (type_covers(want, full)) { *full_out = full; ok = true; }
+                else full->Release();
+            }
+        }
+        if (cloned) cloned->Release();
+        if (ok) return true;
+        /* Partial target types (e.g. SampleGrabberSink audio Float/2ch without sr/ba/abps): match against MFT's available outputs. */
+        for (DWORD ai = 0; ai < 32; ai++) {
+            IMFMediaType_ *avail = nullptr;
+            if (t->GetOutputAvailableType(0, ai, &avail) < 0 || !avail) break;
+            if (type_covers(want, avail) && t->SetOutputType(0, avail, 0) >= 0) {
+                IMFMediaType_ *full = nullptr;
+                if (t->GetOutputCurrentType(0, &full) >= 0 && full) {
+                    if (type_covers(want, full)) { *full_out = full; ok = true; }
+                    else full->Release();
+                }
+            }
+            avail->Release();
+            if (ok) break;
+        }
+        return ok;
+    }
+    /* Builds candidate ordering for sink target types (prefers same subtype as `prefer_sub` for audio; reverse for multi-type video). */
+    static std::vector<size_t> sink_order(const std::vector<IMFMediaType_ *> &sinks, bool video, const GUID *prefer_sub)
+    {
+        std::vector<size_t> ord;
+        if (sinks.empty()) return ord;
+        if (video && sinks.size() > 1) {
+            for (size_t k = sinks.size(); k-- > 0;) ord.push_back(k);
+            return ord;
+        }
+        if (prefer_sub) {
+            for (size_t k = 0; k < sinks.size(); k++) {
+                GUID s = {};
+                if (sinks[k]->GetGUID(MF_MT_SUBTYPE, &s) >= 0 && guid_eq(s, *prefer_sub)) ord.push_back(k);
+            }
+        }
+        for (size_t k = 0; k < sinks.size(); k++) {
+            bool already = false;
+            for (size_t x : ord) if (x == k) { already = true; break; }
+            if (!already) ord.push_back(k);
+        }
+        return ord;
+    }
+    static bool is_uncompressed_video_sub(const GUID &sub)
+    {
+        static constexpr GUID UYVY_ = { 0x59565955, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID YVYU_ = { 0x55595659, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID AYUV_ = { 0x56555941, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID RGB565_ = { 0x17, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID RGB555_ = { 0x18, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID RGB8_ = { 0x29, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static constexpr GUID DMO_RGB32_ = { 0x16, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+        return guid_eq(sub, MFVideoFormat_I420) || guid_eq(sub, MFVideoFormat_IYUV) ||
+               guid_eq(sub, MFVideoFormat_NV12) || guid_eq(sub, MFVideoFormat_YV12) ||
+               guid_eq(sub, MFVideoFormat_YUY2) || guid_eq(sub, MFVideoFormat_RGB32) ||
+               guid_eq(sub, MFVideoFormat_ARGB32) || guid_eq(sub, MFVideoFormat_RGB24) ||
+               guid_eq(sub, UYVY_) || guid_eq(sub, YVYU_) || guid_eq(sub, AYUV_) ||
+               guid_eq(sub, RGB565_) || guid_eq(sub, RGB555_) || guid_eq(sub, RGB8_) ||
+               guid_eq(sub, DMO_RGB32_);
+    }
+    /* Tries 1-hop or 2-hop (decoder + converter) transform from `type` to one of `targets` (with optional sink handler `h` for IsMediaTypeSupported). */
+    HRESULT resolve_transforms(LoadCtx &ctx, Node *up, DWORD up_out, IMFMediaType_ *type, Node *down, DWORD in,
+                               bool allow_decoder, bool allow_converter,
+                               const std::vector<IMFMediaType_ *> &targets, IMFMediaTypeHandler_ *sink_h,
+                               IMFTransform_ *down_t, bool *out_matched_direct = nullptr,
+                               Node **last_inserted_out = nullptr, IMFMediaType_ **final_type_out = nullptr)
+    {
+        if (out_matched_direct) *out_matched_direct = false;
+        if (last_inserted_out) *last_inserted_out = up;
+        if (final_type_out) *final_type_out = nullptr;
+
+        GUID maj = {}, sub = {};
+        type->GetGUID(MF_MT_MAJOR_TYPE, &maj);
+        type->GetGUID(MF_MT_SUBTYPE, &sub);
+        bool is_video = guid_eq(maj, MFMediaType_Video);
+        BOOL compressed = FALSE;
+        if (!is_video) {
+            compressed = !(guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float));
+        } else {
+            compressed = !is_uncompressed_video_sub(sub);
+        }
+
+        auto accept_on_down = [&](IMFMediaType_ *cand) -> bool {
+            if (sink_h) {
+                if (sink_h->IsMediaTypeSupported(cand, nullptr) < 0) return false;
+                down->SetInputPrefType(in, cand);
+                return true;
+            }
+            if (down_t) return down_t->SetInputType(in, cand, 0) >= 0;
+            return false;
+        };
+
+        /* Case 1: compressed input */
+        if (compressed) {
+            if (!allow_decoder) {
+                return allow_converter ? MF_E_TRANSFORM_NOT_POSSIBLE_ : MF_E_INVALIDMEDIATYPE;
+            }
+            GUID dec_clsid = {};
+            IMFTransform_ *dec = nullptr;
+            HRESULT hr = tt_mf_create_transform_for_topo(type, true, false, false, &dec_clsid, &dec);
+            if (hr < 0 || !dec) return MF_E_TOPO_CODEC_NOT_FOUND;
+
+            /* 1a: Try direct 1-hop decoder -> down */
+            for (size_t idx : sink_order(targets, is_video, nullptr)) {
+                IMFMediaType_ *want = targets[idx];
+                IMFMediaType_ *full = nullptr;
+                if (try_set_output_matching_want(dec, type, want, &full)) {
+                    if (accept_on_down(full)) {
+                        Node *dec_node = nullptr;
+                        hr = insert(ctx, up, up_out, down, in, dec, type, &dec_clsid, true, &dec_node);
+                        if (hr >= 0) {
+                            if (last_inserted_out) *last_inserted_out = dec_node;
+                            if (final_type_out) *final_type_out = full;
+                            else full->Release();
+                        } else {
+                            full->Release();
+                        }
+                        return hr;
+                    }
+                    full->Release();
+                }
+            }
+            /* Also try decoder's available output types directly if sink has no enumerated types (support_any) or direct match */
+            if (targets.empty() && sink_h) {
+                for (DWORD i = 0; i < 16; i++) {
+                    IMFMediaType_ *avail = nullptr;
+                    if (dec->GetOutputAvailableType(0, i, &avail) < 0 || !avail) break;
+                    if (dec->SetOutputType(0, avail, 0) >= 0) {
+                        IMFMediaType_ *full = nullptr;
+                        if (dec->GetOutputCurrentType(0, &full) >= 0 && full) {
+                            if (accept_on_down(full)) {
+                                Node *dec_node = nullptr;
+                                hr = insert(ctx, up, up_out, down, in, dec, type, &dec_clsid, true, &dec_node);
+                                avail->Release();
+                                if (hr >= 0) {
+                                    if (last_inserted_out) *last_inserted_out = dec_node;
+                                    if (final_type_out) *final_type_out = full;
+                                    else full->Release();
+                                } else {
+                                    full->Release();
+                                }
+                                return hr;
+                            }
+                            full->Release();
+                        }
+                    }
+                    avail->Release();
+                }
+            }
+
+            /* 1b: 2-hop decoder -> converter -> down */
+            if (allow_converter) {
+                for (DWORD di = 0; di < 16; di++) {
+                    IMFMediaType_ *dec_avail = nullptr;
+                    if (dec->GetOutputAvailableType(0, di, &dec_avail) < 0 || !dec_avail) break;
+                    if (dec->SetOutputType(0, dec_avail, 0) < 0) { dec_avail->Release(); continue; }
+                    IMFMediaType_ *dec_out = nullptr;
+                    dec->GetOutputCurrentType(0, &dec_out);
+                    dec_avail->Release();
+                    if (!dec_out) continue;
+
+                    GUID dec_out_sub = {};
+                    dec_out->GetGUID(MF_MT_SUBTYPE, &dec_out_sub);
+
+                    GUID conv_clsid = {};
+                    IMFTransform_ *conv = nullptr;
+                    if (tt_mf_create_transform_for_topo(dec_out, false, true, ctx.xvp_on, &conv_clsid, &conv) >= 0 && conv) {
+                        for (size_t idx : sink_order(targets, is_video, is_video ? nullptr : &dec_out_sub)) {
+                            IMFMediaType_ *want = targets[idx];
+                            IMFMediaType_ *full = nullptr;
+                            if (try_set_output_matching_want(conv, dec_out, want, &full)) {
+                                if (accept_on_down(full)) {
+                                    if (!is_video) {
+                                        IMFMediaType_ *conv_in = nullptr;
+                                        if (conv->GetInputCurrentType(0, &conv_in) >= 0 && conv_in) {
+                                            dec->SetOutputType(0, conv_in, 0);
+                                            conv_in->Release();
+                                        }
+                                    }
+                                    Node *dec_node = nullptr, *conv_node = nullptr;
+                                    hr = insert(ctx, up, up_out, down, in, dec, type, &dec_clsid, true, &dec_node);
+                                    if (hr >= 0) hr = insert(ctx, dec_node, 0, down, in, conv, dec_out, &conv_clsid, false, &conv_node);
+                                    else conv->Release();
+                                    dec_out->Release();
+                                    if (hr >= 0) {
+                                        if (last_inserted_out) *last_inserted_out = conv_node;
+                                        if (final_type_out) *final_type_out = full;
+                                        else full->Release();
+                                    } else {
+                                        full->Release();
+                                    }
+                                    return hr;
+                                }
+                                full->Release();
+                            }
+                        }
+                        conv->Release();
+                    }
+                    dec_out->Release();
+                }
+            }
+            dec->Release();
+            return MF_E_TOPO_CODEC_NOT_FOUND;
+        }
+
+        /* Case 2: uncompressed input -> converter */
+        if (!allow_converter) return MF_E_INVALIDMEDIATYPE;
+        GUID conv_clsid = {};
+        IMFTransform_ *conv = nullptr;
+        HRESULT hr = tt_mf_create_transform_for_topo(type, false, true, ctx.xvp_on, &conv_clsid, &conv);
+        if (hr < 0 || !conv) return MF_E_TOPO_CODEC_NOT_FOUND;
+
+        if (!targets.empty()) {
+            for (size_t idx : sink_order(targets, is_video, nullptr)) {
+                IMFMediaType_ *want = targets[idx];
+                IMFMediaType_ *full = nullptr;
+                if (try_set_output_matching_want(conv, type, want, &full)) {
+                    if (accept_on_down(full)) {
+                        Node *conv_node = nullptr;
+                        hr = insert(ctx, up, up_out, down, in, conv, type, &conv_clsid, false, &conv_node);
+                        if (hr >= 0) {
+                            if (last_inserted_out) *last_inserted_out = conv_node;
+                            if (final_type_out) *final_type_out = full;
+                            else full->Release();
+                        } else {
+                            full->Release();
+                        }
+                        return hr;
+                    }
+                    full->Release();
+                }
+            }
+        } else if (sink_h) {
+            /* Sink has no enumerated types (e.g. support_any with invalid_type == input): try converter's own output types */
+            for (DWORD i = 0; i < 32; i++) {
+                IMFMediaType_ *avail = nullptr;
+                if (conv->GetOutputAvailableType(0, i, &avail) < 0 || !avail) break;
+                IMFMediaType_ *full = nullptr;
+                if (try_set_output_matching_want(conv, type, avail, &full)) {
+                    if (accept_on_down(full)) {
+                        Node *conv_node = nullptr;
+                        hr = insert(ctx, up, up_out, down, in, conv, type, &conv_clsid, false, &conv_node);
+                        avail->Release();
+                        if (hr >= 0) {
+                            if (last_inserted_out) *last_inserted_out = conv_node;
+                            if (final_type_out) *final_type_out = full;
+                            else full->Release();
+                        } else {
+                            full->Release();
+                        }
+                        return hr;
+                    }
+                    full->Release();
+                }
+                avail->Release();
+            }
+            conv->Release();
+            return MF_E_INVALIDMEDIATYPE;
+        }
+        conv->Release();
+        return MF_E_TOPO_CODEC_NOT_FOUND;
+    }
+
+    /* Try to splice an optional transform node `opt` directly between `prev` (outputting `prev_type`) and `down` (no converter/decoder). */
+    bool try_splice_optional(Node *prev, DWORD prev_out, IMFMediaType_ *prev_type, Node *opt, Node *down, DWORD down_in,
+                             IMFMediaType_ **new_type_out)
+    {
+        *new_type_out = nullptr;
+        IMFTransform_ *opt_t = nullptr;
+        if (get_node_transform(opt, &opt_t) < 0 || !opt_t) return false;
+
+        /* Get downstream acceptor */
+        IMFMediaTypeHandler_ *sink_h = nullptr;
+        IMFTransform_ *down_t = nullptr;
+        if (down->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
+            tt::IUnknown *obj = nullptr;
+            IMFStreamSink_ *ss = nullptr;
+            if (down->GetObject(&obj) >= 0 && obj) {
+                if (obj->QueryInterface(IID_IMFStreamSink, (void **)&ss) >= 0 && ss) {
+                    ss->GetMediaTypeHandler(&sink_h);
+                    ss->Release();
+                }
+                obj->Release();
+            }
+        } else if (down->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+            get_node_transform(down, &down_t);
+        }
+
+        bool in_accepted = false;
+        auto try_with_in_type = [&](IMFMediaType_ *in_mt) -> bool {
+            if (opt_t->SetInputType(0, in_mt, 0) < 0) return false;
+            in_accepted = true;
+            for (DWORD oi = 0; oi < 32; oi++) {
+                IMFMediaType_ *ot = nullptr;
+                if (opt_t->GetOutputAvailableType(0, oi, &ot) < 0 || !ot) break;
+                if (opt_t->SetOutputType(0, ot, 0) >= 0) {
+                    IMFMediaType_ *cur_ot = nullptr;
+                    if (opt_t->GetOutputCurrentType(0, &cur_ot) < 0 || !cur_ot) { ot->AddRef(); cur_ot = ot; }
+                    bool down_ok = false;
+                    if (sink_h) {
+                        if (sink_h->IsMediaTypeSupported(cur_ot, nullptr) >= 0) {
+                            down->SetInputPrefType(down_in, cur_ot);
+                            down_ok = true;
+                        }
+                    } else if (down_t) {
+                        down_ok = (down_t->SetInputType(down_in, cur_ot, 0) >= 0);
+                    }
+                    if (down_ok) {
+                        prev->ConnectOutput(prev_out, opt, 0);
+                        opt->ConnectOutput(0, down, down_in);
+                        *new_type_out = cur_ot;
+                        ot->Release();
+                        return true;
+                    }
+                    cur_ot->Release();
+                }
+                ot->Release();
+            }
+            return false;
+        };
+
+        bool ok = try_with_in_type(prev_type);
+        /* Only enumerate prev's alternate output types if opt rejected prev_type on input. */
+        if (!ok && !in_accepted && prev->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+            IMFTransform_ *prev_t = nullptr;
+            if (get_node_transform(prev, &prev_t) >= 0 && prev_t) {
+                std::vector<IMFMediaType_ *> prev_outs;
+                for (DWORD i = 0; i < 32; i++) {
+                    IMFMediaType_ *mt = nullptr;
+                    if (prev_t->GetOutputAvailableType(prev_out, i, &mt) < 0 || !mt) break;
+                    prev_outs.push_back(mt);
+                }
+                for (IMFMediaType_ *mt : prev_outs) {
+                    if (!ok && prev_t->SetOutputType(prev_out, mt, 0) >= 0) {
+                        if (try_with_in_type(mt)) ok = true;
+                    }
+                    mt->Release();
+                }
+                if (!ok) prev_t->SetOutputType(prev_out, prev_type, 0);
+                prev_t->Release();
+            }
+        }
+        if (sink_h) sink_h->Release();
+        if (down_t) down_t->Release();
+        opt_t->Release();
+        return ok;
+    }
 
     /* connects up(type) -> down input `in`, resolving down and everything after it */
-    HRESULT connect(Node *up, DWORD up_out, IMFMediaType_ *type, Node *down, DWORD in)
+    HRESULT connect(LoadCtx &ctx, Node *up, DWORD up_out, IMFMediaType_ *type, Node *down, DWORD in, bool direct_only = false)
     {
+        /* Collect any contiguous chain of optional transform nodes sitting between `up` and the next required node. */
+        std::vector<Node *> opt_chain;
+        std::vector<Node::Link> opt_saved_out;
+        Node *req = down;
+        DWORD req_in = in;
+        while (is_optional_node(req)) {
+            if (req == up || std::find(opt_chain.begin(), opt_chain.end(), req) != opt_chain.end() ||
+                std::find(ctx.visiting.begin(), ctx.visiting.end(), req) != ctx.visiting.end() ||
+                opt_chain.size() >= ctx.topo->nodes_.size())
+                return MF_E_TOPO_UNSUPPORTED;
+            if (req->outputs_.empty() || !req->outputs_[0].node) return MF_E_TOPO_UNSUPPORTED;
+            opt_chain.push_back(req);
+            opt_saved_out.push_back(req->outputs_[0]);
+            Node *nxt = req->outputs_[0].node;
+            req_in = req->outputs_[0].index;
+            req = nxt;
+        }
+        if (req == up || std::find(ctx.visiting.begin(), ctx.visiting.end(), req) != ctx.visiting.end() ||
+            std::find(opt_chain.begin(), opt_chain.end(), req) != opt_chain.end())
+            return MF_E_TOPO_UNSUPPORTED;
+        auto restore_optional_chain = [&]() {
+            if (opt_chain.empty()) return;
+            up->ConnectOutput(up_out, opt_chain[0], in);
+            for (size_t k = 0; k < opt_chain.size(); k++)
+                opt_chain[k]->ConnectOutput(0, opt_saved_out[k].node, opt_saved_out[k].index);
+        };
+        if (!opt_chain.empty()) {
+            /* Temporarily bypass optional nodes: connect up directly to req */
+            up->ConnectOutput(up_out, req, req_in);
+            for (Node *o : opt_chain) o->disconnect_all();
+        }
+        down = req;
+        in = req_in;
+
+        ctx.visiting.push_back(down);
+        struct VisitGuard {
+            std::vector<Node *> &v;
+            ~VisitGuard() { v.pop_back(); }
+        } visit_guard{ ctx.visiting };
+
+        auto finish_optional_chain = [&](Node *prev, DWORD prev_out, IMFMediaType_ *edge_type) {
+            if (opt_chain.empty()) return;
+            IMFMediaType_ *cur_type = edge_type;
+            cur_type->AddRef();
+            Node *cur_prev = prev;
+            DWORD cur_prev_out = prev_out;
+            for (Node *o : opt_chain) {
+                IMFMediaType_ *next_type = nullptr;
+                if (try_splice_optional(cur_prev, cur_prev_out, cur_type, o, down, in, &next_type)) {
+                    cur_type->Release();
+                    cur_type = next_type;
+                    cur_prev = o;
+                    cur_prev_out = 0;
+                } else {
+                    ctx.topo->RemoveNode(o);
+                    ctx.optional_rejected = true;
+                }
+            }
+            cur_type->Release();
+        };
+
         if (down->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
+            UINT32 sink_method = node_connect_method(down);
+            if (sink_method & (MF_CONNECT_AS_OPTIONAL_ | MF_CONNECT_AS_OPTIONAL_BRANCH_)) {
+                restore_optional_chain();
+                return MF_E_TOPO_UNSUPPORTED;
+            }
+            DWORD base_m = sink_method & 0xFFFFu;
+            bool allow_conv = !direct_only && (base_m == MF_CONNECT_ALLOW_CONVERTER_ || base_m == MF_CONNECT_ALLOW_DECODER_);
+            bool allow_dec = !direct_only && (base_m == MF_CONNECT_ALLOW_DECODER_);
+
             IMFStreamSink_ *ss = nullptr;
             tt::IUnknown *obj = nullptr;
-            if (down->GetObject(&obj) < 0) return MF_E_TOPO_UNSUPPORTED;
+            if (down->GetObject(&obj) < 0) { restore_optional_chain(); return MF_E_TOPO_UNSUPPORTED; }
             HRESULT hr = obj->QueryInterface(IID_IMFStreamSink, (void **)&ss);
             if (hr < 0) {
                 IMFActivate_ *act = nullptr;
                 hr = obj->QueryInterface(IID_IMFActivate, (void **)&act) >= 0 ? MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED : MF_E_TOPO_UNSUPPORTED;
                 if (act) act->Release();
                 obj->Release();
+                restore_optional_chain();
                 return hr;
             }
             obj->Release();
@@ -712,158 +1223,289 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
             IMFMediaTypeHandler_ *h = nullptr;
             hr = ss->GetMediaTypeHandler(&h);
             ss->Release();
-            if (hr < 0) return hr;
+            if (hr < 0) { restore_optional_chain(); return hr; }
             if (h->IsMediaTypeSupported(type, nullptr) >= 0) {
                 h->Release();
                 down->SetInputPrefType(in, type);
                 if (is_evr && up->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) {
                     IMFTransform_ *copier = nullptr;
-                    if (tt_mf_create_transform(type, &copier) >= 0 && copier) {
-                        if (copier->SetOutputType(0, type, 0) >= 0)
-                            return insert(up, up_out, down, in, copier, type);
+                    if (tt_MFCreateSampleCopierMFT(&copier) >= 0 && copier) {
+                        if (copier->SetInputType(0, type, 0) >= 0 && copier->SetOutputType(0, type, 0) >= 0) {
+                            Node *cn = nullptr;
+                            HRESULT ihr = insert(ctx, up, up_out, down, in, copier, nullptr, nullptr, false, &cn);
+                            if (ihr >= 0) finish_optional_chain(cn ? cn : up, 0, type);
+                            else restore_optional_chain();
+                            return ihr;
+                        }
                         copier->Release();
                     }
                 }
+                finish_optional_chain(up, up_out, type);
                 return S_OK;
             }
-            /* a Titania decoder/converter straight to one of the sink's types */
-            IMFTransform_ *t = nullptr;
-            hr = tt_mf_create_transform(type, &t);
-            if (hr < 0) { h->Release(); return hr; }
-            hr = MF_E_TOPO_CODEC_NOT_FOUND;
-            ULONGLONG src_fs = 0;
-            bool has_src_fs = type->GetUINT64(MF_MT_FRAME_SIZE, &src_fs) >= 0 && (src_fs >> 32) && (UINT)src_fs;
-            for (IMFMediaType_ *want : sink_types(h)) {
-                if (hr < 0) {
-                    IMFMediaType_ *cand = want;
-                    IMFMediaType_ *cloned = nullptr;
-                    ULONGLONG want_fs = 0;
-                    if (has_src_fs && want->GetUINT64(MF_MT_FRAME_SIZE, &want_fs) < 0 &&
-                        tt_mf_create_media_type(&cloned) >= 0 && cloned) {
-                        want->CopyAllItems(cloned);
-                        cloned->SetUINT64(MF_MT_FRAME_SIZE, src_fs);
-                        cand = cloned;
-                    }
-                    if (t->SetOutputType(0, cand, 0) >= 0) {
-                        IMFMediaType_ *full = nullptr;
-                        t->GetOutputCurrentType(0, &full);
-                        if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0) {
-                            down->SetInputPrefType(in, full);
-                            hr = S_OK;
-                        } else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0) {
-                            down->SetInputPrefType(in, full);
-                            hr = S_OK;
-                        }
-                        if (full) full->Release();
-                    }
-                    if (cloned) cloned->Release();
-                }
-                want->Release();
+            if (!allow_conv && !allow_dec) {
+                h->Release();
+                restore_optional_chain();
+                return MF_E_INVALIDMEDIATYPE;
             }
+            std::vector<IMFMediaType_ *> targets = sink_types(h);
+            Node *last_ins = up;
+            IMFMediaType_ *final_mt = nullptr;
+            hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, targets, h, nullptr, nullptr, &last_ins, &final_mt);
+            for (IMFMediaType_ *mt : targets) mt->Release();
             h->Release();
-            if (hr < 0) { t->Release(); return hr; }
-            return insert(up, up_out, down, in, t, type);
+            if (hr >= 0) {
+                finish_optional_chain(last_ins, last_ins == up ? up_out : 0, final_mt ? final_mt : type);
+            } else {
+                restore_optional_chain();
+            }
+            if (final_mt) final_mt->Release();
+            return hr;
         }
         if (down->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
-            tt::IUnknown *obj = nullptr;
-            if (down->GetObject(&obj) < 0) return MF_E_TOPO_UNSUPPORTED;
             IMFTransform_ *t = nullptr;
-            HRESULT hr = obj->QueryInterface(IID_IMFTransform, (void **)&t);
-            if (hr < 0) {
-                IMFActivate_ *act = nullptr;
-                if (obj->QueryInterface(IID_IMFActivate, (void **)&act) >= 0) {
-                    hr = act->ActivateObject(IID_IMFTransform, (void **)&t);
-                    if (hr >= 0) down->SetObject(t);
-                    act->Release();
-                }
-            }
-            obj->Release();
-            if (hr < 0) return MF_E_TOPO_UNSUPPORTED;
+            HRESULT hr = get_node_transform(down, &t);
+            if (hr < 0) { restore_optional_chain(); return hr; }
+
+            UINT32 mft_method = node_connect_method(down);
+            DWORD base_m = mft_method & 0xFFFFu;
+            bool allow_conv = !direct_only && (base_m == MF_CONNECT_ALLOW_CONVERTER_ || base_m == MF_CONNECT_ALLOW_DECODER_);
+            bool allow_dec = !direct_only && (base_m == MF_CONNECT_ALLOW_DECODER_);
+
+            Node *prev_before_down = up;
+            DWORD prev_out_idx = up_out;
+            IMFMediaType_ *in_edge_mt = type;
+            in_edge_mt->AddRef();
+
+            IMFMediaType_ *saved_out = nullptr;
+            t->GetOutputCurrentType(0, &saved_out);
+
             hr = t->SetInputType(in, type, 0);
-            if (hr < 0) {   /* a decoder in front: to the first input type the transform takes */
-                IMFTransform_ *dec = nullptr;
-                hr = tt_mf_create_transform(type, &dec);
-                IMFMediaType_ *avail = nullptr;
-                for (DWORD i = 0; hr >= 0 && t->GetInputAvailableType(in, i, &avail) >= 0; i++) {
-                    HRESULT ok = dec->SetOutputType(0, avail, 0);
-                    avail->Release();
-                    if (ok < 0) continue;
-                    IMFMediaType_ *full;
-                    dec->GetOutputCurrentType(0, &full);
-                    ok = t->SetInputType(in, full, 0);
-                    full->Release();
-                    if (ok >= 0) {
-                        hr = insert(up, up_out, down, in, dec, type, false);
-                        dec = nullptr;
-                        break;
-                    }
+            if (hr < 0) {
+                if (saved_out) { saved_out->Release(); saved_out = nullptr; }
+                if (direct_only) { in_edge_mt->Release(); t->Release(); restore_optional_chain(); return MF_E_INVALIDMEDIATYPE; }
+                /* Enumerate ALL input available types of `t` (so input_enum_complete is set!) */
+                std::vector<IMFMediaType_ *> mft_ins;
+                for (DWORD i = 0; i < 64; i++) {
+                    IMFMediaType_ *avail = nullptr;
+                    if (t->GetInputAvailableType(in, i, &avail) < 0 || !avail) break;
+                    mft_ins.push_back(avail);
                 }
-                if (dec) { dec->Release(); if (hr >= 0) hr = MF_E_TOPO_CODEC_NOT_FOUND; }
-                if (hr < 0) { t->Release(); return hr; }
+                Node *last_ins = up;
+                IMFMediaType_ *final_mt = nullptr;
+                hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, mft_ins, nullptr, t, nullptr, &last_ins, &final_mt);
+                for (IMFMediaType_ *mt : mft_ins) mt->Release();
+                if (hr < 0) { in_edge_mt->Release(); t->Release(); restore_optional_chain(); return hr; }
+                prev_before_down = last_ins;
+                prev_out_idx = (last_ins == up) ? up_out : 0;
+                if (final_mt) { in_edge_mt->Release(); in_edge_mt = final_mt; }
+            } else if (saved_out) {
+                IMFMediaType_ *chk_out = nullptr;
+                if (t->GetOutputCurrentType(0, &chk_out) < 0 || !chk_out)
+                    t->SetOutputType(0, saved_out, 0);
+                else
+                    chk_out->Release();
+                saved_out->Release();
+                saved_out = nullptr;
             }
-            /* then each output */
+
+            /* Insert upstream optional nodes NOW (after down's input is set, BEFORE down's output is configured!). */
+            finish_optional_chain(prev_before_down, prev_out_idx, in_edge_mt);
+            in_edge_mt->Release();
+
+            /* Configure each output of `down` and recurse downstream */
             for (DWORD o = 0; o < down->outputs_.size(); o++) {
                 Node *next = down->outputs_[o].node;
+                DWORD next_in = down->outputs_[o].index;
                 if (!next) continue;
-                IMFMediaType_ *ot = nullptr;
-                if (t->GetOutputCurrentType(o, &ot) < 0) {
-                    if (t->GetOutputAvailableType(o, 0, &ot) < 0 || t->SetOutputType(o, ot, 0) < 0) { if (ot) ot->Release(); t->Release(); return MF_E_TOPO_CANNOT_CONNECT; }
+
+                IMFMediaType_ *cur_ot = nullptr;
+                if (t->GetOutputCurrentType(o, &cur_ot) >= 0 && cur_ot) {
+                    hr = connect(ctx, down, o, cur_ot, next, next_in, direct_only);
+                    if (hr >= 0) {
+                        t->SetOutputType(o, cur_ot, 0);
+                        cur_ot->Release();
+                        continue;
+                    }
+                    cur_ot->Release();
+                    if (!is_optional_node(next)) { t->Release(); return hr; }
+                    /* Re-loading a topology where an optional node changed our current output: re-enumerate outputs. */
+                    t->SetOutputType(o, nullptr, 0);
                 }
-                hr = connect(down, o, ot, next, down->outputs_[o].index);
-                ot->Release();
-                if (hr < 0) { t->Release(); return hr; }
+
+                /* No current output type: enumerate output types lazily and only call SetOutputType(0) once downstream accepts. */
+                bool connected = false;
+                for (DWORD i = 0; i < 64; i++) {
+                    IMFMediaType_ *ot = nullptr;
+                    if (t->GetOutputAvailableType(o, i, &ot) < 0 || !ot) break;
+                    if (t->SetOutputType(o, ot, 1 /* MFT_SET_TYPE_TEST_ONLY */) < 0) { ot->Release(); continue; }
+                    HRESULT chr = connect(ctx, down, o, ot, next, next_in, direct_only);
+                    if (chr >= 0) {
+                        /* Note: try_splice_optional may already have switched t's output type to satisfy an optional node. */
+                        IMFMediaType_ *now_ot = nullptr;
+                        if (t->GetOutputCurrentType(o, &now_ot) >= 0 && now_ot) {
+                            t->SetOutputType(o, now_ot, 0);
+                            now_ot->Release();
+                        } else {
+                            t->SetOutputType(o, ot, 0);
+                        }
+                        ot->Release();
+                        connected = true;
+                        break;
+                    }
+                    ot->Release();
+                }
+                if (!connected) { t->Release(); return MF_E_NO_MORE_TYPES; }
             }
             t->Release();
             return S_OK;
         }
+        restore_optional_chain();
         return MF_E_TOPO_UNSUPPORTED;   /* tee nodes */
     }
-    /* puts transform `t` (input type already set) between up and down */
-    HRESULT insert(Node *up, DWORD up_out, Node *down, DWORD in, IMFTransform_ *t, IMFMediaType_ *in_type, bool connect_down = true)
+    /* puts transform `t` (input & output types already set) between up and down */
+    HRESULT insert(LoadCtx &ctx, Node *up, DWORD up_out, Node *down, DWORD in, IMFTransform_ *t, IMFMediaType_ *in_type,
+                   const GUID *explicit_clsid, bool is_decoder_node, Node **inserted_out = nullptr)
     {
-        (void)connect_down;
+        if (inserted_out) *inserted_out = nullptr;
         Node *tn = new (std::nothrow) Node(MF_TOPOLOGY_TRANSFORM_NODE);
         if (!tn) { t->Release(); return E_OUTOFMEMORY; }
         tn->SetObject(t);
-        static constexpr GUID MF_TOPONODE_MARKIN_HERE_ = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
-        static constexpr GUID MF_TOPONODE_MARKOUT_HERE_ = { 0x494bbd01, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
         GUID mft_clsid = {};
         bool have_clsid = false;
-        IMFAttributes_ *ta = nullptr;
-        if (t->GetAttributes(&ta) >= 0 && ta) {
-            have_clsid = ta->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &mft_clsid) >= 0;
-            ta->Release();
+        static constexpr GUID kGuidNull = {};
+        if (explicit_clsid && !guid_eq(*explicit_clsid, kGuidNull)) {
+            mft_clsid = *explicit_clsid;
+            have_clsid = true;
+        } else {
+            IMFAttributes_ *ta = nullptr;
+            if (t->GetAttributes(&ta) >= 0 && ta) {
+                have_clsid = ta->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &mft_clsid) >= 0;
+                ta->Release();
+            }
         }
-        bool is_conv = have_clsid && (guid_eq(mft_clsid, CLSID_CColorConvertDMO) ||
-                                      guid_eq(mft_clsid, CLSID_CResamplerMediaObject) ||
-                                      guid_eq(mft_clsid, CLSID_VideoProcessorMFT));
-        static constexpr GUID MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_ = { 0x1967731f, 0xcd78, 0x42fc, { 0xb0, 0x26, 0x09, 0x92, 0xa5, 0x6e, 0x56, 0x93 } };
-        UINT32 enable_xvp = 0;
-        bool xvp_on = topo_ && topo_->GetUINT32(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_, &enable_xvp) >= 0 && enable_xvp;
-        if (have_clsid && !(xvp_on && guid_eq(mft_clsid, CLSID_VideoProcessorMFT)))
+        bool is_conv = !is_decoder_node || (have_clsid && is_converter_clsid(mft_clsid));
+        if (have_clsid && !(ctx.xvp_on && guid_eq(mft_clsid, CLSID_VideoProcessorMFT)))
             tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, mft_clsid);
         if (!is_conv) {
-            BOOL compressed = FALSE;
-            in_type->IsCompressedFormat(&compressed);
-            if (compressed || have_clsid) {
-                tn->SetUINT32(MF_TOPONODE_DECODER, 1);
-                tn->SetUINT32(MF_TOPONODE_MARKIN_HERE_, 1);
-                tn->SetUINT32(MF_TOPONODE_MARKOUT_HERE_, 1);
-            } else {
-                GUID maj = {};
-                if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
-                    if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
-                    else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
-                }
+            tn->SetUINT32(MF_TOPONODE_DECODER, 1);
+            tn->SetUINT32(MF_TOPONODE_MARKIN_HERE_, 1);
+            tn->SetUINT32(MF_TOPONODE_MARKOUT_HERE_, 1);
+        } else if (!have_clsid && in_type) {
+            GUID maj = {};
+            if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+                if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
+                else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
             }
         }
         t->Release();
-        topo_->AddNode(tn);
+        ctx.topo->AddNode(tn);
         up->ConnectOutput(up_out, tn, 0);
         tn->ConnectOutput(0, down, in);
+        if (inserted_out) *inserted_out = tn;
         tn->Release();
         return S_OK;
     }
+
+    /* D3D9 / D3D11 DXVA device manager propagation and sample copier insertion */
+    void resolve_dxva(LoadCtx &ctx)
+    {
+        Topology *t = ctx.topo;
+        UINT32 dxva_mode = 0; /* 0 = DEFAULT, 1 = NONE, 2 = FULL */
+        t->GetUINT32(MF_TOPOLOGY_DXVA_MODE_, &dxva_mode);
+        if (dxva_mode == 1) return; /* MFTOPOLOGY_DXVA_NONE: no D3D manager, no copier */
+
+        std::vector<Node *> sinks;
+        for (Node *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_OUTPUT_NODE) sinks.push_back(n);
+
+        for (Node *sink_node : sinks) {
+            tt::IUnknown *sobj = nullptr;
+            if (sink_node->GetObject(&sobj) < 0 || !sobj) continue;
+            bool d3d11_aware = false, d3d9_aware = false;
+            IMFAttributes_ *sattrs = nullptr;
+            if (sobj->QueryInterface(IID_IMFAttributes, (void **)&sattrs) >= 0 && sattrs) {
+                UINT32 v = 0;
+                if (sattrs->GetUINT32(MF_SA_D3D11_AWARE_, &v) >= 0 && v) d3d11_aware = true;
+                if (sattrs->GetUINT32(MF_SA_D3D_AWARE_, &v) >= 0 && v) d3d9_aware = true;
+                sattrs->Release();
+            }
+            tt::IUnknown *dm = nullptr;
+            bool is_d3d11 = false;
+            IMFGetService_ *gs = nullptr;
+            if ((d3d11_aware || d3d9_aware) && sobj->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0 && gs) {
+                if (d3d11_aware && gs->GetService(MR_VIDEO_ACCELERATION_SERVICE_, IID_IMFDXGIDeviceManager_, (void **)&dm) >= 0 && dm) {
+                    is_d3d11 = true;
+                } else if (d3d9_aware && gs->GetService(MR_VIDEO_ACCELERATION_SERVICE_, IID_IDirect3DDeviceManager9_, (void **)&dm) >= 0 && dm) {
+                    is_d3d11 = false;
+                }
+                gs->Release();
+            }
+            sobj->Release();
+            if (!dm) continue;
+
+            /* Walk upstream from sink_node through contiguous D3D-aware transforms */
+            std::vector<IMFTransform_ *> chain;
+            std::vector<Node *> seen;
+            seen.push_back(sink_node);
+            Node *cur = sink_node;
+            while (!cur->inputs_.empty() && cur->inputs_[0].node && seen.size() <= t->nodes_.size()) {
+                Node *prev = cur->inputs_[0].node;
+                if (std::find(seen.begin(), seen.end(), prev) != seen.end()) break;
+                seen.push_back(prev);
+                if (prev->type_ != MF_TOPOLOGY_TRANSFORM_NODE) break;
+                IMFTransform_ *pt = nullptr;
+                if (get_node_transform(prev, &pt) < 0 || !pt) break;
+                bool aware = false;
+                IMFAttributes_ *ta = nullptr;
+                if (pt->GetAttributes(&ta) >= 0 && ta) {
+                    UINT32 v = 0;
+                    if (ta->GetUINT32(is_d3d11 ? MF_SA_D3D11_AWARE_ : MF_SA_D3D_AWARE_, &v) >= 0 && v) aware = true;
+                    ta->Release();
+                }
+                if (!aware) { pt->Release(); break; }
+                chain.push_back(pt);
+                cur = prev;
+            }
+
+            bool last_got_dm = false;
+            if (dxva_mode == 2 /* MFTOPOLOGY_DXVA_FULL */) {
+                for (size_t k = 0; k < chain.size(); k++) {
+                    HRESULT hr = chain[k]->ProcessMessage(2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)dm);
+                    if (k == 0 && hr >= 0) last_got_dm = true;
+                }
+            }
+            for (IMFTransform_ *pt : chain) pt->Release();
+            dm->Release();
+
+            /* Insert a sample copier before sink_node if preceding transform allocates samples without a D3D manager */
+            if (!last_got_dm && !sink_node->inputs_.empty() && sink_node->inputs_[0].node) {
+                Node *prev = sink_node->inputs_[0].node;
+                DWORD prev_out = sink_node->inputs_[0].index;
+                if (prev->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
+                    IMFTransform_ *pt = nullptr;
+                    if (get_node_transform(prev, &pt) >= 0 && pt) {
+                        MFT_OUTPUT_STREAM_INFO_ osi = {};
+                        if (pt->GetOutputStreamInfo(prev_out, &osi) >= 0 &&
+                            (osi.dwFlags & 0x300u /* PROVIDES_SAMPLES | CAN_PROVIDE_SAMPLES */)) {
+                            IMFMediaType_ *mt = nullptr;
+                            if (pt->GetOutputCurrentType(prev_out, &mt) >= 0 && mt) {
+                                IMFTransform_ *copier = nullptr;
+                                if (tt_MFCreateSampleCopierMFT(&copier) >= 0 && copier) {
+                                    if (copier->SetInputType(0, mt, 0) >= 0 && copier->SetOutputType(0, mt, 0) >= 0)
+                                        insert(ctx, prev, prev_out, sink_node, 0, copier, nullptr, nullptr, false);
+                                    else
+                                        copier->Release();
+                                }
+                                mt->Release();
+                            }
+                        }
+                        pt->Release();
+                    }
+                }
+            }
+        }
+    }
+
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTopoLoader }); }
     HRESULT WINAPI Load(IMFTopology_ *in, IMFTopology_ **out, IMFTopology_ *current) override
@@ -877,7 +1519,12 @@ public:
         if (!t) return E_OUTOFMEMORY;
         HRESULT hr_clone = t->CloneFrom(in);
         if (hr_clone < 0) { t->Release(); return hr_clone; }
-        topo_ = t;
+        LoadCtx ctx;
+        ctx.topo = t;
+        ctx.optional_rejected = false;
+        UINT32 enable_xvp = 0;
+        ctx.xvp_on = t->GetUINT32(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_, &enable_xvp) >= 0 && enable_xvp != 0;
+
         std::vector<Node *> sources;
         for (auto *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) sources.push_back(n);
         HRESULT hr = sources.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
@@ -892,28 +1539,82 @@ public:
             if (n->GetUINT64(MF_TOPONODE_MEDIASTART, &mstart) < 0)
                 n->SetUINT64(MF_TOPONODE_MEDIASTART, 0);
             IMFMediaTypeHandler_ *h = nullptr;
-            IMFMediaType_ *type = nullptr;
             sd->GetMediaTypeHandler(&h);
             sd->Release();
-            static const GUID MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_ = { 0x6248c36d, 0x5d0b, 0x4f40, { 0xa0, 0xbb, 0xb0, 0xb3, 0x05, 0xf7, 0x76, 0x98 } };
+            if (!h) { hr = MF_E_INVALIDMEDIATYPE; break; }
+
             UINT32 enum_src = 0;
             t->GetUINT32(MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_, &enum_src);
+            UINT32 src_method = node_connect_method(n) & 0xFFFFu;
+
+            std::vector<IMFMediaType_ *> cand_types;
             if (enum_src) {
-                if (h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+                for (DWORD i = 0; i < 64; i++) {
+                    IMFMediaType_ *mt = nullptr;
+                    if (h->GetMediaTypeByIndex(i, &mt) < 0 || !mt) break;
+                    cand_types.push_back(mt);
+                }
             } else {
-                if (h->GetCurrentMediaType(&type) < 0 && h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+                IMFMediaType_ *mt = nullptr;
+                if (h->GetCurrentMediaType(&mt) >= 0 && mt) cand_types.push_back(mt);
+                else if (h->GetMediaTypeByIndex(0, &mt) >= 0 && mt) {
+                    h->SetCurrentMediaType(mt);
+                    cand_types.push_back(mt);
+                }
             }
-            h->Release();
-            if (!type) { hr = MF_E_INVALIDMEDIATYPE; break; }
+            if (cand_types.empty()) { h->Release(); hr = MF_E_INVALIDMEDIATYPE; break; }
+
             std::vector<Node::Link> outs = n->outputs_;
-            bool any = false;
-            for (DWORD o = 0; o < outs.size() && hr >= 0; o++) if (outs[o].node) { any = true; hr = connect(n, o, type, outs[o].node, outs[o].index); }
-            if (!any && hr >= 0) hr = MF_E_TOPO_UNSUPPORTED;   /* a source stream going nowhere */
-            type->Release();
+            bool any_out = false;
+            for (const auto &lk : outs) if (lk.node) { any_out = true; break; }
+            if (!any_out) {
+                for (IMFMediaType_ *mt : cand_types) mt->Release();
+                h->Release();
+                hr = MF_E_TOPO_UNSUPPORTED;
+                break;
+            }
+
+            auto try_connect_all = [&](IMFMediaType_ *mt, bool direct_only) -> HRESULT {
+                HRESULT r = S_OK;
+                ctx.visiting.clear();
+                ctx.visiting.push_back(n);
+                for (DWORD o = 0; o < outs.size() && r >= 0; o++)
+                    if (outs[o].node) r = connect(ctx, n, o, mt, outs[o].node, outs[o].index, direct_only);
+                ctx.visiting.clear();
+                return r;
+            };
+
+            HRESULT branch_hr = MF_E_INVALIDMEDIATYPE;
+            if (enum_src && src_method != MF_CONNECT_RESOLVE_INDEPENDENT_ && cand_types.size() > 1) {
+                /* First try direct connection across all enumerated source types, then full resolution */
+                for (IMFMediaType_ *mt : cand_types) {
+                    branch_hr = try_connect_all(mt, true);
+                    if (branch_hr >= 0) { h->SetCurrentMediaType(mt); break; }
+                }
+                if (branch_hr < 0) {
+                    for (IMFMediaType_ *mt : cand_types) {
+                        branch_hr = try_connect_all(mt, false);
+                        if (branch_hr >= 0) { h->SetCurrentMediaType(mt); break; }
+                    }
+                }
+            } else {
+                for (IMFMediaType_ *mt : cand_types) {
+                    branch_hr = try_connect_all(mt, false);
+                    if (branch_hr >= 0) {
+                        if (enum_src) h->SetCurrentMediaType(mt);
+                        break;
+                    }
+                }
+            }
+            if (branch_hr < 0 && enum_src && branch_hr == MF_E_INVALIDMEDIATYPE)
+                branch_hr = MF_E_NO_MORE_TYPES;
+            hr = branch_hr;
+            for (IMFMediaType_ *mt : cand_types) mt->Release();
+            h->Release();
         }
-        topo_ = nullptr;
+        if (hr >= 0) resolve_dxva(ctx);
         if (hr < 0) { t->Release(); return hr; }
-        t->SetUINT32(MF_TOPOLOGY_RESOLUTION_STATUS, 0 /* MF_TOPOLOGY_RESOLUTION_SUCCEEDED */);
+        t->SetUINT32(MF_TOPOLOGY_RESOLUTION_STATUS, ctx.optional_rejected ? 1u /* MF_OPTIONAL_NODE_REJECTED_MEDIA_TYPE */ : 0u /* MF_TOPOLOGY_RESOLUTION_SUCCEEDED */);
         *out = t;
         return S_OK;
     }
