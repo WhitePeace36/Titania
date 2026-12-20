@@ -29,7 +29,6 @@
 #include <poll.h>
 #include <time.h>
 #include <ctype.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2778,11 +2777,8 @@ namespace {
 struct icmp_h {
     uint32_t magic;
     int family;
-    int cancel_fd = -1;
     int refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    int inflight = 0;
     bool closing = false;
 };
 const uint32_t ICMP_MAGIC = 0x50696e67;
@@ -2808,8 +2804,8 @@ int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64
  * STATUS_INVALID_PARAMETER). IPv4 keeps the default TTL instead. */
 bool v6_ttl_zero(int fam, const IP_OPTION_INFO_ *opt) { return fam == AF_INET6 && opt && !opt->Ttl; }
 /* one echo: the status (IP_*) and what came back */
-struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; bool cancelled; };
-echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout, int cancel_fd = -1)
+struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
+echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
 {
     echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
     if (v6_ttl_zero(fam, opt)) return r;   /* Win11: an ICMPv6 hop limit of 0 is refused, nothing is sent */
@@ -2861,18 +2857,10 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         int64_t sec = rem_ns / 1000000000LL;
         if (sec > INT32_MAX) sec = INT32_MAX;
         timespec ts = { (time_t)sec, (long)(rem_ns % 1000000000LL) };
-        pollfd pfds[2] = { { s, POLLIN | POLLERR, 0 }, { cancel_fd, POLLIN, 0 } };
-        nfds_t nfds = cancel_fd >= 0 ? 2 : 1;
-        int pr = ppoll(pfds, nfds, &ts, nullptr);
+        pollfd p = { s, POLLIN | POLLERR, 0 };
+        int pr = ppoll(&p, 1, &ts, nullptr);
         if (pr < 0) { if (errno == EINTR) continue; break; }
         if (pr == 0) continue;
-        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            r.cancelled = true;
-            r.status = IP_REQ_TIMED_OUT_;
-            close(s);
-            return r;
-        }
-        pollfd p = pfds[0];
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
@@ -2960,8 +2948,6 @@ void icmp_release(icmp_h *i)
 {
     if (!i) return;
     if (__atomic_sub_fetch(&i->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        if (i->cancel_fd >= 0) close(i->cancel_fd);
-        pthread_cond_destroy(&i->cv);
         pthread_mutex_destroy(&i->mu);
         tt::kill_magic(i->magic);
         delete i;
@@ -2971,21 +2957,16 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
 {
     echo_job *j = (echo_job *)p;
     /* Win11: IcmpCloseHandle does not cancel already-submitted async IcmpSendEcho2 requests */
-    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout, -1);
-    if (!e.cancelled) {
-        if (tt_mem_writable(j->reply, j->size)) {
-            DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
-            (void)n;
-            j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
-            size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
-            size_t dcap = j->size > hdr ? j->size - hdr : 0;
-            j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
-        } else {
-            j->iosb.status = 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-            j->iosb.info = 0;
-        }
+    echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
+    if (tt_mem_writable(j->reply, j->size)) {
+        DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
+        (void)n;
+        j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
+        size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
+        size_t dcap = j->size > hdr ? j->size - hdr : 0;
+        j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
     } else {
-        j->iosb.status = 0xC0000120u /* STATUS_CANCELLED */;
+        j->iosb.status = 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
         j->iosb.info = 0;
     }
     tt_object *ev = j->event;
@@ -3020,10 +3001,8 @@ static icmp_h *icmp_acquire(HANDLE h, int fam)
 }
 static HANDLE icmp_create(int fam)
 {
-    int cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (cfd < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, fam, cfd };
-    if (!h) { close(cfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, fam };
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     { tt::ScopedLock gl(g_icmp_lock); g_icmp_handles.insert(h); }
     tt_set_last_error(0);
     return (HANDLE)h;
@@ -3136,8 +3115,8 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         tt::ScopedLock l(ih->mu);
         if (ih->closing) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     }
-    echo_result e = do_echo(fam, src, dst, req, reqlen, opt_use, timeout, ih->cancel_fd);
-    DWORD n = e.cancelled ? 0 : (fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size));
+    echo_result e = do_echo(fam, src, dst, req, reqlen, opt_use, timeout);
+    DWORD n = fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size);
     icmp_release(ih);
     ih_guard.h = nullptr;
     tt_set_last_error(n ? 0 : e.status);

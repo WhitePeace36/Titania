@@ -6740,6 +6740,13 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         pthread_cond_signal(&cv_);
         pthread_mutex_unlock(&mu_);
     }
+    bool has_pending()
+    {
+        pthread_mutex_lock(&mu_);
+        bool p = !q_.empty();
+        pthread_mutex_unlock(&mu_);
+        return p;
+    }
 
     void exec_progress(ULONG code, const std::u16string &text)
     {
@@ -6992,19 +6999,20 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                     bsc_->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_.c_str());
                 }
                 bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-                if (!cache_file_.empty() && !cache_sent_) {
+                if (!cache_file_.empty() && !cache_sent_ && !bind_->is_aborted()) {
                     cache_sent_ = true;
                     bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
                 }
                 in_callback_ = prev_cb;
             }
+            if (bind_->is_aborted()) { aborted_ = true; return; }
             if (!locked_ && proto_) {
                 proto_->LockRequest(0);
                 locked_ = true;
             }
         }
         deliver_data_to(bsc_, bscf, maxp, is_last, sent_dl);
-        if (is_last && !stopped_ && !bsc_stopped_) {
+        if (is_last && !stopped_ && !bsc_stopped_ && !aborted_ && !bind_->is_aborted()) {
             data_finished_ = true;
             bsc_stopped_ = true;
             bind_->set_result(GUID{}, S_OK);
@@ -7243,7 +7251,7 @@ public:
     {
         std::u16string s;
         if (szStatusText) read_guest_wstr(szStatusText, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
             Task t{};
             t.kind = TK_PROGRESS;
             t.code = ulStatusCode;
@@ -7256,7 +7264,7 @@ public:
     }
     HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) override
     {
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
             Task t{};
             t.kind = TK_DATA;
             t.bscf = grfBSCF;
@@ -7272,7 +7280,7 @@ public:
     {
         std::u16string s;
         if (szResult) read_guest_wstr(szResult, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_) {
+        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
             Task t{};
             t.kind = TK_RESULT;
             t.hr = hrResult;
@@ -7407,8 +7415,8 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
 
     HRESULT shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
     if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
-        /* Win11: direct Start() failure delivers OnStopBinding(S_OK) while returning Start's error HR */
-        if (!sink->is_done()) sink->force_stop(shr, S_OK);
+        /* Win11: direct Start() failure delivers OnStopBinding(S_OK) while returning Start's error HR (unless aborted) */
+        if (!sink->is_done()) sink->force_stop(shr, (sink->aborted() || bind->is_aborted()) ? shr : S_OK);
     } else {
         while (!sink->is_done()) {
             if (!sink->pump_once(5000)) {

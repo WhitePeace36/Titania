@@ -264,6 +264,7 @@ static std::atomic<bool> winini_device_seeded { false };
 static void seed_winini_default_once(const tt_printer_desc &d)
 {
     if (winini_device_seeded.exchange(true, std::memory_order_acq_rel)) return;
+    DWORD saved = tt_get_last_error();
     UI("kernel32", GetProfileStringW, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD));
     UI("kernel32", WriteProfileStringW, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
     WCHAR cur[16] = {};
@@ -272,6 +273,7 @@ static void seed_winini_default_once(const tt_printer_desc &d)
         tt_wstr v = d.name + wstr_of(u",winspool,") + d.port;
         WriteProfileStringW_((const WCHAR *)u"windows", (const WCHAR *)u"device", v.c_str());
     }
+    tt_set_last_error(saved);
 }
 tt_wstr tt_printer_default(void)
 {
@@ -725,6 +727,20 @@ static bool is_xcv_name(const WCHAR *name)
     return false;
 }
 
+static void copy_raw_devmode(const void *in, bool wide, tt_devmodew *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!in) return;
+    if (wide) {
+        size_t n = ((const tt_devmodew *)in)->dmSize;
+        if (n > sizeof(*out)) n = sizeof(*out);
+        memcpy(out, in, n);
+        out->dmSize = (WORD)n;
+    } else {
+        tt_devmode_a_to_w((const tt_devmodea *)in, out);
+    }
+}
+
 static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_ *def, bool wide)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -744,15 +760,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
         if (!*name || !tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
         if (def && def->pDevMode) {
             h->has_def_dm = true;
-            if (wide) {
-                size_t n = ((const tt_devmodew *)def->pDevMode)->dmSize;
-                if (n > sizeof(h->def_dm)) n = sizeof(h->def_dm);
-                memset(&h->def_dm, 0, sizeof(h->def_dm));
-                memcpy(&h->def_dm, def->pDevMode, n);
-                h->def_dm.dmSize = (WORD)n;
-            } else {
-                tt_devmode_a_to_w((const tt_devmodea *)def->pDevMode, &h->def_dm);
-            }
+            copy_raw_devmode(def->pDevMode, wide, &h->def_dm);
         }
     }
     { tt::ScopedLock g(handles_mu); handles.insert(h); }
@@ -1140,8 +1148,10 @@ static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
     if (!RegSetKeyValueW_ || RegSetKeyValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 1 /* REG_SZ */, v.c_str(), (DWORD)(v.size() + 1) * 2)) {
         tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE;
     }
+    DWORD saved = tt_get_last_error();
     UI("kernel32", WriteProfileStringW, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
     if (WriteProfileStringW_) WriteProfileStringW_((const WCHAR *)u"windows", (const WCHAR *)u"device", v.c_str());
+    tt_set_last_error(saved);
     winini_device_seeded.store(true, std::memory_order_release);
     return TRUE;
 }
@@ -1369,7 +1379,7 @@ static DWORD start_doc_printer(HANDLE hp, DWORD level, const doc_info_1 *di, boo
     rec.print_processor = wstr_of(u"winprint");
     rec.driver = h->p.driver;
     rec.status = 0x8 /* JOB_STATUS_SPOOLING */;
-    rec.dm = h->dm;
+    rec.dm = h->has_def_dm ? h->def_dm : h->dm;
     rec.spool_path = j->path;
     UI("kernel32", GetSystemTime, void (WINAPI *)(tt_systemtime *));
     if (GetSystemTime_) GetSystemTime_(&rec.submitted);
@@ -1540,6 +1550,8 @@ bool tt_ws_reset_handle(HANDLE hp, const void *devmode, bool wide)
     tt_devmodew dm;
     if (!tt_printer_devmode(h->p.name.c_str(), devmode, wide, &dm)) default_devmode(h->p, &dm);
     h->dm = dm;
+    h->has_def_dm = (devmode != nullptr);
+    copy_raw_devmode(devmode, wide, &h->def_dm);
     return true;
 }
 bool tt_ws_update_handle_desc(HANDLE hp, const tt_printer_desc &desc, const tt_devmodew *dm)

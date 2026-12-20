@@ -2615,7 +2615,9 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         if (known) { *pdwStatus = ERR_SUCCESS_; return TRUE; }
         UI("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
         if (GetFileAttributesW_) {
+            DWORD saved = tt_get_last_error();
             DWORD attr = GetFileAttributesW_(pname.c_str());
+            tt_set_last_error(saved);
             if (attr != 0xFFFFFFFFu) {
                 *pdwStatus = (attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) ? ERR_PATH_NOT_FOUND_ : ERR_SUCCESS_;
                 return TRUE;

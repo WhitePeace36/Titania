@@ -121,12 +121,17 @@ static void test_winspool(void)
     CHECK(!ok && GetLastError() == ERROR_ACCESS_DENIED, "OpenPrinterA access=-1 ok=%d gle=%lu", ok, GetLastError());
     if (ok) ClosePrinter(hs);
 
-    /* Default printer seeds/syncs win.ini [windows] device */
+    /* Default printer seeds/syncs win.ini [windows] device and preserves LastError */
     char def_prn[256] = { 0 };
     DWORD def_sz = sizeof def_prn;
-    CHECK(GetDefaultPrinterA(def_prn, &def_sz) && def_prn[0], "GetDefaultPrinterA");
+    SetLastError(0x1379cafe);
+    CHECK(GetDefaultPrinterA(def_prn, &def_sz) && def_prn[0] && GetLastError() == 0x1379cafe,
+          "GetDefaultPrinterA gle=0x%lx", GetLastError());
     char prof[256] = { 0 };
     CHECK(GetProfileStringA("windows", "device", "", prof, sizeof prof) > 0, "win.ini [windows] device seeded: '%s'", prof);
+    SetLastError(0x1379cafe);
+    CHECK(SetDefaultPrinterA(def_prn) && GetLastError() == 0x1379cafe,
+          "SetDefaultPrinterA preserves gle=0x%lx", GetLastError());
 
     /* XcvMonitor + XcvDataW */
     PRINTER_DEFAULTSA xpd = { NULL, NULL, SERVER_ACCESS_ADMINISTER };
@@ -148,6 +153,9 @@ static void test_winspool(void)
         WCHAR tmpdir[MAX_PATH] = { 0 };
         GetTempPathW(MAX_PATH, tmpdir);
         CHECK(pXcvDataW(hxcv, L"PortIsValid", (PBYTE)tmpdir, (lstrlenW(tmpdir) + 1) * sizeof(WCHAR), NULL, 0, &needed, &st) && st == ERROR_PATH_NOT_FOUND, "XcvDataW PortIsValid dir");
+        SetLastError(0x1379cafe);
+        CHECK(pXcvDataW(hxcv, L"PortIsValid", (PBYTE)L"C:\\no_such_port_1379.bin", sizeof(L"C:\\no_such_port_1379.bin"), NULL, 0, &needed, &st) && st == ERROR_FILE_NOT_FOUND && GetLastError() == 0x1379cafe,
+              "XcvDataW PortIsValid missing preserves gle=0x%lx", GetLastError());
         CHECK(pXcvDataW(hxcv, L"PortIsValid", (PBYTE)L"LPT1:", sizeof(L"LPT1:"), NULL, 0, &needed, &st) && st == ERROR_SUCCESS, "XcvDataW PortIsValid LPT1:");
         ClosePrinter(hxcv);
     }
@@ -206,6 +214,71 @@ static void test_winspool(void)
                           "GetJobA preserves handle dmFields=0x%lx paper=%d",
                           ji && ji->pDevMode ? ji->pDevMode->dmFields : 0,
                           ji && ji->pDevMode ? ji->pDevMode->dmPaperSize : -1);
+                    free(ji);
+                    ScheduleJob(hprn2, aj->JobId);
+                }
+                free(aj);
+
+                /* StartDocPrinterA also uses handle def_dm */
+                char tmpdir_a[MAX_PATH] = { 0 }, pdf_out[MAX_PATH] = { 0 };
+                GetTempPathA(MAX_PATH, tmpdir_a);
+                GetTempFileNameA(tmpdir_a, "w13", 0, pdf_out);
+                DOC_INFO_1A di1 = { (LPSTR)"Wave1379Doc", pdf_out, (LPSTR)"RAW" };
+                DWORD jid = StartDocPrinterA(hprn2, 1, (LPBYTE)&di1);
+                CHECK(jid != 0, "StartDocPrinterA custom dm");
+                if (jid) {
+                    DWORD jn = 0;
+                    GetJobA(hprn2, jid, 2, NULL, 0, &jn);
+                    JOB_INFO_2A *ji = (JOB_INFO_2A *)malloc(jn);
+                    CHECK(ji && GetJobA(hprn2, jid, 2, (LPBYTE)ji, jn, &jn) && ji->pDevMode &&
+                          ji->pDevMode->dmFields == DM_PAPERSIZE && ji->pDevMode->dmPaperSize == my_dm.dmPaperSize,
+                          "StartDocPrinterA preserves handle dmFields=0x%lx paper=%d",
+                          ji && ji->pDevMode ? ji->pDevMode->dmFields : 0,
+                          ji && ji->pDevMode ? ji->pDevMode->dmPaperSize : -1);
+                    free(ji);
+                    AbortPrinter(hprn2);
+                }
+                DeleteFileA(pdf_out);
+
+                /* ResetPrinterA replacing def_dm updates subsequent jobs */
+                DEVMODEA my_dm2;
+                memset(&my_dm2, 0, sizeof my_dm2);
+                my_dm2.dmSize = sizeof my_dm2;
+                my_dm2.dmFields = DM_COPIES;
+                my_dm2.dmCopies = 3;
+                PRINTER_DEFAULTSA prn_def2 = { NULL, &my_dm2, PRINTER_ACCESS_USE };
+                CHECK(ResetPrinterA(hprn2, &prn_def2), "ResetPrinterA custom dm2");
+                aj_n = 0;
+                AddJobA(hprn2, 1, NULL, 0, &aj_n);
+                aj = (ADDJOB_INFO_1A *)calloc(1, aj_n);
+                if (aj && AddJobA(hprn2, 1, (LPBYTE)aj, aj_n, &aj_n)) {
+                    DWORD jn = 0;
+                    GetJobA(hprn2, aj->JobId, 2, NULL, 0, &jn);
+                    JOB_INFO_2A *ji = (JOB_INFO_2A *)malloc(jn);
+                    CHECK(ji && GetJobA(hprn2, aj->JobId, 2, (LPBYTE)ji, jn, &jn) && ji->pDevMode &&
+                          ji->pDevMode->dmFields == DM_COPIES && ji->pDevMode->dmCopies == 3,
+                          "ResetPrinterA(dm2) job dmFields=0x%lx copies=%d",
+                          ji && ji->pDevMode ? ji->pDevMode->dmFields : 0,
+                          ji && ji->pDevMode ? ji->pDevMode->dmCopies : -1);
+                    free(ji);
+                    ScheduleJob(hprn2, aj->JobId);
+                }
+                free(aj);
+
+                /* ResetPrinterA(NULL) clears def_dm back to printer default */
+                CHECK(ResetPrinterA(hprn2, NULL), "ResetPrinterA(NULL)");
+                aj_n = 0;
+                AddJobA(hprn2, 1, NULL, 0, &aj_n);
+                aj = (ADDJOB_INFO_1A *)calloc(1, aj_n);
+                if (aj && AddJobA(hprn2, 1, (LPBYTE)aj, aj_n, &aj_n)) {
+                    DWORD jn = 0;
+                    GetJobA(hprn2, aj->JobId, 2, NULL, 0, &jn);
+                    JOB_INFO_2A *ji = (JOB_INFO_2A *)malloc(jn);
+                    CHECK(ji && GetJobA(hprn2, aj->JobId, 2, (LPBYTE)ji, jn, &jn) && ji->pDevMode &&
+                          ji->pDevMode->dmPaperSize == def_paper && ji->pDevMode->dmCopies != 3,
+                          "ResetPrinterA(NULL) clears def_dm paper=%d copies=%d",
+                          ji && ji->pDevMode ? ji->pDevMode->dmPaperSize : -1,
+                          ji && ji->pDevMode ? ji->pDevMode->dmCopies : -1);
                     free(ji);
                     ScheduleJob(hprn2, aj->JobId);
                 }
@@ -329,6 +402,8 @@ typedef struct {
     DWORD bindf;
     BOOL read_in_cb;
     BOOL stat_in_cb;
+    IBinding *binding;
+    int abort_on; /* 0=none, 1=BEGINDOWNLOADDATA, 2=OnDataAvailable */
 } TestBsc;
 
 static HRESULT WINAPI tbsc_QI(IBindStatusCallback *iface, REFIID riid, void **ppv)
@@ -352,7 +427,7 @@ static ULONG WINAPI tbsc_Release(IBindStatusCallback *iface) { return Interlocke
 static HRESULT WINAPI tbsc_OnStartBinding(IBindStatusCallback *iface, DWORD dwRes, IBinding *pib)
 {
     TestBsc *self = (TestBsc *)iface;
-    (void)pib;
+    self->binding = pib;
     self->last_start_reserved = dwRes;
     return S_OK;
 }
@@ -363,8 +438,10 @@ static HRESULT WINAPI tbsc_OnProgress(IBindStatusCallback *iface, ULONG prog, UL
     TestBsc *self = (TestBsc *)iface;
     (void)prog; (void)maxp; (void)text;
     if (code == BINDSTATUS_MIMETYPEAVAILABLE) self->got_mime++;
-    else if (code == BINDSTATUS_BEGINDOWNLOADDATA) self->got_begin++;
-    else if (code == BINDSTATUS_CACHEFILENAMEAVAILABLE) {
+    else if (code == BINDSTATUS_BEGINDOWNLOADDATA) {
+        self->got_begin++;
+        if (self->abort_on == 1 && self->binding) IBinding_Abort(self->binding);
+    } else if (code == BINDSTATUS_CACHEFILENAMEAVAILABLE) {
         if (self->got_begin == 0) self->order_ok = 0; /* must come AFTER BEGINDOWNLOADDATA */
         self->got_cache++;
     } else if (code == BINDSTATUS_ENDDOWNLOADDATA) {
@@ -409,6 +486,7 @@ static HRESULT WINAPI tbsc_OnDataAvailable(IBindStatusCallback *iface, DWORD grf
                 self->read_first_byte = buf[0];
         }
     }
+    if (self->abort_on == 2 && self->binding) IBinding_Abort(self->binding);
     return S_OK;
 }
 static HRESULT WINAPI tbsc_OnObjectAvailable(IBindStatusCallback *iface, REFIID riid, IUnknown *punk)
@@ -424,10 +502,11 @@ static IBindStatusCallbackVtbl g_tbsc_vtbl = {
 typedef struct {
     IInternetProtocolVtbl *lpVtbl;
     LONG refs;
-    int mode; /* 0=deferred cache+mime, 1=directbind, 2=reentrant ReportResult in Read, 3=Start fails E_FAIL, 4=ReportResult(S_FALSE) */
+    int mode; /* 0=deferred cache+mime, 1=directbind, 2=reentrant ReportResult in Read, 3=Start fails E_FAIL, 4=ReportResult(S_FALSE), 5=abort inside Start returning E_ABORT */
     WCHAR cache_path[MAX_PATH];
     IInternetProtocolSink *sink;
     int reads;
+    BOOL abort_reports_result;
 } TestProto;
 
 static HRESULT WINAPI tproto_QI(IInternetProtocol *iface, REFIID riid, void **ppv)
@@ -450,6 +529,10 @@ static HRESULT WINAPI tproto_Start(IInternetProtocol *iface, LPCWSTR szUrl, IInt
     self->reads = 0;
     self->sink = pSink;
     if (self->mode == 3) return E_FAIL;
+    if (self->mode == 5) {
+        IInternetProtocolSink_ReportData(pSink, BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION, 5, 5);
+        return E_ABORT;
+    }
     if (self->mode == 4) {
         IInternetProtocolSink_ReportResult(pSink, S_FALSE, 0, NULL);
         return S_OK;
@@ -474,7 +557,14 @@ static HRESULT WINAPI tproto_Start(IInternetProtocol *iface, LPCWSTR szUrl, IInt
     return S_OK;
 }
 static HRESULT WINAPI tproto_Continue(IInternetProtocol *i, PROTOCOLDATA *p) { (void)i; (void)p; return S_OK; }
-static HRESULT WINAPI tproto_Abort(IInternetProtocol *i, HRESULT hr, DWORD o) { (void)i; (void)hr; (void)o; return S_OK; }
+static HRESULT WINAPI tproto_Abort(IInternetProtocol *i, HRESULT hr, DWORD o)
+{
+    TestProto *self = (TestProto *)i;
+    (void)o;
+    if (self->abort_reports_result && self->sink)
+        IInternetProtocolSink_ReportResult(self->sink, hr, 0, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI tproto_Terminate(IInternetProtocol *i, DWORD o) { (void)i; (void)o; return S_OK; }
 static HRESULT WINAPI tproto_Suspend(IInternetProtocol *i) { (void)i; return E_NOTIMPL; }
 static HRESULT WINAPI tproto_Resume(IInternetProtocol *i) { (void)i; return E_NOTIMPL; }
@@ -506,7 +596,7 @@ static void test_urlmon(void)
     /* (a) BSCBHolder::OnStartBinding(0, ...) forwards 0xff */
     IBindCtx *bc = NULL;
     CHECK(SUCCEEDED(CreateBindCtx(0, &bc)) && bc, "CreateBindCtx");
-    TestBsc bsc = { &g_tbsc_vtbl, 1, 0, 0, 0, 0, 0, 0, 0, 1, S_OK, 0, 0, 0, 0, NULL, 0, FALSE, FALSE };
+    TestBsc bsc = { &g_tbsc_vtbl, 1, 0, 0, 0, 0, 0, 0, 0, 1, S_OK, 0, 0, 0, 0, NULL, 0, FALSE, FALSE, NULL, 0 };
     IBindStatusCallback *prev = NULL;
     CHECK(SUCCEEDED(RegisterBindStatusCallback(bc, (IBindStatusCallback *)&bsc, &prev, 0)), "RegisterBindStatusCallback");
     IUnknown *holder_unk = NULL;
@@ -538,7 +628,7 @@ static void test_urlmon(void)
     CHECK(SUCCEEDED(CreateURLMoniker(NULL, L"http://example.invalid/test.html", &mon)) && mon, "CreateURLMoniker");
 
     /* (b) Sync bind with cache file: deferred CACHEFILENAMEAVAILABLE order + reads 'X' from cache file */
-    TestProto proto = { &g_tproto_vtbl, 1, 0, { 0 }, NULL, 0 };
+    TestProto proto = { &g_tproto_vtbl, 1, 0, { 0 }, NULL, 0, FALSE };
     lstrcpyW(proto.cache_path, cachefile);
     memset(&bsc, 0, sizeof bsc);
     bsc.lpVtbl = &g_tbsc_vtbl; bsc.refs = 1; bsc.order_ok = 1;
@@ -625,6 +715,57 @@ static void test_urlmon(void)
     hr = IMoniker_BindToStorage(mon, bc, NULL, &IID_IStream, (void **)&stm);
     CHECK((hr == S_OK || hr == MK_S_ASYNCHRONOUS) && stm == NULL,
           "ReportResult(S_FALSE) hr=0x%lx stm=%p", hr, stm);
+    IBindCtx_Release(bc);
+
+    /* (i) IBinding::Abort() inside BEGINDOWNLOADDATA skips OnDataAvailable and delivers OnStopBinding(E_ABORT) */
+    proto.mode = 0;
+    proto.abort_reports_result = TRUE;
+    memset(&bsc, 0, sizeof bsc);
+    bsc.lpVtbl = &g_tbsc_vtbl; bsc.refs = 1; bsc.order_ok = 1;
+    bsc.proto = (IInternetProtocol *)&proto;
+    bsc.bindf = BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA;
+    bsc.abort_on = 1;
+    CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc, NULL, &bc);
+    stm = NULL;
+    hr = IMoniker_BindToStorage(mon, bc, NULL, &IID_IStream, (void **)&stm);
+    CHECK(bsc.got_begin == 1 && bsc.got_data == 0 && bsc.got_stop == 1 && bsc.stop_hr == E_ABORT,
+          "Abort in BEGINDOWNLOADDATA hr=0x%lx begin=%d data=%d stop=%d stop_hr=0x%lx",
+          hr, bsc.got_begin, bsc.got_data, bsc.got_stop, bsc.stop_hr);
+    if (stm) IStream_Release(stm);
+    IBindCtx_Release(bc);
+
+    /* (j) IBinding::Abort() inside final OnDataAvailable delivers OnStopBinding(E_ABORT), never S_OK */
+    proto.mode = 0;
+    proto.abort_reports_result = TRUE;
+    memset(&bsc, 0, sizeof bsc);
+    bsc.lpVtbl = &g_tbsc_vtbl; bsc.refs = 1; bsc.order_ok = 1;
+    bsc.proto = (IInternetProtocol *)&proto;
+    bsc.bindf = BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA;
+    bsc.abort_on = 2;
+    CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc, NULL, &bc);
+    stm = NULL;
+    hr = IMoniker_BindToStorage(mon, bc, NULL, &IID_IStream, (void **)&stm);
+    CHECK(bsc.got_data == 1 && bsc.got_stop == 1 && bsc.stop_hr == E_ABORT,
+          "Abort in final OnDataAvailable hr=0x%lx data=%d stop=%d stop_hr=0x%lx",
+          hr, bsc.got_data, bsc.got_stop, bsc.stop_hr);
+    if (stm) IStream_Release(stm);
+    IBindCtx_Release(bc);
+
+    /* (k) IBinding::Abort() inside Start() returning E_ABORT without ReportResult delivers OnStopBinding(E_ABORT) */
+    proto.mode = 5;
+    proto.abort_reports_result = FALSE;
+    memset(&bsc, 0, sizeof bsc);
+    bsc.lpVtbl = &g_tbsc_vtbl; bsc.refs = 1; bsc.order_ok = 1;
+    bsc.proto = (IInternetProtocol *)&proto;
+    bsc.bindf = BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA;
+    bsc.abort_on = 1;
+    CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc, NULL, &bc);
+    stm = NULL;
+    hr = IMoniker_BindToStorage(mon, bc, NULL, &IID_IStream, (void **)&stm);
+    CHECK(hr == E_ABORT && bsc.got_data == 0 && bsc.got_stop == 1 && bsc.stop_hr == E_ABORT,
+          "Abort + Start E_ABORT hr=0x%lx data=%d stop=%d stop_hr=0x%lx",
+          hr, bsc.got_data, bsc.got_stop, bsc.stop_hr);
+    if (stm) IStream_Release(stm);
     IBindCtx_Release(bc);
 
     IMoniker_Release(mon);
