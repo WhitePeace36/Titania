@@ -2174,17 +2174,9 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
     mixer *x = new (std::nothrow) mixer;
     if (!x) return MMSYSERR_NOMEM;
     x->id = m;
-    {
-        tt::ScopedLock l(handles_lock);
-        size_t i = 0;
-        while (i < 64 && mixer_handles[i]) i++;
-        if (i == 64) { delete x; return MMSYSERR_NOMEM; }
-        mixer_handles[i] = x;
-    }
-    if (type != CALLBACK_NULL && cb) {   /* listen to the session */
+    if (type != CALLBACK_NULL && cb) {   /* listen to the session before publishing the handle */
         x->events = new (std::nothrow) MixerEvents(type, cb, (HANDLE)x);
         if (!x->events) {
-            { tt::ScopedLock l(handles_lock); for (auto &slot : mixer_handles) if (slot == x) { slot = nullptr; break; } }
             delete x;
             return MMSYSERR_NOMEM;
         }
@@ -2193,6 +2185,23 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
             v->Release();
         }
         if (x->ctl) x->ctl->RegisterAudioSessionNotification(x->events);
+    }
+    {
+        tt::ScopedLock l(handles_lock);
+        size_t i = 0;
+        while (i < 64 && mixer_handles[i]) i++;
+        if (i == 64) {
+            l.unlock();
+            if (x->events) { tt::ScopedLock el(x->events->lock); x->events->closed = true; }
+            if (x->ctl) {
+                if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
+                x->ctl->Release();
+            }
+            if (x->events) x->events->Release();
+            delete x;
+            return MMSYSERR_NOMEM;
+        }
+        mixer_handles[i] = x;
     }
     *out = (HANDLE)x;
     return MMSYSERR_NOERROR;
@@ -2408,24 +2417,29 @@ static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ 
 
 namespace {
 /* checks shared by Get/SetControlDetails; the line's channel count bounds cChannels */
-MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m, bool write_details)
+MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, UINT *m, bool write_details, MIXERCONTROLDETAILS_ *snap)
 {
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
-    if (!d || !tt_mem_readable(d, sizeof *d) || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    if (!d || !tt_mem_readable(d, sizeof *d)) return MMSYSERR_INVALPARAM;
+    MIXERCONTROLDETAILS_ s;
+    memcpy(&s, d, sizeof s);
+    asm volatile("" : "+m"(s));   /* prevent GCC from reloading fields from live guest *d */
+    if (s.cbStruct < sizeof s) return MMSYSERR_INVALPARAM;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, m)) return r;
-    if (d->dwControlID > 3) return MIXERR_INVALCONTROL;
-    if (!d->paDetails || d->cbDetails < 4 || d->cMultipleItems) return MMSYSERR_INVALPARAM;
-    if (d->cChannels > 1) {   /* uniform controls: one value, or one per channel of the line */
+    if (s.dwControlID > 3) return MIXERR_INVALCONTROL;
+    if (!s.paDetails || s.cbDetails < 4 || s.cMultipleItems) return MMSYSERR_INVALPARAM;
+    if (s.cChannels > 1) {   /* uniform controls: one value, or one per channel of the line */
         MIXERLINEW_ l = {};
-        fill_line(*m, d->dwControlID < 2 ? LINE_DEST : LINE_SRC, &l);
-        if (d->cChannels > l.cChannels) return MMSYSERR_INVALPARAM;
+        fill_line(*m, s.dwControlID < 2 ? LINE_DEST : LINE_SRC, &l);
+        if (s.cChannels > l.cChannels) return MMSYSERR_INVALPARAM;
     }
-    DWORD nch = d->cChannels ? d->cChannels : 1;
+    DWORD nch = s.cChannels ? s.cChannels : 1;
     size_t off = 0, need = 0;
-    if (__builtin_mul_overflow((size_t)(nch - 1), (size_t)d->cbDetails, &off) ||
+    if (__builtin_mul_overflow((size_t)(nch - 1), (size_t)s.cbDetails, &off) ||
         __builtin_add_overflow(off, sizeof(DWORD), &need) ||
-        !(write_details ? tt_mem_writable(d->paDetails, need) : tt_mem_readable(d->paDetails, need)))
+        !(write_details ? tt_mem_writable(s.paDetails, need) : tt_mem_readable(s.paDetails, need)))
         return MMSYSERR_INVALPARAM;
+    *snap = s;
     return MMSYSERR_NOERROR;
 }
 }   // namespace
@@ -2433,17 +2447,19 @@ MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, U
 static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
 {
     UINT m;
-    if (MMRESULT r = check_details(obj, d, flags, &m, true)) return r;
+    MIXERCONTROLDETAILS_ s;
+    if (MMRESULT r = check_details(obj, d, flags, &m, true, &s)) return r;
     if ((flags & 0xF) != 0) return (flags & 0xF) == 1 ? MMSYSERR_INVALPARAM /* LISTTEXT: these are not list controls */ : MMSYSERR_INVALFLAG;
     ISimpleAudioVolume_ *v = mixer_volume(m);
     if (!v) return MMSYSERR_NODRIVER;
     float vol = 1.0f;
     BOOL mute = FALSE;
-    HRESULT hr = d->dwControlID & 1 ? v->GetMute(&mute) : v->GetMasterVolume(&vol);
+    HRESULT hr = s.dwControlID & 1 ? v->GetMute(&mute) : v->GetMasterVolume(&vol);
     v->Release();
     if (hr != S_OK) return MMSYSERR_ERROR;
-    DWORD value = d->dwControlID & 1 ? (mute ? 1 : 0) : (DWORD)(vol * 65535.0f + 0.5f);
-    for (DWORD i = 0; i < (d->cChannels ? d->cChannels : 1); i++) *(DWORD *)((BYTE *)d->paDetails + (size_t)i * d->cbDetails) = value;
+    DWORD value = s.dwControlID & 1 ? (mute ? 1 : 0) : (DWORD)(vol * 65535.0f + 0.5f);
+    DWORD nch = s.cChannels ? s.cChannels : 1;
+    for (DWORD i = 0; i < nch; i++) memcpy((BYTE *)s.paDetails + (size_t)i * s.cbDetails, &value, sizeof(value));
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
@@ -2456,13 +2472,15 @@ static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS
 {
     if ((flags & 0xF) == 1) return MMSYSERR_NOTSUPPORTED;   /* MIXER_SETCONTROLDETAILSF_CUSTOM: no custom controls */
     UINT m;
-    if (MMRESULT r = check_details(obj, d, flags, &m, false)) return r;
+    MIXERCONTROLDETAILS_ s;
+    if (MMRESULT r = check_details(obj, d, flags, &m, false, &s)) return r;
     if ((flags & 0xF) != 0) return MMSYSERR_INVALFLAG;
-    DWORD value = *(const DWORD *)d->paDetails;   /* uniform: the first channel's value */
-    if (!(d->dwControlID & 1) && value > 0xFFFF) return MMSYSERR_INVALPARAM;
+    DWORD value = 0;
+    memcpy(&value, s.paDetails, sizeof(value));   /* uniform: the first channel's value */
+    if (!(s.dwControlID & 1) && value > 0xFFFF) return MMSYSERR_INVALPARAM;
     ISimpleAudioVolume_ *v = mixer_volume(m);
     if (!v) return MMSYSERR_NODRIVER;
-    HRESULT hr = d->dwControlID & 1 ? v->SetMute(value != 0, nullptr) : v->SetMasterVolume(value / 65535.0f, nullptr);
+    HRESULT hr = s.dwControlID & 1 ? v->SetMute(value != 0, nullptr) : v->SetMasterVolume(value / 65535.0f, nullptr);
     v->Release();
     return hr == S_OK ? MMSYSERR_NOERROR : MMSYSERR_ERROR;
 }

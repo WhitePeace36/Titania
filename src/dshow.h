@@ -567,7 +567,10 @@ HANDLE thread_start(void (*fn)(void *), void *ctx);
 void thread_join(HANDLE h);
 /* waits on `cond` for at most `ms` */
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms);
-inline REFERENCE_TIME now_100ns(void) { return (REFERENCE_TIME)tt_qpc_100ns(); }
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+}
+inline REFERENCE_TIME now_100ns(void) { return (REFERENCE_TIME)tt_qpc_fast_100ns(); }
 WCHAR *co_wcsdup(const WCHAR *s);
 void *co_alloc(size_t n);
 inline void wcopy(WCHAR *dst, size_t n, const WCHAR *src)

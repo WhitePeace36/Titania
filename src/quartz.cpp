@@ -570,6 +570,15 @@ public:
     HRESULT WINAPI AddFilter(IBaseFilter_ *filter, const WCHAR *name) override
     {
         if (!filter) return E_POINTER;
+        WCHAR name_snap[128] = {};
+        if (name) {
+            for (size_t i = 0; i < 127; i++) {
+                if (!tt_mem_readable(name + i, sizeof(WCHAR))) return E_POINTER;
+                if (!name[i]) break;
+                name_snap[i] = name[i];
+            }
+        }
+        const WCHAR *safe_name = name_snap[0] ? name_snap : nullptr;
         FilterBox *box = new (std::nothrow) FilterBox(filter);
         if (!box) return E_OUTOFMEMORY;
         filter->AddRef();
@@ -584,13 +593,13 @@ public:
             tt::ScopedLock l(lock_);
             if (find(filter)) {
                 already = true;
-                if (name && *name && !name_taken(name)) {
-                    wcopy(chosen, 128, name);
+                if (safe_name && !name_taken(safe_name)) {
+                    wcopy(chosen, 128, safe_name);
                     rename = true;
                 }
             } else {
-                if (name && *name) {
-                    wcopy(chosen, 128, name);
+                if (safe_name) {
+                    wcopy(chosen, 128, safe_name);
                     if (name_taken(chosen)) {   /* "name 0001" */
                         size_t n = 0; while (n < 122 && chosen[n]) n++;
                         for (int i = 1; i < 10000; i++) {

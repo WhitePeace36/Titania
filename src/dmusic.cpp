@@ -679,14 +679,13 @@ static bool write_wstr_safe(WCHAR *dst, size_t cap, const std::u16string &src, b
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+}
+
 static REFERENCE_TIME monotonic_reftime()
 {
-    struct timespec ts = {};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    int64_t sec_100 = 0, total = 0;
-    if (!tt::checked_mul((int64_t)ts.tv_sec, (int64_t)10000000, &sec_100)) return 0;
-    if (!tt::checked_add(sec_100, (int64_t)(ts.tv_nsec / 100), &total)) return sec_100;
-    return total;
+    return (REFERENCE_TIME)tt_qpc_fast_100ns();
 }
 
 static int64_t mul_div_i64(int64_t val, int64_t num, int64_t den)

@@ -398,12 +398,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        return qi(iid, out, { &IID_IMFSourceReader, &tt_mf_ifaces::IID_IMFSourceReaderEx });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IMFSourceReader, &tt_mf_ifaces::IID_IMFSourceReaderEx });
     }
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
-        if (!selected) return E_POINTER;
+        if (!selected || !tt_mem_writable(selected, sizeof(*selected))) return E_POINTER;
         tt::ScopedLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -422,7 +424,7 @@ public:
     }
     HRESULT WINAPI GetNativeMediaType(DWORD index, DWORD type_index, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         tt::ScopedLock l(lock_);
         Stream *s = stream(index);
@@ -434,7 +436,7 @@ public:
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD index, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         tt::ScopedLock l(lock_);
         Stream *s = stream(index);
@@ -541,11 +543,18 @@ public:
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
         static const GUID null = {};
-        if (!tt_guid_eq(format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        if (pos.vt != VT_I8) return MF_E_INVALIDTYPE;
+        const GUID *pfmt = tt_refiid_ptr(format);
+        if (!pfmt || !tt_mem_readable(pfmt, sizeof(GUID))) return E_POINTER;
+        if (!tt_guid_eq(*pfmt, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        const PROPVARIANT *ppos = &pos;
+        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
+        PROPVARIANT pos_snap = {};
+        memcpy(&pos_snap, ppos, sizeof(pos_snap));
+        asm volatile("" : "+m"(pos_snap));
+        if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
         tt::ScopedLock l(lock_);
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
-        int64_t t = pos.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
+        int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
         if (av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD) < 0) return E_FAIL;
         for (auto &s : streams_) {
             clear_packets(s);
@@ -673,16 +682,19 @@ public:
     }
     HRESULT WINAPI GetPresentationAttribute(DWORD index, const GUID &attr, PROPVARIANT *value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        const GUID *pattr = tt_refiid_ptr(attr);
+        if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_POINTER;
+        GUID attr_snap = *pattr;
         memset(value, 0, sizeof *value);
         tt::ScopedLock l(lock_);
         if (index == MEDIASOURCE) {
-            if (tt_guid_eq(attr, MF_PD_DURATION)) {
+            if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
                 if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
                 value->vt = VT_UI8; value->uhVal = (ULONGLONG)fmt_->duration * 10;
                 return S_OK;
             }
-            if (tt_guid_eq(attr, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
+            if (tt_guid_eq(attr_snap, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
                 value->vt = VT_UI4;
                 value->ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
                 return S_OK;
@@ -934,7 +946,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceReader }); }
     HRESULT WINAPI GetStreamSelection(DWORD idx, BOOL *sel) override
     {
-        if (!sel) return E_POINTER;
+        if (!sel || !tt_mem_writable(sel, sizeof(*sel))) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
         *sel = selected_ ? TRUE : FALSE;
@@ -949,7 +961,7 @@ public:
     }
     HRESULT WINAPI GetNativeMediaType(DWORD idx, DWORD ti, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         if (ti != 0) return MF_E_NO_MORE_TYPES;
@@ -959,7 +971,7 @@ public:
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD idx, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
@@ -990,10 +1002,15 @@ public:
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &, const PROPVARIANT &pos) override
     {
+        const PROPVARIANT *ppos = &pos;
+        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
+        PROPVARIANT pos_snap = {};
+        memcpy(&pos_snap, ppos, sizeof(pos_snap));
+        asm volatile("" : "+m"(pos_snap));
         tt::ScopedLock l(lock_);
-        if (pos.vt == VT_I8 && pos.hVal >= 0) {
-            uint64_t secs = (uint64_t)pos.hVal / 10000000ull;
-            uint64_t rem = (uint64_t)pos.hVal % 10000000ull;
+        if (pos_snap.vt == VT_I8 && pos_snap.hVal >= 0) {
+            uint64_t secs = (uint64_t)pos_snap.hVal / 10000000ull;
+            uint64_t rem = (uint64_t)pos_snap.hVal % 10000000ull;
             if (secs > data_.size() / avg_bps_) {
                 pos_ = data_.size();
             } else {
@@ -1910,12 +1927,17 @@ public:
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
         (void)format;
+        const PROPVARIANT *ppos = &pos;
+        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
+        PROPVARIANT pos_snap = {};
+        memcpy(&pos_snap, ppos, sizeof(pos_snap));
+        asm volatile("" : "+m"(pos_snap));
         tt::ScopedLock l(lock_);
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
         need_restart_ = true;
         restart_gen_++;
-        if (pos.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos.hVal; }
+        if (pos_snap.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos_snap.hVal; }
         else { has_pending_pos_ = false; pending_pos_ = 0; }
         return S_OK;
     }

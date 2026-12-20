@@ -231,8 +231,11 @@ TT_GUID(IID_IT_Haptics, 0xB50DA692, 0x4A2B, 0x5C8A, 0x8E, 0x14, 0x04, 0x39, 0xC0
 TT_GUID(IID_IR_Haptics, 0x3C501BA4, 0xEDA4, 0x5238, 0xBD, 0xB7, 0xD1, 0x0B, 0xA3, 0x50, 0xCD, 0x83);
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+}
 /* reading time stamps: QueryPerformanceCounter's clock in microseconds (it counts host suspend; bug: CLOCK_MONOTONIC) */
-ULONGLONG now_us() { return tt_qpc_100ns() / 10; }
+ULONGLONG now_us() { return tt_qpc_fast_100ns() / 10; }
 
 /* ------------------------------------------------------------------ IInspectable helpers */
 

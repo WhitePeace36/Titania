@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2205,7 +2206,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
         int64_t rem = deadline - dp_now_ms();
         if (rem <= 0) break;
-        int slice = (stop_flag && rem > 25) ? 25 : (int)rem;
+        int slice = (stop_flag && rem > 25) ? 25 : (rem > INT_MAX ? INT_MAX : (int)rem);
         struct pollfd pfd{};
         pfd.fd = lsock;
         pfd.events = POLLIN;
@@ -2238,7 +2239,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             struct pollfd rpfd{};
             rpfd.fd = csock;
             rpfd.events = POLLIN;
-            int rpr = poll(&rpfd, 1, (int)rrem);
+            int rpr = poll(&rpfd, 1, rrem > INT_MAX ? INT_MAX : (int)rrem);
             if (rpr < 0) { if (errno == EINTR) continue; break; }
             if (rpr == 0) break;
             ssize_t n = recv(csock, buf + got, sizeof(buf) - got, 0);
@@ -2652,7 +2653,7 @@ static bool dp4_send_all(int fd, const void *buf, size_t len, int timeout_ms)
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLOUT;
-        int pr = poll(&pfd, 1, (int)rem);
+        int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
         if (pr <= 0) {
             if (pr < 0 && errno == EINTR) continue;
             return false;
@@ -2682,7 +2683,7 @@ static bool dp4_recv_framed(int fd, std::vector<uint8_t> &out, int timeout_ms)
             struct pollfd pfd{};
             pfd.fd = fd;
             pfd.events = POLLIN;
-            int pr = poll(&pfd, 1, (int)rem);
+            int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
             if (pr <= 0) {
                 if (pr < 0 && errno == EINTR) continue;
                 return false;
@@ -2718,7 +2719,7 @@ static int dp4_poll_wait(int fd, short events, int timeout_ms)
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = events;
-        int pr = poll(&pfd, 1, (int)rem);
+        int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
         if (pr < 0 && errno == EINTR) continue;
         return pr;
     }

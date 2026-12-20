@@ -3077,12 +3077,18 @@ static inline bool has_nontrivial_rects(const VIDEOINFOHEADER_ &v)
 static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
 {
     constexpr size_t off = offsetof(VIDEOINFOHEADER_, bmiHeader);
-    if (!mt || mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) ||
-        !tt_mem_readable(mt->pbFormat, mt->cbFormat))
+    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return false;
+    AM_MEDIA_TYPE snap;
+    memcpy(&snap, mt, sizeof(snap));
+    asm volatile("" : "+m"(snap));   /* prevent GCC from reloading live guest *mt */
+    if (snap.formattype != FORMAT_VideoInfo || !snap.pbFormat || snap.cbFormat < sizeof(VIDEOINFOHEADER_) ||
+        snap.cbFormat > 16u * 1024u * 1024u || !tt_mem_readable(snap.pbFormat, snap.cbFormat))
         return false;
-    size_t avail = mt->cbFormat - off;
+    size_t avail = (size_t)snap.cbFormat - off;
+    std::vector<BYTE> fmt(avail);
+    memcpy(fmt.data(), snap.pbFormat + off, avail);
     BITMAPINFOHEADER_ bi;
-    memcpy(&bi, mt->pbFormat + off, sizeof(bi));
+    memcpy(&bi, fmt.data(), sizeof(bi));
     if (bi.biSize < sizeof(bi) || bi.biSize > avail || bi.biSize > 65536u) return false;
     size_t extra = 0;
     if (bi.biBitCount && bi.biBitCount <= 8)
@@ -3091,8 +3097,9 @@ static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, std::vector<BYTE> &out)
         extra = 12;
     else if (bi.biClrUsed <= 256u)
         extra = bi.biClrUsed * 4u;
-    size_t need = bi.biSize + extra;
-    out.assign(mt->pbFormat + off, mt->pbFormat + off + (need < avail ? need : avail));
+    size_t need = (size_t)bi.biSize + extra;
+    size_t take = need < avail ? need : avail;
+    out.assign(fmt.data(), fmt.data() + take);
     out.resize(need);
     return true;
 }

@@ -127,7 +127,7 @@ public:
         }
         return MF_E_INVALIDMEDIATYPE;
     }
-    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)types_.size(); return S_OK; }
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)types_.size(); return S_OK; }
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
@@ -200,7 +200,8 @@ public:
     HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) override
     {
-        if (!selected || !out) return E_POINTER;
+        if (!selected || !out || !tt_mem_writable(selected, sizeof(*selected)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         IMFStreamDescriptor_ *sd = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -216,7 +217,7 @@ public:
     HRESULT WINAPI DeselectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = false; return S_OK; }
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         tt::ScopedLock l(lock_);
         std::vector<IMFStreamDescriptor_ *> sds;
         for (auto &e : streams_) sds.push_back(e.sd);
@@ -355,7 +356,7 @@ public:
      * E_UNEXPECTED, Flush/Close E_INVALIDARG */
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         tt::ScopedLock l(lock_);
         *caps = fd_ < 0 ? 0 : 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
         return S_OK;
@@ -363,6 +364,7 @@ public:
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len) return E_INVALIDARG;
+        if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         struct stat st;
         tt::ScopedLock l(lock_);
         if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_INVALIDREQUEST;
@@ -378,11 +380,12 @@ public:
         if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos) return E_INVALIDARG;
+        if (!tt_mem_writable(eos, sizeof(*eos))) return E_POINTER;
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
         if (hr < 0) return hr;
@@ -393,7 +396,11 @@ public:
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
         if (!buf) return E_INVALIDARG;
-        if (got) *got = 0;
+        if (n && !tt_mem_writable(buf, n)) return E_POINTER;
+        if (got) {
+            if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+            *got = 0;
+        }
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return MF_E_INVALIDREQUEST;
         if (!(access_ & 1)) return (HRESULT)0x80070005;
@@ -420,7 +427,11 @@ public:
     HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override
     {
         if (!buf) return E_INVALIDARG;
-        if (written) *written = 0;
+        if (n && !tt_mem_readable(buf, n)) return E_POINTER;
+        if (written) {
+            if (!tt_mem_writable(written, sizeof(*written))) return E_POINTER;
+            *written = 0;
+        }
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return MF_E_INVALIDREQUEST;
         if (!(access_ & 2)) return (HRESULT)0x80070005;
@@ -608,11 +619,12 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos) return E_INVALIDARG;
+        if (!tt_mem_writable(eos, sizeof(*eos))) return E_POINTER;
         AddRef();
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
@@ -983,11 +995,14 @@ public:
     bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (attrs_ && guid_eq(iid, IID_IMFAttributes)) { *out = static_cast<IMFAttributes_ *>(&wrap_attrs_); AddRef(); return S_OK; }
-        if (events_ && guid_eq(iid, IID_IMFMediaEventGenerator)) { *out = static_cast<IMFMediaEventGenerator_ *>(&wrap_events_); AddRef(); return S_OK; }
-        if (propstore_ && guid_eq(iid, IID_IPropertyStore_mf)) { *out = static_cast<IPropertyStore_bs *>(&wrap_propstore_); AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFByteStream });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (attrs_ && guid_eq(*piid, IID_IMFAttributes)) { *out = static_cast<IMFAttributes_ *>(&wrap_attrs_); AddRef(); return S_OK; }
+        if (events_ && guid_eq(*piid, IID_IMFMediaEventGenerator)) { *out = static_cast<IMFMediaEventGenerator_ *>(&wrap_events_); AddRef(); return S_OK; }
+        if (propstore_ && guid_eq(*piid, IID_IPropertyStore_mf)) { *out = static_cast<IPropertyStore_bs *>(&wrap_propstore_); AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->GetCapabilities(caps); }
     HRESULT WINAPI GetLength(QWORD *len) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->GetLength(len); }
@@ -1498,7 +1513,7 @@ public:
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return queue_->GetEvent(flags, ev); }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         *caps = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
@@ -1506,7 +1521,7 @@ public:
     }
     HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         tt::ScopedLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -1527,14 +1542,24 @@ public:
     {
         static const GUID null = {};
         if (!pd) return E_INVALIDARG;
-        if (format && !guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        if (pos && pos->vt != VT_EMPTY && pos->vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        if (format) {
+            if (!tt_mem_readable(format, sizeof(*format))) return E_POINTER;
+            if (!guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+        }
+        bool has_pos = false;
+        LONGLONG start = 0;
+        if (pos) {
+            if (!tt_mem_readable(pos, sizeof(*pos))) return E_POINTER;
+            PROPVARIANT pos_snap = {};
+            memcpy(&pos_snap, pos, sizeof(pos_snap));
+            asm volatile("" : "+m"(pos_snap));
+            if (pos_snap.vt != VT_EMPTY && pos_snap.vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
+            if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
+        }
         std::vector<IMFStreamDescriptor_ *> sds;
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            bool has_pos = pos && pos->vt == VT_I8;
-            LONGLONG start = has_pos ? pos->hVal : 0;
             if (has_pos && start < 0) return E_INVALIDARG;
             State was = state_;
             bool seeked = has_pos && was != STOPPED;

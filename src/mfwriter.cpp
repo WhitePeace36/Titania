@@ -400,6 +400,7 @@ public:
     FileMediaSink file_sink_{ this };
     State state_ = INITIAL;
     std::vector<Stream *> streams_;
+    DWORD next_stream_id_ = 1;
     std::deque<Op> ops_;
     HRESULT error_ = S_OK, final_hr_ = S_OK;
     LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 for worker) */
@@ -517,6 +518,7 @@ public:
             s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && tt_guid_eq(major, MFMediaType_Video);
             streams_.push_back(s);
         }
+        next_stream_id_ = (DWORD)streams_.size() + 1;
         return S_OK;
     }
 
@@ -1188,36 +1190,69 @@ public:
     /* ---------------------------------------------------------------- IMFSinkWriter */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && tt_guid_eq(iid, IID_IMFSinkWriterEncoderConfig)) { *out = &config_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFSinkWriter, &IID_IMFSinkWriterEx });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (tt_guid_eq(*piid, IID_IMFSinkWriterEncoderConfig)) { *out = &config_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFSinkWriter, &IID_IMFSinkWriterEx });
     }
     HRESULT WINAPI AddStream(IMFMediaType_ *type, DWORD *index) override
     {
         if (!type) return E_INVALIDARG;
-        if (!index) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        if (!index || !tt_mem_writable(index, sizeof(*index))) return E_POINTER;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        }
         GUID major, sub;
         if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
         bool video = tt_guid_eq(major, MFMediaType_Video);
         if (!video && !tt_guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
-        Stream *s = new (std::nothrow) Stream;
-        if (!s) return E_OUTOFMEMORY;
-        s->video = video;
-        if (sink_) {
-            IMFStreamSink_ *ss = nullptr;
-            HRESULT hr = sink_->AddStreamSink((DWORD)streams_.size() + 1, type, &ss);
-            if (hr < 0) { delete s; return hr; }
-            s->sink = ss;
-        } else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0)) == AV_CODEC_ID_NONE) {
-            delete s;
-            return MF_E_INVALIDMEDIATYPE;   /* nothing a container can hold */
+        UINT32 bps = get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        IMFMediaType_ *target = nullptr;
+        HRESULT thr = tt_mf_create_media_type(&target);
+        if (thr < 0 || !target) return thr < 0 ? thr : E_OUTOFMEMORY;
+        type->CopyAllItems(target);
+        DWORD stream_id = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != INITIAL) { l.unlock(); target->Release(); return MF_E_INVALIDREQUEST; }
+            if (sink_) {
+                stream_id = next_stream_id_++;
+            } else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, bps) == AV_CODEC_ID_NONE) {
+                l.unlock();
+                target->Release();
+                return MF_E_INVALIDMEDIATYPE;   /* nothing a container can hold */
+            }
         }
-        tt_mf_create_media_type(&s->target);
-        type->CopyAllItems(s->target);
-        DWORD idx = (DWORD)streams_.size();
-        streams_.push_back(s);
-        l.unlock();
+        IMFStreamSink_ *ss = nullptr;
+        if (sink_) {   /* sink_ is immutable for Writer's lifetime */
+            HRESULT hr = sink_->AddStreamSink(stream_id, type, &ss);
+            if (hr < 0) { target->Release(); return hr; }
+        }
+        Stream *s = new (std::nothrow) Stream;
+        if (!s) {
+            if (ss) ss->Release();
+            target->Release();
+            return E_OUTOFMEMORY;
+        }
+        s->video = video;
+        s->sink = ss;
+        s->target = target;
+        DWORD idx = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != INITIAL) {
+                l.unlock();
+                if (s->sink) s->sink->Release();
+                if (s->target) s->target->Release();
+                delete s;
+                return MF_E_INVALIDREQUEST;
+            }
+            idx = (DWORD)streams_.size();
+            streams_.push_back(s);
+        }
         *index = idx;
         return S_OK;
     }

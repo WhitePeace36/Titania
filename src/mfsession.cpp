@@ -23,6 +23,7 @@
 #include "mf_dxva_ifaces.h"
 #include "rtworkq.h"
 #include "wasapi_com.h"
+#include "util/clock_sync.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -60,7 +61,6 @@ struct INamedPropertyStore_mf : tt::IUnknown {
     virtual HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) = 0;
 };
 
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 static LONGLONG system_time(void) { return (LONGLONG)tt_qpc_fast_100ns(); }   /* MFGetSystemTime is QueryPerformanceCounter in 100 ns: it counts host suspend (bug: CLOCK_MONOTONIC) */
 static WINAPI LONGLONG tt_MFGetSystemTime(void) { return (LONGLONG)tt_qpc_fast_100ns(); }
 
@@ -245,17 +245,17 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetNodeType(DWORD *type) override { if (!type) return E_POINTER; *type = type_; return S_OK; }
-    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
+    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
     HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { tt::ScopedLock l(lock_); id_ = id; return S_OK; }
     /* preferred types count as streams, like on Windows (except a tee's single input) */
     HRESULT WINAPI GetInputCount(DWORD *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         tt::ScopedLock l(lock_);
         *n = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
         return S_OK;
     }
-    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
+    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
     HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) override
     {
         if (!down) return E_POINTER;
@@ -431,7 +431,7 @@ public:
         }
         return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology });
     }
-    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
+    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
     HRESULT WINAPI AddNode(IMFTopologyNode_ *node) override
     {
         if (!node) return E_POINTER;
@@ -462,10 +462,10 @@ public:
         drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (WORD)nodes_.size(); return S_OK; }
+    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (WORD)nodes_.size(); return S_OK; }
     HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) override
     {
-        if (!node) return E_POINTER;
+        if (!node || !tt_mem_writable(node, sizeof(*node))) return E_POINTER;
         *node = nullptr;
         tt::ScopedLock l(lock_);
         if (i >= nodes_.size()) return MF_E_INVALIDINDEX;
@@ -1667,7 +1667,7 @@ public:
     TimeSourceSink sink_{ this };
     explicit SystemTimeSource(bool device = false) : device_(device) {}
     /* the clock this source advances with; sys: the system time (QPC) of the same instant */
-    LONGLONG base(LONGLONG sys) { return device_ ? (LONGLONG)tt_monotonic_100ns() : sys; }
+    LONGLONG base(LONGLONG sys) { return device_ ? sys - (LONGLONG)tt_suspend_bias_100ns() : sys; }
     LONGLONG time_at(LONGLONG sys)   /* sys: on base() */
     {
         if (state_ == MFCLOCK_STATE_RUNNING) return start_time_ + (LONGLONG)((double)(sys - start_sys_) * rate_);
@@ -1692,10 +1692,16 @@ public:
     HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
     {
         (void)reserved;
-        if (!clock || !system) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *system = system_time();
-        *clock = time_at(base(*system));
+        if (!clock || !system || !tt_mem_writable(clock, sizeof(*clock)) || !tt_mem_writable(system, sizeof(*system))) return E_POINTER;
+        LONGLONG sys, c;
+        {
+            tt::ScopedLock l(lock_);
+            tt_clock_sample s = tt_clock_sample_now();
+            sys = (LONGLONG)s.qpc;
+            c = time_at(device_ ? sys - (LONGLONG)s.bias_100ns : sys);
+        }
+        *system = sys;
+        *clock = c;
         return S_OK;
     }
     HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
@@ -3339,8 +3345,11 @@ public:
     }
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
     {
-        if (!rate) return E_POINTER;
-        if (thin) *thin = FALSE;
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        if (thin) {
+            if (!tt_mem_writable(thin, sizeof(*thin))) return E_POINTER;
+            *thin = FALSE;
+        }
         tt::ScopedLock l(s->lock_);
         *rate = s->rate_;
         return S_OK;
@@ -3863,7 +3872,7 @@ public:
     HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        if (!info) return E_POINTER;
+        if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
         memset(info, 0, sizeof *info);
         tt::ScopedLock l(lock_);
         info->cbSize = in_size_;
@@ -3872,7 +3881,7 @@ public:
     HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        if (!info) return E_POINTER;
+        if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
         memset(info, 0, sizeof *info);
         tt::ScopedLock l(lock_);
         info->cbSize = out_size_ ? out_size_ : in_size_;
@@ -4020,7 +4029,7 @@ public:
     HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        if (!flags) return E_POINTER;
+        if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!in_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         *flags = sample_ ? 0 : 1 /* MFT_INPUT_STATUS_ACCEPT_DATA */;
@@ -4028,7 +4037,7 @@ public:
     }
     HRESULT WINAPI GetOutputStatus(DWORD *flags) override
     {
-        if (!flags) return E_POINTER;
+        if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         *flags = sample_ ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
@@ -4064,7 +4073,7 @@ public:
     }
     HRESULT WINAPI ProcessOutput(DWORD, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
     {
-        if (!bufs || !status) return E_POINTER;
+        if (!bufs || !status || !tt_mem_writable(bufs, sizeof(*bufs)) || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
         if (n != 1) return E_INVALIDARG;
         if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         *status = 0;
@@ -4653,7 +4662,7 @@ public:
     /* ---- IMFMediaSource ---- */
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         *caps = 0x2 /* MFMEDIASOURCE_CAN_SEEK */ | 0x4 /* MFMEDIASOURCE_CAN_PAUSE */ |
@@ -5054,7 +5063,7 @@ public:
     }
     HRESULT WINAPI GetNameCount(DWORD *pdwCount) override
     {
-        if (!pdwCount) return E_POINTER;
+        if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(*pdwCount))) return E_POINTER;
         tt::ScopedLock l(lock_);
         *pdwCount = (DWORD)entries_.size();
         return S_OK;

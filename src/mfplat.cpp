@@ -346,15 +346,19 @@ public:
     ~Sample() { for (auto *b : buffers_) if (b) b->unpin(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (tracked_ && out && guid_eq(iid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
-        if (desired_ && out && guid_eq(iid, IID_IMFDesiredSample_)) { *out = &desired_iface_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFSample });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (tracked_ && guid_eq(*piid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
+        if (desired_ && guid_eq(*piid, IID_IMFDesiredSample_)) { *out = &desired_iface_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFSample });
     }
     ULONG WINAPI Release() override;
     HRESULT set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state);
     HRESULT get_desired(LONGLONG *time, LONGLONG *duration)
     {
-        if (!time || !duration) return E_POINTER;
+        if (!time || !duration || !tt_mem_writable(time, sizeof(*time)) || !tt_mem_writable(duration, sizeof(*duration))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!has_desired_) return MF_E_NOT_INITIALIZED;
         *time = desired_time_;
@@ -381,7 +385,7 @@ public:
     HRESULT WINAPI SetSampleTime(LONGLONG t) override { time_ = t; has_time_ = true; return S_OK; }
     HRESULT WINAPI GetSampleDuration(LONGLONG *d) override { if (!d) return E_INVALIDARG; if (!has_duration_) return MF_E_NO_SAMPLE_DURATION; *d = duration_; return S_OK; }
     HRESULT WINAPI SetSampleDuration(LONGLONG d) override { duration_ = d; has_duration_ = true; return S_OK; }
-    HRESULT WINAPI GetBufferCount(DWORD *n) override { if (!n) return E_INVALIDARG; tt::ScopedLock l(lock_); *n = (DWORD)buffers_.size(); return S_OK; }
+    HRESULT WINAPI GetBufferCount(DWORD *n) override { if (!n) return E_INVALIDARG; if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)buffers_.size(); return S_OK; }
     HRESULT WINAPI GetBufferByIndex(DWORD i, IMFMediaBuffer_ **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -982,7 +986,7 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
 public:
     ~Collection() { for (auto *u : items_) if (u) u->unpin(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
-    HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
+    HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
     HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
@@ -2192,8 +2196,12 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && guid_eq(iid, IID_IMFD3D12SynchronizationObjectCommands_)) { *out = &cmds_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFD3D12SynchronizationObject_ });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IMFD3D12SynchronizationObjectCommands_)) { *out = &cmds_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFD3D12SynchronizationObject_ });
     }
     HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) override
     {

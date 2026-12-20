@@ -51,11 +51,14 @@ public:
     HRESULT on_connect(IPin_ *) override { return S_OK; }   /* pull model: no allocator here */
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override
     {
+        if (mt && !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (mt && !(mt->majortype == GUID_NULL_) && mt->subtype == GUID_NULL_ && !(mt->formattype == GUID_NULL_)) {
-            if (!receiver) return E_POINTER;
-            tt::ScopedLock l(filter_->lock_);
-            if (peer_) return VFW_E_ALREADY_CONNECTED;
-            if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            if (!receiver || !tt_mem_readable(receiver, sizeof(void *))) return E_POINTER;
+            {
+                tt::ScopedLock l(filter_->lock_);
+                if (peer_) return VFW_E_ALREADY_CONNECTED;
+                if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            }
             PIN_DIRECTION d;
             if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
             /* Complete type (non-NULL major & format): try directly instead of wildcard enumeration (filesource.c:1387). */

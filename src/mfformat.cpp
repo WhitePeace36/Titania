@@ -737,11 +737,16 @@ static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMedi
         return S_OK;
     }
     if (!tt_mem_readable(f, sizeof(DWORD))) return E_INVALIDARG;
-    if (f->size < sizeof(DWORD) || f->size > (16u << 20) || !tt_mem_readable(f, f->size)) return E_INVALIDARG;
+    DWORD sz = 0;
+    memcpy(&sz, f, sizeof(sz));
+    asm volatile("" : "+r"(sz));   /* prevent GCC from reloading live guest f->size */
+    if (sz < sizeof(DWORD) || sz > (16u << 20) || !tt_mem_readable(f, sz)) return E_INVALIDARG;
+    std::vector<BYTE> snap(sz);
+    memcpy(snap.data(), f, sz);
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
-    if ((hr = tt_MFInitMediaTypeFromMFVideoFormat(t, f, f->size)) < 0) { t->Release(); return hr; }
+    if ((hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)snap.data(), sz)) < 0) { t->Release(); return hr; }
     *out = t;
     return S_OK;
 }

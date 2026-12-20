@@ -301,6 +301,7 @@ struct Device {
     Volume pre_vol = {};                       /* the state the last request changed */
     bool pre_mute = false, answered = false;   /* answered: the node reported other than pre_* since */
     bool pre_is_mute = false;                  /* the last request changed the mute (else the volume): only that field answers it */
+    bool vol_sending = false;                  /* per-device serialization of outbound volume/mute requests under be.vlock */
 };
 
 template <class T> struct AudioComBox {
@@ -1323,7 +1324,7 @@ public:
             pkt_valid_ = true;
             pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
             discont_ = false;
-            pkt_qpc_ = tt_qpc_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
+            pkt_qpc_ = tt_qpc_fast_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
         }
         getbuf_pending_ = true; getbuf_frames_ = n;
         *data = getbuf_ptr_; *frames = n; *flags = pkt_flags_;
@@ -2855,7 +2856,6 @@ void post_volume_event(Device *d, const GUID &ctx)
     });
 }
 
-pthread_mutex_t vol_send_lock = PTHREAD_MUTEX_INITIALIZER;   /* orders changes and their requests to the server */
 constexpr HRESULT CHANGED = 2;
 
 class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolumeEx> {
@@ -2871,12 +2871,14 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
      * changed is sent: PipeWire may answer a volume request with the node's previous mute state. */
     template <class F> HRESULT change(bool is_mute, const GUID *ctx, F modify)
     {
-        tt::ScopedLock sl(vol_send_lock);
         Volume cv;
         bool mute;
         {
             tt::ScopedLock l(be.vlock);
-            /* one request in flight at a time: PipeWire answers a request with the state the node last
+            while (d_->vol_sending)
+                pthread_cond_wait(&be.vcond, &be.vlock);
+            d_->vol_sending = true;
+            /* one request in flight at a time per device: PipeWire answers a request with the state the node last
              * reported, so mute on + mute off sent back to back would leave the device muted. A report that
              * shows the change ends the wait, matching or not (a volume it rounds never matched: every call of
              * a slider drag waited the whole 250 ms); its early answer with the old state does not */
@@ -2885,12 +2887,18 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
                 clock_gettime(CLOCK_MONOTONIC, &dl);
                 dl.tv_nsec += 250 * 1000000L;
                 if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
-                while (d_->want_until && now_100ns() < d_->want_until && !d_->answered)
-                    if (pthread_cond_clockwait(&be.vcond, &be.vlock, CLOCK_MONOTONIC, &dl)) break;
+                while (d_->want_until && now_100ns() < d_->want_until && !d_->answered) {
+                    int rc = pthread_cond_clockwait(&be.vcond, &be.vlock, CLOCK_MONOTONIC, &dl);
+                    if (rc && rc != EINTR) break;
+                }
             }
             Volume pv = d_->vol; bool pm = d_->mute;
             HRESULT hr = modify();
-            if (hr != CHANGED) return hr;
+            if (hr != CHANGED) {
+                d_->vol_sending = false;
+                pthread_cond_broadcast(&be.vcond);
+                return hr;
+            }
             cv = d_->vol; mute = d_->mute;
             d_->want_vol = cv; d_->want_mute = mute; d_->want_until = now_100ns() + 10000000;
             d_->pre_vol = pv; d_->pre_mute = pm; d_->pre_is_mute = is_mute; d_->answered = false;
@@ -2898,6 +2906,11 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         if (be.impl && !d_->name.empty() && __atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) {
             if (is_mute) be.impl->set_mute(d_->name, d_->flow, mute);
             else be.impl->set_volume(d_->name, d_->flow, cv);
+        }
+        {
+            tt::ScopedLock l(be.vlock);
+            d_->vol_sending = false;
+            pthread_cond_broadcast(&be.vcond);
         }
         post_volume_event(d_, ctx ? *ctx : GUID_NULL_);
         return S_OK;

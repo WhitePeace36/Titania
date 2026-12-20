@@ -223,23 +223,26 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!op) return E_OUTOFMEMORY;
     if (params) {
         /* the activation runs later: keep a copy of the parameters (a blob, such as
-         * AUDIOCLIENT_ACTIVATION_PARAMS, or a plain value) */
-        op->params = *params;
-        if (params->vt == VT_BLOB) {
+         * AUDIOCLIENT_ACTIVATION_PARAMS, or a plain value); snapshot once to prevent TOCTOU */
+        memcpy(&op->params, params, sizeof(op->params));
+        asm volatile("" : "+m"(op->params));   /* prevent GCC from reloading live guest *params */
+        if (op->params.vt == VT_BLOB) {
+            BYTE *src = op->params.blob.pBlobData;
+            ULONG cb = op->params.blob.cbSize;
             op->params.blob.pBlobData = nullptr;
-            if (params->blob.cbSize) {
-                if (!params->blob.pBlobData || !tt_mem_readable(params->blob.pBlobData, params->blob.cbSize)) {
+            if (cb) {
+                if (!src || !tt_mem_readable(src, cb)) {
                     op->params.vt = VT_EMPTY; op->Release();
                     return E_POINTER;
                 }
-                if (!(op->params.blob.pBlobData = (BYTE *)malloc(params->blob.cbSize))) {
+                if (!(op->params.blob.pBlobData = (BYTE *)malloc(cb))) {
                     op->params.vt = VT_EMPTY; op->Release();
                     return E_OUTOFMEMORY;
                 }
-                memcpy(op->params.blob.pBlobData, params->blob.pBlobData, params->blob.cbSize);
+                memcpy(op->params.blob.pBlobData, src, cb);
             }
-        } else if (params->vt != VT_EMPTY && !(params->vt >= VT_I2 && params->vt <= VT_R8) && params->vt != VT_BOOL &&
-                   params->vt != VT_ERROR && !(params->vt >= VT_I1 && params->vt <= VT_UINT) && params->vt != VT_HRESULT)
+        } else if (op->params.vt != VT_EMPTY && !(op->params.vt >= VT_I2 && op->params.vt <= VT_R8) && op->params.vt != VT_BOOL &&
+                   op->params.vt != VT_ERROR && !(op->params.vt >= VT_I1 && op->params.vt <= VT_UINT) && op->params.vt != VT_HRESULT)
             op->params.vt = VT_EMPTY;   /* no pointers into the program's memory are kept (no interface takes one) */
         op->params_p = &op->params;
     }

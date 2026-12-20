@@ -2576,7 +2576,7 @@ public:
     HRESULT WINAPI GetPassword(BYTE *data, DWORD *cb, BOOL) override { return get(password_, data, cb); }
     HRESULT WINAPI LoggedOnUser(BOOL *out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         tt::ScopedLock l(lock_);
         *out = logged_on_ && !have_user_;
         return S_OK;

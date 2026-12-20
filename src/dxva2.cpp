@@ -737,15 +737,24 @@ HRESULT WINAPI MemConfigIface::SetSurfaceType(DWORD type)
 
 HRESULT create_service(tt::IUnknown *dev, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     /* single inheritance: the object pointer is each of its interfaces */
-    if (iid == IID_IDirectXVideoDecoderService) *out = static_cast<IDirectXVideoDecoderService_ *>(new DecoderService(dev));
-    else if (iid == IID_IDirectXVideoProcessorService || iid == IID_IDirectXVideoAccelerationService)
-        *out = static_cast<IDirectXVideoProcessorService_ *>(new ProcessorService(dev));
-    else if (iid == IID_IDirectXVideoMemoryConfiguration)
-        *out = &(new ProcessorService(dev))->mem_config_;
-    else return E_NOINTERFACE;
+    if (*piid == IID_IDirectXVideoDecoderService) {
+        auto *s = new (std::nothrow) DecoderService(dev);
+        if (!s) return E_OUTOFMEMORY;
+        *out = static_cast<IDirectXVideoDecoderService_ *>(s);
+    } else if (*piid == IID_IDirectXVideoProcessorService || *piid == IID_IDirectXVideoAccelerationService) {
+        auto *s = new (std::nothrow) ProcessorService(dev);
+        if (!s) return E_OUTOFMEMORY;
+        *out = static_cast<IDirectXVideoProcessorService_ *>(s);
+    } else if (*piid == IID_IDirectXVideoMemoryConfiguration) {
+        auto *s = new (std::nothrow) ProcessorService(dev);
+        if (!s) return E_OUTOFMEMORY;
+        *out = &s->mem_config_;
+    } else return E_NOINTERFACE;
     return S_OK;
 }
 }   /* namespace */
@@ -1411,17 +1420,29 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT si
     if (!data) return E_POINTER;
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        if (!tt_mem_writable(data, size)) return E_POINTER;
         if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessBltStatePrivate)
             return dev_->cbs_.GetVideoProcessBltStatePrivate(sw_vp_, (DXVAHD_BLT_STATE_PRIVATE_DATA_ *)data);
         return E_INVALIDARG;
     }
+    UINT expect = 0;
+    switch (state) {
+    case 0: expect = sizeof(target_rect_); break;
+    case 1: expect = sizeof(bg_color_); break;
+    case 2: expect = sizeof(out_cs_); break;
+    case 3: expect = sizeof(alpha_fill_); break;
+    case 4: expect = sizeof(constriction_); break;
+    default: return E_INVALIDARG;
+    }
+    if (size != expect) return E_INVALIDARG;
+    if (!tt_mem_writable(data, expect)) return E_POINTER;
     tt::ScopedLock l(lock_);
     switch (state) {
-    case 0: if (size != sizeof(target_rect_)) return E_INVALIDARG; memcpy(data, &target_rect_, sizeof(target_rect_)); return S_OK;
-    case 1: if (size != sizeof(bg_color_)) return E_INVALIDARG; memcpy(data, &bg_color_, sizeof(bg_color_)); return S_OK;
-    case 2: if (size != sizeof(out_cs_)) return E_INVALIDARG; memcpy(data, &out_cs_, sizeof(out_cs_)); return S_OK;
-    case 3: if (size != sizeof(alpha_fill_)) return E_INVALIDARG; memcpy(data, &alpha_fill_, sizeof(alpha_fill_)); return S_OK;
-    case 4: if (size != sizeof(constriction_)) return E_INVALIDARG; memcpy(data, &constriction_, sizeof(constriction_)); return S_OK;
+    case 0: memcpy(data, &target_rect_, sizeof(target_rect_)); return S_OK;
+    case 1: memcpy(data, &bg_color_, sizeof(bg_color_)); return S_OK;
+    case 2: memcpy(data, &out_cs_, sizeof(out_cs_)); return S_OK;
+    case 3: memcpy(data, &alpha_fill_, sizeof(alpha_fill_)); return S_OK;
+    case 4: memcpy(data, &constriction_, sizeof(constriction_)); return S_OK;
     default: return E_INVALIDARG;
     }
 }
@@ -1538,34 +1559,61 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
     if (stream >= streams_.size()) return E_INVALIDARG;
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
+        if (!tt_mem_writable(data, size)) return E_POINTER;
         if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessStreamStatePrivate)
             return dev_->cbs_.GetVideoProcessStreamStatePrivate(sw_vp_, stream, (DXVAHD_STREAM_STATE_PRIVATE_DATA_ *)data);
         return E_INVALIDARG;
     }
+    if (state == 7) {
+        if (size != sizeof(DXVAHD_STREAM_STATE_PALETTE_DATA_)) return E_INVALIDARG;
+        if (!tt_mem_writable(data, size)) return E_POINTER;
+        DXVAHD_STREAM_STATE_PALETTE_DATA_ d = {};
+        memcpy(&d, data, sizeof(d));
+        asm volatile("" : "+m"(d));
+        if (d.Count && !d.pEntries) return E_POINTER;
+        if (d.Count && (d.Count > (UINT)(SIZE_MAX / sizeof(DWORD)) || !tt_mem_writable(d.pEntries, (size_t)d.Count * sizeof(DWORD))))
+            return E_POINTER;
+        std::vector<DWORD> pal;
+        {
+            tt::ScopedLock l(lock_);
+            pal = streams_[stream].palette;
+        }
+        UINT copy = d.Count < (UINT)pal.size() ? d.Count : (UINT)pal.size();
+        if (copy) memcpy(d.pEntries, pal.data(), (size_t)copy * sizeof(DWORD));
+        d.Count = (UINT)pal.size();
+        memcpy(data, &d, sizeof(d));
+        return S_OK;
+    }
+    UINT expect = 0;
+    switch (state) {
+    case 0: expect = sizeof(StreamState::fmt); break;
+    case 1: expect = sizeof(StreamState::frame_fmt); break;
+    case 2: expect = sizeof(StreamState::color_space); break;
+    case 3: expect = sizeof(StreamState::output_rate); break;
+    case 4: expect = sizeof(StreamState::src_rect); break;
+    case 5: expect = sizeof(StreamState::dst_rect); break;
+    case 6: expect = sizeof(StreamState::alpha); break;
+    case 8: expect = sizeof(StreamState::luma_key); break;
+    case 9: expect = sizeof(StreamState::aspect); break;
+    case 100: case 101: case 102: case 103: case 104: case 105: case 106: expect = sizeof(DXVAHD_STREAM_STATE_FILTER_DATA_); break;
+    default: return E_INVALIDARG;
+    }
+    if (size != expect) return E_INVALIDARG;
+    if (!tt_mem_writable(data, expect)) return E_POINTER;
     tt::ScopedLock l(lock_);
     const StreamState &s = streams_[stream];
     switch (state) {
-    case 0: if (size != sizeof(s.fmt)) return E_INVALIDARG; memcpy(data, &s.fmt, sizeof(s.fmt)); return S_OK;
-    case 1: if (size != sizeof(s.frame_fmt)) return E_INVALIDARG; memcpy(data, &s.frame_fmt, sizeof(s.frame_fmt)); return S_OK;
-    case 2: if (size != sizeof(s.color_space)) return E_INVALIDARG; memcpy(data, &s.color_space, sizeof(s.color_space)); return S_OK;
-    case 3: if (size != sizeof(s.output_rate)) return E_INVALIDARG; memcpy(data, &s.output_rate, sizeof(s.output_rate)); return S_OK;
-    case 4: if (size != sizeof(s.src_rect)) return E_INVALIDARG; memcpy(data, &s.src_rect, sizeof(s.src_rect)); return S_OK;
-    case 5: if (size != sizeof(s.dst_rect)) return E_INVALIDARG; memcpy(data, &s.dst_rect, sizeof(s.dst_rect)); return S_OK;
-    case 6: if (size != sizeof(s.alpha)) return E_INVALIDARG; memcpy(data, &s.alpha, sizeof(s.alpha)); return S_OK;
-    case 7: {
-        if (size != sizeof(DXVAHD_STREAM_STATE_PALETTE_DATA_)) return E_INVALIDARG;
-        DXVAHD_STREAM_STATE_PALETTE_DATA_ *d = (DXVAHD_STREAM_STATE_PALETTE_DATA_ *)data;
-        if (d->Count && !d->pEntries) return E_POINTER;
-        UINT copy = d->Count < (UINT)s.palette.size() ? d->Count : (UINT)s.palette.size();
-        if (copy) memcpy(d->pEntries, s.palette.data(), copy * sizeof(DWORD));
-        d->Count = (UINT)s.palette.size();
-        return S_OK;
-    }
-    case 8: if (size != sizeof(s.luma_key)) return E_INVALIDARG; memcpy(data, &s.luma_key, sizeof(s.luma_key)); return S_OK;
-    case 9: if (size != sizeof(s.aspect)) return E_INVALIDARG; memcpy(data, &s.aspect, sizeof(s.aspect)); return S_OK;
+    case 0: memcpy(data, &s.fmt, sizeof(s.fmt)); return S_OK;
+    case 1: memcpy(data, &s.frame_fmt, sizeof(s.frame_fmt)); return S_OK;
+    case 2: memcpy(data, &s.color_space, sizeof(s.color_space)); return S_OK;
+    case 3: memcpy(data, &s.output_rate, sizeof(s.output_rate)); return S_OK;
+    case 4: memcpy(data, &s.src_rect, sizeof(s.src_rect)); return S_OK;
+    case 5: memcpy(data, &s.dst_rect, sizeof(s.dst_rect)); return S_OK;
+    case 6: memcpy(data, &s.alpha, sizeof(s.alpha)); return S_OK;
+    case 8: memcpy(data, &s.luma_key, sizeof(s.luma_key)); return S_OK;
+    case 9: memcpy(data, &s.aspect, sizeof(s.aspect)); return S_OK;
     case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
         UINT idx = state - 100;
-        if (size != sizeof(DXVAHD_STREAM_STATE_FILTER_DATA_)) return E_INVALIDARG;
         DXVAHD_FILTER_RANGE_DATA_ r;
         if (!dev_->has_plugin_ && !dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
         memcpy(data, &s.filters[idx], sizeof(s.filters[idx]));

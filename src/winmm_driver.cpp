@@ -77,14 +77,17 @@ bool lib_name(const WCHAR *name, const WCHAR *section, WCHAR *out, DWORD n)
 /* DRV_CLOSE, and DRV_DISABLE + DRV_FREE for the module's last instance, then its reference; under seq */
 void teardown(Driver *d)
 {
-    tt::ScopedLock s(seq);
-    d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
-    bool last;
-    { tt::ScopedLock l(lock); last = !module_in_use(d->mod, d); }
-    if (last) { d->proc(d->id, d->h, DRV_DISABLE, 0, 0); d->proc(d->id, d->h, DRV_FREE, 0, 0); }
-    unlist(d);
-    K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(d->mod);
+    HMODULE mod = d->mod;
+    {
+        tt::ScopedLock s(seq);
+        d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
+        bool last;
+        { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
+        if (last) { d->proc(d->id, d->h, DRV_DISABLE, 0, 0); d->proc(d->id, d->h, DRV_FREE, 0, 0); }
+        unlist(d);
+    }
     delete d;
+    K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(mod);
 }
 
 /* "file.dll args": the arguments after the blanks reach DRV_OPEN as lParam1 (none: NULL) */
@@ -101,26 +104,29 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     if (!m) return nullptr;
     DRIVERPROC proc = (DRIVERPROC)K32(void *(WINAPI *)(HMODULE, const char *), "GetProcAddress")(m, "DriverProc");
     if (!proc) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
-    Driver *d = new Driver{ nullptr, m, proc };
+    Driver *d = new (std::nothrow) Driver{ nullptr, m, proc };
+    if (!d) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
      * between another instance's DRV_DISABLE and DRV_FREE */
-    tt::ScopedLock s(seq);
-    bool first;
     {
-        tt::ScopedLock l(lock);
-        first = !module_in_use(m, nullptr);
-        d->h = (HANDLE)(next_handle += 4);
-        drivers.push_back(d);
+        tt::ScopedLock s(seq);
+        bool first;
+        {
+            tt::ScopedLock l(lock);
+            first = !module_in_use(m, nullptr);
+            d->h = (HANDLE)(next_handle += 4);
+            drivers.push_back(d);
+        }
+        bool ok = !first || (proc(0, d->h, DRV_LOAD, 0, 0) && (proc(0, d->h, DRV_ENABLE, 0, 0), true));
+        DWORD_PTR id = ok ? (DWORD_PTR)proc(0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
+        if (id) {
+            tt::ScopedLock l(lock);
+            d->id = id; d->ready = true;
+            return d->h;
+        }
+        if (ok && first) { proc(0, d->h, DRV_DISABLE, 0, 0); proc(0, d->h, DRV_FREE, 0, 0); }
+        unlist(d);
     }
-    bool ok = !first || (proc(0, d->h, DRV_LOAD, 0, 0) && (proc(0, d->h, DRV_ENABLE, 0, 0), true));
-    DWORD_PTR id = ok ? (DWORD_PTR)proc(0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
-    if (id) {
-        tt::ScopedLock l(lock);
-        d->id = id; d->ready = true;
-        return d->h;
-    }
-    if (ok && first) { proc(0, d->h, DRV_DISABLE, 0, 0); proc(0, d->h, DRV_FREE, 0, 0); }
-    unlist(d);
     delete d;
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);
     return nullptr;

@@ -138,6 +138,9 @@ public:
     }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
+        if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
+        if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
+        if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (linear_locks_) return MF_E_UNEXPECTED;
         if (!locks_) lock_flags_ = flags;
@@ -159,15 +162,21 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (guid_eq(iid, IID_IMF2DBuffer) || guid_eq(iid, IID_IMF2DBuffer2))) { *out = &twod_; AddRef(); return S_OK; }
-        if (out && guid_eq(iid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFMediaBuffer });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IMF2DBuffer) || guid_eq(*piid, IID_IMF2DBuffer2)) { *out = &twod_; AddRef(); return S_OK; }
+        if (guid_eq(*piid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaBuffer });
     }
     /* the contiguous image: the memory itself when the rows are packed top-down, else a copy that
      * Unlock writes back */
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_POINTER;
+        if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
+        if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!linear_locks_) {
             if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
@@ -213,7 +222,7 @@ HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!scan0 || !pitch) return E_POINTER;
+    if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
     tt::ScopedLock l(b->lock_);
     if (!b->locks_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
     *scan0 = b->scanline0();
@@ -536,13 +545,15 @@ public:
         IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
         if ((hr = lock_all([&] { return initial > 0; }, &m, &h, &dev)) < 0) return hr;
         IMFAttributes_ *drop_attrs = nullptr;
-        hr = init_locked(initial, max, sub, size, usage, buffers, attrs, type, dev, &drop_attrs);
+        IMFMediaType_ *drop_type = nullptr;
+        hr = init_locked(initial, max, sub, size, usage, buffers, attrs, type, dev, &drop_attrs, &drop_type);
         unlock_all(m, h, dev);
+        if (drop_type) drop_type->Release();
         if (drop_attrs) drop_attrs->Release();
         return hr;
     }
     HRESULT init_locked(DWORD initial, DWORD max, const GUID &sub, ULONGLONG size, UINT usage, UINT buffers, IMFAttributes_ *attrs,
-                        IMFMediaType_ *type, void *dev, IMFAttributes_ **drop_attrs)
+                        IMFMediaType_ *type, void *dev, IMFAttributes_ **drop_attrs, IMFMediaType_ **drop_type)
     {
         HRESULT hr = S_OK;
         UINT bind = 0;
@@ -553,8 +564,11 @@ public:
         else if (usage == D3D11_USAGE_DYNAMIC_) bind = D3D11_BIND_SHADER_RESOURCE_;
         if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind);
         release_samples();
-        if (type_) type_->Release();
-        type_ = type; type->AddRef();
+        if (type_ != type) {
+            *drop_type = type_;
+            type_ = type;
+            if (type_) type_->AddRef();
+        }
         if (attrs_ != attrs) {
             *drop_attrs = attrs_;
             attrs_ = attrs;
@@ -573,9 +587,13 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && guid_eq(iid, IID_IMFVideoSampleAllocatorCallback)) { *out = &callback_; AddRef(); return S_OK; }
-        if (ex_) return qi(iid, out, { &IID_IMFVideoSampleAllocator, &IID_IMFVideoSampleAllocatorEx });
-        return qi(iid, out, { &IID_IMFVideoSampleAllocator });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IMFVideoSampleAllocatorCallback)) { *out = &callback_; AddRef(); return S_OK; }
+        if (ex_) return qi(*piid, out, { &IID_IMFVideoSampleAllocator, &IID_IMFVideoSampleAllocatorEx });
+        return qi(*piid, out, { &IID_IMFVideoSampleAllocator });
     }
     HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) override
     {
@@ -703,16 +721,18 @@ HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify
 }
 HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
 {
-    if (!n) return E_POINTER;
+    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     tt::ScopedLock l(a->lock_);
     *n = (LONG)a->free_.size();
     return S_OK;
 }
 HRESULT WINAPI Tracking::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IMFAsyncCallback)) { *out = this; AddRef(); return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (guid_eq(*piid, IID_IUnknown) || guid_eq(*piid, IID_IMFAsyncCallback)) { *out = this; AddRef(); return S_OK; }
     return E_NOINTERFACE;
 }
 ULONG WINAPI Tracking::AddRef() { return a->AddRef(); }
@@ -844,6 +864,9 @@ public:
     }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
+        if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
+        if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
+        if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (linear_) return MF_E_UNEXPECTED;
         if (!locks_) {
@@ -878,13 +901,19 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (guid_eq(iid, IID_IMF2DBuffer) || guid_eq(iid, IID_IMF2DBuffer2))) { *out = &twod_; AddRef(); return S_OK; }
-        if (out && guid_eq(iid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFMediaBuffer });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IMF2DBuffer) || guid_eq(*piid, IID_IMF2DBuffer2)) { *out = &twod_; AddRef(); return S_OK; }
+        if (guid_eq(*piid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaBuffer });
     }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_POINTER;
+        if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
+        if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!linear_) {
             if (locks_) return MF_E_INVALIDREQUEST;   /* currently locked via Lock2D */
@@ -938,7 +967,7 @@ HRESULT WINAPI D3D9TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 HRESULT WINAPI D3D9TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
-    if (!scan0 || !pitch) return E_POINTER;
+    if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
     tt::ScopedLock l(b->lock_);
     if (!b->locks_ || b->linear_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
     *scan0 = (BYTE *)b->rect_.pBits;

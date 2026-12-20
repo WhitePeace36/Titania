@@ -44,7 +44,7 @@ constexpr UINT MAX_JOY = 16, PERIOD_MIN = 10, PERIOD_MAX = 1000;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
-struct Slot { uint32_t id; bool unplugged; UINT threshold; HWND capture; UINT_PTR timer; BOOL changed; JOYINFO last; };
+struct Slot { uint32_t id; bool unplugged; bool capturing; UINT threshold; HWND capture; UINT_PTR timer; BOOL changed; JOYINFO last; };
 Slot slots[MAX_JOY];
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -273,16 +273,32 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(hwnd)) return JOYERR_PARMS;
     {
         tt::ScopedLock l(lock);
-        if (slots[id].capture) return JOYERR_NOCANDO;
+        if (slots[id].capture || slots[id].capturing) return JOYERR_NOCANDO;
+        slots[id].capturing = true;
     }
     JOYINFO first;
-    if (pos(id, &first)) return JOYERR_UNPLUGGED;
+    if (pos(id, &first)) {
+        tt::ScopedLock l(lock);
+        slots[id].capturing = false;
+        return JOYERR_UNPLUGGED;
+    }
     UINT_PTR t = api<UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))>("user32", "SetTimer")(
         hwnd, 0x7A4A0 + id, period, capture_timer);
-    if (!t) return JOYERR_NOCANDO;
-    tt::ScopedLock l(lock);
-    slots[id].capture = hwnd; slots[id].timer = t; slots[id].changed = changed; slots[id].last = first;
-    return JOYERR_NOERROR;
+    if (!t) {
+        tt::ScopedLock l(lock);
+        slots[id].capturing = false;
+        return JOYERR_NOCANDO;
+    }
+    {
+        tt::ScopedLock l(lock);
+        slots[id].capturing = false;
+        if (!slots[id].capture) {
+            slots[id].capture = hwnd; slots[id].timer = t; slots[id].changed = changed; slots[id].last = first;
+            return JOYERR_NOERROR;
+        }
+    }
+    api<BOOL (WINAPI *)(HWND, UINT_PTR)>("user32", "KillTimer")(hwnd, t);
+    return JOYERR_NOCANDO;
 }
 static WINAPI UINT tt_joyReleaseCapture(UINT id)
 {

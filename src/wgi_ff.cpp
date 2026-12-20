@@ -257,6 +257,10 @@ uint16_t direction(double x, double y)
     return (uint16_t)(fmod(deg + 180 + 360 * 4, 360) * 65536 / 360);
 }
 
+extern "C" {
+WINAPI uint64_t tt_qpc_fast_100ns(void);
+}
+
 class Effect final : public tt::Com<Effect, IForceFeedbackEffect> {
 public:
     const Type type;
@@ -386,11 +390,11 @@ public:
     }
     /* evdev's play count of one start: conditions play until stopped */
     int count() const { return type == T_CONDITION || !p.repeat ? 1 : (int)(p.repeat > 0x7FFFFFFF ? 0x7FFFFFFF : p.repeat); }
-    bool over() const { uint64_t t = total(); return t && tt_qpc_100ns() - started >= t; }   /* the last start's time is up */
+    bool over() const { uint64_t t = total(); return t && tt_qpc_fast_100ns() - started >= t; }   /* the last start's time is up */
     HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
     HRESULT set(const Params &n) { tt::ScopedLock l(lock); p = n; return upload_locked(); }
 
-    HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v) return E_POINTER; tt::ScopedLock l(lock); *v = gain; return S_OK; }
+    HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = gain; return S_OK; }
     HRESULT WINAPI put_Gain(DOUBLE v) override { tt::ScopedLock l(lock); gain = clamp(v, 0, 1); return upload_locked(); }
     HRESULT WINAPI get_State(int *v) override;
     HRESULT WINAPI Start() override;
@@ -521,8 +525,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IForceFeedbackMotor }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.ForceFeedback.ForceFeedbackMotor", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_AreEffectsPaused(BYTE *v) override { if (!v) return E_POINTER; tt::ScopedLock l(lock); *v = paused; return S_OK; }
-    HRESULT WINAPI get_MasterGain(DOUBLE *v) override { if (!v) return E_POINTER; tt::ScopedLock l(lock); *v = master; return S_OK; }
+    HRESULT WINAPI get_AreEffectsPaused(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = paused; return S_OK; }
+    HRESULT WINAPI get_MasterGain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = master; return S_OK; }
     HRESULT WINAPI put_MasterGain(DOUBLE v) override
     {
         tt::ScopedLock l(lock);
@@ -531,8 +535,8 @@ public:
         for (Effect *e : loaded) { tt::ScopedLock el(e->lock); HRESULT r = e->upload_locked(); if (r < 0) hr = r; }
         return hr;
     }
-    HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v) return E_POINTER; tt::ScopedLock l(lock); *v = enabled; return S_OK; }
-    HRESULT WINAPI get_SupportedAxes(int *v) override { if (!v) return E_POINTER; *v = axes; return S_OK; }
+    HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = enabled; return S_OK; }
+    HRESULT WINAPI get_SupportedAxes(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = axes; return S_OK; }
     HRESULT WINAPI LoadEffectAsync(IInspectable *fx, IAsyncOp **op) override
     {
         if (!op) return E_POINTER;
@@ -587,7 +591,7 @@ public:
                 tt::ScopedLock el(e->lock);
                 if (!e->playing || e->over()) continue;
                 tt_joy_ff_play(joy, e->slot, on ? 0 : e->count());
-                if (!on) e->started = tt_qpc_100ns();
+                if (!on) e->started = tt_qpc_fast_100ns();
             }
             return S_OK;
         }
@@ -606,13 +610,18 @@ public:
     }
     HRESULT enable(IAsyncOp **op, bool on)
     {
-        if (!op) return E_POINTER;
-        tt::ScopedLock l(lock);
-        if (!has_gain()) return complete(op, true, on);   /* always enabled: disabling cannot be done */
-        bool was = enabled;
-        enabled = on;
-        if (device_gain_locked() < 0) { enabled = was; return complete(op, true, false); }
-        return complete(op, true, true);
+        if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+        bool ok = on;
+        {
+            tt::ScopedLock l(lock);
+            if (has_gain()) {
+                bool was = enabled;
+                enabled = on;
+                if (device_gain_locked() < 0) { enabled = was; ok = false; }
+                else ok = true;
+            }
+        }
+        return complete(op, true, ok);
     }
     HRESULT WINAPI TryDisableAsync(IAsyncOp **op) override { return enable(op, false); }
     HRESULT WINAPI TryEnableAsync(IAsyncOp **op) override { return enable(op, true); }
@@ -660,7 +669,7 @@ HRESULT Effect::upload_locked()
 }
 HRESULT WINAPI Effect::get_State(int *v)
 {
-    if (!v) return E_POINTER;
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
     tt::ScopedLock l(lock);
     if (!motor || !playing) *v = FX_STOPPED;
     else if (motor->paused_now()) *v = FX_PAUSED;
@@ -675,7 +684,7 @@ HRESULT WINAPI Effect::Start()
     int r = motor->paused_now() && !motor->has_gain() ? 0 : tt_joy_ff_play(motor->joy, slot, count());
     if (r < 0) return r == -ENODEV ? E_DEVICE_NOT_CONNECTED : E_FAIL;
     playing = true;
-    started = tt_qpc_100ns();
+    started = tt_qpc_fast_100ns();
     return S_OK;
 }
 HRESULT WINAPI Effect::Stop()

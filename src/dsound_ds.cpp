@@ -47,7 +47,7 @@ template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
 }
 HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
 {
-    if (!p || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
+    if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
     tt::ScopedLock l(o_->dev->lock);
     *p = o_->pend3d;
     p->dwSize = sizeof(DS3DBUFFER);
@@ -57,16 +57,17 @@ HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
 HRESULT WINAPI Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
 {
     if (!in && !out) return DSERR_INVALIDPARAM;
+    if ((in && !tt_mem_writable(in, sizeof(*in))) || (out && !tt_mem_writable(out, sizeof(*out)))) return DSERR_INVALIDPARAM;
     GET3D(if (in) *in = B.dwInsideConeAngle; if (out) *out = B.dwOutsideConeAngle);
     return DS_OK_;
 }
-HRESULT WINAPI Buffer3D::GetConeOrientation(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vConeOrientation); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetConeOutsideVolume(LONG *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.lConeOutsideVolume); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMaxDistance(float *d) { if (!d) return DSERR_INVALIDPARAM; GET3D(*d = B.flMaxDistance); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMinDistance(float *d) { if (!d) return DSERR_INVALIDPARAM; GET3D(*d = B.flMinDistance); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMode(DWORD *m) { if (!m) return DSERR_INVALIDPARAM; GET3D(*m = B.dwMode); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetPosition(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vPosition); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetVelocity(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vVelocity); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetConeOrientation(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vConeOrientation); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetConeOutsideVolume(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.lConeOutsideVolume); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMaxDistance(float *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return DSERR_INVALIDPARAM; GET3D(*d = B.flMaxDistance); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMinDistance(float *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return DSERR_INVALIDPARAM; GET3D(*d = B.flMinDistance); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMode(DWORD *m) { if (!m || !tt_mem_writable(m, sizeof(*m))) return DSERR_INVALIDPARAM; GET3D(*m = B.dwMode); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vPosition); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vVelocity); return DS_OK_; }
 #undef GET3D
 bool params3d_ok(const DS3DBUFFER &p)
 {
@@ -137,21 +138,21 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
 #define GETL(expr) do { tt::ScopedLock l(o_->dev->lock); const DS3DLISTENER &L = o_->dev->lis.pend; expr; } while (0)
 HRESULT WINAPI Listener3D::GetAllParameters(DS3DLISTENER *p)
 {
-    if (!p || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
+    if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
     GETL(*p = L; p->dwSize = sizeof(DS3DLISTENER));
     return DS_OK_;
 }
-HRESULT WINAPI Listener3D::GetDistanceFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flDistanceFactor); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetDopplerFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flDopplerFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetDistanceFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flDistanceFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetDopplerFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flDopplerFactor); return DS_OK_; }
 HRESULT WINAPI Listener3D::GetOrientation(D3DVECTOR *front, D3DVECTOR *top)
 {
-    if (!front || !top) return DSERR_INVALIDPARAM;
+    if (!front || !top || !tt_mem_writable(front, sizeof(*front)) || !tt_mem_writable(top, sizeof(*top))) return DSERR_INVALIDPARAM;
     GETL(*front = L.vOrientFront; *top = L.vOrientTop);
     return DS_OK_;
 }
-HRESULT WINAPI Listener3D::GetPosition(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GETL(*v = L.vPosition); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetRolloffFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flRolloffFactor); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetVelocity(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GETL(*v = L.vVelocity); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GETL(*v = L.vPosition); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetRolloffFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flRolloffFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GETL(*v = L.vVelocity); return DS_OK_; }
 #undef GETL
 bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
 {
