@@ -41,6 +41,7 @@
  * issuing thread (unless the handle is bound to a completion port) cancel it.
  */
 #include "hid.h"
+#include "nt_io.h"
 #include "joystick.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -75,7 +76,7 @@ struct tt_xusbh {
     bool have_last; uint32_t last;   /* the packet number this handle last returned (WAIT_FOR_INPUT) */
     /* ov: the OVERLAPPED, or the IO_STATUS_BLOCK of an NtDeviceIoControlFile request (nt: its event, APC; references
      * to the event and, for an APC, the issuing thread's object) */
-    struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; bool is_nt; xusb_nt nt; tt_object *thread; };
+    struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; bool is_nt; xusb_nt nt; tt_object *thread; bool busy = false; };
     std::vector<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous wait (on its caller's stack) */
     std::vector<sync *> syncs;
@@ -115,22 +116,36 @@ struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
 WINAPI void nt_apc_tramp(ULONG_PTR a) { nt_apc *p = (nt_apc *)a; p->fn(p->ctx, p->io, 0); free(p); }
 /* a pending request ends (any thread, no TEB access); sync_success: it succeeded at once (no packet for a handle with
  * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
+void xusb_clear_busy(tt_object *o, bool busy)
+{
+    if (!busy || !o) return;
+    tt_obj_lock(o);
+    if (__atomic_sub_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+}
 void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, bool sync_success = false)
 {
-    if (!p.is_nt) { tt_overlapped_complete(o, p.ov, status, n, sync_success); return; }
+    if (!p.is_nt) {
+        tt_overlapped_complete(o, p.ov, status, n, sync_success);
+        xusb_clear_busy(o, p.busy);
+        return;
+    }
     ULONG_PTR *io = (ULONG_PTR *)p.ov;   /* IO_STATUS_BLOCK { Status (pointer-sized), Information } */
     /* the port before the status says done, as tt_overlapped_complete: then io is the program's again (it may be an
      * OVERLAPPED whose next request binds the handle to a port) */
     tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
-    io[1] = n;
-    __atomic_store_n(&io[0], (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+    if (tt_poke(&io[1], n)) tt_poke<true>(&io[0], (ULONG_PTR)status);
     /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it */
     tt_ov_wake_if_needed(p.ov);
+    xusb_clear_busy(o, p.busy);
     if (p.nt.ev) { tt_event_set(p.nt.ev); tt_object_release(p.nt.ev); }
-    if (p.nt.apc && p.thread) {
+    if (p.nt.apc && p.thread && !__atomic_load_n(&p.thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
         nt_apc *a = (nt_apc *)malloc(sizeof *a);
-        if (a) { *a = { p.nt.apc, p.nt.apc_ctx, p.ov }; tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a); }
+        if (a) {
+            *a = { p.nt.apc, p.nt.apc_ctx, p.ov };
+            if (!tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a)) free(a);
+        }
     } else if (port) tt_iocp_post(port, key, p.nt.apc_ctx, status, n);
     if (p.thread) tt_object_release(p.thread);
 }
@@ -178,7 +193,9 @@ void *worker(void *)
         pthread_mutex_unlock(&xs.lock);
         std::vector<std::pair<bool, tt_joy_pad>> st(joys.size());
         for (size_t i = 0; i < joys.size(); i++) st[i].first = tt_joy_gamepad(joys[i], &st[i].second);
-        /* complete under xs.lock, so a handle being released (it takes xs.lock) is not completed after */
+        /* Collect ready completions under xs.lock (pinning h->obj), then complete outside xs.lock */
+        struct ReadyItem { tt_object *obj; tt_xusbh::pend p; DWORD status; DWORD n; uint8_t data[32]; };
+        std::vector<ReadyItem> ready;
         pthread_mutex_lock(&xs.lock);
         for (tt_xusbh *h : xs.handles) {
             size_t k = 0;
@@ -190,14 +207,26 @@ void *worker(void *)
                 tt_xusbh::pend p = h->pending[i];
                 /* (a system-event wait never succeeds: no 29-byte state into its 24-byte buffer, whatever wait_done says) */
                 if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT)) { i++; continue; }
+                if (!tt_object_try_ref(h->obj)) { i++; continue; }
                 h->pending.erase(h->pending.begin() + (long)i);
-                if (!ok) { complete(h->obj, p, ST_NOT_CONNECTED, 0); continue; }
-                DWORD n = fill_state(p.out, p.ver, s);
-                if (p.w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-                complete(h->obj, p, 0, n);
+                ReadyItem item = { h->obj, p, ok ? 0u : ST_NOT_CONNECTED, 0u, {} };
+                if (ok) {
+                    item.n = fill_state(item.data, p.ver, s);
+                    if (p.w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+                }
+                ready.push_back(item);
             }
         }
         pthread_mutex_unlock(&xs.lock);
+        for (const ReadyItem &item : ready) {
+            DWORD cst = item.status, cn = item.n;
+            if (!cst && cn > 0 && !tt_poke_copy(item.p.out, item.data, cn)) {
+                cst = 0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+                cn = 0;
+            }
+            complete(item.obj, item.p, cst, cn);
+            tt_object_release(item.obj);
+        }
     }
     return nullptr;
 }
@@ -383,12 +412,22 @@ pend:   /* xs.lock held */
     {
         OVL *o = (OVL *)ov;
         Wait w = code == IOCTL_XUSB_WAIT_FOR_INPUT ? W_INPUT : code == IOCTL_XUSB_WAIT_GUIDE_BUTTON ? W_GUIDE : W_EVENT;
-        tt_xusbh::pend p = { ov, out, out_len, w == W_EVENT ? (WORD)0x0103 : ver, w, tt_issuer(), nt != nullptr, {}, nullptr };
+        tt_xusbh::pend p = { ov, out, out_len, w == W_EVENT ? (WORD)0x0103 : ver, w, tt_issuer(), nt != nullptr, {}, nullptr, false };
         if (nt) {   /* its event is reset as the request pends; it keeps references to the event and the APC's thread */
             p.nt = *nt;
             if (p.nt.ev) { tt_event_reset(p.nt.ev); __atomic_add_fetch(&p.nt.ev->refs, 1, __ATOMIC_ACQ_REL); }
             if (p.nt.apc && tt_thread_has_teb() && (p.thread = tt_current()->handle_obj)) __atomic_add_fetch(&p.thread->refs, 1, __ATOMIC_ACQ_REL);
         } else tt_overlapped_start(ov);   /* its event is reset, as for any operation that pends */
+        {
+            void *hev = nullptr;
+            bool evless = !(__atomic_load_n(&h->obj->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) &&
+                          (nt ? !nt->ev : (!tt_is_nt_req(ov) && (!tt_peek_ptr(&o->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1))));
+            if (evless) {
+                __atomic_and_fetch(&h->obj->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&h->obj->nt_busy, 1u, __ATOMIC_ACQ_REL);
+                p.busy = true;
+            }
+        }
         o->InternalHigh = 0;
         __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         h->pending.push_back(p);
@@ -401,6 +440,7 @@ pend:   /* xs.lock held */
             if (!xs.worker) {
                 h->pending.pop_back();
                 pthread_mutex_unlock(&xs.lock);
+                xusb_clear_busy(h->obj, p.busy);
                 if (p.is_nt) {
                     if (p.nt.ev) tt_object_release(p.nt.ev);
                     if (p.thread) tt_object_release(p.thread);

@@ -1477,6 +1477,17 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
     return invoke_top_filter(ep, true);
 }
+void tt_seh_thread_exit(void)
+{
+    while (veh_calls.n > 0) {
+        veh_call_frame vf = veh_calls.items[--veh_calls.n];
+        veh_drop_ref(vf.head, vf.v, vf.id);
+    }
+    top_filter_frame = 0;
+    top_filter_fn = nullptr;
+    top_filter_depth = 0;
+    top_filter_unhandled = false;
+}
 static bool check_resource_write(const EXCEPTION_RECORD *rec)
 {
     return tt_check_resource_write(rec, tt_seh_safe_read);

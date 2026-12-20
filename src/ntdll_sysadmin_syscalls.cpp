@@ -1240,7 +1240,6 @@ bool is_curr_thr_pseudo(HANDLE h)  { return h == (HANDLE)(intptr_t)-2; }
 
 DWORD map_rw_access(DWORD a)
 {
-    if (!a) return 0x001F0003u;
     DWORD g = a & 0x001F0003u;
     if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ */
     if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE */
@@ -1498,6 +1497,10 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     }
     pthread_mutex_unlock(&g_cpu_part_mu);
     if (!found) return ST_OBJECT_PATH_NOT_FOUND;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    DWORD mapped = map_rw_access(access);
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
     o->u.custom.kind = KIND_CPU_PARTITION;
@@ -1505,7 +1508,7 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (!holder) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
-    HANDLE h = tt_handle_alloc_access(o, map_rw_access(access));
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
     return ST_OK;

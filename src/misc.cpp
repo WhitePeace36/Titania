@@ -2137,6 +2137,10 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     tt::Ref f = tt::handle(h, 0);
     if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov) {
+        if (!tt_mem_writable(ov, sizeof(ULONG_PTR) * 2 + 8 + sizeof(HANDLE))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_overlapped_start(ov);
+    }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.nsi) {

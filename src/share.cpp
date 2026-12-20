@@ -61,9 +61,9 @@ pthread_once_t lock_dir_once = PTHREAD_ONCE_INIT;
 void init_lock_dir(void)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt) {
+    if (rt && *rt && tt_safe_parent_dir(rt)) {
         snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
-        if ((mkdir(lock_dir, 0700) && errno != EEXIST) || access(lock_dir, W_OK | X_OK)) lock_dir[0] = 0;
+        if (!tt_private_dir(lock_dir)) lock_dir[0] = 0;
     }
     if (!lock_dir[0] && !tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir))
         snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");

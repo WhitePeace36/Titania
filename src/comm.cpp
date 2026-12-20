@@ -20,6 +20,7 @@
  * ErrorChar, EofChar) are kept and returned by GetCommState, as the Windows driver keeps them.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -99,7 +100,18 @@ struct comm_op {
     bool started = false;           /* serviced at the head of the queue once */
     uint64_t issuer;   /* tt_issuer() */
     bool finished = false; DWORD status = 0;
+    bool busy = false; /* event-less Win32 overlapped request counted in o->nt_busy */
 };
+pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<tt_comm *> g_comm_list;
+static inline void comm_clear_busy(tt_object *o, bool &busy)
+{
+    if (!busy) return;
+    busy = false;
+    tt_obj_lock(o);
+    if (__atomic_sub_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+}
 }
 
 struct tt_comm {
@@ -272,7 +284,11 @@ void complete_overlapped(tt_comm *c)
 {
     std::vector<comm_op *> v; v.swap(c->done_ovl);
     pthread_mutex_unlock(&c->m);
-    for (comm_op *op : v) { tt_overlapped_complete(c->obj, op->ov, op->status, op->done, false); delete op; }
+    for (comm_op *op : v) {
+        tt_overlapped_complete(c->obj, op->ov, op->status, op->done, false);
+        comm_clear_busy(c->obj, op->busy);
+        delete op;
+    }
     pthread_mutex_lock(&c->m);
 }
 
@@ -388,6 +404,14 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         if (fin) {   /* finished at once: completes through the OVERLAPPED like any other */
             for (size_t i = 0; i < c->done_ovl.size(); i++) if (c->done_ovl[i] == op) { c->done_ovl.erase(c->done_ovl.begin() + i); break; }
         } else {
+            void *hev = nullptr;
+            bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                          !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+            if (evless) {
+                __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+                op->busy = true;
+            }
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         }
@@ -398,7 +422,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         DWORD st = op->status, n = op->done;
         delete op;
         if (out) *out = n;
-        tt_overlapped_complete(o, ov, st, n, true);
+        if (st < 0xC0000000) tt_overlapped_complete(o, ov, st, n, true);
         if (st >= 0xC0000000) { tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
         return TRUE;
     }
@@ -409,7 +433,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     DWORD st = op->status, n = op->done;
     delete op;
     if (out) *out = n;
-    if (ov) tt_overlapped_complete(o, ov, st, n, true);
+    if (ov && st < 0xC0000000) tt_overlapped_complete(o, ov, st, n, true);
     if (st >= 0xC0000000) { if (out) *out = 0; tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
     return TRUE;
 }
@@ -465,6 +489,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);
     if (!c->th_started) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); }
     HANDLE h = tt_handle_alloc(o);
     if (!h) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
@@ -476,6 +501,11 @@ void tt_comm_release(tt_object *o)
 {
     tt_comm *c = o->u.file.comm;
     if (!c) return;
+    {
+        tt::ScopedLock lk(g_comm_list_lock);
+        for (size_t i = 0; i < g_comm_list.size(); i++)
+            if (g_comm_list[i] == c) { g_comm_list.erase(g_comm_list.begin() + (long)i); break; }
+    }
     if (c->th_started) {
         pthread_mutex_lock(&c->m); c->stop = true; pthread_cond_broadcast(&c->c); pthread_mutex_unlock(&c->m);
         wake_engine(c);
@@ -509,6 +539,29 @@ bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only)
     bool any = cancel_ops(c, ov, only, 7);
     complete_overlapped(c);
     pthread_mutex_unlock(&c->m);
+    return any;
+}
+bool tt_comm_cancel_sync(uint64_t serial)
+{
+    if (!serial) return false;
+    bool any = false;
+    tt::ScopedLock lk(g_comm_list_lock);
+    for (tt_comm *c : g_comm_list) {
+        pthread_mutex_lock(&c->m);
+        bool had_writes = !c->writes.empty();
+        for (auto *v : { &c->reads, &c->writes })
+            for (size_t i = 0; i < v->size();)
+                if (!(*v)[i]->ov && (*v)[i]->issuer == serial) {
+                    comm_op *op = (*v)[i]; v->erase(v->begin() + (long)i);
+                    finish(c, op, ST_CANCELLED); any = true;
+                } else i++;
+        if (c->wait && !c->wait->ov && c->wait->issuer == serial) {
+            comm_op *w = c->wait; c->wait = nullptr;
+            finish(c, w, ST_CANCELLED); any = true;
+        }
+        if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
+        pthread_mutex_unlock(&c->m);
+    }
     return any;
 }
 

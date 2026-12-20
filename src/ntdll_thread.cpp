@@ -400,12 +400,15 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     }
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
-    /* Win11 26100 NtOpenThread with DesiredAccess == 0: valid CID -> STATUS_ACCESS_DENIED, invalid CID -> STATUS_INVALID_CID. */
-    if (access == 0) {
+    /* Win11 26100 NtOpenThread access checks: valid CID -> STATUS_PRIVILEGE_NOT_HELD / STATUS_ACCESS_DENIED, invalid CID -> STATUS_INVALID_CID. */
+    bool bad_priv = (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */);
+    DWORD tr = tt_thread_rights(access);
+    bool bad_mask = (tr == TT_PROCESS_ACCESS_TRACKED && !(access & 0x01000000u)) || ((access & ~0xF31FFFFFu) != 0);
+    if (bad_priv || bad_mask) {
         HANDLE probe_h = ot(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, (DWORD)(ULONG_PTR)c.UniqueThread);
         if (probe_h) {
             tt_handle_close(probe_h);
-            return ST_ACCESS_DENIED;
+            return bad_priv ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
         }
         return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
     }

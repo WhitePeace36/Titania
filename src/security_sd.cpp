@@ -848,7 +848,7 @@ const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
         sem = { 0x20001, 0x20002, 0x120000, 0x1F0003 }, timer = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
         section = { 0x20005, 0x20002, 0x20008, 0xF001F }, process = { 0x20410, 0x20B2A, 0x121000, 0x1FFFFF },
         thread = { 0x20048, 0x20037, 0x121800, 0x1FFFFF }, job = { 0x20004, 0x2000B, 0x120000, 0x1F003F }, token = { 0x20008, 0x200E0, 0x20000, 0xF01FF },
-        generic = { 0x20000, 0x20000, 0x20000, 0x1F0000 };
+        keyed = { 0x20001, 0x20002, 0x20000, 0x1F0003 }, generic = { 0x20000, 0x20000, 0x20000, 0x1F0000 };
     if (!o) return &generic;
     switch (o->type) {
     case TT_OBJ_FILE: return &file_mapping;
@@ -861,7 +861,7 @@ const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
     case TT_OBJ_PROCESS: return &process;
     case TT_OBJ_THREAD: return &thread;
     case TT_OBJ_KEY: return &key_mapping;
-    case TT_OBJ_CUSTOM: return o->u.custom.kind == 'K' ? &token : o->u.custom.kind == 'J' ? &job : &generic;
+    case TT_OBJ_CUSTOM: return o->u.custom.kind == 'K' ? &token : o->u.custom.kind == 'J' ? &job : o->u.custom.kind == 0x4E544B45 ? &keyed : &generic;
     default: return &generic;
     }
 }

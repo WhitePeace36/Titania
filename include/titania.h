@@ -1417,12 +1417,16 @@ struct tt_shared_page {
     union { struct tt_event_state ev; struct tt_mutex_state mx; struct tt_sem_state sem; };
     uint32_t lock_pid;                        /* the lock owner's process (written right after it took the lock) */
     struct tt_timer_state tm;                 /* TT_OBJ_TIMER (after the others: their offsets stay those of TSB2) */
+    int64_t tm_period_ns;                     /* Timer2 exact 100ns period in ns */
+    uint32_t tm_is_ir_timer;                  /* non-zero: IRTimer / Timer2 object */
+    uint32_t tm_pad;
 };
 static_assert(sizeof(struct tt_event_state) == 2 && sizeof(struct tt_mutex_state) == 12 && sizeof(struct tt_sem_state) == 8 &&
               sizeof(struct tt_timer_state) == 32 && offsetof(struct tt_timer_state, due) == 8 && offsetof(struct tt_timer_state, fires) == 20 &&
               offsetof(struct tt_timer_state, due_ft) == 24 &&
               offsetof(struct tt_shared_page, ev) == 16 && offsetof(struct tt_shared_page, lock_pid) == 28 &&
-              offsetof(struct tt_shared_page, tm) == 32 && sizeof(struct tt_shared_page) == 64, "tt_shared_page: one layout on i386 and x86-64");
+              offsetof(struct tt_shared_page, tm) == 32 && offsetof(struct tt_shared_page, tm_period_ns) == 64 &&
+              offsetof(struct tt_shared_page, tm_is_ir_timer) == 72 && sizeof(struct tt_shared_page) == 80, "tt_shared_page: one layout on i386 and x86-64");
 /* group/slot: its relay registration; die_ms: test hook (shobj.cpp) */
 struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; int die_ms; };
 static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }
@@ -1886,6 +1890,7 @@ extern bool tt_elevated;
  * filtered token, restricted or lowered-integrity tokens and once a thread impersonates (security.cpp) */
 extern bool tt_sec_limited;
 static inline bool tt_access_limited(void) { return !tt_elevated || tt_sec_limited; }
+bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 /* registry calls of the program: every Reg* and Nt*Key export is checked (Titania's wrappers that act for the program,
  * SHSetValue, setupapi, msi's queries, are its calls too). Titania's own lookups that stand for the kernel and the
  * system's services (fonts, COM activation, time zones, the SCM, the msi service) opt out with a scoped tt_reg_system
@@ -2041,6 +2046,9 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
 void tt_overlapped_start(void *ov);
 /* wake GetOverlappedResult waiters sleeping on ov->Internal when the bucket has waiters */
 void tt_ov_wake_if_needed(void *ov);
+bool tt_flocks_cancel_sync(uint64_t serial);
+bool tt_comm_cancel_sync(uint64_t serial);
+void tt_seh_thread_exit(void);
 
 /* ---- unicode / paths ---- */
 char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */

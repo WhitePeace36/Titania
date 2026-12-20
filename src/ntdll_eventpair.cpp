@@ -120,6 +120,8 @@ static WINAPI NTSTATUS tt_NtCreateEventPair(HANDLE *out, DWORD access, const OA_
     std::u16string name_u16;
     ULONG oa_attrs = 0;
     if (NTSTATUS st = tt_obj_resolve_name(oa, name_u16, false, &oa_attrs)) return st;
+    void *sd = nullptr;
+    if (oa && tt_peek_ptr(&oa->SecurityDescriptor, &sd) && sd && !tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;
 
     DWORD rights = map_eventpair_access(access);
     tt::U8 u8(name_u16.empty() ? nullptr : (const WCHAR *)name_u16.c_str(), (int)name_u16.size());
@@ -139,6 +141,10 @@ static WINAPI NTSTATUS tt_NtCreateEventPair(HANDLE *out, DWORD access, const OA_
     o->u.custom.kind = EVENTPAIR_KIND;
     o->u.custom.data = ep;
     o->u.custom.destroy = eventpair_destroy;
+    if (sd) {
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), sd, FALSE };
+        tt_object_created(o, &sa_);
+    }
 
     if (name && name[0]) {
         o->name = cn ? cn : strdup(name);
@@ -183,7 +189,21 @@ static WINAPI NTSTATUS tt_NtOpenEventPair(HANDLE *out, DWORD access, const OA_ *
         tt_object_release(o);
         return ST_OBJECT_TYPE_MISMATCH;
     }
-    HANDLE h = tt_handle_alloc_access(o, map_eventpair_access(access));
+    DWORD mapped = map_eventpair_access(access);
+    DWORD req = mapped & ~0x00800000u;
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+        tt_object_release(o);
+        return ST_ACCESS_DENIED;
+    }
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~EVENT_PAIR_ALL_ACCESS_ & 0x00FFFFFFu));
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+        tt_object_release(o);
+        return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
+    }
+    if ((access & 0x02000000u) && granted_sd) mapped = granted_sd;
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);

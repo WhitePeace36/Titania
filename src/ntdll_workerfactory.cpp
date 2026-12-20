@@ -49,14 +49,14 @@ constexpr DWORD STANDARD_RIGHTS_EXECUTE_ = 0x00020000u;
 
 DWORD map_wf_access(DWORD access)
 {
-    DWORD r = access & 0x01FFFFFFu;
+    DWORD r = access & WF_ALL_ACCESS;
     if (access & 0x10000000u /* GENERIC_ALL */)     r |= WF_ALL_ACCESS;
     if (access & 0x80000000u /* GENERIC_READ */)    r |= STANDARD_RIGHTS_READ_ | WF_QUERY_INFORMATION;
     if (access & 0x40000000u /* GENERIC_WRITE */)   r |= STANDARD_RIGHTS_WRITE_ | WF_RELEASE_WORKER | WF_WAIT |
                                                          WF_SET_INFORMATION | WF_READY_WORKER | WF_SHUTDOWN;
     if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= STANDARD_RIGHTS_EXECUTE_;
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= WF_ALL_ACCESS;
-    return r ? r : 0x80000000u; /* tracked zero-rights handle */
+    return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 bool is_pseudo_handle(HANDLE h)

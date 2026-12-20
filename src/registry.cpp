@@ -23,6 +23,7 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "util/crc32.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
@@ -355,12 +356,15 @@ void fire(size_t i, NTSTATUS st = NOTIFY_ENUM_DIR)
 {
     Watch w = watches[i];
     watches.erase(watches.begin() + (long)i);
-    if (w.done.io) { ULONG_PTR iosb[2] = { (ULONG_PTR)(uint32_t)st, 0 }; copy_user(w.done.io, iosb, sizeof iosb); }
+    if (w.done.io && tt_mem_writable(w.done.io, 2 * sizeof(ULONG_PTR))) {
+        tt_ov_store(w.done.io, (DWORD)st, 0);
+        tt_ov_wake_if_needed(w.done.io);
+    }
     if (w.event) { tt_event_set(w.event); tt_object_release(w.event); }
-    if (w.done.apc && w.thread)
+    if (w.done.apc && w.thread && !__atomic_load_n(&w.thread->finished, __ATOMIC_ACQUIRE))
         if (KeyApc *a = (KeyApc *)malloc(sizeof *a)) {
             *a = { (void (WINAPI *)(void *, void *, ULONG))w.done.apc, w.done.ctx, w.done.io };
-            tt_queue_apc(w.thread, key_apc, (ULONG_PTR)a);
+            if (!tt_queue_apc(w.thread, key_apc, (ULONG_PTR)a)) free(a);
         }
 }
 void notify(Key *k, DWORD what)
@@ -5257,7 +5261,12 @@ LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, 
 LONG tt_reg_open_top(DWORD sam, HANDLE *out)
 {
     TT_REG_CALL;
-    if ((tt_key_map(sam) & ~0x02020019u /* MAXIMUM_ALLOWED, KEY_READ */)) return ERROR_ACCESS_DENIED;
+    if ((sam & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    DWORD mapped = tt_key_map(sam);
+    if ((!mapped && !(sam & 0x02000000u /* MAXIMUM_ALLOWED */)) || (mapped & ~0x02020019u /* MAXIMUM_ALLOWED, KEY_READ */) ||
+        (sam & 0x0C800000u))
+        return ERROR_ACCESS_DENIED;
     RegLock l;
     refresh_all();
     if (top_key.children.empty()) make_top();

@@ -63,6 +63,7 @@ struct op {
     char *buf = nullptr; uint64_t off = 0; DWORD got = 0;
     uint64_t issuer = tt_issuer();   /* CancelIo matches it (review 100 F3: the bare pointer matched a recycled thread) */
     uint64_t id = 0;                 /* monotonic 64-bit user_data id: eliminates raw-pointer ABA on cancel */
+    bool busy = false;               /* event-less Win32 overlapped request counted in o->nt_busy */
 };
 struct ring {
     int fd = -1;
@@ -241,18 +242,31 @@ WINAPI void apc_thunk(ULONG_PTR p)
     fn(err, bytes, ov);
 }
 
+void clear_busy(op *x)
+{
+    if (!x->busy) return;
+    x->busy = false;
+    tt_obj_lock(x->o);
+    if (__atomic_sub_fetch(&x->o->nt_busy, 1u, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(x->o);
+    tt_obj_unlock(x->o);
+}
+
 void finish(op *x, DWORD status, DWORD bytes)
 {
     if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
         tt_ov_store(x->ov, status, bytes);
         tt_ov_wake_if_needed(x->ov);
+        clear_busy(x);
         /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
         if (__atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE)) return;
         apc_data *a = (apc_data *)malloc(sizeof *a);
         if (!a) return;   /* (the OVERLAPPED has the result) */
         a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
         tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
-    } else tt_overlapped_complete(x->o, x->ov, status, bytes, false);
+    } else {
+        tt_overlapped_complete(x->o, x->ov, status, bytes, false);
+        clear_busy(x);
+    }
 }
 }
 
@@ -453,6 +467,16 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    {
+        void *hev = nullptr;
+        bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
+                      !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
+        if (evless) {
+            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
+            x->busy = true;
+        }
+    }
     submit_res sr;
     {
         tt::ScopedLock l(lock);
@@ -475,6 +499,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             TT_TRACE("uring: rw submit failed fd=%d write=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, (int)write);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
+        clear_busy(x);
         tt_object_release(o); delete x;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;

@@ -2341,6 +2341,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
+    tt_seh_thread_exit();   /* drain VEH call refs & top-level filter guard if ExitThread ran inside a VEH/filter */
     if (t->exit_jmp) {
         if (struct tt_fiber_park *park = tt_fiber_thread_exiting_off_stack(t, (uintptr_t)__builtin_frame_address(0)))
             tt_thread_exit_off_stack(t, code, park);

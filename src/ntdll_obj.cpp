@@ -1578,7 +1578,10 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     int dir = DIR_ROOT;
     bool reopen_root = false;
     if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr, nullptr, &reopen_root)) return st;
-    if (!access) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    ACCESS_MASK mapped = map_dir_access(access);
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F000Fu)) return ST_ACCESS_DENIED;
     if (dir >= 100) {
         tt::ScopedLock l(dyn_ns_lock);
         bool found = false;
@@ -1744,7 +1747,10 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
     std::u16string target;
     int dyn_link_id = -1;
     if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target, &dyn_link_id)) return st;
-    if (!access) return ST_ACCESS_DENIED;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061;
+    ACCESS_MASK mapped = map_symlink_access(access);
+    if ((mapped == 0x00800000u && !(access & 0x01000000u)) || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
     if (dyn_link_id >= 100) {
         tt::ScopedLock l(dyn_ns_lock);
         bool found = false;
@@ -2542,6 +2548,10 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete k; free(cn); return ST_NO_MEMORY; }
     o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
+    if (oa && oa_copy.SecurityDescriptor) {
+        struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SecurityDescriptor, FALSE };
+        tt_object_created(o, &sa_);
+    }
     DWORD rights = keyed_rights(access);
     if (name) {
         o->name = cn ? cn : strdup(name);
@@ -2581,8 +2591,18 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     free(cn);
     if (!o) return ST_OBJECT_NAME_NOT_FOUND;
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND) { tt_object_release(o); return ST_OBJECT_TYPE_MISMATCH; }
-    if (!access) { tt_object_release(o); return ST_ACCESS_DENIED; }
-    HANDLE h = tt_handle_alloc_access(o, keyed_rights(access));
+    ACCESS_MASK mapped = keyed_rights(access);
+    DWORD req = mapped & ~0x00800000u;
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(o); return ST_ACCESS_DENIED; }
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    DWORD check_mask = (access & 0x02000000u) ? access : (req | (access & 0x0DE00000u) | (access & ~0x001F0003u & 0x00FFFFFFu));
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+        tt_object_release(o);
+        return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
+    }
+    if ((access & 0x02000000u) && granted_sd) mapped = granted_sd;
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);

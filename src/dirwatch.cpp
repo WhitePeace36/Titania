@@ -16,6 +16,7 @@
  *  - The watcher thread is native (no TEB): it only signals objects (tt_event_set), ports and APC queues.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -191,6 +192,7 @@ struct dw_completion {
     bool has = false;
     bool owner_ref = false;
     bool signal_owner = false;
+    bool sync_success = false;
     tt_object *owner = nullptr;
     OVERLAPPED_ *ov = nullptr;
     dw_cb cb = nullptr;
@@ -204,7 +206,7 @@ struct dw_completion {
     uint32_t nt_gen = 0;
 };
 static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS status, DWORD bytes,
-                                       bool owner_pinned, bool signal_owner);
+                                       bool owner_pinned, bool signal_owner, bool sync_success = false);
 
 /* the queued records into pending request buffer(s) (dw_lock held) */
 static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bool take_owner_ref)
@@ -214,8 +216,9 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         /* If completing an overlapped or event-less NT request on the watcher thread, pin owner before
          * dropping dw_lock. If owner's refcount already reached 0, tt_dirwatch_destroy is about to cancel. */
         bool want_sig = (r.nt_iosb && !r.nt_event && w->owner != nullptr);
+        bool want_port = (r.nt_iosb && !r.nt_apc && r.nt_apc_ctx && w->owner != nullptr);
         bool pinned = false;
-        if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig)) {
+        if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig || want_port)) {
             if (!tt_object_try_ref(w->owner)) return;
             pinned = true;
         }
@@ -223,7 +226,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             w->queue.clear(); w->queued_bytes = 0; w->overflow = false;
             dw_req done_req = r;
             w->reqs.erase(w->reqs.begin());
-            dw_completion c = finish_req_locked(w->owner, done_req, ST_DELETE_PENDING, 0, pinned, want_sig);
+            dw_completion c = finish_req_locked(w->owner, done_req, ST_DELETE_PENDING, 0, pinned, want_sig, false);
             if (c.has) comps->push_back(c);
             continue;
         }
@@ -258,7 +261,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         w->overflow = false;
         dw_req done_req = r;
         w->reqs.erase(w->reqs.begin());
-        dw_completion c = finish_req_locked(w->owner, done_req, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, pinned, want_sig);
+        dw_completion c = finish_req_locked(w->owner, done_req, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, pinned, want_sig, !take_owner_ref);
         if (c.has) comps->push_back(c);
     }
 }
@@ -276,7 +279,7 @@ static WINAPI void nt_io_apc_tramp(ULONG_PTR p)
 
 /* detach one request under dw_lock; async completions run outside dw_lock via complete_unlocked */
 static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS status, DWORD bytes,
-                                       bool owner_pinned, bool signal_owner)
+                                       bool owner_pinned, bool signal_owner, bool sync_success)
 {
     dw_completion comp;
     if (r.sync_done) {
@@ -291,6 +294,7 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
         comp.owner = owner;
         comp.owner_ref = owner_pinned;
         comp.signal_owner = signal_owner;
+        comp.sync_success = sync_success;
         comp.nt_iosb = r.nt_iosb;
         comp.nt_event = r.nt_event;
         comp.nt_apc = r.nt_apc;
@@ -319,10 +323,11 @@ static void complete_unlocked(const dw_completion &c)
     if (!c.has) return;
     if (c.nt_iosb) {
         struct NT_IOSB_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+        tt_object *port = !c.nt_apc && c.nt_apc_ctx && c.owner && !(c.sync_success && (c.owner->port_flags & 1)) ? c.owner->port : nullptr;
+        ULONG_PTR port_key = port ? c.owner->port_key : 0;
         if (tt_mem_writable(c.nt_iosb, sizeof(NT_IOSB_))) {
-            NT_IOSB_ *io = (NT_IOSB_ *)c.nt_iosb;
-            io->Information = c.bytes;
-            __atomic_store_n(&io->Status, c.status, __ATOMIC_RELEASE);
+            tt_ov_store(c.nt_iosb, (DWORD)c.status, c.bytes);
+            tt_ov_wake_if_needed(c.nt_iosb);
         }
         if (c.nt_event) {
             tt_event_set(c.nt_event);
@@ -341,6 +346,8 @@ static void complete_unlocked(const dw_completion &c)
                 *a = { (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb };
                 if (!tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a)) free(a);
             }
+        } else if (port) {
+            tt_iocp_post(port, port_key, c.nt_apc_ctx, (DWORD)c.status, c.bytes);
         }
     } else if (c.cb && c.thread) {
         if (c.ov && tt_mem_writable(c.ov, sizeof(OVERLAPPED_))) {
@@ -745,7 +752,8 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 
-    bool async = o->u.file.overlapped || event != nullptr || apc != nullptr;
+    if (apc && o->port) return (NTSTATUS)0xC000000D;
+    bool async = o->u.file.overlapped;
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     std::vector<dw_completion> comps;
     tt_dirwatch *discard = nullptr;
@@ -771,6 +779,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.issuer = tt_issuer();
     if (!async) {
+        if (ev_ref) tt_event_reset(ev_ref.get());
         r.sync_done = &done; r.sync_bytes = &sbytes; r.sync_status = &sstatus;
     } else {
         /* Windows resets FileObject->Event on every async NT I/O start; it is only re-signaled on
@@ -782,6 +791,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         tt_obj_unlock(o.get());
         if (ev_ref) tt_event_reset(ev_ref.get());
         r.nt_iosb = iosb;   /* written when the request completes: a pending one leaves the IO_STATUS_BLOCK alone */
+        r.nt_apc_ctx = apc_ctx;   /* IOCP completion key when !apc && o->port */
         if (ev_ref) {
             __atomic_add_fetch(&ev_ref->refs, 1, __ATOMIC_ACQ_REL);
             r.nt_event = ev_ref.get();
@@ -789,7 +799,6 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         tt_object *th = tt_current()->handle_obj;
         if (apc && th) {
             r.nt_apc = apc;
-            r.nt_apc_ctx = apc_ctx;
             r.thread = th;
             __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL);
         }
@@ -806,8 +815,15 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     }
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))
         syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    NT_IOSB_ out_io = { { sstatus }, sbytes };
-    if (tt_mem_writable(iosb, sizeof out_io)) memcpy(iosb, &out_io, sizeof out_io);
+    if (tt_mem_writable(iosb, sizeof(NT_IOSB_))) {
+        tt_ov_store(iosb, (DWORD)sstatus, sbytes);
+        tt_ov_wake_if_needed(iosb);
+    }
+    if (ev_ref && ((ULONG)sstatus >> 30) != 3) tt_event_set(ev_ref.get());
+    if (apc && !o->port && ((ULONG)sstatus >> 30) != 3) {
+        extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
+        tt_nt_queue_apc(tt_current(), apc, apc_ctx, iosb);
+    }
     return sstatus;
 }
 

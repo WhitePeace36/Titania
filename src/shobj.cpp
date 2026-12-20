@@ -48,7 +48,7 @@ namespace {
 /* the page layout's version: "TSBJ" held a pthread mutex (another layout per architecture), "TSB2" a futex word.
  * A runtime that finds another version opens nothing (ERROR_INVALID_HANDLE, an inherited handle is dropped),
  * never another layout's words. */
-constexpr uint32_t PAGE_MAGIC = 0x34425354;   /* "TSB4": TSB3 + the timer's absolute due time (TSB3: TSB2 + the timer state; an older build does not wrap these pages) */
+constexpr uint32_t PAGE_MAGIC = 0x35425354;   /* "TSB5": TSB4 + Timer2 is_ir_timer & period_ns */
 constexpr size_t PAGE_SIZE_ = 4096;
 static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
 
@@ -206,7 +206,11 @@ void init_page(tt_shared_page *p, int type, const tt_object *init)
         if (type == TT_OBJ_EVENT) p->ev = init->u.event;
         else if (type == TT_OBJ_MUTEX) p->mx = init->u.mutex;
         else if (type == TT_OBJ_SEMAPHORE) p->sem = init->u.sem;
-        else if (type == TT_OBJ_TIMER) p->tm = init->u.timer.st;
+        else if (type == TT_OBJ_TIMER) {
+            p->tm = init->u.timer.st;
+            p->tm_period_ns = init->u.timer.period_ns;
+            p->tm_is_ir_timer = init->u.timer.is_ir_timer ? 1u : 0u;
+        }
     }
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
 }
@@ -222,7 +226,11 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
     if (!o) return NULL;   /* out of memory: fd and p stay the caller's */
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
     reg_add(o, o->sh);
-    if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* armed: due here too */
+    if (o->type == TT_OBJ_TIMER) {
+        o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
+        o->u.timer.period_ns = p->tm_period_ns;
+        tt_timer_sync(o);   /* armed: due here too */
+    }
     return o;
 }
 
@@ -233,9 +241,9 @@ std::string ns_dir(void)
     uint64_t h = 1469598103934665603ull;
     for (const char *c = tt_prefix ? tt_prefix : ""; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
-    if (rt && *rt) {
+    if (rt && *rt && tt_safe_parent_dir(rt)) {
         std::string d = std::string(rt) + "/" + b;
-        if ((!mkdir(d.c_str(), 0700) || errno == EEXIST) && !access(d.c_str(), W_OK | X_OK)) return d;
+        if (tt_private_dir(d.c_str())) return d;
     }
     char t[PATH_MAX];
     return tt_tmp_private_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);

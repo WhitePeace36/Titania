@@ -99,10 +99,11 @@ struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *iosb; };
 static WINAPI void nt_apc_thunk(ULONG_PTR p) { nt_apc a = *(nt_apc *)p; free((void *)p); a.fn(a.ctx, a.iosb, 0); }
 void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
 {
+    if (!t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
     nt_apc *a = (nt_apc *)malloc(sizeof *a);
     if (!a) return;
     *a = { (void (WINAPI *)(void *, void *, ULONG))fn, ctx, iosb };
-    tt_queue_apc(t, nt_apc_thunk, (ULONG_PTR)a);
+    if (!tt_queue_apc(t, nt_apc_thunk, (ULONG_PTR)a)) free(a);
 }
 
 static __attribute__((noinline, cold)) void trace_nt_io_done(const void *iosb, const void *ctx, DWORD status, ULONG_PTR bytes, const void *ev, const void *port)

@@ -203,8 +203,7 @@ void record(const Inst *in)
     std::string f = state_dir("run") + "/" + in->guid;
     std::string d = "path=" + in->path + "\npid=" + std::to_string(in->pid) + "\nstart=" + std::to_string((long long)in->start) +
                     "\naction=" + (in->action < 32 ? std::to_string(in->action + 1) : "") + "\n";
-    std::string tmp = f + ".tt";
-    if (FILE *o = fopen(tmp.c_str(), "we")) { fwrite(d.data(), 1, d.size(), o); fclose(o); rename(tmp.c_str(), f.c_str()); }
+    tt_write_file_atomic(f.c_str(), d.data(), d.size(), 0600, false);
 }
 std::string expand(const std::string &s)
 {
@@ -577,19 +576,7 @@ bool first_in(const std::string &path, const std::string &id)
         close(fd);
     }
     if (n > 0 && std::string(b, (size_t)n) == id) return false;
-    std::string tmp = path + ".tt";
-    fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < id.size()) {
-        ssize_t w = write(fd, id.data() + off, id.size() - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    bool ok = off == id.size();
-    close(fd);
-    return ok && !rename(tmp.c_str(), path.c_str());
+    return tt_write_file_atomic(path.c_str(), id.data(), id.size(), 0600, false);
 }
 bool first_since(const char *name, const std::string &id) { return first_in(state_dir(nullptr) + "/" + name, id); }
 bool first_logon(void)
