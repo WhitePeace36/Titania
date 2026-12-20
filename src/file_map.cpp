@@ -357,7 +357,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
             }
         }
         DWORD eff = from_cfm ? prot_to_section_access(ex->u.mapping.prot)
-                             : (((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | TT_ACCESS_TRACKED_) : (access | (raw_access & 0x01000000u)));
+                             : (((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_) : (access | (raw_access & 0x01000000u)));
         HANDLE h = alloc_handle_sa_access(ex, sa, eff);   /* (takes the reference) */
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         else { tt_object_release(ex); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
@@ -377,7 +377,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
                 tt_object_release(o); tt_set_last_error(se); return NULL;
             }
         }
-        if (!from_cfm && (raw_access & 0x02000000u) && granted_sd) eff = granted_sd | TT_ACCESS_TRACKED_;
+        if (!from_cfm && (raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }
     HANDLE h = alloc_handle_sa_access(o, sa, eff);
     if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
@@ -387,6 +387,10 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
 static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access, bool from_cfm = false, DWORD raw_access = 0)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    if (((access | raw_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return NULL;
+    }
     if (!file) file = INVALID_HANDLE_VALUE;   /* Win32 CreateFileMapping(NULL, ...) == pagefile section (NtCreateSection FileHandle=NULL) */
     /* the protection one of the six a section takes, the SEC_ flags in the combinations Windows takes (Wine's
      * kernel32 tables): bug: any value was taken, PAGE_NOACCESS/PAGE_EXECUTE and SEC_FILE, SEC_RESERVE|SEC_COMMIT
@@ -561,7 +565,7 @@ static HANDLE open_section_u8(DWORD raw_access, bool inherit, LPCSTR name)
         tt_set_last_error(se);
         return NULL;
     }
-    DWORD tracked = ((raw_access & 0x02000000u) && granted_sd ? granted_sd : (tt_section_access(raw_access) | (raw_access & 0x01000000u))) | TT_ACCESS_TRACKED_;
+    DWORD tracked = ((raw_access & 0x02000000u) && granted_sd ? (granted_sd | (raw_access & 0x01000000u)) : (tt_section_access(raw_access) | (raw_access & 0x01000000u))) | TT_ACCESS_TRACKED_;
     HANDLE h = tt_handle_alloc_access(o, tracked);   /* (takes the reference; no access=0 publish window) */
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (inherit) tt_handle_set_flags(h, 1, 1);

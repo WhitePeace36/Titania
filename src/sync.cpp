@@ -9,6 +9,7 @@
  * on Windows.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
 #include <stddef.h>
@@ -845,8 +846,18 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         o = tt_handle_get(src, 0);
         if (!o) {
-            if ((uintptr_t)src - 0x4E00u < 64u)
-                return tt_user_object_dup_handle(src, tpid == me, tpid != 0, dst, access, inherit, opts);
+            if ((uintptr_t)src - 0x4E00u < 64u) {
+                bool has_teb = tt_thread_has_teb();
+                NTSTATUS prev_nt = has_teb ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0;
+                if (has_teb) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = 0;
+                bool uok = tt_user_object_dup_handle(src, tpid == me, tpid != 0, dst, access, inherit, opts);
+                if (has_teb) {
+                    if (!uok && TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) == (NTSTATUS)0xC0000235)
+                        tt_dup_not_closable = true;
+                    if (uok) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = prev_nt;
+                }
+                return uok;
+            }
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return false;
         }   /* (nothing to close) */
@@ -859,6 +870,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
+            if (err == 0xC0000235u) { tt_dup_not_closable = true; err = ERROR_INVALID_HANDLE; }
             tt_set_last_error(err);
             return false;
         }
@@ -867,6 +879,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         o = tt_hbroker_get(spid, (uint32_t)(uintptr_t)src, close_src, &granted, &err, &src_flags);
         if (!o) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
+            if (err == 0xC0000235u) { tt_dup_not_closable = true; err = ERROR_INVALID_HANDLE; }
             tt_set_last_error(err);
             return false;
         }
@@ -2884,6 +2897,11 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
 {
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
+    if ((raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_object_release(o);
+        tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
+        return NULL;
+    }
     if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return sync_handle(o, flags, tracked_access | (raw_access & 0x01000000u)); }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa);
@@ -2907,7 +2925,7 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
                 return NULL;
             }
         }
-        DWORD eff = ((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | TT_ACCESS_TRACKED_) : (tracked_access | (raw_access & 0x01000000u));
+        DWORD eff = ((raw_access & 0x02000000u) && granted_sd) ? (granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_) : (tracked_access | (raw_access & 0x01000000u));
         HANDLE h = sync_handle(ex, flags, eff, true);
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         return h;
@@ -2932,7 +2950,7 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
                 return NULL;
             }
         }
-        if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | TT_ACCESS_TRACKED_;
+        if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
     }
     HANDLE h = sync_handle(sh, flags, eff);
     if (h) tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
@@ -4547,15 +4565,25 @@ extern "C" void tt_fast_peb_lock_relocate(void *dst)
     if (tt_peb) *(void **)(tt_peb + PEB_FastPebLock) = nc;
     if (old && old != &g_fast_peb_lock_fallback) munmap(old, 0x1000);
 }
-static WINAPI __attribute__((noinline, cold)) CRITICAL_SECTION *fast_peb_lock_init_ms(void) { return fast_peb_lock(); }
+static WINAPI __attribute__((noinline, cold)) CRITICAL_SECTION *live_peb_lock_slow_ms(uint8_t *peb)
+{
+    void *p = NULL;
+    NTSTATUS pst = 0;
+    if (peb && tt_peek_ptr(peb + PEB_FastPebLock, &p) && p && tt_probe_write_range(p, sizeof(CRITICAL_SECTION), &pst))
+        return (CRITICAL_SECTION *)p;
+    CRITICAL_SECTION *fb = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
+    return fb ? fb : fast_peb_lock();
+}
 static inline __attribute__((always_inline)) CRITICAL_SECTION *live_peb_lock_ms(void)
 {
     uint8_t *teb = tt_teb();
     uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
-    CRITICAL_SECTION *p = peb ? *(CRITICAL_SECTION *volatile *)(peb + PEB_FastPebLock) : NULL;
-    if (__builtin_expect(!p, 0)) p = __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!p, 0)) p = fast_peb_lock_init_ms();
-    return p;
+    if (__builtin_expect(peb == tt_peb && peb != NULL, 1)) {
+        CRITICAL_SECTION *p = *(CRITICAL_SECTION *volatile *)(peb + PEB_FastPebLock);
+        if (__builtin_expect(p != NULL && p == __atomic_load_n(&g_fast_peb_lock_ptr, __ATOMIC_ACQUIRE), 1))
+            return p;
+    }
+    return live_peb_lock_slow_ms(peb);
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) void tt_fast_peb_lock_acquire_ms(void)
 {
@@ -5510,16 +5538,23 @@ static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline uint8_t *tls_live_peb(void)
 {
     uint8_t *teb = tt_teb();
-    return teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+    if (!teb) return tt_peb;
+    void *p = NULL;
+    return tt_peek_ptr(teb + TEB_Peb, &p) ? (uint8_t *)p : NULL;
 }
 static ULONG *tls_bitmap_words(uint8_t *peb, bool expansion, DWORD *bits_out)
 {
     if (!peb) return NULL;
-    tt_peb_bitmap *bm = *(tt_peb_bitmap *volatile *)(peb + (expansion ? PEB_TlsExpansionBitmap : PEB_TlsBitmap));
+    void *bm_ptr = NULL;
+    if (!tt_peek_ptr(peb + (expansion ? PEB_TlsExpansionBitmap : PEB_TlsBitmap), &bm_ptr)) return NULL;
     DWORD max_bits = expansion ? TLS_EXPANSION_SLOTS : TLS_MINIMUM_AVAILABLE;
-    if (bm && bm->buf && bm->bits) {
-        if (bits_out) *bits_out = bm->bits < max_bits ? bm->bits : max_bits;
-        return (ULONG *)bm->buf;
+    if (bm_ptr) {
+        tt_peb_bitmap bm{};
+        if (!tt_poke_copy(&bm, bm_ptr, sizeof bm)) return NULL;
+        if (bm.buf && bm.bits) {
+            if (bits_out) *bits_out = bm.bits < max_bits ? bm.bits : max_bits;
+            return (ULONG *)bm.buf;
+        }
     }
     if (bits_out) *bits_out = max_bits;
     return (ULONG *)(peb + (expansion ? PEB_TlsExpansionBitmapBits : PEB_TlsBitmapBits));
@@ -5532,7 +5567,9 @@ static bool tls_bit_get(DWORD i)
     DWORD idx = exp ? i - TLS_MINIMUM_AVAILABLE : i, cap = 0;
     ULONG *w = tls_bitmap_words(peb, exp, &cap);
     if (!w || idx >= cap) return true;
-    return (w[idx / 32] & (1u << (idx % 32))) != 0;
+    ULONG word = 0;
+    if (!tt_poke_copy(&word, &w[idx / 32], sizeof word)) return true;
+    return (word & (1u << (idx % 32))) != 0;
 }
 static void tls_bit_set_peb(uint8_t *peb, DWORD i, bool set)
 {
@@ -5542,7 +5579,10 @@ static void tls_bit_set_peb(uint8_t *peb, DWORD i, bool set)
     DWORD idx = exp ? i - TLS_MINIMUM_AVAILABLE : i, cap = 0;
     ULONG *w = tls_bitmap_words(peb, exp, &cap);
     if (!w || idx >= cap) return;
-    if (set) w[idx / 32] |= 1u << (idx % 32); else w[idx / 32] &= ~(1u << (idx % 32));
+    ULONG word = 0;
+    if (!tt_poke_copy(&word, &w[idx / 32], sizeof word)) return;
+    if (set) word |= 1u << (idx % 32); else word &= ~(1u << (idx % 32));
+    tt_poke_copy(&w[idx / 32], &word, sizeof word);
 }
 static void tls_bit_set(DWORD i, bool set) { tls_bit_set_peb(tls_live_peb(), i, set); }
 /* ntdll!_errno lives in TLS slot 16 on Windows; slot 0 is reserved on WinXP SP2+ / Win11 */
@@ -5568,10 +5608,15 @@ static WINAPI DWORD tt_TlsAlloc(void)
             /* new slots start out zero in every thread */
             pthread_mutex_lock(&tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (i < TLS_MINIMUM_AVAILABLE) ((void **)(t->teb + TEB_TlsSlots))[i] = NULL;
-                else {
-                    void **exp = *(void ***)(t->teb + TEB_TlsExpansionSlots);
-                    if (exp) exp[i - TLS_MINIMUM_AVAILABLE] = NULL;
+                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                if (!teb) continue;
+                void *zero = NULL;
+                if (i < TLS_MINIMUM_AVAILABLE) {
+                    tt_poke_copy((void **)(teb + TEB_TlsSlots) + i, &zero, sizeof zero);
+                } else {
+                    void *exp = NULL;
+                    if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
+                        tt_poke_copy((void **)exp + (i - TLS_MINIMUM_AVAILABLE), &zero, sizeof zero);
                 }
             }
             pthread_mutex_unlock(&tt_threads_lock);
@@ -5971,21 +6016,6 @@ void tt_fls_thread_callbacks(tt_thread *t)
 void tt_fls_thread_free(tt_thread *t)
 {
     (void)t;
-    if (TEB_FLS_DATA_ *d = fls_cur_get()) {
-        fls_cur_set(NULL);
-        tt_RtlProcessFlsData(d, 2);
-    }
-}
-
-void tt_fls_thread_exit(tt_thread *t)
-{
-    (void)t;
-    for (int pass = 0; pass < 4; pass++) {
-        TEB_FLS_DATA_ *d = fls_cur_get();
-        if (!d) return;
-        fls_cur_set(NULL);
-        tt_RtlProcessFlsData(d, 3);
-    }
     if (TEB_FLS_DATA_ *d = fls_cur_get()) {
         fls_cur_set(NULL);
         tt_RtlProcessFlsData(d, 2);

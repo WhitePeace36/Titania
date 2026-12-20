@@ -2111,6 +2111,8 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
         }
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name, true)) return rst;
     }
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = iocp_norm_name(name_u16, ci);
@@ -2135,7 +2137,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             DWORD granted_sd = 0;
             if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
                 return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
-            DWORD tracked = ((access & 0x02000000u) && granted_sd ? granted_sd : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
+            DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
             HANDLE h = tt_handle_alloc_access(existing.get(), tracked);
             if (!h) return (LONG)0xC0000017;
             existing.release();
@@ -2144,9 +2146,12 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
+        std::vector<BYTE> init_sd;
         if (sa.sd) {
             if (DWORD se = tt_sa_check(&sa))
                 return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+            extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+            tt_sa_build_sd_for_type(TT_OBJ_IOCP, 0, &sa, &init_sd);
         }
         HANDLE h = NULL;
         {
@@ -2161,7 +2166,10 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             o->u.iocp.port = new (std::nothrow) port();
             if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
             ((port *)o->u.iocp.port)->obj = o;
-            if (sa.sd) tt_object_created(o, &sa);
+            if (!init_sd.empty()) {
+                extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+                tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
+            }
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
             h = tt_handle_alloc_access(o, map_iocp_access(access) | (access & 0x01000000u));
             if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
@@ -2518,12 +2526,13 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
         }
         if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
     }
-    DWORD tracked = tt_wcp_rights(access);
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (LONG)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    DWORD tracked = tt_wcp_rights(access) | (access & 0x01000000u);
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = iocp_norm_name(name_u16, ci);
-        HANDLE h = NULL;
-        LONG st = 0;
+        tt::Ref existing;
         {
             tt::ScopedLock l(wcp_name_lock);
             auto &v = named_wcps();
@@ -2533,29 +2542,65 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
                     if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
                         return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
                     if (!tt_object_try_ref(e.obj)) continue;
-                    h = tt_handle_alloc_access(e.obj, tracked);
-                    if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
-                    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-                    st = (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
+                    existing = tt::Ref(e.obj);
                     break;
                 }
             }
-            if (!h) {
-                tt_object *o = tt_wcp_object_new();
-                if (!o) return (LONG)0xC0000017;
-                tt_wcp_set_last_close_cb(o, wcp_unregister_named_if_last);
-                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
-                h = tt_handle_alloc_access(o, tracked);
-                if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
-                v.push_back({ std::move(name_u16), o });
-                if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+        }
+        if (existing) {
+            if (!access) return (LONG)0xC0000022; /* STATUS_ACCESS_DENIED */
+            extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+            DWORD granted_sd = 0;
+            if (DWORD se = tt_object_access_check(existing.get(), access, false, &granted_sd))
+                return se == 1314 ? (LONG)0xC0000061 : (LONG)0xC0000022;
+            DWORD eff = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : tracked) | 0x00800000u;
+            HANDLE h = tt_handle_alloc_access(existing.get(), eff);
+            if (!h) return (LONG)0xC0000017;
+            existing.release();
+            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return (LONG)0xC0000005; }
+            return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
+        }
+        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };
+        std::vector<BYTE> init_sd;
+        if (sa.sd) {
+            if (DWORD se = tt_sa_check(&sa))
+                return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+            extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+            tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_WCP_KIND, &sa, &init_sd);
+        }
+        HANDLE h = NULL;
+        {
+            tt::ScopedLock l(wcp_name_lock);
+            auto &v = named_wcps();
+            for (const auto &e : v) {
+                if (iocp_norm_name(e.name, ci) == key && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0)
+                    return (LONG)0xC0000035;
             }
+            tt_object *o = tt_wcp_object_new();
+            if (!o) return (LONG)0xC0000017;
+            if (!init_sd.empty()) {
+                extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+                tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
+            }
+            tt_wcp_set_last_close_cb(o, wcp_unregister_named_if_last);
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before publishing h */
+            h = tt_handle_alloc_access(o, tracked);
+            if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
+            v.push_back({ std::move(name_u16), o });
+            if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
         }
         if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close(h); return (LONG)0xC0000005; }
-        return st;
+        return 0;
+    }
+    struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
+    if (sa.sd) {
+        if (DWORD se = tt_sa_check(&sa))
+            return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
     }
     tt_object *o = tt_wcp_object_new();
     if (!o) return (LONG)0xC0000017;
+    if (sa.sd) tt_object_created(o, &sa);
     HANDLE h = tt_handle_alloc_access(o, tracked);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
     if (oa && (oa_copy.Attributes & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);

@@ -555,7 +555,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     pthread_attr_destroy(&a);
     if (!c->th_started) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); }
-    HANDLE h = tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
     if (!h) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
     return h;
@@ -985,10 +985,12 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 /* ---- COMMCONFIG ---- */
 static WINAPI BOOL tt_GetCommConfig(HANDLE h, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!size || !cc || !tt_mem_readable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!size || !cc || !tt_mem_writable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (*size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    DWORD sz = *size;
+    if (sz < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_mem_writable(cc, sizeof(*cc))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memset(cc, 0, sizeof *cc);
     cc->dwSize = sizeof *cc; cc->wVersion = 1; cc->dwProviderSubType = 1;   /* PST_RS232 */
     if (!tt_GetCommState(h, &cc->dcb)) return FALSE;

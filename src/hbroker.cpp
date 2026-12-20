@@ -484,12 +484,22 @@ bool serve(int c, bool need_pidfd)
             ::tt_sock_mark_shared(exp_ref.get());
         r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
-        if (m.flags & 2) tt_handle_close_if((HANDLE)(uintptr_t)m.handle, exp_ref.get());
+        if (m.flags & 2) {
+            NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, exp_ref.get());
+            if (cst == (NTSTATUS)0xC0000235) {
+                if (out_fd >= 0) { close(out_fd); out_fd = -1; }
+                if (r.path[0]) { tt_object_sd_discard(r.path); r.path[0] = 0; }
+                r.status = (int32_t)0xC0000235u;
+            }
+        }
         break;
     }
-    case HB_CLOSE:
-        r.status = m.handle >= 0xFFFFFFFAu ? ERROR_INVALID_HANDLE : tt_handle_close((HANDLE)(uintptr_t)m.handle) ? 0 : ERROR_INVALID_HANDLE;
+    case HB_CLOSE: {
+        if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
+        NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, nullptr);
+        r.status = cst == 0 ? 0 : cst == (NTSTATUS)0xC0000235 ? (int32_t)0xC0000235u : ERROR_INVALID_HANDLE;
         break;
+    }
     case HB_WININFO:   /* one of our windows, for another process (xwindow.cpp) */
         r.status = tt_xwin_serve_info(m.handle, r.path, sizeof r.path) ? 0 : 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
         break;
@@ -812,7 +822,11 @@ void *listener(void *arg)
         if (!accepting) first = no_accept_until;
         p[0] = { accepting ? s : -1, POLLIN, 0 };
         for (int i = 0; i < n; i++) { p[i + 1] = { cl[i].fd, POLLIN, 0 }; if (cl[i].deadline < first) first = cl[i].deadline; }
-        int wait = first != ~0ull ? (first > now ? (int)(first - now) : 0) : -1;
+        int wait = -1;
+        if (first != ~0ull) {
+            uint64_t rem = first > now ? first - now : 0;
+            wait = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
         int r = poll(p, (nfds_t)n + 1, wait);
         if (r < 0) { if (errno == EINTR) continue; return NULL; }
         now = now_ms();

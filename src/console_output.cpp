@@ -1343,7 +1343,7 @@ static WINAPI DWORD tt_GetLargestConsoleWindowSize(HANDLE h)
 
 /* ---- titles: OSC 0 on the terminal ---- */
 static bool title_inited = false;
-static void init_title();
+static void ensure_title_inited();
 static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1354,9 +1354,9 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
     WCHAR copy[1024];
     memcpy(copy, t, n * sizeof(WCHAR));
     copy[n] = 0;
+    ensure_title_inited();
     {
         tt::ScopedLock l(lock);
-        init_title();
         memcpy(title, copy, (n + 1) * sizeof(WCHAR));
     }
     int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
@@ -1391,36 +1391,48 @@ static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
     return tt_SetConsoleTitleW(copy);
 }
 /* the title starts as STARTUPINFO.lpTitle (PEB WindowTitle, even if empty), else the program's path */
-static void init_title()
+static void ensure_title_inited()
 {
-    if (title_inited) return;
-    title_inited = true;
+    if (__atomic_load_n(&title_inited, __ATOMIC_ACQUIRE)) return;
+    WCHAR tmp[1024] = {};
     bool from_peb = false;
-    if (tt_peb) {
-        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp && pp->WindowTitle.Buffer) {
-            size_t chars = pp->WindowTitle.Length / sizeof(WCHAR);
+    uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+    void *peb_v = nullptr;
+    uint8_t *peb = (teb && tt_peek_ptr(teb + TEB_Peb, &peb_v)) ? (uint8_t *)peb_v : tt_peb;
+    void *pp_v = nullptr;
+    if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_v) && pp_v) {
+        UNICODE_STRING wt{};
+        if (tt_poke_copy(&wt, &((RTL_USER_PROCESS_PARAMETERS *)pp_v)->WindowTitle, sizeof wt) && wt.Buffer) {
+            size_t chars = wt.Length / sizeof(WCHAR);
             if (chars > 1023) chars = 1023;
-            if (chars) memcpy(title, pp->WindowTitle.Buffer, chars * sizeof(WCHAR));
-            title[chars] = 0;
-            from_peb = true;
+            if (!chars || tt_poke_copy(tmp, wt.Buffer, chars * sizeof(WCHAR))) {
+                tmp[chars] = 0;
+                from_peb = true;
+            }
         }
     }
     if (!from_peb) {
         typedef DWORD (WINAPI *gmfn_t)(HANDLE, WCHAR *, DWORD);
-        ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, title, 1024);
+        if (auto fn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))
+            fn(nullptr, tmp, 1024);
+        tmp[1023] = 0;
     }
-    memcpy(original_title, title, sizeof title);
+    tt::ScopedLock l(lock);
+    if (!__atomic_load_n(&title_inited, __ATOMIC_RELAXED)) {
+        memcpy(title, tmp, sizeof title);
+        memcpy(original_title, tmp, sizeof original_title);
+        __atomic_store_n(&title_inited, true, __ATOMIC_RELEASE);
+    }
 }
 static DWORD get_title_safe(const WCHAR *src_field, void *buf, DWORD n, bool wide)
 {
     extern bool tt_console_attached(void);
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!buf || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    ensure_title_inited();
     WCHAR copy[1024];
     {
         tt::ScopedLock l(lock);
-        init_title();
         memcpy(copy, src_field, sizeof copy);
     }
     copy[1023] = 0;

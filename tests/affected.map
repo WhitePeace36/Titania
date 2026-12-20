@@ -6359,3 +6359,17 @@ src/user32.cpp                 ^wave_1384_p4_gfx_ole_ui2\b
 src/user32_msg.cpp             ^wave_1384_p4_gfx_ole_ui2\b
 src/user32_xproc.cpp           ^wave_1384_p4_gfx_ole_ui2\b
 src/comctl32.cpp               ^wave_1384_p4_gfx_ole_ui2\b
+src/pipe.cpp                   ^wave_1380_p4_sec_pipe_sync\b
+src/file.cpp                   ^wave_1380_p4_sec_pipe_sync\b
+src/file_map.cpp               ^wave_1380_p4_sec_pipe_sync\b
+src/sync.cpp                   ^wave_1380_p4_sec_pipe_sync\b
+src/process_internal.h         ^wave_1380_p4_sec_pipe_sync\b
+src/process_suspend.cpp        ^wave_1380_p4_sec_pipe_sync\b
+src/shobj.cpp                  ^wave_1380_p4_sec_pipe_sync\b
+src/iocp.cpp                   ^wave_1380_p4_sec_pipe_sync\b
+src/hbroker.cpp                ^wave_1380_p4_sec_pipe_sync\b
+src/spawn.cpp                  ^wave_1380_p4_sec_pipe_sync\b
+src/console_output.cpp         ^wave_1380_p4_sec_pipe_sync\b
+src/comm.cpp                   ^wave_1380_p4_sec_pipe_sync\b
+src/ws2_32.cpp                 ^wave_1380_p4_sec_pipe_sync\b
+src/kuser.cpp                  ^wave_1380_p4_sec_pipe_sync\b

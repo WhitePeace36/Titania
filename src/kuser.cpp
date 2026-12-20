@@ -424,7 +424,16 @@ static WINAPI __attribute__((noinline, cold)) uint32_t system_cookie_init_ms(voi
     if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
     uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
     uint32_t gen = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;
-    if (!gen && getrandom(&gen, sizeof gen, 0) != sizeof gen) gen = 0x5A5A1235u;
+    if (!gen) {
+        uint8_t *p = (uint8_t *)&gen;
+        size_t got = 0;
+        while (got < sizeof gen) {
+            ssize_t r = getrandom(p + got, sizeof gen - got, 0);
+            if (r > 0) got += (size_t)r;
+            else if (r < 0 && errno == EINTR) continue;
+            else { gen = 0x5A5A1235u; break; }
+        }
+    }
     gen |= 1u;
     uint32_t zero = 0;
     if (__atomic_compare_exchange_n(&g_system_cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;

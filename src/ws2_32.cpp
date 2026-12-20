@@ -695,7 +695,8 @@ static void ev_et_sync_locked(tt_sock *s, int fd)
 static void ev_et_drain()
 {
     epoll_event evs[64];
-    int k = epoll_wait(et_fd, evs, 64, 0);
+    int k;
+    do { k = epoll_wait(et_fd, evs, 64, 0); } while (k < 0 && errno == EINTR);
     for (int i = 0; i < k; i++) {
         tt_sock *s = (tt_sock *)evs[i].data.ptr;
         pthread_mutex_lock(&s->m);

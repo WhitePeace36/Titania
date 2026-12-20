@@ -918,6 +918,7 @@ namespace {
 /* the boundary descriptor: one malloc'd block (AddSIDToBoundaryDescriptor may move it), freed by
  * DeleteBoundaryDescriptor. Entries: { uint32_t type, size; data, padded to 4 } */
 constexpr uint32_t BD_MAGIC = 0x444E4254;   /* "TBND" */
+constexpr size_t BD_MAX_TOTAL = 1u << 20;
 enum { BD_NAME = 1, BD_SID = 2, BD_LABEL = 3 };
 struct bd_head { uint32_t magic, items, total, flags; };
 struct bd_entry { uint32_t type, size; };
@@ -927,31 +928,59 @@ bool bd_valid(const void *p)
 {
     if (!p) return false;
     tt::ScopedLock l(g_bd_lock);
-    return g_bds.count((uintptr_t)p) && ((const bd_head *)p)->magic == BD_MAGIC;
+    if (!g_bds.count((uintptr_t)p) || !tt_mem_readable(p, sizeof(bd_head))) return false;
+    const bd_head *h = (const bd_head *)p;
+    return h->magic == BD_MAGIC && h->total >= sizeof(bd_head) && h->total <= BD_MAX_TOTAL;
 }
 bool sid_ok(const void *s)
 {
+    if (!s || !tt_mem_readable(s, 8)) return false;
     const uint8_t *b = (const uint8_t *)s;
-    return b && b[0] == 1 && b[1] <= 15;   /* SID_REVISION, SID_MAX_SUB_AUTHORITIES */
+    if (b[0] != 1 || b[1] > 15) return false;   /* SID_REVISION, SID_MAX_SUB_AUTHORITIES */
+    return tt_mem_readable(s, 8 + 4 * (size_t)b[1]);
 }
 size_t sid_len(const void *s) { return 8 + 4 * (size_t)((const uint8_t *)s)[1]; }
-bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size)
+bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reject_dup_label = false)
 {
-    std::vector<uint8_t> copy((const uint8_t *)data, (const uint8_t *)data + size);
-    tt::ScopedLock l(g_bd_lock);
-    bd_head *h = (bd_head *)*bd;
-    uintptr_t h_key = (uintptr_t)h;
-    if (!h || !g_bds.count(h_key) || h->magic != BD_MAGIC) return false;
-    uint32_t add = (uint32_t)sizeof(bd_entry) + ((size + 3) & ~3u);
-    bd_head *n = (bd_head *)realloc(h, h->total + add);
-    if (!n) return false;
-    uintptr_t n_key = (uintptr_t)n;
-    if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
-    bd_entry *e = (bd_entry *)((uint8_t *)n + n->total);
-    e->type = type; e->size = size;
-    memset(e + 1, 0, (size + 3) & ~3u);
-    memcpy(e + 1, copy.data(), size);
-    n->total += add; n->items++;
+    if (!bd || (size && (!data || !tt_mem_readable(data, size)))) return false;
+    uint64_t padded = ((uint64_t)size + 3u) & ~3ull;
+    uint64_t add = (uint64_t)sizeof(bd_entry) + padded;
+    if (add > BD_MAX_TOTAL) return false;
+    void *cur = nullptr;
+    if (!tt_peek_ptr(bd, &cur) || !cur) return false;
+    std::vector<uint8_t> copy;
+    if (size) copy.assign((const uint8_t *)data, (const uint8_t *)data + size);
+    bd_head *n = nullptr;
+    {
+        tt::ScopedLock l(g_bd_lock);
+        bd_head *h = (bd_head *)cur;
+        uintptr_t h_key = (uintptr_t)h;
+        if (!g_bds.count(h_key) || !tt_mem_readable(h, sizeof(bd_head))) return false;
+        if (h->magic != BD_MAGIC || h->total < sizeof(bd_head) || h->total > BD_MAX_TOTAL) return false;
+        if ((uint64_t)h->total + add > BD_MAX_TOTAL) return false;
+        if (reject_dup_label) {
+            const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
+            while ((size_t)(end - p) >= sizeof(bd_entry)) {
+                bd_entry e;
+                memcpy(&e, p, sizeof e);
+                size_t avail = (size_t)(end - p) - sizeof(bd_entry);
+                uint64_t epad = ((uint64_t)e.size + 3u) & ~3ull;
+                if (e.size > avail || epad > avail) return false;
+                if (e.type == BD_LABEL) return false;
+                p += sizeof(bd_entry) + (size_t)epad;
+            }
+        }
+        n = (bd_head *)realloc(h, (size_t)((uint64_t)h->total + add));
+        if (!n) return false;
+        uintptr_t n_key = (uintptr_t)n;
+        if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
+        bd_entry *e = (bd_entry *)((uint8_t *)n + n->total);
+        e->type = type; e->size = size;
+        if (padded) memset(e + 1, 0, (size_t)padded);
+        if (size) memcpy(e + 1, copy.data(), size);
+        n->total = (uint32_t)((uint64_t)n->total + add);
+        n->items++;
+    }
     *bd = n;
     return true;
 }
@@ -960,12 +989,18 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size)
 std::string bd_key(const bd_head *h)
 {
     std::string name, label; std::vector<std::string> sids;
-    const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
-    while (p + sizeof(bd_entry) <= end) {
-        const bd_entry *e = (const bd_entry *)p;
-        std::string d((const char *)(e + 1), e->size);
-        if (e->type == BD_NAME) name = d; else if (e->type == BD_SID) sids.push_back(d); else label = d;
-        p += sizeof(bd_entry) + ((e->size + 3) & ~3u);
+    if (h && h->total >= sizeof(bd_head) && h->total <= BD_MAX_TOTAL) {
+        const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
+        while ((size_t)(end - p) >= sizeof(bd_entry)) {
+            bd_entry e;
+            memcpy(&e, p, sizeof e);
+            size_t avail = (size_t)(end - p) - sizeof(bd_entry);
+            uint64_t padded = ((uint64_t)e.size + 3u) & ~3ull;
+            if (e.size > avail || padded > avail) break;
+            std::string d((const char *)(p + sizeof(bd_entry)), e.size);
+            if (e.type == BD_NAME) name = d; else if (e.type == BD_SID) sids.push_back(d); else label = d;
+            p += sizeof(bd_entry) + (size_t)padded;
+        }
     }
     std::sort(sids.begin(), sids.end());
     std::string all;
@@ -998,7 +1033,26 @@ void pns_destroy(void *d)
 HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false, bool bd_probed = false)
 {
     if (create) if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
-    if ((!bd_probed && !bd_valid(bd)) || (!alias_optional && (!alias || !*alias))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    std::vector<uint8_t> bd_snap;
+    if (!bd_probed) {
+        bool ok = false;
+        if (bd) {
+            tt::ScopedLock l(g_bd_lock);
+            if (g_bds.count((uintptr_t)bd) && tt_mem_readable(bd, sizeof(bd_head))) {
+                bd_head hdr;
+                memcpy(&hdr, bd, sizeof hdr);
+                if (hdr.magic == BD_MAGIC && hdr.total >= sizeof(bd_head) && hdr.total <= BD_MAX_TOTAL &&
+                    tt_mem_readable(bd, hdr.total)) {
+                    bd_snap.resize(hdr.total);
+                    memcpy(bd_snap.data(), bd, hdr.total);
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        bd = bd_snap.data();
+    }
+    if (!alias_optional && (!alias || !*alias)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     static const WCHAR no_alias[1] = { 0 };   /* ntdll's namespaces are reached through RootDirectory */
     tt::U8 a(alias ? alias : no_alias);
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
@@ -1183,16 +1237,18 @@ static WINAPI void tt_DeleteBoundaryDescriptor(HANDLE bd)
 }
 static WINAPI BOOL bd_add_sid(HANDLE *bd, void *sid, uint32_t type)
 {
-    if (!bd || !bd_valid(*bd) || !sid_ok(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!bd || !tt_mem_writable(bd, sizeof *bd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    void *b = nullptr;
+    if (!tt_peek_ptr(bd, &b) || !bd_valid(b) || !sid_ok(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = sid_len(sid);
     if (type == BD_LABEL) {   /* one integrity label, a SID of SECURITY_MANDATORY_LABEL_AUTHORITY (16) */
         const uint8_t *s = (const uint8_t *)sid;
         if (s[1] != 1 || s[2] | s[3] | s[4] | s[5] | s[6] || s[7] != 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        const bd_head *h = (const bd_head *)*bd;
-        for (const uint8_t *p = (const uint8_t *)(h + 1); p < (const uint8_t *)h + h->total; p += sizeof(bd_entry) + ((((const bd_entry *)p)->size + 3) & ~3u))
-            if (((const bd_entry *)p)->type == BD_LABEL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    void *b = *bd;
-    if (!bd_add(&b, type, sid, (uint32_t)sid_len(sid))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!bd_add(&b, type, sid, (uint32_t)slen, type == BD_LABEL)) {
+        tt_set_last_error(type == BD_LABEL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     *bd = b;
     return TRUE;
 }

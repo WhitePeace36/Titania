@@ -191,6 +191,7 @@ static tt_object *file_obj(int fd, const char *path)
     return o;
 }
 
+static RTL_USER_PROCESS_PARAMETERS *std_peb_pp;
 static inline HANDLE *peb_std_slot(int i, bool write = false)
 {
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
@@ -199,6 +200,9 @@ static inline HANDLE *peb_std_slot(int i, bool write = false)
     if (!pp) return nullptr;
     HANDLE *slot = i == 0 ? &pp->StdInput : i == 1 ? &pp->StdOutput : &pp->StdError;
     if (!(write ? tt_mem_writable(slot, sizeof(HANDLE)) : tt_mem_readable(slot, sizeof(HANDLE)))) return nullptr;
+    if (peb == tt_peb && __atomic_load_n(&std_peb_pp, __ATOMIC_RELAXED) != pp &&
+        tt_mem_readable(&pp->StdInput, 3 * sizeof(HANDLE)))
+        __atomic_store_n(&std_peb_pp, pp, __ATOMIC_RELEASE);
     return slot;
 }
 
@@ -251,13 +255,26 @@ static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_slow_ms(DWOR
     tt_set_last_error(ERROR_INVALID_HANDLE);   /* no such std handle (Windows) */
     return INVALID_HANDLE_VALUE;
 }
+static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_peb_slow_ms(unsigned idx)
+{
+    if (HANDLE *slot = peb_std_slot((int)idx, false))
+        return __atomic_load_n(slot, __ATOMIC_RELAXED);
+    return __atomic_load_n(&std_handles[idx], __ATOMIC_RELAXED);
+}
 static WINAPI __attribute__((no_stack_protector)) HANDLE tt_GetStdHandle(DWORD n)
 {
     unsigned idx = (unsigned)((DWORD)-10 - n);
     if (__builtin_expect(idx < 3u && __atomic_load_n(&std_handles_set[idx], __ATOMIC_ACQUIRE), 1)) {
-        if (HANDLE *slot = peb_std_slot((int)idx, false))
-            return __atomic_load_n(slot, __ATOMIC_RELAXED);
-        return __atomic_load_n(&std_handles[idx], __ATOMIC_RELAXED);
+        uint8_t *teb = tt_teb();
+        uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+        if (__builtin_expect(peb == tt_peb && peb != nullptr, 1)) {
+            RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
+            if (__builtin_expect(pp != nullptr && pp == __atomic_load_n(&std_peb_pp, __ATOMIC_ACQUIRE), 1)) {
+                HANDLE *slot = idx == 0 ? &pp->StdInput : idx == 1 ? &pp->StdOutput : &pp->StdError;
+                return __atomic_load_n(slot, __ATOMIC_RELAXED);
+            }
+        }
+        return get_std_handle_peb_slow_ms(idx);
     }
     return get_std_handle_slow_ms(n);
 }
@@ -454,9 +471,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.access = tt_file_access(acc);
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.waits |= (3u << 3);   /* FILE_SEEK_NULL: /dev/null cached without fstat per read */
-        HANDLE h = tt_handle_alloc(o);
+        HANDLE h = tt_handle_alloc_access(o, o->u.file.access | TT_FILE_ACCESS_TRACKED);
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
-        if (o->u.file.access) tt_handle_set_access(h, o->u.file.access);
         return h;
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
@@ -842,11 +858,24 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (fd >= 0) {
             rights &= ~0x00000116u;   /* strip FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES */
             granted &= ~0x00000116u;
+            if (!rights || !(granted & ~TT_FILE_ACCESS_TRACKED)) {
+                close(fd); free(up);
+                set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+                return INVALID_HANDLE_VALUE;
+            }
         }
     }
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) {
         fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
-        if (fd >= 0 && max_allow) { rights &= ~0x00000117u; granted &= ~0x00000117u; }
+        if (fd >= 0 && max_allow) {
+            rights &= ~0x00000117u;
+            granted &= ~0x00000117u;
+            if (!rights || !(granted & ~TT_FILE_ACCESS_TRACKED)) {
+                close(fd); free(up);
+                set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+                return INVALID_HANDLE_VALUE;
+            }
+        }
     }
     struct stat ps;   /* (O_PATH | O_NOFOLLOW opens a link swapped in as the link: refused like the ELOOP of any other open) */
     if (fd >= 0 && (of & O_NOFOLLOW) && !fstat(fd, &ps) && S_ISLNK(ps.st_mode)) { close(fd); fd = -1; errno = ELOOP; }

@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "console_session.h"
 #include "proclist.h"
 #include "display.h"
@@ -693,9 +694,9 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (fd < 0) break;
         if (e->flags & 0x20u) {   /* a file-backed named section: the file and our hold (tt_named_section_bundle) */
             int data, hold, slot;
-            if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) return NULL;   /* (took the fd) */
+            if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) { if (path && *path) tt_object_sd_discard(path); return NULL; }   /* (took the fd) */
             o = tt_object_new(TT_OBJ_MAPPING);
-            if (!o) { tt_named_section_unhold(hold, slot, NULL); close(hold); close(data); return NULL; }   /* as the object's destroy */
+            if (!o) { tt_named_section_unhold(hold, slot, NULL); close(hold); close(data); if (path && *path) tt_object_sd_discard(path); return NULL; }   /* as the object's destroy */
             o->u.mapping.fd = data; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
             o->u.mapping.hold = hold; o->u.mapping.slot = slot; o->u.mapping.held = true;
             tt_file_map_track(o, data, o->u.mapping.prot);
@@ -2243,7 +2244,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (pfd < 0) {   /* out of descriptors: no way to wait for it, and a pid alone may be another's later */
         kill(pid, SIGKILL);   /* (our own child, not reaped: the pid is still its) */
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-        close(mfd); close_end_pipe(); munmap(sh, size);
+        discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size);
         return ERROR_TOO_MANY_OPEN_FILES;
     }
 
@@ -2253,7 +2254,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         if (o) tt_object_release(o);
         kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
-        close(pfd); close(mfd); close_end_pipe(); munmap(sh, size);
+        discard_inh_sds(); close(pfd); close(mfd); close_end_pipe(); munmap(sh, size);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
@@ -2301,6 +2302,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         else pidfd_kill(o->u.process.pidfd, SIGKILL);
         if (!hproc) tt_object_release(o);
         if (!hthr) tt_object_release(t);
+        discard_inh_sds();
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (opt.proc_inherit) tt_handle_set_flags(hproc, 1, 1);
@@ -2316,6 +2318,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         DWORD e = tt_get_last_error();
         tt_spawn_terminate(pi->hProcess, 0xC0000354u /* STATUS_DEBUGGER_INACTIVE */);
         tt_handle_close(pi->hThread); tt_handle_close(pi->hProcess);
+        discard_inh_sds();
         memset(pi, 0, sizeof *pi);
         return e ? e : ERROR_ACCESS_DENIED;
     }
@@ -2481,11 +2484,23 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             }
         };
         read_opt_wstr(si->lpDesktop, opt.si_desktop, opt.has_desktop);
-        if (!opt.has_desktop && tt_peb) {
-            RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-            if (pp && pp->DesktopInfo.Buffer) {
-                opt.si_desktop.assign((const char16_t *)pp->DesktopInfo.Buffer, pp->DesktopInfo.Length / 2u);
-                opt.has_desktop = true;
+        if (!opt.has_desktop) {
+            uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+            void *peb_v = nullptr;
+            uint8_t *peb = (teb && tt_peek_ptr(teb + TEB_Peb, &peb_v)) ? (uint8_t *)peb_v : tt_peb;
+            void *pp_v = nullptr;
+            if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_v) && pp_v) {
+                UNICODE_STRING di{};
+                if (tt_poke_copy(&di, &((RTL_USER_PROCESS_PARAMETERS *)pp_v)->DesktopInfo, sizeof di) && di.Buffer) {
+                    size_t chars = di.Length / 2u;
+                    if (chars <= 32767u) {
+                        opt.si_desktop.resize(chars);
+                        if (!chars || tt_poke_copy(opt.si_desktop.data(), di.Buffer, chars * 2u))
+                            opt.has_desktop = true;
+                        else
+                            opt.si_desktop.clear();
+                    }
+                }
             }
         }
         read_opt_wstr(si->lpTitle, opt.si_title, opt.has_title);
@@ -3559,6 +3574,8 @@ HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_overri
  * (OBJECT_NAME_EXISTS), else that is a collision */
 NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit, bool openif, DWORD access)
 {
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061u;
     if (sa) {
         if (DWORD se = tt_sa_check(sa)) return job_sec_err_nt(se);
     }
@@ -3587,7 +3604,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
                 tt_object_release(ex);
                 return job_sec_err_nt(se);
             }
-            DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | JOB_ACCESS_TRACKED) : 0;
+            DWORD tracked = (access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u) | JOB_ACCESS_TRACKED) : 0;
             HANDLE h = job_handle(ex, inherit, access, tracked);
             if (!h) { tt_object_release(ex); return J_NO_MEMORY; }
             *out = h;

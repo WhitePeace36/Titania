@@ -2417,20 +2417,22 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     sigjmp_buf td_jb;
     tt_teardown_exit_jmp = &td_jb;
     if (!sigsetjmp(td_jb, 0)) {
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
         { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
         if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);
-        tt_dbg_thread_teardown(t);
-        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
         { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
-        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
-        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     } else {
-        tt_dbg_thread_teardown(t);
-        { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
-        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
-        { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
     }
     tt_teardown_exit_jmp = nullptr;
+    tt_dbg_thread_teardown(t);
+    if (t->dr7) tt_dr_clear(t);
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
+    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
+    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+    { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
+    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */
     DWORD ec = t->exit_code;
     /* If exiting while executing on a CreateFiber (or foreign) stack, pivot onto a dedicated scratch
      * stack before tt_fiber_thread_exiting / tt_thread_finished / pause() so unmapping that fiber stack
