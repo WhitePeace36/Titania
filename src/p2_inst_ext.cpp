@@ -396,6 +396,8 @@ bool read_all_win_handle(HANDLE h, std::vector<uint8_t> &out, size_t max_bytes =
         got += rd;
     }
     out.resize(got);
+    hi = 0;
+    pSeek(h, 0, &hi, 0 /* FILE_BEGIN */);
     return true;
 }
 
@@ -3441,7 +3443,7 @@ struct Pa19Lzxd {
     uint32_t bit_buf = 0;
     int bit_cnt = 0;
 
-    std::vector<uint8_t> win;
+    std::unique_ptr<uint8_t[]> win;
     uint32_t win_size = 0;
     uint32_t win_pos = 0;
     uint32_t r0 = 1, r1 = 1, r2 = 1;
@@ -3601,124 +3603,158 @@ struct Pa19Lzxd {
 
     bool decode(const uint8_t *src, size_t src_len, const uint8_t *old_buf, size_t old_len,
                 uint8_t *dst, size_t dst_len, uint32_t win_bits,
-                patch_progress_cb_t cb, void *cb_ctx, bool &cancelled)
+                patch_progress_cb_t cb, void *cb_ctx, bool &cancelled, bool &oom)
     {
         cancelled = false;
-        in = src; in_len = src_len; in_pos = 0;
-        bit_buf = 0; bit_cnt = 0;
+        oom = false;
         if (win_bits < 15) win_bits = 15;
         if (win_bits > 25) win_bits = 25;
         win_size = 1u << win_bits;
         if (win_size > 32u * 1024u * 1024u) return false;
-        win.assign(win_size, 0);
+        win.reset(new (std::nothrow) uint8_t[win_size]());
+        if (!win) { oom = true; return false; }
         if (old_buf && old_len > 0) {
             size_t pre = std::min<size_t>(old_len, win_size);
-            memcpy(win.data() + (win_size - pre), old_buf + (old_len - pre), pre);
+            memcpy(win.get() + (win_size - pre), old_buf + (old_len - pre), pre);
         }
         win_pos = 0;
         r0 = r1 = r2 = 1;
         /* Number of LZX position slots for window size */
         if (win_bits <= 19) num_pos_slots = (uint32_t)(win_bits * 2);
         else if (win_bits == 20) num_pos_slots = 42;
-        else if (win_bits == 21) num_pos_slots = 50;
         else num_pos_slots = 50;
         main_elems = 256u + num_pos_slots * 8u;
         memset(main_lens, 0, sizeof main_lens);
         memset(len_lens, 0, sizeof len_lens);
 
+        size_t stream_pos = 0;
         size_t out_pos = 0;
+        bool first_chunk = true;
+        uint32_t e8_size = 0;
+        uint32_t btype = 0, rem = 0;
+        bool uncomp_odd = false;
+
         while (out_pos < dst_len) {
-            uint32_t btype = read_bits(3);
-            uint32_t blen = read_bits(16) << 8;
-            blen |= read_bits(8);
-            if (blen == 0) return false;
-            if (btype == 1 /* VERBATIM */ || btype == 2 /* ALIGNED */) {
-                if (btype == 2) {
-                    for (int i = 0; i < 8; i++) aligned_lens[i] = (uint8_t)read_bits(3);
-                    if (!h_align.build(aligned_lens, 8, 7)) return false;
+            if (stream_pos + 2 > src_len) return false;
+            uint16_t clen = (uint16_t)(src[stream_pos] | ((uint16_t)src[stream_pos + 1] << 8));
+            stream_pos += 2;
+            if (clen == 0 || clen > src_len - stream_pos) return false;
+            in = src + stream_pos;
+            in_len = clen;
+            in_pos = 0;
+            stream_pos += clen;
+            bit_buf = 0;
+            bit_cnt = 0;
+
+            if (first_chunk) {
+                first_chunk = false;
+                if (read_bits(1)) {
+                    uint32_t hi = read_bits(16);
+                    uint32_t lo = read_bits(16);
+                    e8_size = (hi << 16) | lo;
                 }
-                if (!read_lens(main_lens, 0, 256) ||
-                    !read_lens(main_lens, 256, main_elems) ||
-                    !read_lens(len_lens, 0, 249))
-                    return false;
-                if (!h_main.build(main_lens, main_elems, 12) ||
-                    !h_len.build(len_lens, 249, 12))
-                    return false;
-                uint32_t rem = blen;
-                while (rem > 0 && out_pos < dst_len) {
-                    uint32_t sym = 0;
-                    if (!decode_huff(h_main, main_lens, main_elems, sym)) return false;
-                    if (sym < 256) {
-                        uint8_t b = (uint8_t)sym;
-                        win[win_pos] = b;
-                        win_pos = (win_pos + 1) & (win_size - 1);
-                        dst[out_pos++] = b;
-                        rem--;
-                    } else {
-                        uint32_t me = sym - 256;
-                        uint32_t len_hdr = me & 7u;
-                        uint32_t mlen = len_hdr + 2u;
-                        if (len_hdr == 7u) {
-                            uint32_t extra = 0;
-                            if (!decode_huff(h_len, len_lens, 249, extra)) return false;
-                            mlen += extra;
+            }
+
+            size_t chunk_end = std::min<size_t>(out_pos + 32768u, dst_len);
+            while (out_pos < chunk_end) {
+                if (rem == 0) {
+                    btype = read_bits(3);
+                    rem = (read_bits(16) << 8) | read_bits(8);
+                    if (rem == 0) return false;
+                    if (btype == 1 /* VERBATIM */ || btype == 2 /* ALIGNED */) {
+                        if (btype == 2) {
+                            for (int i = 0; i < 8; i++) aligned_lens[i] = (uint8_t)read_bits(3);
+                            if (!h_align.build(aligned_lens, 8, 7)) return false;
                         }
-                        uint32_t slot = me >> 3;
-                        if (slot >= 51) return false;
-                        uint32_t off = 0;
-                        if (slot == 0) off = r0;
-                        else if (slot == 1) { off = r1; r1 = r0; r0 = off; }
-                        else if (slot == 2) { off = r2; r2 = r0; r0 = off; }
-                        else {
-                            uint32_t eb = EXTRA_BITS[slot];
-                            uint32_t extra = 0;
-                            if (btype == 2 && eb >= 3) {
-                                extra = read_bits((int)(eb - 3)) << 3;
-                                uint32_t al = 0;
-                                if (!decode_huff(h_align, aligned_lens, 8, al)) return false;
-                                extra |= al;
-                            } else {
-                                extra = read_bits((int)eb);
-                            }
-                            off = BASE_POS[slot] + extra - 2u;
-                            r2 = r1; r1 = r0; r0 = off;
-                        }
-                        if (off == 0 || off > win_size || mlen > rem || mlen > dst_len - out_pos)
+                        if (!read_lens(main_lens, 0, 256) ||
+                            !read_lens(main_lens, 256, main_elems) ||
+                            !read_lens(len_lens, 0, 249))
                             return false;
-                        uint32_t src_p = (win_pos - off) & (win_size - 1);
-                        for (uint32_t k = 0; k < mlen; k++) {
-                            uint8_t b = win[src_p];
-                            src_p = (src_p + 1) & (win_size - 1);
+                        if (!h_main.build(main_lens, main_elems, 12) ||
+                            !h_len.build(len_lens, 249, 12))
+                            return false;
+                    } else if (btype == 3 /* UNCOMPRESSED */) {
+                        uncomp_odd = (rem & 1u) != 0;
+                        /* Align to 16-bit boundary, read R0, R1, R2 (12 bytes) */
+                        if (bit_cnt >= 16) {
+                            if (in_pos < 2) return false;
+                            in_pos -= 2;
+                            bit_cnt -= 16;
+                        }
+                        bit_buf = 0; bit_cnt = 0;
+                        if (in_pos + 12 > in_len) return false;
+                        memcpy(&r0, in + in_pos, 4);
+                        memcpy(&r1, in + in_pos + 4, 4);
+                        memcpy(&r2, in + in_pos + 8, 4);
+                        in_pos += 12;
+                    } else {
+                        return false;
+                    }
+                }
+                if (btype == 1 || btype == 2) {
+                    while (rem > 0 && out_pos < chunk_end) {
+                        uint32_t sym = 0;
+                        if (!decode_huff(h_main, main_lens, main_elems, sym)) return false;
+                        if (sym < 256) {
+                            uint8_t b = (uint8_t)sym;
                             win[win_pos] = b;
                             win_pos = (win_pos + 1) & (win_size - 1);
                             dst[out_pos++] = b;
+                            rem--;
+                        } else {
+                            uint32_t me = sym - 256;
+                            uint32_t len_hdr = me & 7u;
+                            uint32_t mlen = len_hdr + 2u;
+                            if (len_hdr == 7u) {
+                                uint32_t extra = 0;
+                                if (!decode_huff(h_len, len_lens, 249, extra)) return false;
+                                mlen += extra;
+                            }
+                            uint32_t slot = me >> 3;
+                            if (slot >= 51) return false;
+                            uint32_t off = 0;
+                            if (slot == 0) off = r0;
+                            else if (slot == 1) { off = r1; r1 = r0; r0 = off; }
+                            else if (slot == 2) { off = r2; r2 = r0; r0 = off; }
+                            else {
+                                uint32_t eb = EXTRA_BITS[slot];
+                                uint32_t extra = 0;
+                                if (btype == 2 && eb >= 3) {
+                                    extra = read_bits((int)(eb - 3)) << 3;
+                                    uint32_t al = 0;
+                                    if (!decode_huff(h_align, aligned_lens, 8, al)) return false;
+                                    extra |= al;
+                                } else {
+                                    extra = read_bits((int)eb);
+                                }
+                                off = BASE_POS[slot] + extra - 2u;
+                                r2 = r1; r1 = r0; r0 = off;
+                            }
+                            if (off == 0 || off > win_size || mlen > rem || mlen > chunk_end - out_pos)
+                                return false;
+                            uint32_t src_p = (win_pos - off) & (win_size - 1);
+                            for (uint32_t k = 0; k < mlen; k++) {
+                                uint8_t b = win[src_p];
+                                src_p = (src_p + 1) & (win_size - 1);
+                                win[win_pos] = b;
+                                win_pos = (win_pos + 1) & (win_size - 1);
+                                dst[out_pos++] = b;
+                            }
+                            rem -= mlen;
                         }
-                        rem -= mlen;
                     }
+                } else { /* btype == 3 UNCOMPRESSED */
+                    uint32_t take = (uint32_t)std::min<size_t>(rem, chunk_end - out_pos);
+                    if (take > in_len - in_pos) return false;
+                    for (uint32_t k = 0; k < take; k++) {
+                        uint8_t b = in[in_pos++];
+                        win[win_pos] = b;
+                        win_pos = (win_pos + 1) & (win_size - 1);
+                        dst[out_pos++] = b;
+                    }
+                    rem -= take;
+                    if (rem == 0 && uncomp_odd && in_pos < in_len) in_pos++;
                 }
-            } else if (btype == 3 /* UNCOMPRESSED */) {
-                /* Align to 16-bit boundary, read R0, R1, R2 (12 bytes), then raw bytes */
-                if (bit_cnt >= 16) {
-                    if (in_pos < 2) return false;
-                    in_pos -= 2;
-                    bit_cnt -= 16;
-                }
-                bit_buf = 0; bit_cnt = 0;
-                if (in_pos + 12 > in_len) return false;
-                memcpy(&r0, in + in_pos, 4);
-                memcpy(&r1, in + in_pos + 4, 4);
-                memcpy(&r2, in + in_pos + 8, 4);
-                in_pos += 12;
-                if (blen > in_len - in_pos || blen > dst_len - out_pos) return false;
-                for (uint32_t k = 0; k < blen; k++) {
-                    uint8_t b = in[in_pos++];
-                    win[win_pos] = b;
-                    win_pos = (win_pos + 1) & (win_size - 1);
-                    dst[out_pos++] = b;
-                }
-                if (blen & 1u) { if (in_pos < in_len) in_pos++; }
-            } else {
-                return false;
             }
             if (cb) {
                 BOOL cont;
@@ -3726,6 +3762,20 @@ struct Pa19Lzxd {
                 if (!cont) {
                     cancelled = true;
                     return false;
+                }
+            }
+        }
+        if (e8_size > 0 && dst_len > 10) {
+            for (size_t i = 0; i + 10 <= dst_len; i++) {
+                if (dst[i] == 0xE8) {
+                    int32_t v = 0;
+                    memcpy(&v, dst + i + 1, 4);
+                    int32_t cur = (int32_t)i;
+                    if (v >= -cur && v < (int32_t)e8_size) {
+                        int32_t rel = (v >= 0) ? (v - cur) : (v + (int32_t)e8_size);
+                        memcpy(dst + i + 1, &rel, 4);
+                    }
+                    i += 4;
                 }
             }
         }
@@ -3811,8 +3861,8 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     if (magic == PA30_MAGIC_) return ERR_PATCH_NEWER_FORMAT_;
     if (magic != PA19_MAGIC_) return ERR_PATCH_CORRUPT_;
 
-    /* Full-file PA19 integrity check: CRC32 over entire patch including trailing 4-byte fixup == 0 */
-    if (tt_crc32(patch_buf, patch_size) != 0)
+    /* Full-file PA19 integrity check: CRC32 over entire patch including trailing 4-byte fixup == 0xFFFFFFFF */
+    if (tt_crc32(patch_buf, patch_size) != 0xFFFFFFFFu)
         return ERR_PATCH_CORRUPT_;
 
     Pa19Reader rd{ patch_buf + 4, patch_buf + patch_size - 4, 0 };
@@ -3840,7 +3890,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     for (uint8_t i = 0; i < input_count; i++) {
         int64_t delta = rd.svli();
         int64_t osz = 0;
-        if (rd.err || __builtin_sub_overflow((int64_t)patched_size, delta, &osz) ||
+        if (rd.err || __builtin_add_overflow((int64_t)patched_size, delta, &osz) ||
             osz < 0 || (uint64_t)osz > MAX_PA19_FILE_SZ)
             return ERR_PATCH_CORRUPT_;
         inputs[i].old_sz = (size_t)osz;
@@ -3855,6 +3905,8 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
                 ig_len > (uint64_t)osz - (uint64_t)ig_off)
                 return ERR_PATCH_CORRUPT_;
             inputs[i].ignores.push_back({ (ULONG)ig_off, (ULONG)ig_len });
+            if (ig_len > (uint64_t)INT64_MAX || __builtin_add_overflow(ig_off, (int64_t)ig_len, &ig_off))
+                return ERR_PATCH_CORRUPT_;
         }
         uint8_t n_ret = rd.u8();
         int64_t r_old = 0;
@@ -3881,76 +3933,112 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
             for (uint64_t k = 0; k + 1 < ic * 3; k++) (void)rd.uvli();
         }
         uint64_t ssz = rd.uvli();
-        if (rd.err || ssz > (uint64_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
+        if (rd.err || (!test_only && ssz > (uint64_t)(rd.end - rd.p))) return ERR_PATCH_CORRUPT_;
         inputs[i].stream_sz = (size_t)ssz;
     }
-    for (uint8_t i = 0; i < input_count; i++) {
-        if (inputs[i].stream_sz > (size_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
-        inputs[i].stream_ptr = rd.p;
-        rd.p += inputs[i].stream_sz;
+    if (!test_only) {
+        for (uint8_t i = 0; i < input_count; i++) {
+            if (inputs[i].stream_sz > (size_t)(rd.end - rd.p)) return ERR_PATCH_CORRUPT_;
+            inputs[i].stream_ptr = rd.p;
+            rd.p += inputs[i].stream_sz;
+        }
     }
+
+    auto write_out_buf = [&](const uint8_t *src_data, size_t src_sz) -> DWORD {
+        uint8_t *dst_buf = *new_buf_ptr;
+        if (!dst_buf) {
+            typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
+            auto pVAlloc = lookup_api<valloc_t>("kernel32", "VirtualAlloc");
+            dst_buf = pVAlloc ? (uint8_t *)pVAlloc(nullptr, src_sz ? src_sz : 1, 0x3000, 0x04) : nullptr;
+            if (!dst_buf) return ERROR_NOT_ENOUGH_MEMORY;
+            *new_buf_ptr = dst_buf;
+        } else {
+            if (new_buf_size < src_sz) return ERROR_INSUFFICIENT_BUFFER;
+            if (src_sz > 0 && !tt_mem_writable(dst_buf, src_sz)) return ERROR_INVALID_PARAMETER;
+        }
+        if (src_sz > 0) memcpy(dst_buf, src_data, src_sz);
+        if (new_size_out) *new_size_out = (ULONG)src_sz;
+        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
+            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
+        return ERROR_SUCCESS;
+    };
 
     /* Check if old file is already identical to patched target */
     if (old_size == patched_size && tt_crc32(old_buf, old_size) == patched_crc) {
         if (new_size_out) *new_size_out = (ULONG)patched_size;
-        return (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) ? ERR_PATCH_WRONG_FILE_ : ERR_PATCH_NOT_NECESSARY_;
+        if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
+            tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
+        if (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) return ERR_PATCH_NOT_NECESSARY_;
+        if (test_only) return ERROR_SUCCESS;
+        return write_out_buf(old_buf, old_size);
     }
 
     int matched = -1;
     for (uint8_t i = 0; i < input_count; i++) {
         if (inputs[i].old_sz != old_size) continue;
-        uint32_t c = crc32_with_ignores(old_buf, old_size, inputs[i].ignores);
+        std::vector<PATCH_IGNORE_RANGE_> zero_ranges = inputs[i].ignores;
+        for (const auto &rr : inputs[i].retains)
+            zero_ranges.push_back({ rr.OffsetInOldFile, rr.LengthInBytes });
+        uint32_t c = crc32_with_ignores(old_buf, old_size, zero_ranges);
         if (c == inputs[i].old_crc) { matched = (int)i; break; }
     }
     if (matched < 0) return ERR_PATCH_WRONG_FILE_;
 
     if (new_size_out) *new_size_out = (ULONG)patched_size;
+    if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_))
+        tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
     if (test_only) return ERROR_SUCCESS;
 
-    /* Determine LZX window size */
-    size_t combined = 0;
-    if (!tt::checked_add((size_t)old_size, (size_t)patched_size, &combined))
-        return ERR_PATCH_DECODE_FAILURE_;
-    uint32_t win_bits = 15;
-    while ((1ull << win_bits) < combined && win_bits < ((options & PATCH_OPT_USE_LZX_LARGE_) ? 25u : 23u))
-        win_bits++;
-
-    std::vector<uint8_t> out((size_t)patched_size);
-    Pa19Lzxd dec;
-    bool cancelled = false;
-    if (!dec.decode(inputs[matched].stream_ptr, inputs[matched].stream_sz,
-                    old_buf, old_size, out.data(), out.size(), win_bits, cb, cb_ctx, cancelled)) {
-        return cancelled ? ERROR_CANCELLED_ : ERR_PATCH_DECODE_FAILURE_;
-    }
-
-    /* Copy retain ranges from old file */
-    for (const auto &rr : inputs[matched].retains) {
-        if (rr.LengthInBytes > 0 && old_buf && !out.empty() &&
-            rr.OffsetInOldFile <= old_size && rr.LengthInBytes <= old_size - rr.OffsetInOldFile &&
-            rr.OffsetInNewFile <= out.size() && rr.LengthInBytes <= out.size() - rr.OffsetInNewFile) {
-            memcpy(out.data() + rr.OffsetInNewFile, old_buf + rr.OffsetInOldFile, rr.LengthInBytes);
+    /* Prepare normalized old buffer (ignores + retains zeroed) for LZXD reference window */
+    std::unique_ptr<uint8_t[]> old_norm;
+    if (old_buf && old_size > 0) {
+        old_norm.reset(new (std::nothrow) uint8_t[old_size]);
+        if (!old_norm) return ERROR_NOT_ENOUGH_MEMORY;
+        memcpy(old_norm.get(), old_buf, old_size);
+        for (const auto &ig : inputs[matched].ignores) {
+            if (ig.OffsetInOldFile < old_size)
+                memset(old_norm.get() + ig.OffsetInOldFile, 0, std::min<size_t>(ig.LengthInBytes, old_size - ig.OffsetInOldFile));
+        }
+        for (const auto &rr : inputs[matched].retains) {
+            if (rr.OffsetInOldFile < old_size)
+                memset(old_norm.get() + rr.OffsetInOldFile, 0, std::min<size_t>(rr.LengthInBytes, old_size - rr.OffsetInOldFile));
         }
     }
 
-    if (tt_crc32(out.data(), out.size()) != patched_crc)
+    /* Determine LZX window size (PA19 minimum is 128 KiB = 1<<17, 34 position slots) */
+    size_t combined = 0;
+    if (!tt::checked_add((size_t)old_size, (size_t)patched_size, &combined))
+        return ERR_PATCH_DECODE_FAILURE_;
+    uint32_t win_bits = 17;
+    while ((1ull << win_bits) < combined && win_bits < ((options & PATCH_OPT_USE_LZX_LARGE_) ? 25u : 23u))
+        win_bits++;
+
+    std::unique_ptr<uint8_t[]> out;
+    if (patched_size > 0) {
+        out.reset(new (std::nothrow) uint8_t[(size_t)patched_size]);
+        if (!out) return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    Pa19Lzxd dec;
+    bool cancelled = false, oom = false;
+    if (!dec.decode(inputs[matched].stream_ptr, inputs[matched].stream_sz,
+                    old_norm.get(), old_norm ? old_size : 0,
+                    out.get(), (size_t)patched_size, win_bits, cb, cb_ctx, cancelled, oom)) {
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : (cancelled ? ERROR_CANCELLED_ : ERR_PATCH_DECODE_FAILURE_);
+    }
+
+    if (tt_crc32(out.get(), (size_t)patched_size) != patched_crc)
         return ERR_PATCH_DECODE_FAILURE_;
 
-    uint8_t *dst_buf = *new_buf_ptr;
-    if (!dst_buf) {
-        typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
-        auto pVAlloc = lookup_api<valloc_t>("kernel32", "VirtualAlloc");
-        dst_buf = pVAlloc ? (uint8_t *)pVAlloc(nullptr, out.size() ? out.size() : 1, 0x3000, 0x04) : nullptr;
-        if (!dst_buf) return ERROR_NOT_ENOUGH_MEMORY;
-        *new_buf_ptr = dst_buf;
-    } else {
-        if (new_buf_size < out.size()) return ERROR_INSUFFICIENT_BUFFER;
-        if (!out.empty() && !tt_mem_writable(dst_buf, out.size())) return ERROR_INVALID_PARAMETER;
+    /* Copy retain ranges from original old file into decoded output */
+    for (const auto &rr : inputs[matched].retains) {
+        if (rr.LengthInBytes > 0 && old_buf && out &&
+            rr.OffsetInOldFile <= old_size && rr.LengthInBytes <= old_size - rr.OffsetInOldFile &&
+            rr.OffsetInNewFile <= (size_t)patched_size && rr.LengthInBytes <= (size_t)patched_size - rr.OffsetInNewFile) {
+            memcpy(out.get() + rr.OffsetInNewFile, old_buf + rr.OffsetInOldFile, rr.LengthInBytes);
+        }
     }
-    if (!out.empty()) memcpy(dst_buf, out.data(), out.size());
-    if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
-        tt_ft100_store(tt_unix_sec_to_ft100(timestamp), new_time_out);
-    }
-    return ERROR_SUCCESS;
+
+    return write_out_buf(out.get(), (size_t)patched_size);
 }
 
 static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u16str *new_w,
@@ -3989,12 +4077,17 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
             return FALSE;
         }
         std::string nu = win_to_unix_u16(*new_w);
+        errno = 0;
         bool ok = !nu.empty() && tt_write_file_atomic(nu.c_str(), out_ptr, out_sz, 0644, true);
+        int werr = errno;
         if (out_ptr) {
             if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                 pVf(out_ptr, 0, 0x8000);
         }
-        if (!ok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+        if (!ok) {
+            tt_set_last_error((werr == ENOENT || werr == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : ERROR_WRITE_FAULT_);
+            return FALSE;
+        }
     }
     tt_set_last_error(0);
     return TRUE;

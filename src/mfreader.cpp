@@ -23,6 +23,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
@@ -105,6 +106,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     IMFByteStream_ *bytes_ = nullptr;
+    IMFAttributes_ *attrs_ = nullptr;
     std::vector<Stream> streams_;
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     tt_mf_ifaces::IMFSourceReaderCallback2_ *callback2_ = nullptr;
@@ -343,6 +345,7 @@ public:
         tt_av_close(&fmt_, &io_);
         if (frame_) av.av_frame_free(&frame_);
         if (bytes_) bytes_->Release();
+        if (attrs_) attrs_->Release();
         if (callback2_) callback2_->Release();
         if (callback_) callback_->Release();
         tt_mf_texture_pool_release(pool_);
@@ -352,6 +355,8 @@ public:
     HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
         if (attrs) {
+            attrs_ = attrs;
+            attrs_->AddRef();
             attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
             if (callback_ && tt_mf_ifaces::probe_vtable(callback_, 6)) {
                 if (callback_->QueryInterface(tt_mf_ifaces::IID_IMFSourceReaderCallback2, (void **)&callback2_) < 0)
@@ -382,6 +387,11 @@ public:
             s.current = s.native;
         }
         if (streams_.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        if (fmt_->iformat && fmt_->iformat->name && strstr(fmt_->iformat->name, "mp4")) {
+            std::stable_sort(streams_.begin(), streams_.end(), [](const Stream &a, const Stream &b) {
+                return !a.video && b.video;
+            });
+        }
         return S_OK;
     }
 
@@ -417,7 +427,7 @@ public:
         tt::ScopedLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        if (type_index > 0) return MF_E_NO_MORE_TYPES;
+        if (type_index > 0 && type_index != 0xFFFFFFFFu /* MF_SOURCE_READER_CURRENT_TYPE_INDEX */) return MF_E_NO_MORE_TYPES;
         tt_mf_create_media_type(type);   /* a copy: the caller may change it */
         s->native->CopyAllItems(*type);
         return S_OK;
@@ -548,9 +558,8 @@ public:
     HRESULT WINAPI ReadSample(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
     {
         if (callback_) {   /* asynchronous: the answer comes through OnReadSample */
-            if (actual || sflags || ts || sample) return MF_E_INVALIDREQUEST;
+            if (actual || sflags || ts || sample) return E_INVALIDARG;
             tt::ScopedLock l(lock_);
-            if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
             if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
             requests_.push_back({ index, flags, false });
             async_kick_locked(this);
@@ -1168,7 +1177,56 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromByteStream(IMFByteStream_ *bs, 
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     return create_reader("", bs, attrs, out);
 }
+/* Outside anonymous namespace (prevent GCC IPA devirtualization on guest/DXVA2 COM objects) */
+struct IDirect3DDeviceManager9_r : tt::IUnknown {
+    virtual HRESULT WINAPI ResetDevice(tt::IUnknown *dev, UINT token) = 0;
+    virtual HRESULT WINAPI OpenDeviceHandle(HANDLE *h) = 0;
+    virtual HRESULT WINAPI CloseDeviceHandle(HANDLE h) = 0;
+    virtual HRESULT WINAPI TestDevice(HANDLE h) = 0;
+    virtual HRESULT WINAPI LockDevice(HANDLE h, void **dev, BOOL block) = 0;
+    virtual HRESULT WINAPI UnlockDevice(HANDLE h, BOOL save_state) = 0;
+    virtual HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) = 0;
+};
+
 namespace {
+
+static bool is_rgb_subtype_r(const GUID &sub)
+{
+    static constexpr GUID MF_RGB565_ = { 0x17, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    static constexpr GUID MF_RGB555_ = { 0x18, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+    return tt_guid_eq(sub, MFVideoFormat_RGB32) || tt_guid_eq(sub, MFVideoFormat_ARGB32) ||
+           tt_guid_eq(sub, MFVideoFormat_RGB24) || tt_guid_eq(sub, MF_RGB565_) || tt_guid_eq(sub, MF_RGB555_);
+}
+
+static void prepare_vp_out_type(IMFMediaType_ *dst, IMFMediaType_ *req, IMFMediaType_ *nat)
+{
+    dst->SetUINT32(MF_MT_COMPRESSED, 0);
+    dst->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    dst->SetUINT32(MF_MT_INTERLACE_MODE, 2);
+    dst->DeleteItem(MF_MT_DEFAULT_STRIDE);
+    dst->DeleteItem(MF_MT_PIXEL_ASPECT_RATIO);
+    ULONGLONG req_fs = 0;
+    if (req && req->GetUINT64(MF_MT_FRAME_SIZE, &req_fs) >= 0 && (UINT32)(req_fs >> 32) && (UINT32)req_fs) {
+        dst->SetUINT64(MF_MT_FRAME_SIZE, req_fs);
+        return;
+    }
+    ULONGLONG fs = 0, par = 0;
+    if (nat && nat->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 &&
+        nat->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0) {
+        UINT32 w = (UINT32)(fs >> 32), h = (UINT32)fs;
+        UINT32 num = (UINT32)(par >> 32), den = (UINT32)par;
+        if (w && h && num && den && num != den) {
+            if (num < den) {
+                uint64_t nh = ((uint64_t)h * den + num / 2u) / num;
+                if (nh > 0 && nh <= 0xFFFFFFFEull) h = (UINT32)((nh + 1ull) & ~1ull);
+            } else {
+                uint64_t nw = ((uint64_t)w * num + den / 2u) / den;
+                if (nw > 0 && nw <= 0xFFFFFFFEull) w = (UINT32)((nw + 1ull) & ~1ull);
+            }
+            dst->SetUINT64(MF_MT_FRAME_SIZE, ((ULONGLONG)w << 32) | h);
+        }
+    }
+}
 
 struct MtBox {
     IMFMediaType_ *p;
@@ -1220,7 +1278,11 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
+    IMFAttributes_ *attrs_ = nullptr;
     tt::IUnknown *d3d_mgr_ = nullptr;
+    bool enable_vp_ = false;
+    bool enable_adv_vp_ = false;
+    bool flush_sticky_ = false;
     std::vector<StreamInfo> streams_;
     bool shutdown_src_ = false;
     bool need_restart_ = true;
@@ -1373,6 +1435,7 @@ public:
         }
         if (callback_) callback_->Release();
         if (d3d_mgr_) d3d_mgr_->Release();
+        if (attrs_) attrs_->Release();
         if (pd_) pd_->Release();
         if (source_) {
             if (shutdown_src_) source_->Shutdown();
@@ -1391,8 +1454,15 @@ public:
         UINT32 dis = 0;
         if (attrs && attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis)
             want_shutdown = false;
-        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&d3d_mgr_);
-        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+        if (attrs) {
+            attrs_ = attrs;
+            attrs_->AddRef();
+            UINT32 vp = 0, adv = 0;
+            if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, &vp) >= 0 && vp) enable_vp_ = true;
+            if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, &adv) >= 0 && adv) enable_adv_vp_ = true;
+            attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&d3d_mgr_);
+            attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+        }
         if (callback_ && !tt_mf_ifaces::probe_vtable(callback_, 6)) callback_ = nullptr;   /* not a callback: never called */
         source_ = src;
         source_->AddRef();
@@ -1493,6 +1563,7 @@ public:
         /* streams_, sd, and native are immutable after init() */
         StreamInfo *s = stream_of(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (mt_idx == 0xFFFFFFFFu /* MF_SOURCE_READER_CURRENT_TYPE_INDEX */) mt_idx = 0;
         IMFStreamDescriptor_ *sd = s->sd;
         IMFMediaType_ *nat = s->native;
         HRESULT hr = MF_E_NO_MORE_TYPES;
@@ -1560,6 +1631,7 @@ public:
         IMFMediaType_ *t = nullptr;
         GUID nmajor_saved = {}, nsub_saved = {}, major_saved = {}, sub_saved = {};
         bool want_dec_mft = false;
+        bool nat_raw_vid = false;
         if (nat) {
             GUID major = {}, sub = {}, nmajor = {}, nsub = {};
             if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
@@ -1567,11 +1639,33 @@ public:
             nat->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             nat->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-            if (tt_guid_eq(sub, nsub)) {
+            bool same_native = tt_guid_eq(sub, nsub);
+            if (same_native && tt_guid_eq(major, MFMediaType_Audio)) {
+                UINT32 nb = 0, rb = 0, nc = 0, rc = 0, ns = 0, rs = 0;
+                if ((nat->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &nb) >= 0 && type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &rb) >= 0 && nb != rb) ||
+                    (nat->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &nc) >= 0 && type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &rc) >= 0 && nc != rc) ||
+                    (nat->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &ns) >= 0 && type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rs) >= 0 && ns != rs))
+                    same_native = false;
+            }
+            if (same_native) {
                 HRESULT hr = tt_mf_create_media_type(&t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
                 type->CopyAllItems(t);
             } else {
+                if (tt_guid_eq(major, MFMediaType_Audio) && tt_guid_eq(sub, nsub))
+                    return MF_E_TOPO_CODEC_NOT_FOUND;
+                bool sw = false;
+                if (tt_guid_eq(major, MFMediaType_Video)) {
+                    if (tt_av_pixel_format(sub, &sw) == AV_PIX_FMT_NONE)
+                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    nat_raw_vid = (tt_av_pixel_format(nsub, &sw) != AV_PIX_FMT_NONE);
+                    if (nat_raw_vid) {
+                        if (!enable_adv_vp_) {
+                            if (!enable_vp_ || is_rgb_subtype_r(nsub) || !is_rgb_subtype_r(sub))
+                                return MF_E_TOPO_CODEC_NOT_FOUND;
+                        }
+                    }
+                }
                 TtAvOut o;
                 HRESULT hr = tt_av_output_type(type, nat, &o, &t);
                 if (hr < 0 || !t) return hr == MF_E_INVALIDMEDIATYPE ? MF_E_TOPO_CODEC_NOT_FOUND : (hr < 0 ? hr : E_OUTOFMEMORY);
@@ -1586,48 +1680,17 @@ public:
             if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
             type->CopyAllItems(t);
         }
-        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
+
+        IMFTransform_ *mft = nullptr;
+        IMFTransform_ *vp_mft = nullptr;
+        IMFMediaType_ *final_mt = t;
         if (want_dec_mft) {
+            IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
             if (nat && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
                 nat->CopyAllItems(native_ref);
             if (tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
                 t->CopyAllItems(cur_ref);
-        }
-        MtBox *next = new (std::nothrow) MtBox(t);
-        if (!next) {
-            t->Release();
-            if (native_ref) native_ref->Release();
-            if (cur_ref) cur_ref->Release();
-            return E_OUTOFMEMORY;
-        }
-        MtBox *old = nullptr;
-        tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
-        tt_mf_ifaces::ComRef<IMFTransform_> *old_vp = nullptr;
-        bool pinned = false;
-        {
-            tt::ScopedLock l(lock_);
-            StreamInfo *s = stream_of(index);
-            if (!s) {
-                l.unlock();
-                next->unpin();
-                if (native_ref) native_ref->Release();
-                if (cur_ref) cur_ref->Release();
-                return MF_E_INVALIDSTREAMNUMBER;
-            }
-            old = s->current;
-            s->current = next;
-            old_mft = s->dec_mft;
-            s->dec_mft = nullptr;
-            old_vp = s->vp_mft;
-            s->vp_mft = nullptr;
-            if (want_dec_mft && native_ref && cur_ref) { next->pin(); pinned = true; }
-        }
-        if (old) old->unpin();
-        if (old_mft) old_mft->drop();
-        if (old_vp) old_vp->drop();
-        if (pinned) {
-            IMFTransform_ *mft = nullptr;
-            IMFTransform_ *vp_mft = nullptr;
+
             auto attach_d3d = [&](IMFTransform_ *cand) {
                 if (!d3d_mgr_ || !cand) return;
                 IMFAttributes_ *ma = nullptr;
@@ -1640,148 +1703,208 @@ public:
                     if (ok) cand->ProcessMessage(2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)d3d_mgr_);
                 }
             };
-            /* Prefer registered local/sync decoder MFTs (MFTEnumEx) before built-in CLSID fallback */
-            struct MFT_RTI_ { GUID major, sub; };
-            typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
-            typedef void (WINAPI *free_t)(void *);
-            auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
-            auto pCoFree = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
-            if (pEnumEx) {
-                GUID cat = tt_guid_eq(nmajor_saved, MFMediaType_Video) ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
-                MFT_RTI_ in_info = { nmajor_saved, nsub_saved };
-                MFT_RTI_ out_info = { major_saved, sub_saved };
-                IMFActivate_ **acts = nullptr;
-                UINT32 nacts = 0;
-                if (pEnumEx(cat, 0x10u | 0x01u | 0x40u /* LOCALMFT | SYNCMFT | SORTANDFILTER */, &in_info, &out_info, &acts, &nacts) >= 0 && acts) {
-                    for (UINT32 i = 0; i < nacts; i++) {
-                        if (!mft && acts[i]) {
-                            IMFTransform_ *cand = nullptr;
-                            if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
-                                attach_d3d(cand);
-                                if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0) {
-                                    mft = cand;
-                                } else {
-                                    cand->Release();
+            auto try_set_direct_out = [&](IMFTransform_ *cand, const GUID &want_sub) -> bool {
+                for (DWORD j = 0; j < 32; j++) {
+                    IMFMediaType_ *avail = nullptr;
+                    if (cand->GetOutputAvailableType(0, j, &avail) < 0 || !avail) break;
+                    GUID asub = {};
+                    bool match = (avail->GetGUID(MF_MT_SUBTYPE, &asub) >= 0 && tt_guid_eq(asub, want_sub));
+                    if (match && cand->SetOutputType(0, avail, 0) >= 0) {
+                        avail->Release();
+                        return true;
+                    }
+                    avail->Release();
+                }
+                return cand->SetOutputType(0, cur_ref, 0) >= 0;
+            };
+            auto build_vp_out = [&]() -> IMFMediaType_ * {
+                IMFMediaType_ *vpo = nullptr;
+                if (tt_mf_create_media_type(&vpo) >= 0 && vpo) {
+                    cur_ref->CopyAllItems(vpo);
+                    prepare_vp_out_type(vpo, type, native_ref);
+                }
+                return vpo;
+            };
+
+            HRESULT setup_hr = S_OK;
+            if (nat_raw_vid) {
+                if (enable_adv_vp_) {
+                    IMFTransform_ *vp = nullptr;
+                    IMFMediaType_ *vpo = build_vp_out();
+                    if (vpo && tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
+                        if (vp->SetInputType(0, native_ref, 0) >= 0 && vp->SetOutputType(0, vpo, 0) >= 0) {
+                            vp_mft = vp;
+                        } else {
+                            vp->Release();
+                            setup_hr = MF_E_TOPO_CODEC_NOT_FOUND;
+                        }
+                    } else {
+                        setup_hr = MF_E_TOPO_CODEC_NOT_FOUND;
+                    }
+                    if (vpo) vpo->Release();
+                }
+                /* else: enable_vp_ && YUV->RGB32: built-in simple converter, no exposed MFT */
+            } else if (native_ref && cur_ref) {
+                struct MFT_RTI_ { GUID major, sub; };
+                typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
+                typedef void (WINAPI *free_t)(void *);
+                auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
+                auto pCoFree = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+                auto try_decoder_cand = [&](IMFTransform_ *cand, bool allow_chain) -> bool {
+                    attach_d3d(cand);
+                    if (cand->SetInputType(0, native_ref, 0) < 0) return false;
+                    if (try_set_direct_out(cand, sub_saved)) {
+                        mft = cand;
+                        return true;
+                    }
+                    if (!allow_chain || !tt_guid_eq(nmajor_saved, MFMediaType_Video)) return false;
+                    if (!enable_vp_ && !enable_adv_vp_) return false;
+                    if (!enable_adv_vp_ && !is_rgb_subtype_r(sub_saved)) return false;
+                    for (DWORD j = 0; j < 32; j++) {
+                        IMFMediaType_ *dec_out = nullptr;
+                        if (cand->GetOutputAvailableType(0, j, &dec_out) < 0 || !dec_out) break;
+                        if (cand->SetOutputType(0, dec_out, 0) >= 0) {
+                            if (enable_adv_vp_) {
+                                IMFTransform_ *vp = nullptr;
+                                IMFMediaType_ *vpo = build_vp_out();
+                                if (vpo && tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
+                                    if (vp->SetInputType(0, dec_out, 0) >= 0 && vp->SetOutputType(0, vpo, 0) >= 0) {
+                                        mft = cand;
+                                        vp_mft = vp;
+                                    } else {
+                                        vp->Release();
+                                    }
                                 }
+                                if (vpo) vpo->Release();
+                            } else {
+                                /* enable_vp_ && !enable_adv_vp_ && RGB target: expose only decoder (YUV out) */
+                                mft = cand;
                             }
                         }
-                        if (acts[i]) acts[i]->Release();
+                        dec_out->Release();
+                        if (mft) return true;
                     }
-                    if (pCoFree) pCoFree(acts);
-                }
-                /* If no decoder outputs the requested subtype directly, chain decoder -> VideoProcessorMFT */
-                if (!mft && tt_guid_eq(nmajor_saved, MFMediaType_Video)) {
-                    acts = nullptr;
-                    nacts = 0;
-                    if (pEnumEx(cat, 0x10u | 0x01u | 0x40u, &in_info, nullptr, &acts, &nacts) >= 0 && acts) {
+                    return false;
+                };
+                if (pEnumEx) {
+                    GUID cat = tt_guid_eq(nmajor_saved, MFMediaType_Video) ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
+                    MFT_RTI_ in_info = { nmajor_saved, nsub_saved };
+                    MFT_RTI_ out_info = { major_saved, sub_saved };
+                    IMFActivate_ **acts = nullptr;
+                    UINT32 nacts = 0;
+                    if (pEnumEx(cat, 0x10u | 0x01u | 0x40u, &in_info, &out_info, &acts, &nacts) >= 0 && acts) {
                         for (UINT32 i = 0; i < nacts; i++) {
                             if (!mft && acts[i]) {
                                 IMFTransform_ *cand = nullptr;
                                 if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
-                                    attach_d3d(cand);
-                                    if (cand->SetInputType(0, native_ref, 0) >= 0) {
-                                        if (cand->SetOutputType(0, cur_ref, 0) >= 0) {
-                                            mft = cand;
-                                        } else {
-                                            for (DWORD j = 0; j < 32 && !mft; j++) {
-                                                IMFMediaType_ *dec_out = nullptr;
-                                                if (cand->GetOutputAvailableType(0, j, &dec_out) < 0 || !dec_out) break;
-                                                if (cand->SetOutputType(0, dec_out, 0) >= 0) {
-                                                    IMFTransform_ *vp = nullptr;
-                                                    if (tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
-                                                        if (vp->SetInputType(0, dec_out, 0) >= 0 && vp->SetOutputType(0, cur_ref, 0) >= 0) {
-                                                            mft = cand;
-                                                            vp_mft = vp;
-                                                        } else {
-                                                            vp->Release();
-                                                        }
-                                                    }
-                                                }
-                                                dec_out->Release();
-                                            }
-                                            if (!mft) cand->Release();
-                                        }
-                                    } else {
-                                        cand->Release();
-                                    }
+                                    if (!try_decoder_cand(cand, false)) cand->Release();
                                 }
                             }
                             if (acts[i]) acts[i]->Release();
                         }
                         if (pCoFree) pCoFree(acts);
                     }
-                }
-            }
-            if (!mft) {
-                if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
-                    IMFTransform_ *cand = nullptr;
-                    if (tt_com_create(*clsid, IID_IMFTransform, (void **)&cand) >= 0 && cand) {
-                        attach_d3d(cand);
-                        if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0)
-                            mft = cand;
-                        else
-                            cand->Release();
-                    }
-                }
-            }
-            if (mft) {
-                IMFTransform_ *tail = vp_mft ? vp_mft : mft;
-                IMFMediaType_ *actual_out = nullptr;
-                MtBox *updated_cur = nullptr;
-                if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
-                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
-                    ULONGLONG u64 = 0;
-                    UINT32 u32 = 0;
-                    if (actual_out->GetUINT64(MF_MT_FRAME_RATE, &u64) < 0 &&
-                        ((cur_ref && cur_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0) ||
-                         (native_ref && native_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0)))
-                        actual_out->SetUINT64(MF_MT_FRAME_RATE, u64);
-                    if (native_ref) {
-                        if (actual_out->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) < 0 &&
-                            native_ref->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) >= 0)
-                            actual_out->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, u32);
-                        if (native_ref->GetUINT32(MF_MT_INTERLACE_MODE, &u32) >= 0)
-                            actual_out->SetUINT32(MF_MT_INTERLACE_MODE, u32);
-                        static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
-                        if (actual_out->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) < 0 &&
-                            native_ref->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) >= 0)
-                            actual_out->SetUINT32(MF_MT_VIDEO_ROTATION_, u32);
-                    }
-                    updated_cur = new (std::nothrow) MtBox(actual_out);
-                    if (!updated_cur) actual_out->Release();
-                }
-                auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
-                auto *vp_ref = vp_mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(vp_mft) : nullptr;
-                tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
-                tt_mf_ifaces::ComRef<IMFTransform_> *drop_vp = nullptr;
-                MtBox *drop_cur = nullptr;
-                {
-                    tt::ScopedLock l(lock_);
-                    if (StreamInfo *s = stream_of(index); s && s->current == next) {
-                        drop_mft = s->dec_mft;
-                        s->dec_mft = ref;
-                        ref = nullptr;
-                        drop_vp = s->vp_mft;
-                        s->vp_mft = vp_ref;
-                        vp_ref = nullptr;
-                        if (updated_cur) {
-                            drop_cur = s->current;
-                            s->current = updated_cur;
-                            updated_cur = nullptr;
+                    if (!mft && tt_guid_eq(nmajor_saved, MFMediaType_Video)) {
+                        acts = nullptr; nacts = 0;
+                        if (pEnumEx(cat, 0x10u | 0x01u | 0x40u, &in_info, nullptr, &acts, &nacts) >= 0 && acts) {
+                            for (UINT32 i = 0; i < nacts; i++) {
+                                if (!mft && acts[i]) {
+                                    IMFTransform_ *cand = nullptr;
+                                    if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                                        if (!try_decoder_cand(cand, true)) cand->Release();
+                                    }
+                                }
+                                if (acts[i]) acts[i]->Release();
+                            }
+                            if (pCoFree) pCoFree(acts);
                         }
                     }
                 }
+                if (!mft) {
+                    if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
+                        IMFTransform_ *cand = nullptr;
+                        if (tt_com_create(*clsid, IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                            if (!try_decoder_cand(cand, true)) cand->Release();
+                        }
+                    }
+                }
+                if (!mft && tt_guid_eq(nmajor_saved, MFMediaType_Video)) {
+                    setup_hr = (!enable_vp_ && !enable_adv_vp_) ? MF_E_INVALIDMEDIATYPE : MF_E_TOPO_CODEC_NOT_FOUND;
+                }
+            }
+            if (setup_hr < 0) {
+                if (mft) mft->Release();
+                if (vp_mft) vp_mft->Release();
+                if (native_ref) native_ref->Release();
+                if (cur_ref) cur_ref->Release();
+                t->Release();
+                return setup_hr;
+            }
+            IMFTransform_ *tail = vp_mft ? vp_mft : mft;
+            bool use_tail_type = tail && (vp_mft != nullptr || !(enable_vp_ && !enable_adv_vp_ && is_rgb_subtype_r(sub_saved)));
+            if (use_tail_type) {
+                IMFMediaType_ *actual_out = nullptr;
+                if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
+                    if (tt_guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
+                    if (!vp_mft) {
+                        ULONGLONG u64 = 0;
+                        UINT32 u32 = 0;
+                        if (actual_out->GetUINT64(MF_MT_FRAME_RATE, &u64) < 0 &&
+                            ((cur_ref && cur_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0) ||
+                             (native_ref && native_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0)))
+                            actual_out->SetUINT64(MF_MT_FRAME_RATE, u64);
+                        if (native_ref) {
+                            if (actual_out->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) < 0 &&
+                                native_ref->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) >= 0)
+                                actual_out->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, u32);
+                            if (native_ref->GetUINT32(MF_MT_INTERLACE_MODE, &u32) >= 0)
+                                actual_out->SetUINT32(MF_MT_INTERLACE_MODE, u32);
+                            static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
+                            if (actual_out->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) < 0 &&
+                                native_ref->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) >= 0)
+                                actual_out->SetUINT32(MF_MT_VIDEO_ROTATION_, u32);
+                        }
+                    }
+                    final_mt->Release();
+                    final_mt = actual_out;
+                }
+            }
+            if (native_ref) native_ref->Release();
+            if (cur_ref) cur_ref->Release();
+        }
+
+        MtBox *next = new (std::nothrow) MtBox(final_mt);
+        if (!next) {
+            final_mt->Release();
+            if (mft) mft->Release();
+            if (vp_mft) vp_mft->Release();
+            return E_OUTOFMEMORY;
+        }
+        auto *ref = mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft) : nullptr;
+        auto *vp_ref = vp_mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(vp_mft) : nullptr;
+        MtBox *old = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *old_vp = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            StreamInfo *s = stream_of(index);
+            if (!s) {
+                l.unlock();
+                next->unpin();
                 if (ref) ref->drop();
                 if (vp_ref) vp_ref->drop();
-                if (drop_mft) drop_mft->drop();
-                if (drop_vp) drop_vp->drop();
-                if (updated_cur) updated_cur->unpin();
-                if (drop_cur) drop_cur->unpin();
+                return MF_E_INVALIDSTREAMNUMBER;
             }
-            next->unpin();
+            old = s->current;
+            s->current = next;
+            old_mft = s->dec_mft;
+            s->dec_mft = ref;
+            old_vp = s->vp_mft;
+            s->vp_mft = vp_ref;
         }
-        if (native_ref) native_ref->Release();
-        if (cur_ref) cur_ref->Release();
+        if (old) old->unpin();
+        if (old_mft) old_mft->drop();
+        if (old_vp) old_vp->drop();
         return S_OK;
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
@@ -1799,10 +1922,9 @@ public:
     HRESULT WINAPI ReadSample(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample) override
     {
         if (callback_) {   /* asynchronous: the answer comes through OnReadSample */
-            if (actual || stream_flags || ts || sample) return MF_E_INVALIDREQUEST;
+            if (actual || stream_flags || ts || sample) return E_INVALIDARG;
             tt::ScopedLock l(lock_);
-            if (index != ALL_STREAMS && !stream_of(index)) return MF_E_INVALIDSTREAMNUMBER;
-            if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
+            if (flushes_ || flush_sticky_) return MF_E_NOTACCEPTING;   /* a flush is pending */
             requests_.push_back({ index, flags, false });
             async_kick_locked(this);
             return S_OK;
@@ -1820,28 +1942,20 @@ public:
             tt::ScopedLock l(lock_);
             if (index == ALL_STREAMS /* MF_SOURCE_READER_ANY_STREAM */) {
                 bool found = false;
+                LONGLONG best_ts = 0;
                 for (size_t i = 0; i < streams_.size(); i++) {
-                    if (streams_[i].selected && !streams_[i].eos && !streams_[i].has_ts) {
+                    if (!streams_[i].selected || streams_[i].eos) continue;
+                    if (!found || streams_[i].last_ts < best_ts) {
+                        best_ts = streams_[i].last_ts;
                         idx = (DWORD)i;
                         found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    LONGLONG best_ts = 0;
-                    for (size_t i = 0; i < streams_.size(); i++) {
-                        if (!streams_[i].selected || streams_[i].eos) continue;
-                        if (!found || streams_[i].last_ts < best_ts) {
-                            best_ts = streams_[i].last_ts;
-                            idx = (DWORD)i;
-                            found = true;
-                        }
                     }
                 }
                 if (!found) {
                     bool any_sel = false;
                     for (size_t i = 0; i < streams_.size(); i++) if (streams_[i].selected) { idx = (DWORD)i; any_sel = true; break; }
                     if (!any_sel) {
+                        if (actual) *actual = index;
                         if (stream_flags) *stream_flags = RF_ERROR;
                         return MF_E_INVALIDREQUEST;
                     }
@@ -1857,7 +1971,7 @@ public:
                     return MF_E_INVALIDSTREAMNUMBER;
                 }
                 if (!s->selected) {
-                    if (actual) *actual = idx;
+                    if (actual) *actual = index;
                     if (stream_flags) *stream_flags = RF_ERROR;
                     return MF_E_INVALIDREQUEST;
                 }
@@ -1937,140 +2051,245 @@ public:
                 tt_mf_ifaces::ComRef<IMFTransform_> *vp_ref = nullptr;
                 {
                     tt::ScopedLock l(lock_);
-                    if (idx < streams_.size() && streams_[idx].dec_mft) {
-                        mft_ref = streams_[idx].dec_mft;
-                        mft_ref->grab();
-                        if (streams_[idx].vp_mft) {
-                            vp_ref = streams_[idx].vp_mft;
-                            vp_ref->grab();
-                        }
+                    if (idx < streams_.size()) {
+                        if (streams_[idx].dec_mft) { mft_ref = streams_[idx].dec_mft; mft_ref->grab(); }
+                        if (streams_[idx].vp_mft) { vp_ref = streams_[idx].vp_mft; vp_ref->grab(); }
                     }
                 }
-                if (mft_ref && smp) {
-                    IMFTransform_ *mft = mft_ref->ptr;
-                    auto make_out_sample = [&](const MFT_OUTPUT_STREAM_INFO_ &osi) -> IMFSample_ * {
+                if ((mft_ref || vp_ref) && smp) {
+                    auto make_out_sample = [&](IMFTransform_ *t_mft, const MFT_OUTPUT_STREAM_INFO_ &osi, bool allow_d3d) -> IMFSample_ * {
                         if (osi.dwFlags & (0x100u | 0x200u)) return nullptr;
                         IMFSample_ *os = nullptr;
+                        if (tt_mf_create_sample(&os) < 0 || !os) return nullptr;
                         IMFMediaBuffer_ *ob = nullptr;
-                        DWORD align = osi.cbSize ? osi.cbSize : 1u;
-                        DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
-                        if (!cb) cb = align;
-                        if (tt_mf_create_sample(&os) >= 0 && os) {
-                            if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
-                                os->AddBuffer(ob);
-                                ob->Release();
-                                return os;
+                        IMFMediaType_ *omt = nullptr;
+                        if (t_mft && t_mft->GetOutputCurrentType(0, &omt) >= 0 && omt) {
+                            GUID maj = {}, sub = {};
+                            ULONGLONG fs = 0;
+                            if (omt->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video) &&
+                                omt->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 &&
+                                omt->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) {
+                                UINT w = (UINT)(fs >> 32), h = (UINT)fs;
+                                if (w && h) {
+                                    if (allow_d3d && d3d_mgr_) {
+                                        static constexpr GUID IID_IDirect3DDeviceManager9_loc = { 0xa0cade0f, 0x06d5, 0x4cf4, { 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75 } };
+                                        static constexpr GUID MF_SA_MIN_OUT_CNT = { 0x851745d5, 0xc3d6, 0x476d, { 0x95, 0x27, 0x49, 0x8e, 0xf2, 0xd1, 0x0d, 0x18 } };
+                                        IDirect3DDeviceManager9_r *dm9 = nullptr;
+                                        IMFDXGIDeviceManager_ *dxgi = nullptr;
+                                        if (d3d_mgr_->QueryInterface(IID_IDirect3DDeviceManager9_loc, (void **)&dm9) >= 0 && dm9) {
+                                            IMFAttributes_ *va = nullptr;
+                                            if (t_mft->GetAttributes(&va) >= 0 && va) {
+                                                va->SetUINT32(MF_SA_MIN_OUT_CNT, 6);
+                                                va->Release();
+                                            }
+                                            HANDLE dh = nullptr;
+                                            void *dev = nullptr;
+                                            if (dm9->OpenDeviceHandle(&dh) >= 0 && dh) {
+                                                if (dm9->LockDevice(dh, &dev, TRUE) >= 0 && dev) {
+                                                    UINT d3dfmt = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? 21u : 22u;
+                                                    tt::IUnknown *surf = nullptr;
+                                                    HRESULT shr = tt_d3d::call<HRESULT>(dev, 36, w, h, d3dfmt, 0u /* D3DPOOL_DEFAULT */, &surf, (HANDLE *)nullptr);
+                                                    if (shr < 0 || !surf)
+                                                        shr = tt_d3d::call<HRESULT>(dev, 36, w, h, d3dfmt, 2u /* D3DPOOL_SYSTEMMEM */, &surf, (HANDLE *)nullptr);
+                                                    if (shr >= 0 && surf) {
+                                                        typedef HRESULT (WINAPI *dx9_buf_t)(const GUID *, tt::IUnknown *, BOOL, IMFMediaBuffer_ **);
+                                                        auto pCreateDx9 = (dx9_buf_t)tt_builtin_lookup("mfplat", "MFCreateDXSurfaceBuffer");
+                                                        if (pCreateDx9) pCreateDx9(&IID_IDirect3DSurface9, surf, FALSE, &ob);
+                                                        surf->Release();
+                                                    }
+                                                    tt_d3d::unk(dev)->Release();
+                                                    dm9->UnlockDevice(dh, FALSE);
+                                                }
+                                                dm9->CloseDeviceHandle(dh);
+                                            }
+                                            dm9->Release();
+                                        } else if (d3d_mgr_->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&dxgi) >= 0 && dxgi) {
+                                            IMFAttributes_ *va = nullptr;
+                                            if (t_mft->GetAttributes(&va) >= 0 && va) {
+                                                va->SetUINT32(MF_SA_MIN_OUT_CNT, 6);
+                                                va->Release();
+                                            }
+                                            IMFAttributes_ *osa = nullptr;
+                                            if (t_mft->GetOutputStreamAttributes(0, &osa) >= 0 && osa) {
+                                                osa->SetUINT32(MF_SA_D3D11_BINDFLAGS, 1024u);
+                                                osa->Release();
+                                            }
+                                            HANDLE dh = nullptr;
+                                            void *dev = nullptr;
+                                            if (dxgi->OpenDeviceHandle(&dh) >= 0 && dh) {
+                                                if (dxgi->LockDevice(dh, IID_ID3D11Device, &dev, TRUE) >= 0 && dev) {
+                                                    D3D11_TEXTURE2D_DESC_ td = {};
+                                                    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+                                                    td.Format = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? DXGI_B8G8R8A8_UNORM_ : DXGI_B8G8R8X8_UNORM_;
+                                                    td.SampleCount = 1; td.Usage = D3D11_USAGE_DEFAULT_;
+                                                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_;
+                                                    void *tex = nullptr;
+                                                    if (tt_d3d::create_tex2d(dev, &td, &tex) >= 0 && tex) {
+                                                        tt_mf_create_dxgi_buffer(tt_d3d::unk(tex), 0, false, &ob);
+                                                        tt_d3d::unk(tex)->Release();
+                                                    }
+                                                    tt_d3d::unk(dev)->Release();
+                                                    dxgi->UnlockDevice(dh, FALSE);
+                                                }
+                                                dxgi->CloseDeviceHandle(dh);
+                                            }
+                                            dxgi->Release();
+                                        }
+                                    }
+                                    if (!ob) tt_mf_create_2d_buffer(w, h, sub.d1, false, &ob);
+                                }
                             }
-                            os->Release();
+                            omt->Release();
                         }
+                        if (!ob) {
+                            DWORD align = osi.cbSize ? osi.cbSize : 1u;
+                            DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
+                            if (!cb) cb = align;
+                            tt_mf_create_memory_buffer(cb, &ob);
+                        }
+                        if (ob) {
+                            os->AddBuffer(ob);
+                            ob->Release();
+                            return os;
+                        }
+                        os->Release();
                         return nullptr;
                     };
-                    if (mft->ProcessInput(0, smp, 0) >= 0) {
-                        MFT_OUTPUT_STREAM_INFO_ osi{};
-                        mft->GetOutputStreamInfo(0, &osi);
-                        bool need_more = false;
-                        for (int attempt = 0; attempt < 2; attempt++) {
-                            MFT_OUTPUT_DATA_BUFFER_ odb{};
-                            odb.dwStreamID = 0;
-                            odb.pSample = make_out_sample(osi);
-                            DWORD status = 0;
-                            HRESULT ohr = mft->ProcessOutput(0, 1, &odb, &status);
-                            if (odb.pEvents) odb.pEvents->Release();
-                            if (ohr == (HRESULT)0xC00D6D61 /* MF_E_TRANSFORM_STREAM_CHANGE */) {
-                                if (odb.pSample) odb.pSample->Release();
-                                IMFMediaType_ *new_t = nullptr;
-                                if (mft->GetOutputAvailableType(0, 0, &new_t) >= 0 && new_t) {
-                                    if (mft->SetOutputType(0, new_t, 0) >= 0) {
-                                        IMFMediaType_ *cur_t = nullptr;
-                                        if (mft->GetOutputCurrentType(0, &cur_t) < 0 || !cur_t) { cur_t = new_t; cur_t->AddRef(); }
-                                        IMFMediaType_ *final_t = cur_t;
-                                        if (vp_ref) {
-                                            IMFTransform_ *vp = vp_ref->ptr;
-                                            IMFMediaType_ *vp_out = nullptr;
-                                            vp->GetOutputCurrentType(0, &vp_out);
-                                            if (vp->SetInputType(0, cur_t, 0) >= 0 && vp_out) {
-                                                vp->SetOutputType(0, vp_out, 0);
-                                            }
-                                            IMFMediaType_ *vp_cur = nullptr;
-                                            if (vp->GetOutputCurrentType(0, &vp_cur) >= 0 && vp_cur) {
-                                                cur_t->Release();
-                                                final_t = vp_cur;
-                                                if (vp_out) vp_out->Release();
-                                            } else if (vp_out) {
-                                                cur_t->Release();
-                                                final_t = vp_out;
-                                            }
-                                        }
-                                        MtBox *nb = new (std::nothrow) MtBox(final_t);
-                                        if (nb) {
-                                            MtBox *old_b = nullptr;
-                                            {
-                                                tt::ScopedLock l(lock_);
-                                                if (idx < streams_.size()) { old_b = streams_[idx].current; streams_[idx].current = nb; nb = nullptr; }
-                                            }
-                                            if (nb) nb->unpin();
-                                            if (old_b) old_b->unpin();
-                                        } else {
-                                            final_t->Release();
-                                        }
-                                        if (stream_flags) *stream_flags |= RF_CURRENTMEDIATYPECHANGED;
-                                        mft->GetOutputStreamInfo(0, &osi);
+                    bool need_more = false;
+                    if (mft_ref) {
+                        IMFTransform_ *mft = mft_ref->ptr;
+                        if (mft->ProcessInput(0, smp, 0) >= 0) {
+                            MFT_OUTPUT_STREAM_INFO_ osi{};
+                            mft->GetOutputStreamInfo(0, &osi);
+                            for (int attempt = 0; attempt < 2; attempt++) {
+                                MFT_OUTPUT_DATA_BUFFER_ odb{};
+                                odb.dwStreamID = 0;
+                                odb.pSample = make_out_sample(mft, osi, false);
+                                DWORD status = 0;
+                                HRESULT ohr = mft->ProcessOutput(0, 1, &odb, &status);
+                                if (odb.pEvents) odb.pEvents->Release();
+                                if (ohr == (HRESULT)0xC00D6D61 /* MF_E_TRANSFORM_STREAM_CHANGE */) {
+                                    if (odb.pSample) odb.pSample->Release();
+                                    GUID want_sub = {};
+                                    bool has_want = false;
+                                    IMFMediaType_ *old_out = nullptr;
+                                    if (mft->GetOutputCurrentType(0, &old_out) >= 0 && old_out) {
+                                        has_want = (old_out->GetGUID(MF_MT_SUBTYPE, &want_sub) >= 0);
+                                        old_out->Release();
                                     }
-                                    new_t->Release();
+                                    IMFMediaType_ *new_t = nullptr, *fallback_t = nullptr;
+                                    for (DWORD k = 0; k < 32; k++) {
+                                        IMFMediaType_ *cand_t = nullptr;
+                                        if (mft->GetOutputAvailableType(0, k, &cand_t) < 0 || !cand_t) break;
+                                        if (!fallback_t) { fallback_t = cand_t; fallback_t->AddRef(); }
+                                        GUID csub = {};
+                                        if (has_want && cand_t->GetGUID(MF_MT_SUBTYPE, &csub) >= 0 && tt_guid_eq(csub, want_sub)) {
+                                            new_t = cand_t;
+                                            break;
+                                        }
+                                        cand_t->Release();
+                                    }
+                                    if (!new_t) { new_t = fallback_t; fallback_t = nullptr; }
+                                    if (fallback_t) fallback_t->Release();
+                                    if (new_t) {
+                                        if (mft->SetOutputType(0, new_t, 0) >= 0) {
+                                            IMFMediaType_ *cur_t = nullptr;
+                                            if (mft->GetOutputCurrentType(0, &cur_t) < 0 || !cur_t) { cur_t = new_t; cur_t->AddRef(); }
+                                            IMFMediaType_ *final_t = cur_t;
+                                            if (vp_ref) {
+                                                IMFTransform_ *vp = vp_ref->ptr;
+                                                IMFMediaType_ *vp_out = nullptr;
+                                                vp->GetOutputCurrentType(0, &vp_out);
+                                                if (vp->SetInputType(0, cur_t, 0) >= 0 && vp_out) {
+                                                    vp->SetOutputType(0, vp_out, 0);
+                                                }
+                                                IMFMediaType_ *vp_cur = nullptr;
+                                                if (vp->GetOutputCurrentType(0, &vp_cur) >= 0 && vp_cur) {
+                                                    cur_t->Release();
+                                                    final_t = vp_cur;
+                                                    if (vp_out) vp_out->Release();
+                                                } else if (vp_out) {
+                                                    cur_t->Release();
+                                                    final_t = vp_out;
+                                                }
+                                            }
+                                            MtBox *nb = new (std::nothrow) MtBox(final_t);
+                                            if (nb) {
+                                                MtBox *old_b = nullptr;
+                                                {
+                                                    tt::ScopedLock l(lock_);
+                                                    if (idx < streams_.size()) { old_b = streams_[idx].current; streams_[idx].current = nb; nb = nullptr; }
+                                                }
+                                                if (nb) nb->unpin();
+                                                if (old_b) old_b->unpin();
+                                            } else {
+                                                final_t->Release();
+                                            }
+                                            if (stream_flags) *stream_flags |= RF_CURRENTMEDIATYPECHANGED;
+                                            mft->GetOutputStreamInfo(0, &osi);
+                                        }
+                                        new_t->Release();
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if (ohr >= 0 && odb.pSample) {
-                                smp->Release();
-                                smp = odb.pSample;
-                            } else {
-                                if (odb.pSample) odb.pSample->Release();
-                                if (ohr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
-                                    need_more = true;
-                            }
-                            break;
-                        }
-                        if (!need_more && vp_ref && smp) {
-                            IMFTransform_ *vp = vp_ref->ptr;
-                            if (vp->ProcessInput(0, smp, 0) >= 0) {
-                                MFT_OUTPUT_STREAM_INFO_ vosi{};
-                                vp->GetOutputStreamInfo(0, &vosi);
-                                MFT_OUTPUT_DATA_BUFFER_ vodb{};
-                                vodb.dwStreamID = 0;
-                                vodb.pSample = make_out_sample(vosi);
-                                DWORD vstatus = 0;
-                                HRESULT vhr = vp->ProcessOutput(0, 1, &vodb, &vstatus);
-                                if (vodb.pEvents) vodb.pEvents->Release();
-                                if (vhr >= 0 && vodb.pSample) {
+                                if (ohr >= 0 && odb.pSample) {
                                     smp->Release();
-                                    smp = vodb.pSample;
+                                    smp = odb.pSample;
                                 } else {
-                                    if (vodb.pSample) vodb.pSample->Release();
-                                    if (vhr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
+                                    if (odb.pSample) odb.pSample->Release();
+                                    if (ohr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
                                         need_more = true;
                                 }
+                                break;
                             }
-                        }
-                        if (need_more) {
-                            smp->Release();
-                            mft_ref->drop();
-                            if (vp_ref) vp_ref->drop();
-                            HRESULT rhr = sb->p->RequestSample(nullptr);
-                            if (rhr < 0) {
-                                sb->unpin();
-                                if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
-                                    tt::ScopedLock l(lock_);
-                                    if (idx < streams_.size()) streams_[idx].eos = true;
-                                    if (stream_flags) *stream_flags |= RF_ENDOFSTREAM;
-                                    return S_OK;
-                                }
-                                if (stream_flags) *stream_flags |= RF_ERROR;
-                                return rhr;
-                            }
-                            continue;
                         }
                     }
-                    mft_ref->drop();
+                    if (!need_more && vp_ref && smp) {
+                        IMFTransform_ *vp = vp_ref->ptr;
+                        MFT_OUTPUT_STREAM_INFO_ vosi{};
+                        vp->GetOutputStreamInfo(0, &vosi);
+                        MFT_OUTPUT_DATA_BUFFER_ vodb{};
+                        vodb.dwStreamID = 0;
+                        vodb.pSample = make_out_sample(vp, vosi, true);
+                        HRESULT vhr = E_FAIL;
+                        if (vp->ProcessInput(0, smp, 0) >= 0) {
+                            DWORD vstatus = 0;
+                            vhr = vp->ProcessOutput(0, 1, &vodb, &vstatus);
+                            if (vodb.pEvents) vodb.pEvents->Release();
+                        }
+                        if (vhr >= 0 && vodb.pSample) {
+                            smp->Release();
+                            smp = vodb.pSample;
+                        } else if (d3d_mgr_ && vodb.pSample && vhr != (HRESULT)0xC00D6D72) {
+                            LONGLONG st_in = 0;
+                            if (smp->GetSampleTime(&st_in) >= 0) vodb.pSample->SetSampleTime(st_in);
+                            smp->Release();
+                            smp = vodb.pSample;
+                        } else {
+                            if (vodb.pSample) vodb.pSample->Release();
+                            if (vhr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
+                                need_more = true;
+                        }
+                    }
+                    if (need_more) {
+                        smp->Release();
+                        if (mft_ref) mft_ref->drop();
+                        if (vp_ref) vp_ref->drop();
+                        HRESULT rhr = sb->p->RequestSample(nullptr);
+                        if (rhr < 0) {
+                            sb->unpin();
+                            if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
+                                tt::ScopedLock l(lock_);
+                                if (idx < streams_.size()) streams_[idx].eos = true;
+                                if (stream_flags) *stream_flags |= RF_ENDOFSTREAM;
+                                return S_OK;
+                            }
+                            if (stream_flags) *stream_flags |= RF_ERROR;
+                            return rhr;
+                        }
+                        continue;
+                    }
+                    if (mft_ref) mft_ref->drop();
                     if (vp_ref) vp_ref->drop();
                 } else {
                     if (mft_ref) mft_ref->drop();
@@ -2111,9 +2330,11 @@ public:
         tt::ScopedLock l(lock_);
         DWORD real = index;
         StreamInfo *target = index == ALL_STREAMS ? nullptr : stream_of(index, &real);
+        if (callback_) flush_sticky_ = true;
         if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
         if (!callback_) return S_OK;
         if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time */
+        flush_sticky_ = false;
         /* as SourceReader::Flush: the stream's queued reads are dropped without OnReadSample, then OnFlush */
         std::deque<ReadRequest> keep;
         for (const ReadRequest &q : requests_)
@@ -2148,9 +2369,9 @@ public:
             tt::ScopedLock l(lock_);
             StreamInfo *s = stream_of(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            if (svc_g == GUID_NULL_ && s->dec_mft) {
-                ref = s->dec_mft;
-                ref->grab();
+            if (svc_g == GUID_NULL_) {
+                ref = s->vp_mft ? s->vp_mft : s->dec_mft;
+                if (ref) ref->grab();
             }
         }
         if (ref) {
@@ -2158,7 +2379,7 @@ public:
             ref->drop();
             return hr;
         }
-        return MF_E_UNSUPPORTED_SERVICE;
+        return (svc_g == GUID_NULL_) ? E_NOINTERFACE : MF_E_UNSUPPORTED_SERVICE;
     }
     HRESULT WINAPI GetPresentationAttribute(DWORD index, const GUID &attr, PROPVARIANT *value) override
     {
@@ -2212,10 +2433,19 @@ public:
             tt::ScopedLock l(lock_);
             StreamInfo *s = stream_of(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            if (transform_index == 0 && s->dec_mft) {
-                ref = s->dec_mft;
-                ref->grab();
-                is_video = s->video;
+            if (transform_index == 0) {
+                if (s->dec_mft) {
+                    ref = s->dec_mft;
+                    ref->grab();
+                    is_video = s->video;
+                } else if (s->vp_mft) {
+                    ref = s->vp_mft;
+                    ref->grab();
+                    is_video = s->video;
+                    is_vp = true;
+                } else {
+                    return MF_E_INVALIDINDEX;
+                }
             } else if (transform_index == 1 && s->dec_mft && s->vp_mft) {
                 ref = s->vp_mft;
                 ref->grab();

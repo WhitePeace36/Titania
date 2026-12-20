@@ -2974,6 +2974,7 @@ run "wave_1337_msado15_msxml3_closure (Wave 1337: Track 6 P4-S3/P4-U1 + Win11 26
 run "wave_1339_livegame_regressions (Wave 1339: ARC Raiders NtReadFile, Aion 2 TLS/munmap deadlock, BDO xpw Dekker/FIFO, Battle.net tt_pipe_shared migration)" "WAVE_1339_LIVEGAME_REGRESSIONS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1339_livegame_regressions.exe
 run "wave_1342_ui_pass4_combo_dce (Wave 1342: UI Pass-4 P0/P1 audit + Pass-2 #1/#9 + W1333-IMM + display GUID + user32:dce/combo + comctl32:combo)" "WAVE_1342_UI_PASS4_COMBO_DCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1342_ui_pass4_combo_dce.exe
 run "wave_1336_track1_pass4_console (Wave 1336: Track 1 Pass-4 audit fixes + Win11 10.0.26100 kernel32:console closure)" "WAVE_1336_TRACK1_PASS4_CONSOLE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1336_track1_pass4_console.exe
+run "wave_1341_media_patch_closure (Wave 1341: Win11 10.0.26100 0-BUG closure of mspatcha, msvfw32, mp3dmod, dmusic, mfreadwrite — 324->0 BUGs)" "WAVE_1341_MEDIA_PATCH_CLOSURE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1341_media_patch_closure.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

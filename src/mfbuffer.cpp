@@ -92,11 +92,26 @@ public:
     HRESULT WINAPI Lock2DSize(DWORD flags, BYTE **scanline0, LONG *pitch, BYTE **start, DWORD *len) override;
     HRESULT WINAPI Copy2DTo(IMF2DBuffer2_ *dst) override;
 };
+class GetService2D final : public IMFGetService_ {
+public:
+    Buffer2D *b;
+    explicit GetService2D(Buffer2D *o) : b(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &, const GUID &, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
+    }
+};
 
 class Buffer2D final : public tt::Com<Buffer2D, IMFMediaBuffer_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     TwoD twod_{ this };
+    GetService2D svc_{ this };
     BYTE *raw_ = nullptr, *data_ = nullptr;   /* data_: the first byte in memory (the last row if bottom-up) */
     DWORD max_ = 0, cur_ = 0;
     UINT width_ = 0, height_ = 0;       /* row bytes of the first plane, rows of it */
@@ -145,6 +160,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (out && (guid_eq(iid, IID_IMF2DBuffer) || guid_eq(iid, IID_IMF2DBuffer2))) { *out = &twod_; AddRef(); return S_OK; }
+        if (out && guid_eq(iid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
         return qi(iid, out, { &IID_IMFMediaBuffer });
     }
     /* the contiguous image: the memory itself when the rows are packed top-down, else a copy that
@@ -186,6 +202,9 @@ public:
 HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI TwoD::AddRef() { return b->AddRef(); }
 ULONG WINAPI TwoD::Release() { return b->Release(); }
+HRESULT WINAPI GetService2D::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+ULONG WINAPI GetService2D::AddRef() { return b->AddRef(); }
+ULONG WINAPI GetService2D::Release() { return b->Release(); }
 HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
 {
     if (!scan0 || !pitch) return E_POINTER;

@@ -621,7 +621,7 @@ static void test_reader(void)
     GetFullPathNameW(L"mftest.mp4", MAX_PATH, path, NULL);
     CHECK(MFCreateSourceReaderFromURL(path, attrs, &r) == S_OK);
     IMFAttributes_Release(attrs);
-    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts, &s) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts, &s) == E_INVALIDARG);
     CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
     CHECK(WaitForSingleObject(read_done, 5000) == WAIT_OBJECT_0 && async_sample && async_ts == 0);
     if (async_sample) { IMFSample_Release(async_sample); async_sample = NULL; }
@@ -5553,8 +5553,10 @@ static void test_async_app_source_reader(void)
     CHECK(MFCreateSourceReaderFromMediaSource((IMFMediaSource *)&src, a, &r) == S_OK && r);
     if (r) {
         DWORD idx = 0, flags = 0; LONGLONG ts = 0; IMFSample *smp = NULL;
-        CHECK(IMFSourceReader_ReadSample(r, 0, 0, &idx, &flags, &ts, &smp) == MF_E_INVALIDREQUEST);   /* outputs: synchronous only */
-        CHECK(IMFSourceReader_ReadSample(r, 5, 0, NULL, NULL, NULL, NULL) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFSourceReader_ReadSample(r, 0, 0, &idx, &flags, &ts, &smp) == E_INVALIDARG);   /* outputs: synchronous only */
+        CHECK(IMFSourceReader_ReadSample(r, 5, 0, NULL, NULL, NULL, NULL) == S_OK);
+        CHECK(WaitForSingleObject(cb.got_sample, 5000) == WAIT_OBJECT_0 && cb.hr == MF_E_INVALIDSTREAMNUMBER);
+        cb.samples = 0;
         CHECK(IMFSourceReader_ReadSample(r, 0, 0, NULL, NULL, NULL, NULL) == S_OK);   /* returns at once */
         CHECK(WaitForSingleObject(cb.got_sample, 5000) == WAIT_OBJECT_0);
         CHECK(cb.hr == S_OK && cb.samples == 1 && !(cb.flags & MF_SOURCE_READERF_ERROR));

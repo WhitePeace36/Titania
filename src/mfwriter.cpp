@@ -253,11 +253,68 @@ public:
     }
 };
 
+struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
+    IMFMediaType_ *in_ = nullptr, *out_ = nullptr;
+    IMFAttributes_ *attrs_ = nullptr;
+    SinkEncoderMft(IMFMediaType_ *in, IMFMediaType_ *out) : in_(in), out_(out)
+    {
+        if (in_) in_->AddRef();
+        if (out_) out_->AddRef();
+        tt_mf_create_attributes(&attrs_);
+    }
+    ~SinkEncoderMft()
+    {
+        if (in_) in_->Release();
+        if (out_) out_->Release();
+        if (attrs_) attrs_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTransform }); }
+    HRESULT WINAPI GetStreamLimits(DWORD *a, DWORD *b, DWORD *c, DWORD *d) override { if (!a || !b || !c || !d) return E_POINTER; *a = *b = *c = *d = 1; return S_OK; }
+    HRESULT WINAPI GetStreamCount(DWORD *a, DWORD *b) override { if (!a || !b) return E_POINTER; *a = *b = 1; return S_OK; }
+    HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override { if (!info) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
+    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override { if (!info) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
+    HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override { if (!out) return E_POINTER; *out = attrs_; if (attrs_) attrs_->AddRef(); return attrs_ ? S_OK : E_NOTIMPL; }
+    HRESULT WINAPI GetInputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetOutputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (idx || !in_) return MF_E_NO_MORE_TYPES; tt_mf_create_media_type(type); if (*type) in_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (idx || !out_) return MF_E_NO_MORE_TYPES; tt_mf_create_media_type(type); if (*type) out_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *, DWORD) override { return id ? MF_E_INVALIDSTREAMNUMBER : S_OK; }
+    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *, DWORD) override { return id ? MF_E_INVALIDSTREAMNUMBER : S_OK; }
+    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET; tt_mf_create_media_type(type); if (*type) in_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET; tt_mf_create_media_type(type); if (*type) out_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI GetInputStatus(DWORD id, DWORD *f) override { if (!f) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; *f = 1; return S_OK; }
+    HRESULT WINAPI GetOutputStatus(DWORD *f) override { if (!f) return E_POINTER; *f = 0; return S_OK; }
+    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessMessage(DWORD, ULONG_PTR) override { return S_OK; }
+    HRESULT WINAPI ProcessInput(DWORD, IMFSample_ *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER_ *, DWORD *) override { return E_NOTIMPL; }
+};
+
+struct MftBox {
+    IMFTransform_ *p;
+    LONG refs = 1;
+    explicit MftBox(IMFTransform_ *m) : p(m) {}
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 struct Stream {
     IMFMediaType_ *target = nullptr, *input = nullptr;
     IMFAttributes_ *params = nullptr;
     bool video = false;
     enum Mode { NONE, PASS, ENCODE, CONVERT } mode = NONE;
+    struct MftEntry { GUID cat; MftBox *box; };
+    std::vector<MftEntry> mfts;
     AVCodecContext *enc = nullptr;
     AVStream *st = nullptr;
     /* input layout */
@@ -294,6 +351,8 @@ struct Stream {
     ~Stream()
     {
         close_codec();
+        for (auto &e : mfts) if (e.box) e.box->drop();
+        mfts.clear();
         for (auto *s : out) s->Release();
         if (target) target->Release();
         if (input) input->Release();
@@ -1168,7 +1227,16 @@ public:
         if (params) params->AddRef();
         IMFMediaType_ *old = nullptr;
         IMFAttributes_ *old_params = nullptr;
+        std::vector<Stream::MftEntry> old_mfts;
         bool params_taken = false;
+        Stream::Mode new_mode = Stream::NONE;
+        bool is_video = false, need_vp = false;
+        IMFMediaType_ *new_in = nullptr, *snap_in = nullptr, *snap_target = nullptr;
+        tt_mf_create_media_type(&new_in);
+        if (new_in) type->CopyAllItems(new_in);
+        tt_mf_create_media_type(&snap_in);
+        if (snap_in) type->CopyAllItems(snap_in);
+        tt_mf_create_media_type(&snap_target);
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
@@ -1181,14 +1249,60 @@ public:
                 if (!same_params && s->params == params) params_taken = true;
                 if (hr < 0) {
                     s->close_codec();
+                    old_mfts.swap(s->mfts);
                 } else {
                     old = s->input;
-                    s->input = nullptr;
-                    tt_mf_create_media_type(&s->input);
-                    type->CopyAllItems(s->input);
+                    s->input = new_in;
+                    new_in = nullptr;
+                    old_mfts.swap(s->mfts);
+                    new_mode = s->mode;
+                    is_video = s->video;
+                    if (new_mode == Stream::ENCODE && is_video) {
+                        bool yuv = s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P || s->in_pix == AV_PIX_FMT_YUYV422;
+                        need_vp = !yuv;
+                    }
+                    if (s->target && snap_target) s->target->CopyAllItems(snap_target);
                 }
             }
         }
+        if (hr >= 0 && (new_mode == Stream::CONVERT || new_mode == Stream::ENCODE)) {
+            std::vector<Stream::MftEntry> built;
+            if (new_mode == Stream::CONVERT) {
+                IMFTransform_ *m = nullptr;
+                const GUID &clsid = is_video ? CLSID_VideoProcessorMFT : CLSID_CResamplerMediaObject;
+                const GUID &cat = is_video ? MFT_CATEGORY_VIDEO_PROCESSOR : MFT_CATEGORY_AUDIO_EFFECT;
+                if (tt_com_create(clsid, IID_IMFTransform, (void **)&m) >= 0 && m) {
+                    auto *b = new (std::nothrow) MftBox(m);
+                    if (b) built.push_back({ cat, b }); else m->Release();
+                }
+            } else {
+                if (need_vp) {
+                    IMFTransform_ *vp = nullptr;
+                    if (tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
+                        auto *b = new (std::nothrow) MftBox(vp);
+                        if (b) built.push_back({ MFT_CATEGORY_VIDEO_PROCESSOR, b }); else vp->Release();
+                    }
+                }
+                auto *enc = new (std::nothrow) SinkEncoderMft(snap_in, snap_target);
+                if (enc) {
+                    auto *b = new (std::nothrow) MftBox(enc);
+                    if (b) built.push_back({ is_video ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER, b });
+                    else enc->Release();
+                }
+            }
+            {
+                tt::ScopedLock l(lock_);
+                Stream *s = stream(index);
+                if (s && state_ == INITIAL) {
+                    s->mfts.swap(built);
+                }
+            }
+            for (auto &e : built) if (e.box) e.box->drop();
+        }
+        for (auto &e : old_mfts) if (e.box) e.box->drop();
+        if (new_in) new_in->Release();
+        if (snap_in) snap_in->Release();
+        if (snap_target) snap_target->Release();
         if (params && !params_taken) params->Release();
         if (old_params) old_params->Release();
         if (old) old->Release();
@@ -1376,8 +1490,22 @@ public:
                 else return MF_E_UNSUPPORTED_SERVICE;
             }
         } else {
-            tt::ScopedLock l(lock_);
-            return stream(index) ? MF_E_UNSUPPORTED_SERVICE : MF_E_INVALIDSTREAMNUMBER;
+            MftBox *box = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                Stream *s = stream(index);
+                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                if (tt_guid_eq(service, GUID_NULL_) && !s->mfts.empty()) {
+                    box = s->mfts.back().box;
+                    if (box) box->grab();
+                }
+            }
+            if (box) {
+                HRESULT hr = box->p ? box->p->QueryInterface(iid, out) : MF_E_UNSUPPORTED_SERVICE;
+                box->drop();
+                return hr;
+            }
+            return MF_E_UNSUPPORTED_SERVICE;
         }
         if (use_file_sink) return file_sink_.QueryInterface(iid, out);
         HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
@@ -1420,12 +1548,31 @@ public:
         *stats = out;
         return S_OK;
     }
-    HRESULT WINAPI GetTransformForStream(DWORD index, DWORD, GUID *, IMFTransform_ **out) override
+    HRESULT WINAPI GetTransformForStream(DWORD index, DWORD tindex, GUID *category, IMFTransform_ **out) override
     {
-        if (out) *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-        return MF_E_INVALIDINDEX;   /* FFmpeg encodes inside the writer: no MFT objects */
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (category) {
+            if (!tt_mem_writable(category, sizeof(*category))) return E_POINTER;
+            memset(category, 0, sizeof(*category));
+        }
+        MftBox *box = nullptr;
+        GUID cat = {};
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            if (tindex >= s->mfts.size()) return MF_E_INVALIDINDEX;
+            cat = s->mfts[tindex].cat;
+            box = s->mfts[tindex].box;
+            if (box) box->grab();
+        }
+        if (!box || !box->p) { if (box) box->drop(); return MF_E_INVALIDINDEX; }
+        box->p->AddRef();
+        if (category) *category = cat;
+        *out = box->p;
+        box->drop();
+        return S_OK;
     }
 
     /* IMFSinkWriterEncoderConfig */

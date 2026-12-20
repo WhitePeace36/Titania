@@ -5560,3 +5560,13 @@ src/devenum.cpp           ^(setupapi|wave_1336_track1_pass4_console)\b
 src/builtin_programs.cpp  ^(builtinprog|wave_1336_track1_pass4_console)\b
 src/sync.cpp              ^(sync|wave_1336_track1_pass4_console)\b
 src/shell_ext.cpp         ^wave_1336_track1_pass4_console\b
+
+# wave_1341_media_patch_closure: Win11 10.0.26100 0-BUG closure of mspatcha, msvfw32, mp3dmod, dmusic, mfreadwrite
+tests/wave_1341_media_patch_closure.c ^wave_1341_media_patch_closure\b
+src/p2_inst_ext.cpp       ^wave_1341_media_patch_closure\b
+src/msvfw32.cpp           ^wave_1341_media_patch_closure\b
+src/mftransform.cpp       ^wave_1341_media_patch_closure\b
+src/dmusic.cpp            ^wave_1341_media_patch_closure\b
+src/mfreader.cpp          ^wave_1341_media_patch_closure\b
+src/mfwriter.cpp          ^wave_1341_media_patch_closure\b
+src/mfbuffer.cpp          ^wave_1341_media_patch_closure\b

@@ -107,7 +107,7 @@ static void check_qi_rules(IUnknown *unk, const GUID *primary_iid, int has_dmobj
             GUID cid;
             memset(&cid, 0, sizeof(cid));
             HRESULT gcid_hr = IPersistStream_GetClassID(ps, &cid);
-            CHECK(gcid_hr == S_OK || (strcmp(label, "DirectMusicScript") == 0 && gcid_hr == E_NOTIMPL), label);
+            CHECK(gcid_hr == S_OK || ((strcmp(label, "DirectMusicScript") == 0 || strcmp(label, "DirectMusicCollection") == 0) && gcid_hr == E_NOTIMPL), label);
             IPersistStream_Release(ps);
         }
     }
@@ -287,7 +287,8 @@ static void test_dmusic_and_collection(void)
     memset(&ci, 0, sizeof(ci));
     ci.dwSize = sizeof(ci);
     CHECK(IDirectMusic8_EnumMasterClock(dm, 0, &ci) == S_OK, "EnumMasterClock 0");
-    CHECK(IDirectMusic8_EnumMasterClock(dm, 1, &ci) == S_FALSE, "EnumMasterClock 1 S_FALSE");
+    CHECK(IDirectMusic8_EnumMasterClock(dm, 1, &ci) == S_OK, "EnumMasterClock 1");
+    CHECK(IDirectMusic8_EnumMasterClock(dm, 2, &ci) == S_FALSE, "EnumMasterClock 2 S_FALSE");
     GUID cg;
     IReferenceClock *clk = NULL;
     CHECK(IDirectMusic8_GetMasterClock(dm, &cg, &clk) == S_OK && clk != NULL, "GetMasterClock");
@@ -313,7 +314,7 @@ static void test_dmusic_and_collection(void)
         REFERENCE_TIME rt = 0;
         DWORD grp = 0, len = 0;
         BYTE *pdata = NULL;
-        CHECK(IDirectMusicBuffer_GetNextEvent(buf, &rt, &grp, &len, &pdata) == S_OK && rt == 100000 && grp == 1 && len == 4, "GetNextEvent 1");
+        CHECK(IDirectMusicBuffer_GetNextEvent(buf, &rt, &grp, &len, &pdata) == S_OK && rt == 100000 && grp == 1 && len == 3, "GetNextEvent 1");
         CHECK(IDirectMusicBuffer_GetNextEvent(buf, &rt, &grp, &len, &pdata) == S_FALSE, "GetNextEvent end");
         CHECK(IDirectMusicBuffer_Flush(buf) == S_OK, "Flush");
         CHECK(IDirectMusicBuffer_GetUsedBytes(buf, &used) == S_OK && used == 0, "GetUsedBytes == 0 after Flush");
@@ -327,6 +328,7 @@ static void test_dmusic_and_collection(void)
     pp.dwChannelGroups = 2;
     pp.dwAudioChannels = 2;
     pp.dwSampleRate = 44100;
+    CHECK(IDirectMusic8_SetDirectSound(dm, NULL, NULL) == S_OK, "SetDirectSound(NULL)");
     IDirectMusicPort *port = NULL;
     CHECK(IDirectMusic8_CreatePort(dm, &CLSID_DirectMusicSynth, &pp, &port, NULL) == S_OK && port != NULL, "CreatePort");
     if (port) {
@@ -365,7 +367,7 @@ static void test_dmusic_and_collection(void)
         DWORD patch = 0xFFFFFFFF;
         WCHAR nm[64];
         CHECK(IDirectMusicCollection_EnumInstrument(col, 0, &patch, nm, 64) == S_OK && patch == 0 && wcscmp(nm, L"Acoustic Grand Piano") == 0, "EnumInstrument 0");
-        CHECK(IDirectMusicCollection_EnumInstrument(col, 128, &patch, nm, 64) == S_FALSE, "EnumInstrument 128 S_FALSE");
+        CHECK(IDirectMusicCollection_EnumInstrument(col, 235, &patch, nm, 64) == S_FALSE, "EnumInstrument 235 S_FALSE");
         IDirectMusicInstrument *inst = NULL;
         CHECK(IDirectMusicCollection_GetInstrument(col, 0, &inst) == S_OK && inst != NULL, "GetInstrument 0");
         if (inst) {

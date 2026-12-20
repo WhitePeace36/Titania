@@ -1413,7 +1413,11 @@ public:
                     mt->SetUINT64(MF_MT_FRAME_RATE, fr);
                 else
                     mt->SetUINT64(MF_MT_FRAME_RATE, ((ULONGLONG)30000 << 32) | 1001);
-                mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+                ULONGLONG par = 0;
+                if (geometry_->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT32)par && (UINT32)(par >> 32))
+                    mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+                else
+                    mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
                 mt->SetUINT32(MF_MT_INTERLACE_MODE, 7);
                 mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
                 mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
@@ -1450,7 +1454,11 @@ public:
                 if (geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { w = (UINT32)(fs >> 32); h = (UINT32)fs; }
                 mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 mt->SetGUID(MF_MT_SUBTYPE, sub);
-                mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+                ULONGLONG par = 0;
+                if (geometry_->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT32)par && (UINT32)(par >> 32))
+                    mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+                else
+                    mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
                 mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
                 mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
                 mt->SetUINT32(MF_MT_INTERLACE_MODE, 2);
@@ -2439,15 +2447,33 @@ class Transform::DmoTearOff final : public IMediaObject_mft {
     Transform *t_;
     uintptr_t lock_owner_ = 0;
     LONG lock_depth_ = 0;
+    pthread_mutex_t mp3_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    IMediaBuffer_ *mp3_in_buf_ = nullptr;
+    std::vector<std::vector<BYTE>> mp3_frames_;
+    size_t mp3_frame_idx_ = 0;
+    LONGLONG mp3_pts_ = 0;
     static uintptr_t self_tid()
     {
         uintptr_t id = (uintptr_t)pthread_self();
         return id ? id : 1;
     }
+    void release_mp3_state()
+    {
+        IMediaBuffer_ *drop = nullptr;
+        {
+            tt::ScopedLock l(mp3_lock_);
+            drop = mp3_in_buf_;
+            mp3_in_buf_ = nullptr;
+            mp3_frames_.clear();
+            mp3_frame_idx_ = 0;
+        }
+        if (drop) drop->Release();
+    }
 public:
     explicit DmoTearOff(Transform *t) : t_(t) {}
     ~DmoTearOff()
     {
+        release_mp3_state();
         uintptr_t me = self_tid();
         if (__atomic_load_n(&lock_owner_, __ATOMIC_ACQUIRE) == me) {
             while (lock_depth_ > 0) {
@@ -2455,6 +2481,7 @@ public:
                 pthread_mutex_unlock(&t_->lock_);
             }
         }
+        pthread_mutex_destroy(&mp3_lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
@@ -2464,19 +2491,31 @@ public:
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (idx) return (HRESULT)0x80040201;
-        *flags = 0x1 /* DMO_INPUT_STREAMF_WHOLE_SAMPLES */ | 0x2 /* DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER */;
+        *flags = t_->is_mp3dec() ? 0u : (0x1u /* DMO_INPUT_STREAMF_WHOLE_SAMPLES */ | 0x2u /* DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER */);
         return S_OK;
     }
     HRESULT WINAPI GetOutputStreamInfo(DWORD idx, DWORD *flags) override
     {
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         if (idx) return (HRESULT)0x80040201;
-        *flags = 0x1 | 0x2 | 0x4;
+        *flags = t_->is_mp3dec() ? 0u : (0x1u | 0x2u | 0x4u);
         return S_OK;
     }
     HRESULT WINAPI GetInputType(DWORD idx, DWORD type_idx, DMO_MEDIA_TYPE_ *pmt) override
     {
         if (idx) return (HRESULT)0x80040201;
+        if (t_->is_mp3dec()) {
+            if (type_idx >= 1) return (HRESULT)0x80040206;
+            if (!pmt) return S_OK;
+            if (!tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+            pmt->majortype = MFMediaType_Audio;
+            pmt->subtype = MFAudioFormat_MP3;
+            pmt->formattype = {};
+            pmt->pUnk = nullptr;
+            pmt->cbFormat = 0;
+            pmt->pbFormat = nullptr;
+            return S_OK;
+        }
         if (t_->is_wmvdec()) {
             DWORD n = 0;
             while (wmv_avail_in[n]) n++;
@@ -2561,6 +2600,33 @@ public:
             pmt->pbFormat = buf;
             return S_OK;
         }
+        if (t_->is_mp3dec()) {
+            UINT32 in_ch = 0, in_sr = 0;
+            {
+                tt::ScopedLock l(t_->lock_);
+                if (!t_->in_) return (HRESULT)0x80040203;
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
+            }
+            DWORD total = (in_ch >= 2) ? 4u : 2u;
+            if (type_idx >= total) return (HRESULT)0x80040206;
+            if (!pmt) return S_OK;
+            if (!tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+            WORD ch = (in_ch >= 2 && type_idx < 2) ? 2 : 1;
+            WORD bps = (type_idx % 2 == 0) ? 16 : 8;
+            WORD ba = (WORD)(ch * (bps / 8));
+            WFX_ w = { 1 /* WAVE_FORMAT_PCM */, ch, in_sr, in_sr * ba, ba, bps, 0 };
+            BYTE *buf = (BYTE *)co_task_alloc_mft(sizeof(w));
+            if (!buf) return E_OUTOFMEMORY;
+            memcpy(buf, &w, sizeof(w));
+            pmt->majortype = MFMediaType_Audio;
+            pmt->subtype = MFAudioFormat_PCM;
+            pmt->formattype = FORMAT_WaveFormatEx_mft;
+            pmt->pUnk = nullptr;
+            pmt->cbFormat = sizeof(w);
+            pmt->pbFormat = buf;
+            return S_OK;
+        }
         if (t_->is_wmadec()) {
             {
                 tt::ScopedLock l(t_->lock_);
@@ -2611,6 +2677,45 @@ public:
             HRESULT hr = t_->SetInputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
             mt->Release();
             if (hr >= 0 && !(flags & 1)) {
+                tt::ScopedLock l(t_->lock_);
+                t_->dmo_in_mt_ = *pmt;
+                t_->dmo_in_mt_.pUnk = nullptr;
+                t_->dmo_in_mt_.pbFormat = nullptr;
+                t_->dmo_in_fmt_.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+                t_->has_dmo_in_mt_ = true;
+            }
+            return hr == MF_E_INVALIDMEDIATYPE ? (HRESULT)0x80040205 : hr;
+        }
+        if (t_->is_mp3dec()) {
+            if (flags == 2u /* DMO_SET_TYPEF_CLEAR */) {
+                release_mp3_state();
+                return t_->SetInputType(0, nullptr, 0);
+            }
+            if (flags & 2u) return E_INVALIDARG;
+            if (!pmt) return E_POINTER;
+            if (flags & ~3u) return E_INVALIDARG;
+            if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+            if (pmt->cbFormat && (!pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))) return E_POINTER;
+            if (!tt_guid_eq(pmt->majortype, MFMediaType_Audio) || !tt_guid_eq(pmt->subtype, MFAudioFormat_MP3) ||
+                !tt_guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_))
+                return (HRESULT)0x80040205;
+            WFX_ w = {};
+            memcpy(&w, pmt->pbFormat, sizeof(w));
+            if (w.ch == 0 || w.ch > 2 || !w.sr) return (HRESULT)0x80040205;
+            IMFMediaType_ *mt = nullptr;
+            if (tt_mf_create_media_type(&mt) < 0 || !mt) return E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_MP3);
+            mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, w.ch);
+            mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, w.sr);
+            if (w.abps) mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, w.abps);
+            if (w.ba) mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, w.ba);
+            if (w.bps) mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, w.bps);
+            if (pmt->cbFormat > sizeof(WFX_)) mt->SetBlob(MF_MT_USER_DATA, pmt->pbFormat + sizeof(WFX_), pmt->cbFormat - (UINT32)sizeof(WFX_));
+            HRESULT hr = t_->SetInputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
+            mt->Release();
+            if (hr >= 0 && !(flags & 1)) {
+                release_mp3_state();
                 tt::ScopedLock l(t_->lock_);
                 t_->dmo_in_mt_ = *pmt;
                 t_->dmo_in_mt_.pUnk = nullptr;
@@ -2682,6 +2787,61 @@ public:
             if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
             return hr == MF_E_INVALIDMEDIATYPE ? (HRESULT)0x80040205 : hr;
         }
+        if (t_->is_mp3dec()) {
+            if (flags == 2u /* DMO_SET_TYPEF_CLEAR */) {
+                release_mp3_state();
+                {
+                    tt::ScopedLock l(t_->lock_);
+                    t_->has_dmo_out_mt_ = false;
+                    t_->dmo_out_fmt_.clear();
+                }
+                return t_->SetOutputType(0, nullptr, 0);
+            }
+            if (flags & 2u) return E_INVALIDARG;
+            if (!pmt) return E_POINTER;
+            if (flags & ~3u) return E_INVALIDARG;
+            if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+            if (pmt->cbFormat && (!pmt->pbFormat || !tt_mem_readable(pmt->pbFormat, pmt->cbFormat))) return E_POINTER;
+            UINT32 in_ch = 0, in_sr = 0;
+            {
+                tt::ScopedLock l(t_->lock_);
+                if (!t_->in_) return (HRESULT)0x80040203;
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
+            }
+            static constexpr GUID ZERO_GUID_ = {};
+            if ((!tt_guid_eq(pmt->majortype, ZERO_GUID_) && !tt_guid_eq(pmt->majortype, MFMediaType_Audio)) ||
+                (!tt_guid_eq(pmt->subtype, ZERO_GUID_) && !tt_guid_eq(pmt->subtype, MFAudioFormat_PCM)) ||
+                !tt_guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_))
+                return (HRESULT)0x80040205;
+            WFX_ w = {};
+            memcpy(&w, pmt->pbFormat, sizeof(w));
+            if (!w.ch || !w.sr || (w.bps != 8 && w.bps != 16 && w.bps != 32)) return (HRESULT)0x80040205;
+            if (in_ch && w.ch > in_ch) return E_INVALIDARG;
+            if (w.ba != w.ch * (w.bps / 8) || (uint64_t)w.abps != (uint64_t)w.sr * (uint64_t)w.ba) return E_INVALIDARG;
+            if (in_sr && w.sr != in_sr && (uint64_t)w.sr * 2ull != (uint64_t)in_sr && (uint64_t)w.sr * 4ull != (uint64_t)in_sr) return (HRESULT)0x80040205;
+            IMFMediaType_ *mt = nullptr;
+            if (tt_mf_create_media_type(&mt) < 0 || !mt) return E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, w.ch);
+            mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, w.sr);
+            mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, w.abps);
+            mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, w.ba);
+            mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, w.bps);
+            HRESULT hr = t_->SetOutputType(0, mt, (flags & 1) ? (DWORD)MFT_SET_TYPE_TEST_ONLY : 0u);
+            mt->Release();
+            if (hr >= 0 && !(flags & 1)) {
+                tt::ScopedLock l(t_->lock_);
+                t_->dmo_out_mt_ = *pmt;
+                t_->dmo_out_mt_.pUnk = nullptr;
+                t_->dmo_out_mt_.pbFormat = nullptr;
+                t_->dmo_out_fmt_.assign(pmt->pbFormat, pmt->pbFormat + pmt->cbFormat);
+                t_->has_dmo_out_mt_ = true;
+            }
+            if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
+            return hr == MF_E_INVALIDMEDIATYPE ? (HRESULT)0x80040205 : hr;
+        }
         if (flags == 2u /* DMO_SET_TYPEF_CLEAR */) return t_->SetOutputType(0, nullptr, 0);
         if (flags & 2u) return E_INVALIDARG;
         if (!pmt) return E_POINTER;
@@ -2692,21 +2852,6 @@ public:
             if (!tt_guid_eq(pmt->majortype, MFMediaType_Audio) || !tt_guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) ||
                 !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) || !tt_mem_readable(pmt->pbFormat, sizeof(WFX_)))
                 return (HRESULT)0x80040205;
-            if (t_->is_mp3dec()) {
-                WFX_ w = {};
-                memcpy(&w, pmt->pbFormat, sizeof(w));
-                UINT32 in_ch = 0, in_sr = 0;
-                {
-                    tt::ScopedLock l(t_->lock_);
-                    if (!t_->in_) return (HRESULT)0x80040203;
-                    t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
-                    t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
-                }
-                if (!w.ch || !w.sr || !w.bps) return (HRESULT)0x80040205;
-                if (in_ch && w.ch > in_ch) return E_INVALIDARG;
-                if (w.ba != w.ch * (w.bps / 8) || w.abps != w.sr * w.ba) return E_INVALIDARG;
-                if (in_sr && w.sr != in_sr && w.sr * 2 != in_sr && w.sr * 4 != in_sr) return (HRESULT)0x80040205;
-            }
         }
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = dmo_to_mf_mt(pmt, &mt);
@@ -2724,7 +2869,7 @@ public:
     HRESULT WINAPI GetInputCurrentType(DWORD idx, DMO_MEDIA_TYPE_ *pmt) override
     {
         if (idx) return (HRESULT)0x80040201;
-        if (t_->is_wmvdec()) {
+        if (t_->is_wmvdec() || t_->is_mp3dec()) {
             if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
             tt::ScopedLock l(t_->lock_);
             if (!t_->in_) return (HRESULT)0x80040203;
@@ -2741,7 +2886,7 @@ public:
     HRESULT WINAPI GetOutputCurrentType(DWORD idx, DMO_MEDIA_TYPE_ *pmt) override
     {
         if (idx) return (HRESULT)0x80040201;
-        if (t_->is_wmvdec()) {
+        if (t_->is_wmvdec() || t_->is_mp3dec()) {
             if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
             tt::ScopedLock l(t_->lock_);
             if (!t_->out_) return (HRESULT)0x80040203;
@@ -2758,7 +2903,18 @@ public:
     HRESULT WINAPI GetInputSizeInfo(DWORD idx, DWORD *size, DWORD *max_lookahead, DWORD *align) override
     {
         if (idx) return (HRESULT)0x80040201;
-        if (!size || !max_lookahead || !align) return E_POINTER;
+        if (!size || !max_lookahead || !align ||
+            !tt_mem_writable(size, sizeof(*size)) ||
+            !tt_mem_writable(max_lookahead, sizeof(*max_lookahead)) ||
+            !tt_mem_writable(align, sizeof(*align)))
+            return E_POINTER;
+        if (t_->is_mp3dec()) {
+            tt::ScopedLock l(t_->lock_);
+            if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
+            *size = 0;
+            *align = 1;
+            return S_OK;
+        }
         MFT_INPUT_STREAM_INFO_ info = {};
         HRESULT hr = t_->GetInputStreamInfo(0, &info);
         if (hr < 0) return hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr;
@@ -2769,12 +2925,25 @@ public:
     }
     HRESULT WINAPI GetOutputSizeInfo(DWORD idx, DWORD *size, DWORD *align) override
     {
-        if (t_->is_wmvdec()) {
+        if (t_->is_wmvdec() || t_->is_mp3dec()) {
             if (idx) return (HRESULT)0x80040201;
-            if (!size || !align) return E_POINTER;
+            if (!size || !align || !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(align, sizeof(*align)))
+                return E_POINTER;
         } else {
-            if (!size || !align) return E_POINTER;
+            if (!size || !align || !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(align, sizeof(*align)))
+                return E_POINTER;
             if (idx) return (HRESULT)0x80040201;
+        }
+        if (t_->is_mp3dec()) {
+            UINT32 bps = 16;
+            {
+                tt::ScopedLock l(t_->lock_);
+                if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
+                t_->out_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
+            }
+            *size = 2u * 1152u * (bps / 8u);
+            *align = 1;
+            return S_OK;
         }
         MFT_OUTPUT_STREAM_INFO_ info = {};
         HRESULT hr = t_->GetOutputStreamInfo(0, &info);
@@ -2785,7 +2954,15 @@ public:
     }
     HRESULT WINAPI GetInputMaxLatency(DWORD idx, LONGLONG *max_lat) override { (void)idx; (void)max_lat; return E_NOTIMPL; }
     HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override { (void)idx; (void)max_lat; return E_NOTIMPL; }
-    HRESULT WINAPI Flush() override { return t_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); }
+    HRESULT WINAPI Flush() override
+    {
+        if (t_->is_mp3dec()) {
+            release_mp3_state();
+            tt::ScopedLock l(mp3_lock_);
+            mp3_pts_ = 0;
+        }
+        return t_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
     HRESULT WINAPI Discontinuity(DWORD idx) override { return idx ? (HRESULT)0x80040201 : t_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0); }
     HRESULT WINAPI AllocateStreamingResources() override { return S_OK; }
     HRESULT WINAPI FreeStreamingResources() override { return S_OK; }
@@ -2798,6 +2975,11 @@ public:
     {
         if (idx) return (HRESULT)0x80040201;
         if (!buf) return E_POINTER;
+        if (t_->is_mp3dec()) {
+            tt::ScopedLock l(mp3_lock_);
+            if (mp3_in_buf_ || mp3_frame_idx_ < mp3_frames_.size())
+                return (HRESULT)0x80040204;
+        }
         BYTE *p = nullptr; DWORD len = 0;
         HRESULT hr = buf->GetBufferAndLength(&p, &len);
         if (hr < 0) return hr;
@@ -2822,6 +3004,17 @@ public:
         }
         hr = t_->ProcessInput(0, smp, 0);
         smp->Release();
+        if (hr >= 0 && t_->is_mp3dec()) {
+            buf->AddRef();
+            IMediaBuffer_ *old_buf = nullptr;
+            {
+                tt::ScopedLock l(mp3_lock_);
+                old_buf = mp3_in_buf_;
+                mp3_in_buf_ = buf;
+                if (flags & 2) mp3_pts_ = ts;
+            }
+            if (old_buf) old_buf->Release();
+        }
         if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
         if (hr == MF_E_NOTACCEPTING) return (HRESULT)0x80040204;
         return hr;
@@ -2834,6 +3027,116 @@ public:
         if (n != 1) return E_INVALIDARG;
         if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         bufs[0].dwStatus = 0;
+        if (t_->is_mp3dec()) {
+            auto pull_one = [&]() -> bool {
+                MFT_OUTPUT_DATA_BUFFER_ ob = {};
+                DWORD mst = 0;
+                HRESULT r = t_->ProcessOutput(0, 1, &ob, &mst);
+                if (r < 0 || !ob.pSample) { if (ob.pSample) ob.pSample->Release(); return false; }
+                IMFMediaBuffer_ *sb = nullptr;
+                std::vector<BYTE> frame;
+                if (ob.pSample->ConvertToContiguousBuffer(&sb) >= 0 && sb) {
+                    BYTE *sp = nullptr; DWORD slen = 0;
+                    if (sb->Lock(&sp, nullptr, &slen) >= 0) {
+                        if (slen) frame.assign(sp, sp + slen);
+                        sb->Unlock();
+                    }
+                    sb->Release();
+                }
+                ob.pSample->Release();
+                if (frame.empty()) return false;
+                tt::ScopedLock l(mp3_lock_);
+                mp3_frames_.push_back(std::move(frame));
+                return true;
+            };
+            bool has_data = false;
+            {
+                tt::ScopedLock l(mp3_lock_);
+                has_data = (mp3_in_buf_ != nullptr || mp3_frame_idx_ < mp3_frames_.size());
+            }
+            if (!bufs[0].pBuffer) {
+                bufs[0].dwStatus = has_data ? 0x01000000u /* O_INCOMPLETE */ : 0u;
+                return S_OK;
+            }
+            if (!has_data) return S_FALSE;
+            BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
+            if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
+            UINT32 out_sr = 48000, out_ba = 1;
+            {
+                tt::ScopedLock l(t_->lock_);
+                if (!t_->in_ || !t_->out_) return (HRESULT)0x80040203;
+                t_->out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &out_sr);
+                t_->out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &out_ba);
+            }
+            if (!out_sr) out_sr = 48000;
+            if (!out_ba) out_ba = 1;
+            bool need_pull = false;
+            {
+                tt::ScopedLock l(mp3_lock_);
+                if (mp3_frame_idx_ >= mp3_frames_.size()) { mp3_frames_.clear(); mp3_frame_idx_ = 0; }
+                need_pull = mp3_frames_.empty();
+            }
+            if (need_pull) pull_one();
+            DWORD avail = maxl > cur ? maxl - cur : 0;
+            std::vector<BYTE> out_bytes;
+            for (;;) {
+                bool refill = false;
+                {
+                    tt::ScopedLock l(mp3_lock_);
+                    while (mp3_frame_idx_ < mp3_frames_.size()) {
+                        const auto &f = mp3_frames_[mp3_frame_idx_];
+                        if (f.size() > avail) break;
+                        out_bytes.insert(out_bytes.end(), f.begin(), f.end());
+                        avail -= (DWORD)f.size();
+                        mp3_frame_idx_++;
+                        if (mp3_frame_idx_ >= mp3_frames_.size()) {
+                            mp3_frames_.clear();
+                            mp3_frame_idx_ = 0;
+                            refill = true;
+                            break;
+                        }
+                    }
+                }
+                if (!refill || !pull_one()) break;
+            }
+            bool more = false;
+            {
+                tt::ScopedLock l(mp3_lock_);
+                more = (mp3_frame_idx_ < mp3_frames_.size());
+            }
+            if (!more && pull_one()) {
+                tt::ScopedLock l(mp3_lock_);
+                more = (mp3_frame_idx_ < mp3_frames_.size());
+            }
+            DWORD copied = (DWORD)out_bytes.size();
+            bool writable = (copied == 0) || tt_mem_writable(dst + cur, copied);
+            IMediaBuffer_ *drop = nullptr;
+            LONGLONG pts = 0;
+            LONGLONG dur = (copied > 0) ? (LONGLONG)10000000LL * (LONGLONG)(copied / out_ba) / (LONGLONG)out_sr : 0;
+            {
+                tt::ScopedLock l(mp3_lock_);
+                if (!more && mp3_in_buf_) {
+                    drop = mp3_in_buf_;
+                    mp3_in_buf_ = nullptr;
+                }
+                if (copied > 0 && writable) {
+                    pts = mp3_pts_;
+                    mp3_pts_ += dur;
+                }
+            }
+            if (drop) drop->Release();
+            if (!writable) return E_INVALIDARG;
+            if (copied == 0) {
+                bufs[0].dwStatus = more ? (1u /* O_SYNCPOINT */ | 0x01000000u /* O_INCOMPLETE */) : 0u;
+                return S_FALSE;
+            }
+            memcpy(dst + cur, out_bytes.data(), copied);
+            bufs[0].pBuffer->SetLength(cur + copied);
+            bufs[0].rtTimestamp = pts;
+            bufs[0].rtTimelength = dur;
+            bufs[0].dwStatus = 1u /* O_SYNCPOINT */ | 2u /* O_TIME */ | 4u /* O_TIMELENGTH */ | (more ? 0x01000000u : 0u);
+            return S_OK;
+        }
         if (!bufs[0].pBuffer) return S_FALSE;
         BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
         if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
