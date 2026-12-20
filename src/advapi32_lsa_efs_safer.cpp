@@ -1133,17 +1133,8 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
         merged.ctrl = (WORD)((merged.ctrl & ~0x2A30u) | (incoming.ctrl & 0x2A30u));
     } else if (sec_info & 0x10u) {
         acl_overflow = false;
-        std::vector<BYTE> aces; WORD n = 0;
-        const ACL_ *stored_a = (merged.ctrl & 0x10u) ? (const ACL_ *)merged.part[2] : nullptr;
-        const ACL_ *given_a = (incoming.ctrl & 0x10u) ? (const ACL_ *)incoming.part[2] : nullptr;
-        for (int pass = 0; pass < 2; pass++) {
-            const ACL_ *a = pass ? stored_a : given_a;
-            if (!a) continue;
-            const BYTE *p = (const BYTE *)(a + 1);
-            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
-                if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
-        }
-        lab_sacl = make_acl(aces, n, given_a ? acl_rev(given_a) : stored_a ? acl_rev(stored_a) : 2);
+        lab_sacl = merge_labels((merged.ctrl & 0x10u) ? (const ACL_ *)merged.part[2] : nullptr,
+                                (incoming.ctrl & 0x10u) ? (const ACL_ *)incoming.part[2] : nullptr);
         if (acl_overflow) return (LONG)0xC0000077u; /* STATUS_INVALID_ACL */
         merged.part[2] = lab_sacl.data();
         merged.ctrl |= 0x10u;

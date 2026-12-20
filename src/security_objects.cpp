@@ -171,7 +171,7 @@ static void prepare_parts(const sd_view &in, DWORD what, const GENERIC_MAPPING_ 
 /* merges the parts in `what` into what the file has stored */
 /* LABEL_SECURITY_INFORMATION: the mandatory label ACEs of `given` replace those of `stored`, its
  * other (audit) ACEs stay; no SeSecurityPrivilege needed */
-static std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given)
+std::vector<BYTE> tt_sec::merge_labels(const ACL_ *stored, const ACL_ *given)
 {
     std::vector<BYTE> aces; WORD n = 0;
     for (int pass = 0; pass < 2; pass++) {

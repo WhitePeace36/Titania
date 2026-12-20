@@ -1616,6 +1616,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     extern bool tt_privilege_enabled(DWORD luid);
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061u; /* STATUS_PRIVILEGE_NOT_HELD */
+    std::vector<BYTE> init_sd;
     if (oa_copy.SD) {
         if (probe_guest && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SD, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SD, FALSE };
@@ -1626,12 +1627,14 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
             if (se == 1338) return (NTSTATUS)0xC0000079u; /* STATUS_INVALID_SECURITY_DESCR */
             return DBG_ST_BAD_PARAM;
         }
+        extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DBG_OBJ_KIND, &sa_, &init_sd);
     }
     DWORD create_rights = map_dbg_access(access) | (access & 0x01000000u);
     auto apply_sd = [&](tt_object *o) {
-        if (oa_copy.SD) {
-            struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SD, FALSE };
-            tt_object_created(o, &sa_);
+        if (!init_sd.empty()) {
+            extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+            tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
         }
     };
     if (has_name) {

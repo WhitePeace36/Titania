@@ -257,6 +257,7 @@ sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
 DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
 DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
+std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);
 const GENERIC_MAPPING_ *object_mapping(const tt_object *o);
 bool priv_enabled(DWORD luid);

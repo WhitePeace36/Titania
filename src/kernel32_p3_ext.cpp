@@ -2008,8 +2008,14 @@ void tt_mailslot_last_close(tt_object *o)
         for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
         pthread_cond_broadcast(&c->cv);
         while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
+        if (!cancelled.empty()) c->completing++;
         pthread_mutex_unlock(&c->mu);
         for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+        if (!cancelled.empty()) {
+            pthread_mutex_lock(&c->mu);
+            if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+            pthread_mutex_unlock(&c->mu);
+        }
     }
     mailslot_core_release(c);
 }

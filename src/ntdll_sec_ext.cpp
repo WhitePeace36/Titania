@@ -1740,17 +1740,8 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
     } else if (what & 16u) {
         /* LABEL_SECURITY_INFORMATION alone: replace only 0x11 mandatory label ACEs, preserving audit ACEs */
         acl_overflow = false;
-        std::vector<BYTE> aces; WORD n = 0;
-        const ACL_ *stored = (cur.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)cur.part[2] : nullptr;
-        const ACL_ *given = (in.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)in.part[2] : nullptr;
-        for (int pass = 0; pass < 2; pass++) {
-            const ACL_ *a = pass ? stored : given;
-            if (!a) continue;
-            const BYTE *p = (const BYTE *)(a + 1);
-            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
-                if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
-        }
-        mapped_sacl = make_acl(aces, n, given ? acl_rev(given) : stored ? acl_rev(stored) : 2);
+        mapped_sacl = merge_labels((cur.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)cur.part[2] : nullptr,
+                                   (in.ctrl & SE_SACL_PRESENT_) ? (const ACL_ *)in.part[2] : nullptr);
         if (acl_overflow) return ST_INVALID_ACL;
         cur.part[2] = mapped_sacl.data();
         cur.ctrl |= SE_SACL_PRESENT_;

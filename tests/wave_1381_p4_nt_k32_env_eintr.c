@@ -333,6 +333,8 @@ typedef struct { int64_t timeout; ULONG count; BYTE exclusive, pad[3]; AFD_POLL_
 typedef struct {
     HANDLE afd;
     SOCKET sock;
+    IOSB *iosb;
+    AFD_POLL_BUF *pb;
 } AfdWorkerCtx;
 
 static DWORD WINAPI afd_exit_worker(LPVOID arg)
@@ -340,16 +342,15 @@ static DWORD WINAPI afd_exit_worker(LPVOID arg)
     AfdWorkerCtx *c = (AfdWorkerCtx *)arg;
     fn_NtDeviceIoControlFile pDevIo = (fn_NtDeviceIoControlFile)GetProcAddress(g_ntdll, "NtDeviceIoControlFile");
     if (!pDevIo) return 0;
-    /* Stack-local IOSB and output buffer: if thread exits while reactor is completing, stack reuse/unmap UAFs */
-    IOSB iosb;
-    memset(&iosb, 0, sizeof iosb);
-    AFD_POLL_BUF pb;
-    memset(&pb, 0, sizeof pb);
-    pb.timeout = -5000000LL; /* 500ms */
-    pb.count = 1;
-    pb.s[0].socket = (ULONG_PTR)c->sock;
-    pb.s[0].flags = 1 /* AFD_POLL_RECEIVE */;
-    pDevIo(c->afd, NULL, NULL, NULL, &iosb, 0x00012024u /* IOCTL_AFD_POLL */, &pb, sizeof pb, &pb, sizeof pb);
+    /* Heap/page-backed IOSB & output buffer unmapped immediately after WaitForSingleObject(th):
+     * if tt_afd_thread_exit does not drain reactor completions before thread exit, VirtualFree faults! */
+    memset(c->iosb, 0, sizeof *c->iosb);
+    memset(c->pb, 0, sizeof *c->pb);
+    c->pb->timeout = -5000000LL; /* 500ms */
+    c->pb->count = 1;
+    c->pb->s[0].socket = (ULONG_PTR)c->sock;
+    c->pb->s[0].flags = 1 /* AFD_POLL_RECEIVE */;
+    pDevIo(c->afd, NULL, NULL, NULL, c->iosb, 0x00012024u /* IOCTL_AFD_POLL */, c->pb, sizeof *c->pb, c->pb, sizeof *c->pb);
     /* Return immediately without waiting for poll completion: triggers tt_afd_thread_exit */
     return 0;
 }
@@ -379,7 +380,9 @@ static void test_item4_afd_thread_exit(void)
             int alen = sizeof sin;
             getsockname(s1, (struct sockaddr *)&sin, &alen);
             for (int i = 0; i < 40; i++) {
-                AfdWorkerCtx ctx = { afd, s1 };
+                BYTE *page = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!page) break;
+                AfdWorkerCtx ctx = { afd, s1, (IOSB *)page, (AFD_POLL_BUF *)(page + 64) };
                 HANDLE th = CreateThread(NULL, 0, afd_exit_worker, &ctx, 0, NULL);
                 if (i & 1) {
                     char b = 'x';
@@ -387,6 +390,7 @@ static void test_item4_afd_thread_exit(void)
                 }
                 WaitForSingleObject(th, 5000);
                 CloseHandle(th);
+                VirtualFree(page, 0, MEM_RELEASE);
                 /* Drain UDP packet if queued */
                 u_long avail = 0;
                 if (ioctlsocket(s1, FIONREAD, &avail) == 0 && avail > 0) {
@@ -461,6 +465,14 @@ static void test_item6_env_probes(void)
 
     st = pExp(bad_env, L"%FOO%", 5, vbuf, 32, &rlen);
     CHECK(st == ST_ACCESS_VIOLATION, "RtlExpandEnvironmentStrings(bad_env) st=%#lx", (unsigned long)st);
+
+    /* Overflow length (SIZE_T)-1 must return STATUS_ACCESS_VIOLATION, never STATUS_SUCCESS */
+    st = pQEnv(good_env, L"FOO", (SIZE_T)-1, vbuf, 32, &rlen);
+    CHECK(st == ST_ACCESS_VIOLATION, "RtlQueryEnvironmentVariable((SIZE_T)-1) st=%#lx", (unsigned long)st);
+    st = pExp(good_env, L"%FOO%", (SIZE_T)-1, vbuf, 32, &rlen);
+    CHECK(st == ST_ACCESS_VIOLATION, "RtlExpandEnvironmentStrings(src_len=-1) st=%#lx", (unsigned long)st);
+    st = pExp(good_env, L"%FOO%", 5, vbuf, (SIZE_T)-1, &rlen);
+    CHECK(st == ST_ACCESS_VIOLATION, "RtlExpandEnvironmentStrings(count=-1) st=%#lx", (unsigned long)st);
 
     USTR esrc; init_ustr(&esrc, L"%FOO%");
     ULONG elen = 0;

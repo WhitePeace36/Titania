@@ -148,7 +148,7 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const 
 /* lengths in characters; too small: *ret is the size needed with the NUL */
 static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WCHAR *name, SIZE_T name_len, WCHAR *value, SIZE_T value_len, SIZE_T *ret)
 {
-    NTSTATUS pst = 0;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
     if (name_len && (!name || name_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(name, name_len * sizeof(WCHAR), &pst)))
         return name ? pst : ST_ACCESS_VIOLATION;
@@ -259,7 +259,7 @@ static size_t expand_into(const WCHAR *env, const char16_t *s, size_t n, WCHAR *
 /* count, *len: characters with the NUL; too small: what fits (expand_into), STATUS_BUFFER_TOO_SMALL */
 static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WCHAR *src, SIZE_T src_len, WCHAR *dst, SIZE_T count, SIZE_T *len)
 {
-    NTSTATUS pst = 0;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return pst;
     if (src_len && (!src || src_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(src, src_len * sizeof(WCHAR), &pst)))
         return src ? pst : ST_ACCESS_VIOLATION;
