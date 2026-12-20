@@ -29,7 +29,7 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line);   /* one co
 
 /* why a transfer failed; each API maps these to its own error numbers */
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
-                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
+                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_HTTPS_TO_HTTP, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
 
 /* single certificate checks a request may skip (ServerXMLHTTP's SXH_SERVER_CERT_IGNORE_*, WinHTTP's
  * SECURITY_FLAG_IGNORE_*); CA, date and usage need libcurl on OpenSSL, else they stay checked */
@@ -58,7 +58,7 @@ struct tt_http_req {
     std::string user, pass, proxy_user, proxy_pass;
     unsigned auth = 0, proxy_auth = 0;                        /* WINHTTP_AUTH_SCHEME_* the credentials answer; 0: any (WinINet) */
     tt_http_share *share = nullptr;
-    bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = true;
+    bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = false;
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
@@ -87,7 +87,7 @@ struct tt_http_req {
     tt_http_tls tls;
     tt_http_conn_info conn_info;
     std::string body; size_t body_pos = 0; uint64_t received = 0;
-    std::string up; size_t up_pos = 0; uint64_t up_sent = 0;
+    std::string up; size_t up_pos = 0; uint64_t up_base = 0, up_sent = 0;
     uint64_t last_data_ms = 0;
     bool websocket = false;                                   /* WinHTTP upgrade: ws/wss handshake, the connection is kept */
     void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */

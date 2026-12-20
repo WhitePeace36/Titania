@@ -702,7 +702,11 @@ tt_http_req::~tt_http_req()
 bool tt_http_available(void) { return cu_ready(); }
 
 namespace {
-struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; bool full_in_mem = false, long_ck = false; std::string ck; };
+struct xfer {
+    tt_http_req *r; CURL *h; tt_http_share *sh;
+    bool full_in_mem = false, long_ck = false, has_app_ck = false, ck_set = false, seen_https = false;
+    std::string ck, app_ck_val, orig_host;
+};
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
 {
@@ -736,13 +740,27 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         r->raw += "\r\n";
         bool interim = r->status >= 100 && r->status < 200 && !(r->websocket && r->status == 101);
         bool redirect = false;
+        std::string loc;
         if (r->follow && (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308))
-            for (auto &h : r->resp) if (ieq(h.first, "Location")) redirect = true;
+            for (auto &h : r->resp) if (ieq(h.first, "Location")) { redirect = true; loc = h.second; }
         /* with credentials libcurl may answer this 401/407 and send again (it drops the challenge's body):
          * publish it only when its body arrives (on_body) or the transfer ends, so the app sees the final response */
         bool auth_wait = (r->status == 401 && (!r->user.empty() || !r->pass.empty())) ||
                          (r->status == 407 && (!r->proxy_user.empty() || !r->proxy_pass.empty()));
-        if (!interim && !redirect) {
+        if (redirect) {
+            xfer *x = (xfer *)u;
+            char *eff = nullptr;
+            cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
+            bool from_https = eff ? !strncasecmp(eff, "https:", 6) : x->seen_https;
+            if (from_https && !r->https_to_http && !strncasecmp(loc.c_str(), "http:", 5)) {
+                r->err = TT_HTTP_HTTPS_TO_HTTP;
+                r->errtext = "HTTPS to HTTP redirect blocked";
+                pthread_mutex_unlock(&r->mu);
+                return 0;
+            }
+            if (r->status == 303)
+                cu.easy_setopt(x->h, CURLOPT_CUSTOMREQUEST, nullptr);
+        } else if (!interim) {
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
@@ -794,15 +812,35 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
     size_t k = r->up.size() - r->up_pos;
     if (k > sz * n) k = sz * n;
+    constexpr size_t REPLAY_MAX = 4u << 20;
     if (k) {
         memcpy(p, r->up.data() + r->up_pos, k);
         r->up_pos += k; r->up_sent += k;
         r->last_data_ms = now_ms();
     }
-    if (r->up_pos == r->up.size()) { r->up.clear(); r->up_pos = 0; }
+    if (r->up_pos > 0 && r->up.size() > REPLAY_MAX) {
+        r->up_base += r->up_pos;
+        r->up.erase(0, r->up_pos);
+        r->up_pos = 0;
+    }
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     return k;
+}
+int on_seek(void *u, curl_off_t offset, int origin)
+{
+    if (origin != SEEK_SET || offset < 0) return CURL_SEEKFUNC_CANTSEEK;
+    tt_http_req *r = ((xfer *)u)->r;
+    pthread_mutex_lock(&r->mu);
+    uint64_t off = (uint64_t)offset;
+    if (off < r->up_base || off > r->up_base + r->up.size()) {
+        pthread_mutex_unlock(&r->mu);
+        return CURL_SEEKFUNC_CANTSEEK;
+    }
+    r->up_pos = (size_t)(off - r->up_base);
+    r->up_sent = off;
+    pthread_mutex_unlock(&r->mu);
+    return CURL_SEEKFUNC_OK;
 }
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
@@ -839,11 +877,32 @@ void share_chain(tt_http_share *s, std::vector<std::string> &certs)
 int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int local_port)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
+    char *eff = nullptr;
+    cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
+    if (eff) {
+        if (!strncasecmp(eff, "https:", 6)) x->seen_https = true;
+        else if (x->seen_https && !r->https_to_http && !strncasecmp(eff, "http:", 5)) {
+            pthread_mutex_lock(&r->mu);
+            r->err = TT_HTTP_HTTPS_TO_HTTP;
+            r->errtext = "HTTPS to HTTP redirect blocked";
+            pthread_mutex_unlock(&r->mu);
+            return 1 /* CURL_PREREQFUNC_ABORT */;
+        }
+    }
     if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
-        char *eff = nullptr;
-        cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
         std::string lc = eff ? long_cookies_for(x->sh, eff) : std::string();
-        if (lc != x->ck) { x->ck = std::move(lc); cu.easy_setopt(x->h, CURLOPT_COOKIE, x->ck.empty() ? nullptr : x->ck.c_str()); }
+        std::string combined;
+        if (x->has_app_ck && eff && url_host(eff, nullptr, nullptr) == x->orig_host) {
+            combined = x->app_ck_val;
+            if (!lc.empty()) combined = combined.empty() ? lc : combined + "; " + lc;
+        } else {
+            combined = std::move(lc);
+        }
+        if (!x->ck_set || combined != x->ck) {
+            x->ck = std::move(combined);
+            x->ck_set = true;
+            cu.easy_setopt(x->h, CURLOPT_COOKIE, x->ck.empty() ? nullptr : x->ck.c_str());
+        }
     }
     tt_http_conn_info ci;
     if (local_ip) ci.local_ip = local_ip;
@@ -874,7 +933,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
-    if (c == CURLE_WRITE_ERROR && r->err != TT_HTTP_OK) return r->err;
+    if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
     case CURLE_UNSUPPORTED_PROTOCOL: return TT_HTTP_SCHEME;
@@ -1088,26 +1147,43 @@ void transfer_one(tt_http_req *r)
         return;
     }
     xfer x{ r, h, sh };
+    x.seen_https = !strncasecmp(r->url.c_str(), "https:", 6);
     curl_slist *hl = nullptr;
     bool has_ua = false, app_ck = false;
+    bool use_prereq_ck = r->cookies && sh && cu_version >= 0x075000;
     /* long cookies (not in libcurl's jar) must share the request's one Cookie line (RFC 6265 5.4; Apache joins
-     * repeated ones with ", "): appended to the app's Cookie header, else CURLOPT_COOKIE, which libcurl puts on its
-     * jar line. libcurl strips a custom Cookie header on a redirect to another host; on_prereq re-matches CURLOPT_COOKIE */
-    std::string lc = r->cookies && sh ? long_cookies_for(sh, r->url.c_str()) : std::string();
+     * repeated ones with ", "): on_prereq recomputes CURLOPT_COOKIE per hop (including any app Cookie header on
+     * the original host) so path-scoped long cookies never leak across same-host path redirects. */
+    std::string lc = (r->cookies && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
     for (auto &kv : r->headers) {
+        if (ieq(kv.first, "Cookie")) {
+            if (use_prereq_ck) {
+                x.has_app_ck = true;
+                if (!kv.second.empty()) {
+                    if (!x.app_ck_val.empty()) x.app_ck_val += "; ";
+                    x.app_ck_val += kv.second;
+                }
+                continue;
+            }
+            if (!app_ck) {
+                app_ck = true;
+                std::string line = (kv.second.empty() && lc.empty()) ? "Cookie;" :
+                    "Cookie: " + (lc.empty() ? kv.second : kv.second.empty() ? lc : kv.second + "; " + lc);
+                hl = cu.slist_append(hl, line.c_str());
+                continue;
+            }
+        }
         std::string line = kv.first + ":" + (kv.second.empty() ? ";" : " " + kv.second);   /* "Name;" sends an empty value */
         if (kv.second.empty()) line = kv.first + ";";
-        if (!app_ck && ieq(kv.first, "Cookie")) {
-            app_ck = true;
-            if (!lc.empty()) line = "Cookie: " + (kv.second.empty() ? lc : kv.second + "; " + lc);
-        }
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
     }
-    if (r->cookies && sh && !app_ck) {
-        if (cu_version >= 0x075000) x.long_ck = true;   /* on_prereq sets CURLOPT_COOKIE */
+    if (use_prereq_ck) {
+        x.long_ck = true;
+        x.orig_host = url_host(r->url.c_str(), nullptr, nullptr);
+    } else if (r->cookies && sh && !app_ck && !lc.empty()) {
         /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
-        else if (!lc.empty()) hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
+        hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
     hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     char errbuf[CURL_ERROR_SIZE] = "";
@@ -1140,8 +1216,8 @@ void transfer_one(tt_http_req *r)
         if (min_v) cu.easy_setopt(h, CURLOPT_SSLVERSION, min_v | max_v);
     }
     cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
-    /* redirects stay on http(s); without https_to_http an https request is never sent on to plain http */
-    cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, !r->https_to_http && !strncasecmp(r->url.c_str(), "https:", 6) ? "https" : "http,https");
+    /* redirects stay on http(s); https -> http downgrade on any hop is blocked in on_header / on_prereq */
+    cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
     else {
         if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -1195,6 +1271,7 @@ void transfer_one(tt_http_req *r)
             cu.easy_setopt(h, CURLOPT_POSTFIELDS, post_buf.data());
         } else {
             cu.easy_setopt(h, CURLOPT_READFUNCTION, on_upload); cu.easy_setopt(h, CURLOPT_READDATA, &x);
+            cu.easy_setopt(h, CURLOPT_SEEKFUNCTION, on_seek); cu.easy_setopt(h, CURLOPT_SEEKDATA, &x);
         }
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
@@ -1401,7 +1478,7 @@ bool tt_http_start(tt_http_req *r)
     r->started = false; r->joined = false;
     r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
-    r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
+    r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
     r->effective_url = r->url; r->tls = tt_http_tls(); r->conn_info = tt_http_conn_info();
     if (!ready) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
@@ -1424,8 +1501,9 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n)
 {
     if (!n) return true;
     if (!p || n > TT_HTTP_UPLOAD_MAX) return false;
+    constexpr size_t REPLAY_MAX = 4u << 20;
     pthread_mutex_lock(&r->mu);
-    if (r->up_pos && r->up_pos == r->up.size()) { r->up.clear(); r->up_pos = 0; }
+    if (r->up_pos > 0 && r->up.size() > REPLAY_MAX) { r->up_base += r->up_pos; r->up.erase(0, r->up_pos); r->up_pos = 0; }
     if (r->up.size() - r->up_pos > TT_HTTP_UPLOAD_MAX - n) {
         pthread_mutex_unlock(&r->mu);
         return false;
@@ -1442,7 +1520,8 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n)
         if (!tt_mem_readable((const char *)p + off, c)) return false;
         memcpy(chunk.get(), (const char *)p + off, c);
         pthread_mutex_lock(&r->mu);
-        if (r->up_pos > 0 && (r->up_pos == r->up.size() || (r->up_pos > (1u << 20) && r->up_pos * 2 > r->up.size()) || r->up.size() + c > TT_HTTP_UPLOAD_MAX)) {
+        if (r->up_pos > 0 && r->up.size() + c > REPLAY_MAX) {
+            r->up_base += r->up_pos;
             r->up.erase(0, r->up_pos);
             r->up_pos = 0;
         }

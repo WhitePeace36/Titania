@@ -66,7 +66,7 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
     getprop_t getprop = api<getprop_t>("crypt32", "CertGetCertificateContextProperty");
     /* a cached key context comes back as is (the certificate owns it) */
     BYTE kc[64]; DWORD kl = sizeof kc;
-    if (!(flags & ACQ_USE_PROV_INFO) && getprop(c, 5 /* CERT_KEY_CONTEXT */, kc, &kl)) {
+    if (!(flags & ACQ_USE_PROV_INFO) && getprop(c, 5 /* CERT_KEY_CONTEXT */, kc, &kl) && kl >= sizeof(KEY_CONTEXT)) {
         KEY_CONTEXT *k = (KEY_CONTEXT *)kc;
         bool is_nc = k->dwKeySpec == NCRYPT_KEY_SPEC;
         if (!is_nc || ncmode) {
@@ -77,7 +77,7 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
         }
     }
     std::vector<BYTE> kv;
-    if (!cert_get_prop(c, 2, kv)) return fail(E_NO_KEY_PROPERTY);
+    if (!cert_get_prop(c, 2, kv) || kv.size() < sizeof(KEY_PROV_INFO)) return fail(E_NO_KEY_PROPERTY);
     const KEY_PROV_INFO *kpi = (const KEY_PROV_INFO *)kv.data();
     bool machine = kpi->dwFlags & 0x20 /* CRYPT_MACHINE_KEYSET */;
     ULONG_PTR h = 0; DWORD spec = kpi->dwKeySpec, err = 0;
@@ -187,12 +187,16 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
     (void)extra;
     if (!alg || !len) return fail(E_INVALIDARG_);
     if (!tt_mem_readable(alg, sizeof *alg) || !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
-    if (!alg->pszObjId) return fail(NTE_BAD_ALGID_);
-    if (!tt_safe_cstrnlen(alg->pszObjId, 256, nullptr)) return fail(E_ACCESS_VIOLATION);
+    ALGID a;
+    memcpy(&a, alg, sizeof a);
+    if (!a.pszObjId) return fail(NTE_BAD_ALGID_);
+    size_t oid_len = 0;
+    if (!tt_safe_cstrnlen(a.pszObjId, 256, &oid_len)) return fail(E_ACCESS_VIOLATION);
+    std::string oid(a.pszObjId, oid_len);
     if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if (n && (!tbs || !tt_mem_readable(tbs, n))) return fail(E_ACCESS_VIOLATION);
-    if (!h && is_plain_hash_oid(alg->pszObjId)) {
-        const EVP_MD *md = md_of_oid(alg->pszObjId);
+    if (!h && is_plain_hash_oid(oid.c_str())) {
+        const EVP_MD *md = md_of_oid(oid.c_str());
         BYTE hbuf[EVP_MAX_MD_SIZE]; unsigned hl = 0;
         if (!md || EVP_Digest(tbs, n, hbuf, &hl, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
         std::reverse(hbuf, hbuf + hl);
@@ -202,7 +206,7 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
     EVP_PKEY *k = key_of_handle(h, spec);
     if (!k) return fail(capi_is_prov(h) ? NTE_NO_KEY_ : ERROR_INVALID_HANDLE);
     std::vector<BYTE> s; DWORD err = 0;
-    bool ok = sign_data(k, alg->pszObjId, tbs, n, s, &err);
+    bool ok = sign_data(k, oid.c_str(), tbs, n, s, &err);
     EVP_PKEY_free(k);
     if (!ok) return fail(err);
     return put_bytes(s.data(), s.size(), sig, len);
@@ -211,6 +215,8 @@ static WINAPI BOOL tt_CryptSignAndEncodeCertificate(ULONG_PTR h, DWORD spec, DWO
 {
     if (!alg || !len) return fail(E_INVALIDARG_);
     if (!tt_mem_readable(alg, sizeof *alg) || !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    ALGID a;
+    memcpy(&a, alg, sizeof a);
     if ((enc & 0xFFFF) != 1 || !type) return fail(ERROR_FILE_NOT_FOUND);
     uintptr_t id = (uintptr_t)type;
     if (id != 2 && id != 3 && id != 4) return fail(ERROR_FILE_NOT_FOUND);
@@ -218,12 +224,12 @@ static WINAPI BOOL tt_CryptSignAndEncodeCertificate(ULONG_PTR h, DWORD spec, DWO
     std::vector<BYTE> tbs; DWORD err = 0;
     if (!encode(type, info, tbs, &err)) return fail(err);
     DWORD sl = 0;
-    if (!tt_CryptSignCertificate(h, spec, enc, tbs.data(), (DWORD)tbs.size(), alg, extra, nullptr, &sl)) return FALSE;
+    if (!tt_CryptSignCertificate(h, spec, enc, tbs.data(), (DWORD)tbs.size(), &a, extra, nullptr, &sl)) return FALSE;
     std::vector<BYTE> sig(sl);
-    if (!tt_CryptSignCertificate(h, spec, enc, tbs.data(), (DWORD)tbs.size(), alg, extra, sig.data(), &sl)) return FALSE;
+    if (!tt_CryptSignCertificate(h, spec, enc, tbs.data(), (DWORD)tbs.size(), &a, extra, sig.data(), &sl)) return FALSE;
     SIGNED_CONTENT sc;
     sc.ToBeSigned = { (DWORD)tbs.size(), tbs.data() };
-    sc.SignatureAlgorithm = *alg;
+    sc.SignatureAlgorithm = a;
     sc.Signature = { sl, sig.data(), 0 };
     std::vector<BYTE> cert;
     if (!encode(x509_type(1), &sc, cert, &err)) return fail(err);
@@ -254,37 +260,63 @@ static bool ft_of_st(const SYSTEMTIME_ *st, uint64_t *out)
 static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, BLOB *subject, DWORD flags, KEY_PROV_INFO *kpi, ALGID *alg, SYSTEMTIME_ *start, SYSTEMTIME_ *end, EXTS *exts)
 {
     if (!subject) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
-    if (!tt_mem_readable(subject, sizeof *subject) ||
-        (subject->cbData && (!subject->pbData || !tt_mem_readable(subject->pbData, subject->cbData))))
+    if (!tt_mem_readable(subject, sizeof *subject)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    BLOB subj_snap;
+    memcpy(&subj_snap, subject, sizeof subj_snap);
+    if (subj_snap.cbData && (!subj_snap.pbData || !tt_mem_readable(subj_snap.pbData, subj_snap.cbData)))
         return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+    KEY_PROV_INFO kpi_snap{};
     if (kpi) {
         if (!tt_mem_readable(kpi, sizeof *kpi)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (kpi->pwszContainerName && !tt_safe_cwcsnlen(kpi->pwszContainerName, 32768, nullptr))
+        memcpy(&kpi_snap, kpi, sizeof kpi_snap);
+        if (kpi_snap.pwszContainerName && !tt_safe_cwcsnlen(kpi_snap.pwszContainerName, 32768, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (kpi->pwszProvName && !tt_safe_cwcsnlen(kpi->pwszProvName, 32768, nullptr))
+        if (kpi_snap.pwszProvName && !tt_safe_cwcsnlen(kpi_snap.pwszProvName, 32768, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        if (kpi_snap.cProvParam > 65536u || (kpi_snap.cProvParam && (!kpi_snap.rgProvParam || !tt_mem_readable(kpi_snap.rgProvParam, (size_t)kpi_snap.cProvParam * sizeof(*kpi_snap.rgProvParam)))))
+            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        kpi = &kpi_snap;
     }
+    ALGID alg_snap{};
     if (alg) {
         if (!tt_mem_readable(alg, sizeof *alg)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (alg->pszObjId && !tt_safe_cstrnlen(alg->pszObjId, 256, nullptr))
+        memcpy(&alg_snap, alg, sizeof alg_snap);
+        if (alg_snap.pszObjId && !tt_safe_cstrnlen(alg_snap.pszObjId, 256, nullptr))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (alg->Parameters.cbData && (!alg->Parameters.pbData || !tt_mem_readable(alg->Parameters.pbData, alg->Parameters.cbData)))
+        if (alg_snap.Parameters.cbData && (!alg_snap.Parameters.pbData || !tt_mem_readable(alg_snap.Parameters.pbData, alg_snap.Parameters.cbData)))
             return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        alg = &alg_snap;
     }
     uint64_t nb_ft = 0, na_ft = 0;
     if (start) {
         if (!tt_mem_readable(start, sizeof *start)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (!ft_of_st(start, &nb_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+        SYSTEMTIME_ st_snap;
+        memcpy(&st_snap, start, sizeof st_snap);
+        if (!ft_of_st(&st_snap, &nb_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
     if (end) {
         if (!tt_mem_readable(end, sizeof *end)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (!ft_of_st(end, &na_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
+        SYSTEMTIME_ en_snap;
+        memcpy(&en_snap, end, sizeof en_snap);
+        if (!ft_of_st(&en_snap, &na_ft)) return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_);
     }
+    std::vector<EXT> ext_vec;
     if (exts) {
         if (!tt_mem_readable(exts, sizeof *exts)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (exts->cExtension && (exts->cExtension > 1024u || !exts->rgExtension ||
-            !tt_mem_readable(exts->rgExtension, (size_t)exts->cExtension * sizeof(EXT))))
-            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        EXTS exts_snap;
+        memcpy(&exts_snap, exts, sizeof exts_snap);
+        if (exts_snap.cExtension) {
+            if (exts_snap.cExtension > 1024u || !exts_snap.rgExtension ||
+                !tt_mem_readable(exts_snap.rgExtension, (size_t)exts_snap.cExtension * sizeof(EXT)))
+                return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+            ext_vec.assign(exts_snap.rgExtension, exts_snap.rgExtension + exts_snap.cExtension);
+            for (const EXT &e : ext_vec) {
+                if (!e.pszObjId || !tt_safe_cstrnlen(e.pszObjId, 256, nullptr))
+                    return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+                if (e.Value.cbData && (!e.Value.pbData || !tt_mem_readable(e.Value.pbData, e.Value.cbData)))
+                    return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+            }
+        }
     }
     bool own_prov = false; DWORD spec = AT_SIGNATURE_DEFAULT;
     std::vector<WCHAR> cont, pname;
@@ -354,12 +386,12 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     static BYTE asn_null[] = { 5, 0 };
     if (!sa.Parameters.cbData) sa.Parameters = { sizeof asn_null, asn_null };
     ci.SignatureAlgorithm = sa;
-    ci.Issuer = *subject; ci.Subject = *subject;
+    ci.Issuer = subj_snap; ci.Subject = subj_snap;
     uint64_t now = now_ft();
     ci.NotBefore = ft_of(start ? nb_ft : now);
     ci.NotAfter = ft_of(end ? na_ft : ft64(ci.NotBefore) + 365ull * 86400 * 10000000);
     ci.SubjectPublicKeyInfo = *spki;
-    if (exts) { ci.cExtension = exts->cExtension; ci.rgExtension = exts->rgExtension; }
+    if (!ext_vec.empty()) { ci.cExtension = (DWORD)ext_vec.size(); ci.rgExtension = ext_vec.data(); }
     std::vector<BYTE> tbs;
     bool ok = encode(x509_type(2), &ci, tbs, &err);
     std::vector<BYTE> sig;

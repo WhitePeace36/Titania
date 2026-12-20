@@ -3025,6 +3025,7 @@ run "wave_1359_hunt1_win11_nt_psapi (Wave 1359: Hunt-1 Win11 26100 parity — re
     printf "%s\n" "$o1" | grep -q "WAVE_1359_TPM_MFG OK" || ok=0
     if [ "$ok" = 1 ]; then echo "WAVE_1359_ALL OK"; else printf "o0:\n%s\no1:\n%s\n" "$o0" "$o1"; fi
 '
+run "wave_1363_net_http_tls_reg_sibs (Wave 1363: Network, HTTP, TLS, Crypto, Registry & Winsock Wave 1-3 sibling closure)" "WAVE_1363_NET_HTTP_TLS_REG_SIBS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1363_net_http_tls_reg_sibs.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

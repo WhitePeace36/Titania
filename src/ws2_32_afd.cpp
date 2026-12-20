@@ -520,8 +520,9 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             if (inl < sizeof x) break;
             if (fn == A_RECV && r.s->type != SOCK_STREAM && unbound(r.s, r.fd)) break;   /* (no address yet) */
             memcpy(&x, in, sizeof x);
-            NTSTATUS pst;
-            if (x.n > 65536 || (x.n && !tt_probe_read_range(x.bufs, x.n * sizeof(WSABUF), &pst))) break;
+            if (x.n > 65536) break;
+            NTSTATUS pst = 0;
+            if (x.n && !tt_probe_read_range(x.bufs, x.n * sizeof(WSABUF), &pst)) { st = pst; break; }
             int fl = 0;
             if (fn == A_RECV) {
                 if (!(x.tdi & 0x60) || (x.tdi & 0x60) == 0x60) break;   /* TDI_RECEIVE_NORMAL or _EXPEDITED */

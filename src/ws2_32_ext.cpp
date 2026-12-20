@@ -220,12 +220,19 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     if (!xmit_connected(r)) return FALSE;
     if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
-    if (b && !user_readable(b, sizeof *b)) { set_wsa(WSAEFAULT); return FALSE; }
+    WS_TRANSMIT_FILE_BUFFERS bsnap{};
+    bool has_b = false;
+    if (buffers) {
+        if (!user_readable(buffers, sizeof bsnap)) { set_wsa(WSAEFAULT); return FALSE; }
+        memcpy(&bsnap, buffers, sizeof bsnap);
+        if (bsnap.Head && bsnap.HeadLength && !user_readable(bsnap.Head, bsnap.HeadLength)) { set_wsa(WSAEFAULT); return FALSE; }
+        if (bsnap.Tail && bsnap.TailLength && !user_readable(bsnap.Tail, bsnap.TailLength)) { set_wsa(WSAEFAULT); return FALSE; }
+        has_b = true;
+    }
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
-    if (b && b->Head && b->HeadLength) { xmit_seg x; x.buf = (const char *)b->Head; x.len = b->HeadLength; op->segs.push_back(x); }
+    if (has_b && bsnap.Head && bsnap.HeadLength) { xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength; op->segs.push_back(x); }
     tt::Ref file_ref;
     if (file) {
         xmit_seg x;
@@ -243,7 +250,7 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
         }
         op->segs.push_back(x);
     }
-    if (b && b->Tail && b->TailLength) { xmit_seg x; x.buf = (const char *)b->Tail; x.len = b->TailLength; op->segs.push_back(x); }
+    if (has_b && bsnap.Tail && bsnap.TailLength) { xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength; op->segs.push_back(x); }
     if (ov) return submit_pending(r.s, op) == 0;
     off_t start = 0; uint64_t flen = 0;
     for (xmit_seg &x : op->segs) if (x.fd >= 0) { start = x.off; flen = x.len; }
@@ -278,7 +285,8 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
     for (DWORD i = 0; i < count; i++) {
-        const WS_TP_ELEMENT &e = els[i];
+        WS_TP_ELEMENT e;
+        memcpy(&e, &els[i], sizeof e);
         bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
         if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
         xmit_seg x;
@@ -948,6 +956,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
         if (!d) { tt_object_release(r.o.get()); set_wsa(WSAEMFILE); return SOCKET_ERROR; }
         v = (uint32_t)(uintptr_t)d;
     } else {
+        ::tt_sock_mark_shared(r.o.get());
         DWORD err = 0;
         v = tt_hbroker_put((pid_t)pid, (HANDLE)h, 0, false, &err);
         if (!v) {
@@ -956,9 +965,16 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
             else set_wsa(WSAEINVAL);   /* no such / terminating (Titania) process */
             return SOCKET_ERROR;
         }
-        ::tt_sock_mark_shared(r.o.get());
     }
     protocol_info(info, r.s->family, r.s->type, r.s->proto);
+    if (v < 0x01000000u) {
+        DWORD pf = (1u << 28) |
+                   (r.s->nonblock ? (1u << 24) : 0u) |
+                   (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE) ? (1u << 25) : 0u) |
+                   (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE) ? (1u << 26) : 0u) |
+                   (r.s->sync_io ? (1u << 27) : 0u);
+        v |= pf;
+    }
     info->dwProviderReserved = v;
     return 0;
 }

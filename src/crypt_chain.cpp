@@ -10,6 +10,7 @@
  * CRYPT_E_REVOCATION_OFFLINE (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | IS_OFFLINE_REVOCATION).
  */
 #include "crypt_int.h"
+#include "util/idn.h"
 #include "seh_diag.h"
 #include "authroot_ctl.h"
 #include "authroot_certs.h"
@@ -1318,6 +1319,8 @@ bool label_match(const std::string &pat, const std::string &host, bool first)
 {
     if (pat.find('*') == std::string::npos) return !strcasecmp(pat.c_str(), host.c_str());
     if (!first) return false;   /* wildcards only in the left-most label */
+    if (pat.size() >= 4 && !strncasecmp(pat.c_str(), "xn--", 4)) return false;
+    if (pat != "*" && host.size() >= 4 && !strncasecmp(host.c_str(), "xn--", 4)) return false;
     size_t star = pat.find('*');
     if (pat.find('*', star + 1) != std::string::npos) return false;
     std::string pre = pat.substr(0, star), post = pat.substr(star + 1);
@@ -1334,7 +1337,7 @@ bool dns_match(const std::string &pattern, const std::string &host0)
     auto split = [](const std::string &s, std::vector<std::string> &o) { size_t a = 0; for (;;) { size_t d = s.find('.', a); o.push_back(s.substr(a, d == std::string::npos ? std::string::npos : d - a)); if (d == std::string::npos) break; a = d + 1; } };
     split(p, pl); split(host, hl);
     if (pl.size() != hl.size() || pl.empty()) return false;
-    if (pl[0] == "*" && pl.size() < 3) return false;   /* "*.com" matches nothing */
+    if (pl[0].find('*') != std::string::npos && pl.size() < 3) return false;   /* "*.com" and "f*.com" match nothing */
     for (size_t i = 0; i < pl.size(); i++) if (!label_match(pl[i], hl[i], i == 0)) return false;
     return true;
 }
@@ -1346,10 +1349,16 @@ bool ip_of(const std::string &s, BYTE *out, size_t *n)
     if (inet_pton(AF_INET6, h.c_str(), out) == 1) { *n = 16; return true; }
     return false;
 }
-bool name_matches(const CERT_CONTEXT *c, const std::string &host)
+bool name_matches(const CERT_CONTEXT *c, const std::string &host0)
 {
     BYTE ip[16]; size_t ipn = 0;
-    bool is_ip = ip_of(host, ip, &ipn);
+    bool is_ip = ip_of(host0, ip, &ipn);
+    std::string host;
+    if (!is_ip) {
+        if (!tt_idn_to_ascii_u8(host0, host)) return false;
+    } else {
+        host = host0;
+    }
     const EXT *san = find_ext(c->pCertInfo, "2.5.29.17");
     if (!san) san = find_ext(c->pCertInfo, "2.5.29.7");
     if (san) {
@@ -1377,7 +1386,12 @@ bool name_matches(const CERT_CONTEXT *c, const std::string &host)
                 while (wl < v.cbData / 2 && w[wl]) wl++;
                 if (wl != v.cbData / 2) continue;
                 std::string cn = w2u(w);
-                m = is_ip ? cn == host : dns_match(cn, host);
+                if (is_ip) {
+                    BYTE cn_ip[16]; size_t cn_ipn = 0;
+                    m = ip_of(cn, cn_ip, &cn_ipn) && cn_ipn == ipn && !memcmp(cn_ip, ip, ipn);
+                } else {
+                    m = dns_match(cn, host);
+                }
             }
     tt_heap_free(ni);
     return m;

@@ -168,7 +168,8 @@ HRESULT transfer_error(tt_http_err e)
     case TT_HTTP_TLS: case TT_HTTP_CERT: return from_win32(12175);
     case TT_HTTP_RESET: return from_win32(12030);
     case TT_HTTP_PROTOCOL: return from_win32(12152);
-    case TT_HTTP_REDIRECT: return from_win32(12156);
+    case TT_HTTP_REDIRECT:
+    case TT_HTTP_HTTPS_TO_HTTP: return from_win32(12156);
     case TT_HTTP_CANCELLED: return from_win32(12017);
     default: return from_win32(12004);
     }

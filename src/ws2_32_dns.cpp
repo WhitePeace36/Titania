@@ -1,6 +1,7 @@
 /* ws2_32_dns.cpp: name resolution, protocols, WSAAsyncGetXByY, GetAddrInfoExW, address strings (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "iphlpapi_shared.h"
+#include "util/idn.h"
 #include <new>
 #include <unordered_map>
 
@@ -24,6 +25,7 @@ typedef struct ws_addrinfow {
 static int ai_flags_from_win(int f)
 {
     int r = f & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST);
+    if (f & 0x00020000) r |= AI_CANONNAME;   /* AI_FQDN */
     if (f & 0x0008) r |= AI_NUMERICSERV;
     if (f & 0x0100) r |= AI_ALL;
     if (f & 0x0400) r |= AI_ADDRCONFIG;
@@ -395,14 +397,8 @@ static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *
         for (const WCHAR *p = node; *p; p++) if (*p > 0x7F) { non_ascii = true; break; }
         if (non_ascii) {
             if (hints && (hints->ai_flags & 0x00080000 /* AI_DISABLE_IDN_ENCODING */)) return WSAHOST_NOT_FOUND;
-            if (tt_thread_has_teb()) {
-                auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))tt_builtin_lookup("normaliz", "IdnToAscii");
-                if (idn) {
-                    int n = idn(0, node, -1, idn_buf, 512);
-                    if (n <= 0) return WSAHOST_NOT_FOUND;
-                    node = idn_buf;
-                }
-            }
+            if (!tt_idn_to_ascii_w(node, idn_buf, 512)) return WSAHOST_NOT_FOUND;
+            node = idn_buf;
         }
     }
     tt::U8 n(node), s(service);

@@ -283,16 +283,18 @@ static inline void reg_unlock()
     pthread_rwlock_unlock(&reg.lock);
     tt_nosuspend_leave();
 }
+void drain_app_unloads(bool try_only);
+uint32_t pending_app_n = 0;
 struct RegLock {
     RegLock() { reg_wrlock(); }
-    ~RegLock() { reg_unlock(); }
+    ~RegLock() { reg_unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
 };
 struct RegRdLock {
     bool wr = false;
     RegRdLock() { reg_rdlock(); }
-    ~RegRdLock() { reg_unlock(); }
+    ~RegRdLock() { reg_unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     void upgrade()
     {
         if (wr) return;
@@ -372,7 +374,7 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
 enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
 /* key2: an HKCR key's other half (cr); one created after the call is looked for again when keys were made (key_births) */
 /* what a call waits for besides its event (NtNotifyChangeKey): its IO_STATUS_BLOCK, its APC */
-struct NotifyDone { void *apc, *ctx, *io; };
+struct NotifyDone { void *apc = nullptr, *ctx = nullptr, *io = nullptr; NTSTATUS *sync_st = nullptr; };
 struct Watch {
     Key *key, *key2; bool subtree; DWORD filter; tt_object *event; bool cr; uint32_t gen;
     const tt_object *handle;             /* the key's handle object: its last close ends the watch (tt_reg_key_closed) */
@@ -385,6 +387,10 @@ struct Watch {
 pthread_mutex_t watches_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t watches_n = 0;
 std::vector<Watch> watches;
+struct AppRef { Key *root; uint32_t refs; };
+uint32_t app_refs_n = 0;
+std::vector<AppRef> app_refs;
+std::vector<Key *> pending_app_unloads;
 /* bumped by every change of a key's subkeys: an HKCR handle with a missing half looks for it again then */
 uint32_t key_births;
 Key *counterpart(Key *k, int hive);
@@ -394,6 +400,7 @@ WINAPI void key_apc(ULONG_PTR p) { KeyApc a = *(KeyApc *)p; free((void *)p); a.f
 const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
 void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)
 {
+    if (w.done.sync_st) __atomic_store_n(w.done.sync_st, st, __ATOMIC_RELEASE);
     if (w.done.io && tt_mem_writable(w.done.io, 2 * sizeof(ULONG_PTR))) {
         tt_ov_store(w.done.io, (DWORD)st, 0);
         tt_ov_wake_if_needed(w.done.io);
@@ -2839,6 +2846,19 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
     if (!o) return nullptr;   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
     o->u.key.node = k;
     o->u.key.view = view;
+    if (__builtin_expect(__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE), 0) && k) {
+        Key *top = k;
+        while (top->parent) top = top->parent;
+        tt::ScopedLock wl(watches_lock);
+        for (auto &a : app_refs) {
+            if (a.root == top) {
+                a.refs++;
+                o->u.key.watched = true;
+                o->u.key.notify |= 0x40u;
+                break;
+            }
+        }
+    }
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) tt_object_release(o);   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
     return h;
@@ -3412,23 +3432,26 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
         }
         resolve(*p, *sub, view, p, sub, bufs.view);
         if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
-        if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE) || !*sub) return ERROR_SUCCESS;
+        if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return ERROR_SUCCESS;
         Key *k = *p;
-        const char16_t *s = *sub;
-        do { auto c = next(s); k = c.empty() ? nullptr : child(k, c, false); } while (k && !k->link);
+        const char16_t *s = *sub ? *sub : u"";
+        if (!k->link) {
+            if (!*s) return ERROR_SUCCESS;
+            do { auto c = next(s); k = c.empty() ? nullptr : child(k, c, false); } while (k && !k->link);
+        }
         const char16_t *rest = s;
         while (*rest == u'\\') rest++;
         if (!k || (open_link && !*rest)) return ERROR_SUCCESS;
         if (hops == 32) return ERROR_INVALID_PARAMETER;   /* they lead in a circle */
         auto v = k->values.find(LINK_VALUE);
-        if (v == k->values.end()) return ERROR_FILE_NOT_FOUND;
+        if (v == k->values.end() || v->second.type != 6 /* REG_LINK */ || (v->second.data.size() & 1u)) return ERROR_FILE_NOT_FOUND;
         u16 to((const char16_t *)v->second.data.data(), v->second.data.size() / 2);
         const u16 pfx = u"\\registry\\";
         if (lower(std::u16string_view(to).substr(0, pfx.size())) != pfx) return ERROR_FILE_NOT_FOUND;
         size_t pos = pfx.size();
         while (pos < to.size() && to[pos] == u'\\') pos++;
         if (pos == to.size()) return ERROR_FILE_NOT_FOUND;
-        to = path_of(to.substr(pos)) + u'\\' + rest;
+        to = *rest ? (path_of(to.substr(pos)) + u'\\' + rest) : path_of(to.substr(pos));
         bufs.link.swap(to);   /* (sub may be in the old one) */
         *p = &top_key; *sub = bufs.link.c_str();
     }
@@ -4448,10 +4471,18 @@ static size_t tree_depth(const Key *k)
     return d;
 }
 /* false: a subkey would pass the depth limit (left out) */
-bool copy_into(Key *dst, const Key *src, bool vol)
+bool copy_into(Key *dst, const Key *src, bool vol, bool copy_sd = false)
 {
     if (!src->cls.empty() && dst->cls != src->cls) set_class(dst, src->cls);
     if (src->link && !dst->link) set_link(dst);
+    if (copy_sd && !src->sd.empty()) {
+        dst->sd = src->sd;
+        dst->sd_dyn = src->sd_dyn;
+        __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+        Value sv; sv.type = src->sd_dyn; sv.data = src->sd;
+        record(OP_SD, dst, &sv);
+        notify(dst, NOTIFY_SECURITY);
+    }
     for (const Value *v : in_order(src->values)) {
         record(OP_SET, dst, v);
         dst->values.set(lower(v->name), *v);
@@ -4460,7 +4491,7 @@ bool copy_into(Key *dst, const Key *src, bool vol)
     bool ok = true;
     for (auto &c : src->children) {
         Key *d = child(dst, c.second->name, true, nullptr, vol);
-        ok = d && copy_into(d, c.second, vol) && ok;
+        ok = d && copy_into(d, c.second, vol, copy_sd) && ok;
     }
     return ok;
 }
@@ -4597,7 +4628,7 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
 /* ---- loaded hives (RegLoadKey, RegLoadAppKey): a subtree backed by its own file, written back
  * after every change (and at unload). RegLoadKey's keys are part of the registry for every process
  * (volatile there: the file, not the prefix's hive, keeps them); RegLoadAppKey's are private. ---- */
-struct Mount { Key *root; std::string file; bool dirty; };
+struct Mount { Key *root; std::string file; bool dirty; bool app = false; };
 std::vector<Mount> mounts;
 Mount *mount_of(Key *k)
 {
@@ -4609,6 +4640,48 @@ void save_mounts()
 {
     for (auto &m : mounts)
         if (m.dirty && !m.root->deleted) { if (!save_tree(m.root, m.file, true)) tt_log("registry: cannot write %s\n", m.file.c_str()); m.dirty = false; }
+}
+void drain_app_unloads_locked()
+{
+    if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
+    std::vector<Key *> todo;
+    {
+        tt::ScopedLock wl(watches_lock);
+        for (Key *r : pending_app_unloads) {
+            auto it = std::find_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == r && a.refs == 0; });
+            if (it != app_refs.end()) {
+                app_refs.erase(it);
+                todo.push_back(r);
+            }
+        }
+        pending_app_unloads.clear();
+        __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
+        __atomic_store_n(&pending_app_n, 0, __ATOMIC_RELEASE);
+    }
+    for (Key *r : todo) {
+        size_t i = 0;
+        while (i < mounts.size() && mounts[i].root != r) i++;
+        if (i < mounts.size()) {
+            if (!r->deleted) {
+                if (!save_tree(r, mounts[i].file, true)) tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
+            }
+            mounts.erase(mounts.begin() + (long)i);
+            free_tree(r);
+        }
+    }
+}
+void drain_app_unloads(bool try_only)
+{
+    if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
+    if (try_only) {
+        tt_nosuspend_enter();
+        if (pthread_rwlock_trywrlock(&reg.lock) != 0) { tt_nosuspend_leave(); return; }
+    } else {
+        reg_wrlock();
+    }
+    drain_app_unloads_locked();
+    pthread_rwlock_unlock(&reg.lock);
+    tt_nosuspend_leave();
 }
 
 LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
@@ -4697,7 +4770,7 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
 
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
 {
-    if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    if (!file || !*file || (flags & ~0xFu /* REG_WHOLE_HIVE_VOLATILE|REFRESH_HIVE|NO_LAZY_FLUSH|FORCE_RESTORE */)) return ERROR_INVALID_PARAMETER;
     /* SeRestorePrivilege, then a handle that may write (one opened KEY_READ restores nothing), before the file is read */
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     {
@@ -4707,7 +4780,8 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
         if (LONG e = need(h, k, KEY_SET)) return e;
     }
     Key tree;
-    LONG r = load_tree(host_path(file), &tree);
+    bool saw_sd = false, saw_link = false;
+    LONG r = load_tree(host_path(file), &tree, &saw_sd, &saw_link);
     if (r) return r;
     RegLock l;
     Key *k = key_of(h);
@@ -4718,9 +4792,11 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
         if (k == &reg.machine) drop_closed(&tree);
         if (!k->deleted) {   /* the depth limit before clear_key: a refused restore keeps the key's data */
             ok = k->depth + tree_depth(&tree) <= REG_MAX_DEPTH;
-            if (ok) { clear_key(k); ok = copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
+            if (ok) { clear_key(k); ok = copy_into(k, &tree, (flags & 1 /* REG_WHOLE_HIVE_VOLATILE */) != 0, true); }
         }
     }
+    if (ok && saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+    if (ok && saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     destroy_children(&tree);
     return k->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
@@ -4734,7 +4810,8 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string path = host_path(file);
     Key tree;
-    LONG r = load_tree(path, &tree);
+    bool saw_sd = false, saw_link = false;
+    LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
     if (r) return r;
     RegLock l;
     Key *parent = key_of(h);
@@ -4742,7 +4819,9 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
-    copy_into(root, &tree, false);
+    copy_into(root, &tree, false, true);
+    if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+    if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     destroy_children(&tree);
     mounts.push_back({ root, path, false });
     return ERROR_SUCCESS;
@@ -4799,14 +4878,39 @@ extern "C" LONG tt_reg_unload_key_ex(HANDLE h, const WCHAR *sub, bool *live_hand
     return unload_key_impl(h, (const char16_t *)sub, live_handle);
 }
 
-LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserved)
+LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, DWORD reserved)
 {
     if (!file || !*file || reserved || (options & ~1u /* REG_PROCESS_APPKEY */)) return ERROR_INVALID_PARAMETER;
+    if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
+    DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+    if (tt_reg_depth > 0 && tt_reg_app) {
+        if (!want || (want & 0x0CE0FC00u)) return ERROR_ACCESS_DENIED;
+        if ((want & 0x01000000u) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    }
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     RegLock l;
     ensure_loaded();
-    for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES; }
+    drain_app_unloads_locked();
+    int view = open_view(sam, NATIVE_VIEW);
+    auto compute_grant = [&](Key *k, DWORD *g) -> LONG {
+        if (!app_checks()) {
+            DWORD m = (want & 0x02000000u) ? 0xF003Fu : tt_key_map(want);
+            *g = (m ? m : 0x00800000u) | KEY_TRACKED;
+            return 0;
+        }
+        if (DWORD e = key_check(k, want, g)) return (LONG)e;
+        *g |= KEY_TRACKED;
+        return 0;
+    };
+    for (auto &m : mounts) {
+        if (m.app && !m.root->parent && m.file == path && !m.root->deleted) {
+            DWORD g = 0;
+            if (LONG e = compute_grant(m.root, &g)) return e;
+            *out = new_handle(m.root, view, g);
+            return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
+        }
+    }
     Key *root = new Key;
     root->name = u"AppKey";
     bool saw_sd = false, saw_link = false;
@@ -4818,9 +4922,28 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     if (r) { destroy(root); return r; }
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
-    mounts.push_back({ root, path, false });
-    *out = new_handle(root);
-    return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
+    DWORD g = 0;
+    if (LONG e = compute_grant(root, &g)) { destroy(root); return e; }
+    mounts.push_back({ root, path, false, true });
+    {
+        tt::ScopedLock wl(watches_lock);
+        app_refs.push_back({ root, 0 });
+        __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
+    }
+    *out = new_handle(root, view, g);
+    if (!*out) {
+        {
+            tt::ScopedLock wl(watches_lock);
+            app_refs.erase(std::remove_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == root; }), app_refs.end());
+            pending_app_unloads.erase(std::remove(pending_app_unloads.begin(), pending_app_unloads.end(), root), pending_app_unloads.end());
+            __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
+            __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
+        }
+        mounts.pop_back();
+        destroy(root);
+        return ERROR_NO_SYSTEM_RESOURCES;
+    }
+    return ERROR_SUCCESS;
 }
 
 LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const char16_t *oldfile)
@@ -5280,20 +5403,39 @@ bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWOR
 {
     *want = granted;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */) return true;
-    if (!(granted & KEY_TRACKED)) {
-        if (granted) {
-            DWORD m = (access & 0x02000000) ? 0xF003Fu : tt_key_map(access);
-            *want = m ? m : 0x00800000u;
+    /* Reject invalid specific bits (0x0000FFC0) and reserved bits (0x0CE00000) */
+    if (access & 0x0CE0FFC0u) return false;
+    DWORD req = tt_key_map(access);
+    bool max_allow = (access & 0x02000000u) != 0;
+    if (!max_allow) {
+        if ((granted & KEY_TRACKED) && !(req & ~granted)) {
+            *want = req | KEY_TRACKED;
+            return true;
         }
+        if (!(granted & KEY_TRACKED) && !checks_on()) {
+            if ((req & 0x01000000u) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) return false;
+            *want = req | KEY_TRACKED;
+            return true;
+        }
+    } else if (!checks_on()) {
+        if ((req & 0x01000000u) && !((granted & KEY_TRACKED) && (granted & 0x01000000u)) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+            return false;
+        *want = (0xF003Fu | req) | KEY_TRACKED;
         return true;
     }
-    DWORD m = access & 0x02000000 ? granted & ~KEY_TRACKED : tt_key_map(access);
-    if (!(m & ~granted)) { *want = m | KEY_TRACKED; return true; }
-    if (!src) return false;   /* another process's handle: what it has */
+    if (!src) {
+        if (max_allow && (granted & KEY_TRACKED) && !(req & ~granted)) {
+            *want = (granted & ~KEY_TRACKED) | KEY_TRACKED;
+            return true;
+        }
+        return false;   /* another process's handle: what it has */
+    }
     RegLock l;
     Key *k = key_of(src);
-    DWORD g;
-    if (!k || key_check(k, access, &g)) return false;
+    if (!k) return false;
+    if (!max_allow && !req) { *want = KEY_TRACKED; return true; }
+    DWORD g = 0;
+    if (key_check(k, access, &g)) return false;
     *want = g | KEY_TRACKED;
     return true;
 }
@@ -5591,9 +5733,14 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
 {
     TT_REG_CALL;
     if ((((ULONG_PTR)predefined(k)) & 0xFFFFFF00u) == 0x80000000u) return ERROR_SUCCESS;   /* predefined keys */
-    tt::Ref o = tt::handle(k, TT_OBJ_KEY);
-    if (!o) return ERROR_INVALID_HANDLE;
-    return tt_handle_close_if(k, o.get()) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    bool ok = false;
+    {
+        tt::Ref o = tt::handle(k, TT_OBJ_KEY);
+        if (!o) return ERROR_INVALID_HANDLE;
+        ok = tt_handle_close_if(k, o.get());
+    }
+    if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(false);
+    return ok ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 /* the changes are in the log already: make them durable */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
@@ -5878,7 +6025,10 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (LONG e = need(k, key, KEY_NOTIFY_)) return e;
     tt::Ref o = tt::handle(k, TT_OBJ_KEY);   /* (none: a predefined key) */
     if (o) {
-        if (!o->u.key.watched) { o->u.key.watched = true; o->u.key.notify = (uint8_t)(filter & 0xF) | (subtree ? 0x10 : 0); }
+        if (!(o->u.key.notify & 0x80u)) {
+            o->u.key.watched = true;
+            o->u.key.notify = (uint8_t)((o->u.key.notify & 0x40u) | 0x80u | (filter & 0xFu) | (subtree ? 0x10u : 0u));
+        }
         filter = o->u.key.notify & 0xF; subtree = o->u.key.notify & 0x10;
     }
     if (ev) tt_event_reset(ev.get());
@@ -5893,19 +6043,36 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     start_watcher();
     return ERROR_SUCCESS;
 }
-/* object_destroy (sync.cpp): a watched key's last handle closed */
+/* object_destroy (sync.cpp): a watched or app-hive key's last handle closed */
 void tt_reg_key_closed(tt_object *o)
 {
-    if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock wl(watches_lock);
-    for (size_t i = 0; i < watches.size();) {
-        if (watches[i].handle == o) {
-            Watch fired = watches[i];
-            watches.erase(watches.begin() + (long)i);
-            fire_watch(fired, NOTIFY_CLEANUP);
-        } else i++;
+    bool need_drain = false;
+    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE) || (o->u.key.notify & 0x40u)) {
+        tt::ScopedLock wl(watches_lock);
+        for (size_t i = 0; i < watches.size();) {
+            if (watches[i].handle == o) {
+                Watch fired = watches[i];
+                watches.erase(watches.begin() + (long)i);
+                fire_watch(fired, NOTIFY_CLEANUP);
+            } else i++;
+        }
+        __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+        if ((o->u.key.notify & 0x40u) && o->u.key.node) {
+            Key *top = (Key *)o->u.key.node;
+            while (top->parent) top = top->parent;
+            for (auto &a : app_refs) {
+                if (a.root == top) {
+                    if (a.refs > 0 && --a.refs == 0) {
+                        pending_app_unloads.push_back(top);
+                        __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
+                        need_drain = true;
+                    }
+                    break;
+                }
+            }
+        }
     }
-    __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+    if (need_drain) drain_app_unloads(true);
 }
 static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
 {
@@ -5950,6 +6117,7 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
     /* filter 0 is accepted and never fires (Windows 11) */
     if (filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) return ERROR_INVALID_PARAMETER;
     if (async && !event) return ERROR_INVALID_PARAMETER;
+    if (!async && (filter & 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) return ERROR_INVALID_PARAMETER;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);
     NTSTATUS st = tt_reg_notify(k, nullptr, subtree, filter, event, async, nullptr, nullptr, nullptr);
     return (st & 0x80000000) ? (LONG)(st & 0xFFFF) : ERROR_SUCCESS;
@@ -5958,6 +6126,7 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
 NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io)
 {
     const NTSTATUS win32 = (NTSTATUS)0xC0070000;
+    if (!async && (filter & 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) return win32 | ERROR_INVALID_PARAMETER;
     HANDLE own = nullptr;
     tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref(), sync_ev;
     if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
@@ -5969,15 +6138,16 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         ev = tt::handle(own, TT_OBJ_EVENT);
     }
-    NotifyDone done = { apc, ctx, io };
-    LONG e = add_watch(k, sub, subtree, filter, ev, async ? done : NotifyDone{});
+    NTSTATUS sync_st = NOTIFY_ENUM_DIR;
+    NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, &sync_st };
+    LONG e = add_watch(k, sub, subtree, filter, ev, done);
     if (own) {
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         if (!e) ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(own, 0xFFFFFFFF);
         tt_handle_close(own);
         if (!e && sync_ev) tt_event_set(sync_ev.get());
     }
-    return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : NOTIFY_ENUM_DIR;
+    return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : __atomic_load_n(&sync_st, __ATOMIC_ACQUIRE);
 }
 
 /* key security (security_objects.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it
@@ -6057,8 +6227,8 @@ static WINAPI LONG tt_RegLoadKeyA(HANDLE k, LPCSTR sub, LPCSTR file)
 { TT_REG_CALL_ARGS(str_ok(sub) && str_ok(file)); u16 s = from_a(sub), f = from_a(file); return load_key(k, sub ? s.c_str() : nullptr, file ? f.c_str() : nullptr); }
 static WINAPI LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
 static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); u16 s = from_a(sub); return unload_key(k, sub ? s.c_str() : nullptr); }
-static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); (void)sam; if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, opt, res); *out = h; return r; }
-static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { TT_REG_CALL_ARGS(str_ok(file) && out_ok(out)); (void)sam; if (!out) return ERROR_INVALID_PARAMETER; u16 f = from_a(file); HANDLE h = nullptr; LONG r = load_app_key(file ? f.c_str() : nullptr, &h, opt, res); *out = h; return r; }
+static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); *out = h; return r; }
+static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { TT_REG_CALL_ARGS(str_ok(file) && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; u16 f = from_a(file); HANDLE h = nullptr; LONG r = load_app_key(file ? f.c_str() : nullptr, &h, sam, opt, res); *out = h; return r; }
 static WINAPI LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of)
 { TT_REG_CALL_ARGS(str_ok(sub) && str_ok(nf) && str_ok(of)); u16 s = from_a(sub), n = from_a(nf), o = from_a(of); return replace_key(k, sub ? s.c_str() : nullptr, nf ? n.c_str() : nullptr, of ? o.c_str() : nullptr); }

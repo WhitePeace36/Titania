@@ -992,10 +992,14 @@ bool tt_ws2::reuse_locked(tt_sock *s)
 {
     int nfd = socket(s->family, s->type | SOCK_CLOEXEC | SOCK_NONBLOCK, s->proto);
     if (nfd < 0) return false;
-    if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
+    int old = s->o->u.file.fd;
+    if (s->family == AF_INET6) {
+        int v6o = 1; socklen_t vl = sizeof v6o;
+        if (old >= 0) (void)getsockopt(old, IPPROTO_IPV6, IPV6_V6ONLY, &v6o, &vl);
+        setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &v6o, sizeof v6o);
+    }
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
     ttl_default(nfd, s->family);
-    int old = s->o->u.file.fd;
     rebind_connector(s, old, nfd);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
     ev_et_remove_locked(s, old);
@@ -2533,14 +2537,64 @@ tt_sock *tt_ws2::adopt(tt_object *o)
     getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &l); l = sizeof proto;
     getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); l = sizeof acc;
     getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
-    sockaddr_storage ss; socklen_t sl = sizeof ss;
-    int family = getsockname(fd, (sockaddr *)&ss, &sl) ? AF_INET : ss.ss_family;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    sockaddr_storage ss{}; socklen_t sl = sizeof ss;
+    bool got_local = getsockname(fd, (sockaddr *)&ss, &sl) == 0;
+    int family = got_local ? ss.ss_family : AF_INET;
+    bool is_bound = false;
+    if (got_local) {
+        if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_port != 0 || ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
+        else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = ((const sockaddr_in6 *)&ss)->sin6_port != 0;
+        else if (family == AF_UNIX && sl > sizeof(sa_family_t)) is_bound = true;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    bool was_ov = o->u.file.overlapped;
     tt_sock *s = sock_new(o, family, type, proto);
+    o->u.file.overlapped = was_ov;
+    s->sync_io = !was_ov;
+    __atomic_store_n(&s->dup_other_proc, true, __ATOMIC_RELEASE);
+    if (is_bound) __atomic_store_n(&s->bound_fd, fd, __ATOMIC_RELEASE);
+    /* Restore kernel-persisted socket options and timeouts */
+    struct timeval tv{}; l = sizeof tv;
+    if (!getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
+        s->rcv_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
+    tv = {}; l = sizeof tv;
+    if (!getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &l) && (tv.tv_sec > 0 || tv.tv_usec > 0))
+        s->snd_ms = (DWORD)((uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u);
+    int optv = 0; l = sizeof optv;
+    if (!getsockopt(fd, SOL_SOCKET, SO_BROADCAST, &optv, &l) && optv)
+        __atomic_store_n(&s->so_broadcast, true, __ATOMIC_RELAXED);
+    optv = 0; l = sizeof optv;
+    if (!getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &optv, &l) && optv)
+        __atomic_store_n(&s->oob_inline, true, __ATOMIC_RELAXED);
+    struct linger lg{}; l = sizeof lg;
+    if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff)
+        s->emu.push_back({ ((uint32_t)0xFFFFu << 16) ^ 0x0080u, (int)lg.l_onoff });
+    if (family == AF_INET) {
+        optv = 0; l = sizeof optv;
+        if (!getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &optv, &l) && optv) s->rcv_opts |= 1;
+        if (type == SOCK_DGRAM) {
+            optv = 0; l = sizeof optv;
+            if (!getsockopt(fd, IPPROTO_IP, IP_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
+        }
+    } else if (family == AF_INET6) {
+        optv = 0; l = sizeof optv;
+        if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &optv, &l) && optv) s->rcv_opts |= 4;
+        if (type == SOCK_DGRAM) {
+            optv = 0; l = sizeof optv;
+            if (!getsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &optv, &l)) s->udp_connreset = optv != 0;
+        }
+    }
     sl = sizeof ss;
     if (acc) s->state = ST_LISTENING;
-    else if (!getpeername(fd, (sockaddr *)&ss, &sl)) { s->state = ST_CONNECTED; s->peer = ss; s->peer_len = sl; }
-    else s->state = ST_FRESH;
+    else if (!getpeername(fd, (sockaddr *)&ss, &sl)) {
+        s->state = ST_CONNECTED; s->peer = ss; s->peer_len = sl;
+        if (type == SOCK_STREAM) {
+            struct pollfd pfd = { fd, 0, 0 };
+            if (poll(&pfd, 1, 0) >= 0 && !(pfd.revents & POLLERR) && send(fd, "", 0, MSG_NOSIGNAL) < 0 && errno == EPIPE)
+                __atomic_store_n(&s->wr_shut, true, __ATOMIC_RELEASE);
+        }
+    } else s->state = ST_FRESH;
     return s;
 }
 tt_thread *tt_ws2::tt_current_or_null() { return tt_thread_has_teb() ? tt_current() : nullptr; }

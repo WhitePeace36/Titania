@@ -37,7 +37,7 @@ static bool parse_guid_str(const char *s, size_t len, GUID *g) {
     while (len > 0 && isspace((unsigned char)*s)) { ++s; --len; }
     while (len > 0 && isspace((unsigned char)s[len - 1])) { --len; }
     if (len >= 9 && strncasecmp(s, "urn:uuid:", 9) == 0) { s += 9; len -= 9; }
-    return tt_guid_parse_a(s, len, g, TT_GUID_BARE_ONLY);
+    return tt_guid_parse_a(s, len, g, TT_GUID_BRACES_OPT);
 }
 
 static bool is_leap_year(int y) {

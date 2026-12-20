@@ -9,6 +9,7 @@
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "nls.h"
+#include "util/idn.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <resolv.h>
@@ -449,6 +450,7 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     /* answered by the resolver itself: address literals, localhost (Windows: 127.0.0.1 and ::1) */
     in_addr a4; in6_addr a6;
     bool lit4 = inet_pton(AF_INET, nm.c_str(), &a4) == 1, lit6 = !lit4 && inet_pton(AF_INET6, nm.c_str(), &a6) == 1;
+    bool has_non_ascii = false;
     if (!lit4 && !lit6) {
         for (size_t i = 0; i < nm.size(); ) {
             unsigned char c = (unsigned char)nm[i];
@@ -457,6 +459,7 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
                     return 9560 /* DNS_ERROR_INVALID_NAME_CHAR */;
                 i++;
             } else {
+                has_non_ascii = true;
                 /* Strict UTF-8 check: reject malformed bytes, C1 controls (U+0080..U+009F), and U+FFFD */
                 size_t rem = nm.size() - i;
                 uint32_t cp = 0;
@@ -479,6 +482,11 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
                 if ((cp >= 0x80 && cp <= 0xA0) || cp == 0xFFFD || (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) >= 0xFFFE) return 9560;
                 i += adv;
             }
+        }
+        if (has_non_ascii && !(opts & 0x00100000u /* DNS_QUERY_DISABLE_IDN_ENCODING */)) {
+            std::string puny;
+            if (!tt_idn_to_ascii_u8(nm, puny) || puny.size() > 255) return DNS_ERROR_INVALID_NAME_;
+            nm = std::move(puny);
         }
     }
     bool local = !strcasecmp(nm.c_str(), "localhost");

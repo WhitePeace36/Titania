@@ -243,6 +243,7 @@ void rc4_run(cng_key *k, const unsigned char *in, unsigned char *out, size_t n)
 /* ---- CCM (RFC 3610) on the AES ECB primitive: CTR for the payload, CBC-MAC over B0 || AAD || payload */
 void ccm_ctr_block(unsigned char *ctr, const unsigned char *nonce, ULONG nl, uint64_t i)
 {
+    if (nl < 7 || nl > 13) return;
     ULONG q = 15 - nl;
     memset(ctr, 0, 16);
     ctr[0] = (unsigned char)(q - 1);
@@ -266,6 +267,7 @@ bool ccm_ctr(cng_key *k, auth_chain *ch, const unsigned char *in, unsigned char 
 }
 bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned char *aad, size_t al, const unsigned char *p, size_t pl, ULONG tl, unsigned char *mac)
 {
+    if (nl < 7 || nl > 13 || tl < 4 || tl > 16 || (tl & 1)) return false;
     ULONG q = 15 - nl;
     unsigned char x[16] = {}, b[16];
     b[0] = (unsigned char)((al ? 0x40 : 0) | (((tl - 2) / 2) << 3) | (q - 1));
@@ -312,33 +314,36 @@ bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned ch
 }
 
 /* ---- authenticated modes: GCM, CCM, ChaCha20-Poly1305 */
-NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG flags, const BYTE *iv, ULONG cbiv, bool *raise_iv_av)
+NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *guest_ai, bool enc, ULONG flags, const BYTE *iv, ULONG cbiv, bool *raise_iv_av, auth_info *out_snap)
 {
     (void)flags;
-    if (!ai || !tt_mem_readable(ai, sizeof(auth_info))) return ST_INVALID_PARAMETER;
-    if (ai->dwInfoVersion != 1 || ai->cbSize < sizeof(auth_info)) return ST_INVALID_PARAMETER;
-    if (!ai->pbNonce || !ai->pbTag) return ST_INVALID_PARAMETER;
-    if (ai->cbAuthData && !ai->pbAuthData) return ST_INVALID_PARAMETER;
+    if (!guest_ai || !tt_mem_readable(guest_ai, sizeof(auth_info))) return ST_INVALID_PARAMETER;
+    auth_info ai;
+    memcpy(&ai, guest_ai, sizeof(auth_info));
+    if (ai.dwInfoVersion != 1 || ai.cbSize < sizeof(auth_info)) return ST_INVALID_PARAMETER;
+    if (!ai.pbNonce || !ai.pbTag) return ST_INVALID_PARAMETER;
+    if (ai.cbAuthData && !ai.pbAuthData) return ST_INVALID_PARAMETER;
     bool ccm = k->mode == MODE_CCM, cha = k->d->cipher == C_CHACHA;
-    if (cha) { if (ai->cbNonce != 12 || ai->cbTag != 16) return ST_INVALID_PARAMETER; }
-    else if (ccm) { if (ai->cbNonce < 7 || ai->cbNonce > 13 || ai->cbTag < 4 || ai->cbTag > 16 || (ai->cbTag & 1)) return ST_INVALID_PARAMETER; }
-    else if (!ai->cbNonce || ai->cbTag < 12 || ai->cbTag > 16) return ST_INVALID_PARAMETER;
-    if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!ai->pbMacContext || ai->cbMacContext < 16 || cha)) return ST_INVALID_PARAMETER;
-    if (!tt_mem_readable(ai->pbNonce, ai->cbNonce)) return ST_INVALID_PARAMETER;
-    if (!(enc ? tt_mem_writable(ai->pbTag, ai->cbTag) : tt_mem_readable(ai->pbTag, ai->cbTag))) return ST_INVALID_PARAMETER;
-    if (ai->cbAuthData && !tt_mem_readable(ai->pbAuthData, ai->cbAuthData)) return ST_INVALID_PARAMETER;
-    if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!tt_mem_writable((void *)ai, sizeof(auth_info)) || !tt_mem_writable(ai->pbMacContext, 8))) return ST_INVALID_PARAMETER;
-    if ((ai->dwFlags & AUTH_IN_PROGRESS) && (!ai->pbMacContext || ai->cbMacContext < 8 || !tt_mem_readable(ai->pbMacContext, 8) || !tt_mem_writable((void *)ai, sizeof(auth_info)))) return ST_INVALID_PARAMETER;
+    if (cha) { if (ai.cbNonce != 12 || ai.cbTag != 16) return ST_INVALID_PARAMETER; }
+    else if (ccm) { if (ai.cbNonce < 7 || ai.cbNonce > 13 || ai.cbTag < 4 || ai.cbTag > 16 || (ai.cbTag & 1)) return ST_INVALID_PARAMETER; }
+    else if (!ai.cbNonce || ai.cbTag < 12 || ai.cbTag > 16) return ST_INVALID_PARAMETER;
+    if ((ai.dwFlags & AUTH_CHAIN_CALLS) && (!ai.pbMacContext || ai.cbMacContext < 16 || cha)) return ST_INVALID_PARAMETER;
+    if (!tt_mem_readable(ai.pbNonce, ai.cbNonce)) return ST_INVALID_PARAMETER;
+    if (!(enc ? tt_mem_writable(ai.pbTag, ai.cbTag) : tt_mem_readable(ai.pbTag, ai.cbTag))) return ST_INVALID_PARAMETER;
+    if (ai.cbAuthData && !tt_mem_readable(ai.pbAuthData, ai.cbAuthData)) return ST_INVALID_PARAMETER;
+    if ((ai.dwFlags & AUTH_CHAIN_CALLS) && (!tt_mem_writable((void *)guest_ai, sizeof(auth_info)) || !tt_mem_writable(ai.pbMacContext, 8))) return ST_INVALID_PARAMETER;
+    if ((ai.dwFlags & AUTH_IN_PROGRESS) && (!ai.pbMacContext || ai.cbMacContext < 8 || !tt_mem_readable(ai.pbMacContext, 8) || !tt_mem_writable((void *)guest_ai, sizeof(auth_info)))) return ST_INVALID_PARAMETER;
     /* Win11 26100 CNG: chained GCM/CCM calls require a 16-byte pbIV working buffer (GCM faults with 0xC0000005 on NULL pbIV;
      * CCM returns STATUS_INVALID_PARAMETER on missing/short pbIV and rejects pbMacContext on non-chained calls). */
-    bool chain_active = (ai->dwFlags & (AUTH_CHAIN_CALLS | AUTH_IN_PROGRESS)) != 0;
+    bool chain_active = (ai.dwFlags & (AUTH_CHAIN_CALLS | AUTH_IN_PROGRESS)) != 0;
     if (ccm) {
         if (chain_active && (!iv || cbiv != 16)) return ST_INVALID_PARAMETER;
-        if (!chain_active && (ai->pbMacContext || ai->cbMacContext)) return ST_INVALID_PARAMETER;
+        if (!chain_active && (ai.pbMacContext || ai.cbMacContext)) return ST_INVALID_PARAMETER;
     } else if (!cha && chain_active) {
         if (!iv) { *raise_iv_av = true; return ST_INVALID_PARAMETER; }
         if (cbiv != 16) return ST_INVALID_PARAMETER;
     }
+    *out_snap = ai;
     return ST_OK;
 }
 /* GCM / ChaCha20-Poly1305 through OpenSSL: feed AAD chunk(s) and initialize nonce */
@@ -398,8 +403,8 @@ auth_chain *chain_clone(const auth_chain *c)
     if (c->c && (!(d->c = EVP_CIPHER_CTX_new()) || !EVP_CIPHER_CTX_copy(d->c, c->c))) { delete d; return nullptr; }
     return d;
 }
-/* caller holds the lock; out has room for cbin bytes */
-NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info *ai, BYTE *out)
+/* caller holds the lock; out has room for cbin bytes; ai is a local snapshot of guest_ai */
+NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info *guest_ai, auth_info *ai, BYTE *out)
 {
     bool chained = ai->dwFlags & AUTH_CHAIN_CALLS, cont = ai->dwFlags & AUTH_IN_PROGRESS;
     auth_chain one, *ch = &one;   /* one: a message in a single call */
@@ -495,9 +500,15 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
         if (!cont) memcpy(ai->pbMacContext, &ch->id, 8);
         ai->dwFlags |= AUTH_IN_PROGRESS;
         ai->cbAAD = (ULONG)ch->aad_len; ai->cbData += cbin;
+        guest_ai->dwFlags = ai->dwFlags;
+        guest_ai->cbAAD = ai->cbAAD;
+        guest_ai->cbData = ai->cbData;
     } else {
         if (ch != &one) chain_drop(k, ch);
-        if (ai->dwFlags & AUTH_IN_PROGRESS) ai->dwFlags &= ~AUTH_IN_PROGRESS;
+        if (ai->dwFlags & AUTH_IN_PROGRESS) {
+            ai->dwFlags &= ~AUTH_IN_PROGRESS;
+            guest_ai->dwFlags = ai->dwFlags;
+        }
     }
     ERR_clear_error();
     return st;
@@ -599,7 +610,8 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         if (enc && out && (!padded_size(cbin, bl, &need) || cbout < need)) return ST_BUFFER_TOO_SMALL;
         return ST_INVALID_PARAMETER;
     }
-    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags, iv, cbiv, &raise_iv_av)) return st; }
+    auth_info ai_snap{};
+    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags, iv, cbiv, &raise_iv_av, &ai_snap)) return st; }
     /* Win11 26100 checks the IV and the input only when it works on data: a size query (no output) passes,
      * and the size is set first */
     auto bad_args = [&]() -> NTSTATUS_ {
@@ -636,7 +648,7 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         bool ok_iv = k->d->cipher == C_XTS ? tt_mem_readable(iv, cbiv) : tt_mem_writable(iv, cbiv);
         if (!ok_iv) return ST_INVALID_PARAMETER;
     }
-    if (auth) return auth_crypt(k, enc, in, cbin, (auth_info *)pad, out);
+    if (auth) return auth_crypt(k, enc, in, cbin, (auth_info *)pad, &ai_snap, out);
     if (k->d->cipher == C_RC4) { rc4_run(k, in, out, cbin); return ST_OK; }
     if (k->d->cipher == C_XTS) return xts_crypt(k, enc, in, cbin, iv, cbiv, out);
     if (!enc && padding) return padded_decrypt(k, in, cbin, iv, out, cbout, res);

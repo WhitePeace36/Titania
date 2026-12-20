@@ -409,6 +409,7 @@ DWORD map_err(tt_http_err e)
     case TT_HTTP_RESET: return ERR(31);
     case TT_HTTP_PROTOCOL: return ERR(152);   /* HTTP_INVALID_SERVER_RESPONSE */
     case TT_HTTP_REDIRECT: return ERR(156);
+    case TT_HTTP_HTTPS_TO_HTTP: return ERR(40);   /* ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR */
     case TT_HTTP_CANCELLED: return ERR(17);
     default: return ERROR_INTERNET_INTERNAL_ERROR;
     }
@@ -550,7 +551,9 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (h->parent && h->parent->kind == K_CONNECT) { r->user = h->parent->user; r->pass = h->parent->pass; }
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
-    tt_http_apply_sec_flags(r, h->sec_flags.load(std::memory_order_acquire) | (h->flags & 0x00003000u));
+    DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
+    r->https_to_http = ((h->flags | sec_f) & 0x00008000u /* INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP */) != 0;
+    tt_http_apply_sec_flags(r, sec_f | (h->flags & 0x00003000u));
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
     r->share = tt_http_share_global();
@@ -969,8 +972,17 @@ int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
             } else {
                 /* Forced close mid-download: bound the control reply wait so close never hangs 300s. */
                 struct pollfd pfd = { par->ftp_ctrl, POLLIN, 0 };
-                int pr;
-                do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 50;
+                int pr = 0;
+                for (;;) {
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int64_t rem = end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+                    if (rem <= 0) { pr = 0; break; }
+                    pr = poll(&pfd, 1, (int)rem);
+                    if (pr >= 0 || errno != EINTR) break;
+                }
                 code = (pr > 0) ? ftp_read_reply(par, rep) : -1;
             }
             lease.release(false, true);

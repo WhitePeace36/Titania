@@ -33,9 +33,17 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         /* WSADuplicateSocket already made the handle in this process (it goes with this
          * WSAPROTOCOL_INFO, which can be used once), whatever af/type/protocol say: FROM_PROTOCOL_INFO
          * or 0 (bug: only all -1 took it, WSASocket(0, 0, 0, &info) made nothing) */
-        SOCKET h = (SOCKET)info->dwProviderReserved;
+        DWORD raw = info->dwProviderReserved;
+        bool has_pf = (raw & (1u << 28)) != 0;
+        SOCKET h = (SOCKET)(has_pf ? (raw & 0x00FFFFFFu) : raw);
         sref r;
         if (!r.get(h)) { set_wsa(WSAEINVAL); return INVALID_SOCKET; }
+        if (has_pf) {
+            if (raw & (1u << 24)) r.s->nonblock = true;
+            if (raw & (1u << 25)) __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_RELEASE);
+            if (raw & (1u << 26)) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
+            if (raw & (1u << 27)) { r.s->sync_io = true; r.o->u.file.overlapped = false; }
+        }
         if (!(flags & WSA_FLAG_NO_HANDLE_INHERIT)) tt_handle_set_flags((HANDLE)h, 1, 1);
         if (user_writable(&info->dwProviderReserved, sizeof info->dwProviderReserved))
             info->dwProviderReserved = 0;
@@ -1447,9 +1455,15 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         return 0;
     }
     switch (kind) {
-    case K_TIMEO:
-        (opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms) = (DWORD)v;
+    case K_TIMEO: {
+        DWORD ms = (DWORD)v;
+        (opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms) = ms;
+        struct timeval tv;
+        tv.tv_sec = (time_t)(ms / 1000u);
+        tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+        (void)setsockopt(s, SOL_SOCKET, opt == 0x1005 ? SO_SNDTIMEO : SO_RCVTIMEO, &tv, sizeof tv);
         return 0;
+    }
     case K_LINGER: {   /* struct linger { u_short l_onoff, l_linger } */
         USHORT onoff = ((const USHORT *)val)[0], ltime = ((const USHORT *)val)[1];
         struct linger l = { onoff, ltime };
@@ -2454,29 +2468,36 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (m->name && (m->namelen < 0 || !from_ok(r.s, m->name, &m->namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (m->Control.len && (!m->Control.buf || !user_writable(m->Control.buf, m->Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    void *name = r.s->type == SOCK_STREAM ? nullptr : m->name;   /* stream sockets ignore name, like WSARecvFrom */
+    WSAMSG_ ms;
+    memcpy(&ms, m, sizeof ms);
+    if (ms.name && (ms.namelen < 0 || !from_ok(r.s, ms.name, &ms.namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (ms.Control.len && (!ms.Control.buf || !user_writable(ms.Control.buf, ms.Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    void *name = r.s->type == SOCK_STREAM ? nullptr : ms.name;   /* stream sockets ignore name, like WSARecvFrom */
     int *namelen = name ? &m->namelen : nullptr;
-    int hf_raw = host_rflags((int)m->dwFlags);
+    int hf_raw = host_rflags((int)ms.dwFlags);
     int hf = hf_raw & ~MSG_WAITALL;
     if (ov && !r.s->sync_io)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
-    /* (the WSAMSG is program memory another thread may change: its count is read once, bug: a raised second read
-     * had recvmsg take iovecs from beyond the stack array) */
-    iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
+    /* (the WSAMSG is program memory another thread may change: snapshotted once above into ms) */
+    iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = v.n;
     if (name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
     hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
     ssize_t k = do_recvmsg(r, &hm, hf, true, ov != nullptr);
     if (k < 0) return fail();
-    if (name && hm.msg_namelen) addr_out(&ss, hm.msg_namelen, name, namelen);
+    if (name && hm.msg_namelen) {
+        int nl = ms.namelen;
+        addr_out(&ss, hm.msg_namelen, name, &nl);
+        m->namelen = nl;
+    }
     bool trunc = (hm.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
-    m->dwFlags = ctl_to_win(r.s, &hm, m) | (trunc ? WMSG_TRUNC : 0);
+    ULONG wf = ctl_to_win(r.s, &hm, &ms) | (trunc ? WMSG_TRUNC : 0);
+    m->Control.len = ms.Control.len;
+    m->dwFlags = wf;
     if (recvd) *recvd = (DWORD)k;
-    bool ctrunc = (m->dwFlags & WMSG_CTRUNC) != 0;
+    bool ctrunc = (wf & WMSG_CTRUNC) != 0;
     if (ov) complete_sync_ov(r.o.get(), ov, cb, (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0, (DWORD)k);
     if (trunc || ctrunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
     return wsa_ok(0);
@@ -2502,17 +2523,19 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
         return fault();
     }
     if (sent && !user_writable(sent, sizeof *sent)) return fault();
+    WSAMSG_ ms;
+    memcpy(&ms, m, sizeof ms);
     alignas(16) char ctl_stk[256];
     std::vector<char> ctl_heap;
     const char *ctl_data = nullptr; size_t ctl_len = 0;
-    if (m->Control.len && (!m->Control.buf || !user_readable(m->Control.buf, m->Control.len))) return fault();
-    if (m->Control.buf && m->Control.len && !ctl_from_win_buf(m, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (ms.Control.len && (!ms.Control.buf || !user_readable(ms.Control.buf, ms.Control.len))) return fault();
+    if (ms.Control.buf && ms.Control.len && !ctl_from_win_buf(&ms, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
-    if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
+    if (ms.name && ms.namelen) { tl = addr_in(ms.name, ms.namelen, &ss); if (!tl) return fault(); }
     if (ov && !r.s->sync_io)
-        return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
+        return wsa_ok(submit_send_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
-    iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
+    iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;
     ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len, true, ov != nullptr);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;

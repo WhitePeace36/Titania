@@ -246,10 +246,13 @@ static void lru_destroy_entry(lru_entry *e)
 
 static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
 {
-    if (!id || !tt_mem_readable(id, sizeof(BLOB)) || id->cbData > 65536) return false;
-    if (id->cbData > 0) {
-        if (!id->pbData || !tt_mem_readable(id->pbData, id->cbData)) return false;
-        key.assign(id->pbData, id->pbData + id->cbData);
+    if (!id || !tt_mem_readable(id, sizeof(BLOB))) return false;
+    BLOB b;
+    memcpy(&b, id, sizeof b);
+    if (b.cbData > 65536) return false;
+    if (b.cbData > 0) {
+        if (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)) return false;
+        key.assign(b.pbData, b.pbData + b.cbData);
     } else {
         key.clear();
     }
@@ -547,30 +550,46 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     (void)flags;
     if (!subj || !subj_usage || !status ||
         !tt_mem_readable(subj_usage, sizeof(USAGE)) ||
-        !tt_mem_writable(status, sizeof(DWORD)) || status->cbSize < sizeof(CTL_VERIFY_USAGE_STATUS_) ||
+        !tt_mem_writable(status, sizeof(DWORD)) ||
+        __atomic_load_n(&status->cbSize, __ATOMIC_RELAXED) < sizeof(CTL_VERIFY_USAGE_STATUS_) ||
         !tt_mem_writable(status, sizeof(CTL_VERIFY_USAGE_STATUS_)))
         return fail(E_INVALIDARG_);
-    if (para && (!tt_mem_readable(para, sizeof(DWORD)) || para->cbSize < sizeof(CTL_VERIFY_USAGE_PARA_) ||
-                 !tt_mem_readable(para, sizeof(CTL_VERIFY_USAGE_PARA_))))
-        return fail(E_INVALIDARG_);
+    CTL_VERIFY_USAGE_PARA_ para_snap{};
+    bool has_para = false;
+    if (para) {
+        if (!tt_mem_readable(para, sizeof(DWORD)) ||
+            __atomic_load_n(&para->cbSize, __ATOMIC_RELAXED) < sizeof(CTL_VERIFY_USAGE_PARA_) ||
+            !tt_mem_readable(para, sizeof(CTL_VERIFY_USAGE_PARA_)))
+            return fail(E_INVALIDARG_);
+        memcpy(&para_snap, para, sizeof para_snap);
+        has_para = true;
+    }
 
     if (!(enc & 0xFFFFu)) return fail(E_UNEXPECTED_ENCODING);
 
-    if (subj_usage->cUsageIdentifier > 1024) return fail(E_INVALIDARG_);
-    if (subj_usage->cUsageIdentifier > 0) {
-        if (!subj_usage->rgpszUsageIdentifier ||
-            !tt_mem_readable(subj_usage->rgpszUsageIdentifier, subj_usage->cUsageIdentifier * sizeof(char *)))
+    USAGE su_snap;
+    memcpy(&su_snap, subj_usage, sizeof su_snap);
+    if (su_snap.cUsageIdentifier > 1024) return fail(E_INVALIDARG_);
+    std::vector<std::string> usage_oids;
+    if (su_snap.cUsageIdentifier > 0) {
+        if (!su_snap.rgpszUsageIdentifier ||
+            !tt_mem_readable(su_snap.rgpszUsageIdentifier, su_snap.cUsageIdentifier * sizeof(char *)))
             return fail(E_INVALIDARG_);
-        for (DWORD u = 0; u < subj_usage->cUsageIdentifier; u++) {
+        usage_oids.reserve(su_snap.cUsageIdentifier);
+        for (DWORD u = 0; u < su_snap.cUsageIdentifier; u++) {
+            const char *oid_p = su_snap.rgpszUsageIdentifier[u];
             size_t ulen = 0;
-            if (!subj_usage->rgpszUsageIdentifier[u] || !tt_safe_cstrnlen(subj_usage->rgpszUsageIdentifier[u], 512, &ulen))
+            if (!oid_p || !tt_safe_cstrnlen(oid_p, 512, &ulen))
                 return fail(E_INVALIDARG_);
+            usage_oids.emplace_back(oid_p, ulen);
         }
     }
-    if (para && para->ListIdentifier.cbData > 0) {
-        if (para->ListIdentifier.cbData > 65536 || !para->ListIdentifier.pbData ||
-            !tt_mem_readable(para->ListIdentifier.pbData, para->ListIdentifier.cbData))
+    std::vector<BYTE> list_id;
+    if (has_para && para_snap.ListIdentifier.cbData > 0) {
+        if (para_snap.ListIdentifier.cbData > 65536 || !para_snap.ListIdentifier.pbData ||
+            !tt_mem_readable(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.cbData))
             return fail(E_INVALIDARG_);
+        list_id.assign(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.pbData + para_snap.ListIdentifier.cbData);
     }
 
     status->dwError = E_NOT_FOUND;
@@ -584,25 +603,27 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     std::vector<BYTE> subj_sha256, subj_sha1, subj_md5, subj_raw;
     if (subj_type == 1 /* CTL_CERT_SUBJECT_TYPE */) {
         if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
-        const auto *cc = (const CERT_CONTEXT *)subj;
-        if (!cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded))
+        CERT_CONTEXT cc;
+        memcpy(&cc, subj, sizeof cc);
+        if (!cc.pbCertEncoded || !cc.cbCertEncoded || cc.cbCertEncoded > (64u << 20) || !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded))
             return fail(E_INVALIDARG_);
         subj_sha256.resize(32);
         unsigned int dlen = 32;
-        EVP_Digest(cc->pbCertEncoded, cc->cbCertEncoded, subj_sha256.data(), &dlen, EVP_sha256(), nullptr);
+        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_sha256.data(), &dlen, EVP_sha256(), nullptr);
         subj_sha1.resize(20);
         dlen = 20;
-        EVP_Digest(cc->pbCertEncoded, cc->cbCertEncoded, subj_sha1.data(), &dlen, EVP_sha1(), nullptr);
+        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_sha1.data(), &dlen, EVP_sha1(), nullptr);
         subj_md5.resize(16);
         dlen = 16;
-        EVP_Digest(cc->pbCertEncoded, cc->cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
+        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
     } else if (subj_type == 2 /* CTL_ANY_SUBJECT_TYPE */) {
         if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
-        const auto *any = (const CTL_ANY_SUBJECT_INFO_ *)subj;
-        if (!any->SubjectIdentifier.pbData || !any->SubjectIdentifier.cbData ||
-            !tt_mem_readable(any->SubjectIdentifier.pbData, any->SubjectIdentifier.cbData))
+        CTL_ANY_SUBJECT_INFO_ any;
+        memcpy(&any, subj, sizeof any);
+        if (!any.SubjectIdentifier.pbData || !any.SubjectIdentifier.cbData || any.SubjectIdentifier.cbData > (64u << 20) ||
+            !tt_mem_readable(any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
             return fail(E_INVALIDARG_);
-        subj_raw.assign(any->SubjectIdentifier.pbData, any->SubjectIdentifier.pbData + any->SubjectIdentifier.cbData);
+        subj_raw.assign(any.SubjectIdentifier.pbData, any.SubjectIdentifier.pbData + any.SubjectIdentifier.cbData);
     } else {
         return fail(E_INVALIDARG_);
     }
@@ -610,10 +631,10 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     /* Gather stores to search */
     std::vector<void *> stores;
     void *owned_trust = nullptr;
-    if (para && para->cCtlStore > 0) {
-        if (para->cCtlStore > 256 || !para->rghCtlStore || !tt_mem_readable(para->rghCtlStore, para->cCtlStore * sizeof(void *)))
+    if (has_para && para_snap.cCtlStore > 0) {
+        if (para_snap.cCtlStore > 256 || !para_snap.rghCtlStore || !tt_mem_readable(para_snap.rghCtlStore, para_snap.cCtlStore * sizeof(void *)))
             return fail(E_INVALIDARG_);
-        for (DWORD i = 0; i < para->cCtlStore; i++) if (para->rghCtlStore[i]) stores.push_back(para->rghCtlStore[i]);
+        for (DWORD i = 0; i < para_snap.cCtlStore; i++) if (para_snap.rghCtlStore[i]) stores.push_back(para_snap.rghCtlStore[i]);
     } else {
         owned_trust = system_store_open("Trust");
         if (owned_trust) stores.push_back(owned_trust);
@@ -632,16 +653,16 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                 if (!ctl->pCtlInfo) continue;
                 const CTL_INFO *ci = ctl->pCtlInfo;
                 /* Check list identifier if requested */
-                if (para && para->ListIdentifier.cbData > 0) {
-                    if (ci->ListIdentifier.cbData != para->ListIdentifier.cbData ||
+                if (!list_id.empty()) {
+                    if (ci->ListIdentifier.cbData != list_id.size() ||
                         !ci->ListIdentifier.pbData ||
-                        memcmp(ci->ListIdentifier.pbData, para->ListIdentifier.pbData, para->ListIdentifier.cbData) != 0)
+                        memcmp(ci->ListIdentifier.pbData, list_id.data(), list_id.size()) != 0)
                         continue;
                 }
                 /* Check all requested usage OIDs are present in CTL's SubjectUsage */
                 bool usage_ok = true;
-                for (DWORD u = 0; u < subj_usage->cUsageIdentifier; u++) {
-                    if (!oid_list_contains(ci->SubjectUsage, subj_usage->rgpszUsageIdentifier[u])) {
+                for (const std::string &oid : usage_oids) {
+                    if (!oid_list_contains(ci->SubjectUsage, oid.c_str())) {
                         usage_ok = false;
                         break;
                     }
@@ -715,9 +736,12 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 {
     /* Win11 26100 reads the identifier unchecked: a NULL one faults */
     if (!key_id) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    if (reserved || !tt_mem_readable(key_id, sizeof(BLOB)) ||
-        key_id->cbData == 0 || key_id->cbData > 1024 || !key_id->pbData ||
-        !tt_mem_readable(key_id->pbData, key_id->cbData))
+    if (reserved || !tt_mem_readable(key_id, sizeof(BLOB)))
+        return fail(E_INVALIDARG_);
+    BLOB kid;
+    memcpy(&kid, key_id, sizeof kid);
+    if (kid.cbData == 0 || kid.cbData > 1024 || !kid.pbData ||
+        !tt_mem_readable(kid.pbData, kid.cbData))
         return fail(E_INVALIDARG_);
     if (computer) {
         size_t clen = 0;
@@ -725,10 +749,10 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     }
     static const char hx[] = "0123456789ABCDEF";
     std::string id_hex;
-    id_hex.reserve(key_id->cbData * 2);
-    for (DWORD i = 0; i < key_id->cbData; i++) {
-        id_hex.push_back(hx[key_id->pbData[i] >> 4]);
-        id_hex.push_back(hx[key_id->pbData[i] & 15]);
+    id_hex.reserve(kid.cbData * 2);
+    for (DWORD i = 0; i < kid.cbData; i++) {
+        id_hex.push_back(hx[kid.pbData[i] >> 4]);
+        id_hex.push_back(hx[kid.pbData[i] & 15]);
     }
     keyid_name k{ flags & 0x00FF0000u, id_hex };
 
@@ -2367,9 +2391,11 @@ static WINAPI BOOL tt_CertCreateCTLEntryFromCertificateContextProperties(const C
     if (!tt_mem_writable(entry, need)) return fail(ERROR_INVALID_PARAMETER);
     memset(entry, 0, need);
     BYTE *hash = (BYTE *)(entry + 1);
+    CERT_CONTEXT cs;
+    memcpy(&cs, cert, sizeof cs);
     unsigned int hlen = 20;
-    if (cert->pbCertEncoded && cert->cbCertEncoded && tt_mem_readable(cert->pbCertEncoded, cert->cbCertEncoded))
-        EVP_Digest(cert->pbCertEncoded, cert->cbCertEncoded, hash, &hlen, EVP_sha1(), nullptr);
+    if (cs.pbCertEncoded && cs.cbCertEncoded && cs.cbCertEncoded <= (64u << 20) && tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded))
+        EVP_Digest(cs.pbCertEncoded, cs.cbCertEncoded, hash, &hlen, EVP_sha1(), nullptr);
     entry->SubjectIdentifier.cbData = hlen;
     entry->SubjectIdentifier.pbData = hash;
     *cb = need;

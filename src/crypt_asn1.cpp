@@ -2694,10 +2694,11 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
 {
     if (!info || !tt_mem_readable(info, sizeof(DWORD))) return fail(E_INVALIDARG_);
     const size_t min_sz = sizeof(OID_INFO_) - 2 * sizeof(void *);
-    if (info->cbSize != sizeof(OID_INFO_) && info->cbSize != min_sz) return fail(E_INVALIDARG_);
-    if (!tt_mem_readable(info, info->cbSize)) return fail(E_INVALIDARG_);
+    DWORD cb = __atomic_load_n(&info->cbSize, __ATOMIC_RELAXED);
+    if (cb != sizeof(OID_INFO_) && cb != min_sz) return fail(E_INVALIDARG_);
+    if (!tt_mem_readable(info, cb)) return fail(E_INVALIDARG_);
     OID_INFO_ in{};
-    memcpy(&in, info, info->cbSize);
+    memcpy(&in, info, cb);
     size_t olen = 0;
     if (!in.pszOID || !tt_safe_strnlen(in.pszOID, 1, 512, &olen) || olen == 0 || olen >= 512) return fail(E_INVALIDARG_);
     if (!in.dwGroupId) return TRUE;
@@ -2745,10 +2746,11 @@ static WINAPI BOOL tt_CryptUnregisterOIDInfo(const OID_INFO_ *info)
 {
     if (!info || !tt_mem_readable(info, sizeof(DWORD))) return fail(E_INVALIDARG_);
     const size_t min_sz = sizeof(OID_INFO_) - 2 * sizeof(void *);
-    if (info->cbSize != sizeof(OID_INFO_) && info->cbSize != min_sz) return fail(E_INVALIDARG_);
-    if (!tt_mem_readable(info, info->cbSize)) return fail(E_INVALIDARG_);
+    DWORD cb = __atomic_load_n(&info->cbSize, __ATOMIC_RELAXED);
+    if (cb != sizeof(OID_INFO_) && cb != min_sz) return fail(E_INVALIDARG_);
+    if (!tt_mem_readable(info, cb)) return fail(E_INVALIDARG_);
     OID_INFO_ in{};
-    memcpy(&in, info, info->cbSize);
+    memcpy(&in, info, cb);
     size_t olen = 0;
     if (!in.pszOID || !tt_safe_strnlen(in.pszOID, 1, 512, &olen) || olen == 0 || olen >= 512) return fail(E_INVALIDARG_);
     std::string oid(in.pszOID, olen);

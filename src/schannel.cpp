@@ -14,6 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
+#include "util/idn.h"
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "fingerprint.h"
@@ -748,12 +749,18 @@ bool configure_ssl_peer(SSL *ssl, const std::string &target, bool manual)
     unsigned char ip_buf[16];
     bool ip = !host.empty() && (inet_pton(AF_INET, host.c_str(), ip_buf) == 1 ||
                                 inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
-    if (!target.empty() && !ip) SSL_set_tlsext_host_name(ssl, target.c_str());
+    std::string sni = target;
+    if (!ip && !sni.empty()) {
+        std::string ascii;
+        if (!tt_idn_to_ascii_u8(sni, ascii)) return false;
+        sni = std::move(ascii);
+    }
+    if (!sni.empty() && !ip) SSL_set_tlsext_host_name(ssl, sni.c_str());
     if (!manual) {
         SSL_set_verify(ssl, SSL_VERIFY_PEER, schannel_verify_cb);
-        if (!target.empty()) {
+        if (!sni.empty()) {
             int ok = ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str())
-                        : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), target.c_str(), target.size());
+                        : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), sni.c_str(), sni.size());
             if (ok != 1) return false;
         }
     }
@@ -1087,8 +1094,10 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                     cred_destroy(c);
                     return SEC_E_UNKNOWN_CREDENTIALS;
                 }
-            } else if (X509_STORE *st = (X509_STORE *)tt_tls_get_x509_store(&c->eff_gen)) {
-                SSL_CTX_set_cert_store(c->ssl_ctx, st);
+            }
+            if (c->cred_use & 2u /* SECPKG_CRED_OUTBOUND */) {
+                if (X509_STORE *st = (X509_STORE *)tt_tls_get_x509_store(&c->eff_gen))
+                    SSL_CTX_set_cert_store(c->ssl_ctx, st);
             }
             c->min_ver = dmin; c->max_ver = dmax;
         }
@@ -1103,7 +1112,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             if (mn) { c->min_ver = mn; c->max_ver = mx; }
         }
         pthread_once(&ssl_ex_once, init_ssl_ex);
-        c->ssl_ctx = SSL_CTX_new(TLS_server_method());
+        c->ssl_ctx = SSL_CTX_new(c->cred_use == 3u ? TLS_method() : TLS_server_method());
         if (c->ssl_ctx) {
             SSL_CTX_set_min_proto_version(c->ssl_ctx, c->min_ver);
             SSL_CTX_set_max_proto_version(c->ssl_ctx, c->max_ver);
@@ -1115,6 +1124,10 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                 (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
                 cred_destroy(c);
                 return SEC_E_UNKNOWN_CREDENTIALS;
+            }
+            if (c->cred_use & 2u /* SECPKG_CRED_OUTBOUND */) {
+                if (X509_STORE *st = (X509_STORE *)tt_tls_get_x509_store(&c->eff_gen))
+                    SSL_CTX_set_cert_store(c->ssl_ctx, st);
             }
         }
     } else {

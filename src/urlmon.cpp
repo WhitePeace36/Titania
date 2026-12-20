@@ -5492,7 +5492,18 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_unlock(&mu_);
             return S_OK;
         }
-        bool can_redirect = (!already && hr == INET_E_REDIRECT_FAILED_ && has_res_str && !res_copy.empty() && s && bi &&
+        auto scheme_of = [](const std::u16string &u) -> std::string {
+            size_t b = 0;
+            while (b < u.size() && u[b] <= 0x20u) b++;
+            size_t c = u.find(u':', b);
+            if (c == std::u16string::npos || c == b) return {};
+            return ascii_lower((const WCHAR *)(u.c_str() + b), c - b);
+        };
+        std::string from_sc = scheme_of(cur_url_);
+        std::string to_sc = scheme_of(res_copy);
+        bool unsafe_redir = (from_sc == "http" || from_sc == "https") &&
+                            (to_sc != "http" && to_sc != "https");
+        bool can_redirect = (!already && !unsafe_redir && hr == INET_E_REDIRECT_FAILED_ && has_res_str && !res_copy.empty() && s && bi &&
                              redirect_count_ < MAX_REDIRECTS_);
         if (can_redirect) redirect_count_++;
         pthread_mutex_unlock(&mu_);

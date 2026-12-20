@@ -237,7 +237,8 @@ DWORD map_err(tt_http_err e)
     case TT_HTTP_TLS: case TT_HTTP_CERT: return ERROR_WINHTTP(175);   /* SECURE_FAILURE */
     case TT_HTTP_RESET: return ERROR_WINHTTP(30);   /* CONNECTION_ERROR */
     case TT_HTTP_PROTOCOL: return ERROR_WINHTTP(152);
-    case TT_HTTP_REDIRECT: return ERROR_WINHTTP(156);
+    case TT_HTTP_REDIRECT:
+    case TT_HTTP_HTTPS_TO_HTTP: return ERROR_WINHTTP(156);
     case TT_HTTP_CANCELLED: return ERROR_WINHTTP(17);
     default: return ERROR_WINHTTP(4);
     }

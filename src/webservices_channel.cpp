@@ -1237,8 +1237,22 @@ static bool sock_wait_io(int fd, short events, int timeoutMs) {
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = events;
+    int64_t deadline = -1;
+    if (timeoutMs > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        deadline = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + timeoutMs;
+    }
     while (true) {
-        int r = poll(&pfd, 1, timeoutMs);
+        int wait_ms = timeoutMs;
+        if (deadline >= 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t rem = deadline - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+            if (rem <= 0) return false;
+            wait_ms = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
+        }
+        int r = poll(&pfd, 1, wait_ms);
         if (r > 0) return true;
         if (r == 0) return false;
         if (errno != EINTR) return false;
