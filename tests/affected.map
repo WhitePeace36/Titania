@@ -6415,3 +6415,12 @@ src/user32_window.cpp          ^wave_1389_conf_user32_comctl\b
 src/user32_ui_ext.cpp          ^wave_1389_conf_user32_comctl\b
 src/user32_input.cpp           ^wave_1389_conf_user32_comctl\b
 src/user32_rawinput.cpp        ^wave_1389_conf_user32_comctl\b
+tests/wave_1394_h3b_gdi_dwrite.c ^wave_1394_h3b_gdi_dwrite\b
+src/util/dib.h                 ^wave_1394_h3b_gdi_dwrite\b
+src/gdi.cpp                    ^wave_1394_h3b_gdi_dwrite\b
+src/gdi_dc.cpp                 ^wave_1394_h3b_gdi_dwrite\b
+src/gdi_blit.cpp               ^wave_1394_h3b_gdi_dwrite\b
+src/gdi_text.cpp               ^wave_1394_h3b_gdi_dwrite\b
+src/gdiplus.cpp                ^wave_1394_h3b_gdi_dwrite\b
+src/dwrite.cpp                 ^wave_1394_h3b_gdi_dwrite\b
+src/dwrite_text.cpp            ^wave_1394_h3b_gdi_dwrite\b

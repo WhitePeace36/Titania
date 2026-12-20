@@ -1,5 +1,6 @@
 /* gdi_dc.cpp: device contexts, attributes, coordinates, device capabilities, drawing views and the span painter, SelectObject (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "util/dib.h"
 #include <cmath>
 #include <cstddef>
 #include <new>
@@ -1264,8 +1265,11 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDCFromMemory(kmt_create_dc *desc)
     const fmt *f = nullptr;
     for (const fmt &e : fmts) if (e.id == d.Format) f = &e;
     if (!d.pMemory || !f || !d.Width || d.Width > 0x7FFFFFF || !d.Height || d.Height > INT32_MAX || !d.Pitch || d.Pitch > INT32_MAX) return bad;
-    UINT stride = (d.Width * f->bpp + 31) / 32 * 4;
-    if (d.Pitch < stride || d.Height > UINT_MAX / d.Pitch || !tt_mem_writable(d.pMemory, (size_t)d.Pitch * d.Height)) return bad;
+    uint64_t stride64 = 0, total64 = 0;
+    if (!tt_dib_stride(d.Width, f->bpp, &stride64) || stride64 > INT32_MAX ||
+        (uint64_t)d.Pitch < stride64 || !tt_dib_bytes(d.Pitch, d.Height, &total64, UINT32_MAX) ||
+        !tt_mem_writable(d.pMemory, (size_t)total64)) return bad;
+    UINT stride = (UINT)stride64;
     if (d.pColorTable && f->bpp == 8 && !tt_mem_readable(d.pColorTable, 256 * 4)) return bad;
     gdi_guard g;
     if (!d.hDeviceDc) return bad;

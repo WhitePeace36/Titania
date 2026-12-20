@@ -4146,9 +4146,20 @@ namespace {
 struct FallbackList {
     std::vector<std::pair<FcCharSet *, int>> fonts;   /* charset (a reference), system font index */
     std::unordered_map<UINT32, int> by_cp;             /* answers so far (under fallback_lock) */
+    ~FallbackList() { for (auto &f : fonts) if (f.first) FcCharSetDestroy(f.first); }
+};
+constexpr size_t kMaxFallbackLists = 128;
+constexpr size_t kMaxFallbackByCp = 4096;
+struct FallbackEntry {
+    std::string key;
+    std::shared_ptr<FallbackList> list;
+};
+struct FallbackCache {
+    std::list<FallbackEntry> lru;
+    std::unordered_map<std::string, std::list<FallbackEntry>::iterator> map;
 };
 pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<std::string, FallbackList *> *fallback_lists;   /* never freed: lookups may run at exit */
+FallbackCache *fallback_lists;   /* never freed: lookups may run at exit */
 
 FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, const std::string &lang, int weight, int style)
 {
@@ -4201,30 +4212,47 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     { char *u = tt_w2u(locale ? locale : (const WCHAR *)u"", -1); lang = u ? u : ""; free(u); }
     for (char &c : lang) c = (char)tolower((unsigned char)c);
     std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(style == 0 ? 0 : style == 1 ? 1 : 2);
-    FallbackList *l = NULL;
+    std::shared_ptr<FallbackList> l;
     int fi = -1;
     {
         tt::ScopedLock g(fallback_lock);
-        if (!fallback_lists) fallback_lists = new std::unordered_map<std::string, FallbackList *>();
-        auto it = fallback_lists->find(key);
-        if (it != fallback_lists->end()) {
-            l = it->second;
+        if (!fallback_lists) fallback_lists = new FallbackCache();
+        auto it = fallback_lists->map.find(key);
+        if (it != fallback_lists->map.end()) {
+            fallback_lists->lru.splice(fallback_lists->lru.begin(), fallback_lists->lru, it->second);
+            l = it->second->list;
             auto c = l->by_cp.find(cp);
             if (c != l->by_cp.end()) return c->second;
         }
     }
     if (!l) {
-        FallbackList *made = make_fallback_list(d, fam, lang, weight, style);
-        tt::ScopedLock g(fallback_lock);
-        auto ins = fallback_lists->emplace(key, made);
-        l = ins.first->second;
-        if (!ins.second) { for (auto &f : made->fonts) FcCharSetDestroy(f.first); delete made; }   /* another thread was first */
+        std::shared_ptr<FallbackList> made(make_fallback_list(d, fam, lang, weight, style));
+        std::vector<std::shared_ptr<FallbackList>> evicted;   /* FcCharSetDestroy runs outside fallback_lock */
+        {
+            tt::ScopedLock g(fallback_lock);
+            auto it = fallback_lists->map.find(key);
+            if (it != fallback_lists->map.end()) {
+                fallback_lists->lru.splice(fallback_lists->lru.begin(), fallback_lists->lru, it->second);
+                l = it->second->list;
+            } else {
+                fallback_lists->lru.push_front({ key, made });
+                fallback_lists->map[key] = fallback_lists->lru.begin();
+                l = made;
+                while (fallback_lists->lru.size() > kMaxFallbackLists) {
+                    FallbackEntry &back = fallback_lists->lru.back();
+                    fallback_lists->map.erase(back.key);
+                    evicted.push_back(std::move(back.list));
+                    fallback_lists->lru.pop_back();
+                }
+            }
+        }
     }
-    /* the list is not changed after it is made: walk it unlocked */
+    /* l is pinned by our local shared_ptr: safe to walk unlocked even if evicted concurrently */
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
         tt::ScopedLock g(fallback_lock);
-        if (l->by_cp.size() < 65536) l->by_cp[cp] = fi;
+        if (l->by_cp.size() >= kMaxFallbackByCp) l->by_cp.clear();
+        l->by_cp[cp] = fi;
     }
     return fi;
 }

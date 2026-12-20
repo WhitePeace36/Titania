@@ -8,6 +8,7 @@
  * One recursive lock serialises GDI.
  */
 #include "gdi_internal.h"
+#include "util/dib.h"
 #include <unistd.h>
 #include <new>
 #include <unordered_map>
@@ -29,6 +30,7 @@ void gdi_relock_all(int depth)
 {
     for (int i = 0; i < depth; i++) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
 }
+extern "C" int tt_gdi_lock_depth(void) { return gdi_lock_depth; }
 
 /* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]):
  * 24 bytes on x64 and WOW64 i386 (64-bit win32k shared table; native 32-bit Windows uses 16 bytes) */
@@ -388,30 +390,33 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     } else bitmap_to32(b, 0, 0, b->w, b->h, br->pattern.data(), b->w);
     /* Store bottom-up DIB representation for EMF/WMF pattern brush serialization */
     {
-        uint32_t stride = (uint32_t)(((uint64_t)b->w * (uint64_t)b->bpp + 31u) / 32u * 4u);
-        uint32_t nbits = stride * (uint32_t)b->h;
-        BIH bi = {};
-        bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
-        bi.biCompression = (b->bpp == 16 || b->bpp == 32) && b->bitfields ? 3u : 0u;
-        bi.biSizeImage = nbits;
-        br->dib_bmi.assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
-        if (b->bpp <= 8) {
-            int nc = 1 << b->bpp;
-            for (int i = 0; i < nc; i++) {
-                uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
-                uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
-                br->dib_bmi.insert(br->dib_bmi.end(), q, q + 4);
+        uint64_t stride64 = 0, nbits64 = 0;
+        if (tt_dib_size((uint64_t)b->w, (uint64_t)b->h, (uint32_t)b->bpp, &stride64, &nbits64, INT32_MAX)) {
+            uint32_t stride = (uint32_t)stride64;
+            uint32_t nbits = (uint32_t)nbits64;
+            BIH bi = {};
+            bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
+            bi.biCompression = (b->bpp == 16 || b->bpp == 32) && b->bitfields ? 3u : 0u;
+            bi.biSizeImage = nbits;
+            br->dib_bmi.assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+            if (b->bpp <= 8) {
+                int nc = 1 << b->bpp;
+                for (int i = 0; i < nc; i++) {
+                    uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
+                    uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
+                    br->dib_bmi.insert(br->dib_bmi.end(), q, q + 4);
+                }
+            } else if (bi.biCompression == 3u) {
+                DWORD m[3] = { b->masks[0], b->masks[1], b->masks[2] };
+                br->dib_bmi.insert(br->dib_bmi.end(), (const uint8_t *)m, (const uint8_t *)m + 12);
             }
-        } else if (bi.biCompression == 3u) {
-            DWORD m[3] = { b->masks[0], b->masks[1], b->masks[2] };
-            br->dib_bmi.insert(br->dib_bmi.end(), (const uint8_t *)m, (const uint8_t *)m + 12);
+            br->dib_bits.assign(nbits, 0);
+            for (int yy = 0; yy < b->h; yy++) {
+                const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
+                memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
+            }
+            br->dib_usage = 0;
         }
-        br->dib_bits.assign(nbits, 0);
-        for (int yy = 0; yy < b->h; yy++) {
-            const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
-            memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
-        }
-        br->dib_usage = 0;
     }
     HGDIOBJ h = gdi_add(br);
     if (h) brush_orig_hatch[h] = (ULONG_PTR)hb;
@@ -442,9 +447,8 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     else return false;
     if (usage == 2 && (bpp != 1 || comp != 0)) return false;
     long long ah = h < 0 ? -(long long)h : (long long)h;
-    unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
-    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
-        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) return false;
+    uint64_t stride = 0, bits_bytes = 0;
+    if ((uint64_t)w * bpp > 0xFFFFFFFFull || !tt_dib_size((uint64_t)w, (uint64_t)ah, bpp, &stride, &bits_bytes, INT32_MAX)) return false;
     size_t table = core ? 12 : std::max<size_t>(bsz, comp == 6 ? 56 : comp == 3 ? 52 : 40);
     if (table > avail) return false;
     size_t pal_bytes = 0;
@@ -456,8 +460,7 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     }
     if (pal_bytes > avail - table) return false;
     size_t info_size = table + pal_bytes;
-    unsigned long long bits_bytes = stride * (unsigned long long)ah;
-    return bits_bytes <= (unsigned long long)(avail - info_size);
+    return bits_bytes <= (uint64_t)(avail - info_size);
 }
 HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
 {
@@ -607,11 +610,11 @@ static WINAPI UINT tt_GetNearestPaletteIndex(HGDIOBJ h, COLORREF c)
  * int: CreateBitmap(0x8000000, ...) and wrapped sizes fail with ERROR_INVALID_PARAMETER) */
 bool tt_gdi::bitmap_size(long long w, long long h, int bpp, int *stride, size_t *size)
 {
-    if (w < 0 || h < 0 || w > 0x7FFFFFF || h > 0x7FFFFFF) return false;
-    long long st = ((w * bpp + 31) / 32) * 4;
+    if (w < 0 || h < 0 || bpp <= 0 || w > 0x7FFFFFF || h > 0x7FFFFFF) return false;
+    uint64_t st = 0, n = 0;
+    if (!tt_dib_stride((uint64_t)w, (uint32_t)bpp, &st)) return false;
     if (!st) st = 4;
-    long long n = st * (h ? h : 1);
-    if (n > INT_MAX) return false;
+    if (!tt_dib_bytes(st, (uint64_t)(h ? h : 1), &n, INT_MAX)) return false;
     *stride = (int)st; *size = (size_t)n;
     return true;
 }
@@ -855,13 +858,13 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
     if (dc->kind == 0 && dc->surface && dc->surface->dib) {
         gdi_bitmap *src = dc->surface;
-        long long st = (((long long)w * src->bpp + 31) / 32) * 4;
-        if (st <= 0 || st > INT32_MAX || st * h > INT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        uint64_t st = 0, n64 = 0;
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
         if (!b) return nullptr;
         b->type = G_BITMAP; b->dib = true;
         b->w = w; b->h = h; b->bpp = src->bpp; b->stride = (int)st;
-        size_t n = (size_t)b->stride * (size_t)h;
+        size_t n = (size_t)n64;
         uint8_t *mem = (uint8_t *)tt_vm_mmap_user(n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) { delete b; return nullptr; }
         b->map = mem; b->map_len = n ? n : 1; b->mem = mem;
@@ -970,9 +973,8 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
         else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3 && d->compression != 6) return false; }
         else return false;
     }
-    unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
-    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
-        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) { if (bad_param) *bad_param = true; return false; }
+    uint64_t stride = 0, total = 0;
+    if ((uint64_t)w * bpp > 0xFFFFFFFFull || !tt_dib_size((uint64_t)w, (uint64_t)ah, bpp, &stride, &total, INT32_MAX)) { if (bad_param) *bad_param = true; return false; }
     if (usage == 2 && (bpp != 1 || d->compression != 0)) return false;
     d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
     const uint8_t *base = (const uint8_t *)bi;
@@ -1211,8 +1213,8 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         break;
     default: return 0;
     }
-    unsigned long long stride64 = ((unsigned long long)w * bpp + 31) / 32 * 4;
-    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride64 * (unsigned long long)H > 0xFFFFFFFFull) return 0;
+    uint64_t stride64 = 0, total64 = 0;
+    if ((uint64_t)w * bpp > 0xFFFFFFFFull || !tt_dib_size((uint64_t)w, (uint64_t)H, bpp, &stride64, &total64, UINT32_MAX)) return 0;
     int stride = (int)stride64;
     /* the colour table the caller gets (and the target palette for <= 8 bpp) */
     gdi_bitmap out; out.w = (int)w; out.h = 1; out.bpp = (int)bpp; out.stride = stride;

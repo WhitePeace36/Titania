@@ -32,6 +32,7 @@
 #include <math.h>
 #include <string>
 #include <algorithm>
+#include <new>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #include <unicode/uchar.h>
@@ -455,13 +456,44 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     return S_OK;
 }
 
-/* the last shaped runs, so GetGlyphPlacements finds the GPOS result of GetGlyphs' call. An entry holds a
- * reference to its immutable result: the lock covers only the slot, never a copy of the vectors. */
+/* Per-thread cache of recently shaped runs (GetGlyphs -> GetGlyphPlacements), heap-allocated via
+ * pthread_key_t so static TLS grows by 0 bytes, threads never contend, and thread exit frees entries. */
 struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; std::shared_ptr<const Shaped> s; };
-pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
-/* never destroyed: the faces it keeps would be torn down at exit under threads still shaping */
-CacheEntry *shape_cache() { static CacheEntry *const c = new CacheEntry[8]; return c; }
-unsigned cache_next;
+struct DigitMemo { uint64_t key = 0; char16_t zero = 0; };
+struct ThreadShapeCache {
+    static constexpr unsigned kShapeSlots = 16;
+    static constexpr unsigned kDigitSlots = 64;
+    uint64_t gen = 0;
+    CacheEntry entries[kShapeSlots];
+    unsigned next = 0;
+    DigitMemo digits[kDigitSlots];
+    unsigned digit_next = 0;
+};
+uint64_t shape_cache_gen = 1;   /* atomic generation for invalidation on collection/locale changes */
+extern "C" void tt_dwrite_invalidate_shape_cache(void) { __atomic_add_fetch(&shape_cache_gen, 1, __ATOMIC_RELEASE); }
+pthread_key_t shape_cache_key;
+pthread_once_t shape_cache_once = PTHREAD_ONCE_INIT;
+void shape_cache_dtor(void *p) { delete static_cast<ThreadShapeCache *>(p); }
+void shape_cache_key_init(void) { pthread_key_create(&shape_cache_key, shape_cache_dtor); }
+ThreadShapeCache *thread_shape_cache()
+{
+    pthread_once(&shape_cache_once, shape_cache_key_init);
+    uint64_t gen = __atomic_load_n(&shape_cache_gen, __ATOMIC_ACQUIRE);
+    auto *tc = static_cast<ThreadShapeCache *>(pthread_getspecific(shape_cache_key));
+    if (!tc) {
+        tc = new (std::nothrow) ThreadShapeCache();
+        if (!tc) return nullptr;
+        tc->gen = gen;
+        if (pthread_setspecific(shape_cache_key, tc) != 0) { delete tc; return nullptr; }
+    } else if (tc->gen != gen) {
+        for (CacheEntry &e : tc->entries) { e.face = nullptr; e.key = 0; e.keep.reset(); e.s.reset(); }
+        tc->next = 0;
+        for (DigitMemo &m : tc->digits) m = {};
+        tc->digit_next = 0;
+        tc->gen = gen;
+    }
+    return tc;
+}
 uint64_t shape_key(const ShapeArgs &a)
 {
     uint64_t h = 1469598103934665603ull;
@@ -478,41 +510,35 @@ uint64_t shape_key(const ShapeArgs &a)
 }
 /* the digits GetGlyphs substituted, by its cache key: GetGlyphPlacements gets the text as given and no
  * substitution, so on a cache miss it reshapes with these (review 139 L4: else the glyphs differ and the
- * run loses its GPOS positions). Small entries: far more of them than of shaped runs. The latest shape of
- * a key wins: one without substitution (zero 0) clears the entry. */
-struct DigitMemo { uint64_t key; char16_t zero; };
-DigitMemo digit_memo[64];
-unsigned digit_next;
-void digits_put_locked(uint64_t key, char16_t zero)
+ * run loses its GPOS positions). The latest shape of a key wins: zero 0 clears the entry. */
+void digits_put(ThreadShapeCache &tc, uint64_t key, char16_t zero)
 {
-    for (DigitMemo &m : digit_memo) if (m.zero && m.key == key) { m.zero = zero; return; }
-    if (zero) digit_memo[digit_next++ % 64] = { key, zero };
+    for (DigitMemo &m : tc.digits) if (m.zero && m.key == key) { m.zero = zero; return; }
+    if (zero) tc.digits[tc.digit_next++ % ThreadShapeCache::kDigitSlots] = { key, zero };
 }
 void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, std::shared_ptr<const Shaped> s, char16_t zero)
 {
-    std::shared_ptr<FaceData> old_face; std::shared_ptr<const Shaped> old;   /* released after the lock */
-    tt::ScopedLock l(cache_lock);
-    digits_put_locked(key, zero);
-    CacheEntry &e = shape_cache()[cache_next++ % 8];
-    old_face = std::move(e.keep); old = std::move(e.s);
+    ThreadShapeCache *tc = thread_shape_cache();
+    if (!tc) return;
+    digits_put(*tc, key, zero);
+    CacheEntry &e = tc->entries[tc->next++ % ThreadShapeCache::kShapeSlots];
     e.face = d.get(); e.keep = d; e.key = key; e.s = std::move(s);
 }
 std::shared_ptr<const Shaped> cache_get(FaceData *d, uint64_t key, const UINT16 *glyphs, UINT32 n)
 {
-    std::shared_ptr<const Shaped> hit[8]; int k = 0;
-    {
-        tt::ScopedLock l(cache_lock);
-        CacheEntry *cache = shape_cache();
-        for (int i = 0; i < 8; i++)
-            if (CacheEntry &e = cache[i]; e.face == d && e.key == key && e.s->glyphs.size() == n) hit[k++] = e.s;
-    }
-    for (int i = 0; i < k; i++) if (std::equal(glyphs, glyphs + n, hit[i]->glyphs.begin())) return std::move(hit[i]);
+    ThreadShapeCache *tc = thread_shape_cache();
+    if (!tc) return nullptr;
+    for (CacheEntry &e : tc->entries)
+        if (e.face == d && e.key == key && e.s && e.s->glyphs.size() == n &&
+            std::equal(glyphs, glyphs + n, e.s->glyphs.begin()))
+            return e.s;
     return nullptr;
 }
 char16_t digits_get(uint64_t key)
 {
-    tt::ScopedLock l(cache_lock);
-    for (const DigitMemo &m : digit_memo) if (m.zero && m.key == key) return m.zero;
+    ThreadShapeCache *tc = thread_shape_cache();
+    if (!tc) return 0;
+    for (const DigitMemo &m : tc->digits) if (m.zero && m.key == key) return m.zero;
     return 0;
 }
 
