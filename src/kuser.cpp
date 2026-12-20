@@ -460,6 +460,7 @@ void tt_kuser_init(void)
     put<uint16_t>(0x26A, 9);                        /* NativeProcessorArchitecture: AMD64 */
     put<uint32_t>(0x26C, TT_WIN_MAJOR); put<uint32_t>(0x270, TT_WIN_MINOR);   /* NtMajorVersion, NtMinorVersion */
     for (DWORD i = 0; i < 64; i++) put<uint8_t>(0x274 + i, tt_processor_feature(i) ? 1 : 0);   /* ProcessorFeatures */
+    put<uint32_t>(0x2C4, 1);                        /* BootId */
     put<uint32_t>(0x2D0, 0x100);                    /* SuiteMask: VER_SUITE_SINGLEUSERTS */
     /* MitigationPolicies: NXSupportPolicy (bits 0-1) 1 = NX_SUPPORT_POLICY_ALWAYSON (= GetSystemDEPPolicy), SEHValidationPolicy
      * (bits 2-3) 0 = SEH_VALIDATION_POLICY_ON (WDK: ON 0, OFF 1, TELEMETRY 2, DEFER 3), CurDirDevicesSkippedForDlls 0 */
@@ -500,4 +501,12 @@ void tt_kuser_init(void)
         }
     }
     pthread_attr_destroy(&a);
+}
+
+void tt_kuser_sync_cpus(int ncpu)
+{
+    if (!rw || ncpu <= 0) return;
+    if (ncpu > 64) ncpu = 64;
+    put<uint16_t>(0x36A, (uint16_t)ncpu);           /* UnparkedProcessorCount */
+    put<uint32_t>(0x3C0, (uint32_t)ncpu);           /* ActiveProcessorCount */
 }

@@ -13,7 +13,11 @@
 #include "nt_hook_call.h"
 #include <sys/uio.h>
 #include <sys/ioctl.h>
+#include <sys/vfs.h>
 #include <linux/fs.h>
+#ifndef PROC_SUPER_MAGIC
+#define PROC_SUPER_MAGIC 0x9fa0
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1185,7 +1189,9 @@ static inline bool seekable(tt_object *o, int fd)
 {
     uint8_t s = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED) & FILE_SEEK_MASK;
     if (__builtin_expect(!s, 0)) {
-        s = lseek(fd, 0, SEEK_CUR) >= 0 ? FILE_SEEK_YES : FILE_SEEK_NO;
+        struct statfs sf;
+        bool proc_fs = fstatfs(fd, &sf) == 0 && (uint32_t)sf.f_type == PROC_SUPER_MAGIC;
+        s = (!proc_fs && lseek(fd, 0, SEEK_CUR) >= 0) ? FILE_SEEK_YES : FILE_SEEK_NO;
         __atomic_or_fetch(&o->u.file.waits, s, __ATOMIC_RELAXED);
     }
     return s == FILE_SEEK_YES;
@@ -2662,7 +2668,8 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     }
     if (fd < 0) {
         if (o) {
-            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb;
+            extern bool tt_cmapi_has(tt_object *o);
+            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb || tt_cmapi_has(o.get());
             tt_set_last_error(dev ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE);
         }
         return FALSE;
@@ -2820,7 +2827,8 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     }
     if (fd < 0) {
         if (o) {
-            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb;
+            extern bool tt_cmapi_has(tt_object *o);
+            bool dev = o->u.file.disk || o->u.file.nsi || o->u.file.ksecdd || o->u.file.comm || o->u.file.hid || o->u.file.xusb || tt_cmapi_has(o.get());
             tt_set_last_error(dev ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE);
         }
         return FALSE;

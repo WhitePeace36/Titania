@@ -53,29 +53,28 @@ static int query_dword_a(HKEY root, const char *sub, const char *name, DWORD *ou
 
 static void test_secureboot(void)
 {
-    DWORD val_ccs = 99, val_001 = 99;
-    CHECK(query_dword_a(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
-                        "UEFISecureBootEnabled", &val_ccs));
-    CHECK(val_ccs == 0 || val_ccs == 1);
-    CHECK(query_dword_a(HKEY_LOCAL_MACHINE, "SYSTEM\\ControlSet001\\Control\\SecureBoot\\State",
-                        "UEFISecureBootEnabled", &val_001));
-    CHECK(val_001 == val_ccs);
-
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     pNtQuerySystemInformation_t pQsi = ntdll ? (pNtQuerySystemInformation_t)(void *)GetProcAddress(ntdll, "NtQuerySystemInformation") : NULL;
     CHECK(pQsi != NULL);
-    if (pQsi) {
-        BYTE sb[2] = { 0xCC, 0xCC };
-        ULONG ret = 0;
-        NTSTATUS st = pQsi(145 /* SystemSecureBootInformation */, sb, sizeof(sb), &ret);
-        if (st == ST_SUCCESS) {
-            CHECK(ret == 2);
-            CHECK(sb[1] == 1);
-            CHECK((DWORD)sb[0] == val_ccs);
-        } else {
-            CHECK(st == ST_INVALID_INFO_CLASS);
-            CHECK(val_ccs == 0);
-        }
+    if (!pQsi) return;
+    BYTE sb[2] = { 0xCC, 0xCC };
+    ULONG ret = 0;
+    NTSTATUS st = pQsi(145 /* SystemSecureBootInformation */, sb, sizeof(sb), &ret);
+    DWORD val_ccs = 99, val_001 = 99;
+    int has_ccs = query_dword_a(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+                                "UEFISecureBootEnabled", &val_ccs);
+    int has_001 = query_dword_a(HKEY_LOCAL_MACHINE, "SYSTEM\\ControlSet001\\Control\\SecureBoot\\State",
+                                "UEFISecureBootEnabled", &val_001);
+    if (st == ST_SUCCESS) {
+        CHECK(ret == 2);
+        CHECK(sb[1] == 1);
+        CHECK(has_ccs && has_001);
+        CHECK(val_ccs == 0 || val_ccs == 1);
+        CHECK(val_001 == val_ccs);
+        CHECK((DWORD)sb[0] == val_ccs);
+    } else {
+        CHECK(st == ST_INVALID_INFO_CLASS);
+        CHECK(!has_ccs && !has_001);
     }
 }
 

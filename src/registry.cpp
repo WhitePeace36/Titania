@@ -1773,11 +1773,13 @@ void seed_volatile(Key *m)
     for (auto &v : bv.sz) set_sz(bios, v.first, v.second);
     set_dword(bios, u"BiosMajorRelease", bv.major); set_dword(bios, u"BiosMinorRelease", bv.minor);
     set_dword(bios, u"ECFirmwareMajorRelease", 0xFF); set_dword(bios, u"ECFirmwareMinorRelease", 0xFF);   /* none (SMBIOS type 0) */
-    /* SecureBoot\State: volatile key under ControlSet001\Control matching NtQuerySystemInformation(cls=145); keep parents persistent */
-    Key *sb_parent = walk(m, u"System\\ControlSet001\\Control\\SecureBoot", true, nullptr, false, false);
-    Key *sb_state = child(sb_parent, u"State", true, nullptr, true, false);
-    if (!has(sb_state, u"UEFISecureBootEnabled"))
-        set_dword(sb_state, u"UEFISecureBootEnabled", tt_efi_secureboot_enabled());
+    /* SecureBoot\State: volatile key under ControlSet001\Control on UEFI hosts only, matching NtQuerySystemInformation(cls=145) */
+    if (tt_efi_is_uefi()) {
+        Key *sb_parent = walk(m, u"System\\ControlSet001\\Control\\SecureBoot", true, nullptr, false, false);
+        Key *sb_state = child(sb_parent, u"State", true, nullptr, true, false);
+        if (!has(sb_state, u"UEFISecureBootEnabled"))
+            set_dword(sb_state, u"UEFISecureBootEnabled", tt_efi_secureboot_enabled());
+    }
     /* Control\Video\{<guid>}\0000 & ...\Video: target of HARDWARE\DEVICEMAP\VIDEO\Device\Video0
      * and EnumDisplayDevicesW DeviceKey (keep parents persistent; seed every reachable adapter). */
     Key *vid_parent = walk(m, u"System\\ControlSet001\\Control\\Video", true, nullptr, false, false);
@@ -1818,19 +1820,19 @@ void seed_volatile(Key *m)
     Key *os_desc = walk(osldr, u"Description", true, nullptr, true, false);
     if (!has(os_desc, u"Type")) set_dword(os_desc, u"Type", 0x10200003u);
     Key *os_app = walk(osldr, u"Elements\\12000002", true, nullptr, true, false);
-    if (!has(os_app, u"Element")) set_sz(os_app, u"Element", "\\Windows\\system32\\winload.efi");
+    if (!has(os_app, u"Element")) set_sz(os_app, u"Element", tt_efi_is_uefi() ? "\\Windows\\system32\\winload.efi" : "\\Windows\\system32\\winload.exe");
     Key *os_name = walk(osldr, u"Elements\\12000004", true, nullptr, true, false);
     if (!has(os_name, u"Element")) set_sz(os_name, u"Element", "Windows 11");
     Key *os_root = walk(osldr, u"Elements\\22000002", true, nullptr, true, false);
     if (!has(os_root, u"Element")) set_sz(os_root, u"Element", "\\Windows");
     const uint8_t bcd_false = 0;
-    const uint8_t bcd_zero8[8] = {};
+    const uint64_t bcd_nx_alwayson = 3;   /* AlwaysOn: matches KUSER_SHARED_DATA+0x2D5, GetSystemDEPPolicy, WMI */
     for (const char16_t *el : { u"Elements\\26000049", u"Elements\\26000048", u"Elements\\260000a0" }) {
         Key *ek = walk(osldr, el, true, nullptr, true, false);
         if (!has(ek, u"Element")) set_binary(ek, u"Element", &bcd_false, 1);
     }
     Key *os_nx = walk(osldr, u"Elements\\25000020", true, nullptr, true, false);
-    if (!has(os_nx, u"Element")) set_binary(os_nx, u"Element", bcd_zero8, 8);
+    if (!has(os_nx, u"Element")) set_binary(os_nx, u"Element", &bcd_nx_alwayson, 8);
     reg.loading = was;
 }
 /* volatile user environment (HKCU\Volatile Environment): built per session from user/prefix, never stored */

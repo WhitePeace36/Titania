@@ -626,29 +626,53 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         return STATUS_ACCESS_VIOLATION;
     }
     ULONG oa_attrs = 0;
+    bool named = false, len_ok = true;
     if (attr) {
         if (probe_in) {
             tt_oa oa_copy;
             if (!tt_probe_oa(attr, oa_copy, &pst, false)) return pst;   /* PsOpenProcess: no Length rule */
             oa_attrs = oa_copy.Attributes;
+            named = oa_copy.has_name;
+            len_ok = tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes);
         } else {
             oa_attrs = attr->Attributes;
+            named = attr->ObjectName != nullptr;
+            len_ok = tt_oa_header_ok(attr->Length, attr->Attributes);
         }
     } else if (probe_in) {
         return STATUS_ACCESS_VIOLATION;   /* Windows reads the attributes unconditionally (Wine accepts NULL: its bug) */
     }
-    if (!cid) return (NTSTATUS)0xC0000030;   /* STATUS_INVALID_PARAMETER_MIX: neither a name nor a client id */
-    CLIENT_ID_ cid_copy;
-    if (probe_in) {
-        if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;
-    } else {
-        memcpy(&cid_copy, cid, sizeof cid_copy);
+    CLIENT_ID_ cid_copy = {};
+    if (cid) {
+        if (probe_in) {
+            if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;
+        } else {
+            memcpy(&cid_copy, cid, sizeof cid_copy);
+        }
     }
-    /* with a thread id too, both have to name the same thread; an id that does not fit 32 bits names nobody */
+    if (cid && named) return (NTSTATUS)0xC0000030;   /* STATUS_INVALID_PARAMETER_MIX */
+    if (named) return len_ok ? (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000000D;
+    if (!cid) return attr ? (NTSTATUS)0xC0000030 : STATUS_ACCESS_VIOLATION;
+    /* Open by PID, by {0, TID} (owner process of thread), or by {PID, TID} (both must agree); >32-bit ids name nobody */
     ULONG_PTR pid_in = (ULONG_PTR)cid_copy.UniqueProcess, tid = (ULONG_PTR)cid_copy.UniqueThread;
     DWORD pid = (DWORD)pid_in;
-    pid_t owner;
-    if (pid != pid_in || (tid && (tid != (DWORD)tid || !tt_thread_scope((DWORD)tid, &owner) || (DWORD)owner != pid))) return ST_INVALID_CID;
+    if (pid != pid_in) return ST_INVALID_CID;
+    if (tid) {
+        if (tid != (DWORD)tid) return ST_INVALID_CID;
+        extern tt_object *tt_thread_object_by_id(DWORD tid);
+        pid_t owner = 0;
+        bool found = false;
+        if (tt_object *own = tt_thread_object_by_id((DWORD)tid)) {
+            tt_object_release(own);
+            owner = getpid();
+            found = true;
+        } else {
+            found = tt_thread_scope((DWORD)tid, &owner);
+        }
+        if (!found) return ST_INVALID_CID;
+        if (pid == 0) pid = (DWORD)owner;
+        else if ((DWORD)owner != pid) return ST_INVALID_CID;
+    }
     DWORD saved = tt_get_last_error();
     auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
     HANDLE h = op(access, (oa_attrs & 0x2 /* OBJ_INHERIT */) != 0, pid);

@@ -3387,12 +3387,14 @@ static void test_apiset_quirks_wer(void)
     CHECK(!impl("kernel32"));                                        /* not a contract name */
     CHECK(!impl("api-ms-win-core-nothing"));
     CHECK(!impl(NULL));
-    /* Windows 11's IoRing API-set remains absent on the Windows 10 19045 Titania reports so DirectStorage
-     * takes its Win10 path, while kernelbase!QueryIoRingCapabilities itself is implemented (Topic 453). */
-    CHECK(!impl("api-ms-win-core-ioring-l1-1-0"));
+    /* Windows 11 26100 IoRing API-set is present (redirected to kernelbase.dll) and QueryIoRingCapabilities is exported. */
+    CHECK(impl("api-ms-win-core-ioring-l1-1-0"));
     CHECK(GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueryIoRingCapabilities") != NULL);
-    SetLastError(0xdeadbeef);
-    CHECK(!LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    {
+        HMODULE ior = LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll");
+        CHECK(ior != NULL && ior == GetModuleHandleA("kernelbase.dll"));
+        if (ior) FreeLibrary(ior);
+    }
     /* ntdll's presence queries (Windows 8.1+) */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     LONG (WINAPI *pres)(const KE_USTR *, BOOLEAN *) = (void *)GetProcAddress(nt, "ApiSetQueryApiSetPresence");
@@ -3413,8 +3415,8 @@ static void test_apiset_quirks_wer(void)
         }
         CHECK(impl("api-ms-win-core-libraryloader-l1-2-0") && impl("api-ms-win-core-localization-l1-2-0"));
         tt_init_us(&us, L"api-ms-win-core-ioring-l1-1-0");
-        here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
-        in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == FALSE && here == FALSE);
+        here = 7; CHECK(pres(&us, &here) == 0 && here == TRUE);
+        in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == TRUE);
         tt_init_us(&us, L"ext-ms-win-wer-reporting-l1-1-0");   /* in the schema, hosted by wer.dll */
         in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == TRUE);
         tt_init_us(&us, L"ext-ms-win-wer-xbox-l1-2-0");        /* in the schema (Win11 26100 l1-2-1), not hosted */

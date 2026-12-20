@@ -279,7 +279,7 @@ static void test_volatile_bcd(void)
             DWORD len = sizeof(b);
             ULONGLONG v = 99;
             CHECK(query_binary(nx, L"Element", b, &len) && len == 8);
-            if (len == 8) { memcpy(&v, b, 8); CHECK(v == 0); }
+            if (len == 8) { memcpy(&v, b, 8); CHECK(v == 3); }
             RegCloseKey(nx);
         }
         RegCloseKey(os);

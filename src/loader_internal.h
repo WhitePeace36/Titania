@@ -138,7 +138,6 @@ extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_l
 
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */
-bool apiset_newer_than_reported(const char *lname);
 const char *apiset_resolve_host(const char *lname);       /* lowercase host name without .dll, or NULL */
 const char *apiset_resolve_host_dll(const char *lname);   /* static lowercase "<host>.dll", or NULL */
 bool is_apiset_name(const char *lname);

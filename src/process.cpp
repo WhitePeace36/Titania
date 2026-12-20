@@ -2611,6 +2611,8 @@ int main(int argc, char **argv)
         char n[16]; snprintf(n, sizeof n, "%d", ncpu); tt_env_set("NUMBER_OF_PROCESSORS", n);
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)ncpu;
         *(ULONG_PTR *)(tt_peb + PEB_ActiveProcessAffinityMask) = peb_affinity_mask(ncpu);
+        extern void tt_kuser_sync_cpus(int ncpu);
+        tt_kuser_sync_cpus(ncpu);
     }
     { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
     /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now */

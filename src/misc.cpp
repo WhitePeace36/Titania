@@ -2074,6 +2074,13 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
                               ? ERROR_ACCESS_DENIED : ERROR_INVALID_FUNCTION);
         return FALSE;
     }
+    {
+        extern bool tt_cmapi_has(tt_object *o);
+        if (f->type == TT_OBJ_FILE && tt_cmapi_has(f.get())) {
+            tt_set_last_error(ERROR_INVALID_FUNCTION);
+            return FALSE;
+        }
+    }
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };

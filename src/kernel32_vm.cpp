@@ -4112,11 +4112,11 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
  * takes the end of the region around its stack pointer for the stack's base reads past the stack into the neighbour
  * (the Boehm collector of Unity's Mono: it faulted in an unmapped page beyond the stack on every collection and never
  * finished the first one, so Unity games hung at start) */
-static void host_private(const void *a, uintptr_t lo, uintptr_t hi, DWORD wp, MEMORY_BASIC_INFORMATION *mbi)
+static void host_private(const void *a, uintptr_t lo, uintptr_t hi, uintptr_t limit, DWORD wp, MEMORY_BASIC_INFORMATION *mbi)
 {
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
-    uintptr_t abase = lo;
-    bool in_stack = false;
+    uintptr_t abase = lo, stack_lo = 0, stack_hi = 0, stack_lim = 0;
+    bool in_stack = false, guard_armed = false;
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
@@ -4126,11 +4126,51 @@ static void host_private(const void *a, uintptr_t lo, uintptr_t hi, DWORD wp, ME
         uintptr_t raw_hi = (uintptr_t)sbase;
         uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
         if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
-        if (page >= slo && page < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
+        if (page >= slo && page < shi) {
+            if (lo < slo) lo = slo;
+            if (hi > shi) hi = shi;
+            abase = slo; stack_lo = slo; stack_hi = shi;
+            stack_lim = *(uintptr_t *)(teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
+            guard_armed = (__atomic_load_n(&t->stack_guard, __ATOMIC_ACQUIRE) != nullptr &&
+                           (uintptr_t)__atomic_load_n(&t->stack_guard_end, __ATOMIC_ACQUIRE) >= stack_lim);
+            in_stack = true;
+            break;
+        }
         if (page >= shi) { if (lo < shi) lo = abase = shi; }
         else if (hi > slo) hi = slo;
     }
     pthread_mutex_unlock(&tt_threads_lock);
+    if (in_stack && guard_armed && stack_lim > stack_lo && stack_lim <= stack_hi) {
+        /* Report Win11 thread stack layout: [DeallocationStack, StackLimit - 0x1000) MEM_RESERVE,
+         * [StackLimit - 0x1000, StackLimit) MEM_COMMIT | PAGE_READWRITE | PAGE_GUARD,
+         * [StackLimit, StackBase) MEM_COMMIT | wp. */
+        uintptr_t guard_lo = stack_lim >= stack_lo + 0x1000 ? stack_lim - 0x1000 : stack_lo;
+        uintptr_t end_cap = stack_hi < limit ? stack_hi : limit;
+        mbi->AllocationBase = (void *)stack_lo;
+        mbi->AllocationProtect = 0x04;
+        mbi->Type = MEM_PRIVATE;
+        if (page < guard_lo) {
+            uintptr_t end = guard_lo < end_cap ? guard_lo : end_cap;
+            mbi->BaseAddress = (void *)stack_lo;
+            mbi->RegionSize = end > stack_lo ? end - stack_lo : 0x1000;
+            mbi->State = MEM_RESERVE;
+            mbi->Protect = 0;
+        } else if (page < stack_lim) {
+            uintptr_t end = stack_lim < end_cap ? stack_lim : end_cap;
+            mbi->BaseAddress = (void *)guard_lo;
+            mbi->RegionSize = end > guard_lo ? end - guard_lo : 0x1000;
+            mbi->State = MEM_COMMIT;
+            mbi->Protect = 0x104;   /* PAGE_READWRITE | PAGE_GUARD */
+        } else {
+            if (lo < stack_lim) lo = stack_lim;
+            if (hi > end_cap) hi = end_cap;
+            mbi->BaseAddress = (void *)lo;
+            mbi->RegionSize = hi > lo ? hi - lo : 0x1000;
+            mbi->State = (wp == 0x01) ? MEM_RESERVE : MEM_COMMIT;
+            mbi->Protect = (wp == 0x01) ? 0 : wp;
+        }
+        return;
+    }
     mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
     mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
     /* Linux PROT_NONE host mappings (pthread stack guard pages, glibc malloc arena reserves, Titania's stack overflow
@@ -4244,7 +4284,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         if (hi > limit) hi = limit;
         hidden_clip_vma(page, &lo, &hi);
         elf_clip_vma(page, &lo, &hi);
-        host_private(a, lo, hi, prot_to_win(p), mbi);
+        host_private(a, lo, hi, limit, prot_to_win(p), mbi);
         found = true; in_series = file;
         if (!file) break;
     }
@@ -4372,7 +4412,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
         uintptr_t lo = v.lo, hi = v.hi > limit ? limit : v.hi;
         hidden_clip_vma(page, &lo, &hi);
         elf_clip_vma(page, &lo, &hi);
-        host_private(a, lo, hi, prot_to_win(v.prot), mbi);
+        host_private(a, lo, hi, limit, prot_to_win(v.prot), mbi);
         if (v.file) {
             if (is_pe && exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
             else { mbi->Type = MEM_MAPPED; mbi->AllocationBase = (void *)slo; }
@@ -4575,7 +4615,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         if (e < top) e = extend_free_end(e, top);
         mbi->RegionSize = e - b;
     }
-    if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE) host_guard_scan(mbi);
+    if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE && !(mbi->Protect & 0x100)) host_guard_scan(mbi);
     if (mbi->State != MEM_FREE && (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE))) {
         /* PAGE_GUARD or guest-applied PAGE_NOACCESS on host memory (heap block, stack): committed with
          * its tracked protection to the end of the range. */

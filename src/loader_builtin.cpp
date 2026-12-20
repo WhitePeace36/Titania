@@ -238,14 +238,6 @@ bool tt_loader::is_builtin_only(const char *lname)
     return false;
 }
 
-/* API sets that first shipped after the Windows 10 22H2 (19045) Titania reports: absent, as there. Programs check
- * for them (IsApiSetImplemented, ApiSetQueryApiSetPresence, a delay load) and take their Windows 10 path; the
- * DirectStorage runtime used to find the IoRing set "present", load it and die on QueryIoRingCapabilities. */
-bool tt_loader::apiset_newer_than_reported(const char *lname)
-{
-    return !strncmp(lname, "api-ms-win-core-ioring-", 23);   /* IoRing: Windows 11 (22000) */
-}
-
 bool tt_loader::is_apiset_name(const char *lname)
 {
     return lname && (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
@@ -316,7 +308,7 @@ static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_h
 static bool apiset_lookup(const char *lname, const char **host, const char **host_dll)
 {
     if (!lname || !is_apiset_name(lname)) return false;
-    if (!contract_suffix(lname) || apiset_newer_than_reported(lname)) return false;
+    if (!contract_suffix(lname)) return false;
     bool rev_too_high = false;
     if (const apiset_entry *e = apiset_schema_find(lname, &rev_too_high)) {
         if (!e->host) return false;

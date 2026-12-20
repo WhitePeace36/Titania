@@ -4960,3 +4960,23 @@ src/user32_events.cpp     ^wave_1295_controls_parity\b
 src/user32_geom.cpp       ^wave_1295_controls_parity\b
 src/user32_window.cpp     ^wave_1295_controls_parity\b
 src/user32_xlate.cpp      ^wave_1295_controls_parity\b
+# wave_1299: Win11 26100 anti-cheat & live-game compliance sweep (AC1-AC4, AC6-AC15, AC17-AC18)
+tests/wave_1299_win11_ac_compliance.c ^wave_1299_win11_ac_compliance\b
+src/ntdll.cpp             ^wave_1299_win11_ac_compliance\b
+src/ntdll_obj.cpp         ^wave_1299_win11_ac_compliance\b
+src/ntdll_sysinfo.cpp     ^wave_1299_win11_ac_compliance\b
+src/file.cpp              ^wave_1299_win11_ac_compliance\b
+src/misc.cpp              ^wave_1299_win11_ac_compliance\b
+src/uring.cpp             ^wave_1299_win11_ac_compliance\b
+src/kernel32_vm.cpp       ^wave_1299_win11_ac_compliance\b
+src/kernel32_sysinfo.cpp  ^wave_1299_win11_ac_compliance\b
+src/session.cpp           ^wave_1299_win11_ac_compliance\b
+src/loader_builtin.cpp    ^wave_1299_win11_ac_compliance\b
+src/loader.cpp            ^wave_1299_win11_ac_compliance\b
+src/apiset_schema.inc     ^wave_1299_win11_ac_compliance\b
+src/registry.cpp          ^wave_1299_win11_ac_compliance\b
+src/wmi.cpp               ^wave_1299_win11_ac_compliance\b
+src/proton_ntdll.cpp      ^wave_1299_win11_ac_compliance\b
+src/kuser.cpp             ^wave_1299_win11_ac_compliance\b
+src/process.cpp           ^wave_1299_win11_ac_compliance\b
+src/services.cpp          ^wave_1299_win11_ac_compliance\b

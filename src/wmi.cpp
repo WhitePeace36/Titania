@@ -815,7 +815,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_b(o, "DataExecutionPrevention_Available", true);
         add_b(o, "DataExecutionPrevention_32BitApplications", true);
         add_b(o, "DataExecutionPrevention_Drivers", true);
-        add_i(o, "DataExecutionPrevention_SupportPolicy", 2, CIM_UINT8);   /* OptIn */
+        add_i(o, "DataExecutionPrevention_SupportPolicy", 1, CIM_UINT8);   /* AlwaysOn */
         add_u64(o, "TotalVisibleMemorySize", total / 1024);
         add_u64(o, "FreePhysicalMemory", free_ / 1024);
         add_u64(o, "TotalVirtualMemorySize", limit_kb);
@@ -5816,47 +5816,69 @@ std::vector<unsigned char> smbios_table()
 #define FW_RSMB 0x52534D42u   /* 'RSMB' */
 #define FW_ACPI 0x41435049u   /* 'ACPI' */
 /* ACPI: the host's tables, an id being the table's 4-byte signature as a DWORD (sysfs numbers several of a kind "SSDT1".."SSDTn") */
+static void acpi_synth_xsdt(std::vector<unsigned char> &t)
+{
+    t.assign(36, 0);
+    memcpy(t.data(), "XSDT", 4);
+    uint32_t len = 36;
+    memcpy(t.data() + 4, &len, 4);
+    t[8] = 1;
+    memcpy(t.data() + 10, "ALASKA", 6);
+    memcpy(t.data() + 16, "A M I   ", 8);
+    unsigned char sum = 0;
+    for (unsigned char b : t) sum = (unsigned char)(sum + b);
+    t[9] = (unsigned char)(0 - sum);
+}
 static std::vector<DWORD> acpi_ids(void)
 {
     std::vector<DWORD> ids;
-    if (DIR *d = opendir(tt_fp::host_path("/sys/firmware/acpi/tables").c_str())) {
-        while (dirent *e = readdir(d))
-            if (e->d_type == DT_REG && strlen(e->d_name) >= 4) { DWORD id; memcpy(&id, e->d_name, 4); ids.push_back(id); }
+    std::string dir = tt_fp::host_path("/sys/firmware/acpi/tables");
+    if (DIR *d = opendir(dir.c_str())) {
+        while (dirent *e = readdir(d)) {
+            if (strlen(e->d_name) < 4) continue;
+            std::string p = dir + "/" + e->d_name;
+            if (e->d_type != DT_REG) {
+                if (e->d_type != DT_UNKNOWN) continue;
+                struct stat st{};
+                if (stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            }
+            if (access(p.c_str(), R_OK) != 0) continue;
+            DWORD id; memcpy(&id, e->d_name, 4); ids.push_back(id);
+        }
         closedir(d);
     }
+    if (ids.empty()) ids.push_back(0x54445358u /* XSDT */);
     return ids;
 }
 /* the table of that signature (the first of its kind), or false with the last error set */
-static bool acpi_table(DWORD id, std::vector<unsigned char> &t)
+static bool acpi_table(DWORD id, std::vector<unsigned char> &t, bool allow_synth = true)
 {
     if (id == 0) {
         /* Windows accepts FirmwareTableID == 0 for 'ACPI' (returns XSDT/FACP); fall back to minimal valid SDT header if sysfs is unreadable */
         DWORD saved_err = tt_get_last_error();
         for (DWORD cand : { 0x54445358u /* XSDT */, 0x50434146u /* FACP */, 0x54445352u /* RSDT */ }) {
             t.clear();
-            if (acpi_table(cand, t)) { tt_set_last_error(saved_err); return true; }
+            if (acpi_table(cand, t, false)) { tt_set_last_error(saved_err); return true; }
         }
-        t.assign(36, 0);
-        memcpy(t.data(), "XSDT", 4);
-        uint32_t len = 36;
-        memcpy(t.data() + 4, &len, 4);
-        t[8] = 1;
-        memcpy(t.data() + 10, "ALASKA", 6);
-        memcpy(t.data() + 16, "A M I   ", 8);
-        unsigned char sum = 0;
-        for (unsigned char b : t) sum = (unsigned char)(sum + b);
-        t[9] = (unsigned char)(0 - sum);
+        acpi_synth_xsdt(t);
         tt_set_last_error(saved_err);
         return true;
     }
     char name[5];
     memcpy(name, &id, 4); name[4] = 0;
     for (int i = 0; i < 4; i++)
-        if (char c = name[i]; !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return false; }
+        if (char c = name[i]; !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ' ')) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return false; }
     std::string path = std::string("/sys/firmware/acpi/tables/") + name;
     int fd = open(tt_fp::host_path(path.c_str()).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT) fd = open(tt_fp::host_path((path + "1").c_str()).c_str(), O_RDONLY | O_CLOEXEC);   /* several of a kind: SSDT1..SSDTn, no bare SSDT */
-    if (fd < 0) { tt_set_last_error(errno == ENOENT ? 1168 : tt_errno_to_win(errno)); return false; }   /* not root: access denied */
+    if (fd < 0) {
+        if (allow_synth && id == 0x54445358u /* XSDT */ && (errno == EACCES || errno == EPERM || errno == ENOENT)) {
+            acpi_synth_xsdt(t);
+            return true;
+        }
+        tt_set_last_error(errno == ENOENT ? 1168 : tt_errno_to_win(errno));
+        return false;
+    }
     unsigned char chunk[4096];
     for (ssize_t n; (n = read(fd, chunk, sizeof chunk)) != 0; ) {
         if (n < 0) { if (errno == EINTR) continue; int e = errno; close(fd); tt_set_last_error(tt_errno_to_win(e)); return false; }

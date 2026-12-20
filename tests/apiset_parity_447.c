@@ -135,10 +135,13 @@ static void test_apiset_redirection(void)
         if (lh) FreeLibrary(lh);
     }
 
-    /* Windows 11 IoRing API set remains absent */
-    SetLastError(0);
-    CHECK(LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
-    CHECK(GetModuleHandleA("api-ms-win-core-ioring-l1-1-0.dll") == NULL);
+    /* Windows 11 26100 IoRing API set is present and redirects to kernelbase.dll */
+    {
+        HMODULE kb = GetModuleHandleA("kernelbase.dll");
+        HMODULE ior = LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll");
+        CHECK(ior != NULL && ior == kb);
+        if (ior) CHECK(FreeLibrary(ior));
+    }
 
     if (ll_crt) CHECK(FreeLibrary(ll_crt));
 }

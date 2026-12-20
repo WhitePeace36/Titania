@@ -3,6 +3,7 @@
 #include "util/filetime.h"
 #include "nt_hook_call.h"
 #include <limits.h>
+#include <sys/auxv.h>
 
 /* ------------------------------------------------------------------ system information */
 
@@ -71,16 +72,21 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     if ((d >> 25) & 1) m |= 1ull << 6;                     /* XMMI (SSE) */
     m |= 1ull << 8;                                        /* RDTSC */
     m |= 1ull << 9;                                        /* PAE */
-    if ((d >> 26) & 1) m |= 1ull << 10;                    /* SSE2 */
+    if ((d >> 26) & 1) m |= (1ull << 10) | (1ull << 11);   /* SSE2, PF_SSE_DAZ_MODE_AVAILABLE */
     m |= 1ull << 12;                                       /* NX */
     if (c & 1) m |= 1ull << 13;                            /* SSE3 */
     if ((c >> 13) & 1) m |= 1ull << 14;                    /* CMPXCHG16B */
     if (osxsave) m |= 1ull << 17;                          /* XSAVE enabled */
+#ifdef __x86_64__
+    if (((b7 >> 0) & 1) && (getauxval(AT_HWCAP2) & 2u /* HWCAP2_FSGSBASE */))
+        m |= 1ull << 22;                                   /* PF_RDWRFSGSBASE_AVAILABLE */
+#endif
     m |= 1ull << 23;                                       /* FASTFAIL */
     if ((c >> 30) & 1) m |= 1ull << 28;                    /* RDRAND */
     if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) {
         unsigned ea, eb, ec, ed; __cpuid(0x80000001u, ea, eb, ec, ed);
         if ((ed >> 27) & 1) m |= 1ull << 32;               /* RDTSCP */
+        if ((ec >> 29) & 1) m |= 1ull << 35;               /* PF_MONITORX_INSTRUCTION_AVAILABLE */
     }
     if ((c7 >> 22) & 1) m |= 1ull << 33;                   /* RDPID */
     if ((c >> 9) & 1) m |= 1ull << 36;                     /* SSSE3 */

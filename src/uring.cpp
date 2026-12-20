@@ -149,10 +149,16 @@ bool no_cachestat;   /* the kernel has no cachestat (ENOSYS): memory file system
  * whether every page of the range (clipped at the end of the file) is in the page cache. Bug: the
  * read went to the ring whatever the answer, so on tmpfs an overlapped ReadFile of data just
  * written returned ERROR_IO_PENDING where btrfs/ext4 (and Windows, from its cache) complete at once. */
+#ifndef PROC_SUPER_MAGIC
+#define PROC_SUPER_MAGIC 0x9fa0
+#endif
 bool readable_now(int fd, uint64_t off, DWORD n)
 {
     struct statfs sf;
-    if (!fstatfs(fd, &sf) && ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC)) return true;   /* f_type: int on i386 */
+    if (!fstatfs(fd, &sf)) {
+        if ((uint32_t)sf.f_type == PROC_SUPER_MAGIC) return false;
+        if ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC) return true;   /* f_type: int on i386 */
+    }
     struct stat st;
     if (fstat(fd, &st) < 0) return false;
     if (!n || off >= (uint64_t)st.st_size) return true;   /* nothing to read: the end of the file at once */

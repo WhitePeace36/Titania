@@ -2306,9 +2306,14 @@ static WINAPI BOOL tt_CompareObjectHandles(HANDLE a, HANDLE b)
     return FALSE;
 }
 /* the interrupt time now (QueryInterruptTime reads it at the page's last tick): with the time spent suspended,
- * GetTickCount's clock; the unbiased one without it, on CLOCK_MONOTONIC (include/titania.h; QPC counts it, as on Windows). Both void on Windows; a
- * NULL pointer is ignored here (Windows faults). Bug: neither followed TITANIA_TICK_START_MS like the rest. */
-static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_tick_100ns(); }
+ * derived from the same CLOCK_BOOTTIME / invariant-TSC clock as GetTickCount and KUSER_SHARED_DATA InterruptTime
+ * so QueryInterruptTimePrecise() >= QueryInterruptTime() always holds; the unbiased one leaves suspended time out. */
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t)
+{
+    if (!t) return;
+    *t = tt_qpc_fast_100ns() + tt_tick_offset_100ns;
+}
 static WINAPI void tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_unbiased_100ns(); }
 
 /* ------------------------------------------------------------------ HSTRING

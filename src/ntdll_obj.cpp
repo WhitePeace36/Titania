@@ -980,6 +980,7 @@ static std::vector<ns_entry> dir_entries(int dir)
     case DIR_DEVICE: {
         add_dev(u"Afd");
         add_dev(u"ConDrv");
+        add_dev(u"DeviceApi");
         std::vector<std::string> seen;
         for (char d : logical_drives()) {
             std::string v = tt_fp::nt_volume(d);
@@ -1000,7 +1001,8 @@ static std::vector<ns_entry> dir_entries(int dir)
     }
     case DIR_DRIVER: {
         static const char16_t *const drivers[] = {
-            u"ACPI", u"AFD", u"Classpnp", u"Disk", u"Ntfs", u"Null", u"PartMgr", u"pci", u"Tcpip", u"volmgr",
+            u"ACPI", u"AFD", u"Classpnp", u"ConDrv", u"Disk", u"KsecDD", u"MountMgr", u"Msfs", u"Mup",
+            u"Npfs", u"nsiproxy", u"Ntfs", u"Null", u"PartMgr", u"pci", u"Tcpip", u"volmgr",
         };
         for (const char16_t *d : drivers) out.push_back({ d, u"Driver", {}, -99 });
         break;

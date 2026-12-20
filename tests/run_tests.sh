@@ -2918,6 +2918,16 @@ run "wave_1298_sid_dosdev_reg (Wave 1298: unified user SID across token/winsta/s
 run_serial "wave_1298_wait_monotonic (Wave 1298: QPC-anchored GetTickCount64 timeout monotonicity for GQCS, NtRemoveIoCompletion, NtWaitForKeyedEvent, NtWaitForAlertByThreadId)" "WAVE_1298_WAIT_MONOTONIC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1298_wait_monotonic.exe
 run "wave_1297_msxml_conformance (Wave 1297: Win11 26100 msxml3+msxml6 DOMDocument QI/DTD/MultiErrors/DocStream/IsDirty/cloneNode/hasFeature + SAXXMLReader/MXXMLWriter/SAXAttributes parity)" "WAVE_1297_MSXML_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1297_msxml_conformance.exe
 run "wave_1295_controls_parity (Wave 1295: Win11 26100 comctl32/user32 tab, trackbar, button v5/v6, combo/ComboBoxEx32, listbox v5/v6 conformance parity)" "WAVE_1295 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1295_controls_parity.exe
+run "wave_1299_win11_ac_compliance (Wave 1299: Win11 26100 compliance sweep AC1-AC4/AC6-AC15/AC17-AC18 + PROTON_CPU_TOPOLOGY kuser sync)" "WAVE_1299_ALL OK" sh -c '
+    o1=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1299_win11_ac_compliance.exe 2>&1 | tr -d "\r")
+    o2=$(env PROTON_CPU_TOPOLOGY=2:0,1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1299_win11_ac_compliance.exe 2>&1 | tr -d "\r")
+    if echo "$o1" | grep -q "^WAVE_1299_WIN11_AC_COMPLIANCE OK$" && echo "$o2" | grep -q "^WAVE_1299_WIN11_AC_COMPLIANCE OK$"; then
+        echo "WAVE_1299_ALL OK"
+    else
+        echo "o1=$o1"
+        echo "o2=$o2"
+    fi
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -360,6 +360,28 @@ pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, dir_cursor> *dirs;
 uint32_t dir_cursor_count = 0;
 
+/* \Device\DeviceApi\CMApi file objects (freed on TT_OBJ_FILE destroy) */
+pthread_mutex_t cmapi_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<tt_object *> *cmapi_objs;
+uint32_t cmapi_count = 0;
+void cmapi_add(tt_object *o)
+{
+    tt::ScopedLock l(cmapi_lock);
+    if (!cmapi_objs) cmapi_objs = new (std::nothrow) std::unordered_set<tt_object *>();
+    if (cmapi_objs && cmapi_objs->insert(o).second) __atomic_add_fetch(&cmapi_count, 1, __ATOMIC_RELEASE);
+}
+bool cmapi_has(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&cmapi_count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(cmapi_lock);
+    return cmapi_objs && cmapi_objs->count(o) != 0;
+}
+__attribute__((noinline, cold)) void trace_cmapi_ioctl(ULONG code, ULONG inl, ULONG outl)
+{
+    TT_TRACE("NtDeviceIoControlFile(\\Device\\DeviceApi\\CMApi, ioctl=0x%lx, in=%lu, out=%lu) -> STATUS_INVALID_DEVICE_REQUEST\n",
+             (unsigned long)code, (unsigned long)inl, (unsigned long)outl);
+}
+
 bool wild_match(const std::u16string &mask, const std::string &name)
 {
     if (mask.empty() || mask == u"*") return true;
@@ -838,6 +860,20 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             return io->Status = ST_SUCCESS;
         }
     }
+    if (!oac.RootDirectory && istarts(oac.name, "\\Device\\DeviceApi\\CMApi") && oac.name.size() == 23) {
+        tt_object *o = tt_object_new(TT_OBJ_FILE);
+        if (!o) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+        o->u.file.fd = -1;
+        o->u.file.access = tt_file_access(access);
+        o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
+        cmapi_add(o);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
+        if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+        memcpy(out, &h, sizeof h);
+        io->Information = 1;   /* FILE_OPENED */
+        return io->Status = ST_SUCCESS;
+    }
     std::u16string path;
     NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) { io->Status = st; return st; }
@@ -973,10 +1009,17 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtClose(HANDLE h)
 }
 void tt_nt_dir_object_destroyed(tt_object *o)
 {
-    if (!o || !__atomic_load_n(&dir_cursor_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(dir_lock);
-    if (dirs && dirs->erase(o)) __atomic_sub_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+    if (!o) return;
+    if (__atomic_load_n(&dir_cursor_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(dir_lock);
+        if (dirs && dirs->erase(o)) __atomic_sub_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&cmapi_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(cmapi_lock);
+        if (cmapi_objs && cmapi_objs->erase(o)) __atomic_sub_fetch(&cmapi_count, 1, __ATOMIC_RELEASE);
+    }
 }
+bool tt_cmapi_has(tt_object *o) { return cmapi_has(o); }
 
 /* FILE_BASIC/STANDARD/... layouts (x64) */
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
@@ -1527,7 +1570,17 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         break;
     }
     case 58: {                                                                                          /* FileVolumeNameInformation */
-        std::u16string vn = is_pipe ? u"\\Device\\NamedPipe" : u"\\Device\\HarddiskVolume3";
+        std::u16string vn;
+        if (is_pipe) {
+            vn = u"\\Device\\NamedPipe";
+        } else {
+            char drv = 'C';
+            if (!fi.path.empty()) {
+                std::u16string w = win_name(fi.path.c_str());
+                if (w.size() >= 2 && w[1] == u':') drv = (char)w[0];
+            }
+            vn = wide(tt_fp::nt_volume(drv));
+        }
         ULONG w; NTSTATUS_ s = put_name(vn, b + 4, len - 4, (ULONG *)b, &w);
         io->Information = 4 + w;
         return io->Status = s;
@@ -2306,6 +2359,10 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (io) { io->Status = st; io->Information = 0; }
         return st;
     }
+    if (o->type == TT_OBJ_FILE && cmapi_has(o.get())) {
+        if (__builtin_expect(tt_debug >= 2, 0)) trace_cmapi_ioctl(code, inl, outl);
+        return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, ST_INVALID_DEVICE_REQUEST, 0);
+    }
     if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
@@ -2707,6 +2764,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         tod[0] = boot;
         tod[1] = cur;
         tod[2] = -(int64_t)lt.tm_gmtoff * 10000000LL;   /* TimeZoneBias */
+        tod[3] = (int64_t)(lt.tm_isdst > 0 ? 2u : 1u);  /* TimeZoneId: DAYLIGHT / STANDARD */
         tod[5] = sbias > 0 ? sbias / 100 : 0;            /* SleepTimeBias */
         if (len) memcpy(b, tod, len);
         if (ret) memcpy(ret, &len, sizeof len);
@@ -2798,9 +2856,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         std::vector<tt_procinfo> visible = tt_visible_processes();   /* Idle, System, this process, the others */
         proc_rec self_p;
         {
-            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"titania.exe", {} };
+            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
+            else if (tt_argv && tt_argv[0])
+                self_p.name = base_u16(wide(tt_argv[0]));
             uint64_t min_ct = 0;
             pthread_mutex_lock(&tt_threads_lock);
             extern bool tt_is_main_thread(const tt_thread *t);
@@ -2826,7 +2886,18 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
             uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
             proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, base_u16(wide(pi.image.c_str())), {}, pi.kernel };
-            if (pr.name.empty() && !pi.kernel) pr.name = u"titania.exe";
+            if (pr.name.empty() && !pi.kernel) {
+                char cpath[64], cbuf[64] = {};
+                snprintf(cpath, sizeof cpath, "/proc/%u/comm", (unsigned)pi.pid);
+                if (FILE *cf = fopen(cpath, "re")) {
+                    if (fgets(cbuf, sizeof cbuf, cf)) {
+                        size_t cl = strlen(cbuf);
+                        while (cl && (cbuf[cl - 1] == '\n' || cbuf[cl - 1] == '\r')) cbuf[--cl] = 0;
+                        if (cl && strncasecmp(cbuf, "titania", 7) != 0) pr.name = wide(cbuf);
+                    }
+                    fclose(cf);
+                }
+            }
             void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
             for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, start, start, nullptr, ct });
             procs.push_back(std::move(pr));
@@ -5520,7 +5591,9 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
         uint8_t hfl = (is_self_proc || is_ptok || is_user) ? 0u : tt_handle_flags(h);
         ULONG obj_attr = ((hfl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((hfl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u);
-        ULONG hdr[4] = { obj_attr, granted, is_user ? refs : 1u, refs };
+        ULONG hcnt = (is_self_proc || is_ptok) ? 1u : is_user ? refs : (ULONG)__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
+        if (!hcnt) hcnt = 1u;
+        ULONG hdr[4] = { obj_attr, granted, hcnt, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
     }
@@ -5546,6 +5619,22 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         else if (tt::Malloc<char> fp(o && o->type == TT_OBJ_FILE ? tt_file_path_dup(o.get()) : nullptr); fp) {
             std::u16string w = win_name(fp.get()); s = w.size() > 2 ? tt_fp::nt_path(w) : w;
         }
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.nsi) s = u"\\Device\\Nsi";
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.ksecdd) s = u"\\Device\\KsecDD";
+        else if (o && o->type == TT_OBJ_FILE && cmapi_has(o.get())) s = u"\\Device\\DeviceApi\\CMApi";
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.disk) {
+            if (o->u.file.disk < 0x100u) {
+                s = wide(tt_fp::nt_volume((char)o->u.file.disk));
+            } else {
+                unsigned arr = (unsigned)(o->u.file.disk - 0x100u);
+                int num = (int)arr;
+                for (const tt_fp::disk &dk : tt_fp::physical_disks()) {
+                    if (dk.arrival == arr) { num = dk.number; break; }
+                }
+                s = wide("\\Device\\Harddisk" + std::to_string(num) + "\\DR" + std::to_string(num));
+            }
+        }
+        else if ((o && o->type == TT_OBJ_FILE && o->u.file.sock) || (o && o->type == TT_OBJ_SOCKET)) s = u"\\Device\\Afd";
         else if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
             std::string pn; bool pdir = false;
             if (tt_pipe_nt_root(h, "", &pn, &pdir)) {

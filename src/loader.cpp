@@ -5223,7 +5223,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
-    } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
+    } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
         if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
             m = builtin_module(lname, ags_file);
