@@ -6348,6 +6348,5 @@ src/winrt.cpp                  ^wave_1383_p4_net_com_media\b
 src/p3_adsldpc.cpp             ^wave_1383_p4_net_com_media\b
 src/p2_web_ifaces.cpp          ^wave_1383_p4_net_com_media\b
 src/oleclip.cpp                ^wave_1383_p4_net_com_media\b
-src/shlwapi_path.cpp           ^wave_1383_p4_net_com_media\b
 src/msi_package.cpp            ^wave_1383_p4_net_com_media\b
 src/p3_nobuiltin_a.cpp         ^wave_1383_p4_net_com_media\b

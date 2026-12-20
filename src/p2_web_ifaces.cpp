@@ -5236,6 +5236,7 @@ HRESULT tt_p2_web_build_schema_som(xmlDocPtr xsd_doc, const char *target_ns,
     if (!xsd_doc) return E_INVALIDARG_;
     auto model = build_som_model(xsd_doc, target_ns);
     ISchema *sc = wrap_schema(model);
+    if (!sc) return E_OUTOFMEMORY_;
     HRESULT hr = sc->QueryInterface(iid, out);
     sc->Release();
     return hr;
@@ -5253,6 +5254,7 @@ HRESULT tt_p2_web_find_schema_decl(xmlDocPtr xsd_doc, const char *target_ns,
         for (auto &a : model->attributes) {
             if (a->name == local_name) {
                 ISchemaItem *it = wrap_attr(model, a);
+                if (!it) return E_OUTOFMEMORY_;
                 HRESULT hr = it->QueryInterface(iid, out);
                 it->Release();
                 return hr;
@@ -5262,6 +5264,7 @@ HRESULT tt_p2_web_find_schema_decl(xmlDocPtr xsd_doc, const char *target_ns,
             for (auto &a : t->attrs) {
                 if (a->name == local_name) {
                     ISchemaItem *it = wrap_attr(model, a);
+                    if (!it) return E_OUTOFMEMORY_;
                     HRESULT hr = it->QueryInterface(iid, out);
                     it->Release();
                     return hr;
@@ -5272,6 +5275,7 @@ HRESULT tt_p2_web_find_schema_decl(xmlDocPtr xsd_doc, const char *target_ns,
         for (auto &e : model->elements) {
             if (e->name == local_name) {
                 ISchemaItem *it = wrap_element(model, e);
+                if (!it) return E_OUTOFMEMORY_;
                 HRESULT hr = it->QueryInterface(iid, out);
                 it->Release();
                 return hr;

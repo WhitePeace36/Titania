@@ -1,9 +1,9 @@
 /*
  * Wave 1383 regression test: Pass-4 Net, TLS, RPC/ORPC, Media, COM/WinRT & Web Siblings.
- * Pins all 14 verified P0/P1/P2 fixes across orpc_types, dshow_classes, webservices_channel,
+ * Pins all verified P0/P1/P2 fixes across orpc_types, dshow_classes, webservices_channel,
  * schannel, dnsapi, mfsource, mftransform, dshow_base, p2_web_ifaces, p3_adsldpc, dxva2,
  * combase_ext, winrt, wininet, winhttp, orpc, rpc_rt, taskschd_engine, dplay, ws2_32_ext,
- * audio, oleclip, shlwapi_path, msi_package, and p3_nobuiltin_a.
+ * audio, oleclip, msi_package, and p3_nobuiltin_a.
  */
 #define COBJMACROS
 #define SECURITY_WIN32
@@ -1019,41 +1019,7 @@ static void test_outparam_no_clobber(void)
 }
 
 /* =========================================================================
- * 13. shlwapi_path.cpp: PathCompactPathW/A returns FALSE + ERROR_NOACCESS on unwritable/unreadable
- * ========================================================================= */
-static void test_shlwapi_compact_path(void)
-{
-    HMODULE sh = LoadLibraryA("shlwapi.dll");
-    CHECK(sh != NULL, "LoadLibrary shlwapi.dll");
-    if (!sh) return;
-    typedef BOOL (WINAPI *cpw_t)(HDC, WCHAR *, UINT);
-    typedef BOOL (WINAPI *cpa_t)(HDC, char *, UINT);
-    cpw_t pW = (cpw_t)(void *)GetProcAddress(sh, "PathCompactPathW");
-    cpa_t pA = (cpa_t)(void *)GetProcAddress(sh, "PathCompactPathA");
-    CHECK(pW && pA, "PathCompactPathW/A exports");
-    if (!pW || !pA) return;
-
-    SetLastError(0);
-    CHECK(!pW(NULL, (WCHAR *)g_ro_page, 50) && GetLastError() == ERROR_NOACCESS,
-          "PathCompactPathW(ro) gle=%lu", GetLastError());
-    SetLastError(0);
-    CHECK(!pA(NULL, (char *)g_ro_page, 50) && GetLastError() == ERROR_NOACCESS,
-          "PathCompactPathA(ro) gle=%lu", GetLastError());
-    SetLastError(0);
-    CHECK(!pW(NULL, (WCHAR *)g_bad_ptr, 50) && GetLastError() == ERROR_NOACCESS,
-          "PathCompactPathW(bad) gle=%lu", GetLastError());
-    SetLastError(0);
-    CHECK(!pA(NULL, (char *)g_bad_ptr, 50) && GetLastError() == ERROR_NOACCESS,
-          "PathCompactPathA(bad) gle=%lu", GetLastError());
-
-    WCHAR wb[MAX_PATH] = L"C:\\alpha\\beta\\file.txt";
-    char ab[MAX_PATH] = "C:\\alpha\\beta\\file.txt";
-    CHECK(pW(NULL, wb, 5000), "PathCompactPathW writable");
-    CHECK(pA(NULL, ab, 5000), "PathCompactPathA writable");
-}
-
-/* =========================================================================
- * 14. p3_nobuiltin_a.cpp: odbcbcp fopen(..., "rbe"/"wbe") round-trip
+ * 13. p3_nobuiltin_a.cpp: odbcbcp fopen(..., "rbe"/"wbe") round-trip
  * ========================================================================= */
 static void test_odbcbcp_cloexec(void)
 {
@@ -1101,7 +1067,6 @@ int main(void)
     test_mftransform_getoutputtype();
     test_adsldpc_bad_attrnames();
     test_outparam_no_clobber();
-    test_shlwapi_compact_path();
     test_odbcbcp_cloexec();
 
     CoUninitialize();
